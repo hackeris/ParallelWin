@@ -142,13 +142,17 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" ZINK_LIBS="$PWD/out/zink" scripts/build-w
 
 签名 Release 1000041 在 SLG-W10 上通过文件选择器导入了 ARM64 和 x64 测试程序，两者均加载了随包驱动并通过 `opengl-textured`。只导入 EXE 的 x64 Dear ImGui 示例也通过这条路径显示了窗口。一起导入测试程序和 llvmpipe 的 `opengl32.dll` 时，程序继续加载自己目录里的 DLL，像素读回通过。关闭硬件加速重启会话后，已配置的 ARM64 测试程序重新使用系统 OpenGL 1.1，绘制和像素读回均通过。
 
-实验驱动覆盖窗口像素格式、上下文管理、着色器、2D 纹理、缓冲对象及索引绘制。`SwapBuffers` 将 GPU 像素读回共享缓冲区，由 Win32k 直接合成到窗口。更完整的 OpenGL API 和真实应用兼容性仍需验收，Maleoon 916 仍待真机验证。
+实验驱动覆盖窗口像素格式、上下文管理、着色器、2D 纹理、缓冲对象、索引绘制和离屏帧缓冲。离屏帧缓冲可挂载颜色和深度模板附件，支持多重采样后合成到单采样纹理。`SwapBuffers` 从窗口的默认帧缓冲读回像素到共享内存，由 Win32k 直接合成到窗口，并保留应用当前绑定的离屏帧缓冲。更完整的 OpenGL API 和真实应用兼容性仍需验收，Maleoon 916 仍待真机验证。 [OpenGL 帧缓冲绑定](https://docs.gl/gl4/glBindFramebuffer) [OpenGL 帧缓冲拷贝](https://docs.gl/gl3/glBlitFramebuffer)
 
 复测 x64 图形时，用 `-target x86_64-windows-gnu` 构建 `tests/graphics.cpp`，并将测试程序与 `out/guest/wgl64/opengl32.dll` 一起导入。SLG-W10 的签名 Release 1000033 上，x64 测试程序加载了 `pntd3d64.dll`，通过 Direct3D 11 硬件绘制、像素读回和窗口上屏。同一程序的 `opengl-hardware` 通过 OpenGL 3.2 Core 绘制、像素读回和窗口上屏。
 
 签名 Release 1000034 上，ARM64 和 x64 的 `opengl-textured` 都通过了硬件像素读回和窗口上屏。该用例检查带行跨度和对齐的 RGB 纹理上传、带偏移和基址的索引绘制，以及裁剪区域外的原始颜色。两种架构的 Dear ImGui 1.91.9b Win32 OpenGL3 示例也通过 Zink 显示了文字和控件，x64 版验证了触控点击后按钮计数变化。 [Dear ImGui 发布页](https://github.com/ocornut/imgui/releases/tag/v1.91.9b)
 
+用 `opengl-framebuffer` 验证离屏绘制。测试检查深度和模板对片元的拒绝、只绘制一个颜色样本后合成到纹理的像素，以及离屏帧缓冲仍处于绑定状态时的窗口像素。签名 Release 1000049 在 SLG-W10 上通过了 ARM64 和 x64 的 4× MSAA 测试。一个样本为绿色、其余为红色时，合成像素为 RGBA `(191, 64, 0, 255)`。
+
 用 `opengl-present` 测量 `SwapBuffers`。先预热 20 帧，再测量 120 帧的调用耗时，最后放大窗口并在新尺寸下核对 OpenGL 读回和 GDI 窗口像素。Release 1000035 在 SLG-W10 上验证了两种架构的窗口放大和呈现。用同一签名包、同一个 x64 测试程序和 1040×609 客户区对比应用目录中的 DLL，提交 `ab57269` 的 DLL 约为 10.4–11.3 ms/帧，1000035 的 DLL 约为 6.7–7.0 ms/帧。该数据记录调用耗时，平板屏幕的实际帧率另行测量。
+
+Release 1000049 上，ARM64 和 x64 的 `opengl-present` 将客户区从 1024×558 放大到 1120×618，两种架构的 OpenGL 读回与 GDI 窗口像素均通过。x64 Dear ImGui 示例也显示了文字和控件。关闭硬件加速重新启动会话后，系统 OpenGL 1.1 的绘制和读回通过。
 
 在 Linux 上复测该示例时，将 `IMGUI_SOURCE` 设为要使用的 Dear ImGui 源码目录。已有对应提交的检出时可跳过 `git clone`。以下命令为 Zig 提供 Windows 示例所用的大小写兼容头，生成两个架构的程序，并将各自的桥接 DLL 放在同一目录。
 

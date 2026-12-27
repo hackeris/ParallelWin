@@ -7,6 +7,8 @@
 #include <GL/glext.h>
 #include <GL/wglext.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -358,11 +360,165 @@ bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height, bool textu
     return glGetError() == GL_NO_ERROR;
 }
 
+bool draw_framebuffer(HDC dc, const RECT& client)
+{
+    const auto gen_fbo = gl_entry<PFNGLGENFRAMEBUFFERSPROC>("glGenFramebuffers");
+    const auto bind_fbo = gl_entry<PFNGLBINDFRAMEBUFFERPROC>("glBindFramebuffer");
+    const auto delete_fbo = gl_entry<PFNGLDELETEFRAMEBUFFERSPROC>("glDeleteFramebuffers");
+    const auto is_fbo = gl_entry<PFNGLISFRAMEBUFFERPROC>("glIsFramebuffer");
+    const auto status = gl_entry<PFNGLCHECKFRAMEBUFFERSTATUSPROC>("glCheckFramebufferStatus");
+    const auto attach_texture = gl_entry<PFNGLFRAMEBUFFERTEXTURE2DPROC>("glFramebufferTexture2D");
+    const auto attach_renderbuffer = gl_entry<PFNGLFRAMEBUFFERRENDERBUFFERPROC>("glFramebufferRenderbuffer");
+    const auto attachment = gl_entry<PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC>("glGetFramebufferAttachmentParameteriv");
+    const auto blit = gl_entry<PFNGLBLITFRAMEBUFFERPROC>("glBlitFramebuffer");
+    const auto gen_rbo = gl_entry<PFNGLGENRENDERBUFFERSPROC>("glGenRenderbuffers");
+    const auto bind_rbo = gl_entry<PFNGLBINDRENDERBUFFERPROC>("glBindRenderbuffer");
+    const auto delete_rbo = gl_entry<PFNGLDELETERENDERBUFFERSPROC>("glDeleteRenderbuffers");
+    const auto is_rbo = gl_entry<PFNGLISRENDERBUFFERPROC>("glIsRenderbuffer");
+    const auto storage = gl_entry<PFNGLRENDERBUFFERSTORAGEPROC>("glRenderbufferStorage");
+    const auto multisample_storage = gl_entry<PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC>("glRenderbufferStorageMultisample");
+    const auto renderbuffer_parameter = gl_entry<PFNGLGETRENDERBUFFERPARAMETERIVPROC>("glGetRenderbufferParameteriv");
+    const auto multisample_texture = gl_entry<PFNGLTEXIMAGE2DMULTISAMPLEPROC>("glTexImage2DMultisample");
+    const auto draw_buffers = gl_entry<PFNGLDRAWBUFFERSPROC>("glDrawBuffers");
+    const auto mipmap = gl_entry<PFNGLGENERATEMIPMAPPROC>("glGenerateMipmap");
+    const auto sample_mask = gl_entry<PFNGLSAMPLEMASKIPROC>("glSampleMaski");
+    if (!gen_fbo || !bind_fbo || !delete_fbo || !is_fbo || !status || !attach_texture || !attach_renderbuffer ||
+        !attachment || !blit || !gen_rbo || !bind_rbo || !delete_rbo || !is_rbo || !storage ||
+        !multisample_storage || !renderbuffer_parameter || !multisample_texture || !draw_buffers || !mipmap || !sample_mask) {
+        std::puts("OpenGL framebuffer entry points unavailable");
+        return false;
+    }
+
+    const auto fail = [](const char* step, GLenum error = glGetError()) {
+        std::printf("OpenGL framebuffer %s failed (error %#x)\n", step, unsigned(error));
+        return false;
+    };
+    GLint max_samples = 0, texture_samples = 0, default_read_buffer = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &max_samples);
+    glGetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &texture_samples);
+    glGetIntegerv(GL_READ_BUFFER, &default_read_buffer);
+    const GLint samples = std::min({4, max_samples, texture_samples});
+    if (samples < 2) return fail("multisample query");
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    constexpr GLsizei side = 32;
+    constexpr GLenum color = GL_COLOR_ATTACHMENT0;
+    GLuint framebuffers[2]{}, textures[2]{}, depth[2]{};
+    gen_fbo(2, framebuffers);
+    glGenTextures(2, textures);
+    gen_rbo(2, depth);
+    bind_fbo(GL_FRAMEBUFFER, framebuffers[0]);
+    if (!is_fbo(framebuffers[0]) || status(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT)
+        return fail("empty status");
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, textures[0]);
+    multisample_texture(GL_TEXTURE_2D_MULTISAMPLE, samples, GL_RGBA8, side, side, GL_TRUE);
+    attach_texture(GL_FRAMEBUFFER, color, GL_TEXTURE_2D_MULTISAMPLE, textures[0], 0);
+    bind_rbo(GL_RENDERBUFFER, depth[0]);
+    multisample_storage(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, side, side);
+    attach_renderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth[0]);
+    draw_buffers(1, &color);
+    glReadBuffer(color);
+    GLint stored_samples = 0, type = 0;
+    renderbuffer_parameter(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &stored_samples);
+    attachment(GL_FRAMEBUFFER, color, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+    if (stored_samples != samples || type != GL_TEXTURE || !is_rbo(depth[0]) ||
+        status(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return fail("multisample attachments");
+
+    bind_fbo(GL_FRAMEBUFFER, framebuffers[1]);
+    glBindTexture(GL_TEXTURE_2D, textures[1]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, side, side, 0, GL_RGBA, GL_FLOAT, nullptr);
+    attach_texture(GL_FRAMEBUFFER, color, GL_TEXTURE_2D, textures[1], 0);
+    bind_rbo(GL_RENDERBUFFER, depth[1]);
+    storage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, side, side);
+    attach_renderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth[1]);
+    if (status(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return fail("resolve target attachments");
+    glClearDepth(0.75);
+    glClearStencil(0x25);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    GLfloat cleared_depth = 0;
+    GLuint depth_stencil = 0;
+    glReadPixels(4, 4, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &cleared_depth);
+    glReadPixels(4, 4, 1, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, &depth_stencil);
+    if (std::abs(cleared_depth - 0.75f) > 0.0001f || (depth_stencil & 0xff) != 0x25) return fail("depth and stencil readback");
+
+    const auto resolve = [&]() {
+        bind_fbo(GL_READ_FRAMEBUFFER, framebuffers[0]);
+        bind_fbo(GL_DRAW_FRAMEBUFFER, framebuffers[1]);
+        blit(0, 0, side, side, 0, 0, side, side, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        bind_fbo(GL_READ_FRAMEBUFFER, framebuffers[1]);
+        std::array<GLubyte, 4> pixel{};
+        glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+        return pixel;
+    };
+
+    bind_fbo(GL_FRAMEBUFFER, framebuffers[0]);
+    glClearDepth(0.25);
+    glClearStencil(1);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xff);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_STENCIL_TEST);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glDepthFunc(GL_LESS);
+    glStencilFunc(GL_EQUAL, 1, 0xff);
+    constexpr std::array<GLubyte, 4> red{255, 0, 0, 255};
+    if (!draw_core_triangle(true, side, side, false) || resolve() != red) return fail("depth rejection");
+
+    bind_fbo(GL_DRAW_FRAMEBUFFER, framebuffers[0]);
+    glDepthFunc(GL_GREATER);
+    glStencilFunc(GL_EQUAL, 2, 0xff);
+    if (!draw_core_triangle(true, side, side, false) || resolve() != red) return fail("stencil rejection");
+
+    bind_fbo(GL_DRAW_FRAMEBUFFER, framebuffers[0]);
+    glStencilFunc(GL_EQUAL, 1, 0xff);
+    glEnable(GL_SAMPLE_MASK);
+    // Only sample zero should become green. The other samples remain red.
+    sample_mask(0, 1);
+    if (!draw_core_triangle(true, side, side, false)) return fail("masked multisample draw");
+    const auto pixel = resolve();
+    const int green = (255 + samples / 2) / samples;
+    if (std::abs(int(pixel[0]) - (255 - green)) > 1 || std::abs(int(pixel[1]) - green) > 1 || pixel[2] || pixel[3] != 255) {
+        std::printf("OpenGL framebuffer %dx resolve read RGBA %u %u %u %u\n", samples,
+                    unsigned(pixel[0]), unsigned(pixel[1]), unsigned(pixel[2]), unsigned(pixel[3]));
+        return fail("masked multisample resolve");
+    }
+
+    mipmap(GL_TEXTURE_2D);
+    bind_fbo(GL_DRAW_FRAMEBUFFER, 0);
+    blit(0, 0, side, side, 0, 0, client.right / 2, client.bottom / 2, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    bind_fbo(GL_DRAW_FRAMEBUFFER, framebuffers[0]);
+    if (!SwapBuffers(dc)) return fail("present with offscreen bindings");
+    GLint read = 0, draw = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    if (GLuint(read) != framebuffers[1] || GLuint(draw) != framebuffers[0]) return fail("present binding preservation");
+    if (GetPixel(dc, client.right / 8, client.bottom - 1 - client.bottom / 8) != RGB(pixel[0], pixel[1], 0) ||
+        GetPixel(dc, client.right - 4, 4) != RGB(0, 0, 255)) return fail("present window pixels");
+    bind_fbo(GL_READ_FRAMEBUFFER, 0);
+    glReadBuffer(GL_NONE);
+    if (!SwapBuffers(dc) || GetPixel(dc, client.right - 4, 4) != RGB(0, 0, 255)) return fail("present with GL_NONE");
+    GLint restored = 0;
+    glGetIntegerv(GL_READ_BUFFER, &restored);
+    if (restored != GL_NONE) return fail("present read buffer preservation");
+    glReadBuffer(default_read_buffer);
+    bind_fbo(GL_FRAMEBUFFER, 0);
+    delete_fbo(2, framebuffers);
+    delete_rbo(2, depth);
+    glDeleteTextures(2, textures);
+    if (const auto error = glGetError(); error != GL_NO_ERROR) return fail("cleanup", error);
+    std::printf("OpenGL framebuffer %dx MSAA, depth/stencil, resolve and present passed; RGBA %u %u %u %u\n",
+                samples, unsigned(pixel[0]), unsigned(pixel[1]), unsigned(pixel[2]), unsigned(pixel[3]));
+    return true;
+}
+
 bool measure_present(HWND window, HDC dc)
 {
-    RECT client{};
+    RECT client{}, frame{};
     LARGE_INTEGER frequency{};
-    if (!GetClientRect(window, &client) || !QueryPerformanceFrequency(&frequency)) return false;
+    if (!GetClientRect(window, &client) || !GetWindowRect(window, &frame) || !QueryPerformanceFrequency(&frequency))
+        return false;
     constexpr int warmup = 20, frames = 120;
     LONGLONG elapsed = 0;
     for (int i = -warmup; i < frames; ++i) {
@@ -381,11 +537,15 @@ bool measure_present(HWND window, HDC dc)
     GLubyte last[4]{};
     glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, last);
     if (glGetError() != GL_NO_ERROR || last[0] != 0 || last[1] != 255 || last[2] != 0) return false;
-    if (!SetWindowPos(window, nullptr, 0, 0, client.right + 96, client.bottom + 60,
+    if (!SetWindowPos(window, nullptr, 0, 0, frame.right - frame.left + 96, frame.bottom - frame.top + 60,
                       SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) return false;
     RECT resized{};
-    if (!GetClientRect(window, &resized) || resized.right <= client.right || resized.bottom <= client.bottom ||
-        !SwapBuffers(dc)) return false;
+    if (!GetClientRect(window, &resized) || resized.right <= client.right || resized.bottom <= client.bottom) {
+        std::printf("OpenGL resize did not grow the client: %ld x %ld to %ld x %ld\n",
+                    client.right, client.bottom, resized.right, resized.bottom);
+        return false;
+    }
+    if (!SwapBuffers(dc)) return false;
     glClearColor(0, 0, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glReadPixels(resized.right - 8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, last);
@@ -397,12 +557,12 @@ bool measure_present(HWND window, HDC dc)
     return true;
 }
 
-enum class GlProbe { Legacy, Modern, Hardware, Textured, Present };
+enum class GlProbe { Legacy, Modern, Hardware, Textured, Present, Framebuffer };
 
 int opengl(GlProbe kind)
 {
     const bool modern = kind != GlProbe::Legacy;
-    const bool hardware = kind == GlProbe::Hardware || kind == GlProbe::Textured || kind == GlProbe::Present;
+    const bool hardware = kind != GlProbe::Legacy && kind != GlProbe::Modern;
     const bool textured = kind == GlProbe::Textured;
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
@@ -449,7 +609,7 @@ int opengl(GlProbe kind)
         }
         wglDeleteContext(gl);
         gl = core;
-        if (!draw_core_triangle(hardware, bounds.right, bounds.bottom, textured)) {
+        if (kind != GlProbe::Framebuffer && !draw_core_triangle(hardware, bounds.right, bounds.bottom, textured)) {
             std::puts("OpenGL core shader draw failed");
             return 16;
         }
@@ -457,14 +617,23 @@ int opengl(GlProbe kind)
         glClearColor(0, 1, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
     }
+    const auto* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const bool zink = renderer && std::strstr(renderer, "zink") && !std::strstr(renderer, "llvmpipe") &&
+                      !std::strstr(renderer, "lavapipe");
+    if (kind == GlProbe::Framebuffer) {
+        std::printf("OpenGL framebuffer backend: %s\n", renderer ? renderer : "unknown");
+        const bool passed = zink && draw_framebuffer(dc, bounds);
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(gl);
+        ReleaseDC(window, dc);
+        DestroyWindow(window);
+        return passed ? 0 : 18;
+    }
     GLubyte pixel[4]{};
     const int at = modern ? 8 : 0;
     glReadPixels(at, at, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
     GLubyte outside[4]{255, 0, 0, 255};
     if (modern) glReadPixels(bounds.right - 8, bounds.bottom - 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside);
-    const auto* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
-    const bool zink = renderer && std::strstr(renderer, "zink") && !std::strstr(renderer, "llvmpipe") &&
-                      !std::strstr(renderer, "lavapipe");
     GLubyte clipped[4]{255, 0, 0, 255};
     if (textured) glReadPixels(bounds.right / 2, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, clipped);
     const bool matches = glGetError() == GL_NO_ERROR && pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0 &&
@@ -515,5 +684,6 @@ int main(int argc, char** argv)
     if (std::strcmp(argv[1], "opengl-hardware") == 0) return opengl(GlProbe::Hardware);
     if (std::strcmp(argv[1], "opengl-textured") == 0) return opengl(GlProbe::Textured);
     if (std::strcmp(argv[1], "opengl-present") == 0) return opengl(GlProbe::Present);
+    if (std::strcmp(argv[1], "opengl-framebuffer") == 0) return opengl(GlProbe::Framebuffer);
     return 20;
 }

@@ -1,9 +1,9 @@
 diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
 new file mode 100644
-index 0000000..c1412a4
+index 0000000..87a5802
 --- /dev/null
 +++ b/driver/common/opengl_bridge.hpp
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,83 @@
 +#pragma once
 +
 +#include <stdint.h>
@@ -30,7 +30,14 @@ index 0000000..c1412a4
 +    DrawElementsBaseVertex, BufferSubData, DisableVertexAttribArray,
 +    GetUniformLocation, Uniform1i, UniformMatrix4fv,
 +    DetachShader, IsProgram, GetShaderInfoLog, GetProgramInfoLog,
-+    PresentWindow  // Win32k only: HDC low/high words, source width/height
++    PresentWindow,  // Win32k only: HDC low/high words, source width/height
++    GenFramebuffers, BindFramebuffer, DeleteFramebuffers, IsFramebuffer, CheckFramebufferStatus,
++    FramebufferTexture2D, FramebufferRenderbuffer, GetFramebufferAttachmentParameteriv, BlitFramebuffer,
++    GenRenderbuffers, BindRenderbuffer, DeleteRenderbuffers, IsRenderbuffer, RenderbufferStorage,
++    RenderbufferStorageMultisample, GetRenderbufferParameteriv,
++    GenerateMipmap, DrawBuffers, DrawBuffer, ReadBuffer,
++    ClearDepth, DepthFunc, DepthMask, ClearStencil, StencilFunc, StencilMask, StencilOp,
++    TexImage2DMultisample, SampleMaski
 +};
 +
 +// Only fixed-size values cross the host socket. Variable-length data goes
@@ -48,6 +55,9 @@ index 0000000..c1412a4
 +    uint32_t value;
 +    uint32_t output_size;
 +};
++
++// The eight rectangle coordinates use all fixed arguments in a blit request.
++struct BlitMode { uint32_t mask, filter; };
 +
 +struct Escape {
 +    uint32_t magic;

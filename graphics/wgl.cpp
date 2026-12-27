@@ -354,6 +354,77 @@ void APIENTRY blend_func_separate(GLenum src_rgb, GLenum dst_rgb, GLenum src_alp
     gl_call(Op::BlendFuncSeparate, {src_rgb, dst_rgb, src_alpha, dst_alpha});
 }
 
+void APIENTRY gen_framebuffers(GLsizei count, GLuint* names) { create_names(Op::GenFramebuffers, count, names); }
+void APIENTRY bind_framebuffer(GLenum target, GLuint name) { gl_call(Op::BindFramebuffer, {target, name}); }
+void APIENTRY delete_framebuffers(GLsizei count, const GLuint* names) { delete_names(Op::DeleteFramebuffers, count, names); }
+GLboolean APIENTRY is_framebuffer(GLuint name) { return gl_call(Op::IsFramebuffer, {name}); }
+GLenum APIENTRY check_framebuffer_status(GLenum target) { return gl_call(Op::CheckFramebufferStatus, {target}); }
+
+void APIENTRY framebuffer_texture_2d(GLenum target, GLenum attachment, GLenum texture_target, GLuint texture, GLint level)
+{
+    gl_call(Op::FramebufferTexture2D, {target, attachment, texture_target, texture, static_cast<uint32_t>(level)});
+}
+
+void APIENTRY framebuffer_renderbuffer(GLenum target, GLenum attachment, GLenum renderbuffer_target, GLuint renderbuffer)
+{
+    gl_call(Op::FramebufferRenderbuffer, {target, attachment, renderbuffer_target, renderbuffer});
+}
+
+void APIENTRY get_framebuffer_attachment(GLenum target, GLenum attachment, GLenum name, GLint* value)
+{
+    *value = gl_call(Op::GetFramebufferAttachmentParameteriv, {target, attachment, name});
+}
+
+void APIENTRY blit_framebuffer(GLint src_x0, GLint src_y0, GLint src_x1, GLint src_y1,
+                              GLint dst_x0, GLint dst_y0, GLint dst_x1, GLint dst_y1, GLbitfield mask, GLenum filter)
+{
+    const BlitMode mode{mask, filter};
+    gl_call(Op::BlitFramebuffer, {static_cast<uint32_t>(src_x0), static_cast<uint32_t>(src_y0),
+        static_cast<uint32_t>(src_x1), static_cast<uint32_t>(src_y1), static_cast<uint32_t>(dst_x0),
+        static_cast<uint32_t>(dst_y0), static_cast<uint32_t>(dst_x1), static_cast<uint32_t>(dst_y1)}, &mode, sizeof(mode));
+}
+
+void APIENTRY gen_renderbuffers(GLsizei count, GLuint* names) { create_names(Op::GenRenderbuffers, count, names); }
+void APIENTRY bind_renderbuffer(GLenum target, GLuint name) { gl_call(Op::BindRenderbuffer, {target, name}); }
+void APIENTRY delete_renderbuffers(GLsizei count, const GLuint* names) { delete_names(Op::DeleteRenderbuffers, count, names); }
+GLboolean APIENTRY is_renderbuffer(GLuint name) { return gl_call(Op::IsRenderbuffer, {name}); }
+
+void APIENTRY renderbuffer_storage(GLenum target, GLenum format, GLsizei width, GLsizei height)
+{
+    gl_call(Op::RenderbufferStorage, {target, format, static_cast<uint32_t>(width), static_cast<uint32_t>(height)});
+}
+
+void APIENTRY renderbuffer_storage_multisample(GLenum target, GLsizei samples, GLenum format, GLsizei width, GLsizei height)
+{
+    gl_call(Op::RenderbufferStorageMultisample, {target, static_cast<uint32_t>(samples), format,
+        static_cast<uint32_t>(width), static_cast<uint32_t>(height)});
+}
+
+void APIENTRY get_renderbuffer_parameter(GLenum target, GLenum name, GLint* value)
+{
+    *value = gl_call(Op::GetRenderbufferParameteriv, {target, name});
+}
+
+void APIENTRY generate_mipmap(GLenum target) { gl_call(Op::GenerateMipmap, {target}); }
+
+void APIENTRY tex_image_2d_multisample(GLenum target, GLsizei samples, GLenum format,
+                                      GLsizei width, GLsizei height, GLboolean fixed_locations)
+{
+    gl_call(Op::TexImage2DMultisample, {target, static_cast<uint32_t>(samples), format,
+        static_cast<uint32_t>(width), static_cast<uint32_t>(height), fixed_locations});
+}
+
+void APIENTRY sample_mask(GLuint index, GLbitfield mask) { gl_call(Op::SampleMaski, {index, mask}); }
+
+void APIENTRY draw_buffers(GLsizei count, const GLenum* buffers)
+{
+    if (count < 0 || static_cast<uint32_t>(count) > kTransferBytes / sizeof(GLenum)) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    gl_call(Op::DrawBuffers, {static_cast<uint32_t>(count)}, buffers, count * sizeof(GLenum));
+}
+
 const GLubyte* APIENTRY get_string_i(GLenum name, GLuint)
 {
     bridge_error = name == GL_EXTENSIONS ? GL_INVALID_VALUE : GL_INVALID_ENUM;
@@ -362,6 +433,7 @@ const GLubyte* APIENTRY get_string_i(GLenum name, GLuint)
 
 bool texture_bytes(GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels, uint32_t& bytes)
 {
+    if (!pixels) return true;
     uint32_t channels = 0;
     switch (format) {
     case GL_RED: channels = 1; break;
@@ -375,7 +447,6 @@ bool texture_bytes(GLsizei width, GLsizei height, GLenum format, GLenum type, co
         bridge_error = GL_INVALID_ENUM;
         return false;
     }
-    if (!pixels) return true;
     GLint row_length = 0, alignment = 4;
     glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
@@ -523,6 +594,26 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
         GL_FUNCTION("glBlendEquationSeparate", blend_equation_separate),
         GL_FUNCTION("glBlendFuncSeparate", blend_func_separate),
         GL_FUNCTION("glGetStringi", get_string_i),
+        GL_FUNCTION("glGenFramebuffers", gen_framebuffers),
+        GL_FUNCTION("glBindFramebuffer", bind_framebuffer),
+        GL_FUNCTION("glDeleteFramebuffers", delete_framebuffers),
+        GL_FUNCTION("glIsFramebuffer", is_framebuffer),
+        GL_FUNCTION("glCheckFramebufferStatus", check_framebuffer_status),
+        GL_FUNCTION("glFramebufferTexture2D", framebuffer_texture_2d),
+        GL_FUNCTION("glFramebufferRenderbuffer", framebuffer_renderbuffer),
+        GL_FUNCTION("glGetFramebufferAttachmentParameteriv", get_framebuffer_attachment),
+        GL_FUNCTION("glBlitFramebuffer", blit_framebuffer),
+        GL_FUNCTION("glGenRenderbuffers", gen_renderbuffers),
+        GL_FUNCTION("glBindRenderbuffer", bind_renderbuffer),
+        GL_FUNCTION("glDeleteRenderbuffers", delete_renderbuffers),
+        GL_FUNCTION("glIsRenderbuffer", is_renderbuffer),
+        GL_FUNCTION("glRenderbufferStorage", renderbuffer_storage),
+        GL_FUNCTION("glRenderbufferStorageMultisample", renderbuffer_storage_multisample),
+        GL_FUNCTION("glGetRenderbufferParameteriv", get_renderbuffer_parameter),
+        GL_FUNCTION("glGenerateMipmap", generate_mipmap),
+        GL_FUNCTION("glDrawBuffers", draw_buffers),
+        GL_FUNCTION("glTexImage2DMultisample", tex_image_2d_multisample),
+        GL_FUNCTION("glSampleMaski", sample_mask),
     };
 #undef GL_FUNCTION
     for (const auto& fn : functions) {
@@ -569,6 +660,25 @@ EXPORT void APIENTRY glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a
 }
 
 EXPORT void APIENTRY glClear(GLbitfield mask) { gl_call(Op::Clear, {mask}); }
+EXPORT void APIENTRY glClearDepth(GLclampd value)
+{
+    const auto bits = std::bit_cast<uint64_t>(value);
+    gl_call(Op::ClearDepth, {static_cast<uint32_t>(bits), static_cast<uint32_t>(bits >> 32)});
+}
+EXPORT void APIENTRY glDepthFunc(GLenum func) { gl_call(Op::DepthFunc, {func}); }
+EXPORT void APIENTRY glDepthMask(GLboolean enabled) { gl_call(Op::DepthMask, {enabled}); }
+EXPORT void APIENTRY glClearStencil(GLint value) { gl_call(Op::ClearStencil, {static_cast<uint32_t>(value)}); }
+EXPORT void APIENTRY glStencilFunc(GLenum func, GLint ref, GLuint mask)
+{
+    gl_call(Op::StencilFunc, {func, static_cast<uint32_t>(ref), mask});
+}
+EXPORT void APIENTRY glStencilMask(GLuint mask) { gl_call(Op::StencilMask, {mask}); }
+EXPORT void APIENTRY glStencilOp(GLenum fail, GLenum depth_fail, GLenum pass)
+{
+    gl_call(Op::StencilOp, {fail, depth_fail, pass});
+}
+EXPORT void APIENTRY glDrawBuffer(GLenum buffer) { gl_call(Op::DrawBuffer, {buffer}); }
+EXPORT void APIENTRY glReadBuffer(GLenum buffer) { gl_call(Op::ReadBuffer, {buffer}); }
 EXPORT void APIENTRY glFinish() { gl_call(Op::Finish); }
 
 EXPORT void APIENTRY glGetIntegerv(GLenum name, GLint* values)

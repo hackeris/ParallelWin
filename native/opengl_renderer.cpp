@@ -29,6 +29,13 @@ struct OpenGL {
     GL_ENTRY(Viewport);
     GL_ENTRY(ClearColor);
     GL_ENTRY(Clear);
+    GL_ENTRY(ClearDepth);
+    GL_ENTRY(DepthFunc);
+    GL_ENTRY(DepthMask);
+    GL_ENTRY(ClearStencil);
+    GL_ENTRY(StencilFunc);
+    GL_ENTRY(StencilMask);
+    GL_ENTRY(StencilOp);
     GL_ENTRY(DrawArrays);
     GL_ENTRY(DrawElementsBaseVertex);
     GL_ENTRY(ReadPixels);
@@ -46,7 +53,29 @@ struct OpenGL {
     GL_ENTRY(TexParameteri);
     GL_ENTRY(TexImage2D);
     GL_ENTRY(TexSubImage2D);
+    GL_ENTRY(TexImage2DMultisample);
+    GL_ENTRY(SampleMaski);
     GL_ENTRY(PixelStorei);
+    GL_ENTRY(GenFramebuffers);
+    GL_ENTRY(BindFramebuffer);
+    GL_ENTRY(DeleteFramebuffers);
+    GL_ENTRY(IsFramebuffer);
+    GL_ENTRY(CheckFramebufferStatus);
+    GL_ENTRY(FramebufferTexture2D);
+    GL_ENTRY(FramebufferRenderbuffer);
+    GL_ENTRY(GetFramebufferAttachmentParameteriv);
+    GL_ENTRY(BlitFramebuffer);
+    GL_ENTRY(GenRenderbuffers);
+    GL_ENTRY(BindRenderbuffer);
+    GL_ENTRY(DeleteRenderbuffers);
+    GL_ENTRY(IsRenderbuffer);
+    GL_ENTRY(RenderbufferStorage);
+    GL_ENTRY(RenderbufferStorageMultisample);
+    GL_ENTRY(GetRenderbufferParameteriv);
+    GL_ENTRY(GenerateMipmap);
+    GL_ENTRY(DrawBuffers);
+    GL_ENTRY(DrawBuffer);
+    GL_ENTRY(ReadBuffer);
     GL_ENTRY(CreateShader);
     GL_ENTRY(ShaderSource);
     GL_ENTRY(CompileShader);
@@ -85,6 +114,7 @@ struct Context {
     EGLContext egl = EGL_NO_CONTEXT;
     EGLSurface pbuffer = EGL_NO_SURFACE;
     uint32_t width = 0, height = 0;
+    GLint default_read_buffer = GL_BACK;
 };
 
 class Renderer {
@@ -119,7 +149,14 @@ public:
             gl_.GenTextures && gl_.BindTexture && gl_.DeleteTextures && gl_.TexParameteri && gl_.TexImage2D &&
             gl_.TexSubImage2D && gl_.PixelStorei && gl_.GetShaderInfoLog && gl_.GetProgramInfoLog &&
             gl_.DetachShader && gl_.IsProgram && gl_.BufferSubData && gl_.DisableVertexAttribArray &&
-            gl_.GetUniformLocation && gl_.Uniform1i && gl_.UniformMatrix4fv;
+            gl_.GetUniformLocation && gl_.Uniform1i && gl_.UniformMatrix4fv && gl_.ClearDepth &&
+            gl_.DepthFunc && gl_.DepthMask && gl_.ClearStencil && gl_.StencilFunc && gl_.StencilMask && gl_.StencilOp &&
+            gl_.GenFramebuffers && gl_.BindFramebuffer && gl_.DeleteFramebuffers && gl_.IsFramebuffer &&
+            gl_.CheckFramebufferStatus && gl_.FramebufferTexture2D && gl_.FramebufferRenderbuffer &&
+            gl_.GetFramebufferAttachmentParameteriv && gl_.BlitFramebuffer && gl_.GenRenderbuffers &&
+            gl_.BindRenderbuffer && gl_.DeleteRenderbuffers && gl_.IsRenderbuffer && gl_.RenderbufferStorage &&
+            gl_.RenderbufferStorageMultisample && gl_.GetRenderbufferParameteriv && gl_.GenerateMipmap &&
+            gl_.DrawBuffers && gl_.DrawBuffer && gl_.ReadBuffer && gl_.TexImage2DMultisample && gl_.SampleMaski;
     }
 
     Reply call(const Request& request)
@@ -139,7 +176,6 @@ public:
         if (request.op == Op::Bind) return {bind(context, a[0], a[1]), 0, 0};
         if (!select(context)) return {};
 
-        auto* names = static_cast<GLuint*>(transfer_);
         auto* text = static_cast<char*>(transfer_);
         switch (request.op) {
         case Op::GetString: {
@@ -163,6 +199,13 @@ public:
                            std::bit_cast<float>(a[2]), std::bit_cast<float>(a[3]));
             break;
         case Op::Clear: gl_.Clear(a[0]); break;
+        case Op::ClearDepth: gl_.ClearDepth(std::bit_cast<double>((uint64_t(a[1]) << 32) | a[0])); break;
+        case Op::DepthFunc: gl_.DepthFunc(a[0]); break;
+        case Op::DepthMask: gl_.DepthMask(a[0] != 0); break;
+        case Op::ClearStencil: gl_.ClearStencil(a[0]); break;
+        case Op::StencilFunc: gl_.StencilFunc(a[0], a[1], a[2]); break;
+        case Op::StencilMask: gl_.StencilMask(a[0]); break;
+        case Op::StencilOp: gl_.StencilOp(a[0], a[1], a[2]); break;
         case Op::DrawArrays: gl_.DrawArrays(a[0], a[1], a[2]); break;
         case Op::DrawElementsBaseVertex: {
             GLint buffer = 0;
@@ -189,11 +232,59 @@ public:
         case Op::TexImage2D:
         case Op::TexSubImage2D:
             return upload_texture(request);
+        case Op::TexImage2DMultisample:
+            if (a[3] > kMaxSide || a[4] > kMaxSide) return {};
+            gl_.TexImage2DMultisample(a[0], a[1], a[2], a[3], a[4], a[5] != 0);
+            break;
+        case Op::SampleMaski: gl_.SampleMaski(a[0], a[1]); break;
+        case Op::GenerateMipmap: gl_.GenerateMipmap(a[0]); break;
         case Op::ReadPixels:
-            if ((a[4] != GL_RGBA && a[4] != GL_BGRA) || a[5] != GL_UNSIGNED_BYTE) return {};
-            return read_pixels(request, a[0], a[1], a[2], a[3], a[4]);
-        case Op::Present:
-            return read_pixels(request, 0, 0, context.width, context.height, GL_BGRA);
+            if (!((a[4] == GL_RGBA || a[4] == GL_BGRA) && a[5] == GL_UNSIGNED_BYTE) &&
+                !(a[4] == GL_DEPTH_COMPONENT && a[5] == GL_FLOAT) &&
+                !(a[4] == GL_DEPTH_STENCIL && a[5] == GL_UNSIGNED_INT_24_8)) return {};
+            return read_pixels(request, a[0], a[1], a[2], a[3], a[4], a[5]);
+        case Op::Present: return present(request, context);
+        case Op::GenFramebuffers: return generate_names(request, gl_.GenFramebuffers);
+        case Op::BindFramebuffer: gl_.BindFramebuffer(a[0], a[1]); break;
+        case Op::DeleteFramebuffers: return delete_names(request, gl_.DeleteFramebuffers);
+        case Op::IsFramebuffer: return {1, gl_.IsFramebuffer(a[0]), 0};
+        case Op::CheckFramebufferStatus: return {1, gl_.CheckFramebufferStatus(a[0]), 0};
+        case Op::FramebufferTexture2D: gl_.FramebufferTexture2D(a[0], a[1], a[2], a[3], a[4]); break;
+        case Op::FramebufferRenderbuffer: gl_.FramebufferRenderbuffer(a[0], a[1], a[2], a[3]); break;
+        case Op::GetFramebufferAttachmentParameteriv: {
+            GLint value = 0;
+            gl_.GetFramebufferAttachmentParameteriv(a[0], a[1], a[2], &value);
+            return {1, static_cast<uint32_t>(value), 0};
+        }
+        case Op::BlitFramebuffer: {
+            if (request.input_size != sizeof(BlitMode)) return {};
+            const auto& mode = *static_cast<const BlitMode*>(transfer_);
+            gl_.BlitFramebuffer(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], mode.mask, mode.filter);
+            break;
+        }
+        case Op::GenRenderbuffers: return generate_names(request, gl_.GenRenderbuffers);
+        case Op::BindRenderbuffer: gl_.BindRenderbuffer(a[0], a[1]); break;
+        case Op::DeleteRenderbuffers: return delete_names(request, gl_.DeleteRenderbuffers);
+        case Op::IsRenderbuffer: return {1, gl_.IsRenderbuffer(a[0]), 0};
+        case Op::RenderbufferStorage:
+            if (a[2] > kMaxSide || a[3] > kMaxSide) return {};
+            gl_.RenderbufferStorage(a[0], a[1], a[2], a[3]);
+            break;
+        case Op::RenderbufferStorageMultisample:
+            if (a[3] > kMaxSide || a[4] > kMaxSide) return {};
+            gl_.RenderbufferStorageMultisample(a[0], a[1], a[2], a[3], a[4]);
+            break;
+        case Op::GetRenderbufferParameteriv: {
+            GLint value = 0;
+            gl_.GetRenderbufferParameteriv(a[0], a[1], &value);
+            return {1, static_cast<uint32_t>(value), 0};
+        }
+        case Op::DrawBuffers:
+            if (a[0] > request.input_size / sizeof(GLenum)) return {};
+            gl_.DrawBuffers(a[0], static_cast<const GLenum*>(transfer_));
+            break;
+        case Op::DrawBuffer: gl_.DrawBuffer(a[0]); break;
+        case Op::ReadBuffer: gl_.ReadBuffer(a[0]); break;
         case Op::CreateShader: return {1, gl_.CreateShader(a[0]), 0};
         case Op::ShaderSource: {
             const GLint size = request.input_size;
@@ -230,24 +321,13 @@ public:
         case Op::UseProgram: gl_.UseProgram(a[0]); break;
         case Op::IsProgram: return {1, gl_.IsProgram(a[0]), 0};
         case Op::DeleteProgram: gl_.DeleteProgram(a[0]); break;
-        case Op::GenVertexArrays:
-        case Op::GenBuffers:
-        case Op::GenTextures:
-            if (a[0] > request.output_capacity / sizeof(GLuint)) return {};
-            std::memset(names, 0, a[0] * sizeof(GLuint));
-            if (request.op == Op::GenVertexArrays) gl_.GenVertexArrays(a[0], names);
-            else if (request.op == Op::GenBuffers) gl_.GenBuffers(a[0], names);
-            else gl_.GenTextures(a[0], names);
-            return {1, 0, static_cast<uint32_t>(a[0] * sizeof(GLuint))};
+        case Op::GenVertexArrays: return generate_names(request, gl_.GenVertexArrays);
+        case Op::GenBuffers: return generate_names(request, gl_.GenBuffers);
+        case Op::GenTextures: return generate_names(request, gl_.GenTextures);
         case Op::BindVertexArray: gl_.BindVertexArray(a[0]); break;
-        case Op::DeleteVertexArrays:
-        case Op::DeleteBuffers:
-        case Op::DeleteTextures:
-            if (a[0] > request.input_size / sizeof(GLuint)) return {};
-            if (request.op == Op::DeleteVertexArrays) gl_.DeleteVertexArrays(a[0], names);
-            else if (request.op == Op::DeleteBuffers) gl_.DeleteBuffers(a[0], names);
-            else gl_.DeleteTextures(a[0], names);
-            break;
+        case Op::DeleteVertexArrays: return delete_names(request, gl_.DeleteVertexArrays);
+        case Op::DeleteBuffers: return delete_names(request, gl_.DeleteBuffers);
+        case Op::DeleteTextures: return delete_names(request, gl_.DeleteTextures);
         case Op::BindBuffer:
             if (a[0] != GL_ARRAY_BUFFER && a[0] != GL_ELEMENT_ARRAY_BUFFER &&
                 !(a[0] == GL_PIXEL_UNPACK_BUFFER && !a[1])) return {};
@@ -292,6 +372,24 @@ public:
     }
 
 private:
+    Reply generate_names(const Request& request, PFNGLGENBUFFERSPROC generate)
+    {
+        const auto count = request.args[0];
+        if (count > request.output_capacity / sizeof(GLuint)) return {};
+        const uint32_t bytes = count * sizeof(GLuint);
+        std::memset(transfer_, 0, bytes);
+        generate(count, static_cast<GLuint*>(transfer_));
+        return {1, 0, bytes};
+    }
+
+    Reply delete_names(const Request& request, PFNGLDELETEBUFFERSPROC erase)
+    {
+        const auto count = request.args[0];
+        if (count > request.input_size / sizeof(GLuint)) return {};
+        erase(count, static_cast<const GLuint*>(transfer_));
+        return {1, 0, 0};
+    }
+
     Reply get_integers(const Request& request, GLenum name)
     {
         // GL query destinations have different lengths. Only forward queries
@@ -310,6 +408,7 @@ private:
         case GL_ACTIVE_TEXTURE:
         case GL_CURRENT_PROGRAM:
         case GL_TEXTURE_BINDING_2D:
+        case GL_TEXTURE_BINDING_2D_MULTISAMPLE:
         case GL_UNPACK_ALIGNMENT:
         case GL_UNPACK_ROW_LENGTH:
         case GL_PIXEL_UNPACK_BUFFER_BINDING:
@@ -322,16 +421,42 @@ private:
         case GL_BLEND_DST_ALPHA:
         case GL_BLEND_EQUATION_RGB:
         case GL_BLEND_EQUATION_ALPHA:
+        case GL_DRAW_FRAMEBUFFER_BINDING:
+        case GL_READ_FRAMEBUFFER_BINDING:
+        case GL_RENDERBUFFER_BINDING:
+        case GL_READ_BUFFER:
+        case GL_DRAW_BUFFER:
+        case GL_DEPTH_FUNC:
+        case GL_DEPTH_WRITEMASK:
+        case GL_STENCIL_FUNC:
+        case GL_STENCIL_REF:
+        case GL_STENCIL_VALUE_MASK:
+        case GL_STENCIL_WRITEMASK:
+        case GL_STENCIL_FAIL:
+        case GL_STENCIL_PASS_DEPTH_FAIL:
+        case GL_STENCIL_PASS_DEPTH_PASS:
+        case GL_MAX_RENDERBUFFER_SIZE:
+        case GL_MAX_COLOR_ATTACHMENTS:
+        case GL_MAX_DRAW_BUFFERS:
+        case GL_MAX_SAMPLES:
+        case GL_MAX_COLOR_TEXTURE_SAMPLES:
+        case GL_MAX_DEPTH_TEXTURE_SAMPLES:
+        case GL_MAX_INTEGER_SAMPLES:
+        case GL_MAX_SAMPLE_MASK_WORDS:
+        case GL_SAMPLE_BUFFERS:
+        case GL_SAMPLES:
         case GL_MAX_VERTEX_ATTRIBS:
         case GL_MAX_TEXTURE_SIZE:
         case GL_MAX_TEXTURE_IMAGE_UNITS:
         case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: break;
-        default: return {};
+        default:
+            if (name < GL_DRAW_BUFFER0 || name > GL_DRAW_BUFFER15) return {};
+            break;
         }
         const uint32_t bytes = count * sizeof(GLint);
         if (bytes > request.output_capacity) return {};
         std::memset(values, 0, bytes);
-        if (name == GL_MAX_TEXTURE_SIZE) {
+        if (name == GL_MAX_TEXTURE_SIZE || name == GL_MAX_RENDERBUFFER_SIZE) {
             gl_.GetIntegerv(name, values);
             if (*values > kMaxSide) *values = kMaxSide;
         } else if (name != GL_NUM_EXTENSIONS) {
@@ -345,7 +470,12 @@ private:
         const auto& a = request.args;
         const bool replace = request.op == Op::TexImage2D;
         const auto width = a[replace ? 3 : 4], height = a[replace ? 4 : 5];
-        if (a[0] != GL_TEXTURE_2D || a[7] != GL_UNSIGNED_BYTE || width > kMaxSide || height > kMaxSide) return {};
+        if (a[0] != GL_TEXTURE_2D || width > kMaxSide || height > kMaxSide) return {};
+        if (replace && !request.input_size) {
+            gl_.TexImage2D(a[0], a[1], a[2], width, height, a[5], a[6], a[7], nullptr);
+            return {1, 0, 0};
+        }
+        if (a[7] != GL_UNSIGNED_BYTE) return {};
         uint32_t channels;
         switch (a[6]) {
         case GL_RED: channels = 1; break;
@@ -361,10 +491,10 @@ private:
         gl_.GetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
         uint32_t bytes = 0;
         if (!pixel_span(width, height, channels, row_length, alignment, bytes)) return {};
-        if (request.input_size != bytes && (!replace || request.input_size != 0)) return {};
+        if (request.input_size != bytes) return {};
         if (replace) {
             gl_.TexImage2D(a[0], a[1], a[2], width, height, a[5], a[6], a[7],
-                           request.input_size ? transfer_ : nullptr);
+                           transfer_);
         } else {
             gl_.TexSubImage2D(a[0], a[1], a[2], a[3], width, height, a[6], a[7], transfer_);
         }
@@ -409,6 +539,7 @@ private:
             return false;
         }
         const auto previous = context.pbuffer;
+        if (previous == EGL_NO_SURFACE) gl_.GetIntegerv(GL_READ_BUFFER, &context.default_read_buffer);
         context.pbuffer = next;
         context.width = width;
         context.height = height;
@@ -436,14 +567,28 @@ private:
         egl_.destroy_context(display_, context.egl);
     }
 
-    Reply read_pixels(const Request& request, GLint x, GLint y, uint32_t width, uint32_t height, GLenum format)
+    Reply read_pixels(const Request& request, GLint x, GLint y, uint32_t width, uint32_t height, GLenum format, GLenum type)
     {
         if (width > kMaxSide || height > kMaxSide) return {};
         const uint32_t size = width * height * 4;
         if (size > request.output_capacity) return {};
         std::memset(transfer_, 0, size);
-        gl_.ReadPixels(x, y, width, height, format, GL_UNSIGNED_BYTE, transfer_);
+        gl_.ReadPixels(x, y, width, height, format, type, transfer_);
         return {1, 0, size};
+    }
+
+    Reply present(const Request& request, const Context& context)
+    {
+        GLint read_framebuffer = 0;
+        gl_.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_framebuffer);
+        if (read_framebuffer) gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        GLint read_buffer = GL_NONE;
+        gl_.GetIntegerv(GL_READ_BUFFER, &read_buffer);
+        if (read_buffer != context.default_read_buffer) gl_.ReadBuffer(context.default_read_buffer);
+        const auto reply = read_pixels(request, 0, 0, context.width, context.height, GL_BGRA, GL_UNSIGNED_BYTE);
+        if (read_buffer != context.default_read_buffer) gl_.ReadBuffer(read_buffer);
+        if (read_framebuffer) gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, read_framebuffer);
+        return reply;
     }
 
     const Egl& egl_;
