@@ -22,12 +22,13 @@ scripts/build.sh debug
 | 独立 ARM64 NT 运行时 | `out/native/pocketnt` |
 | 独立 ARM64 Windows 镜像提取器 | `out/native/pntsetup` |
 | PocketNT 的 ARM64 Windows 桌面程序 | `out/guest/pntshell.exe` |
+| PocketNT 的 ARM64 Direct3D 用户态驱动 | `out/guest/pntd3d.dll` |
 
-首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的开源 `pntshell.exe`。Hvigor 的打包时间会改变 HAP 文件的字节内容。
+首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的开源 `pntshell.exe`、`pntd3d.dll`。Hvigor 的打包时间会改变 HAP 文件的字节内容。
 
 ## 使用 WineHua 调试签名构建 Release HAP
 
-`scripts/build-winehua-test.sh 1000023` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+`scripts/build-winehua-test.sh 1000024` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
 
 ## 功能入口
 
@@ -37,8 +38,9 @@ scripts/build.sh debug
 2. 镜像提取完成后点击「打开 Windows」。应用会启动 PocketNT 桌面，可切换全屏。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。「中文输入」使用鸿蒙输入法，提交后的文字发送给 Windows 当前获得焦点的控件。程序入口接受系统程序名、绝对路径和一个可选参数。
 3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
 4. 「文件」面板将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
+5. 在启动 Windows 前，可打开「图形」并开启「Direct3D 硬件加速（实验）」。应用会在启动会话时将随包驱动装入活动镜像。关掉开关后重新打开 Windows 即可回到兼容渲染。
 
-暂以原生 ARM64 Win32 桌面程序为范围。宿主 GPU 加速需要按照下文开启实验图形通道。x86/x64、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。
+暂以原生 ARM64 Win32 桌面程序为范围。x86/x64、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。
 
 ## 发布验收
 
@@ -46,7 +48,7 @@ scripts/build.sh debug
 
 当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源。SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节。桌面沿用 PocketNT 的服务配置，大部分服务按需启动，部分服务共用 `svchost.exe`。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
 
-「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
+「图形」面板中的「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用 Hondows 自己的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
 
@@ -95,23 +97,20 @@ zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Proc
 
 ### 实验图形通道
 
-从固定版本的 PocketNT 源码构建原生 ARM64 用户态驱动和通道测试。
+从固定版本的 PocketNT 源码构建图形通道测试。
 
 ```bash
-scripts/prepare-pocketnt.sh
-mkdir -p out/guest
-zig c++ -target aarch64-windows-gnu -O2 -s -fno-exceptions -fno-rtti -Wno-pragma-pack \
-  -shared -o out/guest/pntd3d.dll out/pocketnt-source/driver/umd/*.cpp -luser32 -lntdll
+scripts/build-shell.sh
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 \
   -I out/pocketnt-source/driver/umd -I out/pocketnt-source/driver/gpu \
   tests/graphics-transport.cpp out/pocketnt-source/driver/umd/client.cpp \
   -o out/guest/Hondows-Graphics-Transport.exe -lntdll
 ```
 
-将驱动放入活动镜像的 `Windows/System32`，将测试程序放入 D 盘。在应用的 `files/hondows/` 写入内容为 `1` 的 `gpu.experimental` 后重启 Windows 会话。运行 `D:\Hondows-Graphics-Transport.exe`，预期日志报告三轮 Vulkan 拷贝、256 个像素以及设备支持时的时间戳查询通过校验，进程退出码为 0。写入 `0` 后重启会话可关闭实验通道。
+将测试程序放入 D 盘。开启「Direct3D 硬件加速（实验）」并打开 Windows，再运行 `D:\Hondows-Graphics-Transport.exe`。预期日志报告三轮 Vulkan 拷贝、256 个像素以及设备支持时的时间戳查询通过校验，进程退出码为 0。
 
 鸿蒙渲染器当前只向 Direct3D 报告单采样支持。重新开启 MSAA 前，需要查询每种 Vulkan 图像格式的采样数，并对同一 DXGI 格式族报告一致的能力与质量级别。 [Direct3D 格式能力](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d10ddi_checkformatsupport) [Direct3D 多重采样质量查询](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d10ddi_checkmultisamplequalitylevels)
 
-渲染器根据驱动报告的队列和设备能力选择路径。写入 `2` 可在支持的设备上强制验证 Vulkan 1.2 路径，并关闭宿主查询重置、几何着色器、双源混合、逻辑操作和空描述符。SLG-W10 的 Maleoon 920 已通过这个档位的拷贝、绘制和时间戳测试，以及 Direct3D 11 硬件绘制和像素读回。Maleoon 916 需要在实际设备上验证原生子进程、外部内存、客体像素读回与上屏。 [鸿蒙原生子进程接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/capi-native-child-process-h)
+渲染器根据驱动报告的队列和设备能力选择路径。调试时，在应用的 `files/hondows/gpu.experimental` 写入 `2` 可在支持的设备上强制验证 Vulkan 1.2 路径，并关闭宿主查询重置、几何着色器、双源混合、逻辑操作和空描述符。SLG-W10 的 Maleoon 920 已通过这个档位的拷贝、绘制和时间戳测试，以及 Direct3D 11 硬件绘制和像素读回。Maleoon 916 需要在实际设备上验证原生子进程、外部内存、客体像素读回与上屏。 [鸿蒙原生子进程接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/capi-native-child-process-h)
 
 项目使用 [GPL-3.0](LICENSE)。

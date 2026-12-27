@@ -8,6 +8,7 @@ import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplica
   sharedName, sharedUri, supportsSharedFolder } from './DesktopFiles';
 
 const DESKTOP_FOCUS: string = 'windows-desktop';
+const GRAPHICS_SETTINGS: string = '/gpu.experimental';
 
 class DesktopSurface extends XComponentController {
   onSurfaceCreated(id: string): void {
@@ -35,6 +36,8 @@ struct Index {
   @State private fullscreen: boolean = false;
   @State private showKeyboard: boolean = false;
   @State private showFiles: boolean = false;
+  @State private showGraphics: boolean = false;
+  @State private hardwareGraphics: boolean = false;
   @State private files: string[] = [];
   @State private selection: string = '';
   @State private shareUri: string = '';
@@ -72,6 +75,7 @@ struct Index {
       }
       this.importRoot = nt.root(this.home);
       this.ready = this.hasWindows();
+      this.hardwareGraphics = this.graphicsEnabled();
       this.exchange = this.home + '/exchange';
       if (!this.exists(this.exchange)) {
         fs.mkdirSync(this.exchange, true);
@@ -225,23 +229,69 @@ struct Index {
     }
   }
 
-  private async start(): Promise<void> {
-    this.busy = true;
+  private graphicsEnabled(): boolean {
     try {
-      const shell = nt.root(this.home) + '/Windows/System32/pntshell.exe';
-      const bytes = await this.context().resourceManager.getRawFileContent('pntshell.exe');
-      const temporary = shell + '.new';
+      const setting = fs.readTextSync(this.home + GRAPHICS_SETTINGS, { length: 1 });
+      return setting === '1' || setting === '2';
+    } catch (error) {
+      return false;
+    }
+  }
+
+  private async replaceFile(path: string, content: ArrayBuffer | string): Promise<void> {
+    const temporary = path + '.new';
+    try {
       const file = await fs.open(temporary, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        const content = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-        if (await fs.write(file.fd, content) !== bytes.byteLength) {
-          this.status = 'Windows 桌面组件写入不完整';
-          return;
+        const length = typeof content === 'string' ? content.length : content.byteLength;
+        if (await fs.write(file.fd, content) !== length) {
+          throw new Error('Incomplete file write');
         }
       } finally {
         await fs.close(file);
       }
-      await fs.rename(temporary, shell);
+      await fs.rename(temporary, path);
+    } finally {
+      await fs.unlink(temporary).catch(() => {});
+    }
+  }
+
+  private async setHardwareGraphics(enabled: boolean): Promise<void> {
+    if (this.busy || this.mode !== 0 || this.hardwareGraphics === enabled) {
+      return;
+    }
+    this.busy = true;
+    const previous = this.hardwareGraphics;
+    this.hardwareGraphics = enabled;
+    try {
+      await this.replaceFile(this.home + GRAPHICS_SETTINGS, enabled ? '1\n' : '0\n');
+      this.status = enabled ? '下次启动 Windows 时启用 Direct3D 硬件加速' : '下次启动 Windows 时使用兼容渲染';
+    } catch (error) {
+      this.hardwareGraphics = previous;
+      this.status = '无法保存图形设置';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async installGuestComponent(system32: string, filename: string): Promise<void> {
+    const bytes = await this.context().resourceManager.getRawFileContent(filename);
+    await this.replaceFile(system32 + '/' + filename, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  }
+
+  private async start(): Promise<void> {
+    this.busy = true;
+    try {
+      const system32 = nt.root(this.home) + '/Windows/System32';
+      await this.installGuestComponent(system32, 'pntshell.exe');
+      if (this.graphicsEnabled()) {
+        try {
+          await this.installGuestComponent(system32, 'pntd3d.dll');
+        } catch (error) {
+          this.status = '无法准备 Direct3D 驱动，可在图形设置中关闭硬件加速后重试';
+          return;
+        }
+      }
       const downloaded = await this.downloadFolder;
       const shared = await authorizedFolder(this.shareUri).catch(() => '');
       const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared);
@@ -249,6 +299,7 @@ struct Index {
       if (!error) {
         this.lastLog = '/session.log';
         this.details = '';
+        this.showGraphics = false;
         this.mode = 1;
         this.autoDesktop = true;
       }
@@ -470,6 +521,19 @@ struct Index {
   }
 
   @Builder
+  private GraphicsPanel() {
+    Row({ space: 12 }) {
+      Text('Direct3D 硬件加速（实验）').fontColor('#D8F2EC');
+      Toggle({ type: ToggleType.Switch, isOn: this.hardwareGraphics })
+        .accessibilityText('Direct3D 硬件加速')
+        .enabled(!this.busy)
+        .onChange((enabled: boolean) => void this.setHardwareGraphics(enabled));
+      Blank();
+      Button('检测图形').enabled(!this.busy).onClick(() => void this.detectGraphics());
+    }.width('100%').padding(8).backgroundColor('#19242E').borderRadius(12);
+  }
+
+  @Builder
   private FilesPanel() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
@@ -514,12 +578,19 @@ struct Index {
           Text('Hondows').fontSize(24).fontWeight(FontWeight.Bold).fontColor('#D8F2EC');
           Blank();
           if (this.mode === 0) {
-            Button('检测图形').enabled(!this.busy).onClick(() => void this.detectGraphics());
+            Button(this.showGraphics ? '收起图形' : '图形').enabled(!this.busy).onClick(() => {
+              this.showGraphics = !this.showGraphics;
+              this.hardwareGraphics = this.graphicsEnabled();
+              if (this.showGraphics) {
+                this.showFiles = false;
+              }
+            });
           }
           if (this.ready) {
             Button(this.showFiles ? '收起文件' : '文件').enabled(this.mode !== 3 && !this.busy).onClick(() => {
               this.showFiles = !this.showFiles;
               if (this.showFiles) {
+                this.showGraphics = false;
                 void this.refreshFiles();
               }
             });
@@ -577,6 +648,9 @@ struct Index {
           }.width('100%');
         }
 
+        if (this.showGraphics && this.mode === 0) {
+          this.GraphicsPanel();
+        }
         if (this.showFiles) {
           this.FilesPanel();
         }

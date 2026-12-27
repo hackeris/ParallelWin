@@ -22,11 +22,15 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         verify_arm64(hap.read(path), 3, path)
     if not any(path.endswith("modules.abc") for path in hap.namelist()):
         raise SystemExit("HAP is missing compiled ArkTS code")
-    shell = "resources/rawfile/pntshell.exe"
-    if hap.read(shell) != (project / "out/guest/pntshell.exe").read_bytes():
-        raise SystemExit("HAP contains an unexpected Windows shell executable")
+    guest_components = {
+        f"resources/rawfile/{name}": project / "out/guest" / name
+        for name in ("pntshell.exe", "pntd3d.dll")
+    }
+    for path, component in guest_components.items():
+        if hap.read(path) != component.read_bytes():
+            raise SystemExit(f"HAP contains an unexpected guest component: {path}")
     for path in hap.namelist():
-        if path != shell and path.lower().endswith((".wim", ".esd", ".iso", ".dll", ".exe")):
+        if path not in guest_components and path.lower().endswith((".wim", ".esd", ".iso", ".dll", ".exe")):
             raise SystemExit(f"unexpected guest payload: {path}")
 
 for tool in ("pocketnt", "pntsetup"):

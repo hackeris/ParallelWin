@@ -13,7 +13,7 @@ else
     compiler=(python3 -m ziglang)
 fi
 if [[ $("${compiler[@]}" version) != "$zig_version" ]]; then
-    echo "构建 PocketNT 的 Windows 桌面需要 Zig $zig_version。" >&2
+    echo "构建 PocketNT 的 Windows 组件需要 Zig $zig_version。" >&2
     exit 2
 fi
 mkdir -p out/guest
@@ -21,3 +21,5 @@ mkdir -p out/guest
     -fno-exceptions -fno-rtti -municode -Wl,--subsystem,windows -DUNICODE -D_UNICODE \
     -Wno-pragma-pack -o out/guest/pntshell.exe out/pocketnt-source/shell/*.cpp \
     -luser32 -lgdi32 -lshell32 -lole32 -luuid -ladvapi32 -lwindowscodecs -lversion -lcomctl32 -lshlwapi -lsecur32 -lnetapi32
+"${compiler[@]}" c++ -target aarch64-windows-gnu -O2 -s -fno-exceptions -fno-rtti -Wno-pragma-pack \
+    -shared -o out/guest/pntd3d.dll out/pocketnt-source/driver/umd/*.cpp -luser32 -lntdll
