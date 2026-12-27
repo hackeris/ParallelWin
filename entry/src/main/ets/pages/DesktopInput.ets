@@ -38,6 +38,12 @@ export function windowsKey(code: number): number {
   return virtualKeys.get(code) ?? 0;
 }
 
+export function windowsPasteShortcut(key: number, heldKeys: Set<number>): boolean {
+  return key === 0x56 && (heldKeys.has(0xA2) || heldKeys.has(0xA3)) &&
+    !heldKeys.has(0xA0) && !heldKeys.has(0xA1) && !heldKeys.has(0xA4) && !heldKeys.has(0xA5) &&
+    !heldKeys.has(0x5B) && !heldKeys.has(0x5C);
+}
+
 export function mouseButton(button: MouseButton): number {
   switch (button) {
     case MouseButton.Left: return 1;

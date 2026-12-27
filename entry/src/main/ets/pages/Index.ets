@@ -5,15 +5,21 @@ import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import nt from 'libhondows.so';
 import { DesktopClipboard, loadClipboardSync, saveClipboardSync } from './DesktopClipboard';
 import { DesktopIme } from './DesktopIme';
-import { mouseButton, windowsKey } from './DesktopInput';
+import { mouseButton, windowsKey, windowsPasteShortcut } from './DesktopInput';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplicationFiles, importFile, setSharedFolder,
   sharedName, sharedUri, supportsSharedFolder } from './DesktopFiles';
 
 const DESKTOP_FOCUS: string = 'windows-desktop';
 const GRAPHICS_SETTINGS: string = '/gpu.experimental';
+const TOOL_SIZE: number = 36;
+const TOOL_MARGIN: number = 8;
+const TOOL_BACKGROUND: string = '#CC20242B';
+const PANEL_BACKGROUND: string = '#EE20242B';
+const TOOL_TEXT: string = '#F5F7FA';
+const TOOL_SELECTED: string = '#A9CAFF';
 
 enum DesktopPanel {
-  Closed, Menu, Keyboard, Clipboard, Programs, Files, Log
+  Closed, Menu, Keyboard, Clipboard, Programs, Files
 }
 
 class DesktopSurface extends XComponentController {
@@ -34,7 +40,7 @@ struct Index {
   @State private busy: boolean = false;
   @State private showImagePicker: boolean = false;
   @State private windowsEdition: string = '';
-  @State private program: string = 'winver.exe';
+  @State private program: string = '';
   @State private programArgument: string = '';
   @State private input: string = '';
   @State private status: string = '请选择 Windows 11 ARM64 安装镜像';
@@ -54,8 +60,13 @@ struct Index {
   @State private selection: string = '';
   @State private shareUri: string = '';
   @State private publicDownload: boolean = false;
-  private drawWidth: number = 1;
-  private drawHeight: number = 1;
+  @State private drawWidth: number = 1;
+  @State private drawHeight: number = 1;
+  @State private toolOffsetX: number = 0;
+  @State private toolOffsetY: number = 0;
+  @State private toolsHeight: number = TOOL_SIZE;
+  private dragToolX: number = 0;
+  private dragToolY: number = 0;
   private resizeTimer: number = -1;
   private restoreWindow: boolean = false;
   private home: string = '';
@@ -72,6 +83,7 @@ struct Index {
   private cursorY: number = 0;
   private finger: number = -1;
   private heldKeys: Set<number> = new Set<number>();
+  private clipboardShortcutHeld: boolean = false;
   private windowChange: Promise<void> = Promise.resolve();
   private autoDesktop: boolean = false;
   private scrollX: number = 0;
@@ -82,12 +94,7 @@ struct Index {
   private pageVisible: boolean = true;
   private clipboardPanel: number = 0;
   private clipboard: DesktopClipboard = new DesktopClipboard((allowed: boolean) => this.clipboardReadAllowed = allowed,
-    (available: boolean) => {
-      if (available && !this.clipboardPasteAvailable && this.desktopPanel === DesktopPanel.Closed) {
-        this.clipboardStatus = '';
-      }
-      this.clipboardPasteAvailable = available;
-    });
+    (available: boolean) => this.clipboardPasteAvailable = available);
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -410,6 +417,9 @@ struct Index {
     this.fullscreen = fullscreen;
     this.showFiles = false;
     this.desktopPanel = DesktopPanel.Closed;
+    this.toolOffsetX = 0;
+    this.toolOffsetY = 0;
+    this.toolsHeight = TOOL_SIZE;
     this.getUIContext().setKeyboardAvoidMode(fullscreen ? KeyboardAvoidMode.NONE : KeyboardAvoidMode.OFFSET);
     const context = this.context();
     this.windowChange = this.windowChange.then(async () => {
@@ -451,20 +461,50 @@ struct Index {
       return;
     }
     this.releaseInput();
+    if (panel === DesktopPanel.Files || panel === DesktopPanel.Programs) this.status = '';
     if (panel === DesktopPanel.Files) {
       void this.refreshFiles();
-    } else if (panel === DesktopPanel.Log) {
-      void this.loadLog();
     } else if (panel === DesktopPanel.Clipboard) {
       this.clipboardPanel++;
       this.clipboardStatus = '';
     }
   }
 
-  private clipboardActive(panel: number, quick: boolean): boolean {
+  private clampToolPosition(position: number, viewport: number, size: number): number {
+    return Math.min(Math.max(TOOL_MARGIN, position), Math.max(TOOL_MARGIN, viewport - size - TOOL_MARGIN));
+  }
+
+  private toolX(): number {
+    return this.clampToolPosition((this.drawWidth - TOOL_SIZE) / 2 + this.toolOffsetX, this.drawWidth, TOOL_SIZE);
+  }
+
+  private toolY(): number {
+    return this.clampToolPosition(TOOL_MARGIN + this.toolOffsetY, this.drawHeight, TOOL_SIZE);
+  }
+
+  private toolbarWidth(): number {
+    const width = this.desktopPanel === DesktopPanel.Menu ? 342 : 560;
+    return Math.max(1, Math.min(width, this.drawWidth - TOOL_MARGIN * 2));
+  }
+
+  private toolbarY(): number {
+    const below = this.toolY() + TOOL_SIZE + TOOL_MARGIN;
+    const above = this.toolY() - this.toolsHeight - TOOL_MARGIN;
+    const y = below + this.toolsHeight <= this.drawHeight - TOOL_MARGIN || above < TOOL_MARGIN ? below : above;
+    return this.clampToolPosition(y, this.drawHeight, this.toolsHeight);
+  }
+
+  private dragTool(event: GestureEvent): void {
+    const x = this.clampToolPosition(this.dragToolX + event.offsetX, this.drawWidth, TOOL_SIZE);
+    const y = this.clampToolPosition(this.dragToolY + event.offsetY, this.drawHeight, TOOL_SIZE);
+    this.toolOffsetX = x - (this.drawWidth - TOOL_SIZE) / 2;
+    this.toolOffsetY = y - TOOL_MARGIN;
+  }
+
+  private clipboardActive(panel: number): boolean {
     return this.pageVisible && this.fullscreen && this.mode === 2 &&
       AppStorage.get<boolean>('hondowsForeground') === true && this.clipboardPanel === panel &&
-      this.desktopPanel === (quick ? DesktopPanel.Closed : DesktopPanel.Clipboard);
+      this.desktopPanel === DesktopPanel.Clipboard;
   }
 
   private async changeClipboardSync(enabled: boolean): Promise<void> {
@@ -478,9 +518,9 @@ struct Index {
     }
   }
 
-  private async transferClipboard(paste: boolean, quick: boolean = false): Promise<void> {
+  private async transferClipboard(paste: boolean): Promise<void> {
     const panel = this.clipboardPanel;
-    if (this.clipboardBusy || !this.clipboardActive(panel, quick)) return;
+    if (this.clipboardBusy || !this.clipboardActive(panel)) return;
     this.clipboardBusy = true;
     this.clipboardStatus = '';
     try {
@@ -489,19 +529,19 @@ struct Index {
       let reply: string;
       if (paste) {
         const data = await board.getData();
-        if (!this.clipboardActive(panel, quick)) return;
+        if (!this.clipboardActive(panel)) return;
         const text = data.getPrimaryText();
         reply = text ? await nt.requestClipboard(text) : 'no-text';
       } else {
         reply = await nt.requestClipboard();
       }
-      if (!this.clipboardActive(panel, quick)) return;
+      if (!this.clipboardActive(panel)) return;
       if (reply.startsWith('pasted ')) {
         this.clipboard.pasted(Number(reply.substring(7)), host);
         this.selectDesktopPanel(DesktopPanel.Closed);
       } else if (reply.startsWith('text ') && reply.length > 5) {
         await this.clipboard.writeWindowsText(reply.substring(5));
-        if (this.clipboardActive(panel, quick)) this.clipboardStatus = '已复制到鸿蒙';
+        if (this.clipboardActive(panel)) this.clipboardStatus = '已复制到鸿蒙';
       } else if (reply === 'busy') {
         this.clipboardStatus = 'Windows 剪贴板正在使用，请重试';
       } else if (reply === 'no-target') {
@@ -514,7 +554,7 @@ struct Index {
         this.clipboardStatus = '无法连接 Windows 剪贴板，请重试';
       }
     } catch (error) {
-      if (this.clipboardActive(panel, quick)) this.clipboardStatus = '无法访问鸿蒙剪贴板';
+      if (this.clipboardActive(panel)) this.clipboardStatus = '无法访问鸿蒙剪贴板';
     } finally {
       this.clipboardBusy = false;
     }
@@ -540,6 +580,7 @@ struct Index {
       nt.key(key, false);
     }
     this.heldKeys.clear();
+    this.clipboardShortcutHeld = false;
     if (this.buttons) {
       nt.pointer(this.cursorX, this.cursorY, 0);
     }
@@ -615,10 +656,20 @@ struct Index {
       return false;
     }
     const down = event.type === KeyType.Down;
+    if (this.clipboardShortcutHeld && key === 0x56) {
+      this.clipboardShortcutHeld = down;
+      return true;
+    }
+    if (down && this.clipboardSync && this.clipboardPasteAvailable && !this.clipboardReadAllowed &&
+      this.fullscreen && this.desktopPanel === DesktopPanel.Closed && windowsPasteShortcut(key, this.heldKeys)) {
+      this.selectDesktopPanel(DesktopPanel.Clipboard);
+      this.clipboardShortcutHeld = true;
+      return true;
+    }
     if (down) {
       this.heldKeys.add(key);
-    } else {
-      this.heldKeys.delete(key);
+    } else if (!this.heldKeys.delete(key)) {
+      return true;
     }
     nt.key(key, down);
     return true;
@@ -710,9 +761,17 @@ struct Index {
         .accessibilityText('Direct3D 硬件加速')
         .enabled(!this.busy)
         .onChange((enabled: boolean) => void this.setHardwareGraphics(enabled));
-      Blank();
-      Button('检测图形').enabled(!this.busy).onClick(() => void this.detectGraphics());
     }.width('100%').padding(8).backgroundColor('#19242E').borderRadius(12);
+  }
+
+  @Builder
+  private DiagnosticsMenu() {
+    Menu() {
+      MenuItem({ content: this.details ? '关闭日志' : '查看日志' }).onClick(() => void this.readLog());
+      if (this.mode === 0) {
+        MenuItem({ content: '检测图形' }).onClick(() => void this.detectGraphics());
+      }
+    }
   }
 
   @Builder
@@ -776,12 +835,12 @@ struct Index {
   }
 
   @Builder
-  private SystemPasteButton(quick: boolean) {
+  private SystemPasteButton() {
     PasteButton()
-      .id(quick ? 'desktop-system-paste' : 'clipboard-system-paste')
+      .id('clipboard-system-paste')
       .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
         if (result === PasteButtonOnClickResult.SUCCESS) {
-          void this.transferClipboard(true, quick);
+          void this.transferClipboard(true);
         } else {
           this.clipboardStatus = '未获得鸿蒙剪贴板访问权限';
         }
@@ -795,12 +854,12 @@ struct Index {
         Text('自动同步纯文本').fontColor('#D8F2EC');
         Toggle({ type: ToggleType.Switch, isOn: this.clipboardSync }).id('clipboard-sync')
           .accessibilityText('自动同步纯文本').onChange((enabled: boolean) => void this.changeClipboardSync(enabled));
-        if (this.clipboardSync && !this.clipboardReadAllowed) {
+        if (this.clipboardPasteAvailable && !this.clipboardReadAllowed) {
           Text('点「粘贴」授权本次使用').fontColor('#A8C2D0').layoutWeight(1);
         }
       }.width('100%');
       Row({ space: 8 }) {
-        this.SystemPasteButton(false);
+        this.SystemPasteButton();
         Button('复制到鸿蒙').enabled(!this.clipboardBusy).onClick(() => void this.transferClipboard(false));
         if (this.clipboardStatus) {
           Text(this.clipboardStatus).fontColor('#A8C2D0').layoutWeight(1);
@@ -833,83 +892,83 @@ struct Index {
         } else {
           Button('导入应用').enabled(!this.busy).onClick(() => void this.importExecutable());
         }
-        Button('运行').enabled(this.mode === 2 && !this.busy).onClick(() => this.launch());
-        if (this.mode === 2) {
-          Button('重新打开桌面').enabled(!this.busy).onClick(() => {
-            if (nt.launch('pntshell.exe')) {
-              this.selectDesktopPanel(DesktopPanel.Closed);
-            } else {
-              this.status = '桌面启动请求未发送';
-            }
-          });
-        }
+        Button('运行').enabled(this.mode === 2 && this.program.trim() !== '' && !this.busy).onClick(() => this.launch());
       }.width('100%').justifyContent(FlexAlign.End);
     }.width('100%');
   }
 
   @Builder
-  private DesktopTools() {
-    if (this.desktopPanel === DesktopPanel.Closed) {
-      Row({ space: 8 }) {
-        if (this.clipboardPasteAvailable && !this.clipboardReadAllowed) {
-          if (this.clipboardStatus) {
-            Text(this.clipboardStatus).fontColor('#D8F2EC').backgroundColor('#19242E').padding(8).borderRadius(8);
-          }
-          this.SystemPasteButton(true);
-        }
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(18).fontColor(['#D8F2EC']);
-        }
-          .width(44).height(44)
-          .id('desktop-tools')
-          .backgroundColor('#B31A2935')
-          .accessibilityGroup(true)
-          .accessibilityText('桌面工具')
-          .accessibilityDescription('桌面工具')
-          .onClick(() => this.selectDesktopPanel(DesktopPanel.Menu));
-      }.padding({ right: 8 }).position({ x: '100%', y: '20%' }).markAnchor({ x: '100%', y: '50%' });
-    } else {
-      Column({ space: 8 }) {
-        if (this.desktopPanel === DesktopPanel.Menu) {
-          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End }) {
-            Button('中文输入').margin(4).enabled(this.mode === 2)
-              .onClick(() => this.selectDesktopPanel(DesktopPanel.Keyboard));
-            Button('剪贴板').margin(4).enabled(this.mode === 2)
-              .onClick(() => this.selectDesktopPanel(DesktopPanel.Clipboard));
-            Button('应用').margin(4).enabled(this.mode === 2)
-              .onClick(() => this.selectDesktopPanel(DesktopPanel.Programs));
-            Button('文件').margin(4).enabled(this.mode === 2)
-              .onClick(() => this.selectDesktopPanel(DesktopPanel.Files));
-            Button('查看日志').margin(4).onClick(() => this.selectDesktopPanel(DesktopPanel.Log));
-            Button('结束会话').margin(4).enabled(!this.busy).onClick(() => nt.stop());
-            Button('收起').margin(4).onClick(() => this.selectDesktopPanel(DesktopPanel.Closed));
-          }.width('100%');
-        } else {
-          Row({ space: 8 }) {
-            Blank();
-            Button('返回工具').onClick(() => this.selectDesktopPanel(DesktopPanel.Menu));
-            Button('收起').onClick(() => this.selectDesktopPanel(DesktopPanel.Closed));
-          }.width('100%');
+  private DesktopTool(label: string, panel: DesktopPanel) {
+    Button(label).height(TOOL_SIZE).padding({ left: 10, right: 10 }).fontSize(14)
+      .fontColor(this.desktopPanel === panel ? TOOL_SELECTED : TOOL_TEXT)
+      .backgroundColor(this.desktopPanel === panel ? '#26FFFFFF' : Color.Transparent)
+      .enabled(this.mode === 2)
+      .onClick(() => this.selectDesktopPanel(this.desktopPanel === panel ? DesktopPanel.Menu : panel));
+  }
+
+  @Builder
+  private DesktopToolPanel() {
+    Column({ space: 6 }) {
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
+        this.DesktopTool('应用', DesktopPanel.Programs);
+        this.DesktopTool('文件', DesktopPanel.Files);
+        this.DesktopTool('剪贴板', DesktopPanel.Clipboard);
+        this.DesktopTool('中文输入', DesktopPanel.Keyboard);
+        Button('结束会话').height(TOOL_SIZE).padding({ left: 10, right: 10 }).fontSize(14)
+          .fontColor('#FFB5B5').backgroundColor(Color.Transparent)
+          .enabled(!this.busy).onClick(() => nt.stop());
+      }
+      .width(Math.min(342, this.toolbarWidth()))
+      .padding({ left: 4, right: 4 })
+      .backgroundColor(TOOL_BACKGROUND).borderRadius(12);
+      if (this.desktopPanel !== DesktopPanel.Menu) {
+        Column({ space: 8 }) {
           if (this.desktopPanel === DesktopPanel.Keyboard) {
             this.KeyboardBar();
           } else if (this.desktopPanel === DesktopPanel.Clipboard) {
             this.ClipboardPanel();
           } else if (this.desktopPanel === DesktopPanel.Programs) {
             this.ProgramPanel();
-            Text(this.status).fontColor('#A8C2D0').width('100%');
           } else if (this.desktopPanel === DesktopPanel.Files) {
             this.FilesPanel();
-            Text(this.status).fontColor('#A8C2D0').width('100%');
-          } else if (this.desktopPanel === DesktopPanel.Log) {
-            Scroll() {
-              Text(this.details).fontColor('#D8F2EC').fontSize(13).width('100%');
-            }.width('100%').height(180);
+          }
+          if (this.status && (this.desktopPanel === DesktopPanel.Programs || this.desktopPanel === DesktopPanel.Files)) {
+            Text(this.status).fontSize(14).fontColor('#B9C4D0').width('100%');
           }
         }
+        .width('100%').padding(10).backgroundColor(PANEL_BACKGROUND).borderRadius(12);
       }
-        .width('96%').constraintSize({ maxWidth: 700 })
-        .padding(8).backgroundColor('#19242E').borderRadius(12)
-        .position({ x: '98%', y: 8 }).markAnchor({ x: '100%', y: 0 });
+    }
+    .width(this.toolbarWidth())
+    .position({
+      x: this.clampToolPosition(this.toolX() + (TOOL_SIZE - this.toolbarWidth()) / 2, this.drawWidth, this.toolbarWidth()),
+      y: this.toolbarY()
+    })
+    .onAreaChange((_old: Area, area: Area) => this.toolsHeight = Number(area.height));
+  }
+
+  @Builder
+  private DesktopTools() {
+    if (this.drawWidth > 1) {
+      if (this.desktopPanel !== DesktopPanel.Closed) {
+        this.DesktopToolPanel();
+      }
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph(this.desktopPanel === DesktopPanel.Closed ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_up'))
+          .fontSize(18).fontColor([TOOL_TEXT]);
+      }
+      .width(TOOL_SIZE).height(TOOL_SIZE)
+      .id('desktop-tools').backgroundColor(TOOL_BACKGROUND)
+      .accessibilityGroup(true).accessibilityText('桌面工具').accessibilityDescription('桌面工具')
+      .position({ x: this.toolX(), y: this.toolY() })
+      .onClick(() => this.selectDesktopPanel(this.desktopPanel === DesktopPanel.Closed ? DesktopPanel.Menu : DesktopPanel.Closed))
+      .gesture(PanGesture({ distance: 5 })
+        .onActionStart((event: GestureEvent) => {
+          this.dragToolX = this.toolX();
+          this.dragToolY = this.toolY();
+          this.dragTool(event);
+        })
+        .onActionUpdate((event: GestureEvent) => this.dragTool(event)));
     }
   }
 
@@ -954,7 +1013,7 @@ struct Index {
                 }
               });
           }
-          Button(this.details ? '关闭日志' : '查看日志').onClick(() => void this.readLog());
+          Button('诊断').enabled(!this.busy).bindMenu(this.DiagnosticsMenu);
         }.width('100%');
 
         if (!this.ready || this.showImagePicker || this.mode === 3) {

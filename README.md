@@ -52,11 +52,11 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-winehua-test.sh "${VERSION_
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
 
 1. 在应用里选择 ISO、WIM 或 ESD。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。成功更换后旧目录仍占用应用空间，界面暂未提供恢复和清理。要查看版本索引，将 `WINDOWS_IMAGE` 设为安装介质路径，在 ARM64 Linux 上运行 `out/native/pntsetup list "$WINDOWS_IMAGE"`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
-2. 镜像提取完成后点击「打开 Windows」。PocketNT 桌面默认全屏，客体分辨率跟随鸿蒙显示区域。屏幕右侧的「桌面工具」可在全屏内运行或导入程序、管理共享文件、查看日志和结束会话。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。平板上的 Windows 可编辑文本控件获得焦点时会唤起鸿蒙输入法，选词后文字直接进入控件。未识别的自绘控件可以使用工具菜单里的「中文输入」。程序入口接受系统程序名、绝对路径和一个可选参数。
+2. 镜像提取完成后点击「打开 Windows」。PocketNT 桌面默认全屏，客体分辨率跟随鸿蒙显示区域。点顶部的圆形箭头可展开或收起桌面工具，拖动箭头可调整位置。工具栏提供应用、文件、剪贴板、中文输入和结束会话。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。平板上的 Windows 可编辑文本控件获得焦点时会唤起鸿蒙输入法，选词后文字直接进入控件。未识别的自绘控件可以使用工具菜单里的「中文输入」。程序入口接受系统程序名、绝对路径和一个可选参数。
 3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
 4. 「文件」面板将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
 5. 在启动 Windows 前，可打开「图形」并开启硬件加速。含 Zink 的测试包还提供「桌面工具」→「应用」→「导入应用」→「导入并启用 OpenGL 加速」。可选择 EXE 和所需资源，Hondows 按实际运行的 ARM64 或 x64 架构加载随包驱动。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
-6. 在「桌面工具」→「剪贴板」打开「自动同步纯文本」。Windows 内复制后会自动写入鸿蒙剪贴板。鸿蒙端读取获授权时，在鸿蒙复制后可直接在 Windows 粘贴。普通测试包检测到新的纯文本时，桌面工具旁会出现系统「粘贴」按钮，点击即粘贴到当前 Windows 窗口，并可在本次前台期间自动接收后续的文本。「剪贴板」面板也提供手动复制和粘贴。
+6. 在「桌面工具」→「剪贴板」打开「自动同步纯文本」。Windows 内复制后会自动写入鸿蒙剪贴板。鸿蒙端读取获授权时，在鸿蒙复制后可直接在 Windows 里按 Ctrl+V 或使用右键粘贴。普通测试包在有新的鸿蒙文本待授权时，Ctrl+V 会打开「剪贴板」面板。点面板里的系统「粘贴」授权并粘到当前 Windows 窗口，本次前台期间可自动接收后续文本。触控用户可从工具栏直接打开「剪贴板」。
 
 镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/27de6a177896b6d1b7e329af06eb0458803213cc/docs/architecture.md)
 
@@ -66,7 +66,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-winehua-test.sh "${VERSION_
 
 当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源。SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节。桌面沿用 PocketNT 的服务配置，大部分服务按需启动，部分服务共用 `svchost.exe`。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
 
-「图形」面板中的「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
+在管理页面打开「诊断」可查看日志。Windows 会话停止时，「诊断」中的「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用 Hondows 自己的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
 
@@ -107,7 +107,7 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.
 
 在 D 盘放入测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已使用 Notepad++ 8.9.9 ARM64 版打开、编辑和保存 E 盘 UTF-8 文件，并从鸿蒙读回核对。真机还验证了重启应用后恢复 E 盘授权，以及从 D 盘导出到鸿蒙「文档」。
 
-在签名 Release 1000040 上，打开标准 Win32 编辑框或点击 x64 Notepad++ 编辑区时，SLG-W10 会自动显示鸿蒙软键盘。真机验证了拼音选词、退格、保存后读回 UTF-8，以及关闭文本窗口后收起键盘。应用、文件、日志和结束会话都可从全屏桌面的「桌面工具」打开。
+在签名 Release 1000040 上，打开标准 Win32 编辑框或点击 x64 Notepad++ 编辑区时，SLG-W10 会自动显示鸿蒙软键盘。真机验证了拼音选词、退格、保存后读回 UTF-8，以及关闭文本窗口后收起键盘。
 
 签名 Release 1000046 在 SLG-W10 上验证了双向剪贴板。从 x64 Notepad++ 复制 5649 字节的 UTF-8 文本到鸿蒙，改变 Windows 剪贴板后，从鸿蒙粘贴到另一份文档。保存的文件与原文逐字节一致，包含中文、换行、空行及反斜杠。 [鸿蒙粘贴控件](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/pastebutton)
 
@@ -131,7 +131,7 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.
 
 ### OpenGL 硬件加速验证
 
-SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入鸿蒙原生图形子进程，经 Maleoon 920 的 Vulkan 驱动运行桌面 OpenGL。「图形」面板的「检测图形」直接测试宿主的上下文、着色器绘制和像素读回。检测报告 EGL 实际返回的版本。 [华为 OpenGL 接口](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/opengl/) [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html)
+SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入鸿蒙原生图形子进程，经 Maleoon 920 的 Vulkan 驱动运行桌面 OpenGL。「诊断」中的「检测图形」直接测试宿主的上下文、着色器绘制和像素读回。检测报告 EGL 实际返回的版本。 [华为 OpenGL 接口](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/opengl/) [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html)
 
 额外使用 Meson、pkg-config、Bison、Flex、glslangValidator 和 Python Mako 构建 Zink 验证包。
 
