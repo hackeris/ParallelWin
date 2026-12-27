@@ -230,8 +230,52 @@ bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height, bool textu
     return glGetError() == GL_NO_ERROR;
 }
 
-int opengl(bool modern, bool hardware = false, bool textured = false)
+bool measure_present(HWND window, HDC dc)
 {
+    RECT client{};
+    LARGE_INTEGER frequency{};
+    if (!GetClientRect(window, &client) || !QueryPerformanceFrequency(&frequency)) return false;
+    constexpr int warmup = 20, frames = 120;
+    LONGLONG elapsed = 0;
+    for (int i = -warmup; i < frames; ++i) {
+        const bool green = i % 2;
+        glClearColor(green ? 0 : 1, green ? 1 : 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        LARGE_INTEGER start{}, end{};
+        QueryPerformanceCounter(&start);
+        if (!SwapBuffers(dc)) return false;
+        QueryPerformanceCounter(&end);
+        if (i >= 0) elapsed += end.QuadPart - start.QuadPart;
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        if (!IsWindow(window)) return false;
+    }
+    GLubyte last[4]{};
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, last);
+    if (glGetError() != GL_NO_ERROR || last[0] != 0 || last[1] != 255 || last[2] != 0) return false;
+    if (!SetWindowPos(window, nullptr, 0, 0, client.right + 96, client.bottom + 60,
+                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) return false;
+    RECT resized{};
+    if (!GetClientRect(window, &resized) || resized.right <= client.right || resized.bottom <= client.bottom ||
+        !SwapBuffers(dc)) return false;
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glReadPixels(resized.right - 8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, last);
+    if (glGetError() != GL_NO_ERROR || last[0] != 0 || last[1] != 0 || last[2] != 255 ||
+        !SwapBuffers(dc) || GetPixel(dc, resized.right - 8, 8) != RGB(0, 0, 255)) return false;
+    std::printf("OpenGL resized and presented: %ld x %ld\n", resized.right, resized.bottom);
+    std::printf("OpenGL SwapBuffers: %ld x %ld, %d frames, %.3f ms/frame\n", client.right, client.bottom, frames,
+                elapsed * 1000.0 / frequency.QuadPart / frames);
+    return true;
+}
+
+enum class GlProbe { Legacy, Modern, Hardware, Textured, Present };
+
+int opengl(GlProbe kind)
+{
+    const bool modern = kind != GlProbe::Legacy;
+    const bool hardware = kind == GlProbe::Hardware || kind == GlProbe::Textured || kind == GlProbe::Present;
+    const bool textured = kind == GlProbe::Textured;
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
     wc.style = CS_OWNDC;
@@ -241,8 +285,10 @@ int opengl(bool modern, bool hardware = false, bool textured = false)
     if (!RegisterClassW(&wc)) return 10;
     const auto title = hardware ? L"Hondows OpenGL via Zink" : L"OpenGL probe";
     const int size = hardware ? 360 : 120;
-    const HWND window = CreateWindowExW(0, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
-                                         120, 80, size, size, nullptr, nullptr, instance, nullptr);
+    const int width = kind == GlProbe::Present ? 1056 : size;
+    const int height = kind == GlProbe::Present ? 648 : size;
+    const HWND window = CreateWindowExW(0, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW, 120, 80, width, height,
+                                         nullptr, nullptr, instance, nullptr);
     if (!window) return 11;
     ShowWindow(window, SW_SHOW);
     RECT bounds{};
@@ -300,9 +346,16 @@ int opengl(bool modern, bool hardware = false, bool textured = false)
                 renderer ? renderer : "unknown",
                 matches ? (textured ? "indexed texture and scissor readback passed" : "render and readback passed") :
                           "readback color mismatch");
-    if (hardware && matches) {
+    if (kind == GlProbe::Present && matches) {
+        if (!measure_present(window, dc)) return 17;
+    } else if (hardware && matches) {
         if (!SwapBuffers(dc)) {
             std::puts("OpenGL window presentation failed");
+            return 17;
+        }
+        if (textured && (GetPixel(dc, 8, bounds.bottom - 9) != RGB(0, 255, 0) ||
+                         GetPixel(dc, 8, 8) != RGB(255, 0, 0))) {
+            std::puts("OpenGL window surface color mismatch");
             return 17;
         }
         std::puts("OpenGL window presented a frame");
@@ -328,9 +381,10 @@ int main(int argc, char** argv)
     if (std::strcmp(argv[1], "hardware") == 0) return direct3d(D3D_DRIVER_TYPE_HARDWARE);
     if (std::strcmp(argv[1], "warp-window") == 0) return direct3d_window(D3D_DRIVER_TYPE_WARP);
     if (std::strcmp(argv[1], "hardware-window") == 0) return direct3d_window(D3D_DRIVER_TYPE_HARDWARE);
-    if (std::strcmp(argv[1], "opengl") == 0) return opengl(false);
-    if (std::strcmp(argv[1], "opengl-modern") == 0) return opengl(true);
-    if (std::strcmp(argv[1], "opengl-hardware") == 0) return opengl(true, true);
-    if (std::strcmp(argv[1], "opengl-textured") == 0) return opengl(true, true, true);
+    if (std::strcmp(argv[1], "opengl") == 0) return opengl(GlProbe::Legacy);
+    if (std::strcmp(argv[1], "opengl-modern") == 0) return opengl(GlProbe::Modern);
+    if (std::strcmp(argv[1], "opengl-hardware") == 0) return opengl(GlProbe::Hardware);
+    if (std::strcmp(argv[1], "opengl-textured") == 0) return opengl(GlProbe::Textured);
+    if (std::strcmp(argv[1], "opengl-present") == 0) return opengl(GlProbe::Present);
     return 20;
 }

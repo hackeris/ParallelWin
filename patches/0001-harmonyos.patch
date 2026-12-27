@@ -1,9 +1,9 @@
 diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
 new file mode 100644
-index 0000000..c5b39c7
+index 0000000..c1412a4
 --- /dev/null
 +++ b/driver/common/opengl_bridge.hpp
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,73 @@
 +#pragma once
 +
 +#include <stdint.h>
@@ -29,7 +29,8 @@ index 0000000..c5b39c7
 +    TexImage2D, TexSubImage2D, PixelStorei,
 +    DrawElementsBaseVertex, BufferSubData, DisableVertexAttribArray,
 +    GetUniformLocation, Uniform1i, UniformMatrix4fv,
-+    DetachShader, IsProgram, GetShaderInfoLog, GetProgramInfoLog
++    DetachShader, IsProgram, GetShaderInfoLog, GetProgramInfoLog,
++    PresentWindow  // Win32k only: HDC low/high words, source width/height
 +};
 +
 +// Only fixed-size values cross the host socket. Variable-length data goes
@@ -1970,10 +1971,10 @@ index af982fd..f4fc7eb 100644
  void take_line(const std::string& line, Client* from = nullptr) {
 diff --git a/kernel/src/win32k/opengl.cpp b/kernel/src/win32k/opengl.cpp
 new file mode 100644
-index 0000000..322aa6c
+index 0000000..eb8892b
 --- /dev/null
 +++ b/kernel/src/win32k/opengl.cpp
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,136 @@
 +#ifdef __OHOS__
 +#include "opengl.hpp"
 +
@@ -1990,6 +1991,8 @@ index 0000000..322aa6c
 +#include "../log.hpp"
 +#include "../spawn.hpp"
 +#include "../vm.hpp"
++#include "draw.hpp"
++#include "window.hpp"
 +
 +namespace pn::win32k {
 +namespace {
@@ -2027,6 +2030,33 @@ index 0000000..322aa6c
 +    if (!ready) disconnect();
 +    return ready;
 +}
++
++bool present_window(u64 hdc, u32 width, u32 height)
++{
++    UserGuard guard;
++    auto dc = dc_get(hdc);
++    const Window* target = dc ? window(dc->hwnd) : nullptr;
++    if (!target || !dc->surface) return false;
++    const Rect& client = target->client();
++    if (client.empty()) return false;
++
++    // The renderer filled the transfer mapping with bottom-up BGRA pixels.
++    // Borrow it for this blit while render_lock keeps the next request out.
++    Bitmap frame;
++    frame.width = width;
++    frame.height = height;
++    frame.dib_bits = reinterpret_cast<u64>(transfer);
++    frame.dib_stride = width * sizeof(u32);
++    frame.bottom_up = true;
++    put_frame(*dc, Rect{0, 0, client.width(), client.height()}, frame, Rect{0, 0, frame.width, frame.height}, false);
++
++    static bool logged = false;
++    if (!logged) {
++        logged = true;
++        PN_INFO("[opengl] Win32k presented a shared readback to a window (%u x %u)", width, height);
++    }
++    return true;
++}
 +}
 +
 +NTSTATUS opengl_escape(u64 packet, u32 size)
@@ -2037,8 +2067,15 @@ index 0000000..322aa6c
 +        vm.copy_guest(packet, &call, size, false) != size ||
 +        call.magic != pntgl::kMagic || call.request.input_size > pntgl::kTransferBytes ||
 +        call.request.output_capacity > pntgl::kTransferBytes) return st::INVALID_PARAMETER;
-+    const auto& request = call.request;
-+    if (request.output_capacity && !vm.writable(call.output, request.output_capacity))
++    auto request = call.request;
++    const bool window_present = request.op == pntgl::Op::PresentWindow;
++    if (window_present) {
++        const auto width = request.args[2], height = request.args[3];
++        if (!width || !height || width > pntgl::kMaxSide || height > pntgl::kMaxSide ||
++            request.input_size || request.output_capacity) return st::INVALID_PARAMETER;
++        request = {pntgl::Op::Present, request.context, 0, width * height * 4};
++    }
++    if (!window_present && request.output_capacity && !vm.writable(call.output, request.output_capacity))
 +        return st::ACCESS_VIOLATION;
 +
 +    std::lock_guard guard(render_lock);
@@ -2060,9 +2097,16 @@ index 0000000..322aa6c
 +        disconnect();
 +        return st::UNSUCCESSFUL;
 +    }
-+    if (call.reply.output_size &&
-+        vm.copy_guest(call.output, transfer, call.reply.output_size, true) != call.reply.output_size)
++    if (window_present) {
++        const auto& a = call.request.args;
++        const u64 hdc = (u64(a[1]) << 32) | a[0];
++        if (!call.reply.ok || call.reply.output_size != request.output_capacity ||
++            !present_window(hdc, a[2], a[3])) return st::UNSUCCESSFUL;
++        call.reply.output_size = 0;
++    } else if (call.reply.output_size &&
++               vm.copy_guest(call.output, transfer, call.reply.output_size, true) != call.reply.output_size) {
 +        return st::ACCESS_VIOLATION;
++    }
 +    return vm.copy_guest(packet, &call, size, true) == size ? st::SUCCESS : st::ACCESS_VIOLATION;
 +}
 +}

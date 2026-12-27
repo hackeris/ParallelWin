@@ -188,6 +188,25 @@ bool bind(Context& context, uint32_t id, const RECT& bounds)
     return true;
 }
 
+bool present_legacy(HDC dc, const Context& context)
+{
+    thread_local std::vector<uint32_t> frame;
+    frame.resize(context.width * context.height);
+    const uint32_t size = static_cast<uint32_t>(frame.size() * sizeof(uint32_t));
+    if (gl_call(Op::Present, {}, nullptr, 0, frame.data(), size) != size) return false;
+    RECT bounds{};
+    if (!area(dc, bounds)) return false;
+    BITMAPINFO bitmap{};
+    bitmap.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmap.bmiHeader.biWidth = context.width;
+    bitmap.bmiHeader.biHeight = context.height;
+    bitmap.bmiHeader.biPlanes = 1;
+    bitmap.bmiHeader.biBitCount = 32;
+    bitmap.bmiHeader.biCompression = BI_RGB;
+    return StretchDIBits(dc, 0, 0, bounds.right, bounds.bottom, 0, 0, context.width, context.height,
+                         frame.data(), &bitmap, DIB_RGB_COLORS, SRCCOPY) > 0;
+}
+
 void create_names(Op op, GLsizei count, GLuint* names)
 {
     if (count < 0 || static_cast<uint32_t>(count) > kTransferBytes / sizeof(GLuint)) {
@@ -451,21 +470,12 @@ EXPORT BOOL WINAPI wglSwapBuffers(HDC dc)
     if (!current.id || dc != current.dc) return FALSE;
     std::lock_guard lock(context_lock);
     auto& context = contexts.at(current.id);
-    thread_local std::vector<uint32_t> frame;
-    frame.resize(context.width * context.height);
-    const uint32_t size = static_cast<uint32_t>(frame.size() * sizeof(uint32_t));
-    if (gl_call(Op::Present, {}, nullptr, 0, frame.data(), size) != size) return FALSE;
+    const auto hdc = reinterpret_cast<uintptr_t>(dc);
+    auto packet = make_call(Op::PresentWindow, current.id, {static_cast<uint32_t>(hdc),
+        static_cast<uint32_t>(hdc >> 32), context.width, context.height});
+    if (!send(packet) && !present_legacy(dc, context)) return FALSE;
     RECT bounds{};
     if (!area(dc, bounds)) return FALSE;
-    BITMAPINFO bitmap{};
-    bitmap.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bitmap.bmiHeader.biWidth = context.width;
-    bitmap.bmiHeader.biHeight = context.height;
-    bitmap.bmiHeader.biPlanes = 1;
-    bitmap.bmiHeader.biBitCount = 32;
-    bitmap.bmiHeader.biCompression = BI_RGB;
-    if (StretchDIBits(dc, 0, 0, bounds.right, bounds.bottom, 0, 0, context.width, context.height,
-                     frame.data(), &bitmap, DIB_RGB_COLORS, SRCCOPY) <= 0) return FALSE;
     return (bounds.right == static_cast<LONG>(context.width) && bounds.bottom == static_cast<LONG>(context.height)) ||
            bind(context, current.id, bounds);
 }

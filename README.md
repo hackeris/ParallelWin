@@ -29,7 +29,7 @@ scripts/build.sh debug
 
 ## 使用 WineHua 调试签名构建 Release HAP
 
-`scripts/build-winehua-test.sh 1000034` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+`scripts/build-winehua-test.sh 1000035` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
 
 ## 功能入口
 
@@ -107,18 +107,20 @@ SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入�
 
 ```bash
 scripts/build-zink.sh
-HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000034
+HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000035
 ```
 
 构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。
 
 在应用中一起导入 `Hondows-Graphics.exe` 和 `out/guest/wgl/opengl32.dll`，开启「Direct3D 硬件加速（实验）」后启动 Windows，给测试程序传入 `opengl-hardware`。该 DLL 由同目录的应用加载，通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。签名 Release 1000029 在 Maleoon 920 上通过 Win32 应用的 OpenGL 3.2 Core 创建、GLSL 1.50 编译、顶点缓冲上传、像素读回和 `SwapBuffers` 上屏。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。
 
-实验驱动覆盖窗口像素格式、上下文管理、着色器、2D 纹理、缓冲对象及索引绘制。交换缓冲通过像素读回和 GDI 上屏。更完整的 OpenGL API、真实应用兼容性和呈现性能仍需验收，Maleoon 916 仍待真机验证。
+实验驱动覆盖窗口像素格式、上下文管理、着色器、2D 纹理、缓冲对象及索引绘制。`SwapBuffers` 将 GPU 像素读回共享缓冲区，由 Win32k 直接合成到窗口。更完整的 OpenGL API 和真实应用兼容性仍需验收，Maleoon 916 仍待真机验证。
 
 复测 x64 图形时，用 `-target x86_64-windows-gnu` 构建 `tests/graphics.cpp`，并将测试程序与 `out/guest/wgl64/opengl32.dll` 一起导入。SLG-W10 的签名 Release 1000033 上，x64 测试程序加载了 `pntd3d64.dll`，通过 Direct3D 11 硬件绘制、像素读回和窗口上屏。同一程序的 `opengl-hardware` 通过 OpenGL 3.2 Core 绘制、像素读回和窗口上屏。
 
 签名 Release 1000034 上，ARM64 和 x64 的 `opengl-textured` 都通过了硬件像素读回和窗口上屏。该用例检查带行跨度和对齐的 RGB 纹理上传、带偏移和基址的索引绘制，以及裁剪区域外的原始颜色。两种架构的 Dear ImGui 1.91.9b Win32 OpenGL3 示例也通过 Zink 显示了文字和控件，x64 版验证了触控点击后按钮计数变化。 [Dear ImGui 发布页](https://github.com/ocornut/imgui/releases/tag/v1.91.9b)
+
+用 `opengl-present` 测量 `SwapBuffers`。先预热 20 帧，再测量 120 帧的调用耗时，最后放大窗口并在新尺寸下核对 OpenGL 读回和 GDI 窗口像素。Release 1000035 在 SLG-W10 上验证了两种架构的窗口放大和呈现。用同一签名包、同一个 x64 测试程序和 1040×609 客户区对比应用目录中的 DLL，提交 `ab57269` 的 DLL 约为 10.4–11.3 ms/帧，1000035 的 DLL 约为 6.7–7.0 ms/帧。该数据记录调用耗时，平板屏幕的实际帧率另行测量。
 
 在 Linux 上复测该示例时，给 Zig 提供 Windows 示例所用的大小写兼容头。以下命令可同时生成两个架构的程序，并将各自的桥接 DLL 放在同一目录。
 
