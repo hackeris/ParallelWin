@@ -10,6 +10,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -21,10 +22,14 @@
 
 namespace display {
 namespace {
-constexpr int kWidth = 1280;
-constexpr int kHeight = 800;
-constexpr int kMaxDimension = 4096;
+constexpr int kMinDimension = 200;
+constexpr int kMaxDimension = 3840;  // PocketNT's Win32k screen limit.
 constexpr uint32_t kFrameMagic = 0x46544E50;
+struct Size {
+    int width = 0, height = 0;
+    bool operator==(const Size&) const = default;
+};
+
 struct FrameHeader {
     uint32_t magic, width, height, stride;
     uint64_t sequence;
@@ -40,12 +45,16 @@ size_t pixel_offset = 0;
 const FrameHeader* header = nullptr;
 uint64_t seen = UINT64_MAX;
 OHNativeWindow* window = nullptr;
+Size requested{1280, 800};
+Size sent, frame, displayed, buffer_size;
 
 void clear_frame()
 {
     if (mapping != MAP_FAILED) munmap(mapping, mapped_size);
     mapping = MAP_FAILED;
     header = nullptr;
+    frame = {};
+    displayed = {};
     seen = UINT64_MAX;
 }
 
@@ -53,10 +62,19 @@ void close_socket()
 {
     if (socket_fd >= 0) close(socket_fd);
     socket_fd = -1;
+    sent = {};
     lines.clear();
     for (const int fd : frame_fds) close(fd);
     frame_fds.clear();
     clear_frame();
+}
+
+bool send_size()
+{
+    if (sent == requested) return true;
+    if (!send_line("z " + std::to_string(requested.width) + " " + std::to_string(requested.height))) return false;
+    sent = requested;
+    return true;
 }
 
 bool connect_session()
@@ -69,7 +87,7 @@ bool connect_session()
     if (socket_fd < 0) return false;
     const auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + socket_name.size());
     if (connect(socket_fd, reinterpret_cast<const sockaddr*>(&addr), len) == 0 &&
-        send_line("z 1280 800")) return true;
+        send_size()) return true;
     close_socket();
     return false;
 }
@@ -96,17 +114,26 @@ bool map_frame(const std::string& line)
     if (data == MAP_FAILED) return false;
 
     const auto* next = static_cast<const FrameHeader*>(data);
-    if (next->magic != kFrameMagic || next->width != static_cast<uint32_t>(w) ||
-        next->height != static_cast<uint32_t>(h) || next->stride != static_cast<uint32_t>(stride)) {
+    if (next->magic != kFrameMagic) {
         munmap(data, length);
         return false;
     }
-    clear_frame();
+    if (mapping != MAP_FAILED) munmap(mapping, mapped_size);
     mapping = data;
     mapped_size = length;
     pixel_offset = static_cast<size_t>(offset);
     header = next;
+    frame = {w, h};
+    seen = UINT64_MAX;
     return true;
+}
+
+bool frame_ready()
+{
+    // Win32k sends the new mapping before publishing its first complete frame.
+    return __atomic_load_n(&header->width, __ATOMIC_RELAXED) == static_cast<uint32_t>(frame.width) &&
+           __atomic_load_n(&header->height, __ATOMIC_RELAXED) == static_cast<uint32_t>(frame.height) &&
+           __atomic_load_n(&header->stride, __ATOMIC_RELAXED) == static_cast<uint32_t>(frame.width * 4);
 }
 
 bool receive()
@@ -148,6 +175,11 @@ bool receive()
 
 bool present()
 {
+    if (buffer_size != frame) {
+        if (OH_NativeWindow_NativeWindowHandleOpt(window, SET_BUFFER_GEOMETRY, frame.width, frame.height) != 0)
+            return false;
+        buffer_size = frame;
+    }
     OHNativeWindowBuffer* buffer = nullptr;
     int fence = -1;
     int rc = OH_NativeWindow_NativeWindowRequestBuffer(window, &buffer, &fence);
@@ -171,14 +203,20 @@ bool present()
     if (rc == 0 && pixels) {
         const auto* source = static_cast<const uint8_t*>(mapping) + pixel_offset;
         auto* dest = static_cast<uint8_t*>(pixels);
+        const bool same_width = handle->width == frame.width;
         for (int y = 0; y < handle->height; ++y) {
             auto* dst = reinterpret_cast<uint32_t*>(dest + static_cast<size_t>(y) * handle->stride);
-            const auto* src = reinterpret_cast<const uint32_t*>(source +
-                (static_cast<size_t>(y) * header->height / handle->height) * header->stride);
-            for (int x = 0; x < handle->width; ++x)
-                dst[x] = src[x * header->width / handle->width] | 0xff000000;
+            const auto* src = reinterpret_cast<const uint32_t*>(source) +
+                (static_cast<size_t>(y) * frame.height / handle->height) * frame.width;
+            if (same_width) {
+                for (int x = 0; x < handle->width; ++x) dst[x] = src[x] | 0xff000000;
+            } else {
+                for (int x = 0; x < handle->width; ++x)
+                    dst[x] = src[x * frame.width / handle->width] | 0xff000000;
+            }
         }
         rc = OH_NativeBuffer_Unmap(native);
+        if (rc == 0 && !frame_ready()) rc = -EAGAIN;
     } else if (rc == 0) {
         rc = -EFAULT;
     }
@@ -205,13 +243,13 @@ void surface(const std::string& id)
     if (window) OH_NativeWindow_DestroyNativeWindow(window);
     window = nullptr;
     seen = UINT64_MAX;
+    buffer_size = {};
     if (id.empty()) return;
     char* end = nullptr;
     const uint64_t surface_id = std::strtoull(id.c_str(), &end, 10);
     if (*end || !surface_id || OH_NativeWindow_CreateNativeWindowFromSurfaceId(surface_id, &window) != 0)
         return;
-    if (OH_NativeWindow_NativeWindowHandleOpt(window, SET_BUFFER_GEOMETRY, kWidth, kHeight) != 0 ||
-        OH_NativeWindow_NativeWindowHandleOpt(window, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_BGRA_8888) != 0 ||
+    if (OH_NativeWindow_NativeWindowHandleOpt(window, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_BGRA_8888) != 0 ||
         OH_NativeWindow_NativeWindowHandleOpt(window, SET_USAGE,
             static_cast<uint64_t>(NATIVEBUFFER_USAGE_CPU_WRITE | NATIVEBUFFER_USAGE_MEM_DMA)) != 0 ||
         OH_NativeWindow_NativeWindowSetScalingModeV2(window, OH_SCALING_MODE_SCALE_TO_WINDOW_V2) != 0 ||
@@ -221,18 +259,34 @@ void surface(const std::string& id)
     }
 }
 
+void resize(int width, int height)
+{
+    if (width < kMinDimension || height < kMinDimension) return;
+    const int longest = std::max(width, height);
+    if (longest > kMaxDimension) {
+        width = std::max<int64_t>(kMinDimension, int64_t{width} * kMaxDimension / longest);
+        height = std::max<int64_t>(kMinDimension, int64_t{height} * kMaxDimension / longest);
+    }
+    requested = {width, height};
+}
+
 int poll_frame()
 {
     if (socket_name.empty()) return 0;
     if (socket_fd < 0 && !connect_session()) return 1;
+    if (!send_size()) return header ? 2 : 1;
     if (!receive()) {
         close_socket();
         return 1;
     }
     if (!header) return 1;
     const uint64_t sequence = __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE);
-    if (window && sequence != seen && present()) seen = sequence;
-    return 2;
+    if (!frame_ready()) return displayed.width ? 2 : 1;
+    if (window && sequence != seen && present()) {
+        seen = sequence;
+        displayed = frame;
+    }
+    return displayed.width ? 2 : 1;
 }
 
 bool send_line(const std::string& line)
@@ -247,7 +301,8 @@ bool send_line(const std::string& line)
 
 void pointer(int x, int y, int buttons)
 {
-    send_line("m " + std::to_string(x * (kWidth - 1) / 10000) + " " +
-              std::to_string(y * (kHeight - 1) / 10000) + " " + std::to_string(buttons));
+    if (!displayed.width) return;
+    send_line("m " + std::to_string(x * (displayed.width - 1) / 10000) + " " +
+              std::to_string(y * (displayed.height - 1) / 10000) + " " + std::to_string(buttons));
 }
 }

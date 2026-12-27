@@ -2192,6 +2192,20 @@ index 7dfd586..f43a037 100644
  u64 now_ms();
  u64 session_id();   // random, the same in all its processes
  
+diff --git a/kernel/src/win32k/view.cpp b/kernel/src/win32k/view.cpp
+index c525050..cfd1e7d 100644
+--- a/kernel/src/win32k/view.cpp
++++ b/kernel/src/win32k/view.cpp
+@@ -56,6 +56,9 @@ void resize_screen(i32 w, i32 h) {
+     const Rect old{0, 0, d.w, d.h};
+     d.w = w;
+     d.h = h;
++#ifdef __OHOS__
++    PN_INFO("[display] Windows desktop %d x %d at %u DPI", w, h, d.dpi);
++#endif
+     paint_background(w, h);
+     d.dirty = Rect{0, 0, w, h};
+     if (!session_has(SLOT_SHARED) || !session_has(SLOT_WINDOWS) || !session_has(SLOT_QUEUES)) return;
 diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
 index 6f0bdd9..6ddfe84 100644
 --- a/kernel/src/win32k/window.cpp

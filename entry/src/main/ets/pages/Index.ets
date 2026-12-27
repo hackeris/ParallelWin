@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { systemDateTime } from '@kit.BasicServicesKit';
-import { window } from '@kit.ArkUI';
+import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import nt from 'libhondows.so';
 import { mouseButton, windowsKey } from './DesktopInput';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplicationFiles, importFile, setSharedFolder,
@@ -42,8 +42,10 @@ struct Index {
   @State private selection: string = '';
   @State private shareUri: string = '';
   @State private publicDownload: boolean = false;
-  @State private drawWidth: number = 1;
-  @State private drawHeight: number = 1;
+  private drawWidth: number = 1;
+  private drawHeight: number = 1;
+  private resizeTimer: number = -1;
+  private restoreWindow: boolean = false;
   private home: string = '';
   private exchange: string = '';
   private downloadFolder: Promise<string> = Promise.resolve('');
@@ -99,6 +101,7 @@ struct Index {
 
   aboutToDisappear(): void {
     clearInterval(this.timer);
+    clearTimeout(this.resizeTimer);
     this.releaseInput();
     nt.stop();
   }
@@ -295,7 +298,8 @@ struct Index {
       }
       const downloaded = await this.downloadFolder;
       const shared = await authorizedFolder(this.shareUri).catch(() => '');
-      const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared);
+      const dpi = Math.round(this.getUIContext().vp2px(96) / 24) * 24;
+      const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared, dpi);
       this.status = error || (this.shareUri && !shared ? '正在启动 Windows，E: 需要重新授权' : '正在启动 Windows');
       if (!error) {
         this.lastLog = '/session.log';
@@ -303,6 +307,7 @@ struct Index {
         this.showGraphics = false;
         this.mode = 1;
         this.autoDesktop = true;
+        this.arrangeWindow(true);
       }
     } catch (error) {
       this.status = '无法准备 Windows 桌面组件或启动会话';
@@ -344,12 +349,30 @@ struct Index {
     this.fullscreen = fullscreen;
     this.showFiles = false;
     this.showKeyboard = false;
+    this.getUIContext().setKeyboardAvoidMode(fullscreen ? KeyboardAvoidMode.NONE : KeyboardAvoidMode.OFFSET);
     const context = this.context();
     this.windowChange = this.windowChange.then(async () => {
       const current = await window.getLastWindow(context);
-      await current.setWindowLayoutFullScreen(fullscreen);
-      await current.setSpecificSystemBarEnabled('status', !fullscreen);
-      await current.setSpecificSystemBarEnabled('navigationIndicator', !fullscreen);
+      if (fullscreen) {
+        try {
+          if (current.getWindowStatus() !== window.WindowStatusType.FULL_SCREEN) {
+            await current.maximize(window.MaximizePresentation.ENTER_IMMERSIVE_DISABLE_TITLE_AND_DOCK_HOVER);
+            this.restoreWindow = true;
+          }
+        } catch (error) {
+          this.restoreWindow = false;
+        }
+      }
+      await current.setWindowLayoutFullScreen(fullscreen).catch(() => {});
+      await current.setSpecificSystemBarEnabled('status', !fullscreen).catch(() => {});
+      await current.setSpecificSystemBarEnabled('navigation', !fullscreen).catch(() => {});
+      await current.setSpecificSystemBarEnabled('navigationIndicator', !fullscreen).catch(() => {});
+      if (!fullscreen && this.restoreWindow) {
+        this.restoreWindow = false;
+        if (current.getWindowStatus() === window.WindowStatusType.FULL_SCREEN) {
+          await current.recover();
+        }
+      }
     }).catch(() => {});
     if (fullscreen) {
       this.focusDesktop();
@@ -358,6 +381,21 @@ struct Index {
 
   private focusDesktop(): void {
     this.getUIContext().getFocusController().requestFocus(DESKTOP_FOCUS);
+  }
+
+  private resizeDesktop(area: Area): void {
+    const width = Number(area.width);
+    const height = Number(area.height);
+    if (width <= 0 || height <= 0 || (width === this.drawWidth && height === this.drawHeight)) {
+      return;
+    }
+    this.drawWidth = width;
+    this.drawHeight = height;
+    clearTimeout(this.resizeTimer);
+    const ui = this.getUIContext();
+    this.resizeTimer = setTimeout(() => {
+      nt.resizeDesktop(Math.round(ui.vp2px(width)), Math.round(ui.vp2px(height)));
+    }, 120);
   }
 
   private releaseInput(): void {
@@ -572,6 +610,24 @@ struct Index {
     }.width('100%').padding(8).backgroundColor('#19242E').borderRadius(12);
   }
 
+  @Builder
+  private KeyboardBar() {
+    Row({ space: 8 }) {
+      TextInput({ placeholder: '向 Windows 输入文字（支持鸿蒙输入法）', text: this.input })
+        .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
+        .maxLength(1024)
+        .layoutWeight(1)
+        .onChange((value: string) => this.input = value);
+      Button('发送').onClick(() => {
+        nt.text(this.input);
+        this.input = '';
+        this.focusDesktop();
+      });
+      Button('回车').onClick(() => nt.key(13));
+      Button('退格').onClick(() => nt.key(8));
+    }.width('100%');
+  }
+
   build() {
     Column({ space: this.fullscreen ? 0 : 10 }) {
       if (!this.fullscreen) {
@@ -668,40 +724,28 @@ struct Index {
           .id(DESKTOP_FOCUS)
           .focusable(true)
           .focusOnTouch(true)
-          .width(this.drawWidth).height(this.drawHeight)
+          .width('100%').height('100%')
           .onTouch((event: TouchEvent) => this.handleTouch(event))
           .onMouse((event: MouseEvent) => this.handleMouse(event))
           .onAxisEvent((event: AxisEvent) => this.handleWheel(event))
           .onKeyEvent((event: KeyEvent): boolean => this.handleKey(event))
           .onBlur(() => this.releaseInput());
         if (this.fullscreen) {
-          Row({ space: 6 }) {
-            Button('中文输入').onClick(() => this.showKeyboard = !this.showKeyboard);
-            Button('退出全屏').onClick(() => this.arrangeWindow(false));
-          }.position({ x: '50%', y: 4 }).markAnchor({ x: '50%', y: 0 });
+          Column({ space: 6 }) {
+            Row({ space: 6 }) {
+              Button('中文输入').onClick(() => this.showKeyboard = !this.showKeyboard);
+              Button('退出全屏').onClick(() => this.arrangeWindow(false));
+            }.width('100%').justifyContent(FlexAlign.End);
+            if (this.showKeyboard) {
+              this.KeyboardBar();
+            }
+          }.width('100%').padding(4).position({ x: 0, y: 0 });
         }
       }.width('100%').layoutWeight(1).backgroundColor('#071018')
-        .onAreaChange((_old: Area, area: Area) => {
-          const width = Math.max(1, Math.min(Number(area.width), Number(area.height) * 1.6));
-          this.drawWidth = width;
-          this.drawHeight = width / 1.6;
-        });
+        .onAreaChange((_old: Area, area: Area) => this.resizeDesktop(area));
 
-      if (this.mode === 2 && (!this.fullscreen || this.showKeyboard)) {
-        Row({ space: 8 }) {
-          TextInput({ placeholder: '向 Windows 输入文字（支持鸿蒙输入法）', text: this.input })
-            .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
-            .maxLength(1024)
-            .layoutWeight(1)
-            .onChange((value: string) => this.input = value);
-          Button('发送').onClick(() => {
-            nt.text(this.input);
-            this.input = '';
-            this.focusDesktop();
-          });
-          Button('回车').onClick(() => nt.key(13));
-          Button('退格').onClick(() => nt.key(8));
-        }.width('100%');
+      if (this.mode === 2 && !this.fullscreen) {
+        this.KeyboardBar();
       }
     }.width('100%').height('100%').padding(this.fullscreen ? 0 : 12).backgroundColor('#101821');
   }

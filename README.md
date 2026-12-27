@@ -29,14 +29,14 @@ scripts/build.sh debug
 
 ## 使用 WineHua 调试签名构建 Release HAP
 
-`scripts/build-winehua-test.sh 1000035` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+`scripts/build-winehua-test.sh 1000037` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
 
 ## 功能入口
 
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
 
 1. 在应用里选择 ISO、WIM 或 ESD。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。成功更换后旧目录仍占用应用空间，界面暂未提供恢复和清理。要查看版本索引，可在 ARM64 Linux 上运行 `out/native/pntsetup list /path/to/image.iso`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
-2. 镜像提取完成后点击「打开 Windows」。应用会启动 PocketNT 桌面，可切换全屏。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。「中文输入」使用鸿蒙输入法，提交后的文字发送给 Windows 当前获得焦点的控件。程序入口接受系统程序名、绝对路径和一个可选参数。
+2. 镜像提取完成后点击「打开 Windows」。PocketNT 桌面默认全屏，客体分辨率跟随鸿蒙显示区域。右上角「退出全屏」回到工具栏，可运行或导入程序、访问共享文件和结束会话。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。「中文输入」使用鸿蒙输入法，提交后的文字发送给 Windows 当前获得焦点的控件。程序入口接受系统程序名、绝对路径和一个可选参数。
 3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
 4. 「文件」面板将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
 5. 在启动 Windows 前，可打开「图形」并开启「Direct3D 硬件加速（实验）」。应用会在启动会话时将随包驱动装入活动镜像。关掉开关后重新打开 Windows 即可回到兼容渲染。
@@ -84,6 +84,7 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/graphics.cpp \
   -o Hondows-Graphics.exe -ld3d11 -lopengl32 -lgdi32 -luser32
 zig c++ -target aarch64-windows-gnu -O2 tests/sections.cpp -o Hondows-Sections.exe
 zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Process-Memory.exe
+zig c++ -target aarch64-windows-gnu -O2 tests/desktop-display.cpp -o Hondows-Display-Probe.exe -luser32 -lgdi32
 zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.exe
 ```
 
@@ -97,6 +98,8 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.
 
 运行 `Hondows-Process-Memory.exe`，检查会话日志报告挂起子进程、跨页读写和句柄权限测试通过。测试还验证了跨越只读页面时仅写入前一页。
 
+运行 `Hondows-Display-Probe.exe`，在全屏和工具栏之间切换，分别点击测试窗口，再用「中文输入」发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840，退出全屏显示工具栏时为 2740×1176。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI，本次真机为 240 DPI。
+
 复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。在「导入应用」中同时选择 `Hondows-Graphics.exe` 和解压得到的 `opengl32.dll`，以 `opengl-modern` 为参数运行。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
 
 ### OpenGL 硬件加速验证
@@ -107,7 +110,7 @@ SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入�
 
 ```bash
 scripts/build-zink.sh
-HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000035
+HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000037
 ```
 
 构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。

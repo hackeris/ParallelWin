@@ -68,6 +68,7 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
     const auto zone = field(params, at);
     const auto download = field(params, at);
     const auto shared = field(params, at);
+    const auto dpi = field(params, at);
     if (home.empty() || socket.empty()) _exit(2);
 
     const std::string log = home + "/session.log";
@@ -76,6 +77,7 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
     setenv("POCKETNT_GPU", graphics ? "1" : "0", 1);
     setenv("POCKETNT_LOG_LIMIT", "2000000", 1);
     if (!zone.empty()) setenv("TZ", zone.c_str(), 1);
+    if (!dpi.empty()) setenv("POCKETNT_DPI", dpi.c_str(), 1);
     const bool trace = trace_enabled(home);
     std::vector<std::string> command = {"pocketnt", "--root", windows_root(home), "--log", log,
                                         trace ? "-vv" : "-v", "--session", socket};
