@@ -15,10 +15,6 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 llvm = Path(os.environ["HONDOWS_NDK"]) / "llvm/bin"
 kernel = root / "out/native/pocketnt"
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--kernel", required=True, type=Path, help="ARM64 Linux Image for QEMU virt")
-args = parser.parse_args()
-
 NTDLL = """
 .text
 .globl LdrInitializeThunk, RtlUserThreadStart, NtTerminateProcess, KiUserExceptionDispatcher
@@ -57,9 +53,8 @@ def pe(work, path, source, options):
     subprocess.run([llvm / "lld-link", "/machine:arm64", f"/out:{path}", *options, obj], check=True)
 
 
-with tempfile.TemporaryDirectory(prefix="hondows-smoke-") as temp:
-    work = Path(temp)
-    windows = work / "guest" / "Windows" / "System32"
+def fixtures(work, guest):
+    windows = guest / "Windows" / "System32"
     windows.mkdir(parents=True)
     pe(work, windows / "ntdll.dll", NTDLL, [
         "/dll", "/noentry", "/base:0x180000000", "/export:LdrInitializeThunk",
@@ -70,6 +65,8 @@ with tempfile.TemporaryDirectory(prefix="hondows-smoke-") as temp:
     for name in ("C_1252.NLS", "C_437.NLS", "l_intl.nls"):
         (windows / name).write_bytes(bytes(4096))
 
+def run_qemu(work, linux_image):
+    fixtures(work, work / "guest")
     initrd = work / "initramfs.gz"
     shutil.copy2(kernel, work / "pocketnt")
     subprocess.run([
@@ -86,10 +83,24 @@ with tempfile.TemporaryDirectory(prefix="hondows-smoke-") as temp:
     initrd.write_bytes(gzip.compress(archive.stdout))
     result = subprocess.run([
         "qemu-system-aarch64", "-M", "virt", "-cpu", "cortex-a72", "-m", "768",
-        "-kernel", args.kernel.resolve(), "-initrd", initrd, "-no-reboot",
+        "-kernel", linux_image.resolve(), "-initrd", initrd, "-no-reboot",
         "-nodefaults", "-display", "none", "-monitor", "none", "-serial", "stdio",
         "-append", "console=ttyAMA0 rdinit=/init loglevel=3 panic=-1",
     ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
     print(result.stdout)
     if result.returncode != 0 or "HONDOWS SMOKE PASSED" not in result.stdout:
         raise SystemExit("ARM64 Linux smoke test failed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--kernel", type=Path, help="ARM64 Linux Image for QEMU virt")
+    mode.add_argument("--fixture", type=Path, help="Write a synthetic Windows root for device smoke tests")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="hondows-smoke-") as temp:
+        work = Path(temp)
+        if args.fixture:
+            fixtures(work, args.fixture.resolve())
+        else:
+            run_qemu(work, args.kernel)

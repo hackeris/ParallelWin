@@ -25,6 +25,10 @@ scripts/build.sh debug
 
 首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 会校验两份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的开源 `pntshell.exe`。Hvigor 的打包时间会改变 HAP 文件的字节内容。
 
+## 使用 WineHua 调试签名构建 Release HAP
+
+`scripts/build-winehua-test.sh 1000013` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。数字是测试设备上 WineHua 的版本号，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+
 ## 功能入口
 
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。

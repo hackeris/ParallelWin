@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Assemble a Release HAP with a local WineHua debug signing profile.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+project=$PWD
+version_code=${1:-}
+signing_profile=${HONDOWS_SIGNING_PROFILE:-../wineohos/.ohos/build-profile.debug.json5}
+if [[ ! "$version_code" =~ ^[1-9][0-9]*$ || ! -f "$signing_profile" ]]; then
+    echo '用法：scripts/build-winehua-test.sh <设备上 WineHua 的 versionCode>' >&2
+    echo '可用 HONDOWS_SIGNING_PROFILE 指定本地调试签名配置。' >&2
+    exit 2
+fi
+source scripts/environment.sh
+scripts/build-native.sh
+scripts/build-shell.sh
+
+# The staged build profile contains signing credentials. Keep the project private.
+umask 077
+mkdir -p .temp out/hap
+stage=$(mktemp -d "$project/.temp/winehua-test.XXXXXXXX")
+trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$stage"' EXIT
+cp -R AppScope hvigor "$stage/"
+cp build-profile.json5 hvigorfile.ts oh-package.json5 "$stage/"
+mkdir -p "$stage/entry/libs/arm64-v8a"
+cp -R entry/src "$stage/entry/"
+cp entry/{build-profile.json5,hvigorfile.ts,oh-package.json5,oh-package-lock.json5} "$stage/entry/"
+mkdir -p "$stage/entry/src/main/resources/rawfile"
+cp out/native/{libhondows,libhondows_child}.so "$stage/entry/libs/arm64-v8a/"
+cp out/guest/pntshell.exe "$stage/entry/src/main/resources/rawfile/"
+
+python3 - "$stage" "$signing_profile" "$version_code" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+stage = Path(sys.argv[1])
+profile = Path(sys.argv[2]).resolve(strict=True)
+code = int(sys.argv[3])
+
+
+def load(path):
+    return json.loads(re.sub(r",\s*([}\]])", r"\1", path.read_text(encoding="utf-8")))
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+app = stage / "AppScope/app.json5"
+data = load(app)
+data["app"].update(bundleName="app.hackeris.winehua", versionCode=code, versionName="0.1.0-hondows-test")
+save(app, data)
+
+build_profile = stage / "build-profile.json5"
+data = load(build_profile)
+config = load(profile)["app"]["signingConfigs"][0]
+for key in ("storeFile", "certpath", "profile"):
+    path = Path(config["material"][key]).expanduser()
+    if not path.is_absolute():
+        relative = profile.parent / path
+        path = relative if relative.is_file() else profile.parent / path.name
+    config["material"][key] = str(path.resolve(strict=True))
+data["app"]["signingConfigs"] = [config]
+data["app"]["products"][0]["signingConfig"] = config["name"]
+save(build_profile, data)
+PY
+
+(
+    cd "$stage"
+    ohpm install --all
+    hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon
+)
+hap="$stage/entry/build/default/outputs/default/entry-default-signed.hap"
+python3 "$project/scripts/verify-build.py" "$hap"
+java -jar "$HONDOWS_NDK/../toolchains/lib/hap-sign-tool.jar" verify-app -inFile "$hap" \
+    -outCertChain "$stage/cert-chain.cer" -outProfile "$stage/provision.p7b"
+python3 - "$hap" "$version_code" <<'PY'
+import json
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as hap:
+    app = json.loads(hap.read("module.json"))["app"]
+if app["bundleName"] != "app.hackeris.winehua" or app["versionCode"] != int(sys.argv[2]) or app["debug"]:
+    raise SystemExit("Unexpected package identity or build mode")
+print("WineHua bundle, version and Release mode verified")
+PY
+artifact="$project/out/hap/Hondows-winehua-release-signed.hap"
+install -m 0644 "$hap" "$artifact"
+printf '%s\n' "$artifact"
