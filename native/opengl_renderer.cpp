@@ -4,7 +4,7 @@
 #include "opengl_egl.hpp"
 
 #define GL_GLEXT_PROTOTYPES
-#include <GL/glcorearb.h>
+#include <GL/gl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -107,7 +107,35 @@ struct OpenGL {
     GL_ENTRY(Uniform1i);
     GL_ENTRY(UniformMatrix4fv);
     GL_ENTRY(Finish);
+    GL_ENTRY(Begin);
+    GL_ENTRY(End);
+    GL_ENTRY(Vertex3f);
+    GL_ENTRY(Normal3f);
+    GL_ENTRY(Color4f);
+    GL_ENTRY(ShadeModel);
+    GL_ENTRY(MatrixMode);
+    GL_ENTRY(LoadIdentity);
+    GL_ENTRY(PushMatrix);
+    GL_ENTRY(PopMatrix);
+    GL_ENTRY(Translatef);
+    GL_ENTRY(Rotatef);
+    GL_ENTRY(Frustum);
+    GL_ENTRY(Ortho);
+    GL_ENTRY(Lightfv);
+    GL_ENTRY(Materialfv);
+    GL_ENTRY(GenLists);
+    GL_ENTRY(NewList);
+    GL_ENTRY(EndList);
+    GL_ENTRY(CallList);
+    GL_ENTRY(DeleteLists);
 #undef GL_ENTRY
+
+    bool has_fixed_function() const
+    {
+        return Begin && End && Vertex3f && Normal3f && Color4f && ShadeModel && MatrixMode &&
+            LoadIdentity && PushMatrix && PopMatrix && Translatef && Rotatef && Frustum && Ortho &&
+            Lightfv && Materialfv && GenLists && NewList && EndList && CallList && DeleteLists;
+    }
 };
 
 struct Context {
@@ -163,6 +191,7 @@ public:
     {
         const auto& a = request.args;
         if (request.input_size > kTransferBytes || request.output_capacity > kTransferBytes) return {};
+        if (request.op >= Op::Begin && request.op <= Op::DeleteLists && !fixed_function_) return {};
         if (request.op == Op::Create) return create(a[0], a[1], a[2] != 0, request.context);
 
         auto found = contexts_.find(request.context);
@@ -366,6 +395,51 @@ public:
                                 static_cast<const GLfloat*>(transfer_));
             break;
         case Op::Finish: gl_.Finish(); break;
+        case Op::Begin: gl_.Begin(a[0]); break;
+        case Op::End: gl_.End(); break;
+        case Op::Vertex3f:
+            gl_.Vertex3f(std::bit_cast<GLfloat>(a[0]), std::bit_cast<GLfloat>(a[1]), std::bit_cast<GLfloat>(a[2]));
+            break;
+        case Op::Normal3f:
+            gl_.Normal3f(std::bit_cast<GLfloat>(a[0]), std::bit_cast<GLfloat>(a[1]), std::bit_cast<GLfloat>(a[2]));
+            break;
+        case Op::Color4f:
+            gl_.Color4f(std::bit_cast<GLfloat>(a[0]), std::bit_cast<GLfloat>(a[1]),
+                        std::bit_cast<GLfloat>(a[2]), std::bit_cast<GLfloat>(a[3]));
+            break;
+        case Op::ShadeModel: gl_.ShadeModel(a[0]); break;
+        case Op::MatrixMode: gl_.MatrixMode(a[0]); break;
+        case Op::LoadIdentity: gl_.LoadIdentity(); break;
+        case Op::PushMatrix: gl_.PushMatrix(); break;
+        case Op::PopMatrix: gl_.PopMatrix(); break;
+        case Op::Translatef:
+            gl_.Translatef(std::bit_cast<GLfloat>(a[0]), std::bit_cast<GLfloat>(a[1]), std::bit_cast<GLfloat>(a[2]));
+            break;
+        case Op::Rotatef:
+            gl_.Rotatef(std::bit_cast<GLfloat>(a[0]), std::bit_cast<GLfloat>(a[1]),
+                        std::bit_cast<GLfloat>(a[2]), std::bit_cast<GLfloat>(a[3]));
+            break;
+        case Op::Projection: {
+            GLdouble planes[6];
+            if (request.input_size != sizeof(planes)) return {};
+            std::memcpy(planes, transfer_, sizeof(planes));
+            const auto project = a[0] ? gl_.Frustum : gl_.Ortho;
+            project(planes[0], planes[1], planes[2], planes[3], planes[4], planes[5]);
+            break;
+        }
+        case Op::Lightfv:
+        case Op::Materialfv: {
+            const GLfloat values[] = {std::bit_cast<GLfloat>(a[2]), std::bit_cast<GLfloat>(a[3]),
+                                      std::bit_cast<GLfloat>(a[4]), std::bit_cast<GLfloat>(a[5])};
+            const auto set = request.op == Op::Lightfv ? gl_.Lightfv : gl_.Materialfv;
+            set(a[0], a[1], values);
+            break;
+        }
+        case Op::GenLists: return {1, gl_.GenLists(a[0]), 0};
+        case Op::NewList: gl_.NewList(a[0], a[1]); break;
+        case Op::EndList: gl_.EndList(); break;
+        case Op::CallList: gl_.CallList(a[0]); break;
+        case Op::DeleteLists: gl_.DeleteLists(a[0], a[1]); break;
         default: return {};
         }
         return {1, 0, 0};
@@ -593,6 +667,7 @@ private:
 
     const Egl& egl_;
     OpenGL gl_;
+    const bool fixed_function_ = gl_.has_fixed_function();
     void* transfer_;
     EGLDisplay display_ = EGL_NO_DISPLAY;
     EGLConfig config_ = nullptr;

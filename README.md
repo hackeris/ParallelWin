@@ -35,6 +35,8 @@ SDK 和工具路径由开发者提供。若 `hvigorw` 已在 `PATH` 中，构建
 
 `native/` 维护 Hondows 的 C++ 源码和 CMake 配置。`entry/` 维护 ArkTS 界面和原生接口的类型声明。`scripts/build.sh` 先编译原生库和 Windows 组件，再调用 Hvigor 组装 HAP。
 
+PocketNT 原生组件固定使用 CMake Release，鸿蒙 SDK 生成的编译参数包含 `-O2 -DNDEBUG`。Windows 侧的桌面组件、Direct3D 和 OpenGL DLL 由 Zig 使用 `-O2 -s` 构建。HAP 编译模式和签名类型均独立于这两组优化参数。
+
 ## 使用 WineHua 调试签名构建 Release HAP
 
 先将 `SIGNING_PROFILE` 设为 WineHua 的调试签名配置文件，将 `VERSION_CODE` 设为至少与测试设备上已安装的包相同的版本号。若单独安装了签名工具，用 `HAP_SIGN_TOOL` 指定 `hap-sign-tool.jar`。
@@ -59,6 +61,8 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-winehua-test.sh "${VERSION_
 6. 默认同步纯文本，可在「更多设置」→「剪贴板同步设置」关闭。Windows 内复制后会自动写入鸿蒙剪贴板。鸿蒙端读取获授权时，在鸿蒙复制后可直接在 Windows 里按 Ctrl+V 或使用右键粘贴。包声明且签名 Profile 获准使用剪贴板权限时，首次按 Ctrl+V 可直接向鸿蒙申请授权。普通调试包仍可使用 Windows 会话内的剪贴板，也可通过鸿蒙输入法手动输入或粘贴文本。
 
 镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/27de6a177896b6d1b7e329af06eb0458803213cc/docs/architecture.md)
+
+测试简体中文桌面时，使用 Windows 11 **ARM64 简体中文**安装镜像。在构建机用 `pntsetup list` 核对所选版本的语言是 `zh-CN`。导入器按镜像的默认语言提取对应的 MUI 资源和字体。导入后分别检查「开始」菜单、资源管理器和 `winver.exe` 的显示语言。更换镜像前，将当前 C 盘需要保留的文件复制到 D 盘或 E 盘。 [微软 Windows 11 Arm64 镜像](https://www.microsoft.com/zh-cn/software-download/windows11arm64)
 
 ## 发布验收
 
@@ -159,6 +163,26 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" ZINK_LIBS="$PWD/out/zink" scripts/build-w
 用 `opengl-present` 测量 `SwapBuffers`。先预热 20 帧，再测量 120 帧的调用耗时，最后放大窗口并在新尺寸下核对 OpenGL 读回和 GDI 窗口像素。Release 1000035 在 SLG-W10 上验证了两种架构的窗口放大和呈现。用同一签名包、同一个 x64 测试程序和 1040×609 客户区对比应用目录中的 DLL，提交 `ab57269` 的 DLL 约为 10.4–11.3 ms/帧，1000035 的 DLL 约为 6.7–7.0 ms/帧。该数据记录调用耗时，平板屏幕的实际帧率另行测量。
 
 Release 1000049 上，ARM64 和 x64 的 `opengl-present` 将客户区从 1024×558 放大到 1120×618，两种架构的 OpenGL 读回与 GDI 窗口像素均通过。x64 Dear ImGui 示例也显示了文字和控件。关闭硬件加速重新启动会话后，系统 OpenGL 1.1 的绘制和读回通过。
+
+用 `opengl-fixed-function` 验证兼容上下文中的即时绘制、矩阵、光照和显示列表。签名 Release 1000057 在 SLG-W10 上通过了 ARM64 和 x64 的 OpenGL 读回及 Windows 窗口像素核对。两种架构的原版 GLFW 3.4 Gears 也通过 Zink 持续显示动画。将 `GLFW_SOURCE` 指向 GLFW 3.4 源码，并在 Windows 应用目录放入对应架构的桥接 DLL。 [GLFW 3.4 源码](https://github.com/glfw/glfw/tree/7b6aead9fb88b3623e3b3725ebb42670cbe4c579)
+
+```bash
+test "$(git -C "${GLFW_SOURCE:?}" rev-parse HEAD)" = 7b6aead9fb88b3623e3b3725ebb42670cbe4c579
+glfw_sources=(context init input monitor platform vulkan window egl_context osmesa_context
+  null_init null_monitor null_window null_joystick win32_module win32_time win32_thread
+  win32_init win32_joystick win32_monitor win32_window wgl_context)
+for index in "${!glfw_sources[@]}"; do
+  glfw_sources[index]="$GLFW_SOURCE/src/${glfw_sources[index]}.c"
+done
+for cpu in aarch64 x86_64; do
+  mkdir -p "out/gears/$cpu"
+  zig cc -target "$cpu-windows-gnu" -O2 -D_GLFW_WIN32 -DUNICODE -D_UNICODE \
+    -I "$GLFW_SOURCE/include" -I "$GLFW_SOURCE/deps" "${glfw_sources[@]}" "$GLFW_SOURCE/examples/gears.c" \
+    -o "out/gears/$cpu/gears.exe" -lgdi32 -luser32 -lshell32
+done
+cp out/guest/wgl/opengl32.dll out/gears/aarch64/
+cp out/guest/wgl64/opengl32.dll out/gears/x86_64/
+```
 
 在 Linux 上复测该示例时，将 `IMGUI_SOURCE` 设为要使用的 Dear ImGui 源码目录。已有对应提交的检出时可跳过 `git clone`。以下命令为 Zig 提供 Windows 示例所用的大小写兼容头，生成两个架构的程序，并将各自的桥接 DLL 放在同一目录。
 

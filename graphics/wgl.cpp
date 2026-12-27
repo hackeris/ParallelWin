@@ -97,6 +97,17 @@ uint32_t gl_call(Op op, std::initializer_list<uint32_t> args = {}, const void* i
     return output ? packet.reply.output_size : packet.reply.value;
 }
 
+void fixed_function_vector(Op op, GLenum target, GLenum name, const GLfloat* values, unsigned count)
+{
+    if (!values) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    uint32_t words[4]{};
+    for (unsigned index = 0; index < count; ++index) words[index] = std::bit_cast<uint32_t>(values[index]);
+    gl_call(op, {target, name, words[0], words[1], words[2], words[3]});
+}
+
 HGLRC create_context(HDC dc, HGLRC share, uint32_t major, uint32_t minor, bool core)
 {
     RECT bounds{};
@@ -645,6 +656,99 @@ EXPORT GLenum APIENTRY glGetError()
     const auto saved = bridge_error;
     bridge_error = GL_NO_ERROR;
     return saved ? saved : gl_call(Op::GetError);
+}
+
+EXPORT void APIENTRY glBegin(GLenum mode) { gl_call(Op::Begin, {mode}); }
+EXPORT void APIENTRY glEnd() { gl_call(Op::End); }
+
+EXPORT void APIENTRY glVertex3f(GLfloat x, GLfloat y, GLfloat z)
+{
+    gl_call(Op::Vertex3f, {std::bit_cast<uint32_t>(x), std::bit_cast<uint32_t>(y), std::bit_cast<uint32_t>(z)});
+}
+
+EXPORT void APIENTRY glVertex2f(GLfloat x, GLfloat y) { glVertex3f(x, y, 0); }
+
+EXPORT void APIENTRY glNormal3f(GLfloat x, GLfloat y, GLfloat z)
+{
+    gl_call(Op::Normal3f, {std::bit_cast<uint32_t>(x), std::bit_cast<uint32_t>(y), std::bit_cast<uint32_t>(z)});
+}
+
+EXPORT void APIENTRY glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+{
+    gl_call(Op::Color4f, {std::bit_cast<uint32_t>(r), std::bit_cast<uint32_t>(g),
+                        std::bit_cast<uint32_t>(b), std::bit_cast<uint32_t>(a)});
+}
+
+EXPORT void APIENTRY glColor3f(GLfloat r, GLfloat g, GLfloat b) { glColor4f(r, g, b, 1); }
+EXPORT void APIENTRY glShadeModel(GLenum mode) { gl_call(Op::ShadeModel, {mode}); }
+EXPORT void APIENTRY glMatrixMode(GLenum mode) { gl_call(Op::MatrixMode, {mode}); }
+EXPORT void APIENTRY glLoadIdentity() { gl_call(Op::LoadIdentity); }
+EXPORT void APIENTRY glPushMatrix() { gl_call(Op::PushMatrix); }
+EXPORT void APIENTRY glPopMatrix() { gl_call(Op::PopMatrix); }
+
+EXPORT void APIENTRY glTranslatef(GLfloat x, GLfloat y, GLfloat z)
+{
+    gl_call(Op::Translatef, {std::bit_cast<uint32_t>(x), std::bit_cast<uint32_t>(y), std::bit_cast<uint32_t>(z)});
+}
+
+EXPORT void APIENTRY glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
+{
+    gl_call(Op::Rotatef, {std::bit_cast<uint32_t>(angle), std::bit_cast<uint32_t>(x),
+                         std::bit_cast<uint32_t>(y), std::bit_cast<uint32_t>(z)});
+}
+
+EXPORT void APIENTRY glFrustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
+                               GLdouble near_plane, GLdouble far_plane)
+{
+    const GLdouble planes[] = {left, right, bottom, top, near_plane, far_plane};
+    gl_call(Op::Projection, {1}, planes, sizeof(planes));
+}
+
+EXPORT void APIENTRY glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
+                             GLdouble near_plane, GLdouble far_plane)
+{
+    const GLdouble planes[] = {left, right, bottom, top, near_plane, far_plane};
+    gl_call(Op::Projection, {0}, planes, sizeof(planes));
+}
+
+EXPORT void APIENTRY glLightfv(GLenum light, GLenum name, const GLfloat* values)
+{
+    switch (name) {
+    case GL_AMBIENT:
+    case GL_DIFFUSE:
+    case GL_SPECULAR:
+    case GL_POSITION: fixed_function_vector(Op::Lightfv, light, name, values, 4); break;
+    case GL_SPOT_DIRECTION: fixed_function_vector(Op::Lightfv, light, name, values, 3); break;
+    case GL_SPOT_EXPONENT:
+    case GL_SPOT_CUTOFF:
+    case GL_CONSTANT_ATTENUATION:
+    case GL_LINEAR_ATTENUATION:
+    case GL_QUADRATIC_ATTENUATION: fixed_function_vector(Op::Lightfv, light, name, values, 1); break;
+    default: bridge_error = GL_INVALID_ENUM;
+    }
+}
+
+EXPORT void APIENTRY glMaterialfv(GLenum face, GLenum name, const GLfloat* values)
+{
+    switch (name) {
+    case GL_AMBIENT:
+    case GL_DIFFUSE:
+    case GL_SPECULAR:
+    case GL_EMISSION:
+    case GL_AMBIENT_AND_DIFFUSE: fixed_function_vector(Op::Materialfv, face, name, values, 4); break;
+    case GL_COLOR_INDEXES: fixed_function_vector(Op::Materialfv, face, name, values, 3); break;
+    case GL_SHININESS: fixed_function_vector(Op::Materialfv, face, name, values, 1); break;
+    default: bridge_error = GL_INVALID_ENUM;
+    }
+}
+
+EXPORT GLuint APIENTRY glGenLists(GLsizei count) { return gl_call(Op::GenLists, {static_cast<uint32_t>(count)}); }
+EXPORT void APIENTRY glNewList(GLuint list, GLenum mode) { gl_call(Op::NewList, {list, mode}); }
+EXPORT void APIENTRY glEndList() { gl_call(Op::EndList); }
+EXPORT void APIENTRY glCallList(GLuint list) { gl_call(Op::CallList, {list}); }
+EXPORT void APIENTRY glDeleteLists(GLuint list, GLsizei count)
+{
+    gl_call(Op::DeleteLists, {list, static_cast<uint32_t>(count)});
 }
 
 EXPORT void APIENTRY glViewport(GLint x, GLint y, GLsizei width, GLsizei height)

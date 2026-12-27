@@ -557,11 +557,89 @@ bool measure_present(HWND window, HDC dc)
     return true;
 }
 
-enum class GlProbe { Legacy, Modern, Hardware, Textured, Present, Framebuffer };
+bool draw_fixed_function(HDC dc, const RECT& bounds)
+{
+    const HMODULE driver = GetModuleHandleW(L"opengl32.dll");
+#define GL_EXPORT(name) const auto name = reinterpret_cast<decltype(&gl##name)>(GetProcAddress(driver, "gl" #name))
+    GL_EXPORT(MatrixMode);
+    GL_EXPORT(LoadIdentity);
+    GL_EXPORT(Ortho);
+    GL_EXPORT(Lightfv);
+    GL_EXPORT(ShadeModel);
+    GL_EXPORT(GenLists);
+    GL_EXPORT(NewList);
+    GL_EXPORT(Materialfv);
+    GL_EXPORT(Normal3f);
+    GL_EXPORT(Begin);
+    GL_EXPORT(Vertex2f);
+    GL_EXPORT(End);
+    GL_EXPORT(EndList);
+    GL_EXPORT(PushMatrix);
+    GL_EXPORT(Translatef);
+    GL_EXPORT(Rotatef);
+    GL_EXPORT(CallList);
+    GL_EXPORT(PopMatrix);
+    GL_EXPORT(DeleteLists);
+#undef GL_EXPORT
+    if (!MatrixMode || !LoadIdentity || !Ortho || !Lightfv || !ShadeModel || !GenLists || !NewList ||
+        !Materialfv || !Normal3f || !Begin || !Vertex2f || !End || !EndList || !PushMatrix || !Translatef ||
+        !Rotatef || !CallList || !PopMatrix || !DeleteLists) {
+        std::puts("OpenGL fixed-function exports are missing");
+        return false;
+    }
+    glViewport(0, 0, bounds.right, bounds.bottom);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    MatrixMode(GL_PROJECTION);
+    LoadIdentity();
+    Ortho(-1, 1, -1, 1, -1, 1);
+    MatrixMode(GL_MODELVIEW);
+    LoadIdentity();
+
+    const GLfloat light[] = {0, 0, 1, 0};
+    const GLfloat green[] = {0, 1, 0, 1};
+    Lightfv(GL_LIGHT0, GL_POSITION, light);
+    glEnable(GL_LIGHT0);
+    glEnable(GL_LIGHTING);
+    ShadeModel(GL_FLAT);
+    const GLuint list = GenLists(1);
+    if (!list) return false;
+    NewList(list, GL_COMPILE);
+    Materialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, green);
+    Normal3f(0, 0, 1);
+    Begin(GL_QUADS);
+    Vertex2f(-0.25f, -0.25f);
+    Vertex2f(0.25f, -0.25f);
+    Vertex2f(0.25f, 0.25f);
+    Vertex2f(-0.25f, 0.25f);
+    End();
+    EndList();
+    PushMatrix();
+    Translatef(0.5f, 0, 0);
+    Rotatef(90, 0, 0, 1);
+    CallList(list);
+    PopMatrix();
+    DeleteLists(list, 1);
+
+    const int x = 3 * bounds.right / 4;
+    const int y = bounds.bottom / 2;
+    std::array<GLubyte, 4> inside{}, outside{};
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, inside.data());
+    glReadPixels(bounds.right / 4, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside.data());
+    const GLenum error = glGetError();
+    const bool passed = error == GL_NO_ERROR && inside == std::array<GLubyte, 4>{0, 255, 0, 255} &&
+        outside == std::array<GLubyte, 4>{0, 0, 255, 255} && SwapBuffers(dc) &&
+        GetPixel(dc, x, bounds.bottom - 1 - y) == RGB(0, 255, 0);
+    std::printf("OpenGL fixed-function draw: %s, error %#x, inside %u %u %u, outside %u %u %u\n",
+                passed ? "passed" : "failed", error, inside[0], inside[1], inside[2], outside[0], outside[1], outside[2]);
+    return passed;
+}
+
+enum class GlProbe { Legacy, Modern, Hardware, Textured, Present, Framebuffer, FixedFunction };
 
 int opengl(GlProbe kind)
 {
-    const bool modern = kind != GlProbe::Legacy;
+    const bool modern = kind != GlProbe::Legacy && kind != GlProbe::FixedFunction;
     const bool hardware = kind != GlProbe::Legacy && kind != GlProbe::Modern;
     const bool textured = kind == GlProbe::Textured;
     const HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -620,9 +698,11 @@ int opengl(GlProbe kind)
     const auto* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     const bool zink = renderer && std::strstr(renderer, "zink") && !std::strstr(renderer, "llvmpipe") &&
                       !std::strstr(renderer, "lavapipe");
-    if (kind == GlProbe::Framebuffer) {
-        std::printf("OpenGL framebuffer backend: %s\n", renderer ? renderer : "unknown");
-        const bool passed = zink && draw_framebuffer(dc, bounds);
+    if (kind == GlProbe::Framebuffer || kind == GlProbe::FixedFunction) {
+        const bool framebuffer = kind == GlProbe::Framebuffer;
+        std::printf("OpenGL %s backend: %s\n", framebuffer ? "framebuffer" : "fixed-function",
+                    renderer ? renderer : "unknown");
+        const bool passed = zink && (framebuffer ? draw_framebuffer(dc, bounds) : draw_fixed_function(dc, bounds));
         wglMakeCurrent(nullptr, nullptr);
         wglDeleteContext(gl);
         ReleaseDC(window, dc);
@@ -685,5 +765,6 @@ int main(int argc, char** argv)
     if (std::strcmp(argv[1], "opengl-textured") == 0) return opengl(GlProbe::Textured);
     if (std::strcmp(argv[1], "opengl-present") == 0) return opengl(GlProbe::Present);
     if (std::strcmp(argv[1], "opengl-framebuffer") == 0) return opengl(GlProbe::Framebuffer);
+    if (std::strcmp(argv[1], "opengl-fixed-function") == 0) return opengl(GlProbe::FixedFunction);
     return 20;
 }
