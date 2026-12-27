@@ -1230,7 +1230,7 @@ index aa49901..630d6ea 100644
      if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
      if (g_ec) {  // what the translator had for it, its stack too
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
-index af982fd..ec81779 100644
+index af982fd..f4fc7eb 100644
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
 @@ -55,6 +55,7 @@
@@ -1246,10 +1246,28 @@ index af982fd..ec81779 100644
              lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
          } else if (display().services == 2) {
 -            if (kill(lsass, 0) != 0) {  // it has made its databases (nt/accounts.cpp), or cannot run
-+            if (lsass <= 0 || !process_alive(lsass)) {  // it has made its databases (nt/accounts.cpp), or cannot run
++            if (!host_process_alive(lsass)) {  // it has made its databases (nt/accounts.cpp), or cannot run
                  ke::reap_dead();
                  if (display().accounts.exchange(0) != kAccountsMaking) display().accounts = kAccountsReady;
                  else lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
+@@ -777,7 +778,7 @@ i64 now_us() {
+             display().event_log = 2;
+             run_program("r\t--no-console\t--system\tsc.exe\tstart\tEventLog", true);
+         }
+-        if (logon > 0 && kill(logon, 0) != 0) {
++        if (logon > 0 && !host_process_alive(logon)) {
+             logon = -1;
+             display().accounts = kAccountsReady;
+         }
+@@ -786,7 +787,7 @@ i64 now_us() {
+             setenv("POCKETNT_THEME_LOADER", "1", 1);
+             loader = run_program("r\t--no-console\trundll32.exe\tUXInit.dll,ThemesOnEarlyCreateSession", true);
+             unsetenv("POCKETNT_THEME_LOADER");
+-        } else if (display().theme == 2 && (loader < 0 || kill(loader, 0) != 0)) {
++        } else if (display().theme == 2 && !host_process_alive(loader)) {
+             display().theme = 3;
+         }
+         // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
 @@ -807,6 +808,9 @@ pid_t run_program(const std::string& line, bool service) {
          at = next;
      }
@@ -1269,10 +1287,30 @@ index af982fd..ec81779 100644
  
  void take_line(const std::string& line, Client* from = nullptr) {
 diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
-index 0c30fd4..33fc506 100644
+index 0c30fd4..7093956 100644
 --- a/kernel/src/win32k/session.cpp
 +++ b/kernel/src/win32k/session.cpp
-@@ -371,7 +371,9 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
+@@ -290,8 +290,8 @@ u64& session_slot(int i) { return root()->slots[i]; }
+ 
+ bool session_has(Slot i) { return root()->slots[i] != 0; }
+ 
+-bool process_alive(u32 pid) {
+-    pid_t p = static_cast<pid_t>(pid / 8);
++bool host_process_alive(pid_t p) {
++    if (p <= 0) return false;
+     if (kill(p, 0) != 0) return errno != ESRCH;
+     char path[48], buf[256];
+     snprintf(path, sizeof path, "/proc/%d/stat", p);
+@@ -305,6 +305,8 @@ bool process_alive(u32 pid) {
+     return !e || (e[2] != 'Z' && e[2] != 'X');  // a zombie is gone
+ }
+ 
++bool process_alive(u32 pid) { return host_process_alive(static_cast<pid_t>(pid / 8)); }
++
+ u64 now_ms() {
+     timespec ts;
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+@@ -371,7 +373,9 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
      r->magic = kMagic;
      setenv("POCKETNT_SESSION", "1", 1);
      display_init(w, h);
@@ -1283,10 +1321,19 @@ index 0c30fd4..33fc506 100644
      // The write end stays open in every process of the session; the host reads end of file
      // when the last is gone.
 diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
-index 7dfd586..ce99c36 100644
+index 7dfd586..f43a037 100644
 --- a/kernel/src/win32k/session.hpp
 +++ b/kernel/src/win32k/session.hpp
-@@ -26,7 +26,11 @@ namespace pn::win32k {
+@@ -10,6 +10,8 @@
+ // Windows code that composes the screen, takes input from outside and cleans up after
+ // processes that died. The host lives as long as any process of the session does.
+ #pragma once
++#include <sys/types.h>
++
+ #include <atomic>
+ #include <deque>
+ #include <map>
+@@ -26,7 +28,11 @@ namespace pn::win32k {
  void session_init(int screen_w, int screen_h, const std::string& socket, const std::vector<std::string>& kernel_args);
  // Descriptors of the session that a child kernel keeps (fixed numbers).
  constexpr int kSessionFd = 180, kLivenessFd = 181, kFrameFd = 182, kSoundFd = 183, kZygoteFd = 184, kTimeFd = 185,
@@ -1297,6 +1344,14 @@ index 7dfd586..ce99c36 100644
 +#endif
  // After AddressSpace::init: records the mapping, so Windows code sees it as memory.
  void session_register();
+ 
+@@ -139,6 +145,7 @@ T& shared_state(Slot i) {
+ 
+ bool session_has(Slot i);  // whether the slot's state exists yet
+ bool process_alive(u32 pid);  // a Windows process id of the session
++bool host_process_alive(pid_t pid);
+ u64 now_ms();
+ u64 session_id();   // random, the same in all its processes
  
 diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
 index 6f0bdd9..6ddfe84 100644
