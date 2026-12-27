@@ -23,6 +23,8 @@ std::atomic<int32_t> session_pid{0};
 std::atomic<int32_t> install_pid{0};
 std::atomic_bool probe_running{false};
 std::atomic<int> probe_output{-1};
+napi_deferred clipboard_pending = nullptr;
+std::chrono::steady_clock::time_point clipboard_deadline;
 
 void child_exited(int32_t pid, int32_t)
 {
@@ -58,10 +60,10 @@ napi_value string_value(napi_env env, const std::string& value)
     return result;
 }
 
-std::string text_value(napi_env env, napi_value value, bool multiline = false)
+std::string text_value(napi_env env, napi_value value, bool multiline = false, size_t max_bytes = 4096)
 {
     size_t length = 0;
-    if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok || length > 4096) return {};
+    if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok || length > max_bytes) return {};
     std::string result(length + 1, '\0');
     if (napi_get_value_string_utf8(env, value, result.data(), result.size(), &length) != napi_ok) return {};
     result.resize(length);
@@ -140,11 +142,21 @@ napi_value start(napi_env env, napi_callback_info info)
     return string_value(env, error);
 }
 
-napi_value stop(napi_env, napi_callback_info)
+void finish_clipboard(napi_env env, int state)
+{
+    if (!clipboard_pending) return;
+    auto result = display::take_clipboard_reply();
+    if (result.empty() && state == 2 && std::chrono::steady_clock::now() < clipboard_deadline) return;
+    napi_resolve_deferred(env, clipboard_pending, string_value(env, result.empty() ? "unavailable" : result));
+    clipboard_pending = nullptr;
+}
+
+napi_value stop(napi_env env, napi_callback_info)
 {
     const int32_t pid = session_pid.load();
     if (pid > 0) OH_Ability_KillChildProcess(pid);
     display::end();
+    finish_clipboard(env, 0);
     return nullptr;
 }
 
@@ -155,6 +167,7 @@ napi_value poll(napi_env env, napi_callback_info)
     else if (running(session_pid)) state = display::poll_frame();
     else if (probe_running) state = 4;
     else display::end();
+    finish_clipboard(env, state);
     napi_value result = nullptr;
     napi_create_int32(env, state, &result);
     return result;
@@ -298,6 +311,39 @@ napi_value ime_edit(napi_env env, napi_callback_info info)
     return nullptr;
 }
 
+napi_value request_clipboard(napi_env env, napi_callback_info info)
+{
+    napi_deferred deferred = nullptr;
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &deferred, &promise) != napi_ok) return nullptr;
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    std::string error;
+    if (clipboard_pending) {
+        error = "busy";
+    } else if (argc) {
+        size_t length = 0;
+        if (napi_get_value_string_utf8(env, arg, nullptr, 0, &length) != napi_ok || !length) {
+            error = "no-text";
+        } else if (length > display::kClipboardPayloadLimit) {
+            error = "too-large";
+        } else {
+            const auto text = text_value(env, arg, true, display::kClipboardPayloadLimit);
+            error = text.empty() ? "no-text" : display::request_clipboard(&text);
+        }
+    } else {
+        error = display::request_clipboard(nullptr);
+    }
+    if (error.empty()) {
+        clipboard_pending = deferred;
+        clipboard_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    } else {
+        napi_resolve_deferred(env, deferred, string_value(env, error));
+    }
+    return promise;
+}
+
 napi_value key(napi_env env, napi_callback_info info)
 {
     size_t argc = 2;
@@ -346,6 +392,7 @@ napi_value setup_exports(napi_env env, napi_value exports)
         {"text", nullptr, type_text, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"textFocus", nullptr, text_focus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"imeEdit", nullptr, ime_edit, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"requestClipboard", nullptr, request_clipboard, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"key", nullptr, key, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"wheel", nullptr, wheel, nullptr, nullptr, nullptr, napi_default, nullptr},
     };

@@ -11,5 +11,6 @@ export const pointer: (x: number, y: number, buttons: number) => void;
 export const text: (value: string) => void;
 export const textFocus: () => string;
 export const imeEdit: (focus: string, action: string, value: string) => void;
+export const requestClipboard: (text?: string) => Promise<string>;
 export const key: (value: number, down?: boolean) => void;
 export const wheel: (vertical: number, horizontal: number) => void;

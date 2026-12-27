@@ -2243,6 +2243,55 @@ index 95ce9d9..b8156f8 100644
  void draw_caret(u32* pixels, i32 width, i32 height, const Rect& part) {
      Caret& k = caret();
      if (!k.hwnd || k.hidden > 0) return;
+diff --git a/kernel/src/win32k/clipboard.cpp b/kernel/src/win32k/clipboard.cpp
+index 7d26d73..2cbd3ae 100644
+--- a/kernel/src/win32k/clipboard.cpp
++++ b/kernel/src/win32k/clipboard.cpp
+@@ -107,11 +107,12 @@ void clipboard_gone(u32 pid) {
+     std::erase_if(k.listeners, [](u64 h) { return !window(h); });
+ }
+ 
+-bool clipboard_text(std::u16string& s) {
++bool clipboard_text(std::u16string& s, u64 max_bytes) {
+     ClipItem* i = source(13);
+     u64 obj = i && i->global ? handle_object(i->handle, TYPE_CLIPDATA) : 0;
+     if (!obj) return false;
+     u64 n = *gp<u64>(obj + 8);
++    if (n > max_bytes) return false;
+     if (i->format == 13) {
+         s.assign(gp<char16_t>(obj + 16), n / 2);
+     } else {
+@@ -122,7 +123,30 @@ bool clipboard_text(std::u16string& s) {
+     return true;
+ }
+ 
++std::u16string clipboard_unescape(std::string_view text) {
++    std::string s;
++    s.reserve(text.size());
++    for (size_t i = 0; i < text.size(); ++i) {
++        if (text[i] == '\\' && i + 1 < text.size()) {
++            if (text[++i] == 'n') s += "\r\n";
++            else s += text[i];
++        } else {
++            s += text[i];
++        }
++    }
++    return cp_to_utf16(65001, s);
++}
++
++#ifdef __OHOS__
++bool clipboard_busy() {
++    return clip().open_thread && find_queue(clip().open_thread);
++}
++#endif
++
+ void clipboard_set_text(const std::u16string& s) {
++#ifdef __OHOS__
++    if (Window* owner = window(clip().owner)) send_notify(owner, 0x307 /*WM_DESTROYCLIPBOARD*/, 0, 0);
++#endif
+     clear();
+     clip().owner = 0;
+     auto* i = shm_new<ClipItem>();
 diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
 index 66e85f8..141315d 100644
 --- a/kernel/src/win32k/dxgk.cpp
@@ -2295,7 +2344,7 @@ index 66e85f8..141315d 100644
          return gpu_escape(*gp<::gpu::Escape>(data));
      PN_INFO("[dxgk] escape type %u code %x, %u bytes, is not known", gp<u32>(p)[2], code, size);
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
-index af982fd..0ff1bf3 100644
+index af982fd..c07361f 100644
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
 @@ -55,6 +55,7 @@
@@ -2306,20 +2355,47 @@ index af982fd..0ff1bf3 100644
  #include "../nls.hpp"
  #include "../nt/power.hpp"
  #include "draw.hpp"
-@@ -135,6 +136,10 @@ struct Client {
+@@ -135,6 +136,11 @@ struct Client {
      bool closed = false, minimized = false;
      i32 touch_x = -1, touch_y = -1;
      u32 touch = 0, shape = 1;
 +#ifdef __OHOS__
 +    u64 ime_target = 0;
 +    bool ime_password = false;
++    std::string clipboard_reply;  // Under UserGuard, like the clipboard itself.
 +#endif
      ~Client() {
          if (frame) munmap(frame, kFrameHeader + size_t(frame_w) * frame_h * 4);
          if (memory >= 0) ::close(memory);
-@@ -417,6 +422,17 @@ struct Outside {
+@@ -369,17 +375,21 @@ struct Outside {
+         bool minimized;
+         sstring title;
+     };
++#ifndef __OHOS__
+     u32 clip = 0;
++#endif
+     i32 count = -1;
+     bool records = false, shell = false;
+     std::map<u64, Known> windows;
+     void look(std::vector<std::string>& out) {
+         if (!ready()) return;
++#ifndef __OHOS__
+         if (session_has(SLOT_CLIPBOARD) && clipboard_sequence() != clip) {
+             clip = clipboard_sequence();
+             std::u16string s;
+             if (clipboard_text(s) && s.size() < 100000) out.push_back("p " + escape(s));
+         }
++#endif
+         i32 n = 0;
+         std::map<u64, Known> now;
+         for (Window* w = desktop()->first_child(); w; w = w->next()) {
+@@ -416,7 +426,21 @@ struct Outside {
+ 
  // What each connection is told of its own part.
  void look_at(Client& c, std::vector<std::string>& out) {
++#ifdef __OHOS__
++    if (!c.clipboard_reply.empty()) out.push_back(std::exchange(c.clipboard_reply, {}));
++#endif
      if (!ready()) return;
 +#ifdef __OHOS__
 +    if (!c.view) {
@@ -2335,7 +2411,7 @@ index af982fd..0ff1bf3 100644
      if (c.view) {
          Window* w = window(c.view);
          if (!w || !w->visible()) {
-@@ -760,7 +776,7 @@ i64 now_us() {
+@@ -760,7 +784,7 @@ i64 now_us() {
              display().services = 2;
              lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
          } else if (display().services == 2) {
@@ -2344,7 +2420,7 @@ index af982fd..0ff1bf3 100644
                  ke::reap_dead();
                  if (display().accounts.exchange(0) != kAccountsMaking) display().accounts = kAccountsReady;
                  else lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
-@@ -777,7 +793,7 @@ i64 now_us() {
+@@ -777,7 +801,7 @@ i64 now_us() {
              display().event_log = 2;
              run_program("r\t--no-console\t--system\tsc.exe\tstart\tEventLog", true);
          }
@@ -2353,7 +2429,7 @@ index af982fd..0ff1bf3 100644
              logon = -1;
              display().accounts = kAccountsReady;
          }
-@@ -786,7 +802,7 @@ i64 now_us() {
+@@ -786,7 +810,7 @@ i64 now_us() {
              setenv("POCKETNT_THEME_LOADER", "1", 1);
              loader = run_program("r\t--no-console\trundll32.exe\tUXInit.dll,ThemesOnEarlyCreateSession", true);
              unsetenv("POCKETNT_THEME_LOADER");
@@ -2362,7 +2438,7 @@ index af982fd..0ff1bf3 100644
              display().theme = 3;
          }
          // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
-@@ -807,6 +823,9 @@ pid_t run_program(const std::string& line, bool service) {
+@@ -807,6 +831,9 @@ pid_t run_program(const std::string& line, bool service) {
          at = next;
      }
      if (args.size() == g_args.size() + 1) return -1;
@@ -2372,22 +2448,96 @@ index af982fd..0ff1bf3 100644
      std::vector<char*> argv;
      for (auto& a : args) argv.push_back(a.data());
      argv.push_back(nullptr);
-@@ -821,6 +840,7 @@ pid_t run_program(const std::string& line, bool service) {
+@@ -821,10 +848,52 @@ pid_t run_program(const std::string& line, bool service) {
      }
      execv("/proc/self/exe", argv.data());
      _exit(127);
 +#endif
++}
++
++#ifdef __OHOS__
++constexpr size_t kClipboardPayloadLimit = 64 * 1024;
++
++// P id requests text. P id text replaces the clipboard and pastes into the foreground window.
++void clipboard_request(Client& client, const std::string& line) {
++    unsigned id = 0;
++    int end = 0;
++    if (std::sscanf(line.c_str(), "P %u%n", &id, &end) != 1 || !id) return;
++    const bool paste = size_t(end) < line.size();
++    if (paste && line[end] != ' ') return;
++
++    UserGuard lock;
++    if (client.view) return;
++    std::string result;
++    if (!ready()) result = "unavailable";
++    else if (clipboard_busy()) result = "busy";
++    else if (paste) {
++        const auto text = std::string_view(line).substr(end + 1);
++        if (text.empty() || text.find('\0') != std::string_view::npos) result = "no-text";
++        else if (text.size() > kClipboardPayloadLimit) result = "too-large";
++        else result = paste_clipboard_text(clipboard_unescape(text)) ? "ok" : "no-target";
++    } else {
++        std::u16string text;
++        if (clipboard_text(text, kClipboardPayloadLimit * 2 + 2) && !text.empty()) {
++            result = escape(text);
++            result = result.size() > kClipboardPayloadLimit ? "too-large" : "text " + result;
++        } else {
++            result = "no-text";
++        }
++    }
++    client.clipboard_reply = "P " + std::to_string(id) + ' ' + result;
++    display().ev.notify_all();
  }
++#endif
  
  void take_line(const std::string& line, Client* from = nullptr) {
+     if (line.empty()) return;
++#ifdef __OHOS__
++    if (from && line.starts_with("P ")) {
++        clipboard_request(*from, line);
++        return;
++    }
++#endif
+     if (line[0] == 'r') {
+         int edge = 0;
+         if (std::sscanf(line.c_str(), "r\tpntshell.exe\tedge\t%d", &edge) == 1) g_edge = edge;
+@@ -959,6 +1028,12 @@ void serve(std::shared_ptr<Client> c) {
+                 take_line(line, c.get());
+                 line.clear();
+             } else {
++#ifdef __OHOS__
++                if (line.size() > kClipboardPayloadLimit + 4096) {
++                    ::shutdown(c->fd, SHUT_RDWR);
++                    break;
++                }
++#endif
+                 line.push_back(buf[i]);
+             }
+         }
 diff --git a/kernel/src/win32k/input.cpp b/kernel/src/win32k/input.cpp
-index de06e3f..1fd08fc 100644
+index de06e3f..472c45c 100644
 --- a/kernel/src/win32k/input.cpp
 +++ b/kernel/src/win32k/input.cpp
-@@ -444,6 +444,22 @@ void wheel(i32 delta, bool sideways = false) {
+@@ -444,6 +444,38 @@ void wheel(i32 delta, bool sideways = false) {
  
  }  // namespace
  
++#ifdef __OHOS__
++bool paste_clipboard_text(const std::u16string& text) {
++    Window* focus = keyboard_target();
++    if (!focus || !focus->tid || !enabled(focus) || !really_visible(focus)) return false;
++    const u32 mods = key_modifiers();
++    if (mods & (1 | 4 | 8)) return false;
++    clipboard_set_text(text);
++    const bool hold_ctrl = !(mods & 2);
++    if (hold_ctrl) key(0xA2, true);
++    key('V', true);
++    key('V', false);
++    if (hold_ctrl) key(0xA2, false);
++    return true;
++}
++#endif
++
 +u64 text_focus(bool& password) {
 +    password = false;
 +    if (!session_has(SLOT_INPUT)) return 0;
@@ -2407,7 +2557,7 @@ index de06e3f..1fd08fc 100644
  void input_line(const std::string& line) {
      if (line.size() < 2) return;
      const char* a = line.c_str() + 2;
-@@ -464,6 +480,39 @@ void input_line(const std::string& line) {
+@@ -464,6 +496,39 @@ void input_line(const std::string& line) {
          for (char16_t ch : s) character(ch == u'\n' ? u'\r' : ch);
          break;
      }
@@ -2447,6 +2597,25 @@ index de06e3f..1fd08fc 100644
      case 'w': {
          int d = 0;
          if (std::sscanf(a, "%d", &d) == 1) wheel(d);
+@@ -481,17 +546,7 @@ void input_line(const std::string& line) {
+         break;
+     }
+     case 'p': {
+-        std::string s;
+-        for (const char* p = a; *p; ++p) {
+-            if (*p == '\\' && p[1]) {
+-                ++p;
+-                if (*p == 'n') s += "\r\n";
+-                else s += *p;
+-            } else {
+-                s += *p;
+-            }
+-        }
+-        clipboard_set_text(cp_to_utf16(65001, s));
++        clipboard_set_text(clipboard_unescape(a));
+         break;
+     }
+     case 'd': {  // for debugging: the windows, in z-order
 diff --git a/kernel/src/win32k/opengl.cpp b/kernel/src/win32k/opengl.cpp
 new file mode 100644
 index 0000000..eb8892b
@@ -2703,7 +2872,7 @@ index 6f0bdd9..6ddfe84 100644
          PN_INFO("[win32k] CreateWindowEx: no class '%s' '%s' (atom %x)", narrow(cname.text).c_str(),
                  narrow(vname.text).c_str(), cname.atom);
 diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
-index e50e36b..6f87fc2 100644
+index e50e36b..1c9af8f 100644
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
 @@ -463,6 +463,8 @@ Display& display();
@@ -2715,6 +2884,21 @@ index e50e36b..6f87fc2 100644
  // The caret of a program that draws its own (drawncaret.cpp), found in what a picture's changes look like.
  class DrawnCaret {
  public:
+@@ -478,8 +480,13 @@ private:
+     State* s_;
+ };
+ u32 clipboard_sequence();
+-bool clipboard_text(std::u16string& s);  // for the outside
++bool clipboard_text(std::u16string& s, u64 max_bytes = ~u64{0});  // for the outside
+ void clipboard_set_text(const std::u16string& s);
++std::u16string clipboard_unescape(std::string_view text);
++#ifdef __OHOS__
++bool clipboard_busy();
++bool paste_clipboard_text(const std::u16string& text);
++#endif
+ void clipboard_gone(u32 pid);
+ void cursors_gone(u32 pid);
+ void menus_gone(u32 pid);
 diff --git a/setup/main.cpp b/setup/main.cpp
 index 6d71356..2d9d82f 100644
 --- a/setup/main.cpp

@@ -39,6 +39,9 @@ std::string socket_name;
 int socket_fd = -1;
 std::string lines;
 std::string ime_focus;
+uint32_t clipboard_serial = 0;
+std::string clipboard_expected;
+std::string clipboard_reply;
 std::deque<int> frame_fds;
 void* mapping = MAP_FAILED;
 size_t mapped_size = 0;
@@ -66,9 +69,21 @@ void close_socket()
     sent = {};
     lines.clear();
     ime_focus.clear();
+    clipboard_expected.clear();
+    clipboard_reply.clear();
     for (const int fd : frame_fds) close(fd);
     frame_fds.clear();
     clear_frame();
+}
+
+bool send_command(const std::string& line)
+{
+    if (socket_fd < 0 || line.find('\n') != std::string::npos) return false;
+    const auto data = line + '\n';
+    const ssize_t count = send(socket_fd, data.data(), data.size(), MSG_NOSIGNAL);
+    if (count == static_cast<ssize_t>(data.size())) return true;
+    if (count >= 0 || (errno != EAGAIN && errno != EINTR)) close_socket();
+    return false;
 }
 
 bool send_size()
@@ -170,6 +185,10 @@ bool receive()
             lines.erase(0, newline + 1);
             if (line.starts_with("f ") && !map_frame(line)) return false;
             if (line.starts_with("I ")) ime_focus = line.substr(2);
+            if (!clipboard_expected.empty() && line.starts_with(clipboard_expected)) {
+                clipboard_reply = line.substr(clipboard_expected.size());
+                clipboard_expected.clear();
+            }
         }
         if (lines.size() > 256 * 1024) return false;
     }
@@ -294,12 +313,7 @@ int poll_frame()
 
 bool send_line(const std::string& line)
 {
-    if (socket_fd < 0 || line.size() > 4096 || line.find('\n') != std::string::npos) return false;
-    const auto data = line + '\n';
-    const ssize_t count = send(socket_fd, data.data(), data.size(), MSG_NOSIGNAL);
-    if (count == static_cast<ssize_t>(data.size())) return true;
-    if (count >= 0 || (errno != EAGAIN && errno != EINTR)) close_socket();
-    return false;
+    return line.size() <= 4096 && send_command(line);
 }
 
 void pointer(int x, int y, int buttons)
@@ -310,4 +324,42 @@ void pointer(int x, int y, int buttons)
 }
 
 const std::string& text_focus() { return ime_focus; }
+
+std::string request_clipboard(const std::string* text)
+{
+    std::string escaped;
+    if (text) {
+        for (size_t i = 0; i < text->size(); ++i) {
+            const char ch = (*text)[i];
+            if (ch == '\r' && i + 1 < text->size() && (*text)[i + 1] == '\n') continue;
+            if (ch == '\n' || ch == '\r') escaped += "\\n";
+            else if (ch == '\\') escaped += "\\\\";
+            else escaped += ch;
+            if (escaped.size() > kClipboardPayloadLimit) return "too-large";
+        }
+    }
+    if (++clipboard_serial == 0) ++clipboard_serial;
+    const std::string command = "P " + std::to_string(clipboard_serial);
+    clipboard_reply.clear();
+    clipboard_expected.clear();
+    if (!send_command(text ? command + ' ' + escaped : command)) return "unavailable";
+    clipboard_expected = command + ' ';
+    return {};
+}
+
+std::string take_clipboard_reply()
+{
+    auto reply = std::exchange(clipboard_reply, {});
+    if (!reply.starts_with("text ")) return reply;
+    std::string text = "text ";
+    for (size_t i = text.size(); i < reply.size(); ++i) {
+        if (reply[i] == '\\' && i + 1 < reply.size()) {
+            ++i;
+            text += reply[i] == 'n' ? '\n' : reply[i];
+        } else {
+            text += reply[i];
+        }
+    }
+    return text;
+}
 }

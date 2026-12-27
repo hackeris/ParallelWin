@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
-import { systemDateTime } from '@kit.BasicServicesKit';
+import { pasteboard, systemDateTime } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import nt from 'libhondows.so';
 import { DesktopIme } from './DesktopIme';
@@ -12,7 +12,7 @@ const DESKTOP_FOCUS: string = 'windows-desktop';
 const GRAPHICS_SETTINGS: string = '/gpu.experimental';
 
 enum DesktopPanel {
-  Closed, Menu, Keyboard, Programs, Files, Log
+  Closed, Menu, Keyboard, Clipboard, Programs, Files, Log
 }
 
 class DesktopSurface extends XComponentController {
@@ -40,6 +40,8 @@ struct Index {
   @State private details: string = '';
   @State private fullscreen: boolean = false;
   @State private desktopPanel: DesktopPanel = DesktopPanel.Closed;
+  @State private clipboardBusy: boolean = false;
+  @State private clipboardStatus: string = '';
   @State private showFiles: boolean = false;
   @State private showGraphics: boolean = false;
   @State private hardwareGraphics: boolean = false;
@@ -74,6 +76,7 @@ struct Index {
   private ime: DesktopIme = new DesktopIme();
   private desktopFocused: boolean = false;
   private pageVisible: boolean = true;
+  private clipboardPanel: number = 0;
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -122,6 +125,7 @@ struct Index {
 
   onPageHide(): void {
     this.pageVisible = false;
+    this.clipboardPanel++;
     this.ime.sync('', this.getUIContext());
     this.releaseInput();
   }
@@ -433,6 +437,54 @@ struct Index {
       void this.refreshFiles();
     } else if (panel === DesktopPanel.Log) {
       void this.loadLog();
+    } else if (panel === DesktopPanel.Clipboard) {
+      this.clipboardPanel++;
+      this.clipboardStatus = '';
+    }
+  }
+
+  private clipboardActive(panel: number): boolean {
+    return this.pageVisible && this.fullscreen && this.mode === 2 &&
+      this.desktopPanel === DesktopPanel.Clipboard && this.clipboardPanel === panel;
+  }
+
+  private async transferClipboard(paste: boolean): Promise<void> {
+    const panel = this.clipboardPanel;
+    if (this.clipboardBusy || !this.clipboardActive(panel)) return;
+    this.clipboardBusy = true;
+    this.clipboardStatus = '';
+    try {
+      const board = pasteboard.getSystemPasteboard();
+      let reply: string;
+      if (paste) {
+        const data = await board.getData();
+        if (!this.clipboardActive(panel)) return;
+        const text = data.getPrimaryText();
+        reply = text ? await nt.requestClipboard(text) : 'no-text';
+      } else {
+        reply = await nt.requestClipboard();
+      }
+      if (!this.clipboardActive(panel)) return;
+      if (reply === 'ok') {
+        this.selectDesktopPanel(DesktopPanel.Closed);
+      } else if (reply.startsWith('text ') && reply.length > 5) {
+        await board.setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, reply.substring(5)));
+        if (this.clipboardActive(panel)) this.clipboardStatus = '已复制到鸿蒙';
+      } else if (reply === 'busy') {
+        this.clipboardStatus = 'Windows 剪贴板正在使用，请重试';
+      } else if (reply === 'no-target') {
+        this.clipboardStatus = '请先在 Windows 中选中要粘贴的位置';
+      } else if (reply === 'too-large') {
+        this.clipboardStatus = '剪贴板文本过长';
+      } else if (reply === 'no-text') {
+        this.clipboardStatus = '剪贴板中没有可用的纯文本';
+      } else {
+        this.clipboardStatus = '无法连接 Windows 剪贴板，请重试';
+      }
+    } catch (error) {
+      if (this.clipboardActive(panel)) this.clipboardStatus = '无法访问鸿蒙剪贴板';
+    } finally {
+      this.clipboardBusy = false;
     }
   }
 
@@ -692,6 +744,24 @@ struct Index {
   }
 
   @Builder
+  private ClipboardPanel() {
+    Row({ space: 8 }) {
+      PasteButton()
+        .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+          if (result === PasteButtonOnClickResult.SUCCESS) {
+            void this.transferClipboard(true);
+          } else {
+            this.clipboardStatus = '未获得鸿蒙剪贴板访问权限';
+          }
+        });
+      Button('复制到鸿蒙').enabled(!this.clipboardBusy).onClick(() => void this.transferClipboard(false));
+      if (this.clipboardStatus) {
+        Text(this.clipboardStatus).fontColor('#A8C2D0').layoutWeight(1);
+      }
+    }.width('100%');
+  }
+
+  @Builder
   private ProgramPanel() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
@@ -749,6 +819,8 @@ struct Index {
           Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End }) {
             Button('中文输入').margin(4).enabled(this.mode === 2)
               .onClick(() => this.selectDesktopPanel(DesktopPanel.Keyboard));
+            Button('剪贴板').margin(4).enabled(this.mode === 2)
+              .onClick(() => this.selectDesktopPanel(DesktopPanel.Clipboard));
             Button('应用').margin(4).enabled(this.mode === 2)
               .onClick(() => this.selectDesktopPanel(DesktopPanel.Programs));
             Button('文件').margin(4).enabled(this.mode === 2)
@@ -765,6 +837,8 @@ struct Index {
           }.width('100%');
           if (this.desktopPanel === DesktopPanel.Keyboard) {
             this.KeyboardBar();
+          } else if (this.desktopPanel === DesktopPanel.Clipboard) {
+            this.ClipboardPanel();
           } else if (this.desktopPanel === DesktopPanel.Programs) {
             this.ProgramPanel();
             Text(this.status).fontColor('#A8C2D0').width('100%');
