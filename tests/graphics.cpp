@@ -2,11 +2,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <GL/wglext.h>
 
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
@@ -55,6 +58,131 @@ int direct3d(D3D_DRIVER_TYPE driver)
     context->Unmap(readback.ptr, 0);
     std::puts(matches ? "D3D11 render and readback passed" : "D3D11 readback color mismatch");
     return matches ? 0 : 5;
+}
+
+bool check_d3d(HRESULT result, const char* operation)
+{
+    if (SUCCEEDED(result)) return true;
+    std::printf("%s: %#lx\n", operation, static_cast<unsigned long>(result));
+    return false;
+}
+
+bool draw_msaa(ID3D11Device* device, ID3D11DeviceContext* context, UINT count, DXGI_FORMAT format,
+               ID3D11VertexShader* vertex, ID3D11PixelShader* pixel)
+{
+    const bool bgra = format != DXGI_FORMAT_R8G8B8A8_UNORM;
+    const bool srgb = format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = 16;
+    desc.Height = 16;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = bgra ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    desc.SampleDesc.Count = count;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    Com<ID3D11Texture2D> color;
+    if (!check_d3d(device->CreateTexture2D(&desc, nullptr, &color.ptr), "CreateTexture2D (MSAA color)")) return false;
+
+    D3D11_RENDER_TARGET_VIEW_DESC target_desc{};
+    target_desc.Format = format;
+    target_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+    Com<ID3D11RenderTargetView> target;
+    if (!check_d3d(device->CreateRenderTargetView(color.ptr, &target_desc, &target.ptr), "CreateRenderTargetView (MSAA)")) return false;
+
+    desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    Com<ID3D11Texture2D> depth;
+    Com<ID3D11DepthStencilView> depth_view;
+    if (!check_d3d(device->CreateTexture2D(&desc, nullptr, &depth.ptr), "CreateTexture2D (MSAA depth)") ||
+        !check_d3d(device->CreateDepthStencilView(depth.ptr, nullptr, &depth_view.ptr), "CreateDepthStencilView (MSAA)")) return false;
+
+    desc.Format = srgb ? DXGI_FORMAT_B8G8R8A8_TYPELESS : format;
+    desc.SampleDesc.Count = 1;
+    desc.BindFlags = 0;
+    Com<ID3D11Texture2D> resolved;
+    if (!check_d3d(device->CreateTexture2D(&desc, nullptr, &resolved.ptr), "CreateTexture2D (resolved)")) return false;
+
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Com<ID3D11Texture2D> readback;
+    if (!check_d3d(device->CreateTexture2D(&desc, nullptr, &readback.ptr), "CreateTexture2D (readback)")) return false;
+
+    const float red[] = {1, 0, 0, 1};
+    context->ClearRenderTargetView(target.ptr, red);
+    context->ClearDepthStencilView(depth_view.ptr, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    context->OMSetRenderTargets(1, &target.ptr, depth_view.ptr);
+    context->OMSetBlendState(nullptr, nullptr, 1);  // Draw to sample zero only.
+    const D3D11_VIEWPORT viewport = {0, 0, 16, 16, 0, 1};
+    context->RSSetViewports(1, &viewport);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(vertex, nullptr, 0);
+    context->PSSetShader(pixel, nullptr, 0);
+    context->Draw(3, 0);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    context->ResolveSubresource(resolved.ptr, 0, color.ptr, 0, format);
+    context->CopyResource(readback.ptr, resolved.ptr);
+
+    D3D11_MAPPED_SUBRESOURCE pixels{};
+    if (!check_d3d(context->Map(readback.ptr, 0, D3D11_MAP_READ, 0, &pixels), "Map (MSAA readback)")) return false;
+    const auto* bytes = static_cast<const unsigned char*>(pixels.pData) + 8 * pixels.RowPitch + 8 * 4;
+    const unsigned r = bytes[bgra ? 2 : 0], g = bytes[1], b = bytes[bgra ? 0 : 2], a = bytes[3];
+    const auto encode = [srgb](double linear) {
+        return std::lround(255 * (srgb ? 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055 : linear));
+    };
+    const int expected_green = encode(1.0 / count);
+    const int expected_red = encode(1 - 1.0 / count);
+    const bool matches = std::abs(int(r) - expected_red) <= 1 &&
+                         std::abs(int(g) - expected_green) <= 1 && b == 0 && a == 255;
+    std::printf("D3D11 %s %ux MSAA draw and resolve %s, RGBA %u %u %u %u\n",
+                srgb ? "BGRA8 sRGB" : bgra ? "BGRA8" : "RGBA8", count, matches ? "passed" : "failed", r, g, b, a);
+    context->Unmap(readback.ptr, 0);
+    return matches;
+}
+
+int direct3d_msaa()
+{
+    Com<ID3D11Device> device;
+    Com<ID3D11DeviceContext> context;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (!check_d3d(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
+                                    &device.ptr, nullptr, &context.ptr), "D3D11CreateDevice (MSAA)")) return 31;
+
+    const auto library = LoadLibraryW(L"d3dcompiler_47.dll");
+    const auto compile = library ? reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(library, "D3DCompile")) : nullptr;
+    if (!compile) {
+        std::puts("D3DCompile from d3dcompiler_47.dll is required");
+        return 32;
+    }
+    const char shader[] = R"(
+        float4 vs(uint id : SV_VertexID) : SV_Position {
+            return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0.5, 1);
+        }
+        float4 ps() : SV_Target { return float4(0, 1, 0, 1); }
+    )";
+    Com<ID3DBlob> vs, ps;
+    if (!check_d3d(compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs.ptr, nullptr), "D3DCompile (vertex)") ||
+        !check_d3d(compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps.ptr, nullptr), "D3DCompile (pixel)")) return 33;
+    Com<ID3D11VertexShader> vertex;
+    Com<ID3D11PixelShader> pixel;
+    if (!check_d3d(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex.ptr), "CreateVertexShader") ||
+        !check_d3d(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel.ptr), "CreatePixelShader")) return 34;
+
+    bool drew = false;
+    struct ColorFormat { DXGI_FORMAT format; const char* name; };
+    const ColorFormat formats[] = {{DXGI_FORMAT_R8G8B8A8_UNORM, "RGBA8"}, {DXGI_FORMAT_B8G8R8A8_UNORM, "BGRA8"},
+                                   {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, "BGRA8 sRGB"}};
+    for (const auto [format, name] : formats) {
+        for (const UINT count : {2u, 4u, 8u}) {
+            UINT color_levels = 0, depth_levels = 0;
+            if (!check_d3d(device->CheckMultisampleQualityLevels(format, count, &color_levels), "CheckMultisampleQualityLevels (color)") ||
+                !check_d3d(device->CheckMultisampleQualityLevels(DXGI_FORMAT_D24_UNORM_S8_UINT, count, &depth_levels), "CheckMultisampleQualityLevels (D24S8)")) return 35;
+            std::printf("D3D11 %ux MSAA quality levels, %s %u, D24S8 %u\n", count, name, color_levels, depth_levels);
+            if (!color_levels || !depth_levels) continue;
+            if (!draw_msaa(device.ptr, context.ptr, count, format, vertex.ptr, pixel.ptr)) return 36;
+            drew = true;
+        }
+    }
+    return drew ? 0 : 37;
 }
 
 int direct3d_window(D3D_DRIVER_TYPE driver)
@@ -379,6 +507,7 @@ int main(int argc, char** argv)
 {
     if (argc == 1 || std::strcmp(argv[1], "warp") == 0) return direct3d(D3D_DRIVER_TYPE_WARP);
     if (std::strcmp(argv[1], "hardware") == 0) return direct3d(D3D_DRIVER_TYPE_HARDWARE);
+    if (std::strcmp(argv[1], "hardware-msaa") == 0) return direct3d_msaa();
     if (std::strcmp(argv[1], "warp-window") == 0) return direct3d_window(D3D_DRIVER_TYPE_WARP);
     if (std::strcmp(argv[1], "hardware-window") == 0) return direct3d_window(D3D_DRIVER_TYPE_HARDWARE);
     if (std::strcmp(argv[1], "opengl") == 0) return opengl(GlProbe::Legacy);

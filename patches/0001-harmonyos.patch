@@ -77,6 +77,38 @@ index 0000000..c1412a4
 +}
 +
 +} // namespace pntgl
+diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
+index 46ca8d7..d0c8979 100644
+--- a/driver/common/protocol.hpp
++++ b/driver/common/protocol.hpp
+@@ -19,6 +19,14 @@ constexpr u32 kRingSize = 16u << 20;   // a power of two; the ring follows the h
+ constexpr u32 kHeader = 4096;
+ constexpr u32 kGpuAdapter = 0x40000080;  // the kernel's handle of the adapter
+ constexpr u32 kArenaTail = 65536;        // the end of an arena stays free: constants are bound 64 KB at a time
++constexpr u32 kPerFormatSamples = 1;
++constexpr u32 kDxgiFormats = 192;
++constexpr u8 kSampleCounts = 2 | 4 | 8;
++
++struct MultisampleCaps {
++    u8 target;              // Supported sample counts for render and depth targets
++    u8 load;                // Supported sample counts for shader reads
++};
+ 
+ struct Header {
+     volatile u32 head;       // bytes written, ever
+@@ -30,8 +38,11 @@ struct Header {
+     volatile u32 ready;
+     u32 max_samples;         // bits: 2, 4, 8
+     u64 timestamp_frequency;
+-    u8 formats[192];         // Features of each DXGI format
++    u8 formats[kDxgiFormats]; // Features of each DXGI format
++    u32 sample_caps_version;
++    MultisampleCaps samples[kDxgiFormats];
+ };
++static_assert(sizeof(Header) <= kHeader);
+ enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, Decoded = 64, Filtered = 128 };
+ 
+ // D3DKMTEscape on the GPU adapter: driver-private data for the kernel.
 diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 index 0508b5c..b45ceab 100644
 --- a/driver/gpu/dxbc.cpp
@@ -92,8 +124,27 @@ index 0508b5c..b45ceab 100644
              u32 value = 0;
              auto whole = [&] {
                  if (value) return value;
+diff --git a/driver/gpu/formats.hpp b/driver/gpu/formats.hpp
+index 05b5b0b..d79469c 100644
+--- a/driver/gpu/formats.hpp
++++ b/driver/gpu/formats.hpp
+@@ -71,4 +71,14 @@ inline Format format_of(uint32_t dxgi) {
+     return {};
+ }
+ 
++// DXGI typeless parents whose views may be used on multisampled images.
++inline uint32_t multisample_family(uint32_t dxgi) {
++    static constexpr uint8_t first[] = {1, 5, 9, 15, 19, 23, 26, 27, 33, 39, 44, 48, 53, 60, 65};
++    for (unsigned i = 1; i < sizeof first; ++i)
++        if (dxgi < first[i]) return first[i - 1];
++    if (dxgi == 87 || dxgi == 91) return 90;  // B8G8R8A8
++    if (dxgi == 88 || dxgi == 93) return 92;  // B8G8R8X8
++    return dxgi;
++}
++
+ }  // namespace gpu
 diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index 0eea9da..75bd9b9 100644
+index 0eea9da..9a0cc94 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
 @@ -10,6 +10,7 @@
@@ -153,8 +204,81 @@ index 0eea9da..75bd9b9 100644
  PFN_vkGetMemoryFdPropertiesKHR p_fd_types;
  VkPhysicalDeviceFeatures g_can;
  
-@@ -168,7 +181,12 @@ u32 memory_type(u32 bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoi
+@@ -166,9 +179,85 @@ u32 memory_type(u32 bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoi
+     return t;
+ }
  
++VkImageCreateFlags image_flags(const Format& format, bool depth) {
++    if (depth) return 0;
++    if (format.block > 1 && !format.decode) return VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++    return VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
++}
++
++VkImageUsageFlags image_usage(u32 bind, bool depth) {
++    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    if (bind & 0x8) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
++    if (bind & 0x20) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++    if (depth && (bind & 0x40)) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++    if (bind & 0x80) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++    return usage;
++}
++
++#ifdef __OHOS__
++void init_multisample_caps(bool tell) {
++    u8 family_counts[kDxgiFormats];
++    std::fill(std::begin(family_counts), std::end(family_counts), kSampleCounts);
++    auto query = [](const Format& format, bool depth, bool sampled) -> u8 {
++        VkImageFormatProperties props{};
++        const u32 bind = (depth ? 0x40 : 0x20) | (sampled ? 0x8 : 0);
++        const VkFormat vk = depth ? format.depth : format.color;
++        if (vkGetPhysicalDeviceImageFormatProperties(g_physical, vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
++                image_usage(bind, depth), image_flags(format, depth), &props) != VK_SUCCESS) return 0;
++        VkSampleCountFlags counts = props.sampleCounts;
++        if (sampled && depth && format.view == 3) counts &= g_props.limits.sampledImageStencilSampleCounts;
++        return counts & kSampleCounts;
++    };
++    for (u32 i = 1; i < kDxgiFormats; ++i) {
++        const u8 features = g_header->formats[i];
++        const Format format = format_of(i);
++        if (format.block > 1 || !(format.color || format.depth)) continue;
++        const bool color = (features & Target) && i != 40 && i != 55;  // typed depth-only formats
++        const bool depth = features & Depth;
++        const u32 family = multisample_family(i);
++        if (!color && !depth) {
++            // A required view (such as SNORM) may be unavailable as an attachment.
++            // D3D11 rejects the device if only the other renderable members expose MSAA.
++            family_counts[family] = 0;
++            continue;
++        }
++        u8 counts = kSampleCounts;
++        u8 load = kSampleCounts;
++        if (color) {
++            counts &= query(format, false, false);
++            load &= query(format, false, true);
++        }
++        if (depth) {
++            counts &= query(format, true, false);
++            load &= query(format, true, true);
++        }
++        family_counts[family] &= counts;
++        const bool plane = i == 21 || i == 22 || i == 46 || i == 47;
++        const bool depth_only = i == 20 || i == 40 || i == 45 || i == 55;
++        g_header->samples[i] = {u8(plane ? 0 : counts), u8(depth_only ? 0 : load)};
++    }
++    for (u32 i = 1; i < kDxgiFormats; ++i) {
++        auto& caps = g_header->samples[i];
++        const u8 counts = family_counts[multisample_family(i)];
++        caps.target &= counts;
++        // The DDI exposes shader reads as a single bit, for all advertised counts.
++        caps.load = (caps.load & counts) == counts ? counts : 0;
++    }
++    g_header->sample_caps_version = kPerFormatSamples;
++    if (tell) log("[gpu] MSAA sample masks: RGBA8 %u, BGRA8 %u, D24S8 %u, D32 %u",
++                  g_header->samples[28].target, g_header->samples[87].target,
++                  g_header->samples[45].target, g_header->samples[40].target);
++}
++#endif
++
  void init_device() {
      VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
 -    app.apiVersion = VK_API_VERSION_1_3;
@@ -167,7 +291,7 @@ index 0eea9da..75bd9b9 100644
      VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
      ic.pApplicationInfo = &app;
      VK(vkCreateInstance(&ic, nullptr, &g_instance));
-@@ -187,8 +205,20 @@ void init_device() {
+@@ -187,8 +276,20 @@ void init_device() {
              VK_API_VERSION_PATCH(v), g_props.driverVersion);
      }
      if (g_props.apiVersion < VK_API_VERSION_1_1) die("Vulkan is older than 1.1", int(g_props.apiVersion));
@@ -189,7 +313,7 @@ index 0eea9da..75bd9b9 100644
      vkGetPhysicalDeviceMemoryProperties(g_physical, &g_memory);
      if (g_verbose)
          for (u32 i = 0; i < g_memory.memoryTypeCount; ++i)
-@@ -208,6 +238,9 @@ void init_device() {
+@@ -208,6 +309,9 @@ void init_device() {
          return false;
      };
      if (want("VK_KHR_external_memory_fd")) g_dma_buf = want("VK_EXT_external_memory_dma_buf");
@@ -199,7 +323,7 @@ index 0eea9da..75bd9b9 100644
      if (g_verbose) log("[gpu] %s, %u vertex bindings", g_props.deviceName, g_props.limits.maxVertexInputBindings);
      VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
      VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
-@@ -220,10 +253,11 @@ void init_device() {
+@@ -220,10 +324,11 @@ void init_device() {
      if (!new_api) {  // what the newer versions took in
          f.pNext = &demote;
          tail = &draw.pNext;
@@ -214,7 +338,7 @@ index 0eea9da..75bd9b9 100644
          want("VK_KHR_sampler_mirror_clamp_to_edge");
          want("VK_EXT_shader_viewport_index_layer");
          dxbc::write_older();
-@@ -254,16 +288,20 @@ void init_device() {
+@@ -254,16 +359,20 @@ void init_device() {
      g_divisor = divisor.vertexAttributeInstanceRateDivisor && !lacks("divisor");
      g_null = robust.nullDescriptor && !lacks("null");
      if (!v13.dynamicRendering) g_old = true;
@@ -236,7 +360,7 @@ index 0eea9da..75bd9b9 100644
      q.queueCount = 1;
      q.pQueuePriorities = &priority;
      VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f};
-@@ -272,17 +310,28 @@ void init_device() {
+@@ -272,17 +381,28 @@ void init_device() {
      dc.enabledExtensionCount = u32(use.size());
      dc.ppEnabledExtensionNames = use.data();
      VK(vkCreateDevice(g_physical, &dc, nullptr, &g_dev));
@@ -267,14 +391,12 @@ index 0eea9da..75bd9b9 100644
      proc(p_fd_types, "vkGetMemoryFdPropertiesKHR");
  
      auto missing = [](std::initializer_list<VkFormat> formats, VkFormatFeatureFlags need) {
-@@ -320,9 +369,15 @@ void init_device() {
+@@ -320,9 +440,13 @@ void init_device() {
          g_header->formats[i] = r;
          if (x.block > 1 && !(r & Sampled)) log("[gpu] block format %u is missing", i);
      }
 +#ifdef __OHOS__
-+    // D3D11 checks for consistent MSAA support across each format family.
-+    // Expose single-sample rendering until the renderer checks per-format sample counts.
-+    g_header->max_samples = 0;
++    init_multisample_caps(tell);
 +#else
      auto s = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
      g_header->max_samples = s & 0xE;
@@ -284,7 +406,7 @@ index 0eea9da..75bd9b9 100644
  }
  
  // ---- memory ----
-@@ -333,6 +388,9 @@ struct Arena {
+@@ -333,6 +457,9 @@ struct Arena {
      u8* map;
      u64 size;
      bool cached;
@@ -294,7 +416,7 @@ index 0eea9da..75bd9b9 100644
  };
  std::mutex g_arena_mu;
  Arena g_arenas[1024];
-@@ -387,11 +445,79 @@ enum Way : u32 {
+@@ -387,11 +514,79 @@ enum Way : u32 {
      Plain,     // the same, but the buffer is not told: Xclipse has only memory out of the processor's reach for one that is
      DmaBuf,    // exported as what Linux' drivers share among themselves
      Imported,  // the other way round: Linux' memory, given to the driver
@@ -375,7 +497,7 @@ index 0eea9da..75bd9b9 100644
      const auto handle = way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
      a = {};
      a.size = q.size;
-@@ -407,6 +533,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
+@@ -407,6 +602,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
          return -1;
      };
      if (way >= DmaBuf && !g_dma_buf) return fail("no VK_EXT_external_memory_dma_buf");
@@ -383,7 +505,7 @@ index 0eea9da..75bd9b9 100644
      if (way == Imported && !p_fd_types) return fail("no vkGetMemoryFdPropertiesKHR");
  
      VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VkExternalMemoryHandleTypeFlags(handle)};
-@@ -700,7 +827,7 @@ std::mutex g_slot_mu;
+@@ -700,7 +896,7 @@ std::mutex g_slot_mu;
  struct QuerySlot {
      PoolKind pool;
      u32 at;
@@ -392,7 +514,7 @@ index 0eea9da..75bd9b9 100644
          for (;; usleep(500)) {
              std::lock_guard lk(g_slot_mu);
              auto& f = g_free_slots[p];
-@@ -709,7 +836,8 @@ struct QuerySlot {
+@@ -709,7 +905,8 @@ struct QuerySlot {
              f.pop_back();
              break;
          }
@@ -402,7 +524,7 @@ index 0eea9da..75bd9b9 100644
      }
      ~QuerySlot() {
          std::lock_guard lk(g_slot_mu);
-@@ -798,6 +926,7 @@ void start_submission() {
+@@ -798,6 +995,7 @@ void start_submission() {
      if (!s) {
          s = new Submission;
          VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -410,7 +532,7 @@ index 0eea9da..75bd9b9 100644
          VK(vkCreateCommandPool(g_dev, &pi, nullptr, &s->pool));
          VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
          VK(vkAllocateCommandBuffers(g_dev, &ai, &s->cmd));
-@@ -1700,6 +1829,12 @@ bool prepare_pipeline() {
+@@ -1700,6 +1898,12 @@ bool prepare_pipeline() {
      if (sh[2] && sh[2]->stage != dxbc::Stage::Geometry) sh[2] = nullptr;
      bool tess = sh[3] && sh[4] && x.topology >= 33;
      if (!tess) sh[3] = sh[4] = nullptr;
@@ -423,7 +545,7 @@ index 0eea9da..75bd9b9 100644
      auto* blend = g_blends.get(x.blend);
      auto* raster = g_rasters.get(x.raster);
      u32 samples = 0;
-@@ -1859,9 +1994,10 @@ void start_queries() {
+@@ -1859,9 +2063,10 @@ void start_queries() {
          auto& s = g_counting[q.pool()];
          if (!s) {
              if (!g_pools[q.pool()]) continue;
@@ -436,7 +558,106 @@ index 0eea9da..75bd9b9 100644
          }
          q.slots.push_back(s);
      }
-@@ -2661,8 +2797,11 @@ void run(const Command* c) {
+@@ -2098,8 +2303,7 @@ void create_image(const ImageCmd& c) {
+         return;
+     }
+     VkImageCreateInfo i{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+-    i.flags = im->deep ? 0 : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+-    if (im->format.block > 1 && !im->format.decode) i.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++    i.flags = image_flags(im->format, im->deep);
+     if (c.misc & 4) i.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;  // D3D11_RESOURCE_MISC_TEXTURECUBE
+     if (c.dimension == 3 && (c.bind & 0x20)) i.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+     i.imageType = c.dimension == 1 ? VK_IMAGE_TYPE_1D : c.dimension == 3 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+@@ -2108,11 +2312,7 @@ void create_image(const ImageCmd& c) {
+     i.mipLevels = c.mips;
+     i.arrayLayers = c.dimension == 3 ? 1 : c.layers;
+     i.samples = samples_of(c.samples);
+-    i.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+-    if (c.bind & 0x8) i.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+-    if (c.bind & 0x20) i.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+-    if (im->deep && (c.bind & 0x40)) i.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+-    if (c.bind & 0x80) i.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++    i.usage = image_usage(c.bind, im->deep);
+     if (VkResult r = vkCreateImage(g_dev, &i, nullptr, &im->image)) {
+         log("[gpu] an image of format %u, %ux%u, bind %x cannot be made (%d)", c.format, c.width, c.height, c.bind, r);
+         return;
+@@ -2128,6 +2328,57 @@ void create_image(const ImageCmd& c) {
+     g_images[c.id] = im;
+ }
+ 
++VkImage temporary_color_image(u32 format, u32 width, u32 height, u32 samples) {
++    ImageCmd c{};
++    c.format = format;
++    c.dimension = 2;
++    c.width = width;
++    c.height = height;
++    c.mips = c.layers = 1;
++    c.samples = samples;
++    c.bind = 0x20;
++    create_image(c);
++    auto image = std::move(g_images[0]);
++    if (!image) return VK_NULL_HANDLE;
++    later([image] {
++        vkDestroyImage(g_dev, image->image, nullptr);
++        give_memory(image->memory);
++    });
++    return image->image;
++}
++
++void resolve_image(const CopyImageCmd& k) {
++    Image *to = g_images.get(k.to), *from = g_images.get(k.from);
++    if (!to || !from || to->deep || from->deep) return;
++    const u32 format = k.format ? k.format : to->is.format;
++    const VkFormat vk = format_of(format).color;
++    if (vk == VK_FORMAT_UNDEFINED) return;
++
++    outside();
++    const VkExtent3D extent{to->width(k.to_mip), to->height(k.to_mip), 1};
++    const VkImageSubresourceLayers source{VK_IMAGE_ASPECT_COLOR_BIT, k.from_mip, k.from_layer, 1};
++    const VkImageSubresourceLayers destination{VK_IMAGE_ASPECT_COLOR_BIT, k.to_mip, k.to_layer, 1};
++    const VkImageSubresourceLayers temporary{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    const bool cast_source = from->vk() != vk, cast_destination = to->vk() != vk;
++    // Vulkan resolves use identical image formats, while DXGI can specify a typed resolve of a typeless image.
++    const VkImage src = cast_source ? temporary_color_image(format, extent.width, extent.height, from->is.samples) : from->image;
++    const VkImage dst = cast_destination ? temporary_color_image(format, extent.width, extent.height, 1) : to->image;
++    if (!src || !dst) return;
++    if (cast_source) {
++        const VkImageCopy copy{source, {}, temporary, {}, extent};
++        vkCmdCopyImage(g_cmd, from->image, VK_IMAGE_LAYOUT_GENERAL, src, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
++        barrier();
++    }
++    const VkImageResolve region{cast_source ? temporary : source, {}, cast_destination ? temporary : destination, {}, extent};
++    vkCmdResolveImage(g_cmd, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
++    if (cast_destination) {
++        barrier();
++        const VkImageCopy copy{temporary, {}, destination, {}, extent};
++        vkCmdCopyImage(g_cmd, dst, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
++    }
++    g_dirty = true;
++}
++
+ void generate_mips(const View& v) {
+     if (!v.image) return;
+     outside();
+@@ -2433,16 +2684,7 @@ void run(const Command* c) {
+         g_dirty = true;
+         break;
+     }
+-    case Op::Resolve: {
+-        auto& k = as<CopyImageCmd>(c);
+-        Image *to = g_images.get(k.to), *from = g_images.get(k.from);
+-        if (!to || !from) break;
+-        outside();
+-        VkImageResolve r{{VK_IMAGE_ASPECT_COLOR_BIT, k.from_mip, k.from_layer, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, k.to_mip, k.to_layer, 1}, {}, {to->width(k.to_mip), to->height(k.to_mip), 1}};
+-        vkCmdResolveImage(g_cmd, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+-        g_dirty = true;
+-        break;
+-    }
++    case Op::Resolve: resolve_image(as<CopyImageCmd>(c)); break;
+     case Op::GenerateMips:
+         if (View* v = g_views.get(as<ObjectCmd>(c).id)) generate_mips(*v);
+         break;
+@@ -2661,8 +2903,11 @@ void run(const Command* c) {
          auto& k = as<QueryCmd>(c);
          Finished f{QueryType(k.type), k.result, {}};
          if (f.type == QueryType::Timestamp) {
@@ -450,7 +671,7 @@ index 0eea9da..75bd9b9 100644
          } else {
              flush_clears();
              end_rendering();
-@@ -2712,7 +2851,7 @@ void run(const Command* c) {
+@@ -2712,7 +2957,7 @@ void run(const Command* c) {
  
  // Fills a picture with a colour and reads it back through memory that another process could share: this takes the
  // device, a queue, rendering, and the export of memory, all of which every program needs.
@@ -459,7 +680,7 @@ index 0eea9da..75bd9b9 100644
      constexpr u32 kSide = 64, kColor = 0xFF8040C0;  // A, B, G, R
      static Header own;  // nobody else looks at it
      g_header = &own;
-@@ -2751,6 +2890,7 @@ void run(const Command* c) {
+@@ -2751,6 +2996,7 @@ void run(const Command* c) {
      VK(vkCreateImageView(g_dev, &vc, nullptr, &view));
  
      VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -467,7 +688,7 @@ index 0eea9da..75bd9b9 100644
      VkCommandPool pool;
      VK(vkCreateCommandPool(g_dev, &pc, nullptr, &pool));
      VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-@@ -2835,7 +2975,6 @@ void run(const Command* c) {
+@@ -2835,7 +3081,6 @@ void run(const Command* c) {
      }
      printf("ok\n");
      fflush(stdout);
@@ -475,7 +696,7 @@ index 0eea9da..75bd9b9 100644
  }
  
  }  // namespace
-@@ -2845,7 +2984,12 @@ int main(int argc, char** argv) {
+@@ -2845,7 +3090,12 @@ int main(int argc, char** argv) {
      g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
      if (argc > 1 && !strcmp(argv[1], "--probe")) {
          g_probe = true;
@@ -489,7 +710,7 @@ index 0eea9da..75bd9b9 100644
      }
      signal(SIGPIPE, SIG_IGN);
      void* m = mmap(nullptr, kHeader + kRingSize, PROT_READ | PROT_WRITE, MAP_SHARED, 1, 0);
-@@ -2859,7 +3003,7 @@ int main(int argc, char** argv) {
+@@ -2859,7 +3109,7 @@ int main(int argc, char** argv) {
      VK(vkCreateDescriptorSetLayout(g_dev, &el, nullptr, &g_empty_set));
      for (int kind = 0; kind < kPools; ++kind) {
          static constexpr VkQueryType kTypes[] = {VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_TIMESTAMP, VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT};
@@ -498,6 +719,53 @@ index 0eea9da..75bd9b9 100644
          VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, kTypes[kind], kQuerySlots, 0};
          VK(vkCreateQueryPool(g_dev, &qi, nullptr, &g_pools[kind]));
          for (u32 i = kQuerySlots; i--;) g_free_slots[kind].push_back(i);
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+index 0ff95d1..cabcc4b 100644
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -936,12 +936,24 @@ void set_predicate(Handle h, Handle o, BOOL value) {
+ 
+ // ---- what there is ----
+ 
++MultisampleCaps multisample_caps(const Header& header, UINT f) {
++    if (f >= sizeof header.formats) return {};
++    if (header.sample_caps_version == kPerFormatSamples) return header.samples[f];
++    if (!(header.formats[f] & (Target | Depth))) return {};
++    const u8 counts = header.max_samples & kSampleCounts;
++    const bool plane = f == 21 || f == 22 || f == 46 || f == 47;
++    return {u8(plane ? 0 : counts), counts};
++}
++
+ void format_support(Handle h, UINT f, UINT* caps) {
+-    u32 x = f < sizeof dev(h).client->header().formats ? dev(h).client->header().formats[f] : 0, r = 0;
+-    u32 ms = dev(h).client->header().max_samples;
++    const auto& header = dev(h).client->header();
++    const u32 x = f < sizeof header.formats ? header.formats[f] : 0;
++    const auto samples = multisample_caps(header, f);
++    u32 r = 0;
+     if (x & Sampled) r |= 1 | (x & Filtered ? 0x4000 : 0);
+-    if (x & (Target | Depth)) r |= (x & Target ? 2 : 0) | (ms ? 8 | 0x10 : 0);
+-    if (f == 21 || f == 22 || f == 46 || f == 47) r &= ~8u;  // half of a depth buffer: only to read
++    if (x & Target) r |= 2;
++    if (samples.target) r |= 8;
++    if (samples.load) r |= 0x10;
+     if (x & Blendable) r |= 4;
+     if (x & Vertex) r |= 0x100;
+     if (x & Storage) r |= 0x200;
+@@ -949,11 +961,8 @@ void format_support(Handle h, UINT f, UINT* caps) {
+     *caps = r ? r : 0x80000000;
+ }
+ void sample_quality(Handle h, UINT f, UINT count, UINT* levels) {
+-    UINT caps;
+-    format_support(h, f, &caps);
+-    bool ok = count == 1 || (count <= 8 && (dev(h).client->header().max_samples & count) && !(count & (count - 1)) && (caps & 8) && !(caps >> 31));
+-    *levels = ok;
+-
++    const auto samples = multisample_caps(dev(h).client->header(), f);
++    *levels = count == 1 || (count <= 8 && !(count & (count - 1)) && (samples.target & count));
+ }
+ void counter_info(Handle, UINT* info) { info[0] = info[1] = 0, *reinterpret_cast<u8*>(info + 2) = 0; }
+ void check_counter(Handle h, ...) { dev(h).error(HRESULT(0x887B0002)); }
 diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
 index bb4b91b..51ca32f 100644
 --- a/kernel/src/fs.cpp

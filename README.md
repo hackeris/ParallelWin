@@ -108,7 +108,7 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.
 
 运行 `Hondows-X64-Probe.exe` 检查 AMD64 系统信息、x64 新线程和退出状态。SLG-W10 的签名 Release 1000033 上，测试程序自动加载镜像内的 Prism 并以状态 0 退出。SLG-W10 上的 x64 Notepad++ 8.9.9 也通过了 E 盘 UTF-8 文件的打开、中文输入、保存和宿主读回。 [Notepad++ 8.9.9 发布页](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9)
 
-给图形测试程序传入 `opengl`、`opengl-modern`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。`warp-window` 和 `hardware-window` 使用各自的 Direct3D 交换链在桌面上显示绿色窗口。`hardware` 和 `hardware-window` 需要开启实验图形通道。「检测图形」可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
+给图形测试程序传入 `opengl`、`opengl-modern`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。`warp-window` 和 `hardware-window` 使用各自的 Direct3D 交换链在桌面上显示绿色窗口。`hardware-msaa` 使用镜像内的 `d3dcompiler_47.dll` 编译着色器，逐个检查 RGBA8、BGRA8 和 BGRA8 sRGB 的采样数。用例开启深度模板缓冲，只写入一个颜色样本，再核对合成后的像素。`hardware`、`hardware-window` 和 `hardware-msaa` 需要开启实验图形通道。「检测图形」可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
 
 给 `Hondows-Sections.exe` 传入一个尚不存在的临时文件路径。SLG-W10 上已验证空文件映射返回 `0xc0000156`，超长只读映射返回 `0xc0000040`，可写映射把文件扩展到 16 KiB。
 
@@ -175,7 +175,7 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 \
 
 将测试程序放入 D 盘。开启「Direct3D 硬件加速（实验）」并打开 Windows，再运行 `D:\Hondows-Graphics-Transport.exe`。预期日志报告三轮 Vulkan 拷贝、256 个像素以及设备支持时的时间戳查询通过校验，进程退出码为 0。
 
-鸿蒙渲染器当前只向 Direct3D 报告单采样支持。重新开启 MSAA 前，需要查询每种 Vulkan 图像格式的采样数，并对同一 DXGI 格式族报告一致的能力与质量级别。 [Direct3D 格式能力](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d10ddi_checkformatsupport) [Direct3D 多重采样质量查询](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d10ddi_checkmultisamplequalitylevels)
+鸿蒙渲染器用实际的 Vulkan 图像格式和用途查询 MSAA 采样数，并向 Direct3D 报告同一 DXGI 格式族共同支持的采样数。签名 Release 1000045 上，SLG-W10 的 Maleoon 920 通过了 ARM64 和 x64 的 BGRA8、BGRA8 sRGB 配合 D24S8 的 2×、4× 绘制与像素读回。该设备的 RGBA8 格式族保持单采样，驱动缺少其中 SNORM 格式作为颜色附件的支持。 [Direct3D 格式能力](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d10ddi_checkformatsupport) [Vulkan 图像格式查询](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetPhysicalDeviceImageFormatProperties.html)
 
 渲染器根据驱动报告的队列和设备能力选择路径。调试时，在应用的 `files/hondows/gpu.experimental` 写入 `2` 可在支持的设备上强制验证 Vulkan 1.2 路径，并关闭宿主查询重置、几何着色器、双源混合、逻辑操作和空描述符。SLG-W10 的 Maleoon 920 已通过这个档位的拷贝、绘制和时间戳测试，以及 Direct3D 11 硬件绘制和像素读回。Maleoon 916 需要在实际设备上验证原生子进程、外部内存、客体像素读回与上屏。 [鸿蒙原生子进程接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/capi-native-child-process-h)
 
