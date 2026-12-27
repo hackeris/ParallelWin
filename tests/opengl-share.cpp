@@ -67,6 +67,92 @@ bool shared_texture_matches(GLuint texture, const Pixel& expected)
     erase(1, &framebuffer);
     return passed;
 }
+
+template<class Function>
+Function entry(const char* name)
+{
+    const auto address = reinterpret_cast<INT_PTR>(wglGetProcAddress(name));
+    return address > 3 ? reinterpret_cast<Function>(address) : nullptr;
+}
+
+bool shader_textures()
+{
+    const auto create_shader = entry<PFNGLCREATESHADERPROC>("glCreateShader");
+    const auto shader_source = entry<PFNGLSHADERSOURCEPROC>("glShaderSource");
+    const auto compile = entry<PFNGLCOMPILESHADERPROC>("glCompileShader");
+    const auto create_program = entry<PFNGLCREATEPROGRAMPROC>("glCreateProgram");
+    const auto attach = entry<PFNGLATTACHSHADERPROC>("glAttachShader");
+    const auto link = entry<PFNGLLINKPROGRAMPROC>("glLinkProgram");
+    const auto status = entry<PFNGLGETPROGRAMIVPROC>("glGetProgramiv");
+    const auto use = entry<PFNGLUSEPROGRAMPROC>("glUseProgram");
+    const auto location = entry<PFNGLGETUNIFORMLOCATIONPROC>("glGetUniformLocation");
+    const auto tint = entry<PFNGLUNIFORM3FVPROC>("glUniform3fv");
+    const auto offset = entry<PFNGLUNIFORM4FPROC>("glUniform4f");
+    if (!create_shader || !shader_source || !compile || !create_program || !attach ||
+        !link || !status || !use || !location || !tint || !offset) return false;
+
+    const char* vertex = "#version 110\nvoid main() { gl_Position = gl_Vertex; }";
+    const char* fragment = "#version 110\n"
+        "uniform sampler2D image; uniform vec3 tint[2]; uniform vec4 offset;\n"
+        "void main() { gl_FragColor = texture2D(image, vec2(0.5)) * vec4(tint[0] + tint[1], 1.0) + offset; }";
+    const auto program = create_program();
+    for (const GLenum stage : {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}) {
+        const auto shader = create_shader(stage);
+        shader_source(shader, 1, stage == GL_VERTEX_SHADER ? &vertex : &fragment, nullptr);
+        compile(shader);
+        attach(program, shader);
+    }
+    link(program);
+    GLint linked = 0;
+    status(program, GL_LINK_STATUS, &linked);
+    if (!linked) return false;
+    use(program);
+    const GLint tint_location = location(program, "tint[0]");
+    const GLint offset_location = location(program, "offset");
+    if (tint_location < 0 || offset_location < 0) return false;
+    constexpr GLfloat colors[] = {1, 0, 0, 0, 0, 1};
+    tint(tint_location, -1, colors);
+    if (glGetError() != GL_INVALID_VALUE) return false;
+    tint(-1, 1, nullptr);
+    tint(tint_location, 2, colors);
+    offset(offset_location, 0, 32.0f / 255.0f, 0, 0);
+
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    struct Texture {
+        GLenum format;
+        std::array<GLubyte, 2> texel;
+        Pixel expected;
+    };
+    const Texture textures[] = {
+        {GL_LUMINANCE, {64}, {64, 32, 64, 255}},
+        {GL_LUMINANCE_ALPHA, {128, 96}, {128, 32, 128, 96}},
+        {GL_ALPHA, {96}, {0, 32, 0, 96}},
+    };
+    glViewport(0, 0, 16, 16);
+    for (const auto& image : textures) {
+        const bool update = image.format == GL_LUMINANCE_ALPHA;
+        glTexImage2D(GL_TEXTURE_2D, 0, image.format, 1, 1, 0, image.format, GL_UNSIGNED_BYTE,
+                     update ? nullptr : image.texel.data());
+        if (update) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, image.format, GL_UNSIGNED_BYTE, image.texel.data());
+        glBegin(GL_TRIANGLE_FAN);
+        glVertex2f(-1, -1);
+        glVertex2f(1, -1);
+        glVertex2f(1, 1);
+        glVertex2f(-1, 1);
+        glEnd();
+        if (!pixel_matches(image.expected)) {
+            std::printf("OPENGL_SHARE texture format %#x or float uniforms failed\n", image.format);
+            return false;
+        }
+    }
+    glDeleteTextures(1, &texture);
+    use(0);
+    return true;
+}
 }
 
 int main()
@@ -116,6 +202,8 @@ int main()
     glCallList(drawing);
     if (!pixel_matches(green) || !shared_texture_matches(texture, texture_pixel)) return 11;
     if (!SwapBuffers(third.dc) || GetPixel(third.dc, 50, 50) != RGB(0, 255, 0)) return 12;
+    if (!shader_textures()) return 14;
+    std::puts("OPENGL_SHARE float uniforms and compatibility texture pixels passed");
     if (!wglMakeCurrent(nullptr, nullptr) || !wglDeleteContext(third_context)) return 13;
     std::puts("OPENGL_SHARE_OK");
 }

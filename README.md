@@ -306,6 +306,8 @@ done
 
 用「导入并启用 OpenGL 加速」导入各架构测试程序，在开启硬件加速的 Windows 会话运行。测试检查已有私有显示列表时共享请求失败，删除该列表后可共享。随后验证目标视口不变、共享纹理像素正确，以及销毁原上下文后第三个窗口仍可绘制和上屏。签名 Release 1000080 在 SLG-W10 的 Maleoon 920 上，两种架构均输出 `OPENGL_SHARE_OK`。
 
+Release 1000089 为 OpenGL 桥接增加了浮点 uniform 的标量、向量和数组写入，以及兼容上下文中的 8 位亮度、亮度与透明度、纯透明度纹理上传。ARM64 和 x64 共享探针均在 SLG-W10 上通过了着色器采样后的像素校验。原版 GLFW 3.4 双窗口示例也通过了两种架构的上屏验证。复测时，在上方 GLFW 构建命令中把 `examples/gears.c` 换成 `examples/sharing.c`，启用随包驱动后检查两个窗口是否用同一张灰度纹理呈现两种颜色。 [OpenGL uniform](https://docs.gl/gl2/glUniform) · [OpenGL 纹理格式](https://docs.gl/gl2/glTexImage2D)
+
 ### 实验图形通道
 
 从固定版本的 PocketNT 源码构建图形通道测试。

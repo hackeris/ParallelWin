@@ -105,6 +105,10 @@ struct OpenGL {
     GL_ENTRY(GetAttribLocation);
     GL_ENTRY(GetUniformLocation);
     GL_ENTRY(Uniform1i);
+    GL_ENTRY(Uniform1fv);
+    GL_ENTRY(Uniform2fv);
+    GL_ENTRY(Uniform3fv);
+    GL_ENTRY(Uniform4fv);
     GL_ENTRY(UniformMatrix4fv);
     GL_ENTRY(Finish);
     GL_ENTRY(Begin);
@@ -178,7 +182,8 @@ public:
             gl_.GenTextures && gl_.BindTexture && gl_.DeleteTextures && gl_.TexParameteri && gl_.TexImage2D &&
             gl_.TexSubImage2D && gl_.PixelStorei && gl_.GetShaderInfoLog && gl_.GetProgramInfoLog &&
             gl_.DetachShader && gl_.IsProgram && gl_.BufferSubData && gl_.DisableVertexAttribArray &&
-            gl_.GetUniformLocation && gl_.Uniform1i && gl_.UniformMatrix4fv && gl_.ClearDepth &&
+            gl_.GetUniformLocation && gl_.Uniform1i && gl_.UniformMatrix4fv &&
+            gl_.Uniform1fv && gl_.Uniform2fv && gl_.Uniform3fv && gl_.Uniform4fv && gl_.ClearDepth &&
             gl_.DepthFunc && gl_.DepthMask && gl_.ClearStencil && gl_.StencilFunc && gl_.StencilMask && gl_.StencilOp &&
             gl_.GenFramebuffers && gl_.BindFramebuffer && gl_.DeleteFramebuffers && gl_.IsFramebuffer &&
             gl_.CheckFramebufferStatus && gl_.FramebufferTexture2D && gl_.FramebufferRenderbuffer &&
@@ -391,6 +396,16 @@ public:
             return {1, static_cast<uint32_t>(lookup(a[0], text)), 0};
         }
         case Op::Uniform1i: gl_.Uniform1i(a[0], a[1]); break;
+        case Op::UniformFloats: {
+            const auto components = a[1];
+            if (components < 1 || components > 4) return {};
+            const uint32_t vector_bytes = components * sizeof(GLfloat);
+            if (request.input_size % vector_bytes) return {};
+            const decltype(gl_.Uniform1fv) setters[] = {gl_.Uniform1fv, gl_.Uniform2fv, gl_.Uniform3fv, gl_.Uniform4fv};
+            setters[components - 1](static_cast<GLint>(a[0]), request.input_size / vector_bytes,
+                                    static_cast<const GLfloat*>(transfer_));
+            break;
+        }
         case Op::UniformMatrix4fv:
             if (request.input_size % (16 * sizeof(GLfloat))) return {};
             gl_.UniformMatrix4fv(a[0], request.input_size / (16 * sizeof(GLfloat)), a[1] != 0,
@@ -554,8 +569,11 @@ private:
         if (a[7] != GL_UNSIGNED_BYTE) return {};
         uint32_t channels;
         switch (a[6]) {
-        case GL_RED: channels = 1; break;
-        case GL_RG: channels = 2; break;
+        case GL_RED:
+        case GL_ALPHA:
+        case GL_LUMINANCE: channels = 1; break;
+        case GL_RG:
+        case GL_LUMINANCE_ALPHA: channels = 2; break;
         case GL_RGB:
         case GL_BGR: channels = 3; break;
         case GL_RGBA:

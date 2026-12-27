@@ -319,6 +319,39 @@ void APIENTRY uniform_1i(GLint location, GLint value)
     gl_call(Op::Uniform1i, {static_cast<uint32_t>(location), static_cast<uint32_t>(value)});
 }
 
+template<uint32_t Components>
+void APIENTRY uniform_fv(GLint location, GLsizei count, const GLfloat* values)
+{
+    constexpr uint32_t vector_bytes = Components * sizeof(GLfloat);
+    if (count < 0 || static_cast<uint32_t>(count) > kTransferBytes / vector_bytes) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    const uint32_t bytes = location == -1 ? 0 : static_cast<uint32_t>(count) * vector_bytes;
+    if (bytes && !values) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    gl_call(Op::UniformFloats, {static_cast<uint32_t>(location), Components}, values, bytes);
+}
+
+void APIENTRY uniform_1f(GLint location, GLfloat x) { uniform_fv<1>(location, 1, &x); }
+void APIENTRY uniform_2f(GLint location, GLfloat x, GLfloat y)
+{
+    const GLfloat values[] = {x, y};
+    uniform_fv<2>(location, 1, values);
+}
+void APIENTRY uniform_3f(GLint location, GLfloat x, GLfloat y, GLfloat z)
+{
+    const GLfloat values[] = {x, y, z};
+    uniform_fv<3>(location, 1, values);
+}
+void APIENTRY uniform_4f(GLint location, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+{
+    const GLfloat values[] = {x, y, z, w};
+    uniform_fv<4>(location, 1, values);
+}
+
 void APIENTRY uniform_matrix_4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* values)
 {
     constexpr uint32_t matrix_bytes = 16 * sizeof(GLfloat);
@@ -447,8 +480,11 @@ bool texture_bytes(GLsizei width, GLsizei height, GLenum format, GLenum type, co
     if (!pixels) return true;
     uint32_t channels = 0;
     switch (format) {
-    case GL_RED: channels = 1; break;
-    case GL_RG: channels = 2; break;
+    case GL_RED:
+    case GL_ALPHA:
+    case GL_LUMINANCE: channels = 1; break;
+    case GL_RG:
+    case GL_LUMINANCE_ALPHA: channels = 2; break;
     case GL_RGB:
     case GL_BGR: channels = 3; break;
     case GL_RGBA:
@@ -617,6 +653,14 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
         GL_FUNCTION("glGetAttribLocation", get_attrib_location),
         GL_FUNCTION("glGetUniformLocation", get_uniform_location),
         GL_FUNCTION("glUniform1i", uniform_1i),
+        GL_FUNCTION("glUniform1f", uniform_1f),
+        GL_FUNCTION("glUniform2f", uniform_2f),
+        GL_FUNCTION("glUniform3f", uniform_3f),
+        GL_FUNCTION("glUniform4f", uniform_4f),
+        GL_FUNCTION("glUniform1fv", uniform_fv<1>),
+        GL_FUNCTION("glUniform2fv", uniform_fv<2>),
+        GL_FUNCTION("glUniform3fv", uniform_fv<3>),
+        GL_FUNCTION("glUniform4fv", uniform_fv<4>),
         GL_FUNCTION("glUniformMatrix4fv", uniform_matrix_4fv),
         GL_FUNCTION("glGetShaderInfoLog", get_shader_info_log),
         GL_FUNCTION("glGetProgramInfoLog", get_program_info_log),
