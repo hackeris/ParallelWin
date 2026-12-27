@@ -40,14 +40,14 @@ bool running(std::atomic<int32_t>& slot)
     return false;
 }
 
-bool enable_experimental_graphics(const std::string& home)
+char experimental_graphics_mode(const std::string& home)
 {
     const int fd = open((home + "/gpu.experimental").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
+    if (fd < 0) return '0';
     char value = 0;
     const auto bytes = read(fd, &value, sizeof(value));
     close(fd);
-    return bytes == 1 && value == '1';
+    return bytes == 1 && (value == '1' || value == '2') ? value : '0';
 }
 
 napi_value string_value(napi_env env, const std::string& value)
@@ -120,7 +120,8 @@ napi_value start(napi_env env, napi_callback_info info)
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto socket = "hondows." + std::to_string(getpid()) + "." + std::to_string(tick);
     int graphics[2]{-1, -1};
-    if (enable_experimental_graphics(home) &&
+    const auto graphics_mode = experimental_graphics_mode(home);
+    if (graphics_mode != '0' &&
         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, graphics) != 0) {
         return string_value(env, "无法建立实验图形通道");
     }
@@ -129,7 +130,7 @@ napi_value start(napi_env env, napi_callback_info info)
                                    graphics[1], session_pid);
     if (graphics[1] >= 0) {
         close(graphics[1]);
-        if (error.empty()) std::thread(serve_graphics_launcher, graphics[0]).detach();
+        if (error.empty()) std::thread(serve_graphics_launcher, graphics[0], graphics_mode == '2').detach();
         else close(graphics[0]);
     }
     if (error.empty()) display::begin(socket);

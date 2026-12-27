@@ -14,7 +14,7 @@ index 0508b5c..b45ceab 100644
              auto whole = [&] {
                  if (value) return value;
 diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index 0eea9da..222a5b9 100644
+index 0eea9da..4d11905 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
 @@ -10,6 +10,7 @@
@@ -64,7 +64,53 @@ index 0eea9da..222a5b9 100644
  PFN_vkCmdBindTransformFeedbackBuffersEXT p_bind_xfb;
  PFN_vkCmdBeginTransformFeedbackEXT p_begin_xfb;
  PFN_vkCmdEndTransformFeedbackEXT p_end_xfb;
-@@ -208,6 +218,9 @@ void init_device() {
+@@ -103,6 +113,9 @@ bool g_divisor = false, g_null = false;
+ // rendering, the state in the pipelines, and things with nothing in them where a descriptor would be null.
+ bool g_old = false;
+ bool g_dma_buf = false;
++bool g_host_query_reset = false;
++u32 g_queue_family = 0;
++u32 g_timestamp_bits = 0;
+ PFN_vkGetMemoryFdPropertiesKHR p_fd_types;
+ VkPhysicalDeviceFeatures g_can;
+ 
+@@ -168,7 +181,12 @@ u32 memory_type(u32 bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoi
+ 
+ void init_device() {
+     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+-    app.apiVersion = VK_API_VERSION_1_3;
++    u32 loader_api = VK_API_VERSION_1_0;
++    auto instance_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
++    if (instance_version) VK(instance_version(&loader_api));
++    if (loader_api < VK_API_VERSION_1_1) die("Vulkan loader is older than 1.1", int(loader_api));
++    const u32 max_api = getenv("POCKETNT_GPU_API_1_2") ? VK_API_VERSION_1_2 : VK_API_VERSION_1_3;
++    app.apiVersion = std::min(loader_api, max_api);
+     VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+     ic.pApplicationInfo = &app;
+     VK(vkCreateInstance(&ic, nullptr, &g_instance));
+@@ -187,8 +205,20 @@ void init_device() {
+             VK_API_VERSION_PATCH(v), g_props.driverVersion);
+     }
+     if (g_props.apiVersion < VK_API_VERSION_1_1) die("Vulkan is older than 1.1", int(g_props.apiVersion));
+-    const bool new_api = g_props.apiVersion >= VK_API_VERSION_1_3;
++    const auto api = std::min(g_props.apiVersion, app.apiVersion);
++    const bool new_api = api >= VK_API_VERSION_1_3;
+     g_old = !new_api || getenv("POCKETNT_GPU_OLD");
++    u32 family_count = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(g_physical, &family_count, nullptr);
++    std::vector<VkQueueFamilyProperties> families(family_count);
++    vkGetPhysicalDeviceQueueFamilyProperties(g_physical, &family_count, families.data());
++    constexpr VkQueueFlags render_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
++    const auto family = std::find_if(families.begin(), families.end(), [](const auto& f) {
++        return f.queueCount && (f.queueFlags & render_flags) == render_flags;
++    });
++    if (family == families.end()) die("the Vulkan device has no graphics and compute queue");
++    g_queue_family = static_cast<u32>(family - families.begin());
++    g_timestamp_bits = family->timestampValidBits;
+     vkGetPhysicalDeviceMemoryProperties(g_physical, &g_memory);
+     if (g_verbose)
+         for (u32 i = 0; i < g_memory.memoryTypeCount; ++i)
+@@ -208,6 +238,9 @@ void init_device() {
          return false;
      };
      if (want("VK_KHR_external_memory_fd")) g_dma_buf = want("VK_EXT_external_memory_dma_buf");
@@ -74,8 +120,54 @@ index 0eea9da..222a5b9 100644
      if (g_verbose) log("[gpu] %s, %u vertex bindings", g_props.deviceName, g_props.limits.maxVertexInputBindings);
      VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
      VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
-@@ -276,13 +289,20 @@ void init_device() {
+@@ -220,10 +253,11 @@ void init_device() {
+     if (!new_api) {  // what the newer versions took in
+         f.pNext = &demote;
+         tail = &draw.pNext;
+-        const bool in_1_2 = g_props.apiVersion >= VK_API_VERSION_1_2;  // which took in all but the last
+-        for (const char* name : {"VK_KHR_shader_float_controls", "VK_KHR_spirv_1_4", "VK_EXT_host_query_reset"})
++        const bool in_1_2 = api >= VK_API_VERSION_1_2;
++        for (const char* name : {"VK_KHR_shader_float_controls", "VK_KHR_spirv_1_4"})
+             if (!want(name) && !in_1_2) die(name);
+-        if (!want("VK_EXT_shader_demote_to_helper_invocation")) f.pNext = &reset;
++        if (!in_1_2 && !want("VK_EXT_host_query_reset")) demote.pNext = &draw;
++        if (!want("VK_EXT_shader_demote_to_helper_invocation")) f.pNext = demote.pNext;
+         want("VK_KHR_sampler_mirror_clamp_to_edge");
+         want("VK_EXT_shader_viewport_index_layer");
+         dxbc::write_older();
+@@ -254,16 +288,20 @@ void init_device() {
+     g_divisor = divisor.vertexAttributeInstanceRateDivisor && !lacks("divisor");
+     g_null = robust.nullDescriptor && !lacks("null");
+     if (!v13.dynamicRendering) g_old = true;
+-    if (!new_api && !reset.hostQueryReset) die("queries cannot be reset");
+     if ((new_api ? !v13.shaderDemoteToHelperInvocation : !demote.shaderDemoteToHelperInvocation) || lacks("demote")) dxbc::kill_pixels();
+     const bool tell = g_probe || g_verbose;  // not into the output of every program
+     if (tell && (g_old || !g_null)) log("[gpu] %s, null descriptors %u", g_old ? "as for Vulkan 1.1" : "dynamic rendering", g_null);
+     f.features.robustBufferAccess = VK_FALSE;  // the arenas are the process's own memory
+     robust.robustBufferAccess2 = VK_FALSE;
+     f.features.pipelineStatisticsQuery = VK_FALSE;
++    if (lacks("host-query-reset")) v12.hostQueryReset = reset.hostQueryReset = VK_FALSE;
++    if (lacks("geometry")) f.features.geometryShader = VK_FALSE;
++    if (lacks("dual-src")) f.features.dualSrcBlend = VK_FALSE;
++    if (lacks("logic-op")) f.features.logicOp = VK_FALSE;
+     g_can = f.features;
+     float priority = 1;
+     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++    q.queueFamilyIndex = g_queue_family;
+     q.queueCount = 1;
+     q.pQueuePriorities = &priority;
+     VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f};
+@@ -272,17 +310,28 @@ void init_device() {
+     dc.enabledExtensionCount = u32(use.size());
+     dc.ppEnabledExtensionNames = use.data();
+     VK(vkCreateDevice(g_physical, &dc, nullptr, &g_dev));
+-    vkGetDeviceQueue(g_dev, 0, 0, &g_queue);
++    vkGetDeviceQueue(g_dev, g_queue_family, 0, &g_queue);
      later_vk::load();
++    g_host_query_reset = vkResetQueryPool && (new_api ? v12.hostQueryReset : reset.hostQueryReset);
++    if (tell) log("[gpu] requested Vulkan %u.%u, queue %u, host query reset %u, geometry %u, dual-source blend %u, logic op %u",
++                  VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api), g_queue_family, g_host_query_reset,
++                  g_can.geometryShader, g_can.dualSrcBlend, g_can.logicOp);
      auto proc = [&](auto& p, const char* name) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(vkGetDeviceProcAddr(g_dev, name)); };
      proc(p_fd, "vkGetMemoryFdKHR");
 +#ifdef __OHOS__
@@ -96,7 +188,16 @@ index 0eea9da..222a5b9 100644
      proc(p_fd_types, "vkGetMemoryFdPropertiesKHR");
  
      auto missing = [](std::initializer_list<VkFormat> formats, VkFormatFeatureFlags need) {
-@@ -333,6 +353,9 @@ struct Arena {
+@@ -322,7 +371,7 @@ void init_device() {
+     }
+     auto s = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
+     g_header->max_samples = s & 0xE;
+-    g_header->timestamp_frequency = u64(1e9 / g_props.limits.timestampPeriod);
++    g_header->timestamp_frequency = g_timestamp_bits ? u64(1e9 / g_props.limits.timestampPeriod) : 0;
+ }
+ 
+ // ---- memory ----
+@@ -333,6 +382,9 @@ struct Arena {
      u8* map;
      u64 size;
      bool cached;
@@ -106,7 +207,7 @@ index 0eea9da..222a5b9 100644
  };
  std::mutex g_arena_mu;
  Arena g_arenas[1024];
-@@ -387,11 +410,79 @@ enum Way : u32 {
+@@ -387,11 +439,79 @@ enum Way : u32 {
      Plain,     // the same, but the buffer is not told: Xclipse has only memory out of the processor's reach for one that is
      DmaBuf,    // exported as what Linux' drivers share among themselves
      Imported,  // the other way round: Linux' memory, given to the driver
@@ -187,7 +288,7 @@ index 0eea9da..222a5b9 100644
      const auto handle = way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
      a = {};
      a.size = q.size;
-@@ -407,6 +498,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
+@@ -407,6 +527,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
          return -1;
      };
      if (way >= DmaBuf && !g_dma_buf) return fail("no VK_EXT_external_memory_dma_buf");
@@ -195,7 +296,74 @@ index 0eea9da..222a5b9 100644
      if (way == Imported && !p_fd_types) return fail("no vkGetMemoryFdPropertiesKHR");
  
      VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VkExternalMemoryHandleTypeFlags(handle)};
-@@ -2712,7 +2804,7 @@ void run(const Command* c) {
+@@ -700,7 +821,7 @@ std::mutex g_slot_mu;
+ struct QuerySlot {
+     PoolKind pool;
+     u32 at;
+-    explicit QuerySlot(PoolKind p) : pool(p) {
++    QuerySlot(PoolKind p, VkCommandBuffer cmd) : pool(p) {
+         for (;; usleep(500)) {
+             std::lock_guard lk(g_slot_mu);
+             auto& f = g_free_slots[p];
+@@ -709,7 +830,8 @@ struct QuerySlot {
+             f.pop_back();
+             break;
+         }
+-        vkResetQueryPool(g_dev, g_pools[p], at, 1);
++        if (g_host_query_reset) vkResetQueryPool(g_dev, g_pools[p], at, 1);
++        else vkCmdResetQueryPool(cmd, g_pools[p], at, 1);
+     }
+     ~QuerySlot() {
+         std::lock_guard lk(g_slot_mu);
+@@ -798,6 +920,7 @@ void start_submission() {
+     if (!s) {
+         s = new Submission;
+         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++        pi.queueFamilyIndex = g_queue_family;
+         VK(vkCreateCommandPool(g_dev, &pi, nullptr, &s->pool));
+         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+         VK(vkAllocateCommandBuffers(g_dev, &ai, &s->cmd));
+@@ -1700,6 +1823,12 @@ bool prepare_pipeline() {
+     if (sh[2] && sh[2]->stage != dxbc::Stage::Geometry) sh[2] = nullptr;
+     bool tess = sh[3] && sh[4] && x.topology >= 33;
+     if (!tess) sh[3] = sh[4] = nullptr;
++    if ((sh[2] && !g_can.geometryShader) || (tess && !g_can.tessellationShader)) {
++        static bool reported = false;
++        if (!reported) log("[gpu] a draw needs shader stages that this Vulkan device does not support");
++        reported = true;
++        return false;
++    }
+     auto* blend = g_blends.get(x.blend);
+     auto* raster = g_rasters.get(x.raster);
+     u32 samples = 0;
+@@ -1859,9 +1988,10 @@ void start_queries() {
+         auto& s = g_counting[q.pool()];
+         if (!s) {
+             if (!g_pools[q.pool()]) continue;
+-            s = std::make_shared<QuerySlot>(q.pool());
++            s = std::make_shared<QuerySlot>(q.pool(), g_cmd);
+             later([s] {});  // the commands name it, whoever still asks for the result
+-            vkCmdBeginQuery(g_cmd, g_pools[s->pool], s->at, s->pool == OcclusionPool ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
++            vkCmdBeginQuery(g_cmd, g_pools[s->pool], s->at,
++                            s->pool == OcclusionPool && g_can.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+         }
+         q.slots.push_back(s);
+     }
+@@ -2661,8 +2791,11 @@ void run(const Command* c) {
+         auto& k = as<QueryCmd>(c);
+         Finished f{QueryType(k.type), k.result, {}};
+         if (f.type == QueryType::Timestamp) {
+-            f.slots.push_back(std::make_shared<QuerySlot>(TimestampPool));
+-            vkCmdWriteTimestamp(g_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pools[TimestampPool], f.slots[0]->at);
++            if (g_pools[TimestampPool]) {
++                if (!g_host_query_reset) end_rendering();
++                f.slots.push_back(std::make_shared<QuerySlot>(TimestampPool, g_cmd));
++                vkCmdWriteTimestamp(g_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pools[TimestampPool], f.slots[0]->at);
++            }
+         } else {
+             flush_clears();
+             end_rendering();
+@@ -2712,7 +2845,7 @@ void run(const Command* c) {
  
  // Fills a picture with a colour and reads it back through memory that another process could share: this takes the
  // device, a queue, rendering, and the export of memory, all of which every program needs.
@@ -204,7 +372,15 @@ index 0eea9da..222a5b9 100644
      constexpr u32 kSide = 64, kColor = 0xFF8040C0;  // A, B, G, R
      static Header own;  // nobody else looks at it
      g_header = &own;
-@@ -2835,7 +2927,6 @@ void run(const Command* c) {
+@@ -2751,6 +2884,7 @@ void run(const Command* c) {
+     VK(vkCreateImageView(g_dev, &vc, nullptr, &view));
+ 
+     VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++    pc.queueFamilyIndex = g_queue_family;
+     VkCommandPool pool;
+     VK(vkCreateCommandPool(g_dev, &pc, nullptr, &pool));
+     VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+@@ -2835,7 +2969,6 @@ void run(const Command* c) {
      }
      printf("ok\n");
      fflush(stdout);
@@ -212,7 +388,7 @@ index 0eea9da..222a5b9 100644
  }
  
  }  // namespace
-@@ -2845,7 +2936,12 @@ int main(int argc, char** argv) {
+@@ -2845,7 +2978,12 @@ int main(int argc, char** argv) {
      g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
      if (argc > 1 && !strcmp(argv[1], "--probe")) {
          g_probe = true;
@@ -226,6 +402,15 @@ index 0eea9da..222a5b9 100644
      }
      signal(SIGPIPE, SIG_IGN);
      void* m = mmap(nullptr, kHeader + kRingSize, PROT_READ | PROT_WRITE, MAP_SHARED, 1, 0);
+@@ -2859,7 +2997,7 @@ int main(int argc, char** argv) {
+     VK(vkCreateDescriptorSetLayout(g_dev, &el, nullptr, &g_empty_set));
+     for (int kind = 0; kind < kPools; ++kind) {
+         static constexpr VkQueryType kTypes[] = {VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_TIMESTAMP, VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT};
+-        if (kind == StreamPool && !g_stream_queries) continue;
++        if ((kind == StreamPool && !g_stream_queries) || (kind == TimestampPool && !g_timestamp_bits)) continue;
+         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, kTypes[kind], kQuerySlots, 0};
+         VK(vkCreateQueryPool(g_dev, &qi, nullptr, &g_pools[kind]));
+         for (u32 i = kQuerySlots; i--;) g_free_slots[kind].push_back(i);
 diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
 index bb4b91b..51ca32f 100644
 --- a/kernel/src/fs.cpp
@@ -345,6 +530,92 @@ index 4130e57..f9c669a 100644
      }
      auto& as = AddressSpace::get();
      u64 at = base ? base : img.image_base;
+diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+index 8af2b38..3501172 100644
+--- a/kernel/src/ke.cpp
++++ b/kernel/src/ke.cpp
+@@ -16,6 +16,7 @@
+ #include <cstdio>
+ #include <csignal>
+ #include <cstring>
++#include <iterator>
+ #include <thread>
+ #include <unordered_map>
+ 
+@@ -722,6 +723,9 @@ std::string pack(const Message& m) {
+     u32 n = static_cast<u32>(m.objects.size());
+     raw(&n, 4);
+     for (auto& h : m.objects) s += encode_handle(h);
++#ifdef __OHOS__
++    s.append(m.bytes);
++#endif
+     u32 len = static_cast<u32>(s.size() - 4);
+     std::memcpy(s.data(), &len, 4);
+     return s;
+@@ -741,6 +745,9 @@ bool unpack(const std::string& s, Message& m) {
+         if (!decode_handle(s, at, h)) return false;
+         m.objects.push_back(std::move(h));
+     }
++#ifdef __OHOS__
++    m.bytes.assign(s, at, s.size() - at);
++#endif
+     return true;
+ }
+ 
+@@ -850,6 +857,22 @@ void answer(Message& q, Message& a) {
+             pthread_sigmask(SIG_SETMASK, &mine, nullptr);
+             break;
+         }
++#ifdef __OHOS__
++        case RpcOp::ReadMemory:
++        case RpcOp::WriteMemory: {
++            const bool write = q.op == RpcOp::WriteMemory;
++            const u64 size = q.a[1];
++            if (!size || size > kPage || q.bytes.size() != (write ? size : 0)) {
++                a.status = st::INVALID_PARAMETER;
++                break;
++            }
++            if (!write) a.bytes.resize(size);
++            a.a[0] = as.copy_guest(q.a[0], write ? q.bytes.data() : a.bytes.data(), size, write);
++            if (!write) a.bytes.resize(a.a[0]);
++            a.status = a.a[0] == size ? st::SUCCESS : st::PARTIAL_COPY;
++            break;
++        }
++#endif
+         default: a.status = st::NOT_IMPLEMENTED; break;
+     }
+ }
+@@ -872,7 +895,15 @@ void listen_loop(int listener) {
+         socklen_t n = sizeof who;
+         Message q, a;
+         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) == 0 && who.uid == getuid() && receive_message(fd, q)) {
+-            answer(q, a);
++#ifdef __OHOS__
++            if (q.op == RpcOp::ReadMemory || q.op == RpcOp::WriteMemory) {
++                Guard g;
++                auto& slots = state().slots;
++                if (std::none_of(std::begin(slots), std::end(slots), [&](const Slot& s) { return s.host_pid == who.pid; }))
++                    a.status = st::ACCESS_DENIED;
++            }
++#endif
++            if (nt_success(a.status)) answer(q, a);
+             send_message(fd, a);
+         }
+         close_all(q.fds);
+diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
+index 51114a3..13d1956 100644
+--- a/kernel/src/ke.hpp
++++ b/kernel/src/ke.hpp
+@@ -175,6 +175,9 @@ struct Message {
+     u64 a[6] = {};
+     std::vector<SpecHandle> objects;
+     std::vector<int> fds;
++#ifdef __OHOS__
++    std::string bytes;
++#endif
+ };
+ // One call to another process's kernel. False if it is gone.
+ bool call(i32 host_pid, Message& in, Message& out);
 diff --git a/kernel/src/main.cpp b/kernel/src/main.cpp
 index c5d079e..7ba9473 100644
 --- a/kernel/src/main.cpp
@@ -464,6 +735,110 @@ index 92d597c..5c1c0d1 100644
  #include "nsi.hpp"
  
  #include "alpc.hpp"
+diff --git a/kernel/src/nt/spawn.cpp b/kernel/src/nt/spawn.cpp
+index e549d30..3dd259c 100644
+--- a/kernel/src/nt/spawn.cpp
++++ b/kernel/src/nt/spawn.cpp
+@@ -425,8 +425,11 @@ NTSYS(NtCreateUserProcess) {
+             if (!ke::in_job(proc->cell, o->cell->job)) ke::join(proc->cell, o->cell->job);
+     }
+ 
+-    *gp<u64>(c.arg(0)) = handles().insert(proc, paccess ? paccess : 0x1FFFFF);
+-    *gp<u64>(c.arg(1)) = handles().insert(th, taccess ? taccess : 0x1FFFFF);
++    // MAXIMUM_ALLOWED requests granted rights on the new object. It is not a
++    // right itself, so a later access check must see the rights it resolved to.
++    constexpr u32 maximum_allowed = 0x02000000, all_access = 0x1FFFFF;
++    *gp<u64>(c.arg(0)) = handles().insert(proc, !paccess || (paccess & maximum_allowed) ? all_access : paccess);
++    *gp<u64>(c.arg(1)) = handles().insert(th, !taccess || (taccess & maximum_allowed) ? all_access : taccess);
+     if (client_id) {
+         *gp<u64>(client_id) = proc->pid;
+         *gp<u64>(client_id + 8) = th->tid;
+diff --git a/kernel/src/nt/vm.cpp b/kernel/src/nt/vm.cpp
+index c7b4e82..b607e51 100644
+--- a/kernel/src/nt/vm.cpp
++++ b/kernel/src/nt/vm.cpp
+@@ -1,6 +1,7 @@
+ // Virtual memory services.
+ #include <sys/mman.h>
+ #include <sys/uio.h>
++#include <algorithm>
+ #include <cerrno>
+ #include <cstring>
+ #include "../image.hpp"
+@@ -314,8 +315,40 @@ NTSYS(NtResetWriteWatch) { return st::SUCCESS; }
+ NTSYS(NtLockVirtualMemory) { return st::SUCCESS; }
+ NTSYS(NtUnlockVirtualMemory) { return st::SUCCESS; }
+ 
+-// Another process's memory: a child's, through the host.
++// Another guest's address space. HarmonyOS gives the target responsibility for
++// copying its own pages, since guest parent and child are host siblings.
+ static NTSTATUS remote_copy(Process& p, u64 remote, u64 local, u64 n, u64 done_out, bool write) {
++#ifdef __OHOS__
++    u64* done = done_out ? out_ptr<u64>(done_out) : nullptr;
++    if (done_out && !done) return st::ACCESS_VIOLATION;
++    if (done) *done = 0;
++    if (n && (local + n < local || remote + n < remote)) return st::INVALID_PARAMETER;
++    auto& space = AddressSpace::get();
++    u64 copied = 0;
++    NTSTATUS result = st::SUCCESS;
++    while (copied < n) {
++        const u64 from = local + copied, to = remote + copied;
++        const u64 size = std::min({n - copied, kPage - from % kPage, kPage - to % kPage});
++        ke::Message q, a;
++        q.op = write ? RpcOp::WriteMemory : RpcOp::ReadMemory;
++        q.a[0] = to;
++        q.a[1] = size;
++        if (write) {
++            q.bytes.resize(size);
++            q.bytes.resize(space.copy_guest(from, q.bytes.data(), size, false));
++            if (q.bytes.empty()) { result = st::PARTIAL_COPY; break; }
++            q.a[1] = q.bytes.size();
++        }
++        if (!ke::call(p.host_pid, q, a)) { result = st::PROCESS_IS_TERMINATING; break; }
++        if (a.a[0] > q.a[1] || (!write && a.bytes.size() != a.a[0])) { result = st::UNSUCCESSFUL; break; }
++        const u64 step = write ? a.a[0] : space.copy_guest(from, a.bytes.data(), a.bytes.size(), true);
++        copied += step;
++        if (!nt_success(a.status)) { result = a.status; break; }
++        if (step != size) { result = st::PARTIAL_COPY; break; }
++    }
++    if (done) *done = copied;
++    return copied && copied < n ? st::PARTIAL_COPY : result;
++#else
+     iovec l{gp<void>(local), n}, r{reinterpret_cast<void*>(remote), n};
+     ssize_t k = write ? process_vm_writev(p.host_pid, &l, 1, &r, 1, 0) : process_vm_readv(p.host_pid, &l, 1, &r, 1, 0);
+     if (done_out) *gp<u64>(done_out) = k > 0 ? static_cast<u64>(k) : 0;
+@@ -324,10 +357,18 @@ static NTSTATUS remote_copy(Process& p, u64 remote, u64 local, u64 n, u64 done_o
+         return st::ACCESS_DENIED;
+     }
+     return static_cast<u64>(k) == n ? st::SUCCESS : st::PARTIAL_COPY;
++#endif
+ }
+ 
+ NTSYS(NtReadVirtualMemory) {
+-    if (auto rp = remote_process(c.arg(0))) return remote_copy(*rp, c.arg(1), c.arg(2), c.arg(3), c.arg(4), false);
++    if (auto rp = remote_process(c.arg(0))) {
++#ifdef __OHOS__
++        HandleEntry e;
++        constexpr u32 read_memory = 0x10;  // PROCESS_VM_READ
++        if (!handles().entry(c.arg(0), e) || e.obj.get() != rp.get() || !(e.access & read_memory)) return st::ACCESS_DENIED;
++#endif
++        return remote_copy(*rp, c.arg(1), c.arg(2), c.arg(3), c.arg(4), false);
++    }
+     if (!is_self(c.arg(0))) return st::NOT_SUPPORTED;
+     u64 n = c.arg(3);
+     if (!AddressSpace::get().readable(c.arg(1), n)) return st::PARTIAL_COPY;
+@@ -338,6 +379,11 @@ NTSYS(NtReadVirtualMemory) {
+ 
+ NTSYS(NtWriteVirtualMemory) {
+     if (auto rp = remote_process(c.arg(0))) {
++#ifdef __OHOS__
++        HandleEntry e;
++        constexpr u32 write_memory = 0x20;  // PROCESS_VM_WRITE
++        if (!handles().entry(c.arg(0), e) || e.obj.get() != rp.get() || !(e.access & write_memory)) return st::ACCESS_DENIED;
++#endif
+         // Who starts a program tells it here (PEB.pShimData) how to be compatible with an older Windows. It finds nothing
+         // out about the program without a service that does not run, and the program would be told that this is Windows 8.
+         if (c.arg(1) == rp->peb + 0x2D8 && c.arg(3) == 8) return c.arg(4) ? *gp<u64>(c.arg(4)) = 8 : 0, st::SUCCESS;
 diff --git a/kernel/src/oldlinux.cpp b/kernel/src/oldlinux.cpp
 index 2d3b33c..7aacb1e 100644
 --- a/kernel/src/oldlinux.cpp
@@ -789,7 +1164,7 @@ index e62ed77..ca8cb59 100644
  // ---- in a child ----
  
 diff --git a/kernel/src/spawn.hpp b/kernel/src/spawn.hpp
-index 368865e..fc7f0be 100644
+index 368865e..cafe8b5 100644
 --- a/kernel/src/spawn.hpp
 +++ b/kernel/src/spawn.hpp
 @@ -67,6 +67,9 @@ bool decode_spec(const std::string& data, BootSpec& s);
@@ -812,6 +1187,16 @@ index 368865e..fc7f0be 100644
  int spawn_gpu(const std::vector<int>& fds);
  
  // ---- in a child ----
+@@ -93,6 +99,9 @@ enum class RpcOp : u32 {
+     GiveHandle,  // an object: puts it in its table
+     ConsoleReference,  // its console, for a process that attaches to it
+     ConsoleControl,    // (event): runs its console control handlers
++#ifdef __OHOS__
++    ReadMemory, WriteMemory,
++#endif
+ };
+ 
+ // Descriptor numbers in a child: 0-2 the terminal, then these, then the inherited ones.
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
 index a7fa808..0c84c59 100644
 --- a/kernel/src/syscall.cpp
@@ -1229,6 +1614,43 @@ index aa49901..630d6ea 100644
      u64 b = th->stack_alloc, z = 0;
      if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
      if (g_ec) {  // what the translator had for it, its stack too
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index 9b705cb..9f175c4 100644
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -577,6 +577,17 @@ bool AddressSpace::writable(u64 addr, u64 len) {
+     return true;
+ }
+ 
++#ifdef __OHOS__
++size_t AddressSpace::copy_guest(u64 addr, void* host, size_t size, bool write) {
++    if (!size || !(write ? writable(addr, size) : readable(addr, size))) return 0;
++    iovec storage{host, size};
++    iovec guest{reinterpret_cast<void*>(addr), size};
++    const ssize_t done = write ? process_vm_writev(getpid(), &storage, 1, &guest, 1, 0)
++                               : process_vm_readv(getpid(), &storage, 1, &guest, 1, 0);
++    return done > 0 ? static_cast<size_t>(done) : 0;
++}
++#endif
++
+ bool AddressSpace::clear_guard(u64 addr) {
+     std::lock_guard lk(mu_);
+     u64 page = align_down(addr, kPage);
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+index bef6b6d..010ba91 100644
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -67,6 +67,10 @@ public:
+     // True when [addr, addr+len) is committed and accessible for the access.
+     bool readable(u64 addr, u64 len);
+     bool writable(u64 addr, u64 len);
++#ifdef __OHOS__
++    // Copy between host storage and this process's committed guest pages.
++    size_t copy_guest(u64 addr, void* host, size_t size, bool write);
++#endif
+ 
+     // Clears PAGE_GUARD from the page containing addr. Returns false when it had none.
+     bool clear_guard(u64 addr);
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
 index af982fd..f4fc7eb 100644
 --- a/kernel/src/win32k/host.cpp

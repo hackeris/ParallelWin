@@ -85,5 +85,20 @@ int main()
         }
     }
     std::puts("PocketNT graphics transport: 256 rendered Vulkan pixels verified in Windows");
+
+    if (client->header().timestamp_frequency) {
+        constexpr u32 offset = 2048;
+        auto* result = reinterpret_cast<gpu::QueryResult*>(client->at(readback) + offset);
+        u64 previous = 0;
+        for (int round = 0; round < 3; ++round) {
+            result->value[0] = 0;
+            auto* query = client->command<gpu::QueryCmd>(gpu::Op::EndQuery);
+            *query = {query->op, query->size, 1, static_cast<u32>(gpu::QueryType::Timestamp), readback.place(offset)};
+            client->push();
+            if (!submit(*client) || !result->value[0] || result->value[0] < previous) return 8;
+            previous = result->value[0];
+        }
+        std::puts("PocketNT graphics transport: three Vulkan timestamp queries verified in Windows");
+    }
     return 0;
 }

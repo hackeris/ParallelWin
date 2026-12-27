@@ -19,17 +19,22 @@ using Descriptors = std::array<int, 4>;
 std::mutex create_mutex;
 std::mutex pending_mutex;
 std::binary_semaphore created{0};
-Descriptors pending{};
+struct Launch {
+    Descriptors fds;
+    GraphicsRequest request;
+};
+Launch pending{};
 
-void finish_renderer(int result, OHIPCRemoteProxy* remote, const Descriptors& fds)
+void finish_renderer(int result, OHIPCRemoteProxy* remote, const Launch& launch)
 {
+    const auto& fds = launch.fds;
     int32_t pid = -1;
     if (remote && result == NCP_NO_ERROR) {
         auto* request = OH_IPCParcel_Create();
         auto* reply = OH_IPCParcel_Create();
         if (request && reply && OH_IPCParcel_WriteFileDescriptor(request, fds[1]) == 0 &&
             OH_IPCParcel_WriteFileDescriptor(request, fds[2]) == 0 && OH_IPCParcel_WriteFileDescriptor(request, fds[3]) == 0) {
-            result = OH_IPCRemoteProxy_SendRequest(remote, RunRenderer, request, reply, nullptr);
+            result = OH_IPCRemoteProxy_SendRequest(remote, launch.request, request, reply, nullptr);
             if (result == 0) result = OH_IPCParcel_ReadInt32(reply, &pid);
         } else {
             result = -1;
@@ -46,26 +51,26 @@ void finish_renderer(int result, OHIPCRemoteProxy* remote, const Descriptors& fd
 void renderer_started(int result, OHIPCRemoteProxy* remote)
 {
     std::lock_guard lock(pending_mutex);
-    std::thread([result, remote, fds = pending] {
-        finish_renderer(result, remote, fds);
+    std::thread([result, remote, launch = pending] {
+        finish_renderer(result, remote, launch);
         created.release();
     }).detach();
 }
 
-void launch_renderer(const Descriptors& fds)
+void launch_renderer(const Launch& launch)
 {
     std::lock_guard lock(create_mutex);
     {
         std::lock_guard work(pending_mutex);
-        pending = fds;
+        pending = launch;
     }
     const int result = OH_Ability_CreateNativeChildProcess("libhondows_child.so", renderer_started);
     if (result == NCP_NO_ERROR) created.acquire();
-    else finish_renderer(result, nullptr, fds);
+    else finish_renderer(result, nullptr, launch);
 }
 }
 
-void serve_graphics_launcher(int socket)
+void serve_graphics_launcher(int socket, bool compatible)
 {
     for (;;) {
         char command = 0;
@@ -92,7 +97,8 @@ void serve_graphics_launcher(int socket)
         }
         Descriptors fds;
         std::memcpy(fds.data(), CMSG_DATA(rights), sizeof(fds));
-        if (command == 1 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) launch_renderer(fds);
+        if (command == 1 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+            launch_renderer({fds, compatible ? RunCompatibleRenderer : RunRenderer});
         else for (int fd : fds) close(fd);
     }
     close(socket);

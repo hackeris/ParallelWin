@@ -27,7 +27,7 @@ scripts/build.sh debug
 
 ## 使用 WineHua 调试签名构建 Release HAP
 
-`scripts/build-winehua-test.sh 1000013` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。数字是测试设备上 WineHua 的版本号，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+`scripts/build-winehua-test.sh 1000019` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
 
 ## 功能入口
 
@@ -46,7 +46,7 @@ scripts/build.sh debug
 
 镜像提取和运行服务分别优化。当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源等内容。裁掉未映射的文件主要减少磁盘空间。PocketNT 已将大部分自动服务改为按需启动，并将部分服务放进同一 `svchost.exe`。以兼容性配置为基线，记录冷启动、桌面空闲和同一组应用并行运行时的宿主进程数、分摊内存（PSS）、启动耗时和占用磁盘空间。在确认应用依赖后，再把非必要服务的按需启动和额外组件的可选安装做成低内存配置。注册表、字体、语言和应用共用 DLL 随兼容性回归一起验收。
 
-SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节的文件。真机使用 `ps -A -o PID,PPID,NAME` 枚举应用进程，运行 `hidumper --mem <pid>` 后汇总各进程的 PSS。关闭详细跟踪后，桌面启动阶段的两次快照中，兼容模式为 4 个进程、约 171 MiB，轻量模式为 4 个进程、约 159 MiB。两种模式使用同一镜像。轻量模式按需创建可跨进程共享的 DLL 映像缓存，保留需要改写 NT 调用桩的私有映像。缓存会占用额外磁盘空间，应用并行运行时需要进一步测量稳态与峰值。在 Hondows 私有目录写入内容为 1 的 trace.verbose 可开启详细跟踪。
+SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节的文件。真机使用 `ps -A -o PID,PPID,NAME` 枚举应用进程，运行 `hidumper --mem <pid>` 后汇总各进程的 PSS。修复 Windows 服务启动前，在同一镜像的桌面启动阶段，兼容模式为 4 个进程、约 171 MiB，轻量模式为 4 个进程、约 159 MiB。启用 RPC 服务后的稳态和峰值另行测量。轻量模式按需创建可跨进程共享的 DLL 映像缓存，保留需要改写 NT 调用桩的私有映像。缓存会占用额外磁盘空间。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
 
 「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。Windows 客体已通过 OpenGL 1.1 绘制与读回。实验通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已从 Windows 客体发出 Vulkan 拷贝及绘制指令，并校验 256 个渲染像素。标准 `D3D11CreateDevice` 仍返回 `0x887a0020`。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
@@ -57,6 +57,7 @@ SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节的文件。真机�
 - 参考 `../sandbox` 的进程和描述符行为记录。主应用通过 HarmonyOS Native Child Process 启动 NT 会话。在初始化共享 NT 状态前，会话创建一个 zygote。每个 Windows 程序由 zygote `fork`，在子进程恢复共享会话和程序的文件描述符后，直接进入 PocketNT。命令行入口也使用这条 Windows 子进程启动路径。 [HarmonyOS Native Child Process API](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/capi-native-child-process-h/)
 - HarmonyOS 版本在客体内存中将 `ntdll.dll` 和 `win32u.dll` 的 ARM64 NT 调用桩转换为断点指令。异常处理器按已登记的客体指令地址调度原来的 NT 服务。文件里的 Windows DLL 原样保留。
 - Windows CRT 的 `CurrentEL` 探测按 EL0 应答。Win32k 服务在 HarmonyOS 信号处理程序返回后切到独立栈执行，避免 Windows 窗口回调跨过宿主的信号链。回调结束后由宿主信号把 ARM64 寄存器和浮点状态交还给客体。
+- Windows 进程之间用 PocketNT 的会话内 RPC 读取和写入客体内存。目标进程核对请求来源、地址范围和页面保护，随后复制自己的内存。SLG-W10 上已验证 `services.exe` 能启动 RPCSS，客体能注册 `\RPC Control\epmapper`。
 - PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 把画面写到 ArkUI XComponent 的 NativeWindow。`../gamepunk` 的真机调研提供了 Vulkan 驱动可见性和外部内存的验证线索。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/)
 
 构建机的冒烟测试需要 `qemu-system-aarch64`、`cpio` 以及支持 QEMU `virt` 的 4 KiB 页 ARM64 Linux 内核。测试会从原始汇编生成自己的 PE 夹具，无需 Windows 镜像。可使用 [Debian ARM64 netboot 内核](https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux)。
@@ -81,13 +82,16 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -municode -DUNICODE -D_UNICODE \
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/graphics.cpp \
   -o Hondows-Graphics.exe -ld3d11 -lopengl32 -lgdi32 -luser32
 zig c++ -target aarch64-windows-gnu -O2 tests/sections.cpp -o Hondows-Sections.exe
+zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Process-Memory.exe
 ```
 
-在 D 盘放入测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已验证此流程、重启应用后恢复 E 盘授权，以及从 D 盘导出到鸿蒙「文档」后逐字节核对文件。第三方编辑器仍需独立验证。
+在 D 盘放入测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已使用 Notepad++ 8.9.9 ARM64 版打开、编辑和保存 E 盘 UTF-8 文件，并从鸿蒙读回核对。真机还验证了重启应用后恢复 E 盘授权，以及从 D 盘导出到鸿蒙「文档」。
 
 给图形测试程序传入 `opengl`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。「检测图形」可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
 
 给 `Hondows-Sections.exe` 传入一个尚不存在的临时文件路径。SLG-W10 上已验证空文件映射返回 `0xc0000156`，超长只读映射返回 `0xc0000040`，可写映射把文件扩展到 16 KiB。
+
+运行 `Hondows-Process-Memory.exe`，检查会话日志报告挂起子进程、跨页读写和句柄权限测试通过。测试还验证了跨越只读页面时仅写入前一页。
 
 ### 实验图形通道
 
@@ -104,6 +108,8 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 \
   -o out/guest/Hondows-Graphics-Transport.exe -lntdll
 ```
 
-将驱动放入活动镜像的 `Windows/System32`，将测试程序放入 D 盘。在应用的 `files/hondows/` 写入内容为 `1` 的 `gpu.experimental` 后重启 Windows 会话。运行 `D:\Hondows-Graphics-Transport.exe`，预期日志分别报告三轮 Vulkan 拷贝以及 256 个像素通过校验，进程退出码为 0。写入 `0` 后重启会话可关闭实验通道。
+将驱动放入活动镜像的 `Windows/System32`，将测试程序放入 D 盘。在应用的 `files/hondows/` 写入内容为 `1` 的 `gpu.experimental` 后重启 Windows 会话。运行 `D:\Hondows-Graphics-Transport.exe`，预期日志报告三轮 Vulkan 拷贝、256 个像素以及设备支持时的时间戳查询通过校验，进程退出码为 0。写入 `0` 后重启会话可关闭实验通道。
+
+渲染器根据驱动报告的队列和设备能力选择路径。写入 `2` 可在支持的设备上强制验证 Vulkan 1.2 路径，并关闭宿主查询重置、几何着色器、双源混合、逻辑操作和空描述符。SLG-W10 的 Maleoon 920 已通过这个档位的拷贝、绘制和时间戳测试。Maleoon 916 需要在实际设备上验证原生子进程、外部内存、客体像素读回与上屏。 [鸿蒙原生子进程接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/capi-native-child-process-h)
 
 项目使用 [GPL-3.0](LICENSE)。

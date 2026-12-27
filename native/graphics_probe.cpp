@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -22,6 +23,7 @@ std::mutex probe_mutex;
 std::condition_variable probe_done;
 bool finished = false;
 std::array<int, 3> renderer_fds{-1, -1, -1};
+bool compatible_renderer = false;
 
 bool probe_vulkan(FILE* log)
 {
@@ -102,7 +104,7 @@ void probe_renderer(FILE* log)
     // The upstream probe retains its Vulkan objects until this diagnostic process exits.
 }
 
-int handle_renderer(const OHIPCParcel* input, OHIPCParcel* output)
+int handle_renderer(const OHIPCParcel* input, OHIPCParcel* output, bool compatible)
 {
     std::lock_guard lock(probe_mutex);
     if (finished || renderer_fds[0] >= 0) return 1909002;
@@ -120,17 +122,23 @@ int handle_renderer(const OHIPCParcel* input, OHIPCParcel* output)
         return 1909003;
     }
     renderer_fds = fds;
+    compatible_renderer = compatible;
     probe_done.notify_one();
     return 0;
 }
 
-void run_renderer(const std::array<int, 3>& fds)
+void run_renderer(const std::array<int, 3>& fds, bool compatible)
 {
     pollfd client{fds[0], 0, 0};
     if (poll(&client, 1, 0) != 0) return;
     for (size_t i = 0; i < fds.size(); ++i) {
         if (dup2(fds[i], static_cast<int>(i)) < 0) return;
         close(fds[i]);
+    }
+    if (compatible) {
+        setenv("POCKETNT_GPU_API_1_2", "1", 1);
+        setenv("POCKETNT_GPU_LACKS", "host-query-reset,geometry,dual-src,logic-op,null,demote", 1);
+        setenv("POCKETNT_GPU_LOG", "1", 1);
     }
     void* library = dlopen("libhondows_renderer.so", RTLD_NOW | RTLD_LOCAL);
     auto run = library ? reinterpret_cast<int(*)()>(dlsym(library, "HondowsRendererRun")) : nullptr;
@@ -142,7 +150,8 @@ void run_renderer(const std::array<int, 3>& fds)
 int handle_probe(uint32_t code, const OHIPCParcel* input, OHIPCParcel* output, void*)
 {
     if (OH_IPCSkeleton_GetCallingUid() != getuid()) return 1909001;
-    if (code == RunRenderer) return handle_renderer(input, output);
+    if (code == RunRenderer || code == RunCompatibleRenderer)
+        return handle_renderer(input, output, code == RunCompatibleRenderer);
     if (code == CloseProbe) {
         std::lock_guard lock(probe_mutex);
         finished = true;
@@ -172,6 +181,7 @@ extern "C" __attribute__((visibility("default"))) void NativeChildProcess_MainPr
     std::unique_lock lock(probe_mutex);
     probe_done.wait_for(lock, std::chrono::seconds(25), [] { return finished || renderer_fds[0] >= 0; });
     const auto fds = renderer_fds;
+    const auto compatible = compatible_renderer;
     lock.unlock();
-    if (fds[0] >= 0) run_renderer(fds);
+    if (fds[0] >= 0) run_renderer(fds, compatible);
 }
