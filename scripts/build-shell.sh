@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scripts/prepare-pocketnt.sh
+zig_version=0.17.0
+if [[ -n ${ZIG:-} ]]; then
+    compiler=("$ZIG")
+elif command -v zig >/dev/null; then
+    compiler=(zig)
+elif [[ -x .temp/ref/zig-python/ziglang/zig ]]; then
+    compiler=("$PWD/.temp/ref/zig-python/ziglang/zig")
+else
+    compiler=(python3 -m ziglang)
+fi
+if [[ $("${compiler[@]}" version) != "$zig_version" ]]; then
+    echo "构建 PocketNT 的 Windows 桌面需要 Zig $zig_version。" >&2
+    exit 2
+fi
+mkdir -p out/guest
+"${compiler[@]}" c++ -std=c++20 -target aarch64-windows-gnu -O2 -s \
+    -fno-exceptions -fno-rtti -municode -Wl,--subsystem,windows -DUNICODE -D_UNICODE \
+    -Wno-pragma-pack -o out/guest/pntshell.exe out/pocketnt-source/shell/*.cpp \
+    -luser32 -lgdi32 -lshell32 -lole32 -luuid -ladvapi32 -lwindowscodecs -lversion -lcomctl32 -lshlwapi -lsecur32 -lnetapi32

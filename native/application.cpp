@@ -1,0 +1,204 @@
+#include "display.hpp"
+
+#include <AbilityKit/native_child_process.h>
+#include <napi/native_api.h>
+#include <signal.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <string>
+
+namespace {
+std::atomic<int32_t> session_pid{0};
+std::atomic<int32_t> install_pid{0};
+
+void child_exited(int32_t pid, int32_t)
+{
+    int32_t match = pid;
+    session_pid.compare_exchange_strong(match, 0);
+    match = pid;
+    install_pid.compare_exchange_strong(match, 0);
+}
+
+bool running(std::atomic<int32_t>& slot)
+{
+    int32_t pid = slot.load();
+    if (pid <= 0) return false;
+    if (kill(pid, 0) == 0 || errno != ESRCH) return true;
+    slot.compare_exchange_strong(pid, 0);
+    return false;
+}
+
+napi_value string_value(napi_env env, const std::string& value)
+{
+    napi_value result = nullptr;
+    napi_create_string_utf8(env, value.data(), value.size(), &result);
+    return result;
+}
+
+std::string text_value(napi_env env, napi_value value)
+{
+    size_t length = 0;
+    if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok || length > 4096) return {};
+    std::string result(length + 1, '\0');
+    if (napi_get_value_string_utf8(env, value, result.data(), result.size(), &length) != napi_ok) return {};
+    result.resize(length);
+    if (result.find('\0') != std::string::npos || result.find('\n') != std::string::npos ||
+        result.find('\r') != std::string::npos) return {};
+    return result;
+}
+
+std::string start_child(const char* entry, std::string params, int fd, std::atomic<int32_t>& slot)
+{
+    static const auto callback_result = OH_Ability_RegisterNativeChildProcessExitCallback(child_exited);
+    if (callback_result != NCP_NO_ERROR)
+        return "注册子进程退出回调失败，错误码 " + std::to_string(callback_result);
+    char image_key[] = "image";
+    NativeChildProcess_Fd image{image_key, fd, nullptr};
+    NativeChildProcess_Args args{params.data(), {fd >= 0 ? &image : nullptr}};
+    NativeChildProcess_Options options{NCP_ISOLATION_MODE_NORMAL, 0};
+    int32_t pid = -1;
+    const auto rc = OH_Ability_StartNativeChildProcess(entry, args, options, &pid);
+    if (rc != NCP_NO_ERROR || pid <= 0)
+        return "启动原生子进程失败，错误码 " + std::to_string(rc);
+    slot.store(pid);
+    return {};
+}
+
+napi_value install(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3]{};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    int32_t fd = -1;
+    if (argc != 3 || napi_get_value_int32(env, argv[0], &fd) != napi_ok || fd < 0)
+        return string_value(env, "镜像文件未打开");
+    const auto home = text_value(env, argv[1]);
+    auto edition = text_value(env, argv[2]);
+    if (home.empty() || edition.find_first_not_of("0123456789") != std::string::npos)
+        return string_value(env, "请输入 Windows 镜像中的 ARM64 版本索引");
+    if (running(install_pid) || running(session_pid)) return string_value(env, "已有任务正在运行");
+    if (edition.empty()) edition = "auto";
+    return string_value(env, start_child("libhondows_child.so:HondowsInstall", home + '\n' + edition, fd, install_pid));
+}
+
+napi_value start(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2]{};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    const auto home = argc > 0 ? text_value(env, argv[0]) : "";
+    const auto zone = argc > 1 ? text_value(env, argv[1]) : "";
+    if (home.empty()) return string_value(env, "应用目录不可用");
+    if (running(session_pid)) return string_value(env, "");
+    if (running(install_pid)) return string_value(env, "正在导入 Windows");
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto socket = "hondows." + std::to_string(getpid()) + "." + std::to_string(tick);
+    const auto error = start_child("libhondows_child.so:HondowsSession", home + '\n' + socket + '\n' + zone,
+                                   -1, session_pid);
+    if (error.empty()) display::begin(socket);
+    return string_value(env, error);
+}
+
+napi_value stop(napi_env, napi_callback_info)
+{
+    const int32_t pid = session_pid.load();
+    if (pid > 0) OH_Ability_KillChildProcess(pid);
+    display::end();
+    return nullptr;
+}
+
+napi_value poll(napi_env env, napi_callback_info)
+{
+    int state = 0;
+    if (running(install_pid)) state = 3;
+    else if (running(session_pid)) state = display::poll_frame();
+    else display::end();
+    napi_value result = nullptr;
+    napi_create_int32(env, state, &result);
+    return result;
+}
+
+std::string single_text(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    return argc ? text_value(env, arg) : "";
+}
+
+napi_value surface(napi_env env, napi_callback_info info)
+{
+    display::surface(single_text(env, info));
+    return nullptr;
+}
+
+napi_value launch(napi_env env, napi_callback_info info)
+{
+    const auto program = single_text(env, info);
+    const bool sent = !program.empty() && program.front() != '-' &&
+        program.find('\t') == std::string::npos && display::send_line("r\t" + program);
+    napi_value result = nullptr;
+    napi_get_boolean(env, sent, &result);
+    return result;
+}
+
+napi_value pointer(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value args[3]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t x = 0, y = 0;
+    bool down = false;
+    if (argc == 3 && napi_get_value_int32(env, args[0], &x) == napi_ok &&
+        napi_get_value_int32(env, args[1], &y) == napi_ok && napi_get_value_bool(env, args[2], &down) == napi_ok)
+        display::pointer(std::clamp(x, 0, 10000), std::clamp(y, 0, 10000), down);
+    return nullptr;
+}
+
+napi_value type_text(napi_env env, napi_callback_info info)
+{
+    const auto value = single_text(env, info);
+    if (!value.empty()) display::send_line("t " + value);
+    return nullptr;
+}
+
+napi_value key(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    int32_t vk = 0;
+    if (argc && napi_get_value_int32(env, arg, &vk) == napi_ok && vk > 0 && vk <= 255) {
+        const auto prefix = "k " + std::to_string(vk);
+        if (display::send_line(prefix + " 1")) display::send_line(prefix + " 0");
+    }
+    return nullptr;
+}
+
+napi_value setup_exports(napi_env env, napi_value exports)
+{
+    const napi_property_descriptor methods[] = {
+        {"install", nullptr, install, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"start", nullptr, start, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"stop", nullptr, stop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"poll", nullptr, poll, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setSurface", nullptr, surface, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"launch", nullptr, launch, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"pointer", nullptr, pointer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"text", nullptr, type_text, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"key", nullptr, key, nullptr, nullptr, nullptr, napi_default, nullptr},
+    };
+    napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);
+    return exports;
+}
+
+napi_module module{1, 0, nullptr, setup_exports, "hondows", nullptr, {}};
+}
+
+extern "C" __attribute__((constructor)) void hondows_register()
+{
+    napi_module_register(&module);
+}

@@ -1,0 +1,735 @@
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index 4130e57..df03a9c 100644
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -64,12 +64,16 @@ static bool full_pread(int fd, void* dst, size_t len, off_t off) {
+ bool g_ec = false;
+ u64 g_translator = 0, g_translator_end = 0;
+ bool x64_allowed() {
++#ifdef __OHOS__
++    return false;  // The first port targets native Windows ARM64 processes.
++#else
+     static const bool yes = [] {
+         const char* v = std::getenv("POCKETNT_X64");  // 0: do without
+         ResolvedPath rp;
+         return !(v && *v == '0') && nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\xtajit64.dll", rp)) && rp.exists;
+     }();
+     return yes;
++#endif
+ }
+ bool ImageInfo::runs() const {
+     return il_only || (g_ec ? machine == IMAGE_FILE_MACHINE_AMD64 : machine == IMAGE_FILE_MACHINE_ARM64);
+@@ -556,6 +560,10 @@ void tidy_shared_images() {
+ }  // namespace
+ 
+ void images_init(const std::string& root, bool tidy) {
++#ifdef __OHOS__
++    // Guest code needs per-process pages when translating NT service stubs.
++    return;
++#endif
+     if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
+     g_images = root + (old_cpu() ? ".images-old-cpu" : ".images");
+     if (mkdir(g_images.c_str(), 0700) != 0 && errno != EEXIST) return g_images.clear();
+diff --git a/kernel/src/main.cpp b/kernel/src/main.cpp
+index c5d079e..7ba9473 100644
+--- a/kernel/src/main.cpp
++++ b/kernel/src/main.cpp
+@@ -57,7 +57,12 @@ static bool host_file(const std::string& p) {
+     return stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode);
+ }
+ 
+-int main(int argc, char** argv) {
++int pocketnt_main(int argc, char** argv, bool worker) {
++    if (sysconf(_SC_PAGESIZE) != kPage) fatal("PocketNT requires 4096-byte host pages");
++#ifdef __OHOS__
++    // Snapshot the pristine kernel before command-line parsing or any NT session state.
++    if (!worker) zygote_start();
++#endif
+     signal(SIGPIPE, SIG_IGN);  // a write to a closed pipe fails with EPIPE (STATUS_PIPE_BROKEN)
+     std::string root;
+     int i = 1;
+diff --git a/kernel/src/nt/dns.cpp b/kernel/src/nt/dns.cpp
+index f19c622..50eb9bc 100644
+--- a/kernel/src/nt/dns.cpp
++++ b/kernel/src/nt/dns.cpp
+@@ -1,5 +1,7 @@
+ // A name server for the programs in here. Android keeps its name servers to itself and answers
+ // through its resolver, so the questions Windows' resolver sends are answered with getaddrinfo.
++#include <sys/time.h>
++
+ #include <arpa/inet.h>
+ #include <netdb.h>
+ #include <netinet/in.h>
+diff --git a/kernel/src/nt/icmp.cpp b/kernel/src/nt/icmp.cpp
+index 55db2a6..0d73b12 100644
+--- a/kernel/src/nt/icmp.cpp
++++ b/kernel/src/nt/icmp.cpp
+@@ -2,6 +2,8 @@
+ //
+ // iphlpapi sets a row in a table of the network store to send one, and a change notification of that
+ // row brings the result: from the driver to the NSI service, by RPC, and from there to the program.
++#include <time.h>
++
+ #include <errno.h>
+ #include <linux/errqueue.h>
+ #include <netinet/in.h>
+diff --git a/kernel/src/nt/nsi.cpp b/kernel/src/nt/nsi.cpp
+index 92d597c..5c1c0d1 100644
+--- a/kernel/src/nt/nsi.cpp
++++ b/kernel/src/nt/nsi.cpp
+@@ -1,3 +1,5 @@
++#include <sys/time.h>
++
+ #include "nsi.hpp"
+ 
+ #include "alpc.hpp"
+diff --git a/kernel/src/oldlinux.cpp b/kernel/src/oldlinux.cpp
+index 2d3b33c..7aacb1e 100644
+--- a/kernel/src/oldlinux.cpp
++++ b/kernel/src/oldlinux.cpp
+@@ -1,6 +1,8 @@
+ #include "oldlinux.hpp"
+ 
++#ifdef __ANDROID__
+ #include <android/api-level.h>
++#endif
+ #include <dirent.h>
+ #include <sys/mman.h>
+ #include <sys/syscall.h>
+@@ -45,7 +47,12 @@ void close_from(int lowest, int keep, int keep_end) {
+ }
+ 
+ long copy_range(int from, long long* in, int to, long long* out, u64 size) {
++#ifdef __ANDROID__
+     static const bool known = !pretend_old() && android_get_device_api_level() >= 34;
++#else
++    // Use the caller's read/write fallback on OHOS.
++    static const bool known = false;
++#endif
+     if (!known) {
+         errno = ENOSYS;
+         return -1;
+diff --git a/kernel/src/spawn.cpp b/kernel/src/spawn.cpp
+index e62ed77..3f58d1f 100644
+--- a/kernel/src/spawn.cpp
++++ b/kernel/src/spawn.cpp
+@@ -18,6 +18,10 @@
+ #include "vm.hpp"
+ #include "win32k/session.hpp"
+ 
++#ifdef __OHOS__
++int pocketnt_main(int argc, char** argv, bool worker);
++#endif
++
+ namespace pn {
+ 
+ // ---- BootSpec encoding: little-endian fields, length-prefixed strings ----
+@@ -234,8 +238,11 @@ int g_ctl = -1;                        // in a child: the control socket to the
+ [[noreturn]] void exec_child(std::vector<int>& fds, const std::vector<std::string>& args) {
+     // Move the descriptors to 0..n-1, above everything first so none is overwritten early.
+     int n = static_cast<int>(fds.size());
++#ifndef __OHOS__
+     for (int& fd : fds) fd = fcntl(fd, F_DUPFD_CLOEXEC, 300);
+-    for (int k = 0; k < n; ++k) dup2(fds[k], k);  // dup2 clears close-on-exec
++#endif
++    for (int k = 0; k < n; ++k)
++        if (dup2(fds[k], k) < 0) _exit(127);
+     close_from(n, win32k::kSessionFd, win32k::kSessionFdEnd);
+     for (int sig : {SIGINT, SIGQUIT, SIGCHLD, SIGPIPE, SIGTTOU, SIGTTIN}) signal(sig, SIG_DFL);
+     sigset_t none;
+@@ -244,8 +251,12 @@ int g_ctl = -1;                        // in a child: the control socket to the
+     std::vector<char*> argv;
+     for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+     argv.push_back(nullptr);
++#ifdef __OHOS__
++    _exit(pocketnt_main(static_cast<int>(args.size()), argv.data(), true));
++#else
+     execv(g_self.c_str(), argv.data());
+     _exit(127);
++#endif
+ }
+ 
+ // The program that has the phone's Vulkan driver (driver/gpu). It is next to the kernel: under its
+@@ -272,11 +283,33 @@ std::string gpu_program() {
+ 
+ // What comes with a request, before the child's own descriptors.
+ struct Request {
+-    enum : u32 { Child, Gpu } what = Child;
++    enum : u32 { Child, Gpu, Program } what = Child;
+     u32 alive = 0;   // the session's liveness descriptor comes too
+     int32_t sid = 0;  // the session (of the host) the one who asks is in
++#ifdef __OHOS__
++    u32 theme = 0;
++#endif
+ };
+ 
++#ifdef __OHOS__
++// In a cold worker, restore only the descriptors belonging to the NT session.
++constexpr int kSharedFds[] = {win32k::kSessionFd, win32k::kFrameFd, win32k::kSoundFd, win32k::kTimeFd};
++constexpr size_t kRequestFds = 2 + std::size(kSharedFds);
++
++static void restore_session_fds(const Request& request, const std::vector<int>& descriptors) {
++    for (size_t i = 0; i < std::size(kSharedFds); ++i)
++        if (dup2(descriptors[2 + i], kSharedFds[i]) < 0) _exit(127);
++    if (dup2(descriptors[1], win32k::kZygoteFd) < 0) _exit(127);
++    if (request.alive) {
++        if (dup2(descriptors[kRequestFds], win32k::kLivenessFd) < 0) _exit(127);
++    } else {
++        ::close(win32k::kLivenessFd);
++    }
++    setenv("POCKETNT_SESSION", "1", 1);
++    if (request.theme) setenv("POCKETNT_THEME_LOADER", "1", 1);
++}
++#endif
++
+ // One for the whole session: phones let an app have few processes. It ends when nobody is left who could ask.
+ [[noreturn]] void zygote_main(int sock) {
+     const int32_t sid = getsid(0);
+@@ -287,19 +320,50 @@ struct Request {
+         std::string buf(64 << 10, '\0');
+         std::vector<int> fds;
+         ssize_t n = recv_fds(sock, buf.data(), buf.size(), fds);
+-        if (n <= 0) _exit(0);
++        if (n == 0) _exit(0);
++        if (n < 0) {
++            for (int fd : fds) ::close(fd);
++            _exit(1);
++        }
+         Request r;
+         if (static_cast<size_t>(n) < sizeof r || fds.size() < 2u) {
+             for (int fd : fds) ::close(fd);
+             continue;
+         }
+         std::memcpy(&r, buf.data(), sizeof r);
++#ifdef __OHOS__
++        const size_t first = kRequestFds + bool(r.alive);
++        if (fds.size() < first + 3 || fds.size() > kMaxFds || buf[n - 1] != '\0' ||
++            (r.what != Request::Child && r.what != Request::Program)) {
++            int32_t failure = -1;
++            send(fds[0], &failure, sizeof failure, MSG_NOSIGNAL);
++            for (int fd : fds) ::close(fd);
++            continue;
++        }
++        // The host's libc atfork hooks can close low-numbered descriptors. Rehome
++        // the SCM_RIGHTS copies before fork, then install guest numbers in the child.
++        bool copied = true;
++        for (size_t i = 1; i < fds.size(); ++i) {
++            int copy = fcntl(fds[i], F_DUPFD_CLOEXEC, 300);
++            if (copy < 0) { copied = false; break; }
++            ::close(fds[i]);
++            fds[i] = copy;
++        }
++        pid_t parent = getpid();
++        pid_t pid = copied ? fork() : -1;
++#else
+         pid_t pid = fork();
++#endif
+         if (pid == 0) {
+             ::close(sock);
+             signal(SIGHUP, SIG_DFL);
+             signal(SIGTSTP, SIG_DFL);
+             if (r.sid != sid) setsid();  // a service's: not the terminal's
++#ifdef __OHOS__
++            if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent) _exit(127);
++            restore_session_fds(r, fds);
++            std::vector<int> own(fds.begin() + first, fds.end());
++#else
+             std::vector<int> own(fds.begin() + 2 + (r.alive ? 1 : 0), fds.end());
+             if (r.what == Request::Gpu) exec_gpu(own);
+             // Above what is moved around next.
+@@ -307,6 +371,7 @@ struct Request {
+             for (int& fd : own) fd = fcntl(fd, F_DUPFD_CLOEXEC, 300);
+             dup2(ask, win32k::kZygoteFd);
+             if (r.alive) dup2(alive, win32k::kLivenessFd);
++#endif
+             std::vector<std::string> args;
+             for (size_t at = sizeof r; at < static_cast<size_t>(n);) {
+                 args.emplace_back(buf.c_str() + at);
+@@ -353,13 +418,34 @@ static void find_self() {
+ }
+ 
+ void zygote_start() {
++#ifdef __OHOS__
++    const pid_t owner = getpid();
++#else
+     find_self();
++#endif
+     int sv[2];
+-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return;
++    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
++#ifdef __OHOS__
++        fatal("zygote socketpair: %s", strerror(errno));
++#else
++        return;
++#endif
++    }
++#ifdef __OHOS__
++    const int channel = fcntl(sv[1], F_DUPFD_CLOEXEC, 200);
++    if (channel < 0) fatal("zygote descriptor: %s", strerror(errno));
++    ::close(sv[1]);
++    sv[1] = channel;
++#endif
+     int size = 256 << 10;
+     setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+     pid_t pid = fork();
+     if (pid == 0) {
++#ifdef __OHOS__
++        if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != owner) _exit(127);
++        ::close(sv[0]);
++        zygote_main(sv[1]);
++#else
+         // The request socket; and what the session's processes share, but for what tells that one is alive.
+         dup2(sv[1], 3);
+         ::close(win32k::kLivenessFd);
+@@ -368,9 +454,14 @@ void zygote_start() {
+         for (int k = 0; k < 3; ++k) dup2(null, k);
+         ::close(null);
+         zygote_main(3);
++#endif
+     }
+     ::close(sv[1]);
++#ifdef __OHOS__
++    if (pid < 0 || dup2(sv[0], win32k::kZygoteFd) < 0) fatal("zygote startup: %s", strerror(errno));
++#else
+     if (pid > 0) dup2(sv[0], win32k::kZygoteFd);
++#endif
+     ::close(sv[0]);
+ }
+ 
+@@ -386,17 +477,29 @@ bool gpu_available() {
+     return yes;
+ }
+ 
+-static int request(decltype(Request::what) what, const std::vector<int>& fds) {
++static int request(decltype(Request::what) what, const std::vector<int>& fds,
++                   const std::vector<std::string>& args, bool service = false) {
++#ifdef __OHOS__
++    if (fds.size() + kRequestFds + 1 > kMaxFds || what == Request::Gpu) return -1;
++#else
+     if (fds.size() + 3 > kMaxFds) return -1;
++#endif
+     Request r;
+     r.what = what;
+-    r.alive = fcntl(win32k::kLivenessFd, F_GETFD) >= 0;
++    r.alive = !service && fcntl(win32k::kLivenessFd, F_GETFD) >= 0;
++#ifdef __OHOS__
++    r.theme = std::getenv("POCKETNT_THEME_LOADER") != nullptr;
++#endif
+     r.sid = getsid(0);
+     std::string data(reinterpret_cast<char*>(&r), sizeof r);
+-    for (auto& a : g_child_args) data.append(a.c_str(), a.size() + 1);
++    for (const auto& a : args) data.append(a.c_str(), a.size() + 1);
++    if (data.size() > (64u << 10)) return -1;
+     int sv[2];
+     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+     std::vector<int> all{sv[1], win32k::kZygoteFd};
++#ifdef __OHOS__
++    all.insert(all.end(), std::begin(kSharedFds), std::end(kSharedFds));
++#endif
+     if (r.alive) all.push_back(win32k::kLivenessFd);
+     all.insert(all.end(), fds.begin(), fds.end());
+     const bool sent = send_fds(win32k::kZygoteFd, data.data(), data.size(), all);
+@@ -410,8 +513,18 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
+     ::close(sv[0]);
+     return n == sizeof(pid) ? pid : -1;
+ }
+-int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds); }
+-int spawn_gpu(const std::vector<int>& fds) { return request(Request::Gpu, fds); }
++int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds, g_child_args); }
++int spawn_gpu(const std::vector<int>& fds) { return request(Request::Gpu, fds, g_child_args); }
++
++#ifdef __OHOS__
++int spawn_program(const std::vector<std::string>& args, bool service) {
++    const int input = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
++    if (input < 0) return -1;
++    const int pid = request(Request::Program, {input, log_fd(), log_fd()}, args, service);
++    ::close(input);
++    return pid;
++}
++#endif
+ 
+ // ---- in a child ----
+ 
+diff --git a/kernel/src/spawn.hpp b/kernel/src/spawn.hpp
+index 368865e..cff7fd0 100644
+--- a/kernel/src/spawn.hpp
++++ b/kernel/src/spawn.hpp
+@@ -67,6 +67,9 @@ bool decode_spec(const std::string& data, BootSpec& s);
+ // Starts the zygote, which starts the session's processes: once, by the one that makes the session, before the
+ // seccomp filter and before any thread.
+ void zygote_start();
++#ifdef __OHOS__
++int spawn_program(const std::vector<std::string>& args, bool service);
++#endif
+ // kernel_args are the options every child kernel gets (root, log, verbosity...).
+ void spawn_init(const std::vector<std::string>& kernel_args);
+ 
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index a7fa808..0c84c59 100644
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -39,8 +39,28 @@ std::unordered_map<std::string, Handler>& registry() {
+ 
+ Slot g_table[0x10000];
+ std::deque<std::string> g_names;  // owns the names of unimplemented services (never moves them)
++
++#ifdef __OHOS__
++using Stub = std::pair<u64, u32>;
++using Stubs = std::vector<Stub>;
++// Both tables are published after writing their guest pages. Readers are signal handlers.
++std::atomic<const Stubs*> g_patched[2];
++#endif
+ }  // namespace
+ 
++#ifdef __OHOS__
++int patched_syscall(u64 pc) {
++    for (const auto& table : g_patched) {
++        const auto* sites = table.load(std::memory_order_acquire);
++        if (!sites) continue;
++        auto it = std::lower_bound(sites->begin(), sites->end(), Stub{pc, 0});
++        if (it != sites->end() && it->first == pc && *gp<u32>(pc) == kNtStubBreak)
++            return static_cast<int>(it->second);
++    }
++    return -1;
++}
++#endif
++
+ SyscallRegistration::SyscallRegistration(const char* name, Handler h) { registry()[name] = h; }
+ 
+ void bind_syscalls(u64 base, const char* image_name) {
+@@ -54,12 +74,28 @@ void bind_syscalls(u64 base, const char* image_name) {
+         g_ec = true;
+         return;
+     }
++#ifdef __OHOS__
++    auto& table = g_patched[std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1];
++    if (table.load(std::memory_order_acquire)) return;
++    auto* sites = new Stubs;
++#endif
+     int bound = 0, total = 0;
+     pe_exports(base, [&](const char* name, u64 va) {
+-        if (name[0] != 'N' || name[1] != 't') return;
++        const bool nt = name[0] == 'N' && name[1] == 't';
++#ifdef __OHOS__
++        const bool zw = name[0] == 'Z' && name[1] == 'w';
++        if (!nt && !zw) return;
++#else
++        if (!nt) return;
++#endif
++        if (!AddressSpace::get().readable(va, sizeof(u32))) return;
+         u32 insn = *gp<u32>(va);
+         if ((insn & 0xFFE0001F) != 0xD4000001) return;  // svc #imm16
+         u32 ssn = (insn >> 5) & 0xFFFF;
++#ifdef __OHOS__
++        sites->emplace_back(va, ssn);
++        if (!nt) return;
++#endif
+         ++total;
+         auto it = registry().find(name);
+         Slot& s = g_table[ssn];
+@@ -72,6 +108,27 @@ void bind_syscalls(u64 base, const char* image_name) {
+             s.name = g_names.back().c_str();
+         }
+     });
++#ifdef __OHOS__
++    if (!total) fatal("no ARM64 NT service stubs in %s", image_name);
++    std::sort(sites->begin(), sites->end());
++    sites->erase(std::unique(sites->begin(), sites->end()), sites->end());
++    auto& vm = AddressSpace::get();
++    for (auto i = sites->begin(); i != sites->end();) {
++        u64 page = align_down(i->first, kPage), size = kPage;
++        u32 original = 0, unused = 0;
++        if (!nt_success(vm.protect(page, size, PAGE_READWRITE, original)))
++            fatal("cannot prepare ARM64 NT stubs in %s", image_name);
++        do {
++            *gp<u32>(i->first) = kNtStubBreak;
++            ++i;
++        } while (i != sites->end() && i->first < page + kPage);
++        auto* code = gp<char>(page);
++        __builtin___clear_cache(code, code + kPage);
++        if (!nt_success(vm.protect(page, size, original, unused)))
++            fatal("cannot restore ARM64 NT stub protection in %s", image_name);
++    }
++    table.store(sites, std::memory_order_release);
++#endif
+     PN_INFO("[syscall] %s: %d services, %d implemented", image_name, total, bound);
+ }
+ 
+diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
+index c56db4c..2d6c1cd 100644
+--- a/kernel/src/syscall.hpp
++++ b/kernel/src/syscall.hpp
+@@ -17,6 +17,11 @@ struct SyscallRegistration {
+ 
+ // Binds every Nt* export of a loaded image that is a system call stub.
+ void bind_syscalls(u64 image_base, const char* image_name);
++#ifdef __OHOS__
++// An ARM64 Windows stub rewritten in the guest mapping to BRK, with its original SVC number.
++constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
++int patched_syscall(u64 pc);
++#endif
+ void dispatch_syscall(u32 ssn, Call& c);
+ void log_recent_syscalls(u32 count);  // the last ones, kept at -v and above
+ const char* syscall_name(u32 ssn);
+diff --git a/kernel/src/timezone.cpp b/kernel/src/timezone.cpp
+index baecde6..899e0f1 100644
+--- a/kernel/src/timezone.cpp
++++ b/kernel/src/timezone.cpp
+@@ -1,6 +1,8 @@
+ #include "timezone.hpp"
+ 
++#ifdef __ANDROID__
+ #include <sys/system_properties.h>
++#endif
+ 
+ #include <cstdlib>
+ #include <cstring>
+@@ -165,9 +167,13 @@ constexpr Places kPlaces[] = {
+ 
+ std::string host_zone() {
+     if (const char* tz = std::getenv("TZ"); tz && *tz) return tz[0] == ':' ? tz + 1 : tz;
++#ifdef __ANDROID__
+     char value[PROP_VALUE_MAX] = "";
+     __system_property_get("persist.sys.timezone", value);
+     return value;
++#else
++    return {};
++#endif
+ }
+ 
+ const char* zone_of(const std::string& place) {
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+index aa49901..39958aa 100644
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -1,5 +1,7 @@
+ #include <algorithm>
++#ifndef __OHOS__
+ #include <asm/sigcontext.h>
++#endif
+ #include <linux/audit.h>
+ #include <linux/filter.h>
+ #include <linux/seccomp.h>
+@@ -356,6 +358,8 @@ struct Stand {
+ };
+ static thread_local Stand* t_stand = nullptr;
+ 
++static void run_nt_service(ucontext_t* uc, u32 number);
++
+ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+     ENTER_HOST();
+     auto* uc = static_cast<ucontext_t*>(ucv);
+@@ -364,6 +368,16 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+         s->sig = sig, s->code = si->si_code, s->addr = reinterpret_cast<u64>(si->si_addr);
+         siglongjmp(s->back, 1);
+     }
++#ifdef __OHOS__
++    if (sig == SIGTRAP && t_self) {
++        const int number = patched_syscall(pc);
++        if (number >= 0) {
++            uc->uc_mcontext.pc += 4;
++            run_nt_service(uc, static_cast<u32>(number));
++            return;
++        }
++    }
++#endif
+     if (host_pc(pc) || !g_ntdll.KiUserExceptionDispatcher) dump_and_die(strsignal(sig), si, uc);
+     u64 addr = reinterpret_cast<u64>(si->si_addr);
+     int code = si->si_code;
+@@ -535,6 +549,13 @@ static u64 guest_return_stub() {
+         p[1] = 0x910003E0;  // mov x0, sp
+         p[2] = 0xD2800101;  // mov x1, #8
+         p[3] = 0xD2800002;  // mov x2, #0
++#ifdef __OHOS__
++        // Return through the registered NtCallbackReturn stub so its trap can
++        // be recognized by guest PC, without emitting a host SVC.
++        p[4] = 0x58000050;  // ldr x16, the literal at p[6]
++        p[5] = 0xD61F0200;  // br x16
++        std::memcpy(p + 6, &svc, sizeof svc);
++#else
+         while ((*gp<u32>(svc) & 0xFFE0001F) != 0xD4000001) svc += 4;  // in an x64 program the stub makes a frame first
+         p[4] = *gp<u32>(svc);  // svc #NtCallbackReturn
+         p[5] = 0xD4200000;  // brk #0
+@@ -542,8 +563,10 @@ static u64 guest_return_stub() {
+         p[6] = 0xD63F0200;  // blr x16
+         p[7] = 0xAA0803E0;  // mov x0, x8
+         p[8] = 0x17FFFFF8;  // b to the first
++#endif
+         u32 old = 0;
+-        as.protect(base, size, PAGE_EXECUTE_READ, old);
++        if (!nt_success(as.protect(base, size, PAGE_EXECUTE_READ, old)))
++            fatal("cannot make the guest call stub executable");
+         ec_mark(base, size, true);
+         __builtin___clear_cache(gp<char>(base), gp<char>(base + 36));
+         return base;
+@@ -832,15 +855,10 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
+     ke::thread_ended(th->tid);
+ }
+ 
+-static void on_sigsys(int, siginfo_t* si, void* ucv) {
+-    ENTER_HOST();
+-    auto* uc = static_cast<ucontext_t*>(ucv);
++static void run_nt_service(ucontext_t* uc, u32 number) {
+     if (t_self) t_self->in_call.store(uc);
+-    u64 pc = uc->uc_mcontext.pc;
+-    u32 insn = *gp<u32>(pc - 4);
+-    if ((insn & 0xFFE0001F) != 0xD4000001) dump_and_die("unexpected system call", si, uc);
+     Call c{uc, t_self};
+-    dispatch_syscall((insn >> 5) & 0xFFFF, c);
++    dispatch_syscall(number, c);
+     if (stopped()) park();
+     if (Thread* th = t_self) {
+         // Whoever suspends it takes in_call for a sign that it will look here.
+@@ -850,6 +868,17 @@ static void on_sigsys(int, siginfo_t* si, void* ucv) {
+     }
+ }
+ 
++#ifndef __OHOS__
++static void on_sigsys(int, siginfo_t* si, void* ucv) {
++    ENTER_HOST();
++    auto* uc = static_cast<ucontext_t*>(ucv);
++    const u64 pc = uc->uc_mcontext.pc;
++    const u32 insn = *gp<u32>(pc - 4);
++    if ((insn & 0xFFE0001F) != 0xD4000001) dump_and_die("unexpected system call", si, uc);
++    run_nt_service(uc, (insn >> 5) & 0xFFFF);
++}
++#endif
++
+ static void on_stop(int, siginfo_t*, void* ucv) {
+     ENTER_HOST();
+     auto* uc = static_cast<ucontext_t*>(ucv);
+@@ -862,7 +891,7 @@ static void on_stop(int, siginfo_t*, void* ucv) {
+ 
+ // ---- seccomp ------------------------------------------------------------------------------
+ 
+-static void install_seccomp() {
++static void record_host_text() {
+     FILE* f = std::fopen("/proc/self/maps", "re");
+     if (!f) fatal("cannot read /proc/self/maps");
+     char line[512];
+@@ -872,7 +901,10 @@ static void install_seccomp() {
+         if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[2] == 'x') g_host_text.emplace_back(a, b);
+     }
+     std::fclose(f);
++}
+ 
++#ifndef __OHOS__
++static void install_seccomp() {
+     // Split ranges so each lies within one 4 GiB window; BPF compares 32 bits at a time.
+     std::vector<std::pair<u64, u64>> parts;
+     for (auto [a, b] : g_host_text) {
+@@ -908,6 +940,7 @@ static void install_seccomp() {
+     if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fp) != 0) fatal("seccomp filter rejected: %s", strerror(errno));
+     PN_INFO("[trap] seccomp active: %zu host code ranges pass, every other svc traps", g_host_text.size());
+ }
++#endif
+ 
+ // Without the handler the question where a thread is would end its process.
+ void trap_report_init() {
+@@ -926,8 +959,11 @@ void trap_init() {
+     struct sigaction sa{};
+     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+     sigemptyset(&sa.sa_mask);
++    record_host_text();
++#ifndef __OHOS__
+     sa.sa_sigaction = on_sigsys;
+     sigaction(SIGSYS, &sa, nullptr);
++#endif
+     trap_report_init();
+     sa.sa_sigaction = on_stop;
+     sa.sa_flags |= SA_RESTART;
+@@ -935,7 +971,11 @@ void trap_init() {
+     sa.sa_flags &= ~SA_RESTART;
+     sa.sa_sigaction = on_fault;
+     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) sigaction(s, &sa, nullptr);
++#ifndef __OHOS__
+     install_seccomp();
++#else
++    PN_INFO("[trap] ARM64 Windows system calls use patched guest stubs");
++#endif
+ }
+ 
+ void trap_thread_init(Thread* th) {
+diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
+index af982fd..ec81779 100644
+--- a/kernel/src/win32k/host.cpp
++++ b/kernel/src/win32k/host.cpp
+@@ -55,6 +55,7 @@
+ #include "../ke.hpp"
+ #include "../log.hpp"
+ #include "../oldlinux.hpp"
++#include "../spawn.hpp"
+ #include "../nls.hpp"
+ #include "../nt/power.hpp"
+ #include "draw.hpp"
+@@ -760,7 +761,7 @@ i64 now_us() {
+             display().services = 2;
+             lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
+         } else if (display().services == 2) {
+-            if (kill(lsass, 0) != 0) {  // it has made its databases (nt/accounts.cpp), or cannot run
++            if (lsass <= 0 || !process_alive(lsass)) {  // it has made its databases (nt/accounts.cpp), or cannot run
+                 ke::reap_dead();
+                 if (display().accounts.exchange(0) != kAccountsMaking) display().accounts = kAccountsReady;
+                 else lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
+@@ -807,6 +808,9 @@ pid_t run_program(const std::string& line, bool service) {
+         at = next;
+     }
+     if (args.size() == g_args.size() + 1) return -1;
++#ifdef __OHOS__
++    return spawn_program(args, service);
++#else
+     std::vector<char*> argv;
+     for (auto& a : args) argv.push_back(a.data());
+     argv.push_back(nullptr);
+@@ -821,6 +825,7 @@ pid_t run_program(const std::string& line, bool service) {
+     }
+     execv("/proc/self/exe", argv.data());
+     _exit(127);
++#endif
+ }
+ 
+ void take_line(const std::string& line, Client* from = nullptr) {
+diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
+index 0c30fd4..33fc506 100644
+--- a/kernel/src/win32k/session.cpp
++++ b/kernel/src/win32k/session.cpp
+@@ -371,7 +371,9 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
+     r->magic = kMagic;
+     setenv("POCKETNT_SESSION", "1", 1);
+     display_init(w, h);
++#ifndef __OHOS__
+     zygote_start();
++#endif
+ 
+     // The write end stays open in every process of the session; the host reads end of file
+     // when the last is gone.
+diff --git a/setup/main.cpp b/setup/main.cpp
+index 6d71356..2d9d82f 100644
+--- a/setup/main.cpp
++++ b/setup/main.cpp
+@@ -249,6 +249,16 @@ int thread_count() {
+ }
+ 
+ const Wim::Edition& edition(const Wim& wim, const char* index) {
++    if (std::strcmp(index, "auto") == 0) {
++        const Wim::Edition* first = nullptr;
++        for (const auto& e : wim.editions()) {
++            if (e.architecture != 12) continue;
++            if (!first) first = &e;
++            if (e.id == "Professional") return e;
++        }
++        if (first) return *first;
++        fail("The image has no ARM64 edition.");
++    }
+     for (auto& e : wim.editions())
+         if (e.index == std::atoi(index)) {
+             if (e.architecture != 12) fail("This edition is not for ARM64. PocketNT needs Windows 11 for Arm.");
+@@ -364,7 +374,7 @@ int run(int argc, char** argv) {
+ }  // namespace
+ }  // namespace setup
+ 
+-int main(int argc, char** argv) {
++int pntsetup_main(int argc, char** argv) {
+     try {
+         return setup::run(argc, argv);
+     } catch (const setup::Error& e) {

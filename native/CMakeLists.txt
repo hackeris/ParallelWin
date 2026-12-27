@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.20)
+project(hondows_native LANGUAGES CXX ASM)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+get_filename_component(HONDOWS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(POCKETNT_SOURCE "${HONDOWS_ROOT}/out/pocketnt-source")
+add_compile_options("-ffile-prefix-map=${HONDOWS_ROOT}=.")
+
+file(GLOB kernel_sources CONFIGURE_DEPENDS
+    "${POCKETNT_SOURCE}/kernel/src/*.cpp"
+    "${POCKETNT_SOURCE}/kernel/src/*.S"
+    "${POCKETNT_SOURCE}/kernel/src/nt/*.cpp"
+    "${POCKETNT_SOURCE}/kernel/src/win32k/*.cpp")
+add_library(nt_kernel OBJECT ${kernel_sources})
+target_compile_options(nt_kernel PRIVATE
+    -ffixed-x18 -fno-sanitize=shadow-call-stack -fno-rtti
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+set_target_properties(nt_kernel PROPERTIES
+    POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+
+file(GLOB setup_sources CONFIGURE_DEPENDS "${POCKETNT_SOURCE}/setup/*.cpp")
+add_library(nt_setup OBJECT ${setup_sources})
+set_target_properties(nt_setup PROPERTIES
+    POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+
+add_executable(pocketnt kernel_cli.cpp $<TARGET_OBJECTS:nt_kernel>)
+target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base=0x20000000)
+add_executable(pntsetup setup_cli.cpp $<TARGET_OBJECTS:nt_setup>)
+target_link_options(pntsetup PRIVATE -static)
+
+add_library(hondows_child SHARED child_entry.cpp $<TARGET_OBJECTS:nt_kernel> $<TARGET_OBJECTS:nt_setup>)
+target_link_options(hondows_child PRIVATE -Wl,--exclude-libs,ALL)
+add_library(hondows SHARED application.cpp display.cpp)
+target_link_libraries(hondows PRIVATE child_process libace_napi.z.so native_window native_buffer)

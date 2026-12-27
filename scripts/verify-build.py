@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Verify the HAP payload and the native standalone tools."""
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import zipfile
+
+project = Path(__file__).resolve().parent.parent
+readelf = Path(os.environ["HONDOWS_NDK"]) / "llvm/bin/llvm-readelf"
+
+
+def verify_arm64(data, kind, name):
+    if data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", data, 16) != (kind, 183):
+        raise SystemExit(f"{name}: expected little-endian ARM64 ELF type {kind}")
+
+
+with zipfile.ZipFile(sys.argv[1]) as hap:
+    for library in ("libhondows.so", "libhondows_child.so"):
+        path = f"libs/arm64-v8a/{library}"
+        verify_arm64(hap.read(path), 3, path)
+    if not any(path.endswith("modules.abc") for path in hap.namelist()):
+        raise SystemExit("HAP is missing compiled ArkTS code")
+    shell = "resources/rawfile/pntshell.exe"
+    if hap.read(shell) != (project / "out/guest/pntshell.exe").read_bytes():
+        raise SystemExit("HAP contains an unexpected Windows shell executable")
+    for path in hap.namelist():
+        if path != shell and path.lower().endswith((".wim", ".esd", ".iso", ".dll", ".exe")):
+            raise SystemExit(f"unexpected guest payload: {path}")
+
+for tool in ("pocketnt", "pntsetup"):
+    binary = project / "out/native" / tool
+    verify_arm64(binary.read_bytes(), 2, tool)
+    segments = subprocess.check_output([readelf, "-l", binary], text=True)
+    if "INTERP" in segments:
+        raise SystemExit(f"{tool}: expected a standalone static binary")
+
+exports = subprocess.check_output(
+    [readelf, "--dyn-syms", "--wide", project / "out/native/libhondows_child.so"],
+    text=True,
+)
+for symbol in ("HondowsSession", "HondowsInstall"):
+    if not any(line.endswith(" " + symbol) and "GLOBAL" in line and "UND" not in line for line in exports.splitlines()):
+        raise SystemExit(f"missing native child process entry point: {symbol}")
+print("HAP, ARM64 NCP exports and standalone ELF verified")
