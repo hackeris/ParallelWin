@@ -45,6 +45,8 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-winehua-test.sh "${VERSION_
 
 生成的 `out/hap/Hondows-winehua-release-signed.hap` 使用 `app.hackeris.winehua` 作为包名。临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
 
+签名 Profile 的 ACL 已获准使用 `ohos.permission.READ_PASTEBOARD` 时，构建可设置 `CLIPBOARD_READ_PERMISSION=1`，随包声明该权限。应用在首次打开自动同步时申请用户授权。获授权的版本在 Windows 会话处于前台时读取鸿蒙剪贴板，包括切回应用时检查新的剪贴板文本。 [鸿蒙受限权限](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/restricted-permissions/)
+
 ## 功能入口
 
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
@@ -54,7 +56,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-winehua-test.sh "${VERSION_
 3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
 4. 「文件」面板将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
 5. 在启动 Windows 前，可打开「图形」并开启硬件加速。含 Zink 的测试包还提供「桌面工具」→「应用」→「导入应用」→「导入并启用 OpenGL 加速」。可选择 EXE 和所需资源，Hondows 按实际运行的 ARM64 或 x64 架构加载随包驱动。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
-6. 在 Windows 应用里复制文字后，可通过「桌面工具」→「剪贴板」→「复制到鸿蒙」将文字放入鸿蒙系统剪贴板。在鸿蒙复制文字后，先选中 Windows 内的粘贴位置，再点同一面板里的「粘贴」。系统粘贴控件在点击时授权读取剪贴板，支持多行纯文本。
+6. 在「桌面工具」→「剪贴板」打开「自动同步纯文本」。Windows 内复制后会自动写入鸿蒙剪贴板。鸿蒙端读取获授权时，在鸿蒙复制后可直接在 Windows 粘贴。普通测试包可先点一次「粘贴」取得本次前台授权，离开应用后授权结束。「复制到鸿蒙」和「粘贴」也可单独使用。
 
 镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/27de6a177896b6d1b7e329af06eb0458803213cc/docs/architecture.md)
 
@@ -108,6 +110,8 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.
 在签名 Release 1000040 上，打开标准 Win32 编辑框或点击 x64 Notepad++ 编辑区时，SLG-W10 会自动显示鸿蒙软键盘。真机验证了拼音选词、退格、保存后读回 UTF-8，以及关闭文本窗口后收起键盘。应用、文件、日志和结束会话都可从全屏桌面的「桌面工具」打开。
 
 签名 Release 1000046 在 SLG-W10 上验证了双向剪贴板。从 x64 Notepad++ 复制 5649 字节的 UTF-8 文本到鸿蒙，改变 Windows 剪贴板后，从鸿蒙粘贴到另一份文档。保存的文件与原文逐字节一致，包含中文、换行、空行及反斜杠。 [鸿蒙粘贴控件](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/pastebutton)
+
+签名 Release 1000048 验证了自动同步。x64 Notepad++ 的 Ctrl+C 将中文和路径写入鸿蒙剪贴板。取得本次前台授权后，在鸿蒙复制另一段文字，再用 Notepad++ 的 Ctrl+V 直接粘贴保存，读回内容与鸿蒙复制的原文逐字节一致。
 
 运行 `Hondows-X64-Probe.exe` 检查 AMD64 系统信息、x64 新线程和退出状态。SLG-W10 的签名 Release 1000033 上，测试程序自动加载镜像内的 Prism 并以状态 0 退出。SLG-W10 上的 x64 Notepad++ 8.9.9 也通过了 E 盘 UTF-8 文件的打开、中文输入、保存和宿主读回。 [Notepad++ 8.9.9 发布页](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9)
 

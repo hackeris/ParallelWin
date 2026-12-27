@@ -2344,7 +2344,7 @@ index 66e85f8..141315d 100644
          return gpu_escape(*gp<::gpu::Escape>(data));
      PN_INFO("[dxgk] escape type %u code %x, %u bytes, is not known", gp<u32>(p)[2], code, size);
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
-index af982fd..c07361f 100644
+index af982fd..7316802 100644
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
 @@ -55,6 +55,7 @@
@@ -2355,19 +2355,20 @@ index af982fd..c07361f 100644
  #include "../nls.hpp"
  #include "../nt/power.hpp"
  #include "draw.hpp"
-@@ -135,6 +136,11 @@ struct Client {
+@@ -135,6 +136,12 @@ struct Client {
      bool closed = false, minimized = false;
      i32 touch_x = -1, touch_y = -1;
      u32 touch = 0, shape = 1;
 +#ifdef __OHOS__
 +    u64 ime_target = 0;
 +    bool ime_password = false;
++    u32 clipboard_revision = 0;
 +    std::string clipboard_reply;  // Under UserGuard, like the clipboard itself.
 +#endif
      ~Client() {
          if (frame) munmap(frame, kFrameHeader + size_t(frame_w) * frame_h * 4);
          if (memory >= 0) ::close(memory);
-@@ -369,17 +375,21 @@ struct Outside {
+@@ -369,17 +376,21 @@ struct Outside {
          bool minimized;
          sstring title;
      };
@@ -2389,11 +2390,18 @@ index af982fd..c07361f 100644
          i32 n = 0;
          std::map<u64, Known> now;
          for (Window* w = desktop()->first_child(); w; w = w->next()) {
-@@ -416,7 +426,21 @@ struct Outside {
+@@ -416,7 +427,28 @@ struct Outside {
  
  // What each connection is told of its own part.
  void look_at(Client& c, std::vector<std::string>& out) {
 +#ifdef __OHOS__
++    if (!c.view && ready() && session_has(SLOT_CLIPBOARD)) {
++        const u32 revision = clipboard_sequence();
++        if (revision != c.clipboard_revision) {
++            c.clipboard_revision = revision;
++            out.push_back("C " + std::to_string(revision));
++        }
++    }
 +    if (!c.clipboard_reply.empty()) out.push_back(std::exchange(c.clipboard_reply, {}));
 +#endif
      if (!ready()) return;
@@ -2411,7 +2419,7 @@ index af982fd..c07361f 100644
      if (c.view) {
          Window* w = window(c.view);
          if (!w || !w->visible()) {
-@@ -760,7 +784,7 @@ i64 now_us() {
+@@ -760,7 +792,7 @@ i64 now_us() {
              display().services = 2;
              lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
          } else if (display().services == 2) {
@@ -2420,7 +2428,7 @@ index af982fd..c07361f 100644
                  ke::reap_dead();
                  if (display().accounts.exchange(0) != kAccountsMaking) display().accounts = kAccountsReady;
                  else lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
-@@ -777,7 +801,7 @@ i64 now_us() {
+@@ -777,7 +809,7 @@ i64 now_us() {
              display().event_log = 2;
              run_program("r\t--no-console\t--system\tsc.exe\tstart\tEventLog", true);
          }
@@ -2429,7 +2437,7 @@ index af982fd..c07361f 100644
              logon = -1;
              display().accounts = kAccountsReady;
          }
-@@ -786,7 +810,7 @@ i64 now_us() {
+@@ -786,7 +818,7 @@ i64 now_us() {
              setenv("POCKETNT_THEME_LOADER", "1", 1);
              loader = run_program("r\t--no-console\trundll32.exe\tUXInit.dll,ThemesOnEarlyCreateSession", true);
              unsetenv("POCKETNT_THEME_LOADER");
@@ -2438,7 +2446,7 @@ index af982fd..c07361f 100644
              display().theme = 3;
          }
          // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
-@@ -807,6 +831,9 @@ pid_t run_program(const std::string& line, bool service) {
+@@ -807,6 +839,9 @@ pid_t run_program(const std::string& line, bool service) {
          at = next;
      }
      if (args.size() == g_args.size() + 1) return -1;
@@ -2448,7 +2456,7 @@ index af982fd..c07361f 100644
      std::vector<char*> argv;
      for (auto& a : args) argv.push_back(a.data());
      argv.push_back(nullptr);
-@@ -821,10 +848,52 @@ pid_t run_program(const std::string& line, bool service) {
+@@ -821,10 +856,65 @@ pid_t run_program(const std::string& line, bool service) {
      }
      execv("/proc/self/exe", argv.data());
      _exit(127);
@@ -2458,24 +2466,37 @@ index af982fd..c07361f 100644
 +#ifdef __OHOS__
 +constexpr size_t kClipboardPayloadLimit = 64 * 1024;
 +
-+// P id requests text. P id text replaces the clipboard and pastes into the foreground window.
++// P id reads text, P id text pastes, and S id revision text replaces the clipboard if it has not changed.
 +void clipboard_request(Client& client, const std::string& line) {
 +    unsigned id = 0;
++    unsigned expected = 0;
 +    int end = 0;
-+    if (std::sscanf(line.c_str(), "P %u%n", &id, &end) != 1 || !id) return;
-+    const bool paste = size_t(end) < line.size();
-+    if (paste && line[end] != ' ') return;
++    const bool set_only = line[0] == 'S';
++    if (set_only ? std::sscanf(line.c_str(), "S %u %u%n", &id, &expected, &end) != 2 :
++                   std::sscanf(line.c_str(), "P %u%n", &id, &end) != 1) return;
++    if (!id || (set_only && size_t(end) >= line.size())) return;
++    const bool has_text = size_t(end) < line.size();
++    if (has_text && line[end] != ' ') return;
 +
 +    UserGuard lock;
 +    if (client.view) return;
 +    std::string result;
++    const u32 revision = session_has(SLOT_CLIPBOARD) ? clipboard_sequence() : 0;
 +    if (!ready()) result = "unavailable";
++    else if (set_only && revision != expected) result = "changed";
 +    else if (clipboard_busy()) result = "busy";
-+    else if (paste) {
++    else if (has_text) {
 +        const auto text = std::string_view(line).substr(end + 1);
 +        if (text.empty() || text.find('\0') != std::string_view::npos) result = "no-text";
 +        else if (text.size() > kClipboardPayloadLimit) result = "too-large";
-+        else result = paste_clipboard_text(clipboard_unescape(text)) ? "ok" : "no-target";
++        else if (set_only) {
++            clipboard_set_text(clipboard_unescape(text));
++            result = "set " + std::to_string(clipboard_sequence());
++        } else if (paste_clipboard_text(clipboard_unescape(text))) {
++            result = "pasted " + std::to_string(clipboard_sequence());
++        } else {
++            result = "no-target";
++        }
 +    } else {
 +        std::u16string text;
 +        if (clipboard_text(text, kClipboardPayloadLimit * 2 + 2) && !text.empty()) {
@@ -2493,7 +2514,7 @@ index af982fd..c07361f 100644
  void take_line(const std::string& line, Client* from = nullptr) {
      if (line.empty()) return;
 +#ifdef __OHOS__
-+    if (from && line.starts_with("P ")) {
++    if (from && (line.starts_with("P ") || line.starts_with("S "))) {
 +        clipboard_request(*from, line);
 +        return;
 +    }
@@ -2501,7 +2522,7 @@ index af982fd..c07361f 100644
      if (line[0] == 'r') {
          int edge = 0;
          if (std::sscanf(line.c_str(), "r\tpntshell.exe\tedge\t%d", &edge) == 1) g_edge = edge;
-@@ -959,6 +1028,12 @@ void serve(std::shared_ptr<Client> c) {
+@@ -959,6 +1049,12 @@ void serve(std::shared_ptr<Client> c) {
                  take_line(line, c.get());
                  line.clear();
              } else {

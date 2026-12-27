@@ -311,26 +311,36 @@ napi_value ime_edit(napi_env env, napi_callback_info info)
     return nullptr;
 }
 
+napi_value clipboard_revision(napi_env env, napi_callback_info)
+{
+    napi_value result = nullptr;
+    napi_create_uint32(env, display::clipboard_revision(), &result);
+    return result;
+}
+
 napi_value request_clipboard(napi_env env, napi_callback_info info)
 {
     napi_deferred deferred = nullptr;
     napi_value promise = nullptr;
     if (napi_create_promise(env, &deferred, &promise) != napi_ok) return nullptr;
-    size_t argc = 1;
-    napi_value arg = nullptr;
-    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint32_t revision = 0;
     std::string error;
     if (clipboard_pending) {
         error = "busy";
     } else if (argc) {
         size_t length = 0;
-        if (napi_get_value_string_utf8(env, arg, nullptr, 0, &length) != napi_ok || !length) {
+        if (argc == 2 && napi_get_value_uint32(env, args[1], &revision) != napi_ok) {
+            error = "unavailable";
+        } else if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &length) != napi_ok || !length) {
             error = "no-text";
         } else if (length > display::kClipboardPayloadLimit) {
             error = "too-large";
         } else {
-            const auto text = text_value(env, arg, true, display::kClipboardPayloadLimit);
-            error = text.empty() ? "no-text" : display::request_clipboard(&text);
+            const auto text = text_value(env, args[0], true, display::kClipboardPayloadLimit);
+            error = text.empty() ? "no-text" : display::request_clipboard(&text, argc == 2 ? std::optional(revision) : std::nullopt);
         }
     } else {
         error = display::request_clipboard(nullptr);
@@ -393,6 +403,7 @@ napi_value setup_exports(napi_env env, napi_value exports)
         {"textFocus", nullptr, text_focus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"imeEdit", nullptr, ime_edit, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"requestClipboard", nullptr, request_clipboard, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"clipboardRevision", nullptr, clipboard_revision, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"key", nullptr, key, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"wheel", nullptr, wheel, nullptr, nullptr, nullptr, napi_default, nullptr},
     };

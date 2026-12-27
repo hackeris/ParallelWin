@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -40,6 +41,7 @@ int socket_fd = -1;
 std::string lines;
 std::string ime_focus;
 uint32_t clipboard_serial = 0;
+uint32_t windows_clipboard_revision = 0;
 std::string clipboard_expected;
 std::string clipboard_reply;
 std::deque<int> frame_fds;
@@ -71,6 +73,7 @@ void close_socket()
     ime_focus.clear();
     clipboard_expected.clear();
     clipboard_reply.clear();
+    windows_clipboard_revision = 0;
     for (const int fd : frame_fds) close(fd);
     frame_fds.clear();
     clear_frame();
@@ -185,6 +188,12 @@ bool receive()
             lines.erase(0, newline + 1);
             if (line.starts_with("f ") && !map_frame(line)) return false;
             if (line.starts_with("I ")) ime_focus = line.substr(2);
+            if (line.starts_with("C ")) {
+                const auto end = line.data() + line.size();
+                uint32_t revision = 0;
+                const auto parsed = std::from_chars(line.data() + 2, end, revision);
+                if (parsed.ec == std::errc{} && parsed.ptr == end) windows_clipboard_revision = revision;
+            }
             if (!clipboard_expected.empty() && line.starts_with(clipboard_expected)) {
                 clipboard_reply = line.substr(clipboard_expected.size());
                 clipboard_expected.clear();
@@ -325,7 +334,9 @@ void pointer(int x, int y, int buttons)
 
 const std::string& text_focus() { return ime_focus; }
 
-std::string request_clipboard(const std::string* text)
+uint32_t clipboard_revision() { return windows_clipboard_revision; }
+
+std::string request_clipboard(const std::string* text, std::optional<uint32_t> revision)
 {
     std::string escaped;
     if (text) {
@@ -339,11 +350,13 @@ std::string request_clipboard(const std::string* text)
         }
     }
     if (++clipboard_serial == 0) ++clipboard_serial;
-    const std::string command = "P " + std::to_string(clipboard_serial);
+    const auto id = std::to_string(clipboard_serial);
+    const std::string reply = "P " + id;
+    const std::string command = revision ? "S " + id + ' ' + std::to_string(*revision) : reply;
     clipboard_reply.clear();
     clipboard_expected.clear();
     if (!send_command(text ? command + ' ' + escaped : command)) return "unavailable";
-    clipboard_expected = command + ' ';
+    clipboard_expected = reply + ' ';
     return {};
 }
 

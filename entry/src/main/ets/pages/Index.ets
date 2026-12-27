@@ -3,6 +3,7 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { pasteboard, systemDateTime } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import nt from 'libhondows.so';
+import { DesktopClipboard, loadClipboardSync, saveClipboardSync, writeWindowsText } from './DesktopClipboard';
 import { DesktopIme } from './DesktopIme';
 import { mouseButton, windowsKey } from './DesktopInput';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplicationFiles, importFile, setSharedFolder,
@@ -42,6 +43,8 @@ struct Index {
   @State private desktopPanel: DesktopPanel = DesktopPanel.Closed;
   @State private clipboardBusy: boolean = false;
   @State private clipboardStatus: string = '';
+  @State private clipboardSync: boolean = false;
+  @State private clipboardReadAllowed: boolean = false;
   @State private showFiles: boolean = false;
   @State private showGraphics: boolean = false;
   @State private hardwareGraphics: boolean = false;
@@ -77,6 +80,7 @@ struct Index {
   private desktopFocused: boolean = false;
   private pageVisible: boolean = true;
   private clipboardPanel: number = 0;
+  private clipboard: DesktopClipboard = new DesktopClipboard((allowed: boolean) => this.clipboardReadAllowed = allowed);
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -106,6 +110,7 @@ struct Index {
         return folder;
       }).catch(() => '');
       void sharedUri(this.context()).then((uri: string) => this.shareUri = uri).catch(() => {});
+      void loadClipboardSync(this.context()).then((enabled: boolean) => this.clipboardSync = enabled).catch(() => {});
       if (this.ready) {
         this.status = 'Windows 已准备';
       }
@@ -119,6 +124,7 @@ struct Index {
     clearInterval(this.timer);
     clearTimeout(this.resizeTimer);
     this.ime.sync('', this.getUIContext());
+    this.clipboard.setActive(false);
     this.releaseInput();
     nt.stop();
   }
@@ -126,6 +132,7 @@ struct Index {
   onPageHide(): void {
     this.pageVisible = false;
     this.clipboardPanel++;
+    this.clipboard.setActive(false);
     this.ime.sync('', this.getUIContext());
     this.releaseInput();
   }
@@ -156,6 +163,8 @@ struct Index {
 
   private tick(): void {
     const state = nt.poll();
+    this.clipboard.setActive(this.clipboardSync && state === 2 && this.fullscreen && this.pageVisible);
+    if (!this.clipboardBusy) this.clipboard.poll();
     if (state === 2 && this.fullscreen && this.pageVisible && this.desktopFocused &&
         this.desktopPanel === DesktopPanel.Closed) {
       this.ime.sync(nt.textFocus(), this.getUIContext());
@@ -448,6 +457,17 @@ struct Index {
       this.desktopPanel === DesktopPanel.Clipboard && this.clipboardPanel === panel;
   }
 
+  private async changeClipboardSync(enabled: boolean): Promise<void> {
+    this.clipboardSync = enabled;
+    this.clipboard.setActive(enabled && this.mode === 2 && this.fullscreen && this.pageVisible);
+    if (enabled) void this.clipboard.checkPermission(this.context());
+    try {
+      await saveClipboardSync(this.context(), enabled);
+    } catch (error) {
+      this.clipboardStatus = '无法保存剪贴板同步设置';
+    }
+  }
+
   private async transferClipboard(paste: boolean): Promise<void> {
     const panel = this.clipboardPanel;
     if (this.clipboardBusy || !this.clipboardActive(panel)) return;
@@ -465,10 +485,11 @@ struct Index {
         reply = await nt.requestClipboard();
       }
       if (!this.clipboardActive(panel)) return;
-      if (reply === 'ok') {
+      if (reply.startsWith('pasted ')) {
+        this.clipboard.windowsWritten(Number(reply.substring(7)));
         this.selectDesktopPanel(DesktopPanel.Closed);
       } else if (reply.startsWith('text ') && reply.length > 5) {
-        await board.setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, reply.substring(5)));
+        await writeWindowsText(reply.substring(5));
         if (this.clipboardActive(panel)) this.clipboardStatus = '已复制到鸿蒙';
       } else if (reply === 'busy') {
         this.clipboardStatus = 'Windows 剪贴板正在使用，请重试';
@@ -745,19 +766,30 @@ struct Index {
 
   @Builder
   private ClipboardPanel() {
-    Row({ space: 8 }) {
-      PasteButton()
-        .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-          if (result === PasteButtonOnClickResult.SUCCESS) {
-            void this.transferClipboard(true);
-          } else {
-            this.clipboardStatus = '未获得鸿蒙剪贴板访问权限';
-          }
-        });
-      Button('复制到鸿蒙').enabled(!this.clipboardBusy).onClick(() => void this.transferClipboard(false));
-      if (this.clipboardStatus) {
-        Text(this.clipboardStatus).fontColor('#A8C2D0').layoutWeight(1);
-      }
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Text('自动同步纯文本').fontColor('#D8F2EC');
+        Toggle({ type: ToggleType.Switch, isOn: this.clipboardSync }).id('clipboard-sync')
+          .accessibilityText('自动同步纯文本').onChange((enabled: boolean) => void this.changeClipboardSync(enabled));
+        if (this.clipboardSync && !this.clipboardReadAllowed) {
+          Text('点「粘贴」授权本次使用').fontColor('#A8C2D0').layoutWeight(1);
+        }
+      }.width('100%');
+      Row({ space: 8 }) {
+        PasteButton()
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+            if (result === PasteButtonOnClickResult.SUCCESS) {
+              this.clipboard.temporaryAccess();
+              void this.transferClipboard(true);
+            } else {
+              this.clipboardStatus = '未获得鸿蒙剪贴板访问权限';
+            }
+          });
+        Button('复制到鸿蒙').enabled(!this.clipboardBusy).onClick(() => void this.transferClipboard(false));
+        if (this.clipboardStatus) {
+          Text(this.clipboardStatus).fontColor('#A8C2D0').layoutWeight(1);
+        }
+      }.width('100%');
     }.width('100%');
   }
 
