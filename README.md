@@ -23,6 +23,7 @@ scripts/build.sh debug
 | 独立 ARM64 Windows 镜像提取器 | `out/native/pntsetup` |
 | PocketNT 的 ARM64 Windows 桌面程序 | `out/guest/pntshell.exe` |
 | PocketNT 的 ARM64 Direct3D 用户态驱动 | `out/guest/pntd3d.dll` |
+| ARM64 应用目录 OpenGL 验证驱动 | `out/guest/wgl/opengl32.dll` |
 
 首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的开源 `pntshell.exe`、`pntd3d.dll`。Hvigor 的打包时间会改变 HAP 文件的字节内容。
 
@@ -95,18 +96,22 @@ zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Proc
 
 复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。在「导入应用」中同时选择 `Hondows-Graphics.exe` 和解压得到的 `opengl32.dll`，以 `opengl-modern` 为参数运行。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
 
-### 宿主 OpenGL 加速验证
+### OpenGL 硬件加速验证
 
-SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建可将 Mesa Zink 加入鸿蒙原生图形子进程，通过 Maleoon 920 的 Vulkan 驱动运行桌面 OpenGL。「图形」面板的「检测图形」请求桌面上下文、编译着色器并绘制三角形，然后分别校验三角形内外的像素。检测报告的是 EGL 实际返回的版本。Windows 应用的 WGL 接入待完成。 [华为 OpenGL 接口](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/opengl/) [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html)
+SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入鸿蒙原生图形子进程，经 Maleoon 920 的 Vulkan 驱动运行桌面 OpenGL。「图形」面板的「检测图形」直接测试宿主的上下文、着色器绘制和像素读回。检测报告 EGL 实际返回的版本。 [华为 OpenGL 接口](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/opengl/) [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html)
 
 额外使用 Meson、pkg-config、Bison、Flex、glslangValidator 和 Python Mako 构建 Zink 验证包。
 
 ```bash
 scripts/build-zink.sh
-HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000028
+HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000029
 ```
 
-构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。签名 Release 1000028 在 Maleoon 920 上创建了 OpenGL 3.2 核心上下文，并通过 GLSL 1.50 绘制和像素读回。真机未能创建 3.3 核心上下文。常规构建可以独立生成。
+构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。
+
+在应用中一起导入 `Hondows-Graphics.exe` 和 `out/guest/wgl/opengl32.dll`，开启「Direct3D 硬件加速（实验）」后启动 Windows，给测试程序传入 `opengl-hardware`。该 DLL 由同目录的应用加载，通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。签名 Release 1000029 在 Maleoon 920 上通过 Win32 应用的 OpenGL 3.2 Core 创建、GLSL 1.50 编译、顶点缓冲上传、像素读回和 `SwapBuffers` 上屏。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。
+
+实验驱动覆盖窗口像素格式、上下文管理、着色器、部分缓冲和绘制操作。交换缓冲通过像素读回和 GDI 上屏。更完整的 OpenGL API、真实应用兼容性和呈现性能仍需验收，Maleoon 916 仍待真机验证。
 
 ### 实验图形通道
 

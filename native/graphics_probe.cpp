@@ -1,5 +1,6 @@
 #include "graphics_launcher.hpp"
 #include "opengl_probe.hpp"
+#include "opengl_renderer.hpp"
 
 #include <IPCKit/ipc_cparcel.h>
 #include <IPCKit/ipc_cremote_object.h>
@@ -24,7 +25,7 @@ std::mutex probe_mutex;
 std::condition_variable probe_done;
 bool finished = false;
 std::array<int, 3> renderer_fds{-1, -1, -1};
-bool compatible_renderer = false;
+GraphicsRequest renderer_request = RunRenderer;
 
 bool probe_vulkan(FILE* log)
 {
@@ -105,7 +106,7 @@ void probe_renderer(FILE* log)
     // The upstream probe retains its Vulkan objects until this diagnostic process exits.
 }
 
-int handle_renderer(const OHIPCParcel* input, OHIPCParcel* output, bool compatible)
+int handle_renderer(const OHIPCParcel* input, OHIPCParcel* output, GraphicsRequest request)
 {
     std::lock_guard lock(probe_mutex);
     if (finished || renderer_fds[0] >= 0) return 1909002;
@@ -123,12 +124,12 @@ int handle_renderer(const OHIPCParcel* input, OHIPCParcel* output, bool compatib
         return 1909003;
     }
     renderer_fds = fds;
-    compatible_renderer = compatible;
+    renderer_request = request;
     probe_done.notify_one();
     return 0;
 }
 
-void run_renderer(const std::array<int, 3>& fds, bool compatible)
+void run_renderer(const std::array<int, 3>& fds, GraphicsRequest request)
 {
     pollfd client{fds[0], 0, 0};
     if (poll(&client, 1, 0) != 0) return;
@@ -136,7 +137,8 @@ void run_renderer(const std::array<int, 3>& fds, bool compatible)
         if (dup2(fds[i], static_cast<int>(i)) < 0) return;
         close(fds[i]);
     }
-    if (compatible) {
+    if (request == RunOpenGL) _exit(run_opengl_renderer(STDIN_FILENO, STDOUT_FILENO));
+    if (request == RunCompatibleRenderer) {
         setenv("POCKETNT_GPU_API_1_2", "1", 1);
         setenv("POCKETNT_GPU_LACKS", "host-query-reset,geometry,dual-src,logic-op,null,demote", 1);
         setenv("POCKETNT_GPU_LOG", "1", 1);
@@ -151,8 +153,8 @@ void run_renderer(const std::array<int, 3>& fds, bool compatible)
 int handle_probe(uint32_t code, const OHIPCParcel* input, OHIPCParcel* output, void*)
 {
     if (OH_IPCSkeleton_GetCallingUid() != getuid()) return 1909001;
-    if (code == RunRenderer || code == RunCompatibleRenderer)
-        return handle_renderer(input, output, code == RunCompatibleRenderer);
+    if (code == RunRenderer || code == RunCompatibleRenderer || code == RunOpenGL)
+        return handle_renderer(input, output, static_cast<GraphicsRequest>(code));
     if (code == CloseProbe) {
         std::lock_guard lock(probe_mutex);
         finished = true;
@@ -183,7 +185,7 @@ extern "C" __attribute__((visibility("default"))) void NativeChildProcess_MainPr
     std::unique_lock lock(probe_mutex);
     probe_done.wait_for(lock, std::chrono::seconds(25), [] { return finished || renderer_fds[0] >= 0; });
     const auto fds = renderer_fds;
-    const auto compatible = compatible_renderer;
+    const auto request = renderer_request;
     lock.unlock();
-    if (fds[0] >= 0) run_renderer(fds, compatible);
+    if (fds[0] >= 0) run_renderer(fds, request);
 }

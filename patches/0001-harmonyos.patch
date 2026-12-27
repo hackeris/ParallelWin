@@ -1,3 +1,61 @@
+diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+new file mode 100644
+index 0000000..b5248ce
+--- /dev/null
++++ b/driver/common/opengl_bridge.hpp
+@@ -0,0 +1,52 @@
++#pragma once
++
++#include <stdint.h>
++
++namespace pntgl {
++
++constexpr uint32_t kMagic = 0x4C474E50;  // PNGL
++constexpr uint32_t kTransferBytes = 64u << 20;
++constexpr uint32_t kMaxSide = 4096;
++
++enum class Op : uint32_t {
++    Create, Bind, Destroy,
++    GetString, GetError, Viewport, ClearColor, Clear, DrawArrays, ReadPixels,
++    CreateShader, ShaderSource, CompileShader, GetShaderiv, DeleteShader,
++    CreateProgram, AttachShader, LinkProgram, GetProgramiv, UseProgram, DeleteProgram,
++    GenVertexArrays, BindVertexArray, DeleteVertexArrays,
++    GenBuffers, BindBuffer, BufferData, DeleteBuffers,
++    VertexAttribPointer, EnableVertexAttribArray, GetAttribLocation,
++    Finish, Present
++};
++
++// Only fixed-size values cross the host socket. Variable-length data goes
++// through a shared transfer buffer owned by the kernel and renderer.
++struct Request {
++    Op op;
++    uint32_t context;
++    uint32_t input_size;
++    uint32_t output_capacity;
++    uint32_t args[8];
++};
++
++struct Reply {
++    uint32_t ok;
++    uint32_t value;
++    uint32_t output_size;
++};
++
++struct Escape {
++    uint32_t magic;
++    uint32_t reserved;
++    Request request;
++    uint64_t input;   // guest addresses, used only by the kernel
++    uint64_t output;
++    Reply reply;
++    uint32_t pad;
++};
++
++static_assert(sizeof(Request) == 48);
++static_assert(sizeof(Reply) == 12);
++static_assert(sizeof(Escape) == 88);
++
++} // namespace pntgl
 diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 index 0508b5c..b45ceab 100644
 --- a/driver/gpu/dxbc.cpp
@@ -874,7 +932,7 @@ index 2d3b33c..7aacb1e 100644
          errno = ENOSYS;
          return -1;
 diff --git a/kernel/src/spawn.cpp b/kernel/src/spawn.cpp
-index e62ed77..ca8cb59 100644
+index e62ed77..ccdd9b0 100644
 --- a/kernel/src/spawn.cpp
 +++ b/kernel/src/spawn.cpp
 @@ -1,6 +1,7 @@
@@ -1132,19 +1190,19 @@ index e62ed77..ca8cb59 100644
      if (r.alive) all.push_back(win32k::kLivenessFd);
      all.insert(all.end(), fds.begin(), fds.end());
      const bool sent = send_fds(win32k::kZygoteFd, data.data(), data.size(), all);
-@@ -410,8 +530,36 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
+@@ -410,8 +530,37 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
      ::close(sv[0]);
      return n == sizeof(pid) ? pid : -1;
  }
 -int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds); }
 -int spawn_gpu(const std::vector<int>& fds) { return request(Request::Gpu, fds); }
 +int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds, g_child_args); }
-+int spawn_gpu(const std::vector<int>& fds) {
++int spawn_gpu(const std::vector<int>& fds, bool opengl) {
 +#ifdef __OHOS__
 +    if (!gpu_available() || fds.size() != 3) return -1;
 +    int pair[2];
 +    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
-+    const char command = 1;
++    const char command = opengl ? 2 : 1;
 +    const bool sent = send_fds(win32k::kGpuLauncherFd, &command, sizeof(command), {pair[1], fds[0], fds[1], fds[2]});
 +    ::close(pair[1]);
 +    int32_t pid = -1;
@@ -1155,6 +1213,7 @@ index e62ed77..ca8cb59 100644
 +    ::close(pair[0]);
 +    return pid;
 +#else
++    if (opengl) return -1;
 +    return request(Request::Gpu, fds, g_child_args);
 +#endif
 +}
@@ -1172,7 +1231,7 @@ index e62ed77..ca8cb59 100644
  // ---- in a child ----
  
 diff --git a/kernel/src/spawn.hpp b/kernel/src/spawn.hpp
-index 368865e..cafe8b5 100644
+index 368865e..c83ccd8 100644
 --- a/kernel/src/spawn.hpp
 +++ b/kernel/src/spawn.hpp
 @@ -67,6 +67,9 @@ bool decode_spec(const std::string& data, BootSpec& s);
@@ -1185,16 +1244,18 @@ index 368865e..cafe8b5 100644
  // kernel_args are the options every child kernel gets (root, log, verbosity...).
  void spawn_init(const std::vector<std::string>& kernel_args);
  
-@@ -75,6 +78,9 @@ void spawn_init(const std::vector<std::string>& kernel_args);
+@@ -75,7 +78,10 @@ void spawn_init(const std::vector<std::string>& kernel_args);
  int spawn_child(const std::vector<int>& fds);
  // Starts the process with the Vulkan driver, with these as its descriptors 0, 1 and 2.
  bool gpu_available();
+-int spawn_gpu(const std::vector<int>& fds);
 +#ifdef __OHOS__
 +bool set_gpu_launcher(int fd);
 +#endif
- int spawn_gpu(const std::vector<int>& fds);
++int spawn_gpu(const std::vector<int>& fds, bool opengl = false);
  
  // ---- in a child ----
+ 
 @@ -93,6 +99,9 @@ enum class RpcOp : u32 {
      GiveHandle,  // an object: puts it in its table
      ConsoleReference,  // its console, for a process that attaches to it
@@ -1659,6 +1720,30 @@ index bef6b6d..010ba91 100644
  
      // Clears PAGE_GUARD from the page containing addr. Returns false when it had none.
      bool clear_guard(u64 addr);
+diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
+index 66e85f8..a228701 100644
+--- a/kernel/src/win32k/dxgk.cpp
++++ b/kernel/src/win32k/dxgk.cpp
+@@ -28,6 +28,9 @@
+ #include "internal.hpp"
+ #include "win32k.hpp"
+ #include "window.hpp"
++#ifdef __OHOS__
++#include "opengl.hpp"
++#endif
+ 
+ namespace pn::win32k {
+ 
+@@ -782,6 +785,9 @@ NTSYS(NtGdiDdDDIEscape) {
+         return st::SUCCESS;
+     }
+     if (code == 4) return st::SUCCESS;
++#ifdef __OHOS__
++    if (code == pntgl::kMagic) return opengl_escape(data, size);
++#endif
+     if (*gp<u32>(p) == kGpu && have_gpu() && code == ::gpu::Escape::kMagic && size >= sizeof(::gpu::Escape))
+         return gpu_escape(*gp<::gpu::Escape>(data));
+     PN_INFO("[dxgk] escape type %u code %x, %u bytes, is not known", gp<u32>(p)[2], code, size);
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
 index af982fd..f4fc7eb 100644
 --- a/kernel/src/win32k/host.cpp
@@ -1716,6 +1801,119 @@ index af982fd..f4fc7eb 100644
  }
  
  void take_line(const std::string& line, Client* from = nullptr) {
+diff --git a/kernel/src/win32k/opengl.cpp b/kernel/src/win32k/opengl.cpp
+new file mode 100644
+index 0000000..322aa6c
+--- /dev/null
++++ b/kernel/src/win32k/opengl.cpp
+@@ -0,0 +1,93 @@
++#ifdef __OHOS__
++#include "opengl.hpp"
++
++#include <linux/memfd.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/syscall.h>
++#include <sys/time.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <mutex>
++
++#include "../log.hpp"
++#include "../spawn.hpp"
++#include "../vm.hpp"
++
++namespace pn::win32k {
++namespace {
++std::mutex render_lock;
++int renderer = -1;
++void* transfer = MAP_FAILED;
++bool renderer_lost = false;
++
++void disconnect()
++{
++    if (renderer >= 0) close(renderer);
++    renderer = -1;
++    if (transfer != MAP_FAILED) munmap(transfer, pntgl::kTransferBytes);
++    transfer = MAP_FAILED;
++}
++
++bool connect()
++{
++    const int mem = static_cast<int>(syscall(SYS_memfd_create, "pntgl", MFD_CLOEXEC));
++    if (mem < 0) return false;
++    int sockets[2]{-1, -1};
++    bool ready = ftruncate(mem, pntgl::kTransferBytes) == 0;
++    if (ready)
++        transfer = mmap(nullptr, pntgl::kTransferBytes, PROT_READ | PROT_WRITE, MAP_SHARED, mem, 0);
++    ready = transfer != MAP_FAILED && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0;
++    if (ready) {
++        const timeval timeout{12, 0};
++        renderer = sockets[0];
++        ready = setsockopt(renderer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
++                setsockopt(renderer, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0 &&
++                spawn_gpu({sockets[1], mem, log_fd()}, true) > 0;
++        close(sockets[1]);
++    }
++    close(mem);
++    if (!ready) disconnect();
++    return ready;
++}
++}
++
++NTSTATUS opengl_escape(u64 packet, u32 size)
++{
++    auto& vm = AddressSpace::get();
++    pntgl::Escape call{};
++    if (size != sizeof(call) || !vm.writable(packet, size) ||
++        vm.copy_guest(packet, &call, size, false) != size ||
++        call.magic != pntgl::kMagic || call.request.input_size > pntgl::kTransferBytes ||
++        call.request.output_capacity > pntgl::kTransferBytes) return st::INVALID_PARAMETER;
++    const auto& request = call.request;
++    if (request.output_capacity && !vm.writable(call.output, request.output_capacity))
++        return st::ACCESS_VIOLATION;
++
++    std::lock_guard guard(render_lock);
++    if (renderer_lost || (renderer < 0 && (request.op != pntgl::Op::Create || !connect()))) return st::NOT_SUPPORTED;
++    if (request.input_size && vm.copy_guest(call.input, transfer, request.input_size, false) != request.input_size)
++        return st::ACCESS_VIOLATION;
++
++    ssize_t count;
++    do count = send(renderer, &request, sizeof(request), MSG_NOSIGNAL);
++    while (count < 0 && errno == EINTR);
++    if (count == sizeof(request)) {
++        do count = recv(renderer, &call.reply, sizeof(call.reply), MSG_TRUNC);
++        while (count < 0 && errno == EINTR);
++    } else {
++        count = -1;
++    }
++    if (count != sizeof(call.reply) || call.reply.output_size > request.output_capacity) {
++        renderer_lost = true;
++        disconnect();
++        return st::UNSUCCESSFUL;
++    }
++    if (call.reply.output_size &&
++        vm.copy_guest(call.output, transfer, call.reply.output_size, true) != call.reply.output_size)
++        return st::ACCESS_VIOLATION;
++    return vm.copy_guest(packet, &call, size, true) == size ? st::SUCCESS : st::ACCESS_VIOLATION;
++}
++}
++#endif
+diff --git a/kernel/src/win32k/opengl.hpp b/kernel/src/win32k/opengl.hpp
+new file mode 100644
+index 0000000..26c3876
+--- /dev/null
++++ b/kernel/src/win32k/opengl.hpp
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include "../../../driver/common/opengl_bridge.hpp"
++#include "../nt.hpp"
++
++namespace pn::win32k {
++NTSTATUS opengl_escape(u64 packet, u32 size);
++}
 diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
 index 0c30fd4..7093956 100644
 --- a/kernel/src/win32k/session.cpp

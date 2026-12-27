@@ -124,7 +124,7 @@ T gl_entry(const char* name)
     return address > 3 ? reinterpret_cast<T>(address) : nullptr;
 }
 
-bool draw_core_triangle()
+bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height)
 {
     const auto create_shader = gl_entry<PFNGLCREATESHADERPROC>("glCreateShader");
     const auto shader_source = gl_entry<PFNGLSHADERSOURCEPROC>("glShaderSource");
@@ -137,23 +137,34 @@ bool draw_core_triangle()
     const auto use = gl_entry<PFNGLUSEPROGRAMPROC>("glUseProgram");
     const auto gen_vao = gl_entry<PFNGLGENVERTEXARRAYSPROC>("glGenVertexArrays");
     const auto bind_vao = gl_entry<PFNGLBINDVERTEXARRAYPROC>("glBindVertexArray");
+    const auto gen_buffers = gl_entry<PFNGLGENBUFFERSPROC>("glGenBuffers");
+    const auto bind_buffer = gl_entry<PFNGLBINDBUFFERPROC>("glBindBuffer");
+    const auto buffer_data = gl_entry<PFNGLBUFFERDATAPROC>("glBufferData");
+    const auto locate = gl_entry<PFNGLGETATTRIBLOCATIONPROC>("glGetAttribLocation");
+    const auto attrib = gl_entry<PFNGLVERTEXATTRIBPOINTERPROC>("glVertexAttribPointer");
+    const auto enable_attrib = gl_entry<PFNGLENABLEVERTEXATTRIBARRAYPROC>("glEnableVertexAttribArray");
+    const auto delete_buffers = gl_entry<PFNGLDELETEBUFFERSPROC>("glDeleteBuffers");
+    const auto delete_vao = gl_entry<PFNGLDELETEVERTEXARRAYSPROC>("glDeleteVertexArrays");
+    const auto delete_shader = gl_entry<PFNGLDELETESHADERPROC>("glDeleteShader");
+    const auto delete_program = gl_entry<PFNGLDELETEPROGRAMPROC>("glDeleteProgram");
     if (!create_shader || !shader_source || !compile || !shader_status || !create_program || !attach || !link ||
-        !program_status || !use || !gen_vao || !bind_vao) return false;
+        !program_status || !use || !gen_vao || !bind_vao || !gen_buffers || !bind_buffer || !buffer_data || !locate ||
+        !attrib || !enable_attrib || !delete_buffers || !delete_vao || !delete_shader || !delete_program) return false;
 
-    const GLchar* vertex = "#version 330 core\n"
-                          "void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));"
-                          "gl_Position = vec4(2.0 * p - 1.0, 0.0, 1.0); }";
-    const GLchar* fragment = "#version 330 core\n"
-                            "out vec4 color; void main() { color = vec4(0.0, 1.0, 0.0, 1.0); }";
+    const char* version = hardware ? "#version 150 core\n" : "#version 330 core\n";
+    const GLchar* vertex = "in vec2 point; void main() { gl_Position = vec4(point, 0.0, 1.0); }";
+    const GLchar* fragment = "out vec4 color; void main() { color = vec4(0.0, 1.0, 0.0, 1.0); }";
     const GLuint program = create_program();
     for (const auto stage : {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}) {
         const GLuint shader = create_shader(stage);
-        shader_source(shader, 1, stage == GL_VERTEX_SHADER ? &vertex : &fragment, nullptr);
+        const GLchar* source[] = {version, stage == GL_VERTEX_SHADER ? vertex : fragment};
+        shader_source(shader, 2, source, nullptr);
         compile(shader);
         GLint compiled = 0;
         shader_status(shader, GL_COMPILE_STATUS, &compiled);
         if (!compiled) return false;
         attach(program, shader);
+        delete_shader(shader);
     }
     link(program);
     GLint linked = 0;
@@ -163,14 +174,27 @@ bool draw_core_triangle()
     GLuint vao = 0;
     gen_vao(1, &vao);
     bind_vao(vao);
-    glViewport(0, 0, 64, 64);
-    glClearColor(0, 0, 0, 1);
+    const GLint position = locate(program, "point");
+    if (position < 0) return false;
+    constexpr GLfloat vertices[] = {-1, -1, 1, -1, -1, 1};
+    GLuint buffer = 0;
+    gen_buffers(1, &buffer);
+    bind_buffer(GL_ARRAY_BUFFER, buffer);
+    buffer_data(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+    attrib(position, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    enable_attrib(position);
+    glViewport(0, 0, width, height);
+    glClearColor(1, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    delete_buffers(1, &buffer);
+    delete_vao(1, &vao);
+    use(0);
+    delete_program(program);
     return glGetError() == GL_NO_ERROR;
 }
 
-int opengl(bool modern)
+int opengl(bool modern, bool hardware = false)
 {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
@@ -179,10 +203,14 @@ int opengl(bool modern)
     wc.hInstance = instance;
     wc.lpszClassName = L"HondowsGraphicsProbe";
     if (!RegisterClassW(&wc)) return 10;
-    const HWND window = CreateWindowExW(0, wc.lpszClassName, L"OpenGL probe", WS_OVERLAPPEDWINDOW,
-                                         0, 0, 120, 120, nullptr, nullptr, instance, nullptr);
+    const auto title = hardware ? L"Hondows OpenGL via Zink" : L"OpenGL probe";
+    const int size = hardware ? 360 : 120;
+    const HWND window = CreateWindowExW(0, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
+                                         120, 80, size, size, nullptr, nullptr, instance, nullptr);
     if (!window) return 11;
     ShowWindow(window, SW_SHOW);
+    RECT bounds{};
+    if (!GetClientRect(window, &bounds)) return 11;
     const HDC dc = GetDC(window);
     PIXELFORMATDESCRIPTOR format{};
     format.nSize = sizeof(format);
@@ -202,17 +230,17 @@ int opengl(bool modern)
     }
     if (modern) {
         const auto create_context = gl_entry<PFNWGLCREATECONTEXTATTRIBSARBPROC>("wglCreateContextAttribsARB");
-        const int attributes[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 3,
+        const int attributes[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, hardware ? 2 : 3,
                                   WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0};
         const HGLRC core = create_context ? create_context(dc, nullptr, attributes) : nullptr;
         if (!core || !wglMakeCurrent(dc, core)) {
-            std::puts("OpenGL 3.3 core context is unavailable");
+            std::printf("OpenGL 3.%d core context is unavailable\n", hardware ? 2 : 3);
             return 15;
         }
         wglDeleteContext(gl);
         gl = core;
-        if (!draw_core_triangle()) {
-            std::puts("OpenGL 3.3 shader draw failed");
+        if (!draw_core_triangle(hardware, bounds.right, bounds.bottom)) {
+            std::puts("OpenGL core shader draw failed");
             return 16;
         }
     } else {
@@ -220,12 +248,32 @@ int opengl(bool modern)
         glClear(GL_COLOR_BUFFER_BIT);
     }
     GLubyte pixel[4]{};
-    const int at = modern ? 16 : 0;
+    const int at = modern ? 8 : 0;
     glReadPixels(at, at, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
-    const bool matches = glGetError() == GL_NO_ERROR && pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0;
+    GLubyte outside[4]{255, 0, 0, 255};
+    if (modern) glReadPixels(bounds.right - 8, bounds.bottom - 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside);
+    const auto* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const bool zink = renderer && std::strstr(renderer, "zink") && !std::strstr(renderer, "llvmpipe") &&
+                      !std::strstr(renderer, "lavapipe");
+    const bool matches = glGetError() == GL_NO_ERROR && pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0 &&
+                         outside[0] == 255 && outside[1] == 0 && outside[2] == 0 && (!hardware || zink);
     std::printf("OpenGL %s (%s): %s\n", reinterpret_cast<const char*>(glGetString(GL_VERSION)),
-                reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+                renderer ? renderer : "unknown",
                 matches ? "render and readback passed" : "readback color mismatch");
+    if (hardware && matches) {
+        if (!SwapBuffers(dc)) {
+            std::puts("OpenGL window presentation failed");
+            return 17;
+        }
+        std::puts("OpenGL window presented a frame");
+        std::fflush(stdout);
+        const auto until = GetTickCount64() + 12000;
+        while (GetTickCount64() < until && IsWindow(window)) {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+            Sleep(30);
+        }
+    }
     wglMakeCurrent(nullptr, nullptr);
     wglDeleteContext(gl);
     ReleaseDC(window, dc);
@@ -242,5 +290,6 @@ int main(int argc, char** argv)
     if (std::strcmp(argv[1], "hardware-window") == 0) return direct3d_window(D3D_DRIVER_TYPE_HARDWARE);
     if (std::strcmp(argv[1], "opengl") == 0) return opengl(false);
     if (std::strcmp(argv[1], "opengl-modern") == 0) return opengl(true);
+    if (std::strcmp(argv[1], "opengl-hardware") == 0) return opengl(true, true);
     return 20;
 }

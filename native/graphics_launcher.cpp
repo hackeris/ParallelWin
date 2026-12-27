@@ -97,7 +97,9 @@ void serve_graphics_launcher(int socket, bool compatible)
         }
         Descriptors fds;
         std::memcpy(fds.data(), CMSG_DATA(rights), sizeof(fds));
-        if (command == 1 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+        if (command == 2 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+            launch_renderer({fds, RunOpenGL});
+        else if (command == 1 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
             launch_renderer({fds, compatible ? RunCompatibleRenderer : RunRenderer});
         else for (int fd : fds) close(fd);
     }
