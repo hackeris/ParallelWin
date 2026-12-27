@@ -14,7 +14,7 @@ index 0508b5c..b45ceab 100644
              auto whole = [&] {
                  if (value) return value;
 diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index 0eea9da..4d11905 100644
+index 0eea9da..75bd9b9 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
 @@ -10,6 +10,7 @@
@@ -188,16 +188,24 @@ index 0eea9da..4d11905 100644
      proc(p_fd_types, "vkGetMemoryFdPropertiesKHR");
  
      auto missing = [](std::initializer_list<VkFormat> formats, VkFormatFeatureFlags need) {
-@@ -322,7 +371,7 @@ void init_device() {
+@@ -320,9 +369,15 @@ void init_device() {
+         g_header->formats[i] = r;
+         if (x.block > 1 && !(r & Sampled)) log("[gpu] block format %u is missing", i);
      }
++#ifdef __OHOS__
++    // D3D11 checks for consistent MSAA support across each format family.
++    // Expose single-sample rendering until the renderer checks per-format sample counts.
++    g_header->max_samples = 0;
++#else
      auto s = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
      g_header->max_samples = s & 0xE;
 -    g_header->timestamp_frequency = u64(1e9 / g_props.limits.timestampPeriod);
++#endif
 +    g_header->timestamp_frequency = g_timestamp_bits ? u64(1e9 / g_props.limits.timestampPeriod) : 0;
  }
  
  // ---- memory ----
-@@ -333,6 +382,9 @@ struct Arena {
+@@ -333,6 +388,9 @@ struct Arena {
      u8* map;
      u64 size;
      bool cached;
@@ -207,7 +215,7 @@ index 0eea9da..4d11905 100644
  };
  std::mutex g_arena_mu;
  Arena g_arenas[1024];
-@@ -387,11 +439,79 @@ enum Way : u32 {
+@@ -387,11 +445,79 @@ enum Way : u32 {
      Plain,     // the same, but the buffer is not told: Xclipse has only memory out of the processor's reach for one that is
      DmaBuf,    // exported as what Linux' drivers share among themselves
      Imported,  // the other way round: Linux' memory, given to the driver
@@ -288,7 +296,7 @@ index 0eea9da..4d11905 100644
      const auto handle = way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
      a = {};
      a.size = q.size;
-@@ -407,6 +527,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
+@@ -407,6 +533,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
          return -1;
      };
      if (way >= DmaBuf && !g_dma_buf) return fail("no VK_EXT_external_memory_dma_buf");
@@ -296,7 +304,7 @@ index 0eea9da..4d11905 100644
      if (way == Imported && !p_fd_types) return fail("no vkGetMemoryFdPropertiesKHR");
  
      VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VkExternalMemoryHandleTypeFlags(handle)};
-@@ -700,7 +821,7 @@ std::mutex g_slot_mu;
+@@ -700,7 +827,7 @@ std::mutex g_slot_mu;
  struct QuerySlot {
      PoolKind pool;
      u32 at;
@@ -305,7 +313,7 @@ index 0eea9da..4d11905 100644
          for (;; usleep(500)) {
              std::lock_guard lk(g_slot_mu);
              auto& f = g_free_slots[p];
-@@ -709,7 +830,8 @@ struct QuerySlot {
+@@ -709,7 +836,8 @@ struct QuerySlot {
              f.pop_back();
              break;
          }
@@ -315,7 +323,7 @@ index 0eea9da..4d11905 100644
      }
      ~QuerySlot() {
          std::lock_guard lk(g_slot_mu);
-@@ -798,6 +920,7 @@ void start_submission() {
+@@ -798,6 +926,7 @@ void start_submission() {
      if (!s) {
          s = new Submission;
          VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -323,7 +331,7 @@ index 0eea9da..4d11905 100644
          VK(vkCreateCommandPool(g_dev, &pi, nullptr, &s->pool));
          VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
          VK(vkAllocateCommandBuffers(g_dev, &ai, &s->cmd));
-@@ -1700,6 +1823,12 @@ bool prepare_pipeline() {
+@@ -1700,6 +1829,12 @@ bool prepare_pipeline() {
      if (sh[2] && sh[2]->stage != dxbc::Stage::Geometry) sh[2] = nullptr;
      bool tess = sh[3] && sh[4] && x.topology >= 33;
      if (!tess) sh[3] = sh[4] = nullptr;
@@ -336,7 +344,7 @@ index 0eea9da..4d11905 100644
      auto* blend = g_blends.get(x.blend);
      auto* raster = g_rasters.get(x.raster);
      u32 samples = 0;
-@@ -1859,9 +1988,10 @@ void start_queries() {
+@@ -1859,9 +1994,10 @@ void start_queries() {
          auto& s = g_counting[q.pool()];
          if (!s) {
              if (!g_pools[q.pool()]) continue;
@@ -349,7 +357,7 @@ index 0eea9da..4d11905 100644
          }
          q.slots.push_back(s);
      }
-@@ -2661,8 +2791,11 @@ void run(const Command* c) {
+@@ -2661,8 +2797,11 @@ void run(const Command* c) {
          auto& k = as<QueryCmd>(c);
          Finished f{QueryType(k.type), k.result, {}};
          if (f.type == QueryType::Timestamp) {
@@ -363,7 +371,7 @@ index 0eea9da..4d11905 100644
          } else {
              flush_clears();
              end_rendering();
-@@ -2712,7 +2845,7 @@ void run(const Command* c) {
+@@ -2712,7 +2851,7 @@ void run(const Command* c) {
  
  // Fills a picture with a colour and reads it back through memory that another process could share: this takes the
  // device, a queue, rendering, and the export of memory, all of which every program needs.
@@ -372,7 +380,7 @@ index 0eea9da..4d11905 100644
      constexpr u32 kSide = 64, kColor = 0xFF8040C0;  // A, B, G, R
      static Header own;  // nobody else looks at it
      g_header = &own;
-@@ -2751,6 +2884,7 @@ void run(const Command* c) {
+@@ -2751,6 +2890,7 @@ void run(const Command* c) {
      VK(vkCreateImageView(g_dev, &vc, nullptr, &view));
  
      VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -380,7 +388,7 @@ index 0eea9da..4d11905 100644
      VkCommandPool pool;
      VK(vkCreateCommandPool(g_dev, &pc, nullptr, &pool));
      VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-@@ -2835,7 +2969,6 @@ void run(const Command* c) {
+@@ -2835,7 +2975,6 @@ void run(const Command* c) {
      }
      printf("ok\n");
      fflush(stdout);
@@ -388,7 +396,7 @@ index 0eea9da..4d11905 100644
  }
  
  }  // namespace
-@@ -2845,7 +2978,12 @@ int main(int argc, char** argv) {
+@@ -2845,7 +2984,12 @@ int main(int argc, char** argv) {
      g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
      if (argc > 1 && !strcmp(argv[1], "--probe")) {
          g_probe = true;
@@ -402,7 +410,7 @@ index 0eea9da..4d11905 100644
      }
      signal(SIGPIPE, SIG_IGN);
      void* m = mmap(nullptr, kHeader + kRingSize, PROT_READ | PROT_WRITE, MAP_SHARED, 1, 0);
-@@ -2859,7 +2997,7 @@ int main(int argc, char** argv) {
+@@ -2859,7 +3003,7 @@ int main(int argc, char** argv) {
      VK(vkCreateDescriptorSetLayout(g_dev, &el, nullptr, &g_empty_set));
      for (int kind = 0; kind < kPools; ++kind) {
          static constexpr VkQueryType kTypes[] = {VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_TIMESTAMP, VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT};

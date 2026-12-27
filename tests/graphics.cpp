@@ -57,7 +57,7 @@ int direct3d(D3D_DRIVER_TYPE driver)
     return matches ? 0 : 5;
 }
 
-int warp_window()
+int direct3d_window(D3D_DRIVER_TYPE driver)
 {
     const auto instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
@@ -65,7 +65,9 @@ int warp_window()
     wc.hInstance = instance;
     wc.lpszClassName = L"HondowsDirect3DPresent";
     if (!RegisterClassW(&wc)) return 21;
-    const HWND window = CreateWindowExW(0, wc.lpszClassName, L"Hondows D3D11 WARP present", WS_OVERLAPPEDWINDOW,
+    const bool hardware = driver == D3D_DRIVER_TYPE_HARDWARE;
+    const auto title = hardware ? L"Hondows D3D11 hardware present" : L"Hondows D3D11 WARP present";
+    const HWND window = CreateWindowExW(0, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
                                          120, 80, 500, 360, nullptr, nullptr, instance, nullptr);
     if (!window) return 22;
     ShowWindow(window, SW_SHOW);
@@ -81,7 +83,7 @@ int warp_window()
     Com<IDXGISwapChain> swap;
     Com<ID3D11Device> device;
     Com<ID3D11DeviceContext> context;
-    const auto created = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+    const auto created = D3D11CreateDeviceAndSwapChain(nullptr, driver, nullptr, 0, nullptr, 0,
                                                         D3D11_SDK_VERSION, &desc, &swap.ptr, &device.ptr, nullptr, &context.ptr);
     if (FAILED(created)) {
         std::printf("D3D11CreateDeviceAndSwapChain: %#lx\n", static_cast<unsigned long>(created));
@@ -105,7 +107,7 @@ int warp_window()
             return 25;
         }
         if (!reported) {
-            std::puts("D3D11 WARP swap chain presented a frame");
+            std::printf("D3D11 %s swap chain presented a frame\n", hardware ? "hardware" : "WARP");
             std::fflush(stdout);
             reported = true;
         }
@@ -236,7 +238,8 @@ int main(int argc, char** argv)
 {
     if (argc == 1 || std::strcmp(argv[1], "warp") == 0) return direct3d(D3D_DRIVER_TYPE_WARP);
     if (std::strcmp(argv[1], "hardware") == 0) return direct3d(D3D_DRIVER_TYPE_HARDWARE);
-    if (std::strcmp(argv[1], "warp-window") == 0) return warp_window();
+    if (std::strcmp(argv[1], "warp-window") == 0) return direct3d_window(D3D_DRIVER_TYPE_WARP);
+    if (std::strcmp(argv[1], "hardware-window") == 0) return direct3d_window(D3D_DRIVER_TYPE_HARDWARE);
     if (std::strcmp(argv[1], "opengl") == 0) return opengl(false);
     if (std::strcmp(argv[1], "opengl-modern") == 0) return opengl(true);
     return 20;
