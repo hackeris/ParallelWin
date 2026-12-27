@@ -18,14 +18,6 @@ export async function saveClipboardSync(context: common.Context, enabled: boolea
   await settings.flush();
 }
 
-export async function writeWindowsText(text: string): Promise<void> {
-  const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
-  const property = data.getProperty();
-  property.tag = WINDOWS_TEXT;
-  data.setProperty(property);
-  await pasteboard.getSystemPasteboard().setData(data);
-}
-
 export class DesktopClipboard {
   private board: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
   private active: boolean = false;
@@ -40,9 +32,11 @@ export class DesktopClipboard {
   private retryAt: number = 0;
   private onUpdate: () => void = () => { this.hostChanged = true; };
   private onReadAccess: (allowed: boolean) => void;
+  private onPasteAvailable: (available: boolean) => void;
 
-  constructor(onReadAccess: (allowed: boolean) => void) {
+  constructor(onReadAccess: (allowed: boolean) => void, onPasteAvailable: (available: boolean) => void) {
     this.onReadAccess = onReadAccess;
+    this.onPasteAvailable = onPasteAvailable;
   }
 
   private foreground(): boolean {
@@ -82,15 +76,38 @@ export class DesktopClipboard {
     }
   }
 
-  temporaryAccess(): void {
+  pasted(revision: number, host: number): void {
     if (!this.active || !this.foreground()) return;
+    this.windowsSeen = revision;
+    this.hostSeen = host;
     this.temporary = true;
     this.hostChanged = true;
     this.onReadAccess(true);
+    this.onPasteAvailable(false);
   }
 
-  windowsWritten(revision: number): void {
-    if (this.active && this.foreground()) this.windowsSeen = revision;
+  async writeWindowsText(text: string): Promise<void> {
+    const generation = this.generation;
+    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    const property = data.getProperty();
+    property.tag = WINDOWS_TEXT;
+    data.setProperty(property);
+    const previous = this.board.getChangeCount();
+    await this.board.setData(data);
+    if (this.stillActive(generation)) {
+      const current = this.board.getChangeCount();
+      if (current === previous + 1) {
+        this.hostSeen = current;
+        this.onPasteAvailable(false);
+      } else {
+        this.hostChanged = true;
+      }
+    }
+  }
+
+  resetSession(): void {
+    this.setActive(false);
+    this.hostSeen = -1;
   }
 
   setActive(active: boolean): void {
@@ -103,10 +120,10 @@ export class DesktopClipboard {
     this.temporary = false;
     this.authorized = false;
     this.onReadAccess(false);
+    this.onPasteAvailable(false);
     if (active) {
       this.enteredForeground = foreground;
       this.hostChanged = true;
-      this.hostSeen = -1;
       this.windowsSeen = nt.clipboardRevision();
       this.retryAt = 0;
       this.board.on('update', this.onUpdate);
@@ -119,7 +136,7 @@ export class DesktopClipboard {
   poll(): void {
     if (!this.active || this.updating || !this.foreground() || Date.now() < this.retryAt) return;
     const revision = nt.clipboardRevision();
-    if (revision !== this.windowsSeen || (this.hostChanged && this.readAllowed())) {
+    if (revision !== this.windowsSeen || this.hostChanged) {
       void this.update(this.generation, revision);
     }
   }
@@ -151,7 +168,7 @@ export class DesktopClipboard {
       return;
     }
     if (reply.startsWith('text ') && reply.length > 5 && this.board.getChangeCount() === hostBefore) {
-      await writeWindowsText(reply.substring(5));
+      await this.writeWindowsText(reply.substring(5));
     }
     if (this.stillActive(generation)) this.windowsSeen = revision;
   }
@@ -159,21 +176,34 @@ export class DesktopClipboard {
   private async copyToWindows(generation: number, revision: number): Promise<void> {
     const host = this.board.getChangeCount();
     this.hostChanged = false;
-    if (host === this.hostSeen) return;
+    if (host === this.hostSeen) {
+      this.onPasteAvailable(false);
+      return;
+    }
     let data: pasteboard.PasteData;
     try {
-      if (!await this.board.hasDataType(pasteboard.MIMETYPE_TEXT_PLAIN)) {
-        if (this.stillActive(generation)) this.hostSeen = host;
+      const hasText = await this.board.hasDataType(pasteboard.MIMETYPE_TEXT_PLAIN);
+      if (!this.stillActive(generation)) return;
+      if (this.board.getChangeCount() !== host) {
+        this.hostChanged = true;
         return;
       }
-      if (!this.stillActive(generation)) return;
+      if (!hasText || !this.readAllowed()) {
+        if (!hasText) this.hostSeen = host;
+        this.onPasteAvailable(hasText);
+        return;
+      }
+      this.onPasteAvailable(false);
       data = await this.board.getData();
     } catch (error) {
-      if (this.stillActive(generation) && (error as BusinessError).code === 201) {
+      if (!this.stillActive(generation)) return;
+      const code = (error as BusinessError).code;
+      if (code === 201 && this.readAllowed()) {
         this.temporary = false;
         this.authorized = false;
         this.onReadAccess(false);
-      } else if (this.stillActive(generation)) {
+        this.hostChanged = true;
+      } else if (code !== 201) {
         this.hostChanged = true;
         this.retryAt = Date.now() + 200;
       }
@@ -192,7 +222,7 @@ export class DesktopClipboard {
     const reply = await nt.requestClipboard(text, revision);
     if (!this.stillActive(generation)) return;
     if (reply.startsWith('set ')) {
-      this.windowsWritten(Number(reply.substring(4)));
+      this.windowsSeen = Number(reply.substring(4));
     } else if (reply === 'busy' || reply === 'unavailable' || reply === 'changed') {
       this.hostChanged = true;
       this.retryAt = Date.now() + 200;

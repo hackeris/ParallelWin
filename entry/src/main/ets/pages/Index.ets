@@ -3,7 +3,7 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { pasteboard, systemDateTime } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import nt from 'libhondows.so';
-import { DesktopClipboard, loadClipboardSync, saveClipboardSync, writeWindowsText } from './DesktopClipboard';
+import { DesktopClipboard, loadClipboardSync, saveClipboardSync } from './DesktopClipboard';
 import { DesktopIme } from './DesktopIme';
 import { mouseButton, windowsKey } from './DesktopInput';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplicationFiles, importFile, setSharedFolder,
@@ -45,6 +45,7 @@ struct Index {
   @State private clipboardStatus: string = '';
   @State private clipboardSync: boolean = false;
   @State private clipboardReadAllowed: boolean = false;
+  @State private clipboardPasteAvailable: boolean = false;
   @State private showFiles: boolean = false;
   @State private showGraphics: boolean = false;
   @State private hardwareGraphics: boolean = false;
@@ -80,7 +81,13 @@ struct Index {
   private desktopFocused: boolean = false;
   private pageVisible: boolean = true;
   private clipboardPanel: number = 0;
-  private clipboard: DesktopClipboard = new DesktopClipboard((allowed: boolean) => this.clipboardReadAllowed = allowed);
+  private clipboard: DesktopClipboard = new DesktopClipboard((allowed: boolean) => this.clipboardReadAllowed = allowed,
+    (available: boolean) => {
+      if (available && !this.clipboardPasteAvailable && this.desktopPanel === DesktopPanel.Closed) {
+        this.clipboardStatus = '';
+      }
+      this.clipboardPasteAvailable = available;
+    });
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -200,6 +207,8 @@ struct Index {
       this.status = '图形检测已结束';
       void this.readLog();
     } else if (state === 0 && previous !== 0) {
+      this.clipboardPanel++;
+      this.clipboard.resetSession();
       this.releaseInput();
       if (this.fullscreen) {
         this.arrangeWindow(false);
@@ -452,9 +461,10 @@ struct Index {
     }
   }
 
-  private clipboardActive(panel: number): boolean {
+  private clipboardActive(panel: number, quick: boolean): boolean {
     return this.pageVisible && this.fullscreen && this.mode === 2 &&
-      this.desktopPanel === DesktopPanel.Clipboard && this.clipboardPanel === panel;
+      AppStorage.get<boolean>('hondowsForeground') === true && this.clipboardPanel === panel &&
+      this.desktopPanel === (quick ? DesktopPanel.Closed : DesktopPanel.Clipboard);
   }
 
   private async changeClipboardSync(enabled: boolean): Promise<void> {
@@ -468,29 +478,30 @@ struct Index {
     }
   }
 
-  private async transferClipboard(paste: boolean): Promise<void> {
+  private async transferClipboard(paste: boolean, quick: boolean = false): Promise<void> {
     const panel = this.clipboardPanel;
-    if (this.clipboardBusy || !this.clipboardActive(panel)) return;
+    if (this.clipboardBusy || !this.clipboardActive(panel, quick)) return;
     this.clipboardBusy = true;
     this.clipboardStatus = '';
     try {
       const board = pasteboard.getSystemPasteboard();
+      const host = board.getChangeCount();
       let reply: string;
       if (paste) {
         const data = await board.getData();
-        if (!this.clipboardActive(panel)) return;
+        if (!this.clipboardActive(panel, quick)) return;
         const text = data.getPrimaryText();
         reply = text ? await nt.requestClipboard(text) : 'no-text';
       } else {
         reply = await nt.requestClipboard();
       }
-      if (!this.clipboardActive(panel)) return;
+      if (!this.clipboardActive(panel, quick)) return;
       if (reply.startsWith('pasted ')) {
-        this.clipboard.windowsWritten(Number(reply.substring(7)));
+        this.clipboard.pasted(Number(reply.substring(7)), host);
         this.selectDesktopPanel(DesktopPanel.Closed);
       } else if (reply.startsWith('text ') && reply.length > 5) {
-        await writeWindowsText(reply.substring(5));
-        if (this.clipboardActive(panel)) this.clipboardStatus = '已复制到鸿蒙';
+        await this.clipboard.writeWindowsText(reply.substring(5));
+        if (this.clipboardActive(panel, quick)) this.clipboardStatus = '已复制到鸿蒙';
       } else if (reply === 'busy') {
         this.clipboardStatus = 'Windows 剪贴板正在使用，请重试';
       } else if (reply === 'no-target') {
@@ -503,7 +514,7 @@ struct Index {
         this.clipboardStatus = '无法连接 Windows 剪贴板，请重试';
       }
     } catch (error) {
-      if (this.clipboardActive(panel)) this.clipboardStatus = '无法访问鸿蒙剪贴板';
+      if (this.clipboardActive(panel, quick)) this.clipboardStatus = '无法访问鸿蒙剪贴板';
     } finally {
       this.clipboardBusy = false;
     }
@@ -765,6 +776,19 @@ struct Index {
   }
 
   @Builder
+  private SystemPasteButton(quick: boolean) {
+    PasteButton()
+      .id(quick ? 'desktop-system-paste' : 'clipboard-system-paste')
+      .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+        if (result === PasteButtonOnClickResult.SUCCESS) {
+          void this.transferClipboard(true, quick);
+        } else {
+          this.clipboardStatus = '未获得鸿蒙剪贴板访问权限';
+        }
+      });
+  }
+
+  @Builder
   private ClipboardPanel() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
@@ -776,15 +800,7 @@ struct Index {
         }
       }.width('100%');
       Row({ space: 8 }) {
-        PasteButton()
-          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-            if (result === PasteButtonOnClickResult.SUCCESS) {
-              this.clipboard.temporaryAccess();
-              void this.transferClipboard(true);
-            } else {
-              this.clipboardStatus = '未获得鸿蒙剪贴板访问权限';
-            }
-          });
+        this.SystemPasteButton(false);
         Button('复制到鸿蒙').enabled(!this.clipboardBusy).onClick(() => void this.transferClipboard(false));
         if (this.clipboardStatus) {
           Text(this.clipboardStatus).fontColor('#A8C2D0').layoutWeight(1);
@@ -834,17 +850,24 @@ struct Index {
   @Builder
   private DesktopTools() {
     if (this.desktopPanel === DesktopPanel.Closed) {
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(18).fontColor(['#D8F2EC']);
-      }
-        .width(44).height(44)
-        .id('desktop-tools')
-        .backgroundColor('#B31A2935')
-        .accessibilityGroup(true)
-        .accessibilityText('桌面工具')
-        .accessibilityDescription('桌面工具')
-        .position({ x: '100%', y: '20%' }).markAnchor({ x: 52, y: '50%' })
-        .onClick(() => this.selectDesktopPanel(DesktopPanel.Menu));
+      Row({ space: 8 }) {
+        if (this.clipboardPasteAvailable && !this.clipboardReadAllowed) {
+          if (this.clipboardStatus) {
+            Text(this.clipboardStatus).fontColor('#D8F2EC').backgroundColor('#19242E').padding(8).borderRadius(8);
+          }
+          this.SystemPasteButton(true);
+        }
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(18).fontColor(['#D8F2EC']);
+        }
+          .width(44).height(44)
+          .id('desktop-tools')
+          .backgroundColor('#B31A2935')
+          .accessibilityGroup(true)
+          .accessibilityText('桌面工具')
+          .accessibilityDescription('桌面工具')
+          .onClick(() => this.selectDesktopPanel(DesktopPanel.Menu));
+      }.padding({ right: 8 }).position({ x: '100%', y: '20%' }).markAnchor({ x: '100%', y: '50%' });
     } else {
       Column({ space: 8 }) {
         if (this.desktopPanel === DesktopPanel.Menu) {
