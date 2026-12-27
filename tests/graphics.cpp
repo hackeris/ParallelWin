@@ -124,7 +124,7 @@ T gl_entry(const char* name)
     return address > 3 ? reinterpret_cast<T>(address) : nullptr;
 }
 
-bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height)
+bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height, bool textured)
 {
     const auto create_shader = gl_entry<PFNGLCREATESHADERPROC>("glCreateShader");
     const auto shader_source = gl_entry<PFNGLSHADERSOURCEPROC>("glShaderSource");
@@ -153,7 +153,9 @@ bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height)
 
     const char* version = hardware ? "#version 150 core\n" : "#version 330 core\n";
     const GLchar* vertex = "in vec2 point; void main() { gl_Position = vec4(point, 0.0, 1.0); }";
-    const GLchar* fragment = "out vec4 color; void main() { color = vec4(0.0, 1.0, 0.0, 1.0); }";
+    const GLchar* fragment = textured ?
+        "uniform sampler2D source; out vec4 color; void main() { color = texture(source, vec2(0.25, 0.75)); }" :
+        "out vec4 color; void main() { color = vec4(0.0, 1.0, 0.0, 1.0); }";
     const GLuint program = create_program();
     for (const auto stage : {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}) {
         const GLuint shader = create_shader(stage);
@@ -186,7 +188,41 @@ bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height)
     glViewport(0, 0, width, height);
     glClearColor(1, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (textured) {
+        const auto active_texture = gl_entry<PFNGLACTIVETEXTUREPROC>("glActiveTexture");
+        const auto uniform_location = gl_entry<PFNGLGETUNIFORMLOCATIONPROC>("glGetUniformLocation");
+        const auto uniform = gl_entry<PFNGLUNIFORM1IPROC>("glUniform1i");
+        const auto draw_elements = gl_entry<PFNGLDRAWELEMENTSBASEVERTEXPROC>("glDrawElementsBaseVertex");
+        if (!active_texture || !uniform_location || !uniform || !draw_elements) return false;
+        active_texture(GL_TEXTURE1);
+        const GLint sampler = uniform_location(program, "source");
+        if (sampler < 0) return false;
+        uniform(sampler, 1);
+        GLuint texture = 0;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        // Two RGB pixels per row with one extra pixel and four-byte alignment.
+        constexpr GLubyte image[] = {255, 0, 0, 255, 0, 0, 7, 8, 9, 0, 0, 0, 0, 255, 0, 255, 0, 0};
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 3);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGB, GL_UNSIGNED_BYTE, image);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        GLuint index = 0;
+        gen_buffers(1, &index);
+        constexpr GLushort indices[] = {0, 1, 2, 3};
+        bind_buffer(GL_ELEMENT_ARRAY_BUFFER, index);
+        buffer_data(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, width / 4, height / 4);
+        draw_elements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(sizeof(GLushort)), -1);
+        glDisable(GL_SCISSOR_TEST);
+        delete_buffers(1, &index);
+        glDeleteTextures(1, &texture);
+    } else {
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
     delete_buffers(1, &buffer);
     delete_vao(1, &vao);
     use(0);
@@ -194,7 +230,7 @@ bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height)
     return glGetError() == GL_NO_ERROR;
 }
 
-int opengl(bool modern, bool hardware = false)
+int opengl(bool modern, bool hardware = false, bool textured = false)
 {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
@@ -239,7 +275,7 @@ int opengl(bool modern, bool hardware = false)
         }
         wglDeleteContext(gl);
         gl = core;
-        if (!draw_core_triangle(hardware, bounds.right, bounds.bottom)) {
+        if (!draw_core_triangle(hardware, bounds.right, bounds.bottom, textured)) {
             std::puts("OpenGL core shader draw failed");
             return 16;
         }
@@ -255,11 +291,15 @@ int opengl(bool modern, bool hardware = false)
     const auto* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     const bool zink = renderer && std::strstr(renderer, "zink") && !std::strstr(renderer, "llvmpipe") &&
                       !std::strstr(renderer, "lavapipe");
+    GLubyte clipped[4]{255, 0, 0, 255};
+    if (textured) glReadPixels(bounds.right / 2, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, clipped);
     const bool matches = glGetError() == GL_NO_ERROR && pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0 &&
-                         outside[0] == 255 && outside[1] == 0 && outside[2] == 0 && (!hardware || zink);
+                         outside[0] == 255 && outside[1] == 0 && outside[2] == 0 &&
+                         clipped[0] == 255 && clipped[1] == 0 && clipped[2] == 0 && (!hardware || zink);
     std::printf("OpenGL %s (%s): %s\n", reinterpret_cast<const char*>(glGetString(GL_VERSION)),
                 renderer ? renderer : "unknown",
-                matches ? "render and readback passed" : "readback color mismatch");
+                matches ? (textured ? "indexed texture and scissor readback passed" : "render and readback passed") :
+                          "readback color mismatch");
     if (hardware && matches) {
         if (!SwapBuffers(dc)) {
             std::puts("OpenGL window presentation failed");
@@ -291,5 +331,6 @@ int main(int argc, char** argv)
     if (std::strcmp(argv[1], "opengl") == 0) return opengl(false);
     if (std::strcmp(argv[1], "opengl-modern") == 0) return opengl(true);
     if (std::strcmp(argv[1], "opengl-hardware") == 0) return opengl(true, true);
+    if (std::strcmp(argv[1], "opengl-textured") == 0) return opengl(true, true, true);
     return 20;
 }

@@ -1,9 +1,9 @@
 diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
 new file mode 100644
-index 0000000..b5248ce
+index 0000000..c5b39c7
 --- /dev/null
 +++ b/driver/common/opengl_bridge.hpp
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,72 @@
 +#pragma once
 +
 +#include <stdint.h>
@@ -22,7 +22,14 @@ index 0000000..b5248ce
 +    GenVertexArrays, BindVertexArray, DeleteVertexArrays,
 +    GenBuffers, BindBuffer, BufferData, DeleteBuffers,
 +    VertexAttribPointer, EnableVertexAttribArray, GetAttribLocation,
-+    Finish, Present
++    Finish, Present,
++    GetIntegerv, Enable, Disable, IsEnabled, Scissor, PolygonMode,
++    BlendEquationSeparate, BlendFuncSeparate,
++    ActiveTexture, GenTextures, BindTexture, DeleteTextures, TexParameteri,
++    TexImage2D, TexSubImage2D, PixelStorei,
++    DrawElementsBaseVertex, BufferSubData, DisableVertexAttribArray,
++    GetUniformLocation, Uniform1i, UniformMatrix4fv,
++    DetachShader, IsProgram, GetShaderInfoLog, GetProgramInfoLog
 +};
 +
 +// Only fixed-size values cross the host socket. Variable-length data goes
@@ -54,6 +61,19 @@ index 0000000..b5248ce
 +static_assert(sizeof(Request) == 48);
 +static_assert(sizeof(Reply) == 12);
 +static_assert(sizeof(Escape) == 88);
++
++inline bool pixel_span(uint32_t width, uint32_t height, uint32_t channels,
++                       uint32_t row_length, uint32_t alignment, uint32_t& size)
++{
++    if (width > kMaxSide || height > kMaxSide || channels < 1 || channels > 4 ||
++        (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8)) return false;
++    const uint64_t bytes = uint64_t(row_length ? row_length : width) * channels;
++    const uint64_t stride = (bytes + alignment - 1) & ~uint64_t(alignment - 1);
++    const uint64_t total = width && height ? stride * (height - 1) + uint64_t(width) * channels : 0;
++    if (total > kTransferBytes) return false;
++    size = static_cast<uint32_t>(total);
++    return true;
++}
 +
 +} // namespace pntgl
 diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp

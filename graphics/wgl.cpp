@@ -80,7 +80,8 @@ pntgl::Escape make_call(Op op, uint32_t context, std::initializer_list<uint32_t>
 }
 
 uint32_t gl_call(Op op, std::initializer_list<uint32_t> args = {}, const void* input = nullptr,
-                 uint32_t input_size = 0, void* output = nullptr, uint32_t output_capacity = 0)
+                 uint32_t input_size = 0, void* output = nullptr, uint32_t output_capacity = 0,
+                 uint32_t* result = nullptr)
 {
     if (!current.id) return 0;
     auto packet = make_call(op, current.id, args);
@@ -92,6 +93,7 @@ uint32_t gl_call(Op op, std::initializer_list<uint32_t> args = {}, const void* i
         bridge_error = GL_INVALID_OPERATION;
         return 0;
     }
+    if (result) *result = packet.reply.value;
     return output ? packet.reply.output_size : packet.reply.value;
 }
 
@@ -229,9 +231,11 @@ void APIENTRY get_shader_iv(GLuint shader, GLenum name, GLint* value) { *value =
 void APIENTRY delete_shader(GLuint shader) { gl_call(Op::DeleteShader, {shader}); }
 GLuint APIENTRY create_program() { return gl_call(Op::CreateProgram); }
 void APIENTRY attach_shader(GLuint program, GLuint shader) { gl_call(Op::AttachShader, {program, shader}); }
+void APIENTRY detach_shader(GLuint program, GLuint shader) { gl_call(Op::DetachShader, {program, shader}); }
 void APIENTRY link_program(GLuint program) { gl_call(Op::LinkProgram, {program}); }
 void APIENTRY get_program_iv(GLuint program, GLenum name, GLint* value) { *value = gl_call(Op::GetProgramiv, {program, name}); }
 void APIENTRY use_program(GLuint program) { gl_call(Op::UseProgram, {program}); }
+GLboolean APIENTRY is_program(GLuint program) { return gl_call(Op::IsProgram, {program}); }
 void APIENTRY delete_program(GLuint program) { gl_call(Op::DeleteProgram, {program}); }
 void APIENTRY gen_vertex_arrays(GLsizei count, GLuint* names) { create_names(Op::GenVertexArrays, count, names); }
 void APIENTRY bind_vertex_array(GLuint name) { gl_call(Op::BindVertexArray, {name}); }
@@ -249,6 +253,17 @@ void APIENTRY buffer_data(GLenum target, GLsizeiptr size, const void* data, GLen
     gl_call(Op::BufferData, {target, static_cast<uint32_t>(size), usage}, data, data ? size : 0);
 }
 
+void APIENTRY buffer_sub_data(GLenum target, GLintptr offset, GLsizeiptr size, const void* data)
+{
+    if (offset < 0 || size < 0 || size > kTransferBytes) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    const auto bytes = static_cast<uint64_t>(offset);
+    gl_call(Op::BufferSubData, {target, static_cast<uint32_t>(bytes), static_cast<uint32_t>(bytes >> 32)},
+            data, static_cast<uint32_t>(size));
+}
+
 void APIENTRY vertex_attrib_pointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void* pointer)
 {
     const auto offset = reinterpret_cast<uintptr_t>(pointer);
@@ -257,12 +272,97 @@ void APIENTRY vertex_attrib_pointer(GLuint index, GLint size, GLenum type, GLboo
 }
 
 void APIENTRY enable_vertex_attrib_array(GLuint index) { gl_call(Op::EnableVertexAttribArray, {index}); }
+void APIENTRY disable_vertex_attrib_array(GLuint index) { gl_call(Op::DisableVertexAttribArray, {index}); }
 
-GLint APIENTRY get_attrib_location(GLuint program, const GLchar* name)
+GLint location(Op op, GLuint program, const GLchar* name)
 {
     const auto size = std::strlen(name) + 1;
     if (size > kTransferBytes) return -1;
-    return gl_call(Op::GetAttribLocation, {program}, name, static_cast<uint32_t>(size));
+    return gl_call(op, {program}, name, static_cast<uint32_t>(size));
+}
+
+GLint APIENTRY get_attrib_location(GLuint program, const GLchar* name) { return location(Op::GetAttribLocation, program, name); }
+GLint APIENTRY get_uniform_location(GLuint program, const GLchar* name) { return location(Op::GetUniformLocation, program, name); }
+
+void APIENTRY uniform_1i(GLint location, GLint value)
+{
+    gl_call(Op::Uniform1i, {static_cast<uint32_t>(location), static_cast<uint32_t>(value)});
+}
+
+void APIENTRY uniform_matrix_4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* values)
+{
+    constexpr uint32_t matrix_bytes = 16 * sizeof(GLfloat);
+    if (count < 0 || static_cast<uint32_t>(count) > kTransferBytes / matrix_bytes) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    gl_call(Op::UniformMatrix4fv, {static_cast<uint32_t>(location), transpose}, values, count * matrix_bytes);
+}
+
+void info_log(Op op, GLuint name, GLsizei capacity, GLsizei* length, GLchar* log)
+{
+    if (capacity < 0 || static_cast<uint32_t>(capacity) > kTransferBytes) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    uint32_t characters = 0;
+    gl_call(op, {name}, nullptr, 0, log, capacity, &characters);
+    if (length) *length = static_cast<GLsizei>(characters);
+}
+
+void APIENTRY get_shader_info_log(GLuint name, GLsizei capacity, GLsizei* length, GLchar* log)
+{
+    info_log(Op::GetShaderInfoLog, name, capacity, length, log);
+}
+
+void APIENTRY get_program_info_log(GLuint name, GLsizei capacity, GLsizei* length, GLchar* log)
+{
+    info_log(Op::GetProgramInfoLog, name, capacity, length, log);
+}
+
+void APIENTRY draw_elements_base_vertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint base_vertex)
+{
+    const auto offset = reinterpret_cast<uintptr_t>(indices);
+    gl_call(Op::DrawElementsBaseVertex, {mode, static_cast<uint32_t>(count), type,
+        static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32), static_cast<uint32_t>(base_vertex)});
+}
+
+void APIENTRY active_texture(GLenum unit) { gl_call(Op::ActiveTexture, {unit}); }
+void APIENTRY blend_equation_separate(GLenum rgb, GLenum alpha) { gl_call(Op::BlendEquationSeparate, {rgb, alpha}); }
+void APIENTRY blend_equation(GLenum mode) { blend_equation_separate(mode, mode); }
+void APIENTRY blend_func_separate(GLenum src_rgb, GLenum dst_rgb, GLenum src_alpha, GLenum dst_alpha)
+{
+    gl_call(Op::BlendFuncSeparate, {src_rgb, dst_rgb, src_alpha, dst_alpha});
+}
+
+const GLubyte* APIENTRY get_string_i(GLenum name, GLuint)
+{
+    bridge_error = name == GL_EXTENSIONS ? GL_INVALID_VALUE : GL_INVALID_ENUM;
+    return nullptr;
+}
+
+bool texture_bytes(GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels, uint32_t& bytes)
+{
+    uint32_t channels = 0;
+    switch (format) {
+    case GL_RED: channels = 1; break;
+    case GL_RG: channels = 2; break;
+    case GL_RGB:
+    case GL_BGR: channels = 3; break;
+    case GL_RGBA:
+    case GL_BGRA: channels = 4; break;
+    }
+    if (type != GL_UNSIGNED_BYTE || !channels) {
+        bridge_error = GL_INVALID_ENUM;
+        return false;
+    }
+    if (!pixels) return true;
+    GLint row_length = 0, alignment = 4;
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    if (pixel_span(width, height, channels, row_length, alignment, bytes)) return true;
+    bridge_error = GL_INVALID_VALUE;
+    return false;
 }
 }
 
@@ -384,9 +484,11 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
         GL_FUNCTION("glDeleteShader", delete_shader),
         GL_FUNCTION("glCreateProgram", create_program),
         GL_FUNCTION("glAttachShader", attach_shader),
+        GL_FUNCTION("glDetachShader", detach_shader),
         GL_FUNCTION("glLinkProgram", link_program),
         GL_FUNCTION("glGetProgramiv", get_program_iv),
         GL_FUNCTION("glUseProgram", use_program),
+        GL_FUNCTION("glIsProgram", is_program),
         GL_FUNCTION("glDeleteProgram", delete_program),
         GL_FUNCTION("glGenVertexArrays", gen_vertex_arrays),
         GL_FUNCTION("glBindVertexArray", bind_vertex_array),
@@ -394,10 +496,23 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
         GL_FUNCTION("glGenBuffers", gen_buffers),
         GL_FUNCTION("glBindBuffer", bind_buffer),
         GL_FUNCTION("glBufferData", buffer_data),
+        GL_FUNCTION("glBufferSubData", buffer_sub_data),
         GL_FUNCTION("glDeleteBuffers", delete_buffers),
         GL_FUNCTION("glVertexAttribPointer", vertex_attrib_pointer),
         GL_FUNCTION("glEnableVertexAttribArray", enable_vertex_attrib_array),
+        GL_FUNCTION("glDisableVertexAttribArray", disable_vertex_attrib_array),
         GL_FUNCTION("glGetAttribLocation", get_attrib_location),
+        GL_FUNCTION("glGetUniformLocation", get_uniform_location),
+        GL_FUNCTION("glUniform1i", uniform_1i),
+        GL_FUNCTION("glUniformMatrix4fv", uniform_matrix_4fv),
+        GL_FUNCTION("glGetShaderInfoLog", get_shader_info_log),
+        GL_FUNCTION("glGetProgramInfoLog", get_program_info_log),
+        GL_FUNCTION("glDrawElementsBaseVertex", draw_elements_base_vertex),
+        GL_FUNCTION("glActiveTexture", active_texture),
+        GL_FUNCTION("glBlendEquation", blend_equation),
+        GL_FUNCTION("glBlendEquationSeparate", blend_equation_separate),
+        GL_FUNCTION("glBlendFuncSeparate", blend_func_separate),
+        GL_FUNCTION("glGetStringi", get_string_i),
     };
 #undef GL_FUNCTION
     for (const auto& fn : functions) {
@@ -414,11 +529,12 @@ EXPORT const GLubyte* APIENTRY glGetString(GLenum name)
     case GL_RENDERER: index = 1; break;
     case GL_VERSION: index = 2; break;
     case GL_SHADING_LANGUAGE_VERSION: index = 3; break;
+    case GL_EXTENSIONS: index = 4; break;
     default:
         if (current.id) bridge_error = GL_INVALID_ENUM;
         return nullptr;
     }
-    thread_local std::array<std::array<GLubyte, 256>, 4> strings;
+    thread_local std::array<std::array<GLubyte, 256>, 5> strings;
     auto& value = strings[index];
     return gl_call(Op::GetString, {name}, nullptr, 0, value.data(), value.size()) ? value.data() : nullptr;
 }
@@ -444,6 +560,65 @@ EXPORT void APIENTRY glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a
 
 EXPORT void APIENTRY glClear(GLbitfield mask) { gl_call(Op::Clear, {mask}); }
 EXPORT void APIENTRY glFinish() { gl_call(Op::Finish); }
+
+EXPORT void APIENTRY glGetIntegerv(GLenum name, GLint* values)
+{
+    GLint result[4]{};
+    const auto bytes = gl_call(Op::GetIntegerv, {name}, nullptr, 0, result, sizeof(result));
+    if (bytes && bytes <= sizeof(result)) std::memcpy(values, result, bytes);
+}
+
+EXPORT void APIENTRY glEnable(GLenum cap) { gl_call(Op::Enable, {cap}); }
+EXPORT void APIENTRY glDisable(GLenum cap) { gl_call(Op::Disable, {cap}); }
+EXPORT GLboolean APIENTRY glIsEnabled(GLenum cap) { return gl_call(Op::IsEnabled, {cap}); }
+
+EXPORT void APIENTRY glScissor(GLint x, GLint y, GLsizei width, GLsizei height)
+{
+    gl_call(Op::Scissor, {static_cast<uint32_t>(x), static_cast<uint32_t>(y),
+                         static_cast<uint32_t>(width), static_cast<uint32_t>(height)});
+}
+
+EXPORT void APIENTRY glPolygonMode(GLenum face, GLenum mode) { gl_call(Op::PolygonMode, {face, mode}); }
+
+EXPORT void APIENTRY glBlendFunc(GLenum src, GLenum dst) { blend_func_separate(src, dst, src, dst); }
+
+EXPORT void APIENTRY glGenTextures(GLsizei count, GLuint* names) { create_names(Op::GenTextures, count, names); }
+EXPORT void APIENTRY glDeleteTextures(GLsizei count, const GLuint* names) { delete_names(Op::DeleteTextures, count, names); }
+EXPORT void APIENTRY glBindTexture(GLenum target, GLuint name) { gl_call(Op::BindTexture, {target, name}); }
+
+EXPORT void APIENTRY glTexParameteri(GLenum target, GLenum name, GLint value)
+{
+    gl_call(Op::TexParameteri, {target, name, static_cast<uint32_t>(value)});
+}
+
+EXPORT void APIENTRY glPixelStorei(GLenum name, GLint value)
+{
+    gl_call(Op::PixelStorei, {name, static_cast<uint32_t>(value)});
+}
+
+EXPORT void APIENTRY glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei width, GLsizei height,
+                                  GLint border, GLenum format, GLenum type, const void* pixels)
+{
+    uint32_t bytes = 0;
+    if (!texture_bytes(width, height, format, type, pixels, bytes)) return;
+    gl_call(Op::TexImage2D, {target, static_cast<uint32_t>(level), static_cast<uint32_t>(internal),
+        static_cast<uint32_t>(width), static_cast<uint32_t>(height), static_cast<uint32_t>(border), format, type},
+        pixels, bytes);
+}
+
+EXPORT void APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei width, GLsizei height,
+                                     GLenum format, GLenum type, const void* pixels)
+{
+    uint32_t bytes = 0;
+    if (!texture_bytes(width, height, format, type, pixels, bytes)) return;
+    gl_call(Op::TexSubImage2D, {target, static_cast<uint32_t>(level), static_cast<uint32_t>(x), static_cast<uint32_t>(y),
+        static_cast<uint32_t>(width), static_cast<uint32_t>(height), format, type}, pixels, bytes);
+}
+
+EXPORT void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices)
+{
+    draw_elements_base_vertex(mode, count, type, indices, 0);
+}
 
 EXPORT void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
 {
