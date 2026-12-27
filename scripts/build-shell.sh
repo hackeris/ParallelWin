@@ -7,13 +7,11 @@ if [[ -n ${ZIG:-} ]]; then
     compiler=("$ZIG")
 elif command -v zig >/dev/null; then
     compiler=(zig)
-elif [[ -x .temp/ref/zig-python/ziglang/zig ]]; then
-    compiler=("$PWD/.temp/ref/zig-python/ziglang/zig")
 else
     compiler=(python3 -m ziglang)
 fi
 if [[ $("${compiler[@]}" version) != "$zig_version" ]]; then
-    echo "构建 PocketNT 的 Windows 组件需要 Zig $zig_version。" >&2
+    echo "构建 PocketNT 的 Windows 组件需要 Zig $zig_version。请设置 ZIG 或将 Zig 加入 PATH。" >&2
     exit 2
 fi
 mkdir -p out/guest

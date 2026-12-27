@@ -13,7 +13,7 @@ import tempfile
 
 
 root = Path(__file__).resolve().parents[1]
-llvm = Path(os.environ["HONDOWS_NDK"]) / "llvm/bin"
+llvm = Path(os.environ["OHOS_NATIVE_SDK"]) / "llvm/bin"
 kernel = root / "out/native/pocketnt"
 NTDLL = """
 .text

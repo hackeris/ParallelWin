@@ -2,17 +2,24 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 revision=$(<pocketnt.lock)
-ref=.temp/ref/PocketNT
+ref=${POCKETNT_SOURCE:-.temp/ref/PocketNT}
 dst=out/pocketnt-source
-mkdir -p .temp/ref out
+mkdir -p out
 exec 9>out/pocketnt-prepare.lock
 flock 9
-if [[ ! -d "$ref/.git" ]]; then
-    git init -q "$ref"
-    git -C "$ref" remote add origin https://github.com/everettjf/PocketNT.git
-fi
-if ! git -C "$ref" cat-file -e "$revision^{commit}" 2>/dev/null; then
-    git -C "$ref" fetch --depth 1 https://github.com/everettjf/PocketNT.git "$revision"
+if [[ -n ${POCKETNT_SOURCE:-} ]]; then
+    if ! git -C "$ref" cat-file -e "$revision^{commit}" 2>/dev/null; then
+        printf 'POCKETNT_SOURCE 指定的 Git 仓库中找不到提交 %s：%s\n' "$revision" "$ref" >&2
+        exit 2
+    fi
+else
+    if [[ ! -d "$ref/.git" ]]; then
+        git init -q "$ref"
+        git -C "$ref" remote add origin https://github.com/everettjf/PocketNT.git
+    fi
+    if ! git -C "$ref" cat-file -e "$revision^{commit}" 2>/dev/null; then
+        git -C "$ref" fetch --depth 1 https://github.com/everettjf/PocketNT.git "$revision"
+    fi
 fi
 stamp=$(sha256sum scripts/prepare-pocketnt.sh pocketnt.lock patches/*.patch)
 if [[ -f "$dst/.port-inputs" && $(<"$dst/.port-inputs") == "$stamp" ]]; then

@@ -8,13 +8,19 @@ Hondows 将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT �
 
 需要 Linux 构建机、Git、Bash、patch、Python 3、CMake、Ninja、DevEco 命令行工具与 HarmonyOS Native SDK。完整 HAP 还需要 Zig 0.17.0 来编译 PocketNT 的 ARM64 Windows 桌面组件。已使用 DevEco 命令行工具 26.0.0.851 和 Hvigor 6.26.8 构建。
 
-```bash
-export HARMONY_HOME=/path/to/harmony
-python3 -m pip install --no-deps --target .temp/ref/zig-python     ziglang==0.17.0.post0
-scripts/build.sh debug
-```
+SDK 和工具路径由开发者提供。若 `hvigorw` 已在 `PATH` 中，构建脚本可按 DevEco 命令行工具的目录结构定位 SDK。Zig 可以放在 `PATH` 中，也可以在当前 Python 环境安装 `ziglang==0.17.0.post0`。
 
-也可以用 `ZIG=/path/to/zig` 指定已有的 Zig 0.17.0。若 `hvigorw` 已在 PATH 中，构建脚本自动定位 SDK。使用 `scripts/build.sh release` 生成 Release HAP。只需要两个独立的 ARM64 命令行工具和原生库时，运行 `scripts/build-native.sh` 即可，该步骤无需 Zig 或 Hvigor。
+| 参数 | 指定内容 |
+| --- | --- |
+| `HARMONY_HOME` | DevEco 命令行工具的安装目录 |
+| `DEVECO_SDK_HOME` | DevEco SDK 的根目录 |
+| `OHOS_NATIVE_SDK` | 单独指定 HarmonyOS Native SDK 目录 |
+| `ZIG` | Zig 0.17.0 可执行文件 |
+| `POCKETNT_SOURCE` | 包含 `pocketnt.lock` 所列提交的 PocketNT Git 仓库 |
+| `MESA_SOURCE` | 构建 Zink 时使用的 Mesa Git 仓库 |
+| `LIBDRM_SOURCE` | 构建 Zink 时使用的 libdrm Git 仓库 |
+
+工具目录使用绝对路径，源码仓库也可使用相对于 Hondows 项目根目录的路径。使用 `scripts/build.sh debug` 或 `scripts/build.sh release` 生成 HAP。只需要两个独立的 ARM64 命令行工具和原生库时，运行 `scripts/build-native.sh`，该步骤无需 Zig 或 Hvigor。
 
 | 产物 | 路径 |
 | --- | --- |
@@ -25,17 +31,25 @@ scripts/build.sh debug
 | PocketNT 的 Direct3D 用户态驱动 | ARM64 为 `out/guest/pntd3d.dll`，x64 为 `out/guest/pntd3d64.dll` |
 | Windows OpenGL 桥接 DLL | ARM64 为 `out/guest/wgl/opengl32.dll`，x64 为 `out/guest/wgl64/opengl32.dll` |
 
-首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的 `pntshell.exe`、两种架构的 Direct3D 驱动和 OpenGL 桥接 DLL。Hvigor 的打包时间会改变 HAP 文件的字节内容。
+各源码参数均可单独设置。未指定某个仓库时，脚本按固定提交下载该依赖，并在项目内的 `.temp/ref` 缓存 Git 对象。构建会导出指定提交到 `out/`，然后在导出的源码中应用移植补丁。开发者提供的仓库只用于读取固定提交。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的 `pntshell.exe`、两种架构的 Direct3D 驱动和 OpenGL 桥接 DLL。Hvigor 的打包时间会改变 HAP 文件的字节内容。
+
+`native/` 维护 Hondows 的 C++ 源码和 CMake 配置。`entry/` 维护 ArkTS 界面和原生接口的类型声明。`scripts/build.sh` 先编译原生库和 Windows 组件，再调用 Hvigor 组装 HAP。
 
 ## 使用 WineHua 调试签名构建 Release HAP
 
-`scripts/build-winehua-test.sh 1000041` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+先将 `SIGNING_PROFILE` 设为 WineHua 的调试签名配置文件，将 `VERSION_CODE` 设为至少与测试设备上已安装的包相同的版本号。若单独安装了签名工具，用 `HAP_SIGN_TOOL` 指定 `hap-sign-tool.jar`。
+
+```bash
+SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-winehua-test.sh "${VERSION_CODE:?}"
+```
+
+生成的 `out/hap/Hondows-winehua-release-signed.hap` 使用 `app.hackeris.winehua` 作为包名。临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
 
 ## 功能入口
 
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
 
-1. 在应用里选择 ISO、WIM 或 ESD。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。成功更换后旧目录仍占用应用空间，界面暂未提供恢复和清理。要查看版本索引，可在 ARM64 Linux 上运行 `out/native/pntsetup list /path/to/image.iso`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
+1. 在应用里选择 ISO、WIM 或 ESD。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。成功更换后旧目录仍占用应用空间，界面暂未提供恢复和清理。要查看版本索引，将 `WINDOWS_IMAGE` 设为安装介质路径，在 ARM64 Linux 上运行 `out/native/pntsetup list "$WINDOWS_IMAGE"`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
 2. 镜像提取完成后点击「打开 Windows」。PocketNT 桌面默认全屏，客体分辨率跟随鸿蒙显示区域。屏幕右侧的「桌面工具」可在全屏内运行或导入程序、管理共享文件、查看日志和结束会话。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。平板上的 Windows 可编辑文本控件获得焦点时会唤起鸿蒙输入法，选词后文字直接进入控件。未识别的自绘控件可以使用工具菜单里的「中文输入」。程序入口接受系统程序名、绝对路径和一个可选参数。
 3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
 4. 「文件」面板将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
@@ -55,23 +69,23 @@ scripts/build.sh debug
 
 ## 实现与验证
 
-- 参考 `../sandbox` 的进程和描述符行为记录。主应用通过 HarmonyOS Native Child Process 启动 NT 会话。在初始化共享 NT 状态前，会话创建一个 zygote。每个 Windows 程序由 zygote `fork`，在子进程恢复共享会话和程序的文件描述符后，直接进入 PocketNT。命令行入口也使用这条 Windows 子进程启动路径。 [HarmonyOS Native Child Process API](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/capi-native-child-process-h/)
+- 主应用通过 HarmonyOS Native Child Process 启动 NT 会话。在初始化共享 NT 状态前，会话创建一个 zygote。每个 Windows 程序由 zygote `fork`，在子进程恢复共享会话和程序的文件描述符后，直接进入 PocketNT。命令行入口也使用这条 Windows 子进程启动路径。 [HarmonyOS Native Child Process API](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/capi-native-child-process-h/)
 - HarmonyOS 版本在客体内存中将 `ntdll.dll` 和 `win32u.dll` 的 ARM64 NT 调用桩转换为断点指令。异常处理器按已登记的客体指令地址调度原来的 NT 服务。文件里的 Windows DLL 原样保留。
 - Windows CRT 的 `CurrentEL` 探测按 EL0 应答。Win32k 服务在 HarmonyOS 信号处理程序返回后切到独立栈执行，避免 Windows 窗口回调跨过宿主的信号链。回调结束后由宿主信号把 ARM64 寄存器和浮点状态交还给客体。
 - Windows 进程之间用 PocketNT 的会话内 RPC 读取和写入客体内存。目标进程核对请求来源、地址范围和页面保护，随后复制自己的内存。SLG-W10 上已验证 `services.exe` 能启动 RPCSS，客体能注册 `\RPC Control\epmapper`。
-- PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 把画面写到 ArkUI XComponent 的 NativeWindow。`../gamepunk` 的真机调研提供了 Vulkan 驱动可见性和外部内存的验证线索。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/)
+- PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 把画面写到 ArkUI XComponent 的 NativeWindow。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/)
 
-构建机的冒烟测试需要 `qemu-system-aarch64`、`cpio` 以及支持 QEMU `virt` 的 4 KiB 页 ARM64 Linux 内核。测试会从原始汇编生成自己的 PE 夹具，无需 Windows 镜像。可使用 [Debian ARM64 netboot 内核](https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux)。
+构建机的冒烟测试需要 `qemu-system-aarch64`、`cpio` 以及支持 QEMU `virt` 的 4 KiB 页 ARM64 Linux 内核。测试会从原始汇编生成自己的 PE 夹具，无需 Windows 镜像。将 `ARM64_KERNEL` 设为内核文件的路径。可使用 [Debian ARM64 netboot 内核](https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux)。
 
 ```bash
 scripts/build-native.sh
 source scripts/environment.sh
-python3 tests/smoke.py --kernel /path/to/arm64/linux
+python3 tests/smoke.py --kernel "${ARM64_KERNEL:?}"
 ```
 
 测试覆盖独立入口和会话启动两条路径，校验 `CurrentEL` 探测、NT 服务返回到宿主的退出码，以及会话 socket 传出的帧缓冲描述符和头部。
 
-对已有的英文 ARM64 精简 Windows 根目录，可追加 `--windows-root /path/to/rootfs`。这一档从同一个会话入口启动原版 `winver.exe`，并检查窗口协议报告的「About Windows」标题。用 PocketNT 的 `scripts/make_rootfs.py --small --lang en-US` 可以从自备介质生成该根目录。两档测试在构建机运行，真机验收另外检查签名安装、文件选择器导入和触控上屏。
+对已有的英文 ARM64 精简 Windows 根目录，将 `WINDOWS_ROOT` 设为该目录并追加 `--windows-root "$WINDOWS_ROOT"`。这一档从同一个会话入口启动原版 `winver.exe`，并检查窗口协议报告的「About Windows」标题。用 PocketNT 的 `scripts/make_rootfs.py --small --lang en-US` 可以从自备介质生成该根目录。两档测试在构建机运行，真机验收另外检查签名安装、文件选择器导入和触控上屏。
 
 ### 桌面与图形真机回归
 
@@ -112,7 +126,7 @@ SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入�
 
 ```bash
 scripts/build-zink.sh
-HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000041
+SIGNING_PROFILE="${SIGNING_PROFILE:?}" ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh "${VERSION_CODE:?}"
 ```
 
 构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。
@@ -129,19 +143,18 @@ HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000041
 
 用 `opengl-present` 测量 `SwapBuffers`。先预热 20 帧，再测量 120 帧的调用耗时，最后放大窗口并在新尺寸下核对 OpenGL 读回和 GDI 窗口像素。Release 1000035 在 SLG-W10 上验证了两种架构的窗口放大和呈现。用同一签名包、同一个 x64 测试程序和 1040×609 客户区对比应用目录中的 DLL，提交 `ab57269` 的 DLL 约为 10.4–11.3 ms/帧，1000035 的 DLL 约为 6.7–7.0 ms/帧。该数据记录调用耗时，平板屏幕的实际帧率另行测量。
 
-在 Linux 上复测该示例时，给 Zig 提供 Windows 示例所用的大小写兼容头。以下命令可同时生成两个架构的程序，并将各自的桥接 DLL 放在同一目录。
+在 Linux 上复测该示例时，将 `IMGUI_SOURCE` 设为要使用的 Dear ImGui 源码目录。已有对应提交的检出时可跳过 `git clone`。以下命令为 Zig 提供 Windows 示例所用的大小写兼容头，生成两个架构的程序，并将各自的桥接 DLL 放在同一目录。
 
 ```bash
-imgui=.temp/ref/imgui-1.91.9b
-git clone --depth 1 --branch v1.91.9b https://github.com/ocornut/imgui.git "$imgui"
-test "$(git -C "$imgui" rev-parse HEAD)" = f5befd2d29e66809cd1110a152e375a7f1981f06
+git clone --depth 1 --branch v1.91.9b https://github.com/ocornut/imgui.git "${IMGUI_SOURCE:?}"
+test "$(git -C "$IMGUI_SOURCE" rev-parse HEAD)" = f5befd2d29e66809cd1110a152e375a7f1981f06
 mkdir -p out/imgui/include/GL out/imgui/aarch64 out/imgui/x86_64
 printf '#include <GL/gl.h>\n' > out/imgui/include/GL/GL.h
 for cpu in aarch64 x86_64; do
   zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 \
-    -I out/imgui/include -I "$imgui" -I "$imgui/backends" \
-    "$imgui/examples/example_win32_opengl3/main.cpp" "$imgui"/imgui*.cpp \
-    "$imgui/backends/imgui_impl_win32.cpp" "$imgui/backends/imgui_impl_opengl3.cpp" \
+    -I out/imgui/include -I "$IMGUI_SOURCE" -I "$IMGUI_SOURCE/backends" \
+    "$IMGUI_SOURCE/examples/example_win32_opengl3/main.cpp" "$IMGUI_SOURCE"/imgui*.cpp \
+    "$IMGUI_SOURCE/backends/imgui_impl_win32.cpp" "$IMGUI_SOURCE/backends/imgui_impl_opengl3.cpp" \
     -o "out/imgui/$cpu/imgui.exe" -lopengl32 -lgdi32 -ldwmapi -limm32
 done
 cp out/guest/wgl/opengl32.dll out/imgui/aarch64/

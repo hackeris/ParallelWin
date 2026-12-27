@@ -4,13 +4,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 project=$PWD
 version_code=${1:-}
-signing_profile=${HONDOWS_SIGNING_PROFILE:-../wineohos/.ohos/build-profile.debug.json5}
-if [[ ! "$version_code" =~ ^[1-9][0-9]*$ || ! -f "$signing_profile" ]]; then
+signing_profile=${SIGNING_PROFILE:-}
+if [[ ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
     echo '用法：scripts/build-winehua-test.sh <设备上 WineHua 的 versionCode>' >&2
-    echo '可用 HONDOWS_SIGNING_PROFILE 指定本地调试签名配置。' >&2
+    exit 2
+fi
+if [[ ! -f "$signing_profile" ]]; then
+    echo '请通过 SIGNING_PROFILE 指定可读取的 WineHua 调试签名配置。' >&2
     exit 2
 fi
 source scripts/environment.sh
+signing_tool=${HAP_SIGN_TOOL:-$OHOS_NATIVE_SDK/../toolchains/lib/hap-sign-tool.jar}
+if [[ ! -f "$signing_tool" ]]; then
+    echo '请通过 HAP_SIGN_TOOL 指定 hap-sign-tool.jar。' >&2
+    exit 2
+fi
 scripts/build-native.sh
 scripts/build-shell.sh
 
@@ -29,9 +37,9 @@ cp out/native/{libhondows,libhondows_child,libhondows_renderer}.so "$stage/entry
 cp out/guest/{pntshell.exe,pntd3d.dll,pntd3d64.dll} "$stage/entry/src/main/resources/rawfile/"
 cp out/guest/wgl/opengl32.dll "$stage/entry/src/main/resources/rawfile/opengl-arm64.dll"
 cp out/guest/wgl64/opengl32.dll "$stage/entry/src/main/resources/rawfile/opengl-x64.dll"
-if [[ -n ${HONDOWS_ZINK_LIBS:-} ]]; then
-    cp "$HONDOWS_ZINK_LIBS"/{libEGL_hondows.so,libgallium-25.0.1.so,libc++_shared.so} "$stage/entry/libs/arm64-v8a/"
-    cp -R "$HONDOWS_ZINK_LIBS/licenses" "$stage/entry/src/main/resources/rawfile/zink-licenses"
+if [[ -n ${ZINK_LIBS:-} ]]; then
+    cp "$ZINK_LIBS"/{libEGL_hondows.so,libgallium-25.0.1.so,libc++_shared.so} "$stage/entry/libs/arm64-v8a/"
+    cp -R "$ZINK_LIBS/licenses" "$stage/entry/src/main/resources/rawfile/zink-licenses"
 fi
 
 python3 - "$stage" "$signing_profile" "$version_code" <<'PY'
@@ -79,7 +87,7 @@ PY
 )
 hap="$stage/entry/build/default/outputs/default/entry-default-signed.hap"
 python3 "$project/scripts/verify-build.py" "$hap"
-java -jar "$HONDOWS_NDK/../toolchains/lib/hap-sign-tool.jar" verify-app -inFile "$hap" \
+java -jar "$signing_tool" verify-app -inFile "$hap" \
     -outCertChain "$stage/cert-chain.cer" -outProfile "$stage/provision.p7b"
 python3 - "$hap" "$version_code" <<'PY'
 import json

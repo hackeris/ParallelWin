@@ -8,7 +8,7 @@ import sys
 import zipfile
 
 project = Path(__file__).resolve().parent.parent
-readelf = Path(os.environ["HONDOWS_NDK"]) / "llvm/bin/llvm-readelf"
+readelf = Path(os.environ["OHOS_NATIVE_SDK"]) / "llvm/bin/llvm-readelf"
 
 
 def verify_arm64(data, kind, name):
@@ -21,7 +21,7 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         path = f"libs/arm64-v8a/{library}"
         verify_arm64(hap.read(path), 3, path)
     zink_libraries = ("libEGL_hondows.so", "libgallium-25.0.1.so", "libc++_shared.so")
-    if os.environ.get("HONDOWS_ZINK_LIBS") or f"libs/arm64-v8a/{zink_libraries[0]}" in hap.namelist():
+    if os.environ.get("ZINK_LIBS") or f"libs/arm64-v8a/{zink_libraries[0]}" in hap.namelist():
         for library in zink_libraries:
             path = f"libs/arm64-v8a/{library}"
             verify_arm64(hap.read(path), 3, path)

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 source scripts/environment.sh
 
 project=$PWD
-work=$project/.temp/ref/mesa-ohos-build
+work=$project/out/zink-build
 prefix=$work/prefix
 cross=$work/arm64-ohos.ini
 output=$project/out/zink
@@ -13,8 +13,23 @@ exec 9>"$work/build.lock"
 flock 9
 
 prepare_source() {
-    local name=$1 url=$2 revision=$3 patch_file=${4:-}
-    local source=$work/$name cache=$project/.temp/ref/zink-$name.git stamp
+    local name=$1 url=$2 revision=$3 source_option=$4 patch_file=${5:-}
+    local source=$work/$name reference=${!source_option:-} stamp
+    if [[ -n "$reference" ]]; then
+        if ! git -C "$reference" cat-file -e "$revision^{commit}" 2>/dev/null; then
+            printf '%s 指定的 Git 仓库中找不到提交 %s：%s\n' "$source_option" "$revision" "$reference" >&2
+            exit 2
+        fi
+    else
+        reference=$project/.temp/ref/zink-$name.git
+        if [[ ! -d "$reference" ]]; then
+            git init -q --bare "$reference"
+        fi
+        if ! git -C "$reference" cat-file -e "$revision^{commit}" 2>/dev/null; then
+            git -C "$reference" fetch --depth 1 "$url" "$revision"
+        fi
+    fi
+
     stamp="$revision"
     if [[ -n "$patch_file" ]]; then
         stamp+=" $(sha256sum "$patch_file")"
@@ -23,15 +38,8 @@ prepare_source() {
         return
     fi
 
-    if [[ ! -d "$cache" ]]; then
-        git init -q --bare "$cache"
-    fi
-    if ! git --git-dir="$cache" cat-file -e "$revision^{commit}" 2>/dev/null; then
-        git --git-dir="$cache" fetch --depth 1 "$url" "$revision"
-    fi
-
     mkdir -p "$source"
-    git --git-dir="$cache" archive "$revision" | tar -x -C "$source"
+    git -C "$reference" archive "$revision" | tar -x -C "$source"
     if [[ -n "$patch_file" ]]; then
         patch -s -d "$source" -p1 --batch --forward --fuzz=0 < "$patch_file"
     fi
@@ -39,16 +47,16 @@ prepare_source() {
 }
 
 prepare_source libdrm https://gitee.com/openharmony/third_party_libdrm.git \
-    bdd6856d4a488121c120237c2b7c33b17f6a1df1
+    bdd6856d4a488121c120237c2b7c33b17f6a1df1 LIBDRM_SOURCE
 prepare_source mesa https://github.com/winehua/mesa-ohos.git \
-    e975a707302d57423d5a1ccc3ab3dad473a4dc46 graphics/mesa-ohos.patch
+    e975a707302d57423d5a1ccc3ab3dad473a4dc46 MESA_SOURCE graphics/mesa-ohos.patch
 
 cat > "$cross" <<EOF
 [binaries]
-c = ['$HONDOWS_NDK/llvm/bin/clang', '--target=aarch64-linux-ohos', '--sysroot=$HONDOWS_NDK/sysroot']
-cpp = ['$HONDOWS_NDK/llvm/bin/clang++', '--target=aarch64-linux-ohos', '--sysroot=$HONDOWS_NDK/sysroot']
-ar = '$HONDOWS_NDK/llvm/bin/llvm-ar'
-strip = '$HONDOWS_NDK/llvm/bin/llvm-strip'
+c = ['$OHOS_NATIVE_SDK/llvm/bin/clang', '--target=aarch64-linux-ohos', '--sysroot=$OHOS_NATIVE_SDK/sysroot']
+cpp = ['$OHOS_NATIVE_SDK/llvm/bin/clang++', '--target=aarch64-linux-ohos', '--sysroot=$OHOS_NATIVE_SDK/sysroot']
+ar = '$OHOS_NATIVE_SDK/llvm/bin/llvm-ar'
+strip = '$OHOS_NATIVE_SDK/llvm/bin/llvm-strip'
 pkg-config = 'pkg-config'
 
 [properties]
@@ -71,16 +79,16 @@ meson setup --reconfigure "$work/mesa-out" "$work/mesa" --cross-file "$cross" --
     -Dgbm=disabled -Dglvnd=disabled -Dshared-glapi=enabled -Dshader-cache=disabled -Dllvm=disabled -Ddraw-use-llvm=false \
     -Dzstd=disabled -Dzlib=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dvideo-codecs=[] -Dlibunwind=disabled \
     -Dvalgrind=disabled -Dbuild-tests=false -Dxlib-lease=disabled -Dc_link_args=-lhilog_ndk.z -Dcpp_link_args=-lhilog_ndk.z
-ninja -C "$work/mesa-out" -j "${HONDOWS_ZINK_JOBS:-12}"
+ninja -C "$work/mesa-out" -j "${ZINK_JOBS:-12}"
 
 install -m 755 "$work/mesa-out/src/egl/libEGL_hondows.so" \
     "$work/mesa-out/src/gallium/targets/dri/libgallium-25.0.1.so" \
-    "$HONDOWS_NDK/llvm/lib/aarch64-linux-ohos/libc++_shared.so" "$output/"
-"$HONDOWS_NDK/llvm/bin/llvm-strip" --strip-unneeded "$output"/{libEGL_hondows.so,libgallium-25.0.1.so}
+    "$OHOS_NATIVE_SDK/llvm/lib/aarch64-linux-ohos/libc++_shared.so" "$output/"
+"$OHOS_NATIVE_SDK/llvm/bin/llvm-strip" --strip-unneeded "$output"/{libEGL_hondows.so,libgallium-25.0.1.so}
 
 mkdir -p "$output/licenses/mesa"
 cp -R "$work/mesa/licenses/." "$output/licenses/mesa/"
 install -m 644 "$work/mesa/docs/license.rst" "$output/licenses/Mesa.rst"
 install -m 644 "$work/libdrm/LICENSE" "$output/licenses/libdrm.txt"
-install -m 644 "$HONDOWS_NDK/llvm/NOTICE" "$output/licenses/LLVM.txt"
+install -m 644 "$OHOS_NATIVE_SDK/llvm/NOTICE" "$output/licenses/LLVM.txt"
 printf '%s\n' "$output"
