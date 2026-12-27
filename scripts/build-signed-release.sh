@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Assemble a Release HAP with a local WineHua debug signing profile.
+# Assemble a Release HAP with developer-provided signing material.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 project=$PWD
 version_code=${1:-}
 signing_profile=${SIGNING_PROFILE:-}
 if [[ ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
-    echo '用法：scripts/build-winehua-test.sh <设备上 WineHua 的 versionCode>' >&2
+    echo '用法：scripts/build-signed-release.sh <versionCode>' >&2
     exit 2
 fi
 if [[ ! -f "$signing_profile" ]]; then
-    echo '请通过 SIGNING_PROFILE 指定可读取的 WineHua 调试签名配置。' >&2
+    echo '请通过 SIGNING_PROFILE 指定可读取的签名配置文件。' >&2
     exit 2
 fi
 source scripts/environment.sh
@@ -25,7 +25,7 @@ scripts/build-shell.sh
 # The staged build profile contains signing credentials. Keep the project private.
 umask 077
 mkdir -p .temp out/hap
-stage=$(mktemp -d "$project/.temp/winehua-test.XXXXXXXX")
+stage=$(mktemp -d "$project/.temp/signed-release.XXXXXXXX")
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$stage"' EXIT
 cp -R AppScope hvigor "$stage/"
 cp build-profile.json5 hvigorfile.ts oh-package.json5 "$stage/"
@@ -63,12 +63,14 @@ def save(path, data):
 
 app = stage / "AppScope/app.json5"
 data = load(app)
-data["app"].update(bundleName="app.hackeris.winehua", versionCode=code, versionName="0.1.0-hondows-test")
+data["app"]["versionCode"] = code
 save(app, data)
 
 build_profile = stage / "build-profile.json5"
 data = load(build_profile)
-config = load(profile)["app"]["signingConfigs"][0]
+config = load(profile)
+if "app" in config:
+    config = next(item for item in config["app"]["signingConfigs"] if item["name"] == "default")
 for key in ("storeFile", "certpath", "profile"):
     path = Path(config["material"][key]).expanduser()
     if not path.is_absolute():
@@ -89,17 +91,21 @@ hap="$stage/entry/build/default/outputs/default/entry-default-signed.hap"
 python3 "$project/scripts/verify-build.py" "$hap"
 java -jar "$signing_tool" verify-app -inFile "$hap" \
     -outCertChain "$stage/cert-chain.cer" -outProfile "$stage/provision.p7b"
-python3 - "$hap" "$version_code" <<'PY'
+python3 - "$hap" "$stage/AppScope/app.json5" <<'PY'
 import json
 import sys
 import zipfile
 
 with zipfile.ZipFile(sys.argv[1]) as hap:
-    app = json.loads(hap.read("module.json"))["app"]
-if app["bundleName"] != "app.hackeris.winehua" or app["versionCode"] != int(sys.argv[2]) or app["debug"]:
+    module = json.loads(hap.read("module.json"))
+with open(sys.argv[2], encoding="utf-8") as manifest:
+    expected = json.load(manifest)["app"]
+app = module["app"]
+if (app["bundleName"] != expected["bundleName"] or app["versionCode"] != expected["versionCode"] or
+        app["debug"] or app["buildMode"] != "release"):
     raise SystemExit("Unexpected package identity or build mode")
-print("WineHua bundle, version and Release mode verified")
+print("Bundle, version and Release mode verified")
 PY
-artifact="$project/out/hap/Hondows-winehua-release-signed.hap"
+artifact="$project/out/hap/ParallelWin-release-signed.hap"
 install -m 0644 "$hap" "$artifact"
 printf '%s\n' "$artifact"

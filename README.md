@@ -1,6 +1,6 @@
 # Hondows
 
-Hondows 将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT 内核移植到 HarmonyOS。PocketNT 在应用沙箱内提供 NT 系统调用和 Win32 窗口服务，原生执行 ARM64 程序，并可使用 Windows 11 ARM64 镜像中的 Prism 运行 x64 程序。HAP 面向支持 Native Child Process 的 ARM64 鸿蒙平板和 2-in-1 设备，目标 SDK 为 HarmonyOS 6.0.2（API 22）。
+平行窗将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT 内核移植到 HarmonyOS。PocketNT 在应用沙箱内提供 NT 系统调用和 Win32 窗口服务，原生执行 ARM64 程序，并可使用 Windows 11 ARM64 镜像中的 Prism 运行 x64 程序。HAP 面向支持 Native Child Process 的 ARM64 鸿蒙平板和 2-in-1 设备，目标 SDK 为 HarmonyOS 6.0.2（API 22）。
 
 当前交付包括 ARM64 的 `pocketnt`、`pntsetup` 和 HarmonyOS HAP。在 SLG-W10 平板（API 26，4 KiB 页）上，签名 Release HAP 已从系统文件选择器导入 Windows 11 26H2 build 26300.10251 的精简 WIM 和英文 ARM64 安装 ESD，验证了换镜像失败后的原环境，以及 PocketNT 桌面、任务栏、原版 `winver.exe` 和字符映射表 `charmap.exe`。
 
@@ -37,15 +37,15 @@ SDK 和工具路径由开发者提供。若 `hvigorw` 已在 `PATH` 中，构建
 
 PocketNT 原生组件固定使用 CMake Release，鸿蒙 SDK 生成的编译参数包含 `-O2 -DNDEBUG`。Windows 侧的桌面组件、Direct3D 和 OpenGL DLL 由 Zig 使用 `-O2 -s` 构建。HAP 编译模式和签名类型均独立于这两组优化参数。
 
-## 使用 WineHua 调试签名构建 Release HAP
+## 使用调试签名构建 Release HAP
 
-先将 `SIGNING_PROFILE` 设为 WineHua 的调试签名配置文件，将 `VERSION_CODE` 设为至少与测试设备上已安装的包相同的版本号。若单独安装了签名工具，用 `HAP_SIGN_TOOL` 指定 `hap-sign-tool.jar`。
+将 `SIGNING_PROFILE` 设为本地签名配置文件。文件可以是单条 HarmonyOS 签名配置，也可以是 DevEco `build-profile.json5` 中含 `default` 签名配置的完整文件。证书、Profile 和密钥库路径可使用绝对路径，也可相对于签名配置文件填写。Profile 应覆盖 `app.hackeris.parallelwin` 和测试设备。覆盖安装时，`VERSION_CODE` 须大于或等于设备上已安装的版本号。单独安装签名工具时，用 `HAP_SIGN_TOOL` 指定 `hap-sign-tool.jar`。
 
 ```bash
-SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-winehua-test.sh "${VERSION_CODE:?}"
+SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSION_CODE:?}"
 ```
 
-生成的 `out/hap/Hondows-winehua-release-signed.hap` 使用 `app.hackeris.winehua` 作为包名。临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+产物为 `out/hap/ParallelWin-release-signed.hap`。安装后在系统桌面显示为「平行窗」。签名配置和密钥由开发者保管，构建使用私有暂存目录。
 
 签名 Profile 的 ACL 已获准使用 `ohos.permission.READ_PASTEBOARD` 时，构建可设置 `CLIPBOARD_READ_PERMISSION=1`，随包声明该权限。第一次在前台 Windows 会话中按 Ctrl+V 读取鸿蒙复制的新文本时，应用调用系统授权弹窗。平板用户选择「始终允许」后，后续可直接在 Windows 里粘贴。 [鸿蒙受限权限](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/restricted-permissions/)
 
@@ -53,16 +53,18 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-winehua-test.sh "${VERSION_
 
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
 
-1. 在主界面选择 ISO、WIM 或 ESD。需指定版本时，在「更多设置」中打开「安装选项」。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。成功更换后旧目录仍占用应用空间，界面暂未提供恢复和清理。要查看版本索引，将 `WINDOWS_IMAGE` 设为安装介质路径，在 ARM64 Linux 上运行 `out/native/pntsetup list "$WINDOWS_IMAGE"`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
+1. 在主界面选择 ISO、WIM 或 ESD。需指定版本时，在「更多设置」中打开「安装选项」。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。验证新系统后，可以从「更多设置」清理旧 Windows 的系统文件。旧 C 盘的个人文件和应用目录仍保留在应用存储中。要查看版本索引，将 `WINDOWS_IMAGE` 设为安装介质路径，在 ARM64 Linux 上运行 `out/native/pntsetup list "$WINDOWS_IMAGE"`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
 2. 镜像提取完成后点击「打开 Windows」。PocketNT 桌面默认全屏，客体分辨率跟随鸿蒙显示区域。点顶部的圆形箭头可展开或收起桌面工具，拖动箭头可调整位置。工具栏提供应用、文件和结束会话。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。平板上的 Windows 可编辑文本控件获得焦点时会唤起鸿蒙输入法，选词后文字直接进入控件。未识别的自绘控件可长按圆形箭头打开手动输入。程序入口接受系统程序名、绝对路径和一个可选参数。
 3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
-4. 在主界面的「管理文件」和桌面工具的「文件」中都可管理共享文件。Hondows 将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
+4. 在主界面的「管理文件」和桌面工具的「文件」中都可管理共享文件。平行窗将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用应用内的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
 5. 在启动 Windows 前，可在主界面开启「图形加速」。含 Zink 的测试包还提供「桌面工具」→「应用」→「导入应用」→「导入并启用 OpenGL 加速」。可选择 EXE 和所需资源，Hondows 按实际运行的 ARM64 或 x64 架构加载随包驱动。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
 6. 默认同步纯文本，可在「更多设置」→「剪贴板同步设置」关闭。Windows 内复制后会自动写入鸿蒙剪贴板。鸿蒙端读取获授权时，在鸿蒙复制后可直接在 Windows 里按 Ctrl+V 或使用右键粘贴。包声明且签名 Profile 获准使用剪贴板权限时，首次按 Ctrl+V 可直接向鸿蒙申请授权。普通调试包仍可使用 Windows 会话内的剪贴板，也可通过鸿蒙输入法手动输入或粘贴文本。
 
 镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/27de6a177896b6d1b7e329af06eb0458803213cc/docs/architecture.md)
 
 测试简体中文桌面时，使用 Windows 11 **ARM64 简体中文**安装镜像。在构建机用 `pntsetup list` 核对所选版本的语言是 `zh-CN`。导入器按镜像的默认语言提取对应的 MUI 资源和字体。导入后分别检查「开始」菜单、资源管理器和 `winver.exe` 的显示语言。更换镜像前，将当前 C 盘需要保留的文件复制到 D 盘或 E 盘。 [微软 Windows 11 Arm64 镜像](https://www.microsoft.com/zh-cn/software-download/windows11arm64)
+
+签名 Release 1000060 在 SLG-W10 上全新安装。使用应用的文件选择器导入从微软安装介质提取的 Windows 11 25H2（ARM64 专业版，26200.6584，`zh-CN`）WIM。全屏桌面、开始菜单、资源管理器和 `winver.exe` 显示简体中文。用原版记事本打开 C 盘文件，输入中文并保存后，从鸿蒙读取并核对了 UTF-8 内容。
 
 ## 发布验收
 
@@ -143,7 +145,7 @@ SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入�
 
 ```bash
 scripts/build-zink.sh
-SIGNING_PROFILE="${SIGNING_PROFILE:?}" ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh "${VERSION_CODE:?}"
+SIGNING_PROFILE="${SIGNING_PROFILE:?}" ZINK_LIBS="$PWD/out/zink" scripts/build-signed-release.sh "${VERSION_CODE:?}"
 ```
 
 构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。

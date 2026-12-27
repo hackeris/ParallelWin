@@ -58,6 +58,7 @@ struct Index {
   @State private hardwareGraphics: boolean = false;
   @State private openGLAvailable: boolean = false;
   @State private files: string[] = [];
+  @State private oldSystems: string[] = [];
   @State private selection: string = '';
   @State private shareUri: string = '';
   @State private publicDownload: boolean = false;
@@ -109,6 +110,7 @@ struct Index {
       }
       this.importRoot = nt.root(this.home);
       this.ready = this.hasWindows();
+      this.refreshOldSystems();
       this.hardwareGraphics = this.graphicsEnabled();
       this.zinkAvailable = this.context().resourceManager.getRawFileContent('zink-licenses/Mesa.rst')
         .then(() => true).catch(() => false);
@@ -204,6 +206,7 @@ struct Index {
       }
     } else if (state === 0 && previous === 3) {
       this.ready = this.hasWindows();
+      this.refreshOldSystems();
       if (this.ready && nt.root(this.home) !== this.importRoot) {
         this.status = 'Windows 镜像已启用';
         this.showImagePicker = false;
@@ -715,6 +718,59 @@ struct Index {
     await this.loadLog();
   }
 
+  private refreshOldSystems(): void {
+    try {
+      const active = nt.root(this.home);
+      this.oldSystems = fs.listFileSync(this.home).filter((name: string) => {
+        const path = this.home + '/' + name;
+        return /^rootfs(-[0-9A-Za-z]{6})?$/.test(name) && path !== active &&
+          fs.lstatSync(path).isDirectory() &&
+          (this.exists(path + '/Windows/System32/ntdll.dll') || this.exists(path + '/.retired-system'));
+      });
+    } catch (error) {
+      this.oldSystems = [];
+    }
+  }
+
+  private oldSystemLabel(name: string): string {
+    const path = this.home + '/' + name;
+    try {
+      const modified = new Date(fs.lstatSync(path).mtime * 1000);
+      const date = modified.getMonth() + 1 + '月' + modified.getDate() + '日';
+      return '清理旧 Windows（' + date + '）';
+    } catch (error) {
+      return '清理旧 Windows';
+    }
+  }
+
+  private async cleanOldSystem(name: string): Promise<void> {
+    if (this.busy || this.mode !== 0 || !this.oldSystems.includes(name)) return;
+    const path = this.home + '/' + name;
+    this.busy = true;
+    try {
+      const selected = await this.getUIContext().getPromptAction().showDialog({
+        title: '清理旧 Windows 系统',
+        message: '删除旧环境中的 Windows 系统目录，保留其个人文件和应用目录。',
+        buttons: [{ text: '取消', color: '#455E74' }, { text: '清理', color: '#B13033' }]
+      });
+      if (selected.index !== 1 || this.mode !== 0 || nt.root(this.home) === path ||
+        !this.oldSystems.includes(name) || !fs.lstatSync(path).isDirectory()) return;
+      const retired = path + '/.retired-system';
+      if (!this.exists(retired)) {
+        if (!fs.lstatSync(path + '/Windows').isDirectory()) return;
+        await fs.rename(path + '/Windows', retired);
+      }
+      if (!fs.lstatSync(retired).isDirectory()) return;
+      await fs.rmdir(retired);
+      this.status = '旧 Windows 系统文件已清理';
+    } catch (error) {
+      this.status = '无法清理旧 Windows 系统文件';
+    } finally {
+      this.refreshOldSystems();
+      this.busy = false;
+    }
+  }
+
   private async loadLog(): Promise<void> {
     const path = this.home + (this.lastLog || (this.exists(this.home + '/session.log') ? '/session.log' : '/install.log'));
     try {
@@ -751,6 +807,10 @@ struct Index {
       MenuItem({ content: this.details ? '关闭诊断日志' : '查看诊断日志' }).onClick(() => void this.readLog());
       if (this.mode === 0) {
         MenuItem({ content: '检测图形' }).onClick(() => void this.detectGraphics());
+        ForEach(this.oldSystems, (name: string) => {
+          MenuItem({ content: this.oldSystemLabel(name) }).id('retire-' + name)
+            .onClick(() => void this.cleanOldSystem(name));
+        }, (name: string) => name);
       }
     }
   }
@@ -759,7 +819,7 @@ struct Index {
   private FilesPanel() {
     Column({ space: 8 }) {
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, justifyContent: FlexAlign.SpaceBetween }) {
-        Text(this.publicDownload ? 'D: 鸿蒙应用下载目录' : 'D: Hondows 交换目录')
+        Text(this.publicDownload ? 'D: 鸿蒙应用下载目录' : 'D: 平行窗交换目录')
           .fontColor(this.fullscreen ? '#D8F2EC' : $r('app.color.workspace_ink')).margin({ right: 8 });
         Button('导入文件').enabled(!this.busy).onClick(() => void this.transfer(false));
         Button('刷新文件').enabled(!this.busy).onClick(() => void this.refreshFiles());
@@ -1011,10 +1071,12 @@ struct Index {
       Column({ space: 20 }) {
         Row({ space: 12 }) {
           Image($r('app.media.icon')).width(40).height(40).accessibilityLevel('no');
-          Text('Hondows').fontSize(24).fontWeight(FontWeight.Bold).fontColor($r('app.color.workspace_ink')).layoutWeight(1);
+          Text($r('app.string.app_name')).fontSize(24).fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.workspace_ink')).layoutWeight(1);
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(20).fontColor([$r('app.color.workspace_ink')]);
           }.width(40).height(40).backgroundColor($r('app.color.workspace_surface'))
+            .enabled(!this.busy)
             .accessibilityText('更多设置').accessibilityDescription('更多设置').bindMenu(this.WorkspaceMenu);
         }.width('100%');
         this.WorkspaceCard();
