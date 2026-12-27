@@ -66,11 +66,15 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 
 签名 Release 1000060 在 SLG-W10 上全新安装。使用应用的文件选择器导入从微软安装介质提取的 Windows 11 25H2（ARM64 专业版，26200.6584，`zh-CN`）WIM。全屏桌面、开始菜单、资源管理器和 `winver.exe` 显示简体中文。用原版记事本打开 C 盘文件，输入中文并保存后，从鸿蒙读取并核对了 UTF-8 内容。
 
+签名 Release 1000062 在同一台 SLG-W10 的简体中文 25H2 环境验证了 x64 Notepad++ 8.9.9。应用和文档均从 E 盘启动和读取，鸿蒙输入法在编辑区激活时自动显示，拼音选词后用 Ctrl+S 保存，再从鸿蒙读回 UTF-8 内容。原版记事本也通过了 D 盘文件的读取、编辑和保存，并在鸿蒙应用的 Download 目录读回核对。
+
 ## 发布验收
 
 首版以可本地使用的 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录应用架构、版本和已验证的操作。32 位 x86、音频和网络另行验收。
 
 当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源。SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节。桌面沿用 PocketNT 的服务配置，大部分服务按需启动，部分服务共用 `svchost.exe`。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
+
+排查桌面响应时，在同一私有目录写入内容为 `1` 的 `trace.latency`，重新打开 Windows。`session.log` 会带单调时钟时间戳，并记录超过 150 ms 的 NT 调用和按 5 秒汇总的调用频次。正常复测前将该文件改为 `0`。在同一镜像比较回收站时，分别记录新会话第一次双击和 Explorer 已运行时再次双击到窗口第一次显示的时间。SLG-W10 的简体中文 25H2 实测定位到 Explorer 的窗口创建和同步消息处理。在分别开启和关闭 DLL 映像缓存的对照中，窗口都在约 6 秒出现。
 
 在主界面的「更多设置」中可查看诊断日志。Windows 会话停止时，「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
@@ -163,6 +167,8 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" ZINK_LIBS="$PWD/out/zink" scripts/build-s
 用 `opengl-framebuffer` 验证离屏绘制。测试检查深度和模板对片元的拒绝、只绘制一个颜色样本后合成到纹理的像素，以及离屏帧缓冲仍处于绑定状态时的窗口像素。签名 Release 1000049 在 SLG-W10 上通过了 ARM64 和 x64 的 4× MSAA 测试。一个样本为绿色、其余为红色时，合成像素为 RGBA `(191, 64, 0, 255)`。
 
 用 `opengl-present` 测量 `SwapBuffers`。先预热 20 帧，再测量 120 帧的调用耗时，最后放大窗口并在新尺寸下核对 OpenGL 读回和 GDI 窗口像素。Release 1000035 在 SLG-W10 上验证了两种架构的窗口放大和呈现。用同一签名包、同一个 x64 测试程序和 1040×609 客户区对比应用目录中的 DLL，提交 `ab57269` 的 DLL 约为 10.4–11.3 ms/帧，1000035 的 DLL 约为 6.7–7.0 ms/帧。该数据记录调用耗时，平板屏幕的实际帧率另行测量。
+
+签名 Release 1000062 在简体中文 25H2 环境通过了 x64 Direct3D 11 硬件交换链上屏测试、x64 OpenGL 4× MSAA 解析与读回，以及 ARM64 OpenGL 的缩放与重新呈现。ARM64 的 1024×558 客户区在 120 帧样本中平均每次 `SwapBuffers` 耗时 5.7 ms。
 
 Release 1000049 上，ARM64 和 x64 的 `opengl-present` 将客户区从 1024×558 放大到 1120×618，两种架构的 OpenGL 读回与 GDI 窗口像素均通过。x64 Dear ImGui 示例也显示了文字和控件。关闭硬件加速重新启动会话后，系统 OpenGL 1.1 的绘制和读回通过。
 

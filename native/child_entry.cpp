@@ -48,9 +48,9 @@ bool directory(const std::string& path)
            lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && access(path.c_str(), R_OK | X_OK) == 0;
 }
 
-bool trace_enabled(const std::string& home)
+bool trace_enabled(const std::string& home, const char* name)
 {
-    const int fd = open((home + "/trace.verbose").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const int fd = open((home + '/' + name).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return false;
     char value = 0;
     const auto bytes = read(fd, &value, sizeof(value));
@@ -80,7 +80,12 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
     setenv("POCKETNT_LOG_LIMIT", "2000000", 1);
     if (!zone.empty()) setenv("TZ", zone.c_str(), 1);
     if (!dpi.empty()) setenv("POCKETNT_DPI", dpi.c_str(), 1);
-    const bool trace = trace_enabled(home);
+    const bool trace = trace_enabled(home, "trace.verbose");
+    if (trace_enabled(home, "trace.latency")) {
+        setenv("POCKETNT_LOGTIME", "1", 1);
+        setenv("POCKETNT_SLOW", "150", 1);
+        setenv("POCKETNT_COUNT", "5", 1);
+    }
     std::vector<std::string> command = {"pocketnt", "--root", windows_root(home), "--log", log,
                                         trace ? "-vv" : "-v", "--session", socket};
     command.insert(command.end(), {"--drive", "D=" + (directory(download) ? download : home + "/exchange") + "=Hondows"});
