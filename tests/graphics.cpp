@@ -282,9 +282,13 @@ bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height, bool textu
         !attrib || !enable_attrib || !delete_buffers || !delete_vao || !delete_shader || !delete_program) return false;
 
     const char* version = hardware ? "#version 150 core\n" : "#version 330 core\n";
-    const GLchar* vertex = "in vec2 point; void main() { gl_Position = vec4(point, 0.0, 1.0); }";
+    const GLchar* vertex = textured ?
+        "in vec2 point; in vec4 texcoord; out vec4 coords;"
+        "void main() { gl_Position = vec4(point, 0.0, 1.0); coords = texcoord; }" :
+        "in vec2 point; void main() { gl_Position = vec4(point, 0.0, 1.0); }";
     const GLchar* fragment = textured ?
-        "uniform sampler2D source; out vec4 color; void main() { color = texture(source, vec2(0.25, 0.75)); }" :
+        "uniform sampler2D source; in vec4 coords; out vec4 color;"
+        "void main() { color = textureProj(source, coords); }" :
         "out vec4 color; void main() { color = vec4(0.0, 1.0, 0.0, 1.0); }";
     const GLuint program = create_program();
     for (const auto stage : {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}) {
@@ -308,17 +312,26 @@ bool draw_core_triangle(bool hardware, GLsizei width, GLsizei height, bool textu
     bind_vao(vao);
     const GLint position = locate(program, "point");
     if (position < 0) return false;
-    constexpr GLfloat vertices[] = {-1, -1, 1, -1, -1, 1};
+    constexpr GLfloat vertices[][6] = {
+        {-1, -1, 0.375f, 1.125f, 0, 1.5f},
+        {1, -1, 0.375f, 1.125f, 0, 1.5f},
+        {-1, 1, 0.375f, 1.125f, 0, 1.5f},
+    };
     GLuint buffer = 0;
     gen_buffers(1, &buffer);
     bind_buffer(GL_ARRAY_BUFFER, buffer);
     buffer_data(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
-    attrib(position, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    attrib(position, 2, GL_FLOAT, GL_FALSE, sizeof(vertices[0]), nullptr);
     enable_attrib(position);
     glViewport(0, 0, width, height);
     glClearColor(1, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (textured) {
+        const GLint texcoord = locate(program, "texcoord");
+        if (texcoord < 0) return false;
+        attrib(texcoord, 4, GL_FLOAT, GL_FALSE, sizeof(vertices[0]),
+               reinterpret_cast<const void*>(2 * sizeof(GLfloat)));
+        enable_attrib(texcoord);
         const auto active_texture = gl_entry<PFNGLACTIVETEXTUREPROC>("glActiveTexture");
         const auto uniform_location = gl_entry<PFNGLGETUNIFORMLOCATIONPROC>("glGetUniformLocation");
         const auto uniform = gl_entry<PFNGLUNIFORM1IPROC>("glUniform1i");
@@ -635,6 +648,68 @@ bool draw_fixed_function(HDC dc, const RECT& bounds)
     return passed;
 }
 
+bool draw_fixed_function_texture(HDC dc, const RECT& bounds)
+{
+    using Pixel = std::array<GLubyte, 4>;
+    constexpr Pixel edge{20, 72, 192, 255}, center{32, 224, 76, 255};
+    Pixel texels[8][8];
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+            texels[y][x] = x >= 2 && x < 6 && y >= 2 && y < 6 ? center : edge;
+
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glDisable(GL_LIGHTING);
+    glDisable(GL_DITHER);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glClearColor(1, 0, 1, 1);
+
+    const GLint x = bounds.right / 2, y = bounds.bottom / 2;
+    const auto check = [](const char* mode, GLint px, GLint py, const Pixel& expected) {
+        Pixel actual{};
+        glReadPixels(px, py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+        const GLenum error = glGetError();
+        const bool passed = error == GL_NO_ERROR && actual == expected;
+        std::printf("OpenGL fixed-function texture %s: %s, RGBA %u %u %u %u, error %#x\n",
+                    mode, passed ? "passed" : "failed", actual[0], actual[1], actual[2], actual[3], error);
+        return passed;
+    };
+    constexpr GLfloat positions[][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    constexpr GLfloat texcoords[][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBegin(GL_QUADS);
+    for (const auto& position : positions) {
+        glTexCoord2f(0.5f, 0.5f);
+        glVertex2f(position[0], position[1]);
+    }
+    glEnd();
+    const bool immediate = check("immediate", x, y, center);
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glVertexPointer(2, GL_FLOAT, 0, positions);
+    glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
+    glDrawArrays(GL_QUADS, 0, 4);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    const bool array_center = check("array center", x, y, center);
+    const bool array_edge = check("array edge", bounds.right / 8, bounds.bottom / 8, edge);
+    const bool presented = SwapBuffers(dc) && GetPixel(dc, x, bounds.bottom - 1 - y) == RGB(center[0], center[1], center[2]);
+    std::printf("OpenGL fixed-function texture window: %s\n", presented ? "passed" : "failed");
+    glDeleteTextures(1, &texture);
+    return immediate && array_center && array_edge && presented;
+}
+
 enum class GlProbe { Legacy, Modern, Hardware, Textured, Present, Framebuffer, FixedFunction };
 
 int opengl(GlProbe kind)
@@ -702,7 +777,8 @@ int opengl(GlProbe kind)
         const bool framebuffer = kind == GlProbe::Framebuffer;
         std::printf("OpenGL %s backend: %s\n", framebuffer ? "framebuffer" : "fixed-function",
                     renderer ? renderer : "unknown");
-        const bool passed = zink && (framebuffer ? draw_framebuffer(dc, bounds) : draw_fixed_function(dc, bounds));
+        const bool passed = zink && (framebuffer ? draw_framebuffer(dc, bounds) :
+            (draw_fixed_function(dc, bounds) && draw_fixed_function_texture(dc, bounds)));
         wglMakeCurrent(nullptr, nullptr);
         wglDeleteContext(gl);
         ReleaseDC(window, dc);

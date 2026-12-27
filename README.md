@@ -285,6 +285,8 @@ Release 1000049 上，ARM64 和 x64 的 `opengl-present` 将客户区从 1024×5
 
 用 `opengl-fixed-function` 验证兼容上下文中的即时绘制、矩阵、光照和显示列表。签名 Release 1000057 在 SLG-W10 上通过了 ARM64 和 x64 的 OpenGL 读回及 Windows 窗口像素核对。两种架构的原版 GLFW 3.4 Gears 也通过 Zink 持续显示动画。将 `GLFW_SOURCE` 指向 GLFW 3.4 源码，并在 Windows 应用目录放入对应架构的桥接 DLL。 [GLFW 3.4 源码](https://github.com/glfw/glfw/tree/7b6aead9fb88b3623e3b3725ebb42670cbe4c579)
 
+签名 Release 1000106 修复了 Maleoon 920 上的 OpenGL 纹理错色。Zink 为 ARM 专有 Vulkan 驱动保留完整的固定管线纹理坐标，并让同一位置的普通顶点属性使用一个向量。SLG-W10 上的 ARM64 和 x64 回归核对了即时绘制、客户端数组和 Windows 窗口中的纹理像素。两种架构的 `opengl-textured` 也核对了着色器的投影采样、索引绘制和裁剪。
+
 ```bash
 test "$(git -C "${GLFW_SOURCE:?}" rev-parse HEAD)" = 7b6aead9fb88b3623e3b3725ebb42670cbe4c579
 glfw_sources=(context init input monitor platform vulkan window egl_context osmesa_context

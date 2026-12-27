@@ -147,3 +147,54 @@
 -		driCopy*;
 +		driCopy*;
 +		driShareLists;
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -5462,5 +5462,6 @@
+ /* for a given mode, generate variables */
+ static void
+-rework_io_vars(nir_shader *nir, nir_variable_mode mode, struct zink_shader *zs)
++rework_io_vars(nir_shader *nir, nir_variable_mode mode, struct zink_shader *zs,
++               bool arm_proprietary)
+ {
+    assert(mode == nir_var_shader_out || mode == nir_var_shader_in);
+@@ -5531,4 +5532,19 @@
+          inputs_read &= ~BITFIELD64_BIT(slot);
+       }
++      /* Maleoon can read the wrong components when a vertex attribute is
++       * split into several variables at the same Vulkan location. */
++      if (arm_proprietary) {
++         u_foreach_bit64(slot, inputs_read) {
++            struct rework_io_state ris = scan_io_var_slot(nir, mode, slot, false);
++            if (ris.bit_size != 32 || ris.array_size ||
++                (!ris.ignored_component_mask && (ris.component_mask & 1)))
++               continue;
++
++            unsigned used = ris.component_mask | ris.ignored_component_mask;
++            ris.component_mask = BITFIELD_MASK(util_last_bit(used));
++            create_io_var(nir, &ris);
++            inputs_read &= ~BITFIELD64_BIT(slot);
++         }
++      }
+       /* the rest of the inputs can be generated normally */
+       loop_io_var_mask(nir, mode, false, false, inputs_read);
+@@ -5597,4 +5613,10 @@
+          break;
+       default:
++         /* Match the full vec4 used by the compatibility vertex shader.
++          * A fragment shader may read only xy and the projective w. */
++         if (arm_proprietary && slot >= VARYING_SLOT_TEX0 && slot <= VARYING_SLOT_TEX7) {
++            max_components = 4;
++            ris.type = nir_type_float32;
++         }
+          break;
+       }
+@@ -6216,6 +6238,7 @@
+    NIR_PASS_V(nir, trivial_revectorize);
+    if (nir->info.io_lowered) {
+-      rework_io_vars(nir, nir_var_shader_in, zs);
+-      rework_io_vars(nir, nir_var_shader_out, zs);
++      const bool arm_proprietary = zink_driverid(screen) == VK_DRIVER_ID_ARM_PROPRIETARY;
++      rework_io_vars(nir, nir_var_shader_in, zs, arm_proprietary);
++      rework_io_vars(nir, nir_var_shader_out, zs, arm_proprietary);
+       nir_sort_variables_by_location(nir, nir_var_shader_in);
+       nir_sort_variables_by_location(nir, nir_var_shader_out);
