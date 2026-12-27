@@ -1,0 +1,149 @@
+diff --git a/driver/common/desktop_damage.hpp b/driver/common/desktop_damage.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/common/desktop_damage.hpp
+@@ -0,0 +1,69 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace pnt_desktop {
++
++// The original framebuffer prefix ends at sequence. Both versions place the
++// pixels at the offset sent with the framebuffer descriptor.
++inline constexpr uint32_t kFrameMagic = 0x46544E50;  // PNTF
++inline constexpr uint32_t kDamageMagic = 0x31444E50;  // PND1
++inline constexpr unsigned kHistoryFrames = 32;
++
++struct FrameHeader {
++    uint32_t magic, width, height, stride;
++    uint64_t sequence;
++};
++static_assert(sizeof(FrameHeader) == 24);
++
++struct DamageRect {
++    int32_t left, top, right, bottom;
++    bool operator==(const DamageRect&) const = default;
++
++    bool fits(int32_t width, int32_t height) const {
++        return left >= 0 && top >= 0 && right > left && bottom > top && right <= width && bottom <= height;
++    }
++};
++
++struct DamageUpdate {
++    uint64_t sequence;
++    DamageRect bounds;
++};
++
++struct DamageHistory {
++    uint32_t magic, reserved;
++    // Odd while the producer is writing pixels or publishing a new frame.
++    uint64_t epoch;
++    DamageUpdate updates[kHistoryFrames];
++};
++static_assert(sizeof(FrameHeader) + sizeof(DamageHistory) <= 4096);
++
++// Every queued native buffer has its own version of the desktop. Update it
++// with the union of all changes since that version, if the history is intact.
++inline DamageRect updates_since(const DamageHistory& history, uint64_t from, uint64_t to,
++                                int32_t width, int32_t height) {
++    const DamageRect full{0, 0, width, height};
++    if (!from || from >= to || to - from > kHistoryFrames) return full;
++
++    DamageRect area{width, height, 0, 0};
++    for (uint64_t i = 1; i <= to - from; ++i) {
++        const uint64_t seq = from + i;
++        const auto& update = history.updates[seq % kHistoryFrames];
++        if (__atomic_load_n(&update.sequence, __ATOMIC_RELAXED) != seq) return full;
++        const DamageRect rect{
++            __atomic_load_n(&update.bounds.left, __ATOMIC_RELAXED),
++            __atomic_load_n(&update.bounds.top, __ATOMIC_RELAXED),
++            __atomic_load_n(&update.bounds.right, __ATOMIC_RELAXED),
++            __atomic_load_n(&update.bounds.bottom, __ATOMIC_RELAXED),
++        };
++        if (!rect.fits(width, height)) return full;
++        area.left = std::min(area.left, rect.left);
++        area.top = std::min(area.top, rect.top);
++        area.right = std::max(area.right, rect.right);
++        area.bottom = std::max(area.bottom, rect.bottom);
++    }
++    return area;
++}
++
++}  // namespace pnt_desktop
+diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
+--- a/kernel/src/win32k/host.cpp
++++ b/kernel/src/win32k/host.cpp
+@@ -49,6 +49,9 @@
+ #include <mutex>
+ #include <thread>
+ 
++#ifdef __OHOS__
++#include "../../../driver/common/desktop_damage.hpp"
++#endif
+ #include "../../../driver/common/sound.hpp"
+ #include "../boot.hpp"
+ #include "../fs.hpp"
+@@ -70,7 +73,14 @@
+ struct FrameHeader {
+     u32 magic, width, height, stride;
+     std::atomic<u64> frames;
++#ifdef __OHOS__
++    pnt_desktop::DamageHistory damage;
++#endif
+ };
++#ifdef __OHOS__
++static_assert(offsetof(FrameHeader, damage) == sizeof(pnt_desktop::FrameHeader));
++static_assert(sizeof(FrameHeader) <= kFrameHeader);
++#endif
+ 
+ u8* g_frame = nullptr;  // the screen's
+ i32 g_w = 0, g_h = 0;
+@@ -729,6 +739,9 @@
+             }
+             g_to = {reinterpret_cast<u32*>(g_frame + kFrameHeader), g_w, g_h, 0};
+             if (!dirty.empty()) {
++#ifdef __OHOS__
++                __atomic_fetch_add(&h->damage.epoch, 1, __ATOMIC_ACQ_REL);
++#endif
+                 if (drawn) drawn->before(g_to.pixels, g_w, g_h, 0, dirty);
+                 compose(dirty);
+                 if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
+@@ -737,10 +750,25 @@
+         for (auto& c : all)
+             for (auto& l : own[c.get()]) say(*c, l);
+         if (!dirty.empty()) {
++#ifdef __OHOS__
++            __atomic_store_n(&h->width, static_cast<u32>(g_w), __ATOMIC_RELAXED);
++            __atomic_store_n(&h->height, static_cast<u32>(g_h), __ATOMIC_RELAXED);
++            __atomic_store_n(&h->stride, static_cast<u32>(g_w * 4), __ATOMIC_RELAXED);
++            const u64 sequence = h->frames.load(std::memory_order_relaxed) + 1;
++            auto& update = h->damage.updates[sequence % pnt_desktop::kHistoryFrames];
++            __atomic_store_n(&update.bounds.left, dirty.left, __ATOMIC_RELAXED);
++            __atomic_store_n(&update.bounds.top, dirty.top, __ATOMIC_RELAXED);
++            __atomic_store_n(&update.bounds.right, dirty.right, __ATOMIC_RELAXED);
++            __atomic_store_n(&update.bounds.bottom, dirty.bottom, __ATOMIC_RELAXED);
++            __atomic_store_n(&update.sequence, sequence, __ATOMIC_RELAXED);
++            h->frames.store(sequence, std::memory_order_release);
++            __atomic_fetch_add(&h->damage.epoch, 1, __ATOMIC_RELEASE);
++#else
+             h->width = static_cast<u32>(g_w);
+             h->height = static_cast<u32>(g_h);
+             h->stride = static_cast<u32>(g_w * 4);
+             h->frames.fetch_add(1, std::memory_order_release);
++#endif
+             say(numbers('d', {dirty.left, dirty.top, dirty.width(), dirty.height()}));
+             unwritten = true;
+         }
+@@ -1152,6 +1180,10 @@
+     fh->width = static_cast<u32>(w);
+     fh->height = static_cast<u32>(h);
+     fh->stride = static_cast<u32>(w * 4);
++#ifdef __OHOS__
++    fh->damage = {};
++    fh->damage.magic = pnt_desktop::kDamageMagic;
++#endif
+     std::thread([] { keep_time(g_time_step); }).detach();
+     if (!socket.empty()) {
+         // Programs inherit the write end of the liveness pipe; this host stays for the display.

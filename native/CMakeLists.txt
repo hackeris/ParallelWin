@@ -35,6 +35,7 @@ target_include_directories(hondows_child PRIVATE "${POCKETNT_SOURCE}/kernel/src"
 target_link_options(hondows_child PRIVATE -Wl,--exclude-libs,ALL)
 target_link_libraries(hondows_child PRIVATE ipc_capi)
 add_library(hondows SHARED application.cpp display.cpp graphics_launcher.cpp windows_root.cpp)
+target_include_directories(hondows PRIVATE "${POCKETNT_SOURCE}/driver/common")
 target_link_libraries(hondows PRIVATE child_process ipc_capi libace_napi.z.so native_window native_buffer)
 
 add_library(hondows_renderer SHARED

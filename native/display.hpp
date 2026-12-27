@@ -6,7 +6,7 @@
 
 namespace display {
 inline constexpr size_t kClipboardPayloadLimit = 64 * 1024;
-void begin(std::string socket);
+void begin(std::string socket, const std::string& home);
 void end();
 void surface(const std::string& id);
 void resize(int width, int height);

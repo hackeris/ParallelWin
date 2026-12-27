@@ -138,7 +138,7 @@ napi_value start(napi_env env, napi_callback_info info)
         if (error.empty()) std::thread(serve_graphics_launcher, graphics[0], graphics_mode == '2').detach();
         else close(graphics[0]);
     }
-    if (error.empty()) display::begin(socket);
+    if (error.empty()) display::begin(socket, home);
     return string_value(env, error);
 }
 

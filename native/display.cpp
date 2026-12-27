@@ -1,4 +1,5 @@
 #include "display.hpp"
+#include "desktop_damage.hpp"
 
 #include <fcntl.h>
 #include <native_buffer/native_buffer.h>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cstddef>
@@ -25,15 +27,25 @@ namespace display {
 namespace {
 constexpr int kMinDimension = 200;
 constexpr int kMaxDimension = 3840;  // PocketNT's Win32k screen limit.
-constexpr uint32_t kFrameMagic = 0x46544E50;
+using pnt_desktop::DamageHistory;
+using pnt_desktop::DamageRect;
+using pnt_desktop::FrameHeader;
+
 struct Size {
     int width = 0, height = 0;
     bool operator==(const Size&) const = default;
 };
 
-struct FrameHeader {
-    uint32_t magic, width, height, stride;
+struct BufferVersion {
+    uint32_t id;
     uint64_t sequence;
+};
+
+struct CopyStatistics {
+    uint64_t frames = 0;
+    uint64_t partial = 0;
+    uint64_t copied_bytes = 0;
+    uint64_t full_bytes = 0;
 };
 
 std::string socket_name;
@@ -49,16 +61,30 @@ void* mapping = MAP_FAILED;
 size_t mapped_size = 0;
 size_t pixel_offset = 0;
 const FrameHeader* header = nullptr;
+const DamageHistory* damage_history = nullptr;
+std::array<BufferVersion, 8> buffer_versions{};
+size_t next_buffer_version = 0;
 uint64_t seen = UINT64_MAX;
 OHNativeWindow* window = nullptr;
 Size requested{1280, 800};
 Size sent, frame, displayed, buffer_size;
+int copy_trace = -1;
+bool copy_full_frame = false;
+CopyStatistics copy_statistics;
+
+void reset_buffer_versions()
+{
+    buffer_versions = {};
+    next_buffer_version = 0;
+}
 
 void clear_frame()
 {
     if (mapping != MAP_FAILED) munmap(mapping, mapped_size);
     mapping = MAP_FAILED;
     header = nullptr;
+    damage_history = nullptr;
+    reset_buffer_versions();
     frame = {};
     displayed = {};
     seen = UINT64_MAX;
@@ -134,7 +160,7 @@ bool map_frame(const std::string& line)
     if (data == MAP_FAILED) return false;
 
     const auto* next = static_cast<const FrameHeader*>(data);
-    if (next->magic != kFrameMagic) {
+    if (next->magic != pnt_desktop::kFrameMagic) {
         munmap(data, length);
         return false;
     }
@@ -143,8 +169,14 @@ bool map_frame(const std::string& line)
     mapped_size = length;
     pixel_offset = static_cast<size_t>(offset);
     header = next;
+    damage_history = nullptr;
+    if (pixel_offset >= sizeof(FrameHeader) + sizeof(DamageHistory)) {
+        const auto* damage = reinterpret_cast<const DamageHistory*>(next + 1);
+        if (damage->magic == pnt_desktop::kDamageMagic) damage_history = damage;
+    }
     frame = {w, h};
     seen = UINT64_MAX;
+    reset_buffer_versions();
     return true;
 }
 
@@ -204,12 +236,49 @@ bool receive()
     return true;
 }
 
-bool present()
+BufferVersion& buffer_version(uint32_t id)
+{
+    for (auto& entry : buffer_versions)
+        if (entry.sequence && entry.id == id) return entry;
+    auto& entry = buffer_versions[next_buffer_version++ % buffer_versions.size()];
+    entry = {id, 0};
+    return entry;
+}
+
+bool same_frame(uint64_t epoch)
+{
+    if (!damage_history || (epoch & 1)) return false;
+    // Keep the pixel reads before the final epoch check.
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&damage_history->epoch, __ATOMIC_ACQUIRE) == epoch;
+}
+
+uint64_t copy_pixels(void* pixels, const BufferHandle& handle, DamageRect area)
+{
+    const auto* source = static_cast<const uint8_t*>(mapping) + pixel_offset;
+    auto* dest = static_cast<uint8_t*>(pixels);
+    const bool same_width = handle.width == frame.width;
+    for (int y = area.top; y < area.bottom; ++y) {
+        auto* dst = reinterpret_cast<uint32_t*>(dest + static_cast<size_t>(y) * handle.stride);
+        const auto* src = reinterpret_cast<const uint32_t*>(source) +
+            (static_cast<size_t>(y) * frame.height / handle.height) * frame.width;
+        if (same_width) {
+            for (int x = area.left; x < area.right; ++x) dst[x] = src[x] | 0xff000000;
+        } else {
+            for (int x = area.left; x < area.right; ++x)
+                dst[x] = src[x * frame.width / handle.width] | 0xff000000;
+        }
+    }
+    return uint64_t(area.right - area.left) * (area.bottom - area.top) * sizeof(uint32_t);
+}
+
+bool present(uint64_t& sequence)
 {
     if (buffer_size != frame) {
         if (OH_NativeWindow_NativeWindowHandleOpt(window, SET_BUFFER_GEOMETRY, frame.width, frame.height) != 0)
             return false;
         buffer_size = frame;
+        reset_buffer_versions();
     }
     OHNativeWindowBuffer* buffer = nullptr;
     int fence = -1;
@@ -231,42 +300,84 @@ bool present()
     void* pixels = nullptr;
     if (rc == 0) rc = OH_NativeBuffer_FromNativeWindowBuffer(buffer, &native);
     if (rc == 0) rc = OH_NativeBuffer_Map(native, &pixels);
+    BufferVersion* version = nullptr;
+    uint64_t copied_bytes = 0;
+    uint64_t full_bytes = 0;
+    bool consistent = false;
     if (rc == 0 && pixels) {
-        const auto* source = static_cast<const uint8_t*>(mapping) + pixel_offset;
-        auto* dest = static_cast<uint8_t*>(pixels);
-        const bool same_width = handle->width == frame.width;
-        for (int y = 0; y < handle->height; ++y) {
-            auto* dst = reinterpret_cast<uint32_t*>(dest + static_cast<size_t>(y) * handle->stride);
-            const auto* src = reinterpret_cast<const uint32_t*>(source) +
-                (static_cast<size_t>(y) * frame.height / handle->height) * frame.width;
-            if (same_width) {
-                for (int x = 0; x < handle->width; ++x) dst[x] = src[x] | 0xff000000;
-            } else {
-                for (int x = 0; x < handle->width; ++x)
-                    dst[x] = src[x * frame.width / handle->width] | 0xff000000;
+        const DamageRect full{0, 0, handle->width, handle->height};
+        const bool incremental = !copy_full_frame && damage_history &&
+            handle->width == frame.width && handle->height == frame.height;
+        const uint64_t epoch = incremental ? __atomic_load_n(&damage_history->epoch, __ATOMIC_ACQUIRE) : 1;
+        sequence = __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE);
+        if (frame_ready()) {
+            DamageRect area = full;
+            if (incremental) {
+                version = &buffer_version(OH_NativeBuffer_GetSeqNum(native));
+                if (!(epoch & 1))
+                    area = pnt_desktop::updates_since(*damage_history, version->sequence,
+                                                       sequence, frame.width, frame.height);
+                version->sequence = 0;
             }
+            copied_bytes = copy_pixels(pixels, *handle, area);
+            full_bytes = uint64_t(handle->width) * handle->height * sizeof(uint32_t);
+            consistent = incremental && same_frame(epoch);
+            // If composition raced the partial copy, refresh the entire buffer.
+            // Leave its history invalid until a fully published frame is copied.
+            if (area != full && !consistent && frame_ready())
+                copied_bytes += copy_pixels(pixels, *handle, full);
         }
         rc = OH_NativeBuffer_Unmap(native);
-        if (rc == 0 && !frame_ready()) rc = -EAGAIN;
+        if (rc == 0 && (!copied_bytes || !frame_ready())) rc = -EAGAIN;
     } else if (rc == 0) {
         rc = -EFAULT;
     }
     if (rc == 0) rc = OH_NativeWindow_NativeWindowFlushBuffer(window, buffer, -1, Region{});
-    if (rc != 0) OH_NativeWindow_NativeWindowAbortBuffer(window, buffer);
-    return rc == 0;
+    if (rc != 0) {
+        OH_NativeWindow_NativeWindowAbortBuffer(window, buffer);
+        reset_buffer_versions();
+        return false;
+    }
+    if (version && consistent) version->sequence = sequence;
+    if (copy_trace >= 0) {
+        ++copy_statistics.frames;
+        if (copied_bytes < full_bytes) ++copy_statistics.partial;
+        copy_statistics.copied_bytes += copied_bytes;
+        copy_statistics.full_bytes += full_bytes;
+    }
+    return true;
 }
 }
 
-void begin(std::string name)
+void begin(std::string name, const std::string& home)
 {
     end();
     socket_name = std::move(name);
+    const int fd = open((home + "/trace.display").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    char mode = 0;
+    const auto count = read(fd, &mode, 1);
+    close(fd);
+    if (count != 1 || (mode != '1' && mode != '2')) return;
+    copy_full_frame = mode == '2';
+    copy_trace = open((home + "/display.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
 }
 
 void end()
 {
     close_socket();
     socket_name.clear();
+    if (copy_trace >= 0) {
+        dprintf(copy_trace, "mode=%s frames=%llu partial=%llu copied_bytes=%llu full_bytes=%llu\n",
+                copy_full_frame ? "full" : "damage", static_cast<unsigned long long>(copy_statistics.frames),
+                static_cast<unsigned long long>(copy_statistics.partial),
+                static_cast<unsigned long long>(copy_statistics.copied_bytes),
+                static_cast<unsigned long long>(copy_statistics.full_bytes));
+        close(copy_trace);
+        copy_trace = -1;
+    }
+    copy_statistics = {};
+    copy_full_frame = false;
 }
 
 void surface(const std::string& id)
@@ -275,6 +386,7 @@ void surface(const std::string& id)
     window = nullptr;
     seen = UINT64_MAX;
     buffer_size = {};
+    reset_buffer_versions();
     if (id.empty()) return;
     char* end = nullptr;
     const uint64_t surface_id = std::strtoull(id.c_str(), &end, 10);
@@ -311,9 +423,9 @@ int poll_frame()
         return 1;
     }
     if (!header) return 1;
-    const uint64_t sequence = __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE);
+    uint64_t sequence = __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE);
     if (!frame_ready()) return displayed.width ? 2 : 1;
-    if (window && sequence != seen && present()) {
+    if (window && sequence != seen && present(sequence)) {
         seen = sequence;
         displayed = frame;
     }

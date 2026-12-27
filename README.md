@@ -88,7 +88,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 - HarmonyOS 版本在客体内存中将 `ntdll.dll` 和 `win32u.dll` 的 ARM64 NT 调用桩转换为断点指令。异常处理器按已登记的客体指令地址调度原来的 NT 服务。文件里的 Windows DLL 原样保留。
 - Windows CRT 的 `CurrentEL` 探测按 EL0 应答。Win32k 服务在 HarmonyOS 信号处理程序返回后切到独立栈执行，避免 Windows 窗口回调跨过宿主的信号链。回调结束后由宿主信号把 ARM64 寄存器和浮点状态交还给客体。
 - Windows 进程之间用 PocketNT 的会话内 RPC 读取和写入客体内存。目标进程核对请求来源、地址范围和页面保护，随后复制自己的内存。SLG-W10 上已验证 `services.exe` 能启动 RPCSS，客体能注册 `\RPC Control\epmapper`。
-- PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 把画面写到 ArkUI XComponent 的 NativeWindow。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/)
+- PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 按 NativeBuffer 序列号记录每个上屏缓冲已包含的桌面帧，并复制此后所有变化区域的并集。新缓冲、分辨率变化、历史不足或合成与复制重叠时复制整帧。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/) [HarmonyOS NativeBuffer](https://developer.huawei.com/consumer/en/doc/doccenter-capabilities/native-buffer-guidelines/)
 
 构建机的冒烟测试需要 `qemu-system-aarch64`、`cpio` 以及支持 QEMU `virt` 的 4 KiB 页 ARM64 Linux 内核。测试会从原始汇编生成自己的 PE 夹具，无需 Windows 镜像。将 `ARM64_KERNEL` 设为内核文件的路径。可使用 [Debian ARM64 netboot 内核](https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux)。
 
@@ -116,6 +116,8 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/gdi-dib.cpp \
 zig c++ -target aarch64-windows-gnu -O2 tests/sections.cpp -o Hondows-Sections.exe
 zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Process-Memory.exe
 zig c++ -target aarch64-windows-gnu -O2 tests/desktop-display.cpp -o Hondows-Display-Probe.exe -luser32 -lgdi32
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/desktop-motion.cpp \
+  -o ParallelWin-Desktop-Motion.exe -luser32
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/explorer-drives.cpp \
   -o ParallelWin-Explorer-Drives.exe -lshell32 -lshlwapi -lole32 -luuid
 zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.exe
@@ -176,6 +178,10 @@ zig c++ -target x86_64-windows-gnu -std=c++20 -O2 tests/win32k-leaf.cpp \
 Release 1000075 在 SLG-W10 上开启直调后，两项 ARM64 查询的微基准中位数从每次约 41 µs 降到约 0.2 µs，ARM64 回归通过，会话日志也确认了窗口回调内的直调。相同构建下，「此电脑」首次拍到盘符的单次样本从 2.94 秒变为 2.33 秒，差值约为一帧截图采样间隔。Release 1000074 的 x64 普通窗口回调和并发查询通过，额外的 `thread-control` 压力用例在关闭直调时已触发 fast-fail，退出码为 `0xc0000409`。
 
 运行 `Hondows-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
+
+运行 `ParallelWin-Desktop-Motion.exe`，观察窗口移动、文本滚动以及最小化、还原后的画面。在应用私有目录将 `trace.display` 写为 `1` 统计局部复制，写为 `2` 统计整帧对照。每次修改后重开 Windows，结束会话时从 `display.log` 读取上屏帧数和复制字节数。将文件改为 `0` 可关闭统计。Release 1000076 在 SLG-W10 的 2800×1840 全屏桌面上，285 帧中有 264 帧使用了局部复制，平均每帧复制约 2.76 MiB。相同用例的整帧对照平均每帧复制 19.65 MiB。窗口关闭后，移动区域的截图与测试前逐像素一致。
+
+同一 Release 已在 Maleoon 920 上验证 x64 Direct3D 11 硬件交换链上屏，以及 ARM64 OpenGL 3.2 的 Zink 绘制、像素读回和上屏。OpenGL 交换缓冲测试完成 120 帧交替绘制，并在窗口改变尺寸后通过像素核对。
 
 在全屏下点击两个相隔较远的位置，再拖动一次。探针的 `preceding move matched` 表示 Windows 在按钮消息前已收到同一坐标的移动消息。Release 1000050 在 SLG-W10 验证了点击和拖动的消息顺序，拖动时移动消息保留左键按住的状态。x64 Dear ImGui 示例也在全屏下验证了从窗口空白处直接点按钮，每次点击计数增加一次。 [Win32 鼠标移动消息](https://learn.microsoft.com/windows/win32/inputdev/wm-mousemove)
 
