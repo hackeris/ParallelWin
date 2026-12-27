@@ -27,7 +27,7 @@ scripts/build.sh debug
 
 ## 使用 WineHua 调试签名构建 Release HAP
 
-`scripts/build-winehua-test.sh 1000019` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+`scripts/build-winehua-test.sh 1000022` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
 
 ## 功能入口
 
@@ -35,7 +35,7 @@ scripts/build.sh debug
 
 1. 在应用里选择 ISO、WIM 或 ESD。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。成功更换后旧目录仍占用应用空间，界面暂未提供恢复和清理。要查看版本索引，可在 ARM64 Linux 上运行 `out/native/pntsetup list /path/to/image.iso`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
 2. 镜像提取完成后点击「打开 Windows」。应用会启动 PocketNT 桌面，可切换全屏。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。「中文输入」使用鸿蒙输入法，提交后的文字发送给 Windows 当前获得焦点的控件。程序入口接受系统程序名、绝对路径和一个可选参数。
-3. C 盘对应所选 Windows 镜像的活动根目录。「导入 EXE」会把所选文件复制到 C 盘。需要配套 DLL 和资源的应用可以将整套文件放在同一目录，然后输入 EXE 的完整路径。
+3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
 4. 「文件」面板将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
 
 暂以原生 ARM64 Win32 桌面程序为范围。x86/x64、宿主 GPU 加速、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。
@@ -44,11 +44,9 @@ scripts/build.sh debug
 
 首版以可本地使用的 ARM64 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录能打开的应用版本及已验证的操作。x64/x86 兼容、音频和网络另行验收。
 
-镜像提取和运行服务分别优化。当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源等内容。裁掉未映射的文件主要减少磁盘空间。PocketNT 已将大部分自动服务改为按需启动，并将部分服务放进同一 `svchost.exe`。以兼容性配置为基线，记录冷启动、桌面空闲和同一组应用并行运行时的宿主进程数、分摊内存（PSS）、启动耗时和占用磁盘空间。在确认应用依赖后，再把非必要服务的按需启动和额外组件的可选安装做成低内存配置。注册表、字体、语言和应用共用 DLL 随兼容性回归一起验收。
+当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源。SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节。桌面沿用 PocketNT 的服务配置，大部分服务按需启动，部分服务共用 `svchost.exe`。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
 
-SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节的文件。真机使用 `ps -A -o PID,PPID,NAME` 枚举应用进程，运行 `hidumper --mem <pid>` 后汇总各进程的 PSS。修复 Windows 服务启动前，在同一镜像的桌面启动阶段，兼容模式为 4 个进程、约 171 MiB，轻量模式为 4 个进程、约 159 MiB。启用 RPC 服务后的稳态和峰值另行测量。轻量模式按需创建可跨进程共享的 DLL 映像缓存，保留需要改写 NT 调用桩的私有映像。缓存会占用额外磁盘空间。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
-
-「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。Windows 客体已通过 OpenGL 1.1 绘制与读回。实验通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已从 Windows 客体发出 Vulkan 拷贝及绘制指令，并校验 256 个渲染像素。标准 `D3D11CreateDevice` 仍返回 `0x887a0020`。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
+「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。真机已验证 Windows 客体的 Direct3D 11 WARP 绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已从 Windows 客体发出 Vulkan 拷贝及绘制指令，并校验 256 个渲染像素。`D3D11CreateDevice` 的硬件路径仍返回 `0x887a0020`。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用 Hondows 自己的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
 
@@ -87,11 +85,13 @@ zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Proc
 
 在 D 盘放入测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已使用 Notepad++ 8.9.9 ARM64 版打开、编辑和保存 E 盘 UTF-8 文件，并从鸿蒙读回核对。真机还验证了重启应用后恢复 E 盘授权，以及从 D 盘导出到鸿蒙「文档」。
 
-给图形测试程序传入 `opengl`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。「检测图形」可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
+给图形测试程序传入 `opengl`、`opengl-modern`、`warp`、`warp-window` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。`warp-window` 在桌面上显示由 Direct3D 交换链绘制的绿色窗口。「检测图形」可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
 
 给 `Hondows-Sections.exe` 传入一个尚不存在的临时文件路径。SLG-W10 上已验证空文件映射返回 `0xc0000156`，超长只读映射返回 `0xc0000040`，可写映射把文件扩展到 16 KiB。
 
 运行 `Hondows-Process-Memory.exe`，检查会话日志报告挂起子进程、跨页读写和句柄权限测试通过。测试还验证了跨越只读页面时仅写入前一页。
+
+复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。在「导入应用」中同时选择 `Hondows-Graphics.exe` 和解压得到的 `opengl32.dll`，以 `opengl-modern` 为参数运行。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
 
 ### 实验图形通道
 

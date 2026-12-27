@@ -105,15 +105,13 @@ napi_value install(napi_env env, napi_callback_info info)
 
 napi_value start(napi_env env, napi_callback_info info)
 {
-    size_t argc = 5;
-    napi_value argv[5]{};
+    size_t argc = 4;
+    napi_value argv[4]{};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     const auto home = argc > 0 ? text_value(env, argv[0]) : "";
     const auto zone = argc > 1 ? text_value(env, argv[1]) : "";
     const auto download = argc > 2 ? text_value(env, argv[2]) : "";
     const auto shared = argc > 3 ? text_value(env, argv[3]) : "";
-    bool lite = false;
-    if (argc > 4) napi_get_value_bool(env, argv[4], &lite);
     if (home.empty()) return string_value(env, "应用目录不可用");
     if (running(session_pid)) return string_value(env, "");
     if (running(install_pid) || probe_running) return string_value(env, "已有任务正在运行");
@@ -126,7 +124,7 @@ napi_value start(napi_env env, napi_callback_info info)
         return string_value(env, "无法建立实验图形通道");
     }
     const auto error = start_child("libhondows_child.so:HondowsSession",
-                                   home + '\n' + socket + '\n' + zone + '\n' + download + '\n' + shared + '\n' + (lite ? '1' : '0'),
+                                   home + '\n' + socket + '\n' + zone + '\n' + download + '\n' + shared,
                                    graphics[1], session_pid);
     if (graphics[1] >= 0) {
         close(graphics[1]);

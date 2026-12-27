@@ -1,12 +1,11 @@
 import { common } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { systemDateTime } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
 import nt from 'libhondows.so';
 import { mouseButton, windowsKey } from './DesktopInput';
-import { appDownload, authorizedFolder, exchangeFiles, exportFile, importFile, setSharedFolder, sharedName, sharedUri,
-  supportsSharedFolder } from './DesktopFiles';
+import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplicationFiles, importFile, setSharedFolder,
+  sharedName, sharedUri, supportsSharedFolder } from './DesktopFiles';
 
 const DESKTOP_FOCUS: string = 'windows-desktop';
 
@@ -33,7 +32,6 @@ struct Index {
   @State private input: string = '';
   @State private status: string = '请选择 Windows 11 ARM64 安装镜像';
   @State private details: string = '';
-  @State private lite: boolean = false;
   @State private fullscreen: boolean = false;
   @State private showKeyboard: boolean = false;
   @State private showFiles: boolean = false;
@@ -86,8 +84,6 @@ struct Index {
         return folder;
       }).catch(() => '');
       void sharedUri(this.context()).then((uri: string) => this.shareUri = uri).catch(() => {});
-      const settings = preferences.getPreferencesSync(this.context(), { name: 'desktop' });
-      this.lite = settings.getSync('lite', false) === true;
       if (this.ready) {
         this.status = 'Windows 已准备';
       }
@@ -248,7 +244,7 @@ struct Index {
       await fs.rename(temporary, shell);
       const downloaded = await this.downloadFolder;
       const shared = await authorizedFolder(this.shareUri).catch(() => '');
-      const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared, this.lite);
+      const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared);
       this.status = error || (this.shareUri && !shared ? '正在启动 Windows，E: 需要重新授权' : '正在启动 Windows');
       if (!error) {
         this.lastLog = '/session.log';
@@ -266,20 +262,16 @@ struct Index {
   private async importExecutable(): Promise<void> {
     this.busy = true;
     try {
-      const uri = await this.choose();
-      if (!uri) {
+      const files = await new picker.DocumentViewPicker(this.context()).select(new picker.DocumentSelectOptions());
+      if (!files.length) {
         return;
       }
-      const folder = 'Hondows-' + Date.now().toString();
-      const destination = nt.root(this.home) + '/Users/user/' + folder;
-      fs.mkdirSync(destination, true);
-      const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
-      try {
-        await fs.copyFile(file.fd, destination + '/Application.exe');
-      } finally {
-        await fs.close(file);
+      const executable = await importApplicationFiles(files, nt.root(this.home));
+      if (!executable) {
+        this.status = '请选择 EXE 和配套文件，文件名不能重复';
+        return;
       }
-      this.program = 'C:\\Users\\user\\' + folder + '\\Application.exe';
+      this.program = executable;
       this.programArgument = '';
       this.status = '已导入应用';
     } catch (error) {
@@ -447,21 +439,6 @@ struct Index {
     }
   }
 
-  private async switchMode(): Promise<void> {
-    this.busy = true;
-    try {
-      const settings = await preferences.getPreferences(this.context(), 'desktop');
-      const next = !this.lite;
-      await settings.put('lite', next);
-      await settings.flush();
-      this.lite = next;
-    } catch (error) {
-      this.status = '无法保存运行模式';
-    } finally {
-      this.busy = false;
-    }
-  }
-
   private async readLog(): Promise<void> {
     if (this.details) {
       this.details = '';
@@ -547,7 +524,6 @@ struct Index {
               }
             });
             if (this.mode === 0) {
-              Button(this.lite ? '模式：轻量' : '模式：兼容').enabled(!this.busy).onClick(() => void this.switchMode());
               Button(this.showImagePicker ? '取消更换' : '更换镜像')
                 .enabled(!this.busy)
                 .onClick(() => this.showImagePicker = !this.showImagePicker);
@@ -591,7 +567,7 @@ struct Index {
               .fontColor('#D8F2EC').placeholderColor('#A8C2D0').width('24%')
               .onChange((value: string) => this.programArgument = value)
               .onSubmit(() => this.launch());
-            Button('导入 EXE').enabled(!this.busy).onClick(() => void this.importExecutable());
+            Button('导入应用').enabled(!this.busy).onClick(() => void this.importExecutable());
             Button('运行').enabled(this.mode === 2).onClick(() => this.launch());
             Button('Windows 桌面').enabled(this.mode === 2).onClick(() => {
               if (!nt.launch('pntshell.exe')) {
