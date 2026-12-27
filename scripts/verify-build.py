@@ -36,11 +36,12 @@ for tool in ("pocketnt", "pntsetup"):
     if "INTERP" in segments:
         raise SystemExit(f"{tool}: expected a standalone static binary")
 
-exports = subprocess.check_output(
-    [readelf, "--dyn-syms", "--wide", project / "out/native/libhondows_child.so"],
-    text=True,
-)
-for symbol in ("HondowsSession", "HondowsInstall", "NativeChildProcess_OnConnect", "NativeChildProcess_MainProc"):
-    if not any(line.endswith(" " + symbol) and "GLOBAL" in line and "UND" not in line for line in exports.splitlines()):
-        raise SystemExit(f"missing native child process entry point: {symbol}")
-print("HAP, ARM64 NCP exports and standalone ELF verified")
+for library, symbols in (
+    ("libhondows_child.so", ("HondowsSession", "HondowsInstall", "NativeChildProcess_OnConnect", "NativeChildProcess_MainProc")),
+    ("libhondows_renderer.so", ("HondowsRendererProbe", "HondowsRendererRun")),
+):
+    exports = subprocess.check_output([readelf, "--dyn-syms", "--wide", project / "out/native" / library], text=True)
+    for symbol in symbols:
+        if not any(line.endswith(" " + symbol) and "GLOBAL" in line and "UND" not in line for line in exports.splitlines()):
+            raise SystemExit(f"{library}: missing native entry point {symbol}")
+print("HAP, ARM64 native exports and standalone ELF verified")

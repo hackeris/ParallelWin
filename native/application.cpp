@@ -1,4 +1,5 @@
 #include "display.hpp"
+#include "graphics_launcher.hpp"
 #include "windows_root.hpp"
 
 #include <AbilityKit/native_child_process.h>
@@ -7,6 +8,7 @@
 #include <fcntl.h>
 #include <napi/native_api.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -38,6 +40,16 @@ bool running(std::atomic<int32_t>& slot)
     return false;
 }
 
+bool enable_experimental_graphics(const std::string& home)
+{
+    const int fd = open((home + "/gpu.experimental").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char value = 0;
+    const auto bytes = read(fd, &value, sizeof(value));
+    close(fd);
+    return bytes == 1 && value == '1';
+}
+
 napi_value string_value(napi_env env, const std::string& value)
 {
     napi_value result = nullptr;
@@ -62,9 +74,9 @@ std::string start_child(const char* entry, std::string params, int fd, std::atom
     static const auto callback_result = OH_Ability_RegisterNativeChildProcessExitCallback(child_exited);
     if (callback_result != NCP_NO_ERROR)
         return "注册子进程退出回调失败，错误码 " + std::to_string(callback_result);
-    char image_key[] = "image";
-    NativeChildProcess_Fd image{image_key, fd, nullptr};
-    NativeChildProcess_Args args{params.data(), {fd >= 0 ? &image : nullptr}};
+    char input_key[] = "input";
+    NativeChildProcess_Fd input{input_key, fd, nullptr};
+    NativeChildProcess_Args args{params.data(), {fd >= 0 ? &input : nullptr}};
     NativeChildProcess_Options options{NCP_ISOLATION_MODE_NORMAL, 0};
     int32_t pid = -1;
     const auto rc = OH_Ability_StartNativeChildProcess(entry, args, options, &pid);
@@ -107,9 +119,19 @@ napi_value start(napi_env env, napi_callback_info info)
     if (running(install_pid) || probe_running) return string_value(env, "已有任务正在运行");
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto socket = "hondows." + std::to_string(getpid()) + "." + std::to_string(tick);
+    int graphics[2]{-1, -1};
+    if (enable_experimental_graphics(home) &&
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, graphics) != 0) {
+        return string_value(env, "无法建立实验图形通道");
+    }
     const auto error = start_child("libhondows_child.so:HondowsSession",
                                    home + '\n' + socket + '\n' + zone + '\n' + download + '\n' + shared + '\n' + (lite ? '1' : '0'),
-                                   -1, session_pid);
+                                   graphics[1], session_pid);
+    if (graphics[1] >= 0) {
+        close(graphics[1]);
+        if (error.empty()) std::thread(serve_graphics_launcher, graphics[0]).detach();
+        else close(graphics[0]);
+    }
     if (error.empty()) display::begin(socket);
     return string_value(env, error);
 }
@@ -163,12 +185,12 @@ void finish_probe(int result, OHIPCRemoteProxy* remote)
         if (!request || !reply || OH_IPCParcel_WriteFileDescriptor(request, fd) != 0) {
             result = -1;
         } else {
-            result = OH_IPCRemoteProxy_SendRequest(remote, 1, request, reply, nullptr);
+            result = OH_IPCRemoteProxy_SendRequest(remote, RunProbe, request, reply, nullptr);
         }
         if (reply) OH_IPCParcel_Destroy(reply);
         if (request) {
             const OH_IPC_MessageOption option{OH_IPC_REQUEST_MODE_ASYNC, 0, nullptr};
-            OH_IPCRemoteProxy_SendRequest(remote, 2, request, nullptr, &option);
+            OH_IPCRemoteProxy_SendRequest(remote, CloseProbe, request, nullptr, &option);
             OH_IPCParcel_Destroy(request);
         }
     }

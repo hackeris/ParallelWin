@@ -491,10 +491,18 @@ index 2d3b33c..7aacb1e 100644
          errno = ENOSYS;
          return -1;
 diff --git a/kernel/src/spawn.cpp b/kernel/src/spawn.cpp
-index e62ed77..3f58d1f 100644
+index e62ed77..ca8cb59 100644
 --- a/kernel/src/spawn.cpp
 +++ b/kernel/src/spawn.cpp
-@@ -18,6 +18,10 @@
+@@ -1,6 +1,7 @@
+ #include "spawn.hpp"
+ 
+ #include <fcntl.h>
++#include <poll.h>
+ #include <signal.h>
+ #include <sys/prctl.h>
+ #include <sys/socket.h>
+@@ -18,6 +19,10 @@
  #include "vm.hpp"
  #include "win32k/session.hpp"
  
@@ -505,7 +513,14 @@ index e62ed77..3f58d1f 100644
  namespace pn {
  
  // ---- BootSpec encoding: little-endian fields, length-prefixed strings ----
-@@ -234,8 +238,11 @@ int g_ctl = -1;                        // in a child: the control socket to the
+@@ -230,12 +235,18 @@ namespace {
+ std::vector<std::string> g_child_args;  // argv for a child kernel
+ std::string g_self;                    // this kernel's executable
+ int g_ctl = -1;                        // in a child: the control socket to the parent
++#ifdef __OHOS__
++bool g_gpu_launcher = false;
++#endif
+ 
  [[noreturn]] void exec_child(std::vector<int>& fds, const std::vector<std::string>& args) {
      // Move the descriptors to 0..n-1, above everything first so none is overwritten early.
      int n = static_cast<int>(fds.size());
@@ -518,7 +533,7 @@ index e62ed77..3f58d1f 100644
      close_from(n, win32k::kSessionFd, win32k::kSessionFdEnd);
      for (int sig : {SIGINT, SIGQUIT, SIGCHLD, SIGPIPE, SIGTTOU, SIGTTIN}) signal(sig, SIG_DFL);
      sigset_t none;
-@@ -244,8 +251,12 @@ int g_ctl = -1;                        // in a child: the control socket to the
+@@ -244,12 +255,17 @@ int g_ctl = -1;                        // in a child: the control socket to the
      std::vector<char*> argv;
      for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
      argv.push_back(nullptr);
@@ -531,7 +546,16 @@ index e62ed77..3f58d1f 100644
  }
  
  // The program that has the phone's Vulkan driver (driver/gpu). It is next to the kernel: under its
-@@ -272,11 +283,33 @@ std::string gpu_program() {
+ // own name, or the one files need to be unpacked from an app.
++#ifndef __OHOS__
+ std::string gpu_program() {
+     std::string dir = g_self.substr(0, g_self.rfind('/') + 1);
+     for (const char* name : {"pntgpu", "libpntgpu.so"})
+@@ -269,14 +285,37 @@ std::string gpu_program() {
+     execl(path.c_str(), "pntgpu", nullptr);
+     _exit(127);
+ }
++#endif
  
  // What comes with a request, before the child's own descriptors.
  struct Request {
@@ -566,7 +590,7 @@ index e62ed77..3f58d1f 100644
  // One for the whole session: phones let an app have few processes. It ends when nobody is left who could ask.
  [[noreturn]] void zygote_main(int sock) {
      const int32_t sid = getsid(0);
-@@ -287,19 +320,50 @@ struct Request {
+@@ -287,19 +326,50 @@ struct Request {
          std::string buf(64 << 10, '\0');
          std::vector<int> fds;
          ssize_t n = recv_fds(sock, buf.data(), buf.size(), fds);
@@ -618,7 +642,7 @@ index e62ed77..3f58d1f 100644
              std::vector<int> own(fds.begin() + 2 + (r.alive ? 1 : 0), fds.end());
              if (r.what == Request::Gpu) exec_gpu(own);
              // Above what is moved around next.
-@@ -307,6 +371,7 @@ struct Request {
+@@ -307,6 +377,7 @@ struct Request {
              for (int& fd : own) fd = fcntl(fd, F_DUPFD_CLOEXEC, 300);
              dup2(ask, win32k::kZygoteFd);
              if (r.alive) dup2(alive, win32k::kLivenessFd);
@@ -626,7 +650,7 @@ index e62ed77..3f58d1f 100644
              std::vector<std::string> args;
              for (size_t at = sizeof r; at < static_cast<size_t>(n);) {
                  args.emplace_back(buf.c_str() + at);
-@@ -353,13 +418,34 @@ static void find_self() {
+@@ -353,13 +424,34 @@ static void find_self() {
  }
  
  void zygote_start() {
@@ -662,7 +686,7 @@ index e62ed77..3f58d1f 100644
          // The request socket; and what the session's processes share, but for what tells that one is alive.
          dup2(sv[1], 3);
          ::close(win32k::kLivenessFd);
-@@ -368,9 +454,14 @@ void zygote_start() {
+@@ -368,9 +460,14 @@ void zygote_start() {
          for (int k = 0; k < 3; ++k) dup2(null, k);
          ::close(null);
          zygote_main(3);
@@ -677,9 +701,24 @@ index e62ed77..3f58d1f 100644
      ::close(sv[0]);
  }
  
-@@ -386,17 +477,29 @@ bool gpu_available() {
-     return yes;
+@@ -382,21 +479,44 @@ void spawn_init(const std::vector<std::string>& kernel_args) {
  }
+ 
+ bool gpu_available() {
++#ifdef __OHOS__
++    return g_gpu_launcher && fcntl(win32k::kGpuLauncherFd, F_GETFD) >= 0;
++#else
+     static const bool yes = !gpu_program().empty();
+     return yes;
++#endif
++}
++
++#ifdef __OHOS__
++bool set_gpu_launcher(int fd) {
++    g_gpu_launcher = fd >= 0 && dup2(fd, win32k::kGpuLauncherFd) >= 0;
++    return g_gpu_launcher;
+ }
++#endif
  
 -static int request(decltype(Request::what) what, const std::vector<int>& fds) {
 +static int request(decltype(Request::what) what, const std::vector<int>& fds,
@@ -710,14 +749,32 @@ index e62ed77..3f58d1f 100644
      if (r.alive) all.push_back(win32k::kLivenessFd);
      all.insert(all.end(), fds.begin(), fds.end());
      const bool sent = send_fds(win32k::kZygoteFd, data.data(), data.size(), all);
-@@ -410,8 +513,18 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
+@@ -410,8 +530,36 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
      ::close(sv[0]);
      return n == sizeof(pid) ? pid : -1;
  }
 -int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds); }
 -int spawn_gpu(const std::vector<int>& fds) { return request(Request::Gpu, fds); }
 +int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds, g_child_args); }
-+int spawn_gpu(const std::vector<int>& fds) { return request(Request::Gpu, fds, g_child_args); }
++int spawn_gpu(const std::vector<int>& fds) {
++#ifdef __OHOS__
++    if (!gpu_available() || fds.size() != 3) return -1;
++    int pair[2];
++    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
++    const char command = 1;
++    const bool sent = send_fds(win32k::kGpuLauncherFd, &command, sizeof(command), {pair[1], fds[0], fds[1], fds[2]});
++    ::close(pair[1]);
++    int32_t pid = -1;
++    pollfd reply{pair[0], POLLIN, 0};
++    if (sent && poll(&reply, 1, 12000) > 0 && (reply.revents & POLLIN)) {
++        if (recv(pair[0], &pid, sizeof(pid), 0) != sizeof(pid)) pid = -1;
++    }
++    ::close(pair[0]);
++    return pid;
++#else
++    return request(Request::Gpu, fds, g_child_args);
++#endif
++}
 +
 +#ifdef __OHOS__
 +int spawn_program(const std::vector<std::string>& args, bool service) {
@@ -732,7 +789,7 @@ index e62ed77..3f58d1f 100644
  // ---- in a child ----
  
 diff --git a/kernel/src/spawn.hpp b/kernel/src/spawn.hpp
-index 368865e..cff7fd0 100644
+index 368865e..fc7f0be 100644
 --- a/kernel/src/spawn.hpp
 +++ b/kernel/src/spawn.hpp
 @@ -67,6 +67,9 @@ bool decode_spec(const std::string& data, BootSpec& s);
@@ -745,6 +802,16 @@ index 368865e..cff7fd0 100644
  // kernel_args are the options every child kernel gets (root, log, verbosity...).
  void spawn_init(const std::vector<std::string>& kernel_args);
  
+@@ -75,6 +78,9 @@ void spawn_init(const std::vector<std::string>& kernel_args);
+ int spawn_child(const std::vector<int>& fds);
+ // Starts the process with the Vulkan driver, with these as its descriptors 0, 1 and 2.
+ bool gpu_available();
++#ifdef __OHOS__
++bool set_gpu_launcher(int fd);
++#endif
+ int spawn_gpu(const std::vector<int>& fds);
+ 
+ // ---- in a child ----
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
 index a7fa808..0c84c59 100644
 --- a/kernel/src/syscall.cpp
@@ -1215,6 +1282,22 @@ index 0c30fd4..33fc506 100644
  
      // The write end stays open in every process of the session; the host reads end of file
      // when the last is gone.
+diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
+index 7dfd586..ce99c36 100644
+--- a/kernel/src/win32k/session.hpp
++++ b/kernel/src/win32k/session.hpp
+@@ -26,7 +26,11 @@ namespace pn::win32k {
+ void session_init(int screen_w, int screen_h, const std::string& socket, const std::vector<std::string>& kernel_args);
+ // Descriptors of the session that a child kernel keeps (fixed numbers).
+ constexpr int kSessionFd = 180, kLivenessFd = 181, kFrameFd = 182, kSoundFd = 183, kZygoteFd = 184, kTimeFd = 185,
++#ifdef __OHOS__
++              kGpuLauncherFd = 186, kSessionFdEnd = 187;
++#else
+               kSessionFdEnd = 186;
++#endif
+ // After AddressSpace::init: records the mapping, so Windows code sees it as memory.
+ void session_register();
+ 
 diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
 index 6f0bdd9..6ddfe84 100644
 --- a/kernel/src/win32k/window.cpp

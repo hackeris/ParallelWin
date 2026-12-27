@@ -1,14 +1,19 @@
+#include "graphics_launcher.hpp"
+
 #include <IPCKit/ipc_cparcel.h>
 #include <IPCKit/ipc_cremote_object.h>
 #include <IPCKit/ipc_cskeleton.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
-#include <cstdio>
-#include <cstring>
+#include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -16,6 +21,7 @@ namespace {
 std::mutex probe_mutex;
 std::condition_variable probe_done;
 bool finished = false;
+std::array<int, 3> renderer_fds{-1, -1, -1};
 
 bool probe_vulkan(FILE* log)
 {
@@ -96,17 +102,55 @@ void probe_renderer(FILE* log)
     // The upstream probe retains its Vulkan objects until this diagnostic process exits.
 }
 
-int handle_probe(uint32_t code, const OHIPCParcel* input, OHIPCParcel*, void*)
+int handle_renderer(const OHIPCParcel* input, OHIPCParcel* output)
+{
+    std::lock_guard lock(probe_mutex);
+    if (finished || renderer_fds[0] >= 0) return 1909002;
+    std::array<int, 3> fds{-1, -1, -1};
+    for (int& fd : fds) {
+        int received = -1;
+        if (OH_IPCParcel_ReadFileDescriptor(input, &received) == 0 && received >= 0) {
+            fd = fcntl(received, F_DUPFD_CLOEXEC, 3);
+            close(received);
+        }
+        if (fd < 0) break;
+    }
+    if (fds.back() < 0 || OH_IPCParcel_WriteInt32(output, getpid()) != 0) {
+        for (int fd : fds) if (fd >= 0) close(fd);
+        return 1909003;
+    }
+    renderer_fds = fds;
+    probe_done.notify_one();
+    return 0;
+}
+
+void run_renderer(const std::array<int, 3>& fds)
+{
+    pollfd client{fds[0], 0, 0};
+    if (poll(&client, 1, 0) != 0) return;
+    for (size_t i = 0; i < fds.size(); ++i) {
+        if (dup2(fds[i], static_cast<int>(i)) < 0) return;
+        close(fds[i]);
+    }
+    void* library = dlopen("libhondows_renderer.so", RTLD_NOW | RTLD_LOCAL);
+    auto run = library ? reinterpret_cast<int(*)()>(dlsym(library, "HondowsRendererRun")) : nullptr;
+    if (run) _exit(run());
+    const char* error = dlerror();
+    dprintf(STDERR_FILENO, "[gpu] renderer entry: %s\n", error ? error : "unavailable");
+}
+
+int handle_probe(uint32_t code, const OHIPCParcel* input, OHIPCParcel* output, void*)
 {
     if (OH_IPCSkeleton_GetCallingUid() != getuid()) return 1909001;
-    if (code == 2) {
+    if (code == RunRenderer) return handle_renderer(input, output);
+    if (code == CloseProbe) {
         std::lock_guard lock(probe_mutex);
         finished = true;
         probe_done.notify_one();
         return 0;
     }
     int fd = -1;
-    if (code != 1 || OH_IPCParcel_ReadFileDescriptor(input, &fd) != 0 || fd < 0) return 1909002;
+    if (code != RunProbe || OH_IPCParcel_ReadFileDescriptor(input, &fd) != 0 || fd < 0) return 1909002;
     FILE* log = fdopen(fd, "w");
     if (!log) {
         close(fd);
@@ -126,5 +170,8 @@ extern "C" __attribute__((visibility("default"))) OHIPCRemoteStub* NativeChildPr
 extern "C" __attribute__((visibility("default"))) void NativeChildProcess_MainProc()
 {
     std::unique_lock lock(probe_mutex);
-    probe_done.wait_for(lock, std::chrono::seconds(25), [] { return finished; });
+    probe_done.wait_for(lock, std::chrono::seconds(25), [] { return finished || renderer_fds[0] >= 0; });
+    const auto fds = renderer_fds;
+    lock.unlock();
+    if (fds[0] >= 0) run_renderer(fds);
 }

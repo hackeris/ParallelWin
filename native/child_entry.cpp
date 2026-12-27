@@ -1,4 +1,5 @@
 #include "windows_root.hpp"
+#include "spawn.hpp"
 
 #include <AbilityKit/native_child_process.h>
 #include <fcntl.h>
@@ -72,7 +73,8 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
 
     const std::string log = home + "/session.log";
     redirect(log);
-    setenv("POCKETNT_GPU", "0", 1);
+    const bool graphics = args.fdList.head && pn::set_gpu_launcher(args.fdList.head->fd);
+    setenv("POCKETNT_GPU", graphics ? "1" : "0", 1);
     setenv("POCKETNT_SHARED_IMAGES", lite ? "1" : "0", 1);
     setenv("POCKETNT_LOG_LIMIT", "2000000", 1);
     if (!zone.empty()) setenv("TZ", zone.c_str(), 1);

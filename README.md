@@ -48,7 +48,7 @@ scripts/build.sh debug
 
 SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节的文件。真机使用 `ps -A -o PID,PPID,NAME` 枚举应用进程，运行 `hidumper --mem <pid>` 后汇总各进程的 PSS。关闭详细跟踪后，桌面启动阶段的两次快照中，兼容模式为 4 个进程、约 171 MiB，轻量模式为 4 个进程、约 159 MiB。两种模式使用同一镜像。轻量模式按需创建可跨进程共享的 DLL 映像缓存，保留需要改写 NT 调用桩的私有映像。缓存会占用额外磁盘空间，应用并行运行时需要进一步测量稳态与峰值。在 Hondows 私有目录写入内容为 1 的 trace.verbose 可开启详细跟踪。
 
-「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。PocketNT 已用鸿蒙 NativeBuffer 完成宿主 Vulkan 绘制及共享内存像素读回，Windows 客体的 OpenGL 1.1 绘制与像素读回也已通过。Direct3D 客体到宿主的连接仍在验收。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
+「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。Windows 客体已通过 OpenGL 1.1 绘制与读回。实验通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已从 Windows 客体发出 Vulkan 拷贝及绘制指令，并校验 256 个渲染像素。标准 `D3D11CreateDevice` 仍返回 `0x887a0020`。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用 Hondows 自己的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
 
@@ -73,17 +73,37 @@ python3 tests/smoke.py --kernel /path/to/arm64/linux
 
 ### 桌面与图形真机回归
 
-使用 Zig 构建两个独立的原生 ARM64 Windows 测试程序。程序源码和构建方式在仓库里，随包只交付运行时。
+使用 Zig 构建原生 ARM64 Windows 测试程序。程序源码和构建方式在仓库里，随包只交付运行时。
 
 ```bash
 zig c++ -target aarch64-windows-gnu -std=c++20 -municode -DUNICODE -D_UNICODE \
   -Wl,--subsystem,windows -O2 tests/file-editor.cpp -o Hondows-File-Editor.exe -luser32 -lgdi32 -lshell32
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/graphics.cpp \
   -o Hondows-Graphics.exe -ld3d11 -lopengl32 -lgdi32 -luser32
+zig c++ -target aarch64-windows-gnu -O2 tests/sections.cpp -o Hondows-Sections.exe
 ```
 
-在 D 盘放入这两个测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已验证此流程，包括重启应用后恢复 E 盘授权。第三方编辑器仍需独立验证。
+在 D 盘放入测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已验证此流程、重启应用后恢复 E 盘授权，以及从 D 盘导出到鸿蒙「文档」后逐字节核对文件。第三方编辑器仍需独立验证。
 
 给图形测试程序传入 `opengl`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。「检测图形」可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
+
+给 `Hondows-Sections.exe` 传入一个尚不存在的临时文件路径。SLG-W10 上已验证空文件映射返回 `0xc0000156`，超长只读映射返回 `0xc0000040`，可写映射把文件扩展到 16 KiB。
+
+### 实验图形通道
+
+从固定版本的 PocketNT 源码构建原生 ARM64 用户态驱动和通道测试。
+
+```bash
+scripts/prepare-pocketnt.sh
+mkdir -p out/guest
+zig c++ -target aarch64-windows-gnu -O2 -s -fno-exceptions -fno-rtti -Wno-pragma-pack \
+  -shared -o out/guest/pntd3d.dll out/pocketnt-source/driver/umd/*.cpp -luser32 -lntdll
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 \
+  -I out/pocketnt-source/driver/umd -I out/pocketnt-source/driver/gpu \
+  tests/graphics-transport.cpp out/pocketnt-source/driver/umd/client.cpp \
+  -o out/guest/Hondows-Graphics-Transport.exe -lntdll
+```
+
+将驱动放入活动镜像的 `Windows/System32`，将测试程序放入 D 盘。在应用的 `files/hondows/` 写入内容为 `1` 的 `gpu.experimental` 后重启 Windows 会话。运行 `D:\Hondows-Graphics-Transport.exe`，预期日志分别报告三轮 Vulkan 拷贝以及 256 个像素通过校验，进程退出码为 0。写入 `0` 后重启会话可关闭实验通道。
 
 项目使用 [GPL-3.0](LICENSE)。
