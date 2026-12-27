@@ -201,7 +201,7 @@ zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/scroll-window.cpp \
 
 SLG-W10 上的签名 Release 1000078 和 1000079 均通过像素检查。七组各 96 次滚动的中位耗时从 117.8 ms 降至 32.4 ms。Release 1000079 的一次「此电脑」采样中，界面线程的 81 次 `NtUserScrollWindowEx` 合计约 14 ms。各版本首次拍到盘符的时间差小于截图采样间隔。
 
-调试原生 ARM64 Win32k 直调时，在应用私有目录将 `trace.win32k-direct` 写为 `1`，并重开 Windows。直调只接入 `NtUserGetProp` 和 `NtUserGetAncestor` 的 ARM64 导出。汇编入口核对线程身份，切换到有保护页的宿主栈，并用宿主的 x18 调用 C++。用户锁忙、线程控制请求待处理或入口栈尚未注册时，查询走原有的断点分发。x64、详细延迟采样会话和默认配置沿用断点分发。 [Windows ARM64 ABI](https://learn.microsoft.com/cpp/build/arm64-windows-abi-conventions)
+平行窗默认直调 `NtUserGetProp` 和 `NtUserGetAncestor` 的原生 ARM64 导出。汇编入口核对线程身份，切换到有保护页的宿主栈，并用宿主的 x18 调用 C++。用户锁忙、线程控制请求待处理或入口栈尚未注册时，查询走原有的断点分发。x64 和开启逐调用日志、延迟追踪、调用计数或像素监视的会话也走断点分发。调试时，可把应用私有目录的 `trace.win32k-direct` 写为 `0` 并重开 Windows 来关闭直调，清空该文件后恢复默认。 [Windows ARM64 ABI](https://learn.microsoft.com/cpp/build/arm64-windows-abi-conventions)
 
 ```bash
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/win32k-leaf.cpp tests/win32k-leaf-arm64.S \
@@ -210,7 +210,7 @@ zig c++ -target x86_64-windows-gnu -std=c++20 -O2 tests/win32k-leaf.cpp \
   -o ParallelWin-Win32k-X64.exe -luser32
 ```
 
-同一台设备用开关开启和关闭各运行一遍。ARM64 测试核对寄存器、栈、嵌套窗口回调及并发查询时的挂起与恢复。x64 测试核对嵌套窗口回调和并发查询。完成后将 `trace.win32k-direct` 改为 `0` 并重开 Windows。
+同一台设备用开关开启和关闭各运行一遍。ARM64 测试核对寄存器、栈、嵌套窗口回调及并发查询时的挂起与恢复。传入 `thread-stress` 可用 8 个工作线程重复 1024 次，每次核对挂起上下文的栈地址并等待恢复后的下一次查询。x64 测试核对嵌套窗口回调和并发查询。完成后恢复原调试设置并重开 Windows。
 
 Release 1000075 在 SLG-W10 上开启直调后，两项 ARM64 查询的微基准中位数从每次约 41 µs 降到约 0.2 µs，ARM64 回归通过，会话日志也确认了窗口回调内的直调。相同构建下，「此电脑」首次拍到盘符的单次样本从 2.94 秒变为 2.33 秒，差值约为一帧截图采样间隔。Release 1000074 的 x64 普通窗口回调和并发查询通过，额外的 `thread-control` 压力用例在关闭直调时已触发 fast-fail，退出码为 `0xc0000409`。
 
@@ -226,6 +226,8 @@ zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/explorer-navigation.cpp
 比较直调开关时，将 `trace.explorer` 和 `trace.latency` 置为 `0`。按 `0,1,1,0,1,0,0,1` 的顺序设置 `trace.win32k-direct`，每次改动后重开 Windows。等回收站窗口绘制稳定后运行探针，每次测量四次导航，将第一次和后三次分别统计。确认开启组日志里有 `direct ARM64 leaf dispatch active in a window callback`，然后恢复原调试设置。SLG-W10 的 2800×1840 桌面上，本轮探针参数为 `175,1402,50,415,675,1300,611,4`。
 
 签名 Release 1000092 在 SLG-W10 的简体中文 25H2 镜像上完成了 8 次会话、32 次导航，检测区间宽度的中位数为 9.2 ms。开启两项 ARM64 直调后，每次会话的首次导航中位数从 2.26 秒降至 1.96 秒，四对样本各缩短约 0.14–0.37 秒。会话内重复导航的中位数从 2.74 秒降至 2.36 秒，关闭组范围为 2.22–4.12 秒，开启组范围为 2.07–2.70 秒。
+
+签名 Release 1000094 默认启用这两项查询的 ARM64 直调。SLG-W10 上通过了 1024 次挂起和恢复、x64 窗口回调和并发查询，以及三次「此电脑」导航。首次出现 C、D 盘容量条约耗时 2.00 秒。原版记事本从 D 盘打开 UTF-8 文件，通过鸿蒙拼音输入「测试」，按 Ctrl+S 保存并重新打开，宿主读回内容逐字节一致。开启逐调用日志后，两项查询均出现在普通分发的日志中。将直调开关显式设为 `0` 后，ARM64 探针也通过了回调、寄存器和线程控制测试。
 
 运行 `Hondows-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
 

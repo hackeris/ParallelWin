@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -48,13 +49,14 @@ bool directory(const std::string& path)
            lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && access(path.c_str(), R_OK | X_OK) == 0;
 }
 
-bool trace_enabled(const std::string& home, const char* name)
+bool trace_enabled(const std::string& home, const char* name, bool default_enabled = false)
 {
     const int fd = open((home + '/' + name).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
+    if (fd < 0) return errno == ENOENT && default_enabled;
     char value = 0;
     const auto bytes = read(fd, &value, sizeof(value));
     close(fd);
+    if (bytes == 0) return default_enabled;
     return bytes == 1 && value == '1';
 }
 }
@@ -88,7 +90,7 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
     }
     if (trace_enabled(home, "trace.explorer"))
         setenv("HONDOWS_EXPLORER_TRACE_DIR", home.c_str(), 1);
-    if (trace_enabled(home, "trace.win32k-direct"))
+    if (trace_enabled(home, "trace.win32k-direct", true))
         setenv("POCKETNT_WIN32K_DIRECT", "1", 1);
     std::vector<std::string> command = {"pocketnt", "--root", windows_root(home), "--log", log,
                                         trace ? "-vv" : "-v", "--session", socket};

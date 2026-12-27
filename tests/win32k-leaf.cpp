@@ -31,16 +31,25 @@ struct Worker {
     HWND parent;
     HANDLE running;
     LONG stop = 0;
+    LONG queries = 0;
+#if defined(__aarch64__)
+    ULONG_PTR stack_low = 0;
+    ULONG_PTR stack_high = 0;
+#endif
 };
 
 DWORD WINAPI query_thread(void* argument)
 {
     auto& worker = *static_cast<Worker*>(argument);
+#if defined(__aarch64__)
+    GetCurrentThreadStackLimits(&worker.stack_low, &worker.stack_high);
+#endif
     bool ready = false;
     do {
         if (GetAncestor(worker.window, GA_PARENT) != worker.parent ||
             GetPropW(worker.window, MAKEINTATOM(property_atom)) != reinterpret_cast<HANDLE>(mark))
             return 1;
+        InterlockedIncrement(&worker.queries);
         if (!ready) {
             SetEvent(worker.running);
             ready = true;
@@ -49,13 +58,13 @@ DWORD WINAPI query_thread(void* argument)
     return 0;
 }
 
-bool check_thread(HWND window, HWND parent, bool suspend)
+bool check_thread(HWND window, HWND parent, int suspensions)
 {
     Worker worker{window, parent, CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     if (!worker.running) return false;
     HANDLE thread = CreateThread(nullptr, 0, query_thread, &worker, 0, nullptr);
     bool ok = thread && WaitForSingleObject(worker.running, 2000) == WAIT_OBJECT_0;
-    for (int pass = 0; suspend && ok && pass < 10; ++pass) {
+    for (int pass = 0; ok && pass < suspensions; ++pass) {
         if (SuspendThread(thread) == DWORD(-1)) {
             ok = false;
             break;
@@ -63,7 +72,20 @@ bool check_thread(HWND window, HWND parent, bool suspend)
         CONTEXT context{};
         context.ContextFlags = CONTEXT_CONTROL;
         const BOOL got_context = GetThreadContext(thread, &context);
+        const LONG previous = InterlockedCompareExchange(&worker.queries, 0, 0);
         ok = ResumeThread(thread) != DWORD(-1) && got_context;
+#if defined(__aarch64__)
+        if (ok && (context.Sp < worker.stack_low || context.Sp > worker.stack_high)) {
+            std::puts("WIN32K_LEAF suspended context did not report the Windows thread stack");
+            ok = false;
+        }
+#endif
+        if (ok) {
+            const auto deadline = GetTickCount64() + 2000;
+            while (InterlockedCompareExchange(&worker.queries, 0, 0) == previous && GetTickCount64() < deadline)
+                Sleep(1);
+            ok = InterlockedCompareExchange(&worker.queries, 0, 0) != previous;
+        }
     }
     InterlockedExchange(&worker.stop, 1);
     DWORD status = 1;
@@ -92,7 +114,7 @@ bool measure(const char* name, Query query, LONGLONG frequency)
 }
 }
 
-int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
+int main(int argc, char* argv[])
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const auto instance = GetModuleHandleW(nullptr);
@@ -123,13 +145,17 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
         return 5;
     }
     std::puts("WIN32K_LEAF guest registers and stack passed");
-    const bool suspend = true;
+    const bool stress = argc == 2 && std::strcmp(argv[1], "thread-stress") == 0;
+    const int suspensions = stress ? 128 : 10;
+    const int workers = stress ? 8 : 1;
 #else
-    const bool suspend = argc == 2 && std::strcmp(argv[1], "thread-control") == 0;
+    const int suspensions = argc == 2 && std::strcmp(argv[1], "thread-control") == 0 ? 10 : 0;
+    const int workers = 1;
 #endif
-    if (!check_thread(child, parent, suspend)) return 6;
-    std::puts(suspend ? "WIN32K_LEAF concurrent queries and suspend/resume passed" :
-                        "WIN32K_LEAF concurrent queries passed");
+    for (int worker = 0; worker < workers; ++worker)
+        if (!check_thread(child, parent, suspensions)) return 6;
+    std::printf("WIN32K_LEAF concurrent queries passed with %d workers and %d suspend/resume cycles\n",
+                workers, workers * suspensions);
 
     LARGE_INTEGER frequency{};
     if (!QueryPerformanceFrequency(&frequency)) return 7;

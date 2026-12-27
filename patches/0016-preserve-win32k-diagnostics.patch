@@ -1,0 +1,16 @@
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -87,8 +87,10 @@
+ 
+ bool leaf_enabled() {
++    // These diagnostics run in the ordinary dispatcher.
+     static const bool enabled = std::getenv("POCKETNT_WIN32K_DIRECT") &&
+-        !std::getenv("HONDOWS_EXPLORER_TRACE_DIR") && !std::getenv("POCKETNT_SLOW");
+-    return enabled && !g_ec;
++        !std::getenv("HONDOWS_EXPLORER_TRACE_DIR") && !std::getenv("POCKETNT_SLOW") &&
++        !std::getenv("POCKETNT_COUNT") && !std::getenv("POCKETNT_WATCH");
++    return enabled && !g_ec && g_verbose < 2;
+ }
+ 
+ bool direct_leaf(u32 number) {
