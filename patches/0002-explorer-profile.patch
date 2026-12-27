@@ -1,0 +1,133 @@
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -15,6 +15,12 @@
+ #include <cstdlib>
+ #include <chrono>
+ #include <cstring>
++#include <ctime>
++#include <new>
++#ifdef __OHOS__
++#include <fcntl.h>
++#include <sys/mman.h>
++#endif
+ #include <string>
+ #include <unordered_map>
+ #include <deque>
+@@ -240,8 +246,116 @@
+     logf("[count] %.0f calls a second:%s", calls / s, line.c_str());
+ }
+ 
++#ifdef __OHOS__
++namespace {
++constexpr u32 kTraceCapacity = 131072;
++struct ExplorerEvent {
++    u64 began;
++    u64 finished;
++    u32 tid;
++    u32 number;
++    char name[48];
++};
++
++struct ExplorerTrace {
++    char magic[8];
++    u64 realtime;
++    u64 monotonic;
++    u32 claimed;
++    u32 capacity;
++    ExplorerEvent events[kTraceCapacity];
++};
++
++static_assert(offsetof(ExplorerTrace, events) == 32 && sizeof(ExplorerEvent) == 72);
++
++u64 timestamp(clockid_t clock) {
++    timespec stamp{};
++    clock_gettime(clock, &stamp);
++    return u64(stamp.tv_sec) * 1000000000 + u64(stamp.tv_nsec);
++}
++
++ExplorerTrace* open_explorer_trace(const char* directory) {
++    const std::string path = std::string(directory) + "/explorer-" + std::to_string(getpid()) + ".trace";
++    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++    if (fd < 0) return nullptr;
++    void* mapping = MAP_FAILED;
++    if (ftruncate(fd, sizeof(ExplorerTrace)) == 0)
++        mapping = mmap(nullptr, sizeof(ExplorerTrace), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (mapping == MAP_FAILED) return nullptr;
++
++    auto* trace = new (mapping) ExplorerTrace;
++    std::memcpy(trace->magic, "PNTEXPL1", sizeof(trace->magic));
++    trace->realtime = timestamp(CLOCK_REALTIME);
++    trace->monotonic = timestamp(CLOCK_MONOTONIC);
++    trace->claimed = 0;
++    trace->capacity = kTraceCapacity;
++    logf("[profile] Explorer system calls are recorded in explorer-%d.trace", getpid());
++    return trace;
++}
++
++ExplorerTrace* armed_explorer_trace(const char* directory) {
++    static const bool explorer = [] {
++        const auto& image = process().image_path;
++        const size_t slash = image.find_last_of(u'\\');
++        return slash != std::u16string::npos && upcase(image.substr(slash + 1)) == u"EXPLORER.EXE";
++    }();
++    if (!explorer) return nullptr;
++
++    static std::atomic<ExplorerTrace*> active{nullptr};
++    if (auto* trace = active.load(std::memory_order_acquire)) return trace;
++
++    static std::atomic<u64> next_check{0};
++    u64 check = next_check.load(std::memory_order_relaxed);
++    const u64 now = timestamp(CLOCK_MONOTONIC);
++    if (now < check || !next_check.compare_exchange_strong(check, now + 50000000, std::memory_order_relaxed))
++        return nullptr;
++
++    static const std::string marker = std::string(directory) + "/trace.explorer";
++    const int fd = open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++    if (fd < 0) return nullptr;
++    char mode = 0;
++    const ssize_t count = read(fd, &mode, 1);
++    close(fd);
++    if (count != 1 || mode != '2') return nullptr;
++
++    static ExplorerTrace* trace = open_explorer_trace(directory);
++    active.store(trace, std::memory_order_release);
++    return trace;
++}
++
++class ExplorerCall {
++public:
++    ExplorerCall(u32 ssn, const char* name, Call& c) {
++        static const char* directory = std::getenv("HONDOWS_EXPLORER_TRACE_DIR");
++        if (!directory || !c.th || process().image_path.empty()) return;
++        ExplorerTrace* trace = armed_explorer_trace(directory);
++        if (!trace) return;
++        const u32 index = __atomic_fetch_add(&trace->claimed, 1u, __ATOMIC_RELAXED);
++        if (index >= trace->capacity) return;
++        event = &trace->events[index];
++        event->tid = static_cast<u32>(c.th->tid);
++        event->number = ssn;
++        if (name) std::strncpy(event->name, name, sizeof(event->name) - 1);
++        __atomic_store_n(&event->began, timestamp(CLOCK_MONOTONIC), __ATOMIC_RELEASE);
++    }
++
++    ~ExplorerCall() {
++        if (event)
++            __atomic_store_n(&event->finished, timestamp(CLOCK_MONOTONIC), __ATOMIC_RELEASE);
++    }
++
++private:
++    ExplorerEvent* event = nullptr;
++};
++}
++#endif
++
+ void dispatch_syscall(u32 ssn, Call& c) {
+     const Slot& s = g_table[ssn & 0xFFFF];
++#ifdef __OHOS__
++    ExplorerCall trace(ssn, s.name, c);
++#endif
+     u64 r;
+     // A thread becomes a GUI thread on its first win32k call.
+     // One lock guards win32k's state, for the length of a service (graphics kernel calls apart).

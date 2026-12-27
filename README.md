@@ -143,6 +143,17 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.
 
 签名 Release 1000068 在 SLG-W10 的简体中文 25H2 镜像中首次切到「此电脑」时，盘符和容量约 2–3 秒后出现，挂载 E 盘的样本耗时相近。逐项查询盘符和卷信息在 0.22 ms 以内，Shell 枚举 C、D 盘约 198 ms，枚举 C、D、E 盘约 209 ms。两个样本中都观察到 Explorer 的 `INTENTAPI_UPDATE` 同步窗口消息，分别耗时 671 ms 和 584 ms，包含 Windows 窗口回调的执行时间。
 
+需要统计整个界面切换期间的调用量时，在同一私有目录将 `trace.explorer` 写为 `1` 并重开 Windows。等资源管理器加载完当前页面，将文件改为 `2`。会话日志出现 `[profile]` 后开始点击，记录点击和盘符首次出现时的设备 Unix 毫秒时间戳，并导出日志中指明的 `explorer-*.trace`。分析脚本按线程统计开始于该区间的 NT 和 Win32k 调用，并计算落在区间内的分发耗时。独占耗时扣除同线程的嵌套调用，仍包含该调用执行的窗口回调和等待。信号投递和返回在分发前后发生。
+
+```bash
+python3 tests/explorer-syscalls.py "${EXPLORER_TRACE:?}" \
+  --start-ms "${CLICK_MS:?}" --end-ms "${DRIVES_VISIBLE_MS:?}"
+```
+
+每个文件最多记录 131072 次调用。完成测试后将 `trace.explorer` 改为 `0` 并重新打开 Windows。
+
+签名 Release 1000071 的一次 C、D 盘复测中，从点击到首次拍到盘符的采样窗口为 2.98 秒。Explorer 发起 46331 次调用，其中 27085 次经过 Win32k。最活跃的界面线程发起了 39969 次调用。扣除嵌套调用后，该线程的 `NtUserMessageCall` 累计约 818 ms，`NtGdiCreateDIBSection` 约 335 ms，共调用 208 次。采样窗口以设备截图时间为界，时间统计包含等待与 Windows 回调。
+
 运行 `Hondows-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
 
 在全屏下点击两个相隔较远的位置，再拖动一次。探针的 `preceding move matched` 表示 Windows 在按钮消息前已收到同一坐标的移动消息。Release 1000050 在 SLG-W10 验证了点击和拖动的消息顺序，拖动时移动消息保留左键按住的状态。x64 Dear ImGui 示例也在全屏下验证了从窗口空白处直接点按钮，每次点击计数增加一次。 [Win32 鼠标移动消息](https://learn.microsoft.com/windows/win32/inputdev/wm-mousemove)
