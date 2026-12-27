@@ -38,6 +38,7 @@ struct FrameHeader {
 std::string socket_name;
 int socket_fd = -1;
 std::string lines;
+std::string ime_focus;
 std::deque<int> frame_fds;
 void* mapping = MAP_FAILED;
 size_t mapped_size = 0;
@@ -64,6 +65,7 @@ void close_socket()
     socket_fd = -1;
     sent = {};
     lines.clear();
+    ime_focus.clear();
     for (const int fd : frame_fds) close(fd);
     frame_fds.clear();
     clear_frame();
@@ -167,6 +169,7 @@ bool receive()
             const auto line = lines.substr(0, newline);
             lines.erase(0, newline + 1);
             if (line.starts_with("f ") && !map_frame(line)) return false;
+            if (line.starts_with("I ")) ime_focus = line.substr(2);
         }
         if (lines.size() > 256 * 1024) return false;
     }
@@ -305,4 +308,6 @@ void pointer(int x, int y, int buttons)
     send_line("m " + std::to_string(x * (displayed.width - 1) / 10000) + " " +
               std::to_string(y * (displayed.height - 1) / 10000) + " " + std::to_string(buttons));
 }
+
+const std::string& text_focus() { return ime_focus; }
 }

@@ -3,12 +3,17 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { systemDateTime } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import nt from 'libhondows.so';
+import { DesktopIme } from './DesktopIme';
 import { mouseButton, windowsKey } from './DesktopInput';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplicationFiles, importFile, setSharedFolder,
   sharedName, sharedUri, supportsSharedFolder } from './DesktopFiles';
 
 const DESKTOP_FOCUS: string = 'windows-desktop';
 const GRAPHICS_SETTINGS: string = '/gpu.experimental';
+
+enum DesktopPanel {
+  Closed, Menu, Keyboard, Programs, Files, Log
+}
 
 class DesktopSurface extends XComponentController {
   onSurfaceCreated(id: string): void {
@@ -34,7 +39,7 @@ struct Index {
   @State private status: string = '请选择 Windows 11 ARM64 安装镜像';
   @State private details: string = '';
   @State private fullscreen: boolean = false;
-  @State private showKeyboard: boolean = false;
+  @State private desktopPanel: DesktopPanel = DesktopPanel.Closed;
   @State private showFiles: boolean = false;
   @State private showGraphics: boolean = false;
   @State private hardwareGraphics: boolean = false;
@@ -64,6 +69,9 @@ struct Index {
   private scrollX: number = 0;
   private scrollY: number = 0;
   private controller: DesktopSurface = new DesktopSurface();
+  private ime: DesktopIme = new DesktopIme();
+  private desktopFocused: boolean = false;
+  private pageVisible: boolean = true;
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -102,17 +110,24 @@ struct Index {
   aboutToDisappear(): void {
     clearInterval(this.timer);
     clearTimeout(this.resizeTimer);
+    this.ime.sync('', this.getUIContext());
     this.releaseInput();
     nt.stop();
   }
 
   onPageHide(): void {
+    this.pageVisible = false;
+    this.ime.sync('', this.getUIContext());
     this.releaseInput();
+  }
+
+  onPageShow(): void {
+    this.pageVisible = true;
   }
 
   onBackPress(): boolean {
     if (this.fullscreen) {
-      this.arrangeWindow(false);
+      this.selectDesktopPanel(this.desktopPanel === DesktopPanel.Closed ? DesktopPanel.Menu : DesktopPanel.Closed);
       return true;
     }
     return false;
@@ -132,6 +147,12 @@ struct Index {
 
   private tick(): void {
     const state = nt.poll();
+    if (state === 2 && this.fullscreen && this.pageVisible && this.desktopFocused &&
+        this.desktopPanel === DesktopPanel.Closed) {
+      this.ime.sync(nt.textFocus(), this.getUIContext());
+    } else {
+      this.ime.sync('', this.getUIContext());
+    }
     if (state === 3 && Date.now() >= this.nextInstallUpdate) {
       this.nextInstallUpdate = Date.now() + 750;
       void this.updateInstallProgress();
@@ -339,8 +360,11 @@ struct Index {
   }
 
   private launch(): void {
+    if (this.mode !== 2 || this.busy) return;
     if (!nt.launch(this.program.trim(), this.programArgument.trim())) {
       this.status = '启动请求未发送，请检查程序路径和会话状态';
+    } else if (this.fullscreen) {
+      this.selectDesktopPanel(DesktopPanel.Closed);
     }
   }
 
@@ -348,7 +372,7 @@ struct Index {
     this.releaseInput();
     this.fullscreen = fullscreen;
     this.showFiles = false;
-    this.showKeyboard = false;
+    this.desktopPanel = DesktopPanel.Closed;
     this.getUIContext().setKeyboardAvoidMode(fullscreen ? KeyboardAvoidMode.NONE : KeyboardAvoidMode.OFFSET);
     const context = this.context();
     this.windowChange = this.windowChange.then(async () => {
@@ -381,6 +405,20 @@ struct Index {
 
   private focusDesktop(): void {
     this.getUIContext().getFocusController().requestFocus(DESKTOP_FOCUS);
+  }
+
+  private selectDesktopPanel(panel: DesktopPanel): void {
+    this.desktopPanel = panel;
+    if (panel === DesktopPanel.Closed) {
+      this.focusDesktop();
+      return;
+    }
+    this.releaseInput();
+    if (panel === DesktopPanel.Files) {
+      void this.refreshFiles();
+    } else if (panel === DesktopPanel.Log) {
+      void this.loadLog();
+    }
   }
 
   private resizeDesktop(area: Area): void {
@@ -427,6 +465,7 @@ struct Index {
       return;
     }
     if (event.type === TouchType.Down && this.finger === -1 && event.changedTouches.length) {
+      this.desktopPanel = DesktopPanel.Closed;
       this.focusDesktop();
       this.finger = event.changedTouches[0].id;
       this.buttons = 1;
@@ -447,6 +486,7 @@ struct Index {
       return;
     }
     if (event.action === MouseAction.Press) {
+      this.desktopPanel = DesktopPanel.Closed;
       this.focusDesktop();
       this.buttons |= mouseButton(event.button);
     } else if (event.action === MouseAction.Release) {
@@ -534,6 +574,10 @@ struct Index {
       this.details = '';
       return;
     }
+    await this.loadLog();
+  }
+
+  private async loadLog(): Promise<void> {
     const path = this.home + (this.lastLog || (this.exists(this.home + '/session.log') ? '/session.log' : '/install.log'));
     try {
       const stats = await fs.stat(path);
@@ -581,7 +625,11 @@ struct Index {
         Button('导入文件').enabled(!this.busy).onClick(() => void this.transfer(false));
         Button('刷新文件').enabled(!this.busy).onClick(() => void this.refreshFiles());
         if (this.mode === 2) {
-          Button('打开 D 盘').onClick(() => nt.launch('explorer.exe', 'D:\\'));
+          Button('打开 D 盘').onClick(() => {
+            if (nt.launch('explorer.exe', 'D:\\') && this.fullscreen) {
+              this.selectDesktopPanel(DesktopPanel.Closed);
+            }
+          });
         }
       }.width('100%');
       if (this.files.length) {
@@ -621,11 +669,97 @@ struct Index {
       Button('发送').onClick(() => {
         nt.text(this.input);
         this.input = '';
-        this.focusDesktop();
+        this.selectDesktopPanel(DesktopPanel.Closed);
       });
       Button('回车').onClick(() => nt.key(13));
       Button('退格').onClick(() => nt.key(8));
     }.width('100%');
+  }
+
+  @Builder
+  private ProgramPanel() {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        TextInput({ placeholder: 'Windows 程序名或路径', text: this.program })
+          .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
+          .layoutWeight(2)
+          .onChange((value: string) => this.program = value)
+          .onSubmit(() => this.launch());
+        TextInput({ placeholder: '文件路径或参数', text: this.programArgument })
+          .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
+          .layoutWeight(1)
+          .onChange((value: string) => this.programArgument = value)
+          .onSubmit(() => this.launch());
+      }.width('100%');
+      Row({ space: 8 }) {
+        Button('导入应用').enabled(!this.busy).onClick(() => void this.importExecutable());
+        Button('运行').enabled(this.mode === 2 && !this.busy).onClick(() => this.launch());
+        if (this.mode === 2) {
+          Button('重新打开桌面').enabled(!this.busy).onClick(() => {
+            if (nt.launch('pntshell.exe')) {
+              this.selectDesktopPanel(DesktopPanel.Closed);
+            } else {
+              this.status = '桌面启动请求未发送';
+            }
+          });
+        }
+      }.width('100%').justifyContent(FlexAlign.End);
+    }.width('100%');
+  }
+
+  @Builder
+  private DesktopTools() {
+    if (this.desktopPanel === DesktopPanel.Closed) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(18).fontColor(['#D8F2EC']);
+      }
+        .width(44).height(44)
+        .id('desktop-tools')
+        .backgroundColor('#B31A2935')
+        .accessibilityGroup(true)
+        .accessibilityText('桌面工具')
+        .accessibilityDescription('桌面工具')
+        .position({ x: '100%', y: '20%' }).markAnchor({ x: 52, y: '50%' })
+        .onClick(() => this.selectDesktopPanel(DesktopPanel.Menu));
+    } else {
+      Column({ space: 8 }) {
+        if (this.desktopPanel === DesktopPanel.Menu) {
+          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End }) {
+            Button('中文输入').margin(4).enabled(this.mode === 2)
+              .onClick(() => this.selectDesktopPanel(DesktopPanel.Keyboard));
+            Button('应用').margin(4).enabled(this.mode === 2)
+              .onClick(() => this.selectDesktopPanel(DesktopPanel.Programs));
+            Button('文件').margin(4).enabled(this.mode === 2)
+              .onClick(() => this.selectDesktopPanel(DesktopPanel.Files));
+            Button('查看日志').margin(4).onClick(() => this.selectDesktopPanel(DesktopPanel.Log));
+            Button('结束会话').margin(4).enabled(!this.busy).onClick(() => nt.stop());
+            Button('收起').margin(4).onClick(() => this.selectDesktopPanel(DesktopPanel.Closed));
+          }.width('100%');
+        } else {
+          Row({ space: 8 }) {
+            Blank();
+            Button('返回工具').onClick(() => this.selectDesktopPanel(DesktopPanel.Menu));
+            Button('收起').onClick(() => this.selectDesktopPanel(DesktopPanel.Closed));
+          }.width('100%');
+          if (this.desktopPanel === DesktopPanel.Keyboard) {
+            this.KeyboardBar();
+          } else if (this.desktopPanel === DesktopPanel.Programs) {
+            this.ProgramPanel();
+            Text(this.status).fontColor('#A8C2D0').width('100%');
+          } else if (this.desktopPanel === DesktopPanel.Files) {
+            this.FilesPanel();
+            Text(this.status).fontColor('#A8C2D0').width('100%');
+          } else if (this.desktopPanel === DesktopPanel.Log) {
+            Scroll() {
+              Text(this.details).fontColor('#D8F2EC').fontSize(13).width('100%');
+            }.width('100%').height(180);
+          }
+        }
+      }
+        .width('96%').constraintSize({ maxWidth: 700 })
+        .padding(8).backgroundColor('#19242E').borderRadius(12)
+        .position({ x: '98%', y: 8 }).markAnchor({ x: '100%', y: 0 });
+    }
   }
 
   build() {
@@ -685,24 +819,7 @@ struct Index {
               .onClick(() => void this.importWindows());
           }.width('100%');
         } else {
-          Row({ space: 8 }) {
-            TextInput({ placeholder: 'System32 程序名或 C 盘路径', text: this.program })
-              .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
-              .layoutWeight(1)
-              .onChange((value: string) => this.program = value)
-              .onSubmit(() => this.launch());
-            TextInput({ placeholder: '文件路径或参数', text: this.programArgument })
-              .fontColor('#D8F2EC').placeholderColor('#A8C2D0').width('24%')
-              .onChange((value: string) => this.programArgument = value)
-              .onSubmit(() => this.launch());
-            Button('导入应用').enabled(!this.busy).onClick(() => void this.importExecutable());
-            Button('运行').enabled(this.mode === 2).onClick(() => this.launch());
-            Button('Windows 桌面').enabled(this.mode === 2).onClick(() => {
-              if (!nt.launch('pntshell.exe')) {
-                this.status = '桌面启动请求未发送';
-              }
-            });
-          }.width('100%');
+          this.ProgramPanel();
         }
 
         if (this.showGraphics && this.mode === 0) {
@@ -729,17 +846,14 @@ struct Index {
           .onMouse((event: MouseEvent) => this.handleMouse(event))
           .onAxisEvent((event: AxisEvent) => this.handleWheel(event))
           .onKeyEvent((event: KeyEvent): boolean => this.handleKey(event))
-          .onBlur(() => this.releaseInput());
+          .onFocus(() => this.desktopFocused = true)
+          .onBlur(() => {
+            this.desktopFocused = false;
+            this.ime.sync('', this.getUIContext());
+            this.releaseInput();
+          });
         if (this.fullscreen) {
-          Column({ space: 6 }) {
-            Row({ space: 6 }) {
-              Button('中文输入').onClick(() => this.showKeyboard = !this.showKeyboard);
-              Button('退出全屏').onClick(() => this.arrangeWindow(false));
-            }.width('100%').justifyContent(FlexAlign.End);
-            if (this.showKeyboard) {
-              this.KeyboardBar();
-            }
-          }.width('100%').padding(4).position({ x: 0, y: 0 });
+          this.DesktopTools();
         }
       }.width('100%').layoutWeight(1).backgroundColor('#071018')
         .onAreaChange((_old: Area, area: Area) => this.resizeDesktop(area));

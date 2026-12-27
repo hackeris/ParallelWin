@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -57,15 +58,14 @@ napi_value string_value(napi_env env, const std::string& value)
     return result;
 }
 
-std::string text_value(napi_env env, napi_value value)
+std::string text_value(napi_env env, napi_value value, bool multiline = false)
 {
     size_t length = 0;
     if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok || length > 4096) return {};
     std::string result(length + 1, '\0');
     if (napi_get_value_string_utf8(env, value, result.data(), result.size(), &length) != napi_ok) return {};
     result.resize(length);
-    if (result.find('\0') != std::string::npos || result.find('\n') != std::string::npos ||
-        result.find('\r') != std::string::npos) return {};
+    if (result.find('\0') != std::string::npos || (!multiline && result.find_first_of("\r\n") != std::string::npos)) return {};
     return result;
 }
 
@@ -271,6 +271,31 @@ napi_value type_text(napi_env env, napi_callback_info info)
     return nullptr;
 }
 
+napi_value text_focus(napi_env env, napi_callback_info)
+{
+    return string_value(env, display::text_focus());
+}
+
+napi_value ime_edit(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value args[3]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 3) return nullptr;
+    const auto focus = text_value(env, args[0]);
+    const auto action = text_value(env, args[1]);
+    if (focus.empty() || !display::text_focus().starts_with(focus + ' ') || action.size() != 1 ||
+        std::string_view("tbde").find(action.front()) == std::string_view::npos) return nullptr;
+    std::string line = "J " + focus + ' ' + action + ' ';
+    for (const char ch : text_value(env, args[2], action == "t")) {
+        if (ch == '\\') line += "\\\\";
+        else if (ch == '\n') line += "\\n";
+        else if (ch != '\r') line += ch;
+    }
+    display::send_line(line);
+    return nullptr;
+}
+
 napi_value key(napi_env env, napi_callback_info info)
 {
     size_t argc = 2;
@@ -317,6 +342,8 @@ napi_value setup_exports(napi_env env, napi_value exports)
         {"launch", nullptr, launch, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pointer", nullptr, pointer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"text", nullptr, type_text, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"textFocus", nullptr, text_focus, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"imeEdit", nullptr, ime_edit, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"key", nullptr, key, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"wheel", nullptr, wheel, nullptr, nullptr, nullptr, napi_default, nullptr},
     };

@@ -9,5 +9,7 @@ export const resizeDesktop: (width: number, height: number) => void;
 export const launch: (program: string, argument?: string) => boolean;
 export const pointer: (x: number, y: number, buttons: number) => void;
 export const text: (value: string) => void;
+export const textFocus: () => string;
+export const imeEdit: (focus: string, action: string, value: string) => void;
 export const key: (value: number, down?: boolean) => void;
 export const wheel: (vertical: number, horizontal: number) => void;

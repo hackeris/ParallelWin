@@ -1861,6 +1861,23 @@ index bef6b6d..010ba91 100644
  
      // Clears PAGE_GUARD from the page containing addr. Returns false when it had none.
      bool clear_guard(u64 addr);
+diff --git a/kernel/src/win32k/caret.cpp b/kernel/src/win32k/caret.cpp
+index 95ce9d9..b8156f8 100644
+--- a/kernel/src/win32k/caret.cpp
++++ b/kernel/src/win32k/caret.cpp
+@@ -38,6 +38,12 @@ bool caret_position(Rect& r, Rect* in) {
+     return !r.empty();
+ }
+ 
++bool has_text_caret(u64 hwnd) {
++    if (!session_has(SLOT_CARET)) return false;
++    const auto& k = caret();
++    return k.hwnd == hwnd && k.hidden <= 0 && !place(k).empty();
++}
++
+ void draw_caret(u32* pixels, i32 width, i32 height, const Rect& part) {
+     Caret& k = caret();
+     if (!k.hwnd || k.hidden > 0) return;
 diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
 index 66e85f8..141315d 100644
 --- a/kernel/src/win32k/dxgk.cpp
@@ -1913,7 +1930,7 @@ index 66e85f8..141315d 100644
          return gpu_escape(*gp<::gpu::Escape>(data));
      PN_INFO("[dxgk] escape type %u code %x, %u bytes, is not known", gp<u32>(p)[2], code, size);
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
-index af982fd..f4fc7eb 100644
+index af982fd..0ff1bf3 100644
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
 @@ -55,6 +55,7 @@
@@ -1924,7 +1941,36 @@ index af982fd..f4fc7eb 100644
  #include "../nls.hpp"
  #include "../nt/power.hpp"
  #include "draw.hpp"
-@@ -760,7 +761,7 @@ i64 now_us() {
+@@ -135,6 +136,10 @@ struct Client {
+     bool closed = false, minimized = false;
+     i32 touch_x = -1, touch_y = -1;
+     u32 touch = 0, shape = 1;
++#ifdef __OHOS__
++    u64 ime_target = 0;
++    bool ime_password = false;
++#endif
+     ~Client() {
+         if (frame) munmap(frame, kFrameHeader + size_t(frame_w) * frame_h * 4);
+         if (memory >= 0) ::close(memory);
+@@ -417,6 +422,17 @@ struct Outside {
+ // What each connection is told of its own part.
+ void look_at(Client& c, std::vector<std::string>& out) {
+     if (!ready()) return;
++#ifdef __OHOS__
++    if (!c.view) {
++        bool password;
++        const u64 target = text_focus(password);
++        if (target != c.ime_target || password != c.ime_password) {
++            c.ime_target = target;
++            c.ime_password = password;
++            out.push_back("I " + std::to_string(target) + (password ? " 1" : " 0"));
++        }
++    }
++#endif
+     if (c.view) {
+         Window* w = window(c.view);
+         if (!w || !w->visible()) {
+@@ -760,7 +776,7 @@ i64 now_us() {
              display().services = 2;
              lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
          } else if (display().services == 2) {
@@ -1933,7 +1979,7 @@ index af982fd..f4fc7eb 100644
                  ke::reap_dead();
                  if (display().accounts.exchange(0) != kAccountsMaking) display().accounts = kAccountsReady;
                  else lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
-@@ -777,7 +778,7 @@ i64 now_us() {
+@@ -777,7 +793,7 @@ i64 now_us() {
              display().event_log = 2;
              run_program("r\t--no-console\t--system\tsc.exe\tstart\tEventLog", true);
          }
@@ -1942,7 +1988,7 @@ index af982fd..f4fc7eb 100644
              logon = -1;
              display().accounts = kAccountsReady;
          }
-@@ -786,7 +787,7 @@ i64 now_us() {
+@@ -786,7 +802,7 @@ i64 now_us() {
              setenv("POCKETNT_THEME_LOADER", "1", 1);
              loader = run_program("r\t--no-console\trundll32.exe\tUXInit.dll,ThemesOnEarlyCreateSession", true);
              unsetenv("POCKETNT_THEME_LOADER");
@@ -1951,7 +1997,7 @@ index af982fd..f4fc7eb 100644
              display().theme = 3;
          }
          // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
-@@ -807,6 +808,9 @@ pid_t run_program(const std::string& line, bool service) {
+@@ -807,6 +823,9 @@ pid_t run_program(const std::string& line, bool service) {
          at = next;
      }
      if (args.size() == g_args.size() + 1) return -1;
@@ -1961,7 +2007,7 @@ index af982fd..f4fc7eb 100644
      std::vector<char*> argv;
      for (auto& a : args) argv.push_back(a.data());
      argv.push_back(nullptr);
-@@ -821,6 +825,7 @@ pid_t run_program(const std::string& line, bool service) {
+@@ -821,6 +840,7 @@ pid_t run_program(const std::string& line, bool service) {
      }
      execv("/proc/self/exe", argv.data());
      _exit(127);
@@ -1969,6 +2015,73 @@ index af982fd..f4fc7eb 100644
  }
  
  void take_line(const std::string& line, Client* from = nullptr) {
+diff --git a/kernel/src/win32k/input.cpp b/kernel/src/win32k/input.cpp
+index de06e3f..1fd08fc 100644
+--- a/kernel/src/win32k/input.cpp
++++ b/kernel/src/win32k/input.cpp
+@@ -444,6 +444,22 @@ void wheel(i32 delta, bool sideways = false) {
+ 
+ }  // namespace
+ 
++u64 text_focus(bool& password) {
++    password = false;
++    if (!session_has(SLOT_INPUT)) return 0;
++    const Queue* q = find_queue(foreground_thread());
++    Window* focus = q ? window(q->focus) : nullptr;
++    if (!focus || !really_visible(focus) || !enabled(focus)) return 0;
++    std::u16string name = focus->cls ? str(focus->cls->name) : u"";
++    for (auto& ch : name) if (ch >= u'A' && ch <= u'Z') ch += u'a' - u'A';
++    const bool edit = name == u"edit" || name.starts_with(u"richedit");
++    if (edit && (focus->style() & 0x800 /*ES_READONLY*/)) return 0;
++    // Scintilla draws its own caret, so a native caret is not always available.
++    if (!edit && name != u"scintilla" && !has_text_caret(focus->hwnd)) return 0;
++    password = edit && (focus->style() & 0x20 /*ES_PASSWORD*/);
++    return focus->hwnd;
++}
++
+ void input_line(const std::string& line) {
+     if (line.size() < 2) return;
+     const char* a = line.c_str() + 2;
+@@ -464,6 +480,39 @@ void input_line(const std::string& line) {
+         for (char16_t ch : s) character(ch == u'\n' ? u'\r' : ch);
+         break;
+     }
++#ifdef __OHOS__
++    case 'J': {
++        // Commits and edits belong to the Windows control to which the IME was attached.
++        unsigned long long target = 0;
++        char action = 0;
++        int at = 0;
++        if (std::sscanf(a, "%llu %c%n", &target, &action, &at) != 2 || a[at] != ' ' || !target) break;
++        ++at;
++        bool password;
++        if (text_focus(password) != target) break;
++        if (action == 't') {
++            std::string text;
++            for (const char* p = a + at; *p; ++p) {
++                if (*p == '\\' && p[1]) {
++                    ++p;
++                    text += *p == 'n' ? '\r' : *p;
++                } else {
++                    text += *p;
++                }
++            }
++            for (char16_t ch : cp_to_utf16(65001, text)) character(ch);
++        } else {
++            unsigned count = 0;
++            if (std::sscanf(a + at, "%u", &count) != 1 || count > 32) break;
++            const u8 vk = action == 'b' ? 8 : action == 'd' ? 46 : action == 'e' ? 13 : 0;
++            if (vk) for (unsigned i = 0; i < count; ++i) {
++                key(vk, true);
++                key(vk, false);
++            }
++        }
++        break;
++    }
++#endif
+     case 'w': {
+         int d = 0;
+         if (std::sscanf(a, "%d", &d) == 1) wheel(d);
 diff --git a/kernel/src/win32k/opengl.cpp b/kernel/src/win32k/opengl.cpp
 new file mode 100644
 index 0000000..eb8892b
@@ -2224,6 +2337,19 @@ index 6f0bdd9..6ddfe84 100644
      if (!k) {
          PN_INFO("[win32k] CreateWindowEx: no class '%s' '%s' (atom %x)", narrow(cname.text).c_str(),
                  narrow(vname.text).c_str(), cname.atom);
+diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+index e50e36b..6f87fc2 100644
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -463,6 +463,8 @@ Display& display();
+ // Draws the caret; r: the part of the frame being composed.
+ void draw_caret(u32* pixels, i32 width, i32 height, const Rect& r);
+ bool caret_position(Rect& r, Rect* in = nullptr);  // in: the window that has it
++bool has_text_caret(u64 hwnd);
++u64 text_focus(bool& password);  // focused text control, if any
+ // The caret of a program that draws its own (drawncaret.cpp), found in what a picture's changes look like.
+ class DrawnCaret {
+ public:
 diff --git a/setup/main.cpp b/setup/main.cpp
 index 6d71356..2d9d82f 100644
 --- a/setup/main.cpp
