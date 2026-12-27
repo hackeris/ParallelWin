@@ -29,7 +29,7 @@ target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base
 add_executable(pntsetup setup_cli.cpp $<TARGET_OBJECTS:nt_setup>)
 target_link_options(pntsetup PRIVATE -static)
 
-add_library(hondows_child SHARED child_entry.cpp $<TARGET_OBJECTS:nt_kernel> $<TARGET_OBJECTS:nt_setup>)
+add_library(hondows_child SHARED child_entry.cpp windows_root.cpp $<TARGET_OBJECTS:nt_kernel> $<TARGET_OBJECTS:nt_setup>)
 target_link_options(hondows_child PRIVATE -Wl,--exclude-libs,ALL)
-add_library(hondows SHARED application.cpp display.cpp)
+add_library(hondows SHARED application.cpp display.cpp windows_root.cpp)
 target_link_libraries(hondows PRIVATE child_process libace_napi.z.so native_window native_buffer)

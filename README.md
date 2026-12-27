@@ -2,7 +2,7 @@
 
 Hondows 将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT 内核移植到 HarmonyOS。它把 ARM64 Windows PE 程序和 Windows 系统 DLL 装入应用沙箱内的宿主进程，由 PocketNT 提供 NT 系统调用和 Win32 窗口服务。HAP 面向支持 Native Child Process 的 ARM64 鸿蒙平板和 2-in-1 设备，目标 SDK 为 HarmonyOS 6.0.2（API 22）。
 
-当前交付包括 ARM64 的 `pocketnt`、`pntsetup` 和 HarmonyOS HAP。在 SLG-W10 平板（API 26，4 KiB 页）上，已验证签名 Release HAP 安装、WIM 导入、NT 会话启动和原版 ARM64 `winver.exe` 上屏。验收使用从 Windows 11 26H2 build 26300.10251 提取系统文件并制作的精简 WIM。
+当前交付包括 ARM64 的 `pocketnt`、`pntsetup` 和 HarmonyOS HAP。在 SLG-W10 平板（API 26，4 KiB 页）上，签名 Release HAP 已从系统文件选择器导入 Windows 11 26H2 build 26300.10251 的精简 WIM 和英文 ARM64 安装 ESD，验证了换镜像失败后的原环境，以及 PocketNT 桌面、任务栏、原版 `winver.exe` 和字符映射表 `charmap.exe`。
 
 ## 构建
 
@@ -33,11 +33,21 @@ scripts/build.sh debug
 
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
 
-1. 在应用里选择 ISO、WIM 或 ESD。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。要查看索引，可在 ARM64 Linux 上运行 `out/native/pntsetup list /path/to/image.iso`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
+1. 在应用里选择 ISO、WIM 或 ESD。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。成功更换后旧目录仍占用应用空间，界面暂未提供恢复和清理。要查看版本索引，可在 ARM64 Linux 上运行 `out/native/pntsetup list /path/to/image.iso`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
 2. 镜像提取完成后点击「启动 NT」。界面连接会话后可运行 `winver.exe`，或点击「Windows 桌面」启动随包的 PocketNT 桌面。程序路径也支持 `C:\Windows\System32\winver.exe` 这类绝对路径。
 3. 「导入 EXE」会把所选文件复制到 C 盘的独立目录。需要配套 DLL 和资源的应用，需将整套文件放到 Windows 根目录的同一位置。应用提供画面、触控点击和文字输入，并在界面上提供安装或会话日志。
 
 暂以原生 ARM64 Win32 桌面程序为范围。x86/x64、宿主 GPU 加速、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。
+
+## 发布验收
+
+首版以可本地使用的 ARM64 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录能打开的应用版本及已验证的操作。x64/x86 兼容、音频和网络另行验收。
+
+镜像提取和运行服务分别优化。当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源等内容。裁掉未映射的文件主要减少磁盘空间。PocketNT 已将大部分自动服务改为按需启动，并将部分服务放进同一 `svchost.exe`。以兼容性配置为基线，记录冷启动、桌面空闲和同一组应用并行运行时的宿主进程数、分摊内存（PSS）、启动耗时和占用磁盘空间。在确认应用依赖后，再把非必要服务的按需启动和额外组件的可选安装做成低内存配置。注册表、字体、语言和应用共用 DLL 随兼容性回归一起验收。
+
+SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节的文件。真机使用 `ps -A -o PID,PPID,NAME` 枚举应用进程，运行 `hidumper --mem <pid>` 后汇总各进程 `Total` 行的 PSS。首次桌面启动期间的一次快照为 4 个进程、224 MiB。再启动 `charmap.exe` 和 `regedit.exe` 后的快照为 6 个进程、427 MiB。两次均包含鸿蒙界面和 NT 会话进程，使用带跟踪日志的调试签名 Release HAP。此数据用于定位内存开销，正式发布需关闭跟踪后重测稳态和峰值。
+
+上架验证使用 Hondows 自己的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
 
 ## 实现与验证
 

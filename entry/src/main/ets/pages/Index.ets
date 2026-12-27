@@ -19,12 +19,17 @@ struct Index {
   @State private ready: boolean = false;
   @State private mode: number = 0;
   @State private busy: boolean = false;
+  @State private showImagePicker: boolean = false;
   @State private windowsEdition: string = '';
   @State private program: string = 'winver.exe';
   @State private input: string = '';
   @State private status: string = '请选择 Windows 11 ARM64 安装镜像';
   @State private details: string = '';
   private home: string = '';
+  private importRoot: string = '';
+  private installTotal: number = 0;
+  private nextInstallUpdate: number = 0;
+  private lastLog: string = '';
   private timer: number = -1;
   private surfaceWidth: number = 1;
   private surfaceHeight: number = 1;
@@ -41,6 +46,7 @@ struct Index {
       if (!this.exists(this.home)) {
         fs.mkdirSync(this.home, true);
       }
+      this.importRoot = nt.root(this.home);
       this.ready = this.hasWindows();
       if (this.ready) {
         this.status = 'Windows 已准备';
@@ -65,11 +71,15 @@ struct Index {
   }
 
   private hasWindows(): boolean {
-    return this.exists(this.home + '/rootfs/Windows/System32/ntdll.dll');
+    return this.exists(nt.root(this.home) + '/Windows/System32/ntdll.dll');
   }
 
   private tick(): void {
     const state = nt.poll();
+    if (state === 3 && Date.now() >= this.nextInstallUpdate) {
+      this.nextInstallUpdate = Date.now() + 750;
+      void this.updateInstallProgress();
+    }
     if (this.mode === state) {
       return;
     }
@@ -79,9 +89,39 @@ struct Index {
       this.status = 'NT 会话已连接';
     } else if (state === 0 && previous === 3) {
       this.ready = this.hasWindows();
-      this.status = this.ready ? 'Windows 已准备' : '导入失败，可查看安装日志';
+      if (this.ready && nt.root(this.home) !== this.importRoot) {
+        this.status = 'Windows 镜像已启用';
+        this.showImagePicker = false;
+      } else {
+        this.status = this.ready ? '导入失败，仍可使用原环境' : '导入失败，可查看安装日志';
+      }
     } else if (state === 0 && previous !== 0) {
       this.status = 'NT 会话已结束，可查看运行日志';
+    }
+  }
+
+  private async updateInstallProgress(): Promise<void> {
+    const path = this.home + '/install.log';
+    try {
+      if (this.installTotal === 0) {
+        const head = await fs.readText(path, { offset: 0, length: 128 });
+        const total = head.match(/^total (\d+)\n/m);
+        if (total) {
+          this.installTotal = Number(total[1]);
+        }
+      }
+      if (this.installTotal > 0) {
+        const stats = await fs.stat(path);
+        const tail = await fs.readText(path, { offset: Math.max(0, stats.size - 512), length: 512 });
+        const lines = tail.match(/^done \d+$/gm);
+        if (lines && this.mode === 3) {
+          const extracted = Number(lines[lines.length - 1].slice(5));
+          const percent = Math.min(100, Math.floor(100 * extracted / this.installTotal));
+          this.status = '正在展开 Windows 文件 ' + percent.toString() + '%';
+        }
+      }
+    } catch (error) {
+      // The installer may still be opening or writing the progress log.
     }
   }
 
@@ -101,12 +141,17 @@ struct Index {
       }
       const image = await fs.open(uri, fs.OpenMode.READ_ONLY);
       try {
+        this.importRoot = nt.root(this.home);
         const error = nt.install(image.fd, this.home, this.windowsEdition);
         if (error) {
           this.status = error;
         } else {
+          this.installTotal = 0;
+          this.nextInstallUpdate = Date.now() + 750;
+          this.lastLog = '/install.log';
+          this.details = '';
           this.mode = 3;
-          this.status = '正在展开 Windows 文件';
+          this.status = '正在读取 Windows 镜像';
         }
       } finally {
         await fs.close(image);
@@ -121,7 +166,7 @@ struct Index {
   private async start(): Promise<void> {
     this.busy = true;
     try {
-      const shell = this.home + '/rootfs/Windows/System32/pntshell.exe';
+      const shell = nt.root(this.home) + '/Windows/System32/pntshell.exe';
       const bytes = await this.context().resourceManager.getRawFileContent('pntshell.exe');
       const temporary = shell + '.new';
       const file = await fs.open(temporary, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
@@ -138,6 +183,7 @@ struct Index {
       const error = nt.start(this.home, systemDateTime.getTimezoneSync());
       this.status = error || '正在启动 NT 会话';
       if (!error) {
+        this.lastLog = '/session.log';
         this.details = '';
         this.mode = 1;
       }
@@ -156,7 +202,7 @@ struct Index {
         return;
       }
       const folder = 'Hondows-' + Date.now().toString();
-      const destination = this.home + '/rootfs/Users/user/' + folder;
+      const destination = nt.root(this.home) + '/Users/user/' + folder;
       fs.mkdirSync(destination, true);
       const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
       try {
@@ -198,8 +244,7 @@ struct Index {
       this.details = '';
       return;
     }
-    const session = this.home + '/session.log';
-    const path = this.exists(session) ? session : this.home + '/install.log';
+    const path = this.home + (this.lastLog || (this.exists(this.home + '/session.log') ? '/session.log' : '/install.log'));
     try {
       const stats = await fs.stat(path);
       this.details = await fs.readText(path, { offset: Math.max(0, stats.size - 4096), length: 4096 });
@@ -214,6 +259,11 @@ struct Index {
         Text('Hondows').fontSize(24).fontWeight(FontWeight.Bold).fontColor('#D8F2EC');
         Blank();
         if (this.ready) {
+          if (this.mode === 0) {
+            Button(this.showImagePicker ? '取消更换' : '更换镜像')
+              .enabled(!this.busy)
+              .onClick(() => this.showImagePicker = !this.showImagePicker);
+          }
           Button(this.mode === 0 ? '启动 NT' : '结束会话')
             .enabled(this.mode !== 3 && !this.busy)
             .onClick(() => {
@@ -227,11 +277,12 @@ struct Index {
         Button(this.details ? '关闭日志' : '查看日志').onClick(() => void this.readLog());
       }.width('100%');
 
-      if (!this.ready) {
+      if (!this.ready || this.showImagePicker || this.mode === 3) {
         Row({ space: 8 }) {
           TextInput({ placeholder: '版本索引（留空自动选择）', text: this.windowsEdition })
             .type(InputType.Number)
             .layoutWeight(1)
+            .enabled(this.mode === 0 && !this.busy)
             .onChange((value: string) => this.windowsEdition = value);
           Button('选择 Windows 镜像')
             .enabled(this.mode === 0 && !this.busy)

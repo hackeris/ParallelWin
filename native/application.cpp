@@ -1,4 +1,5 @@
 #include "display.hpp"
+#include "windows_root.hpp"
 
 #include <AbilityKit/native_child_process.h>
 #include <napi/native_api.h>
@@ -135,6 +136,12 @@ napi_value surface(napi_env env, napi_callback_info info)
     return nullptr;
 }
 
+napi_value root(napi_env env, napi_callback_info info)
+{
+    const auto home = single_text(env, info);
+    return string_value(env, home.empty() ? "" : windows_root(home));
+}
+
 napi_value launch(napi_env env, napi_callback_info info)
 {
     const auto program = single_text(env, info);
@@ -182,6 +189,7 @@ napi_value setup_exports(napi_env env, napi_value exports)
 {
     const napi_property_descriptor methods[] = {
         {"install", nullptr, install, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"root", nullptr, root, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"start", nullptr, start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, poll, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -1,4 +1,5 @@
 export const install: (fd: number, home: string, edition: string) => string;
+export const root: (home: string) => string;
 export const start: (home: string, timezone: string) => string;
 export const stop: () => void;
 export const poll: () => number;
