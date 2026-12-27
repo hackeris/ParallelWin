@@ -1,0 +1,108 @@
+diff --git a/kernel/src/nt.hpp b/kernel/src/nt.hpp
+--- a/kernel/src/nt.hpp
++++ b/kernel/src/nt.hpp
+@@ -92,6 +92,7 @@
+ constexpr NTSTATUS PIPE_DISCONNECTED = 0xC00000B0;
+ constexpr NTSTATUS FILE_IS_A_DIRECTORY = 0xC00000BA;
+ constexpr NTSTATUS NOT_SUPPORTED = 0xC00000BB;
++constexpr NTSTATUS FILE_RENAMED = 0xC00000D5;
+ constexpr NTSTATUS INVALID_PARAMETER_1 = 0xC00000EF;
+ constexpr NTSTATUS STACK_OVERFLOW = 0xC00000FD;
+ constexpr NTSTATUS DIRECTORY_NOT_EMPTY = 0xC0000101;
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -48,14 +48,25 @@
+ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& f, u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info,
+                     bool& completed);
+ 
++// An open descriptor survives a rename. The remembered path can already
++// name a different file, especially on a drive that the host also edits.
++static bool path_names_open_file(const File& file) {
++    struct stat opened{}, named{};
++    return file.fd >= 0 && !file.host_path.empty() && fstat(file.fd, &opened) == 0 &&
++           lstat(file.host_path.c_str(), &named) == 0 &&
++           opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
++}
++
+ File::~File() {
+     if (sock) afd_closed(*this);
+     if (directory && state) notify_cancel(*this, 0, nullptr, true);
++    if (delete_on_close && dev == Device::Disk && fd >= 0 && !host_path.empty()) {
++        ke::Guard guard;
++        if (path_names_open_file(*this) &&
++            (directory ? rmdir(host_path.c_str()) : unlink(host_path.c_str())) != 0)
++            PN_TRACE("    %s stays: %s", host_path.c_str(), std::strerror(errno));
++    }
+     if (fd >= 0 && owns_fd) ::close(fd);
+-    if (delete_on_close && !host_path.empty()) {
+-        if ((directory ? rmdir(host_path.c_str()) : unlink(host_path.c_str())) != 0)
+-            PN_TRACE("    %s stays: %s", host_path.c_str(), std::strerror(errno));
+-    }
+ }
+ 
+ std::shared_ptr<File> make_fd_file(int fd, bool owns, Device dev) {
+@@ -689,13 +700,19 @@
+             };
+             set(t[0], b.LastAccessTime);
+             set(t[1], b.LastWriteTime);
+-            if (b.FileAttributes && !set_attributes(f->host_path, b.FileAttributes)) return errno_status(errno);
++            if (b.FileAttributes) {
++                const u32 attributes = b.FileAttributes & kKeptAttributes;
++                if (fsetxattr(f->fd, kAttributes, &attributes, sizeof(attributes), 0) != 0)
++                    return errno_status(errno);
++            }
+             if (t[0].tv_nsec != UTIME_OMIT || t[1].tv_nsec != UTIME_OMIT) futimens(f->fd, t);
+             break;
+         }
+         case 13:    // FileDispositionInformation
+         case 64: {  // FileDispositionInformationEx: 1 delete, 0x10 even if it is read-only
+             u32 fl = cls == 13 ? gp<u8>(buf)[0] != 0 : *gp<u32>(buf);
++            ke::Guard guard;
++            if ((fl & 1) && f->dev == Device::Disk && !path_names_open_file(*f)) return st::FILE_RENAMED;
+             struct stat sb;
+             std::error_code ec;
+             if ((fl & 0x11) == 1 && !f->directory && !f->host_path.empty() && stat(f->host_path.c_str(), &sb) == 0 &&
+@@ -745,19 +762,32 @@
+         case 11:
+         case 72: {  // FileLinkInformation(Ex)
+             const bool link = cls == 11 || cls == 72, ex = cls == 65 || cls == 72;
++            const u32 input_len = c.arg32(3);
++            constexpr u32 name_offset = 20;
++            auto& memory = AddressSpace::get();
++            if (input_len < name_offset || !memory.readable(buf, name_offset)) return st::INFO_LENGTH_MISMATCH;
+             u32 flags = ex ? *gp<u32>(buf) : gp<u8>(buf)[0];
+             bool replace = ex ? (flags & 1) : flags != 0;
+             u64 root = *gp<u64>(buf + 8);
+             u32 nlen = *gp<u32>(buf + 16);
+-            std::u16string name(gp<char16_t>(buf + 20), nlen / 2);
++            if (!nlen || nlen % sizeof(char16_t) || nlen > input_len - name_offset ||
++                !memory.readable(buf + name_offset, nlen)) return st::INFO_LENGTH_MISMATCH;
++            std::u16string name(gp<char16_t>(buf + name_offset), nlen / sizeof(char16_t));
++            // Serialize guest renames with delete-on-close. The existing hard
++            // link fallback can copy a whole file and must not hold this lock.
++            ke::Guard guard(!link);
+             if (root) {
+                 auto r = handles().get(root);
+                 if (!r || r->type != ObjType::File) return st::INVALID_HANDLE;
+-                name = static_cast<File*>(r.get())->nt_path + u"\\" + name;
++                const auto& dir = *static_cast<File*>(r.get());
++                if (!dir.directory) return st::NOT_A_DIRECTORY;
++                if (!path_names_open_file(dir)) return st::FILE_RENAMED;
++                name = dir.nt_path + u"\\" + name;
+             }
+             ResolvedPath rp;
+             s = resolve_nt_path(name, rp);
+             if (!nt_success(s)) return s;
++            if (!path_names_open_file(*f)) return st::FILE_RENAMED;
+             if (rp.exists && !replace) return st::OBJECT_NAME_COLLISION;
+             if (rp.exists && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
+             if (link) {
+@@ -1061,6 +1091,7 @@
+     s = resolve_nt_path(path, rp);
+     if (!nt_success(s)) return s;
+     if (!rp.exists) return st::OBJECT_NAME_NOT_FOUND;
++    ke::Guard guard;
+     if (unlink(rp.host.c_str()) != 0 && rmdir(rp.host.c_str()) != 0) return errno_status(errno);
+     return st::SUCCESS;
+ }

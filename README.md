@@ -68,6 +68,8 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 
 签名 Release 1000062 在同一台 SLG-W10 的简体中文 25H2 环境验证了 x64 Notepad++ 8.9.9。应用和文档均从 E 盘启动和读取，鸿蒙输入法在编辑区激活时自动显示，拼音选词后用 Ctrl+S 保存，再从鸿蒙读回 UTF-8 内容。原版记事本也通过了 D 盘文件的读取、编辑和保存，并在鸿蒙应用的 Download 目录读回核对。
 
+Release 1000081 在共享盘关闭待删除的句柄或按句柄重命名前，核对原文件名是否仍指向该句柄打开的文件。原文件名已被新文件占用时，关闭旧句柄会保留新文件，重命名旧句柄会返回文件已改名。读写仍通过原有句柄进行。 [Windows 文件重命名说明](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
+
 ## 发布验收
 
 首版以可本地使用的 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录应用架构、版本和已验证的操作。32 位 x86、音频和网络另行验收。
@@ -124,6 +126,17 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.
 ```
 
 在 D 盘放入测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已使用 Notepad++ 8.9.9 ARM64 版打开、编辑和保存 E 盘 UTF-8 文件，并从鸿蒙读回核对。真机还验证了重启应用后恢复 E 盘授权，以及从 D 盘导出到鸿蒙「文档」。
+
+用以下命令构建共享盘替换测试。运行时传入 E 盘中一个尚不存在的子目录路径。
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -std=c++20 -municode tests/file-replacement.cpp \
+    -o "ParallelWin-File-Replacement-$cpu.exe"
+done
+```
+
+日志出现 `FILE_REPLACEMENT waiting for host save` 后，在鸿蒙端的对应目录创建 `close.txt` 和 `rename.txt`，两者内容均为 `new host document` 加一个 LF 换行，最后创建 `host.ready`。签名 Release 1000081 在 SLG-W10 上通过 ARM64 和 x64 测试。从鸿蒙读回两个新文件和临时文件替换保存的 `共享文档.txt`，内容均逐字节一致。同一版本的 x64 Notepad++ 也通过 E 盘中文文档的打开、鸿蒙拼音选词、Ctrl+S 保存和宿主读回。
 
 在签名 Release 1000040 上，打开标准 Win32 编辑框或点击 x64 Notepad++ 编辑区时，SLG-W10 会自动显示鸿蒙软键盘。真机验证了拼音选词、退格、保存后读回 UTF-8，以及关闭文本窗口后收起键盘。
 
