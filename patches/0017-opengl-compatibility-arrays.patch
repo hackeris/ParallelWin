@@ -1,0 +1,48 @@
+diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+--- a/driver/common/opengl_bridge.hpp
++++ b/driver/common/opengl_bridge.hpp
+@@ -34,7 +34,10 @@
+     TexImage2DMultisample, SampleMaski,
+     Begin, End, Vertex3f, Normal3f, Color4f, ShadeModel, MatrixMode, LoadIdentity, PushMatrix, PopMatrix,
+     Translatef, Rotatef, Projection, Lightfv, Materialfv, GenLists, NewList, EndList, CallList, DeleteLists,
+-    ShareLists, UniformFloats  // uniform location, vector width; values in the transfer buffer
++    ShareLists, UniformFloats,  // uniform location, vector width; values in the transfer buffer
++    GetFloatv, LineWidth, PointSize, RasterPos2i, Rectf, TexCoord2f, TexEnvf, DrawPixels,
++    EnableClientArray, SetClientArray, DrawClientArrays, FramebufferTexture1D, FramebufferTexture3D,
++    IsShader,
+ };
+ 
+ // Only fixed-size values cross the host socket. Variable-length data goes
+@@ -55,6 +58,32 @@
+ 
+ // The eight rectangle coordinates use all fixed arguments in a blit request.
+ struct BlitMode { uint32_t mask, filter; };
++
++enum class ClientArray : uint32_t { Vertex, Color, Normal, TexCoord, Count };
++
++struct ClientStream {
++    ClientArray array;
++    uint32_t components, type, offset;
++};
++
++inline uint32_t client_element_bytes(ClientArray array, uint32_t components, uint32_t type)
++{
++    // OpenGL scalar enums. Each legacy array accepts a different subset.
++    if (array >= ClientArray::Count || components > 4 || !components) return 0;
++    if ((array == ClientArray::Vertex && components < 2) ||
++        (array == ClientArray::Color && components < 3) ||
++        (array == ClientArray::Normal && components != 3)) return 0;
++    switch (type) {
++    case 0x1400: return (array == ClientArray::Color || array == ClientArray::Normal) ? components : 0;
++    case 0x1401: return array == ClientArray::Color ? components : 0;
++    case 0x1402: return 2 * components;
++    case 0x1403: return array == ClientArray::Color ? 2 * components : 0;
++    case 0x1404: case 0x1406: return 4 * components;
++    case 0x1405: return array == ClientArray::Color ? 4 * components : 0;
++    case 0x140a: return 8 * components;
++    default: return 0;
++    }
++}
+ 
+ struct Escape {
+     uint32_t magic;

@@ -334,6 +334,26 @@ done
 
 Release 1000089 为 OpenGL 桥接增加了浮点 uniform 的标量、向量和数组写入，以及兼容上下文中的 8 位亮度、亮度与透明度、纯透明度纹理上传。ARM64 和 x64 共享探针均在 SLG-W10 上通过了着色器采样后的像素校验。原版 GLFW 3.4 双窗口示例也通过了两种架构的上屏验证。复测时，在上方 GLFW 构建命令中把 `examples/gears.c` 换成 `examples/sharing.c`，启用随包驱动后检查两个窗口是否用同一张灰度纹理呈现两种颜色。 [OpenGL uniform](https://docs.gl/gl2/glUniform) · [OpenGL 纹理格式](https://docs.gl/gl2/glTexImage2D)
 
+### SDL 3 渲染验证
+
+将 `SDL3_SDK` 指向解压后的 SDL 3.2.30 Windows SDK，分别为 ARM64 和 x64 构建探针。使用 SDK 中同架构的 `SDL3.dll`，将 EXE 和 DLL 放在同一目录。 [SDL 3.2.30 官方发布](https://github.com/libsdl-org/SDL/releases/tag/release-3.2.30)
+
+```bash
+for cpu in aarch64 x86_64; do
+  lib=arm64
+  if [[ "$cpu" == x86_64 ]]; then lib=x64; fi
+  dest="out/guest/sdl3-$cpu"
+  mkdir -p "$dest"
+  zig cc -target "$cpu-windows-gnu" -O2 -I "${SDL3_SDK:?}/include" \
+    tests/sdl3-renderer.c "$SDL3_SDK/lib/$lib/SDL3.lib" -o "$dest/Renderer.exe"
+  cp "$SDL3_SDK/lib/$lib/SDL3.dll" "$dest/"
+done
+```
+
+开启图形加速，运行探针并传入 `direct3d11` 或 `opengl`。OpenGL 用例需要为探针启用随包驱动。日志中的 `SDL_RENDERER_OK` 表示局部流式纹理更新、离屏像素读回、窗口上屏和缩放后的重绘均通过。OpenGL 用例还记录实际渲染器名称。兼容上下文使用默认顶点数组对象时，桥接层把 `glDrawArrays` 使用的客户端顶点数据送入宿主的流式缓冲，并提供 SDL 着色器和帧缓冲路径使用的 ARB、EXT 入口。 [OpenGL 客户端顶点数组](https://docs.gl/gl2/glVertexPointer)
+
+签名 Release 1000098 在 SLG-W10 的 Maleoon 920 上通过了两种架构的 SDL 3 OpenGL 和 Direct3D 11 硬件探针。OpenGL 日志报告 Zink 和 Vulkan 1.3，窗口从 512×320 放大到 644×392 后仍通过像素读回。指定 OpenGL 驱动后，原版 SDL 流式纹理示例也在两种架构上显示了移动色带。SDL 3 使用着色器进行纹理采样，独立的固定管线纹理采样探针在该设备上仍读到错误颜色。 [SDL 流式纹理示例](https://github.com/libsdl-org/SDL/tree/release-3.2.30/examples/renderer/07-streaming-textures)
+
 ### 实验图形通道
 
 从固定版本的 PocketNT 源码构建图形通道测试。

@@ -19,6 +19,10 @@
 
 namespace {
 using namespace pntgl;
+constexpr const char* kCompatibilityExtensions[] = {
+    "GL_EXT_framebuffer_object", "GL_ARB_shader_objects", "GL_ARB_shading_language_100",
+    "GL_ARB_vertex_shader", "GL_ARB_fragment_shader",
+};
 
 struct KmtEscape {
     UINT adapter, device, type, flags;
@@ -35,8 +39,18 @@ bool send(pntgl::Escape& packet)
 }
 
 struct Context {
+    struct ClientPointer {
+        const void* pointer = nullptr;
+        uint32_t components = 0, type = 0, stride = 0;
+        bool enabled = false, buffer_backed = false;
+    };
+
     DWORD owner = 0;
     uint32_t width = 0, height = 0;
+    bool core = false;
+    GLuint vertex_array = 0;
+    std::array<ClientPointer, static_cast<size_t>(ClientArray::Count)> client_arrays{};
+    std::vector<char> draw_data;
 };
 std::mutex context_lock;
 std::unordered_map<uint32_t, Context> contexts;
@@ -44,6 +58,7 @@ std::unordered_map<uint32_t, Context> contexts;
 struct Binding {
     uint32_t id = 0;
     HDC dc = nullptr;
+    Context* state = nullptr;
 
     ~Binding()
     {
@@ -126,7 +141,7 @@ HGLRC create_context(HDC dc, HGLRC share, uint32_t major, uint32_t minor, bool c
         SetLastError(ERROR_NOT_SUPPORTED);
         return nullptr;
     }
-    contexts.emplace(packet.reply.value, Context{});
+    contexts[packet.reply.value].core = core;
     return handle_of(packet.reply.value);
 }
 
@@ -199,6 +214,19 @@ bool bind(Context& context, uint32_t id, const RECT& bounds)
     return true;
 }
 
+bool sync_drawable_size()
+{
+    if (!current.state) return true;
+    RECT bounds{};
+    auto& state = *current.state;
+    if (area(current.dc, bounds) && (state.width != bounds.right || state.height != bounds.bottom) &&
+        !bind(state, current.id, bounds)) {
+        bridge_error = GL_INVALID_OPERATION;
+        return false;
+    }
+    return true;
+}
+
 bool present_legacy(HDC dc, const Context& context)
 {
     thread_local std::vector<uint32_t> frame;
@@ -268,8 +296,19 @@ void APIENTRY use_program(GLuint program) { gl_call(Op::UseProgram, {program}); 
 GLboolean APIENTRY is_program(GLuint program) { return gl_call(Op::IsProgram, {program}); }
 void APIENTRY delete_program(GLuint program) { gl_call(Op::DeleteProgram, {program}); }
 void APIENTRY gen_vertex_arrays(GLsizei count, GLuint* names) { create_names(Op::GenVertexArrays, count, names); }
-void APIENTRY bind_vertex_array(GLuint name) { gl_call(Op::BindVertexArray, {name}); }
-void APIENTRY delete_vertex_arrays(GLsizei count, const GLuint* names) { delete_names(Op::DeleteVertexArrays, count, names); }
+void APIENTRY bind_vertex_array(GLuint name)
+{
+    if (current.state) current.state->vertex_array = gl_call(Op::BindVertexArray, {name});
+}
+void APIENTRY delete_vertex_arrays(GLsizei count, const GLuint* names)
+{
+    delete_names(Op::DeleteVertexArrays, count, names);
+    if (current.state && current.state->vertex_array) {
+        GLint bound = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &bound);
+        current.state->vertex_array = bound;
+    }
+}
 void APIENTRY gen_buffers(GLsizei count, GLuint* names) { create_names(Op::GenBuffers, count, names); }
 void APIENTRY bind_buffer(GLenum target, GLuint name) { gl_call(Op::BindBuffer, {target, name}); }
 void APIENTRY delete_buffers(GLsizei count, const GLuint* names) { delete_names(Op::DeleteBuffers, count, names); }
@@ -385,6 +424,14 @@ void APIENTRY get_program_info_log(GLuint name, GLsizei capacity, GLsizei* lengt
 
 void APIENTRY draw_elements_base_vertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint base_vertex)
 {
+    if (current.state && !current.state->core && !current.state->vertex_array) {
+        for (const auto& array : current.state->client_arrays) {
+            if (array.enabled && !array.buffer_backed) {
+                bridge_error = GL_INVALID_OPERATION;
+                return;
+            }
+        }
+    }
     const auto offset = reinterpret_cast<uintptr_t>(indices);
     gl_call(Op::DrawElementsBaseVertex, {mode, static_cast<uint32_t>(count), type,
         static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32), static_cast<uint32_t>(base_vertex)});
@@ -407,6 +454,18 @@ GLenum APIENTRY check_framebuffer_status(GLenum target) { return gl_call(Op::Che
 void APIENTRY framebuffer_texture_2d(GLenum target, GLenum attachment, GLenum texture_target, GLuint texture, GLint level)
 {
     gl_call(Op::FramebufferTexture2D, {target, attachment, texture_target, texture, static_cast<uint32_t>(level)});
+}
+
+void APIENTRY framebuffer_texture_1d(GLenum target, GLenum attachment, GLenum texture_target, GLuint texture, GLint level)
+{
+    gl_call(Op::FramebufferTexture1D, {target, attachment, texture_target, texture, static_cast<uint32_t>(level)});
+}
+
+void APIENTRY framebuffer_texture_3d(GLenum target, GLenum attachment, GLenum texture_target, GLuint texture,
+                                     GLint level, GLint layer)
+{
+    gl_call(Op::FramebufferTexture3D, {target, attachment, texture_target, texture,
+                                      static_cast<uint32_t>(level), static_cast<uint32_t>(layer)});
 }
 
 void APIENTRY framebuffer_renderbuffer(GLenum target, GLenum attachment, GLenum renderbuffer_target, GLuint renderbuffer)
@@ -469,8 +528,54 @@ void APIENTRY draw_buffers(GLsizei count, const GLenum* buffers)
     gl_call(Op::DrawBuffers, {static_cast<uint32_t>(count)}, buffers, count * sizeof(GLenum));
 }
 
-const GLubyte* APIENTRY get_string_i(GLenum name, GLuint)
+void APIENTRY delete_shader_object(GLhandleARB object)
 {
+    if (gl_call(Op::IsProgram, {object})) delete_program(object);
+    else delete_shader(object);
+}
+
+void APIENTRY get_shader_object_parameter(GLhandleARB object, GLenum name, GLint* value)
+{
+    const bool program = gl_call(Op::IsProgram, {object});
+    if (name == GL_OBJECT_TYPE_ARB) {
+        if (program) *value = GL_PROGRAM_OBJECT_ARB;
+        else if (gl_call(Op::IsShader, {object})) *value = GL_SHADER_OBJECT_ARB;
+        else bridge_error = GL_INVALID_VALUE;
+    } else if (program) {
+        get_program_iv(object, name, value);
+    } else {
+        get_shader_iv(object, name, value);
+    }
+}
+
+void APIENTRY get_shader_object_parameter_f(GLhandleARB object, GLenum name, GLfloat* value)
+{
+    GLint integer = 0;
+    get_shader_object_parameter(object, name, &integer);
+    *value = static_cast<GLfloat>(integer);
+}
+
+void APIENTRY get_shader_object_log(GLhandleARB object, GLsizei capacity, GLsizei* written, GLcharARB* text)
+{
+    if (gl_call(Op::IsProgram, {object})) get_program_info_log(object, capacity, written, text);
+    else get_shader_info_log(object, capacity, written, text);
+}
+
+GLhandleARB APIENTRY get_shader_object_handle(GLenum name)
+{
+    if (name == GL_PROGRAM_OBJECT_ARB) {
+        GLint program = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        return program;
+    }
+    bridge_error = GL_INVALID_ENUM;
+    return 0;
+}
+
+const GLubyte* APIENTRY get_string_i(GLenum name, GLuint index)
+{
+    if (name == GL_EXTENSIONS && index < std::size(kCompatibilityExtensions) && current.state && !current.state->core)
+        return reinterpret_cast<const GLubyte*>(kCompatibilityExtensions[index]);
     bridge_error = name == GL_EXTENSIONS ? GL_INVALID_VALUE : GL_INVALID_ENUM;
     return nullptr;
 }
@@ -500,6 +605,103 @@ bool texture_bytes(GLsizei width, GLsizei height, GLenum format, GLenum type, co
     if (pixel_span(width, height, channels, row_length, alignment, bytes)) return true;
     bridge_error = GL_INVALID_VALUE;
     return false;
+}
+
+ClientArray client_array(GLenum name)
+{
+    switch (name) {
+    case GL_VERTEX_ARRAY: case GL_VERTEX_ARRAY_POINTER: return ClientArray::Vertex;
+    case GL_COLOR_ARRAY: case GL_COLOR_ARRAY_POINTER: return ClientArray::Color;
+    case GL_NORMAL_ARRAY: case GL_NORMAL_ARRAY_POINTER: return ClientArray::Normal;
+    case GL_TEXTURE_COORD_ARRAY: case GL_TEXTURE_COORD_ARRAY_POINTER: return ClientArray::TexCoord;
+    default: return ClientArray::Count;
+    }
+}
+
+void set_client_enabled(GLenum name, bool enabled)
+{
+    if (!current.state) return;
+    const auto array = client_array(name);
+    if (array == ClientArray::Count || name >= GL_VERTEX_ARRAY_POINTER) {
+        bridge_error = GL_INVALID_ENUM;
+        return;
+    }
+    if (gl_call(Op::EnableClientArray, {static_cast<uint32_t>(array), enabled}) && !current.state->vertex_array)
+        current.state->client_arrays[static_cast<size_t>(array)].enabled = enabled;
+}
+
+void set_client_array(ClientArray array, GLint components, GLenum type, GLsizei stride, const void* pointer)
+{
+    if (!current.state) return;
+    if (!client_element_bytes(array, components, type) || stride < 0) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    const auto address = reinterpret_cast<uintptr_t>(pointer);
+    const auto mode = gl_call(Op::SetClientArray, {static_cast<uint32_t>(array), static_cast<uint32_t>(components), type,
+        static_cast<uint32_t>(stride), static_cast<uint32_t>(address), static_cast<uint32_t>(uint64_t(address) >> 32)});
+    if (!mode || current.state->vertex_array) return;
+    auto& state = current.state->client_arrays[static_cast<size_t>(array)];
+    state.pointer = pointer;
+    state.components = components;
+    state.type = type;
+    state.stride = stride;
+    state.buffer_backed = mode == 2;
+}
+
+bool draw_client_arrays(GLenum primitive, GLint first, GLsizei count)
+{
+    if (!current.state || current.state->core || current.state->vertex_array || count == 0) return false;
+    auto& state = *current.state;
+    std::array<ClientStream, static_cast<size_t>(ClientArray::Count)> streams{};
+    uint32_t stream_count = 0;
+    for (size_t index = 0; index < state.client_arrays.size(); ++index) {
+        const auto& array = state.client_arrays[index];
+        if (array.enabled && !array.buffer_backed)
+            streams[stream_count++] = {ClientArray(index), array.components, array.type, 0};
+    }
+    if (!stream_count) return false;
+    if (first < 0 || count < 0) {
+        bridge_error = GL_INVALID_VALUE;
+        return true;
+    }
+    const auto end = uint64_t(first) + count;
+    uint64_t total = stream_count * sizeof(ClientStream);
+    for (uint32_t index = 0; index < stream_count; ++index) {
+        auto& stream = streams[index];
+        const auto& array = state.client_arrays[static_cast<size_t>(stream.array)];
+        const uint32_t item_bytes = client_element_bytes(stream.array, stream.components, stream.type);
+        const uint32_t stride = array.stride ? array.stride : item_bytes;
+        const uint64_t source_span = (end - 1) * stride + item_bytes;
+        total = (total + 7) & ~uint64_t(7);
+        stream.offset = static_cast<uint32_t>(total);
+        total += end * item_bytes;
+        if (!array.pointer || !item_bytes || total > kTransferBytes ||
+            source_span > UINTPTR_MAX - reinterpret_cast<uintptr_t>(array.pointer)) {
+            bridge_error = GL_INVALID_OPERATION;
+            return true;
+        }
+    }
+    auto& block = state.draw_data;
+    block.resize(total);
+    std::memcpy(block.data(), streams.data(), stream_count * sizeof(ClientStream));
+    for (uint32_t index = 0; index < stream_count; ++index) {
+        const auto& stream = streams[index];
+        const auto& array = state.client_arrays[static_cast<size_t>(stream.array)];
+        const uint32_t item_bytes = client_element_bytes(stream.array, stream.components, stream.type);
+        const uint32_t stride = array.stride ? array.stride : item_bytes;
+        const auto* input = static_cast<const char*>(array.pointer) + uint64_t(first) * stride;
+        auto* output = block.data() + stream.offset + uint64_t(first) * item_bytes;
+        if (stride == item_bytes) {
+            std::memcpy(output, input, uint64_t(count) * item_bytes);
+        } else {
+            for (GLsizei i = 0; i < count; ++i)
+                std::memcpy(output + uint64_t(i) * item_bytes, input + uint64_t(i) * stride, item_bytes);
+        }
+    }
+    gl_call(Op::DrawClientArrays, {primitive, static_cast<uint32_t>(first), static_cast<uint32_t>(count), stream_count},
+            block.data(), static_cast<uint32_t>(block.size()));
+    return true;
 }
 }
 
@@ -559,6 +761,7 @@ EXPORT BOOL WINAPI wglMakeCurrent(HDC dc, HGLRC handle)
 {
     std::lock_guard lock(context_lock);
     const auto id = id_of(handle);
+    Context* state = nullptr;
     if (handle) {
         const auto it = contexts.find(id);
         if (it == contexts.end()) {
@@ -575,10 +778,12 @@ EXPORT BOOL WINAPI wglMakeCurrent(HDC dc, HGLRC handle)
             return FALSE;
         }
         it->second.owner = GetCurrentThreadId();
+        state = &it->second;
     }
     if (current.id && current.id != id) contexts.at(current.id).owner = 0;
     current.id = id;
     current.dc = id ? dc : nullptr;
+    current.state = state;
     return TRUE;
 }
 
@@ -599,6 +804,7 @@ EXPORT BOOL WINAPI wglDeleteContext(HGLRC handle)
     if (current.id == id) {
         current.id = 0;
         current.dc = nullptr;
+        current.state = nullptr;
     }
     contexts.erase(it);
     return TRUE;
@@ -664,6 +870,30 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
         GL_FUNCTION("glUniformMatrix4fv", uniform_matrix_4fv),
         GL_FUNCTION("glGetShaderInfoLog", get_shader_info_log),
         GL_FUNCTION("glGetProgramInfoLog", get_program_info_log),
+        GL_FUNCTION("glCreateShaderObjectARB", create_shader),
+        GL_FUNCTION("glCreateProgramObjectARB", create_program),
+        GL_FUNCTION("glShaderSourceARB", shader_source),
+        GL_FUNCTION("glCompileShaderARB", compile_shader),
+        GL_FUNCTION("glAttachObjectARB", attach_shader),
+        GL_FUNCTION("glDetachObjectARB", detach_shader),
+        GL_FUNCTION("glLinkProgramARB", link_program),
+        GL_FUNCTION("glUseProgramObjectARB", use_program),
+        GL_FUNCTION("glDeleteObjectARB", delete_shader_object),
+        GL_FUNCTION("glGetObjectParameterivARB", get_shader_object_parameter),
+        GL_FUNCTION("glGetObjectParameterfvARB", get_shader_object_parameter_f),
+        GL_FUNCTION("glGetInfoLogARB", get_shader_object_log),
+        GL_FUNCTION("glGetHandleARB", get_shader_object_handle),
+        GL_FUNCTION("glGetUniformLocationARB", get_uniform_location),
+        GL_FUNCTION("glUniform1iARB", uniform_1i),
+        GL_FUNCTION("glUniform1fARB", uniform_1f),
+        GL_FUNCTION("glUniform2fARB", uniform_2f),
+        GL_FUNCTION("glUniform3fARB", uniform_3f),
+        GL_FUNCTION("glUniform4fARB", uniform_4f),
+        GL_FUNCTION("glUniform1fvARB", uniform_fv<1>),
+        GL_FUNCTION("glUniform2fvARB", uniform_fv<2>),
+        GL_FUNCTION("glUniform3fvARB", uniform_fv<3>),
+        GL_FUNCTION("glUniform4fvARB", uniform_fv<4>),
+        GL_FUNCTION("glUniformMatrix4fvARB", uniform_matrix_4fv),
         GL_FUNCTION("glDrawElementsBaseVertex", draw_elements_base_vertex),
         GL_FUNCTION("glActiveTexture", active_texture),
         GL_FUNCTION("glBlendEquation", blend_equation),
@@ -671,22 +901,39 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
         GL_FUNCTION("glBlendFuncSeparate", blend_func_separate),
         GL_FUNCTION("glGetStringi", get_string_i),
         GL_FUNCTION("glGenFramebuffers", gen_framebuffers),
+        GL_FUNCTION("glGenFramebuffersEXT", gen_framebuffers),
         GL_FUNCTION("glBindFramebuffer", bind_framebuffer),
+        GL_FUNCTION("glBindFramebufferEXT", bind_framebuffer),
         GL_FUNCTION("glDeleteFramebuffers", delete_framebuffers),
+        GL_FUNCTION("glDeleteFramebuffersEXT", delete_framebuffers),
         GL_FUNCTION("glIsFramebuffer", is_framebuffer),
+        GL_FUNCTION("glIsFramebufferEXT", is_framebuffer),
         GL_FUNCTION("glCheckFramebufferStatus", check_framebuffer_status),
+        GL_FUNCTION("glCheckFramebufferStatusEXT", check_framebuffer_status),
         GL_FUNCTION("glFramebufferTexture2D", framebuffer_texture_2d),
+        GL_FUNCTION("glFramebufferTexture1DEXT", framebuffer_texture_1d),
+        GL_FUNCTION("glFramebufferTexture2DEXT", framebuffer_texture_2d),
+        GL_FUNCTION("glFramebufferTexture3DEXT", framebuffer_texture_3d),
         GL_FUNCTION("glFramebufferRenderbuffer", framebuffer_renderbuffer),
+        GL_FUNCTION("glFramebufferRenderbufferEXT", framebuffer_renderbuffer),
         GL_FUNCTION("glGetFramebufferAttachmentParameteriv", get_framebuffer_attachment),
+        GL_FUNCTION("glGetFramebufferAttachmentParameterivEXT", get_framebuffer_attachment),
         GL_FUNCTION("glBlitFramebuffer", blit_framebuffer),
         GL_FUNCTION("glGenRenderbuffers", gen_renderbuffers),
+        GL_FUNCTION("glGenRenderbuffersEXT", gen_renderbuffers),
         GL_FUNCTION("glBindRenderbuffer", bind_renderbuffer),
+        GL_FUNCTION("glBindRenderbufferEXT", bind_renderbuffer),
         GL_FUNCTION("glDeleteRenderbuffers", delete_renderbuffers),
+        GL_FUNCTION("glDeleteRenderbuffersEXT", delete_renderbuffers),
         GL_FUNCTION("glIsRenderbuffer", is_renderbuffer),
+        GL_FUNCTION("glIsRenderbufferEXT", is_renderbuffer),
         GL_FUNCTION("glRenderbufferStorage", renderbuffer_storage),
+        GL_FUNCTION("glRenderbufferStorageEXT", renderbuffer_storage),
         GL_FUNCTION("glRenderbufferStorageMultisample", renderbuffer_storage_multisample),
         GL_FUNCTION("glGetRenderbufferParameteriv", get_renderbuffer_parameter),
+        GL_FUNCTION("glGetRenderbufferParameterivEXT", get_renderbuffer_parameter),
         GL_FUNCTION("glGenerateMipmap", generate_mipmap),
+        GL_FUNCTION("glGenerateMipmapEXT", generate_mipmap),
         GL_FUNCTION("glDrawBuffers", draw_buffers),
         GL_FUNCTION("glTexImage2DMultisample", tex_image_2d_multisample),
         GL_FUNCTION("glSampleMaski", sample_mask),
@@ -700,6 +947,17 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
 
 EXPORT const GLubyte* APIENTRY glGetString(GLenum name)
 {
+    if (name == GL_EXTENSIONS && current.state && !current.state->core) {
+        static const auto names = [] {
+            std::string text;
+            for (const char* name : kCompatibilityExtensions) {
+                if (!text.empty()) text.push_back(' ');
+                text += name;
+            }
+            return text;
+        }();
+        return reinterpret_cast<const GLubyte*>(names.c_str());
+    }
     unsigned index;
     switch (name) {
     case GL_VENDOR: index = 0; break;
@@ -732,6 +990,7 @@ EXPORT void APIENTRY glVertex3f(GLfloat x, GLfloat y, GLfloat z)
 }
 
 EXPORT void APIENTRY glVertex2f(GLfloat x, GLfloat y) { glVertex3f(x, y, 0); }
+EXPORT void APIENTRY glVertex3fv(const GLfloat* xyz) { glVertex3f(xyz[0], xyz[1], xyz[2]); }
 
 EXPORT void APIENTRY glNormal3f(GLfloat x, GLfloat y, GLfloat z)
 {
@@ -742,6 +1001,36 @@ EXPORT void APIENTRY glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
 {
     gl_call(Op::Color4f, {std::bit_cast<uint32_t>(r), std::bit_cast<uint32_t>(g),
                         std::bit_cast<uint32_t>(b), std::bit_cast<uint32_t>(a)});
+}
+
+EXPORT void APIENTRY glColor3fv(const GLfloat* rgb) { glColor4f(rgb[0], rgb[1], rgb[2], 1); }
+EXPORT void APIENTRY glColor4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a)
+{
+    glColor4f(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
+}
+
+EXPORT void APIENTRY glTexCoord2f(GLfloat s, GLfloat t)
+{
+    gl_call(Op::TexCoord2f, {std::bit_cast<uint32_t>(s), std::bit_cast<uint32_t>(t)});
+}
+
+EXPORT void APIENTRY glTexEnvf(GLenum target, GLenum name, GLfloat value)
+{
+    gl_call(Op::TexEnvf, {target, name, std::bit_cast<uint32_t>(value)});
+}
+
+EXPORT void APIENTRY glLineWidth(GLfloat width) { gl_call(Op::LineWidth, {std::bit_cast<uint32_t>(width)}); }
+EXPORT void APIENTRY glPointSize(GLfloat size) { gl_call(Op::PointSize, {std::bit_cast<uint32_t>(size)}); }
+
+EXPORT void APIENTRY glRasterPos2i(GLint x, GLint y)
+{
+    gl_call(Op::RasterPos2i, {static_cast<uint32_t>(x), static_cast<uint32_t>(y)});
+}
+
+EXPORT void APIENTRY glRectf(GLfloat left, GLfloat bottom, GLfloat right, GLfloat top)
+{
+    gl_call(Op::Rectf, {std::bit_cast<uint32_t>(left), std::bit_cast<uint32_t>(bottom),
+                        std::bit_cast<uint32_t>(right), std::bit_cast<uint32_t>(top)});
 }
 
 EXPORT void APIENTRY glColor3f(GLfloat r, GLfloat g, GLfloat b) { glColor4f(r, g, b, 1); }
@@ -818,6 +1107,7 @@ EXPORT void APIENTRY glDeleteLists(GLuint list, GLsizei count)
 
 EXPORT void APIENTRY glViewport(GLint x, GLint y, GLsizei width, GLsizei height)
 {
+    if (width >= 0 && height >= 0 && !sync_drawable_size()) return;
     gl_call(Op::Viewport, {static_cast<uint32_t>(x), static_cast<uint32_t>(y),
                            static_cast<uint32_t>(width), static_cast<uint32_t>(height)});
 }
@@ -828,7 +1118,10 @@ EXPORT void APIENTRY glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a
                             std::bit_cast<uint32_t>(b), std::bit_cast<uint32_t>(a)});
 }
 
-EXPORT void APIENTRY glClear(GLbitfield mask) { gl_call(Op::Clear, {mask}); }
+EXPORT void APIENTRY glClear(GLbitfield mask)
+{
+    if (sync_drawable_size()) gl_call(Op::Clear, {mask});
+}
 EXPORT void APIENTRY glClearDepth(GLclampd value)
 {
     const auto bits = std::bit_cast<uint64_t>(value);
@@ -852,14 +1145,70 @@ EXPORT void APIENTRY glFinish() { gl_call(Op::Finish); }
 
 EXPORT void APIENTRY glGetIntegerv(GLenum name, GLint* values)
 {
+    if (name == GL_NUM_EXTENSIONS && current.state && !current.state->core) {
+        *values = std::size(kCompatibilityExtensions);
+        return;
+    }
     GLint result[4]{};
     const auto bytes = gl_call(Op::GetIntegerv, {name}, nullptr, 0, result, sizeof(result));
     if (bytes && bytes <= sizeof(result)) std::memcpy(values, result, bytes);
 }
 
+EXPORT void APIENTRY glGetFloatv(GLenum name, GLfloat* values)
+{
+    GLfloat result[16]{};
+    const auto bytes = gl_call(Op::GetFloatv, {name}, nullptr, 0, result, sizeof(result));
+    if (bytes && bytes <= sizeof(result)) std::memcpy(values, result, bytes);
+}
+
+EXPORT void APIENTRY glGetPointerv(GLenum name, void** value)
+{
+    if (!current.state) return;
+    const auto array = client_array(name);
+    if (array == ClientArray::Count || name < GL_VERTEX_ARRAY_POINTER) {
+        bridge_error = GL_INVALID_ENUM;
+        return;
+    }
+    if (current.state->vertex_array) {
+        bridge_error = GL_INVALID_OPERATION;
+        return;
+    }
+    *value = const_cast<void*>(current.state->client_arrays[static_cast<size_t>(array)].pointer);
+}
+
+EXPORT void APIENTRY glEnableClientState(GLenum name) { set_client_enabled(name, true); }
+EXPORT void APIENTRY glDisableClientState(GLenum name) { set_client_enabled(name, false); }
+
+EXPORT void APIENTRY glVertexPointer(GLint components, GLenum type, GLsizei stride, const void* data)
+{
+    set_client_array(ClientArray::Vertex, components, type, stride, data);
+}
+
+EXPORT void APIENTRY glColorPointer(GLint components, GLenum type, GLsizei stride, const void* data)
+{
+    set_client_array(ClientArray::Color, components, type, stride, data);
+}
+
+EXPORT void APIENTRY glNormalPointer(GLenum type, GLsizei stride, const void* data)
+{
+    set_client_array(ClientArray::Normal, 3, type, stride, data);
+}
+
+EXPORT void APIENTRY glTexCoordPointer(GLint components, GLenum type, GLsizei stride, const void* data)
+{
+    set_client_array(ClientArray::TexCoord, components, type, stride, data);
+}
+
 EXPORT void APIENTRY glEnable(GLenum cap) { gl_call(Op::Enable, {cap}); }
 EXPORT void APIENTRY glDisable(GLenum cap) { gl_call(Op::Disable, {cap}); }
-EXPORT GLboolean APIENTRY glIsEnabled(GLenum cap) { return gl_call(Op::IsEnabled, {cap}); }
+EXPORT GLboolean APIENTRY glIsEnabled(GLenum cap)
+{
+    const auto array = client_array(cap);
+    if (current.state && !current.state->core && !current.state->vertex_array &&
+        cap < GL_VERTEX_ARRAY_POINTER && array != ClientArray::Count)
+        return current.state->client_arrays[static_cast<size_t>(array)].enabled;
+    return gl_call(Op::IsEnabled, {cap});
+}
 
 EXPORT void APIENTRY glScissor(GLint x, GLint y, GLsizei width, GLsizei height)
 {
@@ -911,16 +1260,29 @@ EXPORT void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, con
 
 EXPORT void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
 {
-    gl_call(Op::DrawArrays, {mode, static_cast<uint32_t>(first), static_cast<uint32_t>(count)});
+    if (!draw_client_arrays(mode, first, count))
+        gl_call(Op::DrawArrays, {mode, static_cast<uint32_t>(first), static_cast<uint32_t>(count)});
+}
+
+EXPORT void APIENTRY glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels)
+{
+    uint32_t bytes = 0;
+    if (!texture_bytes(width, height, format, type, pixels, bytes)) return;
+    gl_call(Op::DrawPixels, {static_cast<uint32_t>(width), static_cast<uint32_t>(height), format, type}, pixels, bytes);
 }
 
 EXPORT void APIENTRY glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels)
 {
-    if (width < 0 || height < 0 || width > kMaxSide || height > kMaxSide) {
+    if (!current.state) return;
+    GLint row_length = 0, alignment = 4;
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    uint32_t bytes = 0;
+    if (!pixel_span(width, height, 4, row_length, alignment, bytes)) {
         bridge_error = GL_INVALID_VALUE;
         return;
     }
     gl_call(Op::ReadPixels, {static_cast<uint32_t>(x), static_cast<uint32_t>(y),
                             static_cast<uint32_t>(width), static_cast<uint32_t>(height), format, type},
-            nullptr, 0, pixels, width * height * 4);
+            nullptr, 0, pixels, bytes);
 }
