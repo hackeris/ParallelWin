@@ -2,7 +2,7 @@
 
 Hondows 将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT 内核移植到 HarmonyOS。它把 ARM64 Windows PE 程序和 Windows 系统 DLL 装入应用沙箱内的宿主进程，由 PocketNT 提供 NT 系统调用和 Win32 窗口服务。HAP 面向支持 Native Child Process 的 ARM64 鸿蒙平板和 2-in-1 设备，目标 SDK 为 HarmonyOS 6.0.2（API 22）。
 
-当前交付包括 ARM64 的 `pocketnt`、`pntsetup` 和 HarmonyOS HAP。Linux ARM64 全系统模拟已验证合成 PE 进入应用入口、调用 NT 系统服务并按预期退出，也验证了桌面进程传出帧缓冲和经 zygote 启动程序。HarmonyOS 真机上的安装、原版 Windows 镜像和实际应用兼容性尚未验收。
+当前交付包括 ARM64 的 `pocketnt`、`pntsetup` 和 HarmonyOS HAP。在 SLG-W10 平板（API 26，4 KiB 页）上，已验证签名 Release HAP 安装、WIM 导入、NT 会话启动和原版 ARM64 `winver.exe` 上屏。验收使用从 Windows 11 26H2 build 26300.10251 提取系统文件并制作的精简 WIM。
 
 ## 构建
 
@@ -43,6 +43,7 @@ scripts/build.sh debug
 
 - 参考 `../sandbox` 的进程和描述符行为记录。主应用通过 HarmonyOS Native Child Process 启动 NT 会话。在初始化共享 NT 状态前，会话创建一个 zygote。每个 Windows 程序由 zygote `fork`，在子进程恢复共享会话和程序的文件描述符后，直接进入 PocketNT。命令行入口也使用这条 Windows 子进程启动路径。 [HarmonyOS Native Child Process API](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/capi-native-child-process-h/)
 - HarmonyOS 版本在客体内存中将 `ntdll.dll` 和 `win32u.dll` 的 ARM64 NT 调用桩转换为断点指令。异常处理器按已登记的客体指令地址调度原来的 NT 服务。文件里的 Windows DLL 原样保留。
+- Windows CRT 的 `CurrentEL` 探测按 EL0 应答。Win32k 服务在 HarmonyOS 信号处理程序返回后切到独立栈执行，避免 Windows 窗口回调跨过宿主的信号链。回调结束后由宿主信号把 ARM64 寄存器和浮点状态交还给客体。
 - PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 把画面写到 ArkUI XComponent 的 NativeWindow。上屏实现参考了 `../gamepunk`，应用沙箱及子进程接口的接入也查阅了 `../wineohos`。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/)
 
 构建机的冒烟测试需要 `qemu-system-aarch64`、`cpio` 以及支持 QEMU `virt` 的 4 KiB 页 ARM64 Linux 内核。测试会从原始汇编生成自己的 PE 夹具，无需 Windows 镜像。可使用 [Debian ARM64 netboot 内核](https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux)。
@@ -53,6 +54,8 @@ source scripts/environment.sh
 python3 tests/smoke.py --kernel /path/to/arm64/linux
 ```
 
-测试覆盖独立入口和会话启动两条路径，校验 NT 服务返回到宿主的退出码，以及会话 socket 传出的帧缓冲描述符及头部。
+测试覆盖独立入口和会话启动两条路径，校验 `CurrentEL` 探测、NT 服务返回到宿主的退出码，以及会话 socket 传出的帧缓冲描述符和头部。
+
+对已有的英文 ARM64 精简 Windows 根目录，可追加 `--windows-root /path/to/rootfs`。这一档从同一个会话入口启动原版 `winver.exe`，并检查窗口协议报告的「About Windows」标题。用 PocketNT 的 `scripts/make_rootfs.py --small --lang en-US` 可以从自备介质生成该根目录。两档测试在构建机运行，真机验收另外检查签名安装、文件选择器导入和触控上屏。
 
 项目使用 [GPL-3.0](LICENSE)。

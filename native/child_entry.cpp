@@ -50,9 +50,11 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
     redirect(log);
     setenv("POCKETNT_GPU", "0", 1);
     setenv("POCKETNT_SHARED_IMAGES", "0", 1);
+    setenv("POCKETNT_LOG_LIMIT", "2000000", 1);
     if (!zone.empty()) setenv("TZ", zone.c_str(), 1);
+    const bool trace = access((home + "/trace").c_str(), F_OK) == 0;
     std::vector<std::string> command = {"pocketnt", "--root", home + "/rootfs", "--log", log,
-                                        "-v", "--session", socket};
+                                        trace ? "-vv" : "-v", "--session", socket};
     auto argv = arguments(command);
     _exit(pocketnt_main(static_cast<int>(command.size()), argv.data(), false));
 }

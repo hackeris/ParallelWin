@@ -14,6 +14,13 @@
 #include <unistd.h>
 
 static const char log_path[] = "/session.log";
+#ifdef HONDOWS_REAL_WINVER
+static const char request[] = "r\twinver.exe\n";
+static const char verbosity[] = "-v";
+#else
+static const char request[] = "r\tsmoke.exe\n";
+static const char verbosity[] = "-vv";
+#endif
 
 static void stop(pid_t process)
 {
@@ -28,7 +35,7 @@ static pid_t start(int session)
     pid_t pid = fork();
     if (pid != 0) return pid;
     if (session)
-        execl("/pocketnt", "pocketnt", "--root", "/guest", "-vv",
+        execl("/pocketnt", "pocketnt", "--root", "/guest", verbosity,
               "--log", log_path, "--session", "hondows.smoke", NULL);
     else
         execl("/pocketnt", "pocketnt", "--root", "/guest", "-vv", "smoke.exe", NULL);
@@ -63,6 +70,23 @@ static int has_frame(int connection)
     return 0;
 }
 
+#ifdef HONDOWS_REAL_WINVER
+static int has_winver_window(int fd)
+{
+    char lines[65536];
+    size_t used = 0;
+    for (int attempt = 0; attempt < 12 && used < sizeof(lines) - 1; ++attempt) {
+        const ssize_t n = read(fd, lines + used, sizeof(lines) - 1 - used);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (n <= 0) break;
+        used += n;
+        lines[used] = 0;
+        if (strstr(lines, "\tC:\\Windows\\System32\\winver.exe\tAbout Windows\n")) return 1;
+    }
+    return 0;
+}
+#endif
+
 static int launch_from_display(void)
 {
     const char name[] = "hondows.smoke";
@@ -76,9 +100,11 @@ static int launch_from_display(void)
     for (int i = 0; i < 80; i++) {
         if (connect(fd, (struct sockaddr *)&addr, length) == 0) {
             const char hello[] = "z 1280 800\n";
-            const char run[] = "r\tsmoke.exe\n";
-            const int success = write(fd, hello, sizeof(hello) - 1) == sizeof(hello) - 1 &&
-                has_frame(fd) && write(fd, run, sizeof(run) - 1) == sizeof(run) - 1;
+            int success = write(fd, hello, sizeof(hello) - 1) == sizeof(hello) - 1 &&
+                has_frame(fd) && write(fd, request, sizeof(request) - 1) == sizeof(request) - 1;
+#ifdef HONDOWS_REAL_WINVER
+            success = success && has_winver_window(fd);
+#endif
             close(fd);
             return success;
         }
@@ -89,6 +115,7 @@ static int launch_from_display(void)
     return 0;
 }
 
+#ifndef HONDOWS_REAL_WINVER
 static int worker_exited(void)
 {
     for (int i = 0; i < 80; i++) {
@@ -111,6 +138,8 @@ static int worker_exited(void)
     return 0;
 }
 
+#endif
+
 int main(void)
 {
     mount("proc", "/proc", "proc", 0, NULL);
@@ -120,6 +149,19 @@ int main(void)
         for (int fd = 0; fd < 3; fd++) dup2(console, fd);
         if (console >= 3) close(console);
     }
+#ifdef HONDOWS_REAL_WINVER
+    const pid_t session = start(1);
+    const int success = session > 0 && launch_from_display();
+    stop(session);
+    const int log = open(log_path, O_RDONLY | O_CLOEXEC);
+    if (log >= 0) {
+        char text[16384];
+        const ssize_t n = read(log, text, sizeof(text));
+        close(log);
+        if (n > 0) (void)write(STDOUT_FILENO, text, n);
+    }
+    puts(success ? "HONDOWS REAL WINVER PASSED" : "HONDOWS REAL WINVER WINDOW MISSING");
+#else
     pid_t direct = start(0);
     int status = 0;
     if (direct > 0 && waitpid(direct, &status, 0) == direct && WIFEXITED(status) &&
@@ -134,6 +176,7 @@ int main(void)
     } else {
         printf("PE exit status was %d\n", status);
     }
+#endif
     fflush(stdout);
     reboot(RB_POWER_OFF);
     return 1;

@@ -499,7 +499,7 @@ index baecde6..899e0f1 100644
  
  const char* zone_of(const std::string& place) {
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index aa49901..39958aa 100644
+index aa49901..630d6ea 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
 @@ -1,5 +1,7 @@
@@ -510,16 +510,68 @@ index aa49901..39958aa 100644
  #include <linux/audit.h>
  #include <linux/filter.h>
  #include <linux/seccomp.h>
-@@ -356,6 +358,8 @@ struct Stand {
+@@ -356,6 +358,60 @@ struct Stand {
  };
  static thread_local Stand* t_stand = nullptr;
  
 +static void run_nt_service(ucontext_t* uc, u32 number);
 +
++#ifdef __OHOS__
++// Win32k may call into guest Windows code and wait for NtCallbackReturn.
++// Do this after returning through the host signal chain, on a separate stack.
++constexpr size_t kDispatchStack = 512 * 1024;
++struct Win32kCall {
++    ucontext_t guest;
++    u32 number;
++};
++static thread_local std::vector<Win32kCall*> t_dispatch_stacks;
++static thread_local const ucontext_t* t_resume_guest = nullptr;
++
++static int guest_resume_signal() { return SIGRTMIN + 2; }
++
++static void resume_guest_thread(int, siginfo_t*, void* context) {
++    auto* uc = static_cast<ucontext_t*>(context);
++    const auto* saved = std::exchange(t_resume_guest, nullptr);
++    if (!saved) return;
++    auto& target = uc->uc_mcontext;
++    std::memcpy(target.regs, saved->uc_mcontext.regs, sizeof(target.regs));
++    target.sp = saved->uc_mcontext.sp;
++    target.pc = saved->uc_mcontext.pc;
++    target.pstate = (target.pstate & ~0xf0000000ull) | (saved->uc_mcontext.pstate & 0xf0000000ull);
++    if (auto* dst = fpsimd_of(uc))
++        if (auto* src = fpsimd_of(const_cast<ucontext_t*>(saved))) *dst = *src;
++    uc->uc_sigmask = saved->uc_sigmask;
++}
++
++[[noreturn]] static void dispatch_win32k(Win32kCall* call) {
++    run_nt_service(&call->guest, call->number);
++    t_resume_guest = &call->guest;
++    raise(guest_resume_signal());
++    fatal("cannot resume guest after Win32k service");
++}
++
++static void schedule_win32k(ucontext_t* uc, u32 number) {
++    const size_t depth = t_self->callouts.size();
++    while (t_dispatch_stacks.size() <= depth) {
++        void* stack = mmap(nullptr, kDispatchStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (stack == MAP_FAILED) fatal("no memory for the Win32k dispatch stack");
++        t_dispatch_stacks.push_back(static_cast<Win32kCall*>(stack));
++    }
++    auto* call = t_dispatch_stacks[depth];
++    std::memcpy(&call->guest, uc, sizeof(call->guest));
++    call->number = number;
++    auto& m = uc->uc_mcontext;
++    m.pc = reinterpret_cast<u64>(dispatch_win32k);
++    m.sp = reinterpret_cast<u64>(call) + kDispatchStack;
++    m.regs[0] = reinterpret_cast<u64>(call);
++    m.regs[18] = reinterpret_cast<u64>(t_self->host_scs);
++}
++#endif
++
  static void on_fault(int sig, siginfo_t* si, void* ucv) {
      ENTER_HOST();
      auto* uc = static_cast<ucontext_t*>(ucv);
-@@ -364,6 +368,16 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+@@ -364,6 +420,17 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
          s->sig = sig, s->code = si->si_code, s->addr = reinterpret_cast<u64>(si->si_addr);
          siglongjmp(s->back, 1);
      }
@@ -528,7 +580,8 @@ index aa49901..39958aa 100644
 +        const int number = patched_syscall(pc);
 +        if (number >= 0) {
 +            uc->uc_mcontext.pc += 4;
-+            run_nt_service(uc, static_cast<u32>(number));
++            if (number & 0x1000) schedule_win32k(uc, static_cast<u32>(number));
++            else run_nt_service(uc, static_cast<u32>(number));
 +            return;
 +        }
 +    }
@@ -536,7 +589,33 @@ index aa49901..39958aa 100644
      if (host_pc(pc) || !g_ntdll.KiUserExceptionDispatcher) dump_and_die(strsignal(sig), si, uc);
      u64 addr = reinterpret_cast<u64>(si->si_addr);
      int code = si->si_code;
-@@ -535,6 +549,13 @@ static u64 guest_return_stub() {
+@@ -413,8 +480,15 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+             if (g_verbose >= 2) dump_state(uc, addr);
+             break;
+         }
+-        case SIGILL:
+-            if (g_ec && AddressSpace::get().readable(pc, 4) && (*gp<u32>(pc) & ~31u) == 0xD5384240) {  // mrs xN, CurrentEL
++        case SIGILL: {
++#ifdef __OHOS__
++            // The native ARM64 CRT probes CurrentEL too. The guest runs at EL0.
++            constexpr bool emulate_current_el = true;
++#else
++            const bool emulate_current_el = g_ec;
++#endif
++            if (emulate_current_el && AddressSpace::get().readable(pc, 4) &&
++                (*gp<u32>(pc) & ~31u) == 0xD5384240) {  // mrs xN, CurrentEL
+                 if (const u32 r = *gp<u32>(pc) & 31; r != 31) uc->uc_mcontext.regs[r] = 0;
+                 uc->uc_mcontext.pc += 4;
+                 return;
+@@ -424,6 +498,7 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+             if (g_verbose >= 2 && AddressSpace::get().readable(pc, 4))
+                 logf("[exception] illegal instruction %08x at pc=%llx", *gp<u32>(pc), (unsigned long long)pc);
+             break;
++        }
+         case SIGFPE:
+             rec.ExceptionCode = st::INTEGER_DIVIDE_BY_ZERO;
+             break;
+@@ -535,6 +610,13 @@ static u64 guest_return_stub() {
          p[1] = 0x910003E0;  // mov x0, sp
          p[2] = 0xD2800101;  // mov x1, #8
          p[3] = 0xD2800002;  // mov x2, #0
@@ -550,7 +629,7 @@ index aa49901..39958aa 100644
          while ((*gp<u32>(svc) & 0xFFE0001F) != 0xD4000001) svc += 4;  // in an x64 program the stub makes a frame first
          p[4] = *gp<u32>(svc);  // svc #NtCallbackReturn
          p[5] = 0xD4200000;  // brk #0
-@@ -542,8 +563,10 @@ static u64 guest_return_stub() {
+@@ -542,8 +624,10 @@ static u64 guest_return_stub() {
          p[6] = 0xD63F0200;  // blr x16
          p[7] = 0xAA0803E0;  // mov x0, x8
          p[8] = 0x17FFFFF8;  // b to the first
@@ -562,7 +641,39 @@ index aa49901..39958aa 100644
          ec_mark(base, size, true);
          __builtin___clear_cache(gp<char>(base), gp<char>(base + 36));
          return base;
-@@ -832,15 +855,10 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
+@@ -600,6 +684,12 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
+     return r;
+ }
+ 
++#ifdef __OHOS__
++[[noreturn]] static void finish_guest_callback(u64, sigjmp_buf* back) {
++    siglongjmp(*back, 1);
++}
++#endif
++
+ NTSYS(NtCallbackReturn) {
+     Thread* th = c.th;
+     if (!th || th->callouts.empty()) return st::NO_CALLBACK_ACTIVE;
+@@ -608,7 +698,18 @@ NTSYS(NtCallbackReturn) {
+     u32 n = c.arg32(1);
+     co->status = static_cast<NTSTATUS>(c.arg32(2));
+     if (p && n && AddressSpace::get().readable(p, n)) co->out.assign(gp<u8>(p), gp<u8>(p) + n);
++#ifdef __OHOS__
++    // Complete the nested host signal delivery before jumping back into the
++    // outer handler. HarmonyOS libc runs its own signal-chain handlers first.
++    auto& m = c.uc->uc_mcontext;
++    m.pc = reinterpret_cast<u64>(finish_guest_callback);
++    m.regs[1] = reinterpret_cast<u64>(&co->back);  // dispatch writes the status to x0
++    m.regs[18] = reinterpret_cast<u64>(th->host_scs);
++    m.sp = reinterpret_cast<u64>(th->callout_stacks[th->callouts.size() - 1]) + kAltStack;
++    return st::SUCCESS;
++#else
+     siglongjmp(co->back, 1);
++#endif
+ }
+ 
+ extern "C" char __executable_start;
+@@ -832,15 +933,16 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
      ke::thread_ended(th->tid);
  }
  
@@ -577,10 +688,16 @@ index aa49901..39958aa 100644
      Call c{uc, t_self};
 -    dispatch_syscall((insn >> 5) & 0xFFFF, c);
 +    dispatch_syscall(number, c);
++#ifdef __OHOS__
++    if (uc->uc_mcontext.pc == reinterpret_cast<u64>(finish_guest_callback)) {
++        t_self->in_call.store(nullptr);
++        return;
++    }
++#endif
      if (stopped()) park();
      if (Thread* th = t_self) {
          // Whoever suspends it takes in_call for a sign that it will look here.
-@@ -850,6 +868,17 @@ static void on_sigsys(int, siginfo_t* si, void* ucv) {
+@@ -850,6 +952,17 @@ static void on_sigsys(int, siginfo_t* si, void* ucv) {
      }
  }
  
@@ -598,7 +715,7 @@ index aa49901..39958aa 100644
  static void on_stop(int, siginfo_t*, void* ucv) {
      ENTER_HOST();
      auto* uc = static_cast<ucontext_t*>(ucv);
-@@ -862,7 +891,7 @@ static void on_stop(int, siginfo_t*, void* ucv) {
+@@ -862,7 +975,7 @@ static void on_stop(int, siginfo_t*, void* ucv) {
  
  // ---- seccomp ------------------------------------------------------------------------------
  
@@ -607,7 +724,7 @@ index aa49901..39958aa 100644
      FILE* f = std::fopen("/proc/self/maps", "re");
      if (!f) fatal("cannot read /proc/self/maps");
      char line[512];
-@@ -872,7 +901,10 @@ static void install_seccomp() {
+@@ -872,7 +985,10 @@ static void install_seccomp() {
          if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[2] == 'x') g_host_text.emplace_back(a, b);
      }
      std::fclose(f);
@@ -618,7 +735,7 @@ index aa49901..39958aa 100644
      // Split ranges so each lies within one 4 GiB window; BPF compares 32 bits at a time.
      std::vector<std::pair<u64, u64>> parts;
      for (auto [a, b] : g_host_text) {
-@@ -908,6 +940,7 @@ static void install_seccomp() {
+@@ -908,6 +1024,7 @@ static void install_seccomp() {
      if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fp) != 0) fatal("seccomp filter rejected: %s", strerror(errno));
      PN_INFO("[trap] seccomp active: %zu host code ranges pass, every other svc traps", g_host_text.size());
  }
@@ -626,7 +743,7 @@ index aa49901..39958aa 100644
  
  // Without the handler the question where a thread is would end its process.
  void trap_report_init() {
-@@ -926,8 +959,11 @@ void trap_init() {
+@@ -926,8 +1043,11 @@ void trap_init() {
      struct sigaction sa{};
      sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
      sigemptyset(&sa.sa_mask);
@@ -638,18 +755,32 @@ index aa49901..39958aa 100644
      trap_report_init();
      sa.sa_sigaction = on_stop;
      sa.sa_flags |= SA_RESTART;
-@@ -935,7 +971,11 @@ void trap_init() {
+@@ -935,7 +1055,14 @@ void trap_init() {
      sa.sa_flags &= ~SA_RESTART;
      sa.sa_sigaction = on_fault;
      for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) sigaction(s, &sa, nullptr);
 +#ifndef __OHOS__
      install_seccomp();
 +#else
++    sa.sa_sigaction = resume_guest_thread;
++    if (sigaction(guest_resume_signal(), &sa, nullptr) != 0)
++        fatal("cannot install the guest continuation signal: %s", strerror(errno));
 +    PN_INFO("[trap] ARM64 Windows system calls use patched guest stubs");
 +#endif
  }
  
  void trap_thread_init(Thread* th) {
+@@ -1029,6 +1156,10 @@ u64 next_client_id() {
+     sigaltstack(&ss, nullptr);
+     munmap(th->altstack, kAltStack);
+     for (void* s : th->callout_stacks) munmap(s, kAltStack);
++#ifdef __OHOS__
++    for (void* stack : t_dispatch_stacks) munmap(stack, kDispatchStack);
++    t_dispatch_stacks.clear();
++#endif
+     u64 b = th->stack_alloc, z = 0;
+     if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
+     if (g_ec) {  // what the translator had for it, its stack too
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
 index af982fd..ec81779 100644
 --- a/kernel/src/win32k/host.cpp
