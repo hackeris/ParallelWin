@@ -650,6 +650,14 @@ struct Index {
     if (this.mode !== 2) {
       return;
     }
+    if (event.action === AxisAction.CANCEL) {
+      this.scrollX = 0;
+      this.scrollY = 0;
+    }
+    // ArkUI can retain the previous delta on the final event of a gesture.
+    if (event.action !== AxisAction.UPDATE) {
+      return;
+    }
     this.sendPointer(event.x, event.y);
     const step = Math.max(1, event.scrollStep ?? 1);
     this.scrollY -= event.getVerticalAxisValue() / step;

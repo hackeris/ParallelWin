@@ -275,7 +275,7 @@ napi_value pointer(napi_env env, napi_callback_info info)
     int32_t buttons = 0;
     if (argc == 3 && napi_get_value_int32(env, args[0], &x) == napi_ok &&
         napi_get_value_int32(env, args[1], &y) == napi_ok && napi_get_value_int32(env, args[2], &buttons) == napi_ok)
-        display::pointer(std::clamp(x, 0, 10000), std::clamp(y, 0, 10000), buttons & 7);
+        display::pointer(std::clamp(x, 0, 10000), std::clamp(y, 0, 10000), buttons & 31);
     return nullptr;
 }
 

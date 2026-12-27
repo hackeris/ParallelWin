@@ -211,6 +211,15 @@ Release 1000075 在 SLG-W10 上开启直调后，两项 ARM64 查询的微基准
 
 在全屏下点击两个相隔较远的位置，再拖动一次。探针的 `preceding move matched` 表示 Windows 在按钮消息前已收到同一坐标的移动消息。Release 1000050 在 SLG-W10 验证了点击和拖动的消息顺序，拖动时移动消息保留左键按住的状态。x64 Dear ImGui 示例也在全屏下验证了从窗口空白处直接点按钮，每次点击计数增加一次。 [Win32 鼠标移动消息](https://learn.microsoft.com/windows/win32/inputdev/wm-mousemove)
 
+Release 1000083 将鼠标的后退和前进键送入 Win32 的 XBUTTON 消息路径。应用交给默认窗口过程处理时，Windows 会收到对应的导航命令。滚轮只转发轴更新，手势结束时携带的上一次增量会被忽略。 [鼠标侧键消息](https://learn.microsoft.com/windows/win32/inputdev/wm-xbuttonup) · [Win32 导航命令](https://learn.microsoft.com/windows/win32/inputdev/wm-appcommand)
+
+```bash
+zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/desktop-pointer.cpp \
+  -o ParallelWin-Desktop-Pointer.exe -luser32 -lgdi32
+```
+
+在平行窗内运行探针，分别在窗口内容区和标题栏操作鼠标。SLG-W10 上通过鸿蒙 `uinput` 验证了悬停、移出、右键、中键、滚轮方向和两个侧键。探针收到客户端与标题栏的侧键消息，并在释放后收到鼠标来源的导航命令。相同版本的资源管理器用后退侧键从「此电脑」返回「回收站」，再用前进侧键进入「此电脑」。
+
 复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。在「导入应用」中同时选择 `Hondows-Graphics.exe` 和解压得到的 `opengl32.dll`，以 `opengl-modern` 为参数运行。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
 
 ### OpenGL 硬件加速验证

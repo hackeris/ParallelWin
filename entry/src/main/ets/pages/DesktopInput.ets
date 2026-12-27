@@ -49,6 +49,8 @@ export function mouseButton(button: MouseButton): number {
     case MouseButton.Left: return 1;
     case MouseButton.Right: return 2;
     case MouseButton.Middle: return 4;
+    case MouseButton.Back: return 8;
+    case MouseButton.Forward: return 16;
     default: return 0;
   }
 }

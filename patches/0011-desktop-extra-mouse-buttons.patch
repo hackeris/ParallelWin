@@ -1,0 +1,217 @@
+diff --git a/kernel/src/win32k/defwnd.cpp b/kernel/src/win32k/defwnd.cpp
+--- a/kernel/src/win32k/defwnd.cpp
++++ b/kernel/src/win32k/defwnd.cpp
+@@ -20,8 +20,8 @@
+ constexpr u32 kServerMsgs[] = {
+     0x0002, 0x0006, 0x000b, 0x000c, 0x000f, 0x0010, 0x0011, 0x0013, 0x0014, 0x0018, 0x0020, 0x0021,
+     0x0024, 0x007f, 0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0088, 0x00a1, 0x00a2,
+-    0x00a3, 0x00a5, 0x0100, 0x0104, 0x0105, 0x0106, 0x0112, 0x001f, 0x007b, 0x0205, 0x020a, 0x020e, 0x0313,
+-    0x0317,
++    0x00a3, 0x00a5, 0x00ac, 0x0100, 0x0104, 0x0105, 0x0106, 0x0112, 0x001f, 0x007b, 0x0205, 0x020a, 0x020c,
++    0x020e, 0x0313, 0x0317, 0x0319,
+ };
+ 
+ i32 lo16(u64 v) { return static_cast<i16>(v & 0xFFFF); }
+@@ -236,6 +236,17 @@
+     case 0xa5:  // WM_NCRBUTTONUP
+         send_message(c, w, 0x7b, w->hwnd, lp);
+         return 0;
++    case 0xac: case 0x20c: {  // WM_NCXBUTTONUP, WM_XBUTTONUP
++        const u32 button = static_cast<u32>(wp >> 16) & 0xFFFF;
++        if (button == 1 || button == 2) {
++            // APPCOMMAND_BROWSER_BACKWARD/FORWARD with FAPPCOMMAND_MOUSE.
++            const u64 keys = msg == 0x20c ? wp & 0xFFFF : mouse_keys();
++            send_message(c, w, 0x319 /*WM_APPCOMMAND*/, w->hwnd, (u64(0x8000 | button) << 16) | keys);
++            return 1;
++        }
++        return 0;
++    }
++    case 0x319:   // WM_APPCOMMAND
+     case 0x20a: case 0x20e:  // WM_MOUSEWHEEL, WM_MOUSEHWHEEL
+         return forward(c, w, msg, wp, lp);
+     case 0x1f:  // WM_CANCELMODE
+diff --git a/kernel/src/win32k/input.cpp b/kernel/src/win32k/input.cpp
+--- a/kernel/src/win32k/input.cpp
++++ b/kernel/src/win32k/input.cpp
+@@ -49,7 +49,7 @@
+ 
+ u64 mouse_keys() {
+     u32 b = input_state().buttons, m = key_modifiers();
+-    return (b & 3) | ((b & 4) ? 0x10 : 0) | ((m & 1) ? 4 : 0) | ((m & 2) ? 8 : 0);
++    return (b & 3) | ((b & 4) ? 0x10 : 0) | ((b & 0x18) << 2) | ((m & 1) ? 4 : 0) | ((m & 2) ? 8 : 0);
+ }
+ 
+ // ---- keyboard layout: US ------------------------------------------------------------------
+@@ -288,7 +288,7 @@
+ //   k <vk> <1|0>        a key down or up (Windows virtual-key code)
+ //   c <codepoint>       a character, as a keyboard with an input method sends it
+ //   t <utf-8 text>      characters
+-//   m <x> <y> <buttons> the pointer, in screen pixels; buttons: 1 left, 2 right, 4 middle
++//   m <x> <y> <buttons> pointer in screen pixels; bits: 1 left, 2 right, 4 middle, 8 back, 16 forward
+ //   w <delta>           the mouse wheel, in WHEEL_DELTA units of 120; positive is away
+ //   h <delta>           the same sideways; positive is to the right
+ //   p <utf-8 text>      the clipboard's text, from outside; \\n and \\\\ are escapes
+@@ -399,43 +399,42 @@
+         in.touch_y = in.y;
+         in.touch = 2;
+     }
+-    if (!w || !w->tid) {
+-        in.buttons = buttons;
+-        return;
+-    }
+-    in.last_input = now_ms();
+-    Queue& q = queue_of(w->tid);
+-    if (q.hover_due) q.hover_due = now_ms() + q.hover_time;
++    Queue* q = w && w->tid ? &queue_of(w->tid) : nullptr;
++    if (q) {
++        in.last_input = now_ms();
++        if (moved && q->hover_due) q->hover_due = now_ms() + q->hover_time;
++    }
+     // The thread that gets it finds out what part of which window it is (message.cpp).
+-    auto send = [&](u32 msg) {
+-        if (msg == 0x200 && !q.input.empty() && q.input.back().raw && q.input.back().message == 0x200) {
+-            Msg& m = q.input.back();  // moves run together
++    auto send = [&](u32 msg, u32 extra = 0) {
++        if (!q) return;
++        if (msg == 0x200 && !q->input.empty() && q->input.back().raw && q->input.back().message == 0x200) {
++            Msg& m = q->input.back();  // moves run together
+             m.x = in.x;
+             m.y = in.y;
+             m.wParam = mouse_keys();
+             return;
+         }
+-        q.input.push_back(Msg{w->hwnd, msg, mouse_keys(), 0, static_cast<u32>(now_ms()), in.x, in.y, true});
+-        q.notify(msg == 0x200 ? 0x2 : 0x4);
++        q->input.push_back(Msg{w->hwnd, msg, mouse_keys() | extra, 0, static_cast<u32>(now_ms()), in.x, in.y, true});
++        q->notify(msg == 0x200 ? 0x2 : 0x4);
+     };
+     // Touch can move the pointer and change a button in one report. Apps may keep
+     // their own pointer position from WM_MOUSEMOVE, so queue it before the transition.
+     if (moved) send(0x200);
+     in.buttons = buttons;
+-    static const struct { u32 bit, down; } kButtons[] = {{1, 0x201}, {2, 0x204}, {4, 0x207}};
+     bool any = false;
+-    for (auto& b : kButtons) {
++    for (const auto& b : kPointerButtons) {
+         if (!((buttons ^ old) & b.bit)) continue;
+         any = true;
+         in.alt_alone = false;
+-        set_key(input_state().keys, static_cast<u8>(b.bit), (buttons & b.bit) != 0);  // VK_LBUTTON 1, VK_RBUTTON 2, VK_MBUTTON 4
+-        if (b.bit == 1 && (buttons & 1)) {
++        const bool pressed = buttons & b.bit;
++        set_key(in.keys, b.key, pressed);
++        if (q && b.bit == 1 && pressed) {
+             in.click = now_ms();
+             in.click_in = w->hwnd;
+             in.click_at_x = in.x;
+             in.click_at_y = in.y;
+         }
+-        send((buttons & b.bit) ? b.down : b.down + 1);
++        send(pressed ? b.down_message : b.down_message + 1, b.extra);
+     }
+     if (!moved && !any) send(0x200);
+ }
+@@ -618,6 +617,9 @@
+                 if (flags & (2u << (2 * b))) buttons |= 1u << b;
+                 if (flags & (4u << (2 * b))) buttons &= ~(1u << b);
+             }
++            const u32 extra = (static_cast<u32>(data) & 3) << 3;
++            if (flags & 0x80 /*MOUSEEVENTF_XDOWN*/) buttons |= extra;
++            if (flags & 0x100 /*MOUSEEVENTF_XUP*/) buttons &= ~extra;
+             if ((flags & 1) || buttons != input_state().buttons) pointer(x, y, buttons);
+             if (flags & 0x800) wheel(data);
+             if (flags & 0x1000) wheel(data, true);
+diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
+--- a/kernel/src/win32k/message.cpp
++++ b/kernel/src/win32k/message.cpp
+@@ -589,7 +589,8 @@
+         }
+         return false;
+     }
+-    bool down = m.message == 0x201 || m.message == 0x204 || m.message == 0x207;
++    bool down = m.message == 0x201 || m.message == 0x204 || m.message == 0x207 || m.message == 0x20B;
++    const u32 extra = is_extra_button(m.message) ? static_cast<u32>(m.wParam) & 0xFFFF0000 : 0;
+     u64 point = u64(u32(m.x) & 0xFFFF) | (u64(u32(m.y) & 0xFFFF) << 16);
+     if (!captured && !enabled(w)) {
+         // The owner of a modal dialog: a click brings the dialog up.
+@@ -639,7 +640,7 @@
+             for (Window *k = w, *p; k->child() && (p = k->parent()) && p != desktop(); k = p) {
+                 if (k->exstyle() & WS_EX_NOPARENTNOTIFY) continue;
+                 Rect pc = p->client();
+-                send_message(c, p, 0x210 /*WM_PARENTNOTIFY*/, m.message,
++                send_message(c, p, 0x210 /*WM_PARENTNOTIFY*/, m.message | extra,
+                              u64(u32(m.x - pc.left) & 0xFFFF) | (u64(u32(m.y - pc.top) & 0xFFFF) << 16));
+                 if (w->dead) return false;
+             }
+@@ -667,16 +668,17 @@
+         m.lParam = u64(u32(m.x - cl.left) & 0xFFFF) | (u64(u32(m.y - cl.top) & 0xFFFF) << 16);
+     } else {
+         m.message = msg - 0x200 + 0xA0;
+-        m.wParam = hit;
++        m.wParam = extra ? (hit & 0xFFFF) | extra : hit;
+         m.lParam = point;
+     }
+     if (down) {
+         Input& in = input_state();
+-        bool again = in.click_hwnd == m.hwnd && in.click_msg == msg && m.time - in.click_time <= 500 &&
++        const u32 click = msg | extra;
++        bool again = in.click_hwnd == m.hwnd && in.click_msg == click && m.time - in.click_time <= 500 &&
+                      std::abs(m.x - in.click_x) <= dp(8) && std::abs(m.y - in.click_y) <= dp(8);  // a finger is less exact
+         if (again && (hit != 1 || (w->cls->style & 8 /*CS_DBLCLKS*/))) m.message += 2;
+         in.click_hwnd = again ? 0 : m.hwnd;
+-        in.click_msg = msg;
++        in.click_msg = click;
+         in.click_time = m.time;
+         in.click_x = m.x;
+         in.click_y = m.y;
+@@ -718,8 +720,9 @@
+             } else {
+                 struct { i32 x, y; u64 hwnd; u32 hit, pad; u64 extra; u32 data, pad2; } mh{};
+                 mh.x = m.x, mh.y = m.y, mh.hwnd = m.hwnd;
+-                mh.hit = m.message < 0x200 ? static_cast<u32>(m.wParam) : 1;
+-                mh.data = m.message >= 0x20A ? static_cast<u32>(m.wParam) & 0xFFFF0000 : 0;
++                mh.hit = m.message < 0x200 ? static_cast<i16>(m.wParam) : 1;
++                mh.data = (m.message >= 0x20A || is_extra_button(m.message))
++                    ? static_cast<u32>(m.wParam) & 0xFFFF0000 : 0;
+                 refused = call_hooks(c, WH_MOUSE, code, m.message, reinterpret_cast<u64>(&mh));
+             }
+             i = std::min(i, q.input.size());
+@@ -736,6 +739,14 @@
+                 u8 vk = static_cast<u8>(m.wParam);
+                 if ((vk == 0x11 || vk == 0x12) && (m.lParam & (1 << 24))) vk = vk == 0x11 ? 0xA3 : 0xA5;
+                 set_key(q.keys, vk, !(m.message & 1));
++            } else if (mouse) {
++                const u32 msg = m.message >= 0x200 ? m.message : m.message + 0x160;
++                for (const auto& button : kPointerButtons) {
++                    if (msg < button.down_message || msg > button.down_message + 2 ||
++                        (button.extra && button.extra != (m.wParam & 0xFFFF0000))) continue;
++                    set_key(q.keys, button.key, msg != button.down_message + 1);
++                    break;
++                }
+             }
+             // Nothing more to come: the thread's view of the keyboard is the current one.
+             if (q.input.empty()) std::memcpy(q.keys, input_state().keys, sizeof q.keys);
+diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -385,7 +385,20 @@
+ void cursor_pos(i32& x, i32& y);
+ void set_cursor_pos(i32 x, i32 y);
+ u64 mouse_keys();  // MK_* of the buttons and modifiers
++
++struct PointerButton {
++    u32 bit, down_message;
++    u8 key;
++    u32 extra;  // XBUTTON number in the high word
++};
++inline constexpr PointerButton kPointerButtons[] = {
++    {1, 0x201, 1, 0}, {2, 0x204, 2, 0}, {4, 0x207, 4, 0},
++    {8, 0x20B, 5, 0x10000}, {16, 0x20B, 6, 0x20000},
++};
++constexpr bool is_extra_button(u32 message) {
++    return (message >= 0x20B && message <= 0x20D) || (message >= 0xAB && message <= 0xAD);
++}
+ // One line of input from outside (host.cpp): see the format there.
+ void input_line(const std::string& line);
+ 
+ // ---- window events (events.cpp) -----------------------------------------------------------
