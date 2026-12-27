@@ -70,6 +70,8 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 
 Release 1000081 在共享盘关闭待删除的句柄或按句柄重命名前，核对原文件名是否仍指向该句柄打开的文件。原文件名已被新文件占用时，关闭旧句柄会保留新文件，重命名旧句柄会返回文件已改名。读写仍通过原有句柄进行。 [Windows 文件重命名说明](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
 
+Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存，以及文件和文件夹只改名称大小写的重命名。普通文件可查询其默认数据流。原版记事本打开并保存了 E 盘的 UTF-8 文档，从鸿蒙端逐字节核对了新文档和原始备份。共享目录的 Windows 专属文件属性取决于底层文件系统，C 盘通过了拒绝覆盖只读文件的测试。 [Windows ReplaceFileW](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-replacefilew) · [文件默认数据流](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_stream_information)
+
 ## 发布验收
 
 首版以可本地使用的 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录应用架构、版本和已验证的操作。32 位 x86、音频和网络另行验收。
@@ -137,6 +139,15 @@ done
 ```
 
 日志出现 `FILE_REPLACEMENT waiting for host save` 后，在鸿蒙端的对应目录创建 `close.txt` 和 `rename.txt`，两者内容均为 `new host document` 加一个 LF 换行，最后创建 `host.ready`。签名 Release 1000081 在 SLG-W10 上通过 ARM64 和 x64 测试。从鸿蒙读回两个新文件和临时文件替换保存的 `共享文档.txt`，内容均逐字节一致。同一版本的 x64 Notepad++ 也通过 E 盘中文文档的打开、鸿蒙拼音选词、Ctrl+S 保存和宿主读回。
+
+用同一套 Zig 工具链构建带备份的保存探针。运行时传入所在盘中一个尚不存在的测试目录。检查日志中的 `FILE_SAVE_OK`，再核对 `Report.bak` 与 `report.txt` 分别保留了原始内容和修改后的内容。
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -std=c++20 -municode tests/file-save.cpp \
+    -o "ParallelWin-File-Save-$cpu.exe"
+done
+```
 
 在签名 Release 1000040 上，打开标准 Win32 编辑框或点击 x64 Notepad++ 编辑区时，SLG-W10 会自动显示鸿蒙软键盘。真机验证了拼音选词、退格、保存后读回 UTF-8，以及关闭文本窗口后收起键盘。
 

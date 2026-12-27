@@ -1,0 +1,244 @@
+diff --git a/kernel/src/fs.hpp b/kernel/src/fs.hpp
+--- a/kernel/src/fs.hpp
++++ b/kernel/src/fs.hpp
+@@ -43,7 +43,9 @@
+ };
+ 
+ // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
+-NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out);
++// If the final component matched a different spelling, optionally return the
++// path using the requested spelling and the already resolved parent.
++NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, std::string* requested_leaf = nullptr);
+ // "C:\\Windows\\System32\\x.dll" form of a host path, empty if outside any drive.
+ std::u16string host_to_dos(const std::string& host);
+ // \??\C:\... form of a DOS path.
+diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
+--- a/kernel/src/fs.cpp
++++ b/kernel/src/fs.cpp
+@@ -222,8 +222,9 @@
+     return false;
+ }
+ 
+-NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
++NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, std::string* requested_leaf) {
+     out = {};
++    if (requested_leaf) requested_leaf->clear();
+     std::u16string p = nt_in;
+     for (auto& c : p)
+         if (c == u'/') c = u'\\';
+@@ -307,6 +308,7 @@
+         std::string dir = cur.empty() ? "/" : cur;
+         bool last = k + 1 == comps.size();
+         if (find_entry(dir == "/" ? "" : cur, name, real)) {
++            if (requested_leaf && last && name != real) *requested_leaf = cur + "/" + name;
+             cur = cur + "/" + real;
+ #ifdef __OHOS__
+             if (volume->removable) {
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -13,6 +13,7 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <limits>
+ 
+ #include "../debug.hpp"
+@@ -50,12 +51,14 @@
+ 
+ // An open descriptor survives a rename. The remembered path can already
+ // name a different file, especially on a drive that the host also edits.
+-static bool path_names_open_file(const File& file) {
++static bool path_names_open_file(const File& file, const std::string& path) {
+     struct stat opened{}, named{};
+-    return file.fd >= 0 && !file.host_path.empty() && fstat(file.fd, &opened) == 0 &&
+-           lstat(file.host_path.c_str(), &named) == 0 &&
++    return file.fd >= 0 && !path.empty() && fstat(file.fd, &opened) == 0 &&
++           lstat(path.c_str(), &named) == 0 &&
+            opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+ }
++
++static bool path_names_open_file(const File& file) { return path_names_open_file(file, file.host_path); }
+ 
+ File::~File() {
+     if (sock) afd_closed(*this);
+@@ -105,10 +108,12 @@
+ constexpr char kAttributes[] = "user.nt.attributes";
+ constexpr u32 kKeptAttributes = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x2000;  // read-only, hidden, system, archive, temporary, not indexed
+ 
+-static u32 attributes_of(const struct stat& sb, const std::string& path) {
++static u32 attributes_of(const struct stat& sb, const std::string& path, int fd = -1) {
+     const u32 type = S_ISDIR(sb.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : 0;
+     u32 a = 0;
+-    if (getxattr(path.c_str(), kAttributes, &a, sizeof a) == sizeof a) a |= type;
++    const ssize_t length = fd >= 0 ? fgetxattr(fd, kAttributes, &a, sizeof a)
++                                   : getxattr(path.c_str(), kAttributes, &a, sizeof a);
++    if (length == sizeof a) a |= type;
+     else {
+         a = type ? type : FILE_ATTRIBUTE_ARCHIVE;
+         std::string name = base_name(path);
+@@ -125,6 +130,21 @@
+ static bool set_attributes(const std::string& path, u32 a) {
+     a &= kKeptAttributes;
+     return setxattr(path.c_str(), kAttributes, &a, sizeof a, 0) == 0;
++}
++
++static bool set_attributes(const File& file, u32 a) {
++    a &= kKeptAttributes;
++    if (fsetxattr(file.fd, kAttributes, &a, sizeof(a), 0) == 0) return true;
++    const int error = errno;
++    const auto* volume = volume_of(file.host_path);
++    struct stat sb{};
++    // Shared storage may expose an existing attribute without supporting xattrs.
++    // A save that reapplies it need not change anything on that file system.
++    if (volume && volume->removable && fstat(file.fd, &sb) == 0 &&
++        (attributes_of(sb, file.host_path, file.fd) & kKeptAttributes) == a) return true;
++    PN_TRACE("    file attributes %#x could not be set: %s", a, std::strerror(error));
++    errno = error;
++    return false;
+ }
+ 
+ struct BasicInfo {
+@@ -571,6 +591,24 @@
+             written = 0x60 + w;
+             return s;
+         }
++        case 22: {  // FileStreamInformation
++            if (!have || f->dev != Device::Disk) return st::INVALID_INFO_CLASS;
++            if (S_ISDIR(sb.st_mode)) return st::SUCCESS;
++            if (!S_ISREG(sb.st_mode)) return st::INVALID_INFO_CLASS;
++            constexpr char16_t stream[] = u"::$DATA";
++            constexpr u32 name_bytes = sizeof(stream) - sizeof(char16_t);
++            constexpr u32 header_bytes = 24;
++            if (len < header_bytes) return st::BUFFER_TOO_SMALL;
++            if (len < header_bytes + name_bytes) return st::BUFFER_OVERFLOW;
++            if (!AddressSpace::get().writable(buf, header_bytes + name_bytes)) return st::ACCESS_VIOLATION;
++            *gp<u32>(buf) = 0;  // only the default data stream
++            *gp<u32>(buf + 4) = name_bytes;
++            *gp<u64>(buf + 8) = sb.st_size;
++            *gp<u64>(buf + 16) = align_up(sb.st_size, 4096);
++            std::memcpy(gp<void>(buf + header_bytes), stream, name_bytes);
++            written = header_bytes + name_bytes;
++            return st::SUCCESS;
++        }
+         case 34: {  // FileNetworkOpenInformation
+             if (!need(0x38)) return st::INFO_LENGTH_MISMATCH;
+             std::memset(gp<void>(buf), 0, 0x38);
+@@ -646,6 +684,61 @@
+     s = fill_file_info(f.get(), c.arg32(4), c.arg(2), c.arg32(3), written);
+     if (nt_success(s) || s == st::BUFFER_OVERFLOW) put_iosb(c.arg(1), s, written);
+     return s;
++}
++
++// Some shared file systems resolve either spelling in lstat(). Check the
++// directory entries to distinguish that alias from two actual hard links.
++enum class CaseAlias { None, AlreadySpelled, ChangeSpelling };
++
++static CaseAlias case_alias(const File& file, const std::string& path) {
++    if (path == file.host_path || strcasecmp(path.c_str(), file.host_path.c_str()) != 0 ||
++        !path_names_open_file(file, path)) return CaseAlias::None;
++    const auto source = base_name(file.host_path), target = base_name(path);
++    if (source == target) return CaseAlias::None;
++    const std::string parent = path.substr(0, path.size() - target.size());
++    DIR* dir = opendir(parent.c_str());
++    if (!dir) return CaseAlias::None;
++    bool listed = false, listed_source = false, listed_target = false;
++    while (const dirent* entry = readdir(dir)) {
++        if (strcasecmp(entry->d_name, target.c_str()) != 0) continue;
++        listed = true;
++        listed_source |= source == entry->d_name;
++        listed_target |= target == entry->d_name;
++    }
++    closedir(dir);
++    if (!listed || (listed_source && listed_target)) return CaseAlias::None;
++    return listed_target ? CaseAlias::AlreadySpelled : CaseAlias::ChangeSpelling;
++}
++
++static int rename_without_replace(const std::string& from, const std::string& to) {
++    return renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE);
++}
++
++static NTSTATUS change_case_alias(File& file, const std::string& target) {
++    static std::atomic<u32> next{0};
++    const auto parent = file.host_path.substr(0, file.host_path.rfind('/') + 1);
++    const std::string prefix = parent + "ParallelWin-rename-" + std::to_string(getpid()) + "-";
++    for (unsigned attempt = 0; attempt < 16; ++attempt) {
++        const std::string stage = prefix + std::to_string(next.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
++        // A rename between two aliases of the same inode can be a no-op.
++        // Move through a distinct name without overwriting either destination.
++        if (rename_without_replace(file.host_path, stage) != 0) {
++            if (errno == EEXIST) continue;
++            return errno_status(errno);
++        }
++        const bool ours = path_names_open_file(file, stage);
++        if (ours && rename_without_replace(stage, target) == 0) return st::SUCCESS;
++        const NTSTATUS error = ours ? errno_status(errno) : st::FILE_RENAMED;
++        if (rename_without_replace(stage, file.host_path) != 0) {
++            PN_INFO("[file] Could not restore the original name. The file remains at %s", stage.c_str());
++            if (ours) {
++                file.host_path = stage;
++                file.nt_path = dos_to_nt(host_to_dos(stage));
++            }
++        }
++        return error;
++    }
++    return st::OBJECT_NAME_COLLISION;
+ }
+ 
+ // A second name for a file. Android does not let apps have hard links, so there it becomes a copy.
+@@ -700,11 +793,7 @@
+             };
+             set(t[0], b.LastAccessTime);
+             set(t[1], b.LastWriteTime);
+-            if (b.FileAttributes) {
+-                const u32 attributes = b.FileAttributes & kKeptAttributes;
+-                if (fsetxattr(f->fd, kAttributes, &attributes, sizeof(attributes), 0) != 0)
+-                    return errno_status(errno);
+-            }
++            if (b.FileAttributes && !set_attributes(*f, b.FileAttributes)) return errno_status(errno);
+             if (t[0].tv_nsec != UTIME_OMIT || t[1].tv_nsec != UTIME_OMIT) futimens(f->fd, t);
+             break;
+         }
+@@ -785,17 +874,37 @@
+                 name = dir.nt_path + u"\\" + name;
+             }
+             ResolvedPath rp;
+-            s = resolve_nt_path(name, rp);
++            std::string requested_leaf;
++            s = resolve_nt_path(name, rp, link ? nullptr : &requested_leaf);
+             if (!nt_success(s)) return s;
+             if (!path_names_open_file(*f)) return st::FILE_RENAMED;
+-            if (rp.exists && !replace) return st::OBJECT_NAME_COLLISION;
+-            if (rp.exists && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
++            const bool case_only = rp.host == f->host_path && !requested_leaf.empty();
++            const auto alias = !link && rp.exists ? case_alias(*f, rp.host) : CaseAlias::None;
++            if (rp.exists && !replace && !case_only && alias == CaseAlias::None) return st::OBJECT_NAME_COLLISION;
++            if (rp.exists && rp.host != f->host_path && alias == CaseAlias::None) {
++                struct stat target{};
++                if (stat(rp.host.c_str(), &target) == 0) {
++                    const bool ignore_readonly = ex && (flags & 0x40 /* FILE_RENAME_IGNORE_READONLY_ATTRIBUTE */);
++                    if (S_ISDIR(target.st_mode) ||
++                        (!ignore_readonly && (attributes_of(target, rp.host) & FILE_ATTRIBUTE_READONLY)))
++                        return st::ACCESS_DENIED;
++                }
++                if (!file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
++            }
+             if (link) {
+                 s = rp.exists && rp.host == f->host_path ? st::SUCCESS : another_name(f->host_path, rp.host);
+                 if (!nt_success(s)) return s;
+                 break;
+             }
+-            if (rename(f->host_path.c_str(), rp.host.c_str()) != 0) return errno_status(errno);
++            if (case_only) rp.host = std::move(requested_leaf);
++            if (alias == CaseAlias::ChangeSpelling) {
++                s = change_case_alias(*f, rp.host);
++                if (!nt_success(s)) return s;
++            } else if (alias == CaseAlias::None) {
++                const int renamed = replace && !case_only ? rename(f->host_path.c_str(), rp.host.c_str())
++                                                          : rename_without_replace(f->host_path, rp.host);
++                if (renamed != 0) return errno_status(errno);
++            }
+             f->host_path = rp.host;
+             f->nt_path = name;
+             break;
