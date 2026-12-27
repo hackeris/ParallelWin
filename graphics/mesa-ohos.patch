@@ -35,3 +35,115 @@
  }
  
  #endif /* DETECT_OS_OHOS */
+--- a/src/gallium/frontends/dri/dri_util.h
++++ b/src/gallium/frontends/dri/dri_util.h
+@@ -148,6 +148,9 @@
+ driDestroyContext(struct dri_context *ctx);
+ PUBLIC int driBindContext(struct dri_context *ctx, struct dri_drawable *draw, struct dri_drawable *read);
+ PUBLIC int driUnbindContext(struct dri_context *ctx);
++#if DETECT_OS_OHOS
++PUBLIC bool driShareLists(struct dri_context *dst, struct dri_context *src);
++#endif
+ 
+ 
+ PUBLIC int64_t
+--- a/src/gallium/frontends/dri/dri_util.c
++++ b/src/gallium/frontends/dri/dri_util.c
+@@ -56,6 +56,10 @@
+ #include "loader_dri_helper.h"
+ #include "pipe-loader/pipe_loader.h"
+ #include "pipe/p_screen.h"
++#if DETECT_OS_OHOS
++#include "main/context.h"
++#include "state_tracker/st_context.h"
++#endif
+ 
+ driOptionDescription __dri2ConfigOptions[] = {
+       DRI_CONF_SECTION_DEBUG
+@@ -639,6 +643,31 @@
+         dri_destroy_context(ctx);
+ }
+ 
++#if DETECT_OS_OHOS
++static void
++found_display_list(void *list, void *found)
++{
++   if (list)
++      *(bool *)found = true;
++}
++
++bool
++driShareLists(struct dri_context *dst, struct dri_context *src)
++{
++   struct gl_context *ctx = dst->st->ctx;
++   struct gl_context *share = src->st->ctx;
++   if (dst->screen != src->screen || !ctx->Shared || !share->Shared ||
++       _mesa_inside_begin_end(ctx) || ctx->ListState.CurrentList)
++      return false;
++   if (ctx->Shared == share->Shared)
++      return true;
++
++   bool has_lists = false;
++   _mesa_HashWalk(&ctx->Shared->DisplayList, found_display_list, &has_lists);
++   return !has_lists && _mesa_share_state(ctx, share);
++}
++#endif
++
+ int
+ driCopyContext(struct dri_context *dest, struct dri_context *src, unsigned long mask)
+ {
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -3433,3 +3433,28 @@
+    .SetBlobCacheFuncsANDROID = dri2_set_blob_cache_funcs,
+    .QuerySupportedCompressionRatesEXT = dri2_query_supported_compression_rates,
+ };
++
++#if DETECT_OS_OHOS
++/* Private entry point for the WGL bridge, which owns these EGL contexts. */
++PUBLIC EGLBoolean EGLAPIENTRY
++pntEglShareLists(EGLDisplay dpy, EGLContext source, EGLContext destination)
++{
++   _EGLDisplay *disp = _eglLockDisplay(dpy);
++   if (!disp)
++      return EGL_FALSE;
++
++   _EGLContext *src = _eglLookupContext(source, disp);
++   _EGLContext *dst = _eglLookupContext(destination, disp);
++   _EGLThreadInfo *thread = _eglGetCurrentThread();
++   EGLBoolean ok = disp->Initialized && disp->Driver == &_eglDriver &&
++                   src && dst && src->Config == dst->Config &&
++                   src->ClientAPI == EGL_OPENGL_API &&
++                   dst->ClientAPI == EGL_OPENGL_API &&
++                   (!src->Binding || src->Binding == thread) &&
++                   (!dst->Binding || dst->Binding == thread) &&
++                   driShareLists(dri2_egl_context(dst)->dri_context,
++                                 dri2_egl_context(src)->dri_context);
++   _eglUnlockDisplay(disp);
++   return ok;
++}
++#endif
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -658,4 +658,9 @@
+    return (((uint64_t)hi) << 32) | (((uint64_t)lo) & 0xffffffff);
+ }
+ 
++#if DETECT_OS_OHOS
++PUBLIC EGLBoolean EGLAPIENTRY
++pntEglShareLists(EGLDisplay dpy, EGLContext source, EGLContext destination);
++#endif
++
+ #endif /* EGL_DRI2_INCLUDED */
+--- a/src/egl/egl.sym
++++ b/src/egl/egl.sym
+@@ -4 +4,2 @@
+-		MesaGLInteropEGL*;
++		MesaGLInteropEGL*;
++		pntEglShareLists;
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -20 +20,2 @@
+-		driCopy*;
++		driCopy*;
++		driShareLists;

@@ -269,6 +269,17 @@ cp out/guest/wgl/opengl32.dll out/imgui/aarch64/
 cp out/guest/wgl64/opengl32.dll out/imgui/x86_64/
 ```
 
+Release 1000080 的 OpenGL 桥接支持 `wglShareLists`。Mesa 在保留目标上下文的情况下共享显示列表和纹理。此功能需要用仓库当前的补丁重新运行 `scripts/build-zink.sh`。 [Windows wglShareLists 文档](https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-wglsharelists)
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -std=c++20 tests/opengl-share.cpp \
+    -o "ParallelWin-OpenGL-Share-$cpu.exe" -lopengl32 -luser32 -lgdi32
+done
+```
+
+用「导入并启用 OpenGL 加速」导入各架构测试程序，在开启硬件加速的 Windows 会话运行。测试检查已有私有显示列表时共享请求失败，删除该列表后可共享。随后验证目标视口不变、共享纹理像素正确，以及销毁原上下文后第三个窗口仍可绘制和上屏。签名 Release 1000080 在 SLG-W10 的 Maleoon 920 上，两种架构均输出 `OPENGL_SHARE_OK`。
+
 ### 实验图形通道
 
 从固定版本的 PocketNT 源码构建图形通道测试。

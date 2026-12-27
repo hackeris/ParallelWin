@@ -498,6 +498,27 @@ EXPORT BOOL WINAPI wglSetPixelFormat(HDC dc, int index, const PIXELFORMATDESCRIP
 
 EXPORT HGLRC WINAPI wglCreateContext(HDC dc) { return create_context(dc, nullptr, 0, 0, false); }
 
+EXPORT BOOL WINAPI wglShareLists(HGLRC source, HGLRC destination)
+{
+    std::lock_guard lock(context_lock);
+    const auto from = id_of(source), to = id_of(destination);
+    const auto target = contexts.find(to);
+    if (!contexts.contains(from) || target == contexts.end()) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (target->second.owner && target->second.owner != GetCurrentThreadId()) {
+        SetLastError(ERROR_BUSY);
+        return FALSE;
+    }
+    auto packet = make_call(Op::ShareLists, to, {from});
+    if (!send(packet)) {
+        SetLastError(ERROR_INVALID_OPERATION);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 EXPORT BOOL WINAPI wglMakeCurrent(HDC dc, HGLRC handle)
 {
     std::lock_guard lock(context_lock);

@@ -1,0 +1,13 @@
+diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+--- a/driver/common/opengl_bridge.hpp
++++ b/driver/common/opengl_bridge.hpp
+@@ -33,7 +33,8 @@
+     ClearDepth, DepthFunc, DepthMask, ClearStencil, StencilFunc, StencilMask, StencilOp,
+     TexImage2DMultisample, SampleMaski,
+     Begin, End, Vertex3f, Normal3f, Color4f, ShadeModel, MatrixMode, LoadIdentity, PushMatrix, PopMatrix,
+-    Translatef, Rotatef, Projection, Lightfv, Materialfv, GenLists, NewList, EndList, CallList, DeleteLists
++    Translatef, Rotatef, Projection, Lightfv, Materialfv, GenLists, NewList, EndList, CallList, DeleteLists,
++    ShareLists
+ };
+ 
+ // Only fixed-size values cross the host socket. Variable-length data goes

@@ -143,6 +143,7 @@ struct Context {
     EGLSurface pbuffer = EGL_NO_SURFACE;
     uint32_t width = 0, height = 0;
     GLint default_read_buffer = GL_BACK;
+    uint32_t share_group = 0;
 };
 
 class Renderer {
@@ -203,6 +204,7 @@ public:
             return {1, 0, 0};
         }
         if (request.op == Op::Bind) return {bind(context, a[0], a[1]), 0, 0};
+        if (request.op == Op::ShareLists) return {share_lists(context, a[0]), 0, 0};
         if (!select(context)) return {};
 
         auto* text = static_cast<char*>(transfer_);
@@ -577,12 +579,9 @@ private:
 
     Reply create(uint32_t major, uint32_t minor, bool core, uint32_t share_id)
     {
-        EGLContext share = EGL_NO_CONTEXT;
-        if (share_id) {
-            const auto other = contexts_.find(share_id);
-            if (other == contexts_.end()) return {};
-            share = other->second.egl;
-        }
+        const auto other = contexts_.find(share_id);
+        if (share_id && other == contexts_.end()) return {};
+        const EGLContext share = share_id ? other->second.egl : EGL_NO_CONTEXT;
         if (!next_id_ || major > 4 || minor > 9 || (core && (major < 3 || (major == 3 && minor < 2)))) return {};
         const EGLint defaults[] = {EGL_NONE};
         const EGLint version[] = {EGL_CONTEXT_MAJOR_VERSION, static_cast<EGLint>(major),
@@ -596,8 +595,28 @@ private:
                                                         major == 0 ? defaults : (has_profile ? profile : version));
         if (context == EGL_NO_CONTEXT) return {};
         const auto id = next_id_++;
-        contexts_.emplace(id, Context{context});
+        Context entry{context};
+        if (share_id) {
+            auto& group = other->second.share_group;
+            if (!group) group = share_id;
+            entry.share_group = group;
+        }
+        contexts_.emplace(id, entry);
         return {1, id, 0};
+    }
+
+    bool share_lists(Context& destination, uint32_t source_id)
+    {
+        const auto found = contexts_.find(source_id);
+        if (found == contexts_.end()) return false;
+        auto& source = found->second;
+        if (&source == &destination ||
+            (source.share_group && source.share_group == destination.share_group)) return true;
+        if (destination.share_group || !share_contexts_ ||
+            !share_contexts_(display_, source.egl, destination.egl)) return false;
+        if (!source.share_group) source.share_group = source_id;
+        destination.share_group = source.share_group;
+        return true;
     }
 
     bool bind(Context& context, uint32_t width, uint32_t height)
@@ -666,6 +685,8 @@ private:
     }
 
     const Egl& egl_;
+    using ShareContexts = EGLBoolean(EGLAPIENTRY *)(EGLDisplay, EGLContext, EGLContext);
+    const ShareContexts share_contexts_ = egl_.symbol<ShareContexts>("pntEglShareLists");
     OpenGL gl_;
     const bool fixed_function_ = gl_.has_fixed_function();
     void* transfer_;
