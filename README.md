@@ -111,6 +111,8 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -municode -DUNICODE -D_UNICODE \
   -Wl,--subsystem,windows -O2 tests/file-editor.cpp -o Hondows-File-Editor.exe -luser32 -lgdi32 -lshell32
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/graphics.cpp \
   -o Hondows-Graphics.exe -ld3d11 -lopengl32 -lgdi32 -luser32
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/gdi-dib.cpp \
+  -o ParallelWin-DIB-Bench.exe -lgdi32
 zig c++ -target aarch64-windows-gnu -O2 tests/sections.cpp -o Hondows-Sections.exe
 zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Process-Memory.exe
 zig c++ -target aarch64-windows-gnu -O2 tests/desktop-display.cpp -o Hondows-Display-Probe.exe -luser32 -lgdi32
@@ -153,6 +155,8 @@ python3 tests/explorer-syscalls.py "${EXPLORER_TRACE:?}" \
 每个文件最多记录 131072 次调用。完成测试后将 `trace.explorer` 改为 `0` 并重新打开 Windows。
 
 签名 Release 1000071 的一次 C、D 盘复测中，从点击到首次拍到盘符的采样窗口为 2.98 秒。Explorer 发起 46331 次调用，其中 27085 次经过 Win32k。最活跃的界面线程发起了 39969 次调用。扣除嵌套调用后，该线程的 `NtUserMessageCall` 累计约 818 ms，`NtGdiCreateDIBSection` 约 335 ms，共调用 208 次。采样窗口以设备截图时间为界，时间统计包含等待与 Windows 回调。
+
+Release 1000072 在查找客体可用地址时，对按地址排序的宿主映射做二分查找。同一台 SLG-W10、同一镜像的对照中，首次拍到 C、D 盘符的时间为 2.21 秒，208 次 `NtGdiCreateDIBSection` 的累计耗时为 24 ms。运行 `ParallelWin-DIB-Bench.exe` 会在碎片化地址空间里测试每组 360 次匿名位图创建和删除，再检查指定偏移处的共享像素。真机上七组耗时的中位数从 182 ms 降到 31 ms，共享检查通过。
 
 运行 `Hondows-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
 

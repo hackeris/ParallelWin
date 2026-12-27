@@ -1,0 +1,97 @@
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -5,6 +5,7 @@
+ #include <sys/uio.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <cerrno>
+ #include <cstdio>
+ #include <cstring>
+@@ -72,19 +73,19 @@
+         if (std::sscanf(line, "%llx-%llx", &a, &b) == 2) host_.emplace_back(a, b);
+     }
+     std::fclose(f);
+-}
+-
+-bool AddressSpace::host_overlaps(u64 base, u64 size) const {
+-    for (auto& [a, b] : host_) {
+-        if (a < base + size && base < b) return true;
+-    }
+-    return false;
++    std::sort(host_.begin(), host_.end());
++}
++
++auto AddressSpace::host_after(u64 base) const {
++    return std::upper_bound(host_.begin(), host_.end(), base,
++                            [](u64 address, const auto& range) { return address < range.second; });
+ }
+ 
+ // The host said no to a place that looked free: something came there since, or it is next to a stack.
+ void AddressSpace::avoid(u64 base, u64 size) {
+     reload_host_ranges();
+-    if (!host_overlaps(base, size)) host_.emplace_back(base, base + size);
++    auto next = host_after(base);
++    if (next == host_.end() || next->first >= base + size) host_.emplace(next, base, base + size);
+ }
+ 
+ bool AddressSpace::range_free(u64 base, u64 size) const {
+@@ -99,7 +100,7 @@
+ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top_down) {
+     if (align < kAllocationGranularity) align = kAllocationGranularity;
+     lowest = std::max(align_up(lowest, align), kAllocationGranularity);
+-    // Returns the end of whatever occupies [cand, cand+size), or 0 if it is free.
++    // Finds the start of an occupied range intersecting [cand, cand+size).
+     auto conflict = [&](u64 cand, u64& lo) -> bool {
+         auto it = regions_.upper_bound(cand);
+         if (it != regions_.begin()) {
+@@ -113,13 +114,10 @@
+             lo = it->first;
+             return true;
+         }
+-        for (auto& [a, b] : host_) {
+-            if (a < cand + size && cand < b) {
+-                lo = a;
+-                return true;
+-            }
+-        }
+-        return false;
++        auto host = host_after(cand);
++        if (host == host_.end() || host->first >= cand + size) return false;
++        lo = host->first;
++        return true;
+     };
+     if (!top_down) {
+         u64 cand = lowest;
+@@ -132,8 +130,9 @@
+             u64 next = cand;
+             auto it = regions_.upper_bound(cand + size - 1);
+             if (it != regions_.begin() && std::prev(it)->second.end > cand) next = std::prev(it)->second.end;
+-            for (auto& [a, b] : host_)
+-                if (a < cand + size && cand < b) next = std::max(next, b);
++            auto host = std::lower_bound(host_.begin(), host_.end(), cand + size,
++                                         [](const auto& range, u64 address) { return range.first < address; });
++            if (host != host_.begin()) next = std::max(next, std::prev(host)->second);
+             cand = next > cand ? next : cand + align;
+         }
+         return 0;
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -104,13 +104,13 @@
+     void apply(u64 start, u64 end, u32 state, u32 prot);
+     void reload_host_ranges();
+     void avoid(u64 base, u64 size);
+-    bool host_overlaps(u64 base, u64 size) const;
++    auto host_after(u64 base) const;
+ 
+     std::mutex mu_;
+     u64 limit_ = 1ull << 39;
+     std::map<u64, Region> regions_;  // key: start
+     std::map<u64, Alloc> allocs_;    // key: allocation base
+-    std::vector<std::pair<u64, u64>> host_;  // host mappings, refreshed on conflicts
++    std::vector<std::pair<u64, u64>> host_;  // non-overlapping host mappings, ordered by address
+ };
+ 
+ int host_prot(u32 win_prot);
