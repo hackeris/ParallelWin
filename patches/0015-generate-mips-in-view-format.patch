@@ -1,0 +1,152 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -818,6 +818,7 @@
+     u32 width(u32 mip) const { return std::max(1u, is.width >> mip); }
+     u32 height(u32 mip) const { return std::max(1u, is.height >> mip); }
+     u32 depth(u32 mip) const { return std::max(1u, is.depth >> mip); }
++    VkExtent3D extent(u32 mip) const { return {width(mip), height(mip), depth(mip)}; }
+ };
+ struct Buffer {
+     Place at;
+@@ -2292,7 +2293,7 @@
+     vkCmdCopyBufferToImage(g_cmd, buffer, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+ }
+ 
+-void create_image(const ImageCmd& c) {
++std::shared_ptr<Image> allocate_image(const ImageCmd& c) {
+     auto im = std::make_shared<Image>();
+     im->is = c;
+     im->format = format_of(c.format);
+@@ -2300,7 +2301,7 @@
+     if (!im->vk()) im->deep = im->format.depth != VK_FORMAT_UNDEFINED;
+     if (!im->vk()) {
+         log("[gpu] an image of format %u", c.format);
+-        return;
++        return {};
+     }
+     VkImageCreateInfo i{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+     i.flags = image_flags(im->format, im->deep);
+@@ -2315,7 +2316,7 @@
+     i.usage = image_usage(c.bind, im->deep);
+     if (VkResult r = vkCreateImage(g_dev, &i, nullptr, &im->image)) {
+         log("[gpu] an image of format %u, %ux%u, bind %x cannot be made (%d)", c.format, c.width, c.height, c.bind, r);
+-        return;
++        return {};
+     }
+     VkMemoryRequirements r;
+     vkGetImageMemoryRequirements(g_dev, im->image, &r);
+@@ -2325,7 +2326,21 @@
+     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->image, {im->aspects(), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+     vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+-    g_images[c.id] = im;
++    return im;
++}
++
++void create_image(const ImageCmd& c) {
++    if (auto image = allocate_image(c)) g_images[c.id] = std::move(image);
++}
++
++std::shared_ptr<Image> temporary_image(const ImageCmd& c) {
++    auto image = allocate_image(c);
++    if (!image) return {};
++    later([image] {
++        vkDestroyImage(g_dev, image->image, nullptr);
++        give_memory(image->memory);
++    });
++    return image;
+ }
+ 
+ VkImage temporary_color_image(u32 format, u32 width, u32 height, u32 samples) {
+@@ -2337,14 +2352,8 @@
+     c.mips = c.layers = 1;
+     c.samples = samples;
+     c.bind = 0x20;
+-    create_image(c);
+-    auto image = std::move(g_images[0]);
+-    if (!image) return VK_NULL_HANDLE;
+-    later([image] {
+-        vkDestroyImage(g_dev, image->image, nullptr);
+-        give_memory(image->memory);
+-    });
+-    return image->image;
++    auto image = temporary_image(c);
++    return image ? image->image : VK_NULL_HANDLE;
+ }
+ 
+ void resolve_image(const CopyImageCmd& k) {
+@@ -2379,19 +2388,66 @@
+     g_dirty = true;
+ }
+ 
+-void generate_mips(const View& v) {
+-    if (!v.image) return;
+-    outside();
+-    auto& im = *v.image;
+-    u32 layers = std::max(1u, v.is.count), first = im.is.dimension == 3 ? 0 : v.is.first;
+-    if (im.is.dimension == 3) layers = 1;
+-    for (u32 m = v.is.mip + 1; m < v.is.mip + v.is.mips; ++m) {
++void blit_mips(const Image& im, u32 base, u32 mips, u32 first, u32 layers) {
++    for (u32 m = base + 1; m < base + mips; ++m) {
+         VkImageBlit b{};
+         b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, first, layers};
+         b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, first, layers};
+         b.srcOffsets[1] = {int(im.width(m - 1)), int(im.height(m - 1)), int(im.depth(m - 1))};
+         b.dstOffsets[1] = {int(im.width(m)), int(im.height(m)), int(im.depth(m))};
+         vkCmdBlitImage(g_cmd, im.image, VK_IMAGE_LAYOUT_GENERAL, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_LINEAR);
++        barrier();
++    }
++}
++
++void copy_mip(const Image& src, u32 src_mip, u32 src_layer, const Image& dst, u32 dst_mip, u32 dst_layer) {
++    const VkImageCopy copy{{VK_IMAGE_ASPECT_COLOR_BIT, src_mip, src_layer, 1}, {},
++                           {VK_IMAGE_ASPECT_COLOR_BIT, dst_mip, dst_layer, 1}, {}, src.extent(src_mip)};
++    vkCmdCopyImage(g_cmd, src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
++}
++
++void generate_mips(const View& v) {
++    if (!v.image || !v.view || v.is.mips < 2) return;
++    const Image& im = *v.image;
++    if (im.deep || im.is.samples > 1) return;
++    const u32 base = v.is.mip, mips = v.is.mips;
++    const u32 first = im.is.dimension == 3 ? 0 : v.is.first;
++    const u32 layers = im.is.dimension == 3 ? 1 : std::max(1u, v.is.count);
++    outside();
++    if (im.vk() == v.format) {
++        blit_mips(im, base, mips, first, layers);
++        return;
++    }
++
++    // The blit filters in the image format. For a reinterpreted view, copy raw
++    // texels to an image of the view format and filter there. Reuse one layer.
++    const Format format = format_of(v.is.format);
++    constexpr VkFormatFeatureFlags blit_features = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
++        VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++    VkFormatProperties properties;
++    vkGetPhysicalDeviceFormatProperties(g_physical, v.format, &properties);
++    if (im.format.block != 1 || format.block != 1 || im.format.bytes != format.bytes ||
++        (properties.optimalTilingFeatures & blit_features) != blit_features) {
++        log("[gpu] cannot generate mipmaps for view format %u of image format %u", v.is.format, im.is.format);
++        return;
++    }
++    ImageCmd command{};
++    command.format = v.is.format;
++    command.dimension = im.is.dimension;
++    command.width = im.width(base);
++    command.height = im.height(base);
++    command.depth = im.depth(base);
++    command.mips = mips;
++    command.layers = command.samples = 1;
++    const auto typed = temporary_image(command);
++    if (!typed) return;
++
++    for (u32 layer = first; layer < first + layers; ++layer) {
++        copy_mip(im, base, layer, *typed, 0, 0);
++        barrier();
++        blit_mips(*typed, 0, mips, 0, 1);
++        for (u32 mip = 1; mip < mips; ++mip)
++            copy_mip(*typed, mip, 0, im, base + mip, layer);
+         barrier();
+     }
+ }

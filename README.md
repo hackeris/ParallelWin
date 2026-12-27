@@ -348,6 +348,17 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 \
 
 鸿蒙渲染器用实际的 Vulkan 图像格式和用途查询 MSAA 采样数，并向 Direct3D 报告同一 DXGI 格式族共同支持的采样数。签名 Release 1000045 上，SLG-W10 的 Maleoon 920 通过了 ARM64 和 x64 的 BGRA8、BGRA8 sRGB 配合 D24S8 的 2×、4× 绘制与像素读回。该设备的 RGBA8 格式族保持单采样，驱动缺少其中 SNORM 格式作为颜色附件的支持。 [Direct3D 格式能力](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d10ddi_checkformatsupport) [Vulkan 图像格式查询](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetPhysicalDeviceImageFormatProperties.html)
 
+用以下探针复测 Direct3D 11 的 `GenerateMips`。复测 x64 时，将编译目标换为 `x86_64-windows-gnu`。开启「图形加速」后运行，检查日志中的 `D3D11_MIPS` 结果。
+
+```bash
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/d3d11-mips.cpp \
+  -o ParallelWin-D3D11-Mips.exe -ld3d11
+```
+
+当视图重新解释无类型纹理时，Vulkan 渲染器先把原始像素拷贝到视图格式的临时图像，在该格式下生成缩小层级，再复制回目标层级。临时图像只分配一个数组切片，生成多个切片时顺序复用。探针核对非零起始层级、部分数组切片、sRGB 和半精度浮点的过滤结果，并检查视图范围外的像素。 [Direct3D GenerateMips](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-generatemips) · [Vulkan 图像过滤](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBlitImage.html)
+
+签名 Release 1000093 在 SLG-W10 的 Maleoon 920 上通过 ARM64 和 x64 探针，两种架构在下文的 Vulkan 1.2 兼容档中也通过。RGBA8 和 BGRA8 的无类型资源通过 sRGB 视图生成缩小层级时，黑白棋盘格的 RGB 读回值从上一版的 128 修正为 188。RGBA16 半精度浮点视图中，0 与 2 的平均值为 1。两种架构也通过了 BGRA8 和 BGRA8 sRGB 的 2×、4× MSAA 绘制、解析和读回复测。Vulkan 1.2 兼容档的 x64 硬件交换链上屏后，设备截图中的窗口内容与测试颜色一致。
+
 渲染器根据驱动报告的队列和设备能力选择路径。调试时，在应用的 `files/hondows/gpu.experimental` 写入 `2` 可在支持的设备上强制验证 Vulkan 1.2 路径，并关闭宿主查询重置、几何着色器、双源混合、逻辑操作和空描述符。SLG-W10 的 Maleoon 920 已通过这个档位的拷贝、绘制和时间戳测试，以及 Direct3D 11 硬件绘制和像素读回。Maleoon 916 需要在实际设备上验证原生子进程、外部内存、客体像素读回与上屏。 [鸿蒙原生子进程接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/capi-native-child-process-h)
 
 项目使用 [GPL-3.0](LICENSE)。
