@@ -123,6 +123,8 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.
 
 运行 `Hondows-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用「中文输入」发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
 
+在全屏下点击两个相隔较远的位置，再拖动一次。探针的 `preceding move matched` 表示 Windows 在按钮消息前已收到同一坐标的移动消息。Release 1000050 在 SLG-W10 验证了点击和拖动的消息顺序，拖动时移动消息保留左键按住的状态。x64 Dear ImGui 示例也在全屏下验证了从窗口空白处直接点按钮，每次点击计数增加一次。 [Win32 鼠标移动消息](https://learn.microsoft.com/windows/win32/inputdev/wm-mousemove)
+
 复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。在「导入应用」中同时选择 `Hondows-Graphics.exe` 和解压得到的 `opengl32.dll`，以 `opengl-modern` 为参数运行。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
 
 ### OpenGL 硬件加速验证

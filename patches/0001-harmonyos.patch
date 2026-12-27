@@ -2546,10 +2546,55 @@ index af982fd..7316802 100644
              }
          }
 diff --git a/kernel/src/win32k/input.cpp b/kernel/src/win32k/input.cpp
-index de06e3f..472c45c 100644
+index de06e3f..91cbf90 100644
 --- a/kernel/src/win32k/input.cpp
 +++ b/kernel/src/win32k/input.cpp
-@@ -444,6 +444,38 @@ void wheel(i32 delta, bool sideways = false) {
+@@ -386,9 +386,10 @@ void check_leave(i32 x, i32 y, Window* now) {
+ 
+ void pointer(i32 x, i32 y, u32 buttons) {
+     Input& in = input_state();
++    const i32 previous_x = in.x, previous_y = in.y;
+     set_cursor_pos(x, y);
+-    u32 old = in.buttons;
+-    in.buttons = buttons;
++    const bool moved = in.x != previous_x || in.y != previous_y;
++    const u32 old = in.buttons;
+     Window* over = window_from_point(in.x, in.y);
+     Window* cap = window(in.capture);
+     Window* w = cap ? cap : over;
+@@ -398,7 +399,10 @@ void pointer(i32 x, i32 y, u32 buttons) {
+         in.touch_y = in.y;
+         in.touch = 2;
+     }
+-    if (!w || !w->tid) return;
++    if (!w || !w->tid) {
++        in.buttons = buttons;
++        return;
++    }
+     in.last_input = now_ms();
+     Queue& q = queue_of(w->tid);
+     if (q.hover_due) q.hover_due = now_ms() + q.hover_time;
+@@ -414,6 +418,10 @@ void pointer(i32 x, i32 y, u32 buttons) {
+         q.input.push_back(Msg{w->hwnd, msg, mouse_keys(), 0, static_cast<u32>(now_ms()), in.x, in.y, true});
+         q.notify(msg == 0x200 ? 0x2 : 0x4);
+     };
++    // Touch can move the pointer and change a button in one report. Apps may keep
++    // their own pointer position from WM_MOUSEMOVE, so queue it before the transition.
++    if (moved) send(0x200);
++    in.buttons = buttons;
+     static const struct { u32 bit, down; } kButtons[] = {{1, 0x201}, {2, 0x204}, {4, 0x207}};
+     bool any = false;
+     for (auto& b : kButtons) {
+@@ -429,7 +437,7 @@ void pointer(i32 x, i32 y, u32 buttons) {
+         }
+         send((buttons & b.bit) ? b.down : b.down + 1);
+     }
+-    if (!any) send(0x200);
++    if (!moved && !any) send(0x200);
+ }
+ 
+ void wheel(i32 delta, bool sideways = false) {
+@@ -444,6 +452,38 @@ void wheel(i32 delta, bool sideways = false) {
  
  }  // namespace
  
@@ -2588,7 +2633,7 @@ index de06e3f..472c45c 100644
  void input_line(const std::string& line) {
      if (line.size() < 2) return;
      const char* a = line.c_str() + 2;
-@@ -464,6 +496,39 @@ void input_line(const std::string& line) {
+@@ -464,6 +504,39 @@ void input_line(const std::string& line) {
          for (char16_t ch : s) character(ch == u'\n' ? u'\r' : ch);
          break;
      }
@@ -2628,7 +2673,7 @@ index de06e3f..472c45c 100644
      case 'w': {
          int d = 0;
          if (std::sscanf(a, "%d", &d) == 1) wheel(d);
-@@ -481,17 +546,7 @@ void input_line(const std::string& line) {
+@@ -481,17 +554,7 @@ void input_line(const std::string& line) {
          break;
      }
      case 'p': {
