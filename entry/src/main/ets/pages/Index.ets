@@ -287,6 +287,7 @@ struct Index {
       if (this.graphicsEnabled()) {
         try {
           await this.installGuestComponent(system32, 'pntd3d.dll');
+          await this.installGuestComponent(system32, 'pntd3d64.dll');
         } catch (error) {
           this.status = '无法准备 Direct3D 驱动，可在图形设置中关闭硬件加速后重试';
           return;

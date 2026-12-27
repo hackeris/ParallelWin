@@ -1,6 +1,6 @@
 # Hondows
 
-Hondows 将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT 内核移植到 HarmonyOS。它把 ARM64 Windows PE 程序和 Windows 系统 DLL 装入应用沙箱内的宿主进程，由 PocketNT 提供 NT 系统调用和 Win32 窗口服务。HAP 面向支持 Native Child Process 的 ARM64 鸿蒙平板和 2-in-1 设备，目标 SDK 为 HarmonyOS 6.0.2（API 22）。
+Hondows 将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT 内核移植到 HarmonyOS。PocketNT 在应用沙箱内提供 NT 系统调用和 Win32 窗口服务，原生执行 ARM64 程序，并可使用 Windows 11 ARM64 镜像中的 Prism 运行 x64 程序。HAP 面向支持 Native Child Process 的 ARM64 鸿蒙平板和 2-in-1 设备，目标 SDK 为 HarmonyOS 6.0.2（API 22）。
 
 当前交付包括 ARM64 的 `pocketnt`、`pntsetup` 和 HarmonyOS HAP。在 SLG-W10 平板（API 26，4 KiB 页）上，签名 Release HAP 已从系统文件选择器导入 Windows 11 26H2 build 26300.10251 的精简 WIM 和英文 ARM64 安装 ESD，验证了换镜像失败后的原环境，以及 PocketNT 桌面、任务栏、原版 `winver.exe` 和字符映射表 `charmap.exe`。
 
@@ -22,14 +22,14 @@ scripts/build.sh debug
 | 独立 ARM64 NT 运行时 | `out/native/pocketnt` |
 | 独立 ARM64 Windows 镜像提取器 | `out/native/pntsetup` |
 | PocketNT 的 ARM64 Windows 桌面程序 | `out/guest/pntshell.exe` |
-| PocketNT 的 ARM64 Direct3D 用户态驱动 | `out/guest/pntd3d.dll` |
-| ARM64 应用目录 OpenGL 验证驱动 | `out/guest/wgl/opengl32.dll` |
+| PocketNT 的 Direct3D 用户态驱动 | ARM64 为 `out/guest/pntd3d.dll`，x64 为 `out/guest/pntd3d64.dll` |
+| 应用目录 OpenGL 验证驱动 | ARM64 为 `out/guest/wgl/opengl32.dll`，x64 为 `out/guest/wgl64/opengl32.dll` |
 
-首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的开源 `pntshell.exe`、`pntd3d.dll`。Hvigor 的打包时间会改变 HAP 文件的字节内容。
+首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的开源 `pntshell.exe`、`pntd3d.dll`、`pntd3d64.dll`。Hvigor 的打包时间会改变 HAP 文件的字节内容。
 
 ## 使用 WineHua 调试签名构建 Release HAP
 
-`scripts/build-winehua-test.sh 1000024` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+`scripts/build-winehua-test.sh 1000033` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
 
 ## 功能入口
 
@@ -41,11 +41,11 @@ scripts/build.sh debug
 4. 「文件」面板将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
 5. 在启动 Windows 前，可打开「图形」并开启「Direct3D 硬件加速（实验）」。应用会在启动会话时将随包驱动装入活动镜像。关掉开关后重新打开 Windows 即可回到兼容渲染。
 
-暂以原生 ARM64 Win32 桌面程序为范围。x86/x64、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。
+镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/27de6a177896b6d1b7e329af06eb0458803213cc/docs/architecture.md)
 
 ## 发布验收
 
-首版以可本地使用的 ARM64 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录能打开的应用版本及已验证的操作。x64/x86 兼容、音频和网络另行验收。
+首版以可本地使用的 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录应用架构、版本和已验证的操作。32 位 x86、音频和网络另行验收。
 
 当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源。SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节。桌面沿用 PocketNT 的服务配置，大部分服务按需启动，部分服务共用 `svchost.exe`。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
 
@@ -75,7 +75,7 @@ python3 tests/smoke.py --kernel /path/to/arm64/linux
 
 ### 桌面与图形真机回归
 
-使用 Zig 构建原生 ARM64 Windows 测试程序。程序源码和构建方式在仓库里，随包只交付运行时。
+使用 Zig 构建 ARM64 和 x64 Windows 测试程序。程序源码和构建方式在仓库里，随包只交付运行时。
 
 ```bash
 zig c++ -target aarch64-windows-gnu -std=c++20 -municode -DUNICODE -D_UNICODE \
@@ -84,9 +84,12 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/graphics.cpp \
   -o Hondows-Graphics.exe -ld3d11 -lopengl32 -lgdi32 -luser32
 zig c++ -target aarch64-windows-gnu -O2 tests/sections.cpp -o Hondows-Sections.exe
 zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Process-Memory.exe
+zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.exe
 ```
 
 在 D 盘放入测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已使用 Notepad++ 8.9.9 ARM64 版打开、编辑和保存 E 盘 UTF-8 文件，并从鸿蒙读回核对。真机还验证了重启应用后恢复 E 盘授权，以及从 D 盘导出到鸿蒙「文档」。
+
+运行 `Hondows-X64-Probe.exe` 检查 AMD64 系统信息、x64 新线程和退出状态。SLG-W10 的签名 Release 1000033 上，测试程序自动加载镜像内的 Prism 并以状态 0 退出。SLG-W10 上的 x64 Notepad++ 8.9.9 也通过了 E 盘 UTF-8 文件的打开、中文输入、保存和宿主读回。 [Notepad++ 8.9.9 发布页](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9)
 
 给图形测试程序传入 `opengl`、`opengl-modern`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。`warp-window` 和 `hardware-window` 使用各自的 Direct3D 交换链在桌面上显示绿色窗口。`hardware` 和 `hardware-window` 需要开启实验图形通道。「检测图形」可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
 
@@ -104,7 +107,7 @@ SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入�
 
 ```bash
 scripts/build-zink.sh
-HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000029
+HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000033
 ```
 
 构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。
@@ -112,6 +115,8 @@ HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000029
 在应用中一起导入 `Hondows-Graphics.exe` 和 `out/guest/wgl/opengl32.dll`，开启「Direct3D 硬件加速（实验）」后启动 Windows，给测试程序传入 `opengl-hardware`。该 DLL 由同目录的应用加载，通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。签名 Release 1000029 在 Maleoon 920 上通过 Win32 应用的 OpenGL 3.2 Core 创建、GLSL 1.50 编译、顶点缓冲上传、像素读回和 `SwapBuffers` 上屏。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。
 
 实验驱动覆盖窗口像素格式、上下文管理、着色器、部分缓冲和绘制操作。交换缓冲通过像素读回和 GDI 上屏。更完整的 OpenGL API、真实应用兼容性和呈现性能仍需验收，Maleoon 916 仍待真机验证。
+
+复测 x64 图形时，用 `-target x86_64-windows-gnu` 构建 `tests/graphics.cpp`，并将测试程序与 `out/guest/wgl64/opengl32.dll` 一起导入。SLG-W10 的签名 Release 1000033 上，x64 测试程序加载了 `pntd3d64.dll`，通过 Direct3D 11 硬件绘制、像素读回和窗口上屏。同一程序的 `opengl-hardware` 通过 OpenGL 3.2 Core 绘制、像素读回和窗口上屏。
 
 ### 实验图形通道
 

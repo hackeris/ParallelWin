@@ -32,7 +32,7 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         raise SystemExit("HAP is missing compiled ArkTS code")
     guest_components = {
         f"resources/rawfile/{name}": project / "out/guest" / name
-        for name in ("pntshell.exe", "pntd3d.dll")
+        for name in ("pntshell.exe", "pntd3d.dll", "pntd3d64.dll")
     }
     for path, component in guest_components.items():
         if hap.read(path) != component.read_bytes():

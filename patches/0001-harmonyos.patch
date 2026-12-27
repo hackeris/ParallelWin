@@ -496,27 +496,52 @@ index bb4b91b..51ca32f 100644
              if (!last) {
                  out.parent_exists = false;
 diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 4130e57..f9c669a 100644
+index 4130e57..1be2287 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -64,12 +64,16 @@ static bool full_pread(int fd, void* dst, size_t len, off_t off) {
- bool g_ec = false;
- u64 g_translator = 0, g_translator_end = 0;
+@@ -66,8 +66,13 @@ u64 g_translator = 0, g_translator_end = 0;
  bool x64_allowed() {
-+#ifdef __OHOS__
-+    return false;  // The first port targets native Windows ARM64 processes.
-+#else
      static const bool yes = [] {
          const char* v = std::getenv("POCKETNT_X64");  // 0: do without
-         ResolvedPath rp;
-         return !(v && *v == '0') && nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\xtajit64.dll", rp)) && rp.exists;
+-        ResolvedPath rp;
+-        return !(v && *v == '0') && nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\xtajit64.dll", rp)) && rp.exists;
++        if (v && *v == '0') return false;
++        for (const auto* path : {u"\\??\\C:\\Windows\\System32\\xtajit64.dll",
++                                 u"\\??\\C:\\Windows\\System32\\xtajit64se.dll"}) {
++            ResolvedPath rp;
++            if (nt_success(resolve_nt_path(path, rp)) && rp.exists) return true;
++        }
++        return false;
      }();
      return yes;
-+#endif
  }
- bool ImageInfo::runs() const {
-     return il_only || (g_ec ? machine == IMAGE_FILE_MACHINE_AMD64 : machine == IMAGE_FILE_MACHINE_ARM64);
-@@ -342,12 +346,12 @@ static bool lay_out(const Section& sec, u8* image, u64 base) {
+@@ -100,6 +105,25 @@ static u64 chpe_of(u64 base) {
+     const u64 m = *gp<u64>(base + cfg + 0xC8);
+     return m >= base && m + 0x60 <= base + size ? m : 0;
+ }
++#ifdef __OHOS__
++std::vector<std::pair<u64, u64>> ec_code_ranges(u64 base) {
++    const u64 metadata = chpe_of(base);
++    if (!metadata) return {};
++    const u64 oh = base + *gp<u32>(base + 0x3C) + 24;
++    const u32 size = *gp<u32>(oh + 56), table = *gp<u32>(metadata + 4), count = *gp<u32>(metadata + 8);
++    if (table > size || count > (size - table) / 8 ||
++        !AddressSpace::get().readable(base + table, u64(count) * 8)) return {};
++    std::vector<std::pair<u64, u64>> ranges;
++    for (u32 i = 0; i < count; ++i) {
++        const u32 tag = *gp<u32>(base + table + 8 * i), length = *gp<u32>(base + table + 8 * i + 4);
++        const u32 start = tag & ~3u;
++        if ((tag & 3) == 1 && start < size && length <= size - start &&
++            AddressSpace::get().readable(base + start, length))
++            ranges.emplace_back(base + start, base + start + length);
++    }
++    return ranges;
++}
++#endif
+ void ec_mark_image(u64 base) {
+     const u64 m = chpe_of(base);
+     if (!m) return;
+@@ -342,12 +366,12 @@ static bool lay_out(const Section& sec, u8* image, u64 base) {
      return true;
  }
  
@@ -531,7 +556,7 @@ index 4130e57..f9c669a 100644
  }
  
  // ---- images that processes share ----
-@@ -460,6 +464,12 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
+@@ -460,6 +484,12 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
  
  int shared_image(const Section& sec, Origin& o) {
      if (g_images.empty() || sec.img.il_only || sec.img.size_of_image < kPage) return -1;
@@ -544,7 +569,7 @@ index 4130e57..f9c669a 100644
      bool installed = false;
      for (auto& d : g_installed) installed |= sec.host_path.compare(0, d.size(), d) == 0;
      if (!installed || !origin_of(sec.fd, sec.host_path, o)) return -1;
-@@ -489,9 +499,17 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
+@@ -489,9 +519,17 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
          s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READONLY, fd, 0, false, sec);
          if (!nt_success(s)) return s;
      }
@@ -563,7 +588,7 @@ index 4130e57..f9c669a 100644
      if (at != made_for) {
          u64 b = at, n = img.size_of_headers;
          u32 old;
-@@ -512,7 +530,11 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
+@@ -512,7 +550,11 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
          as.protect(b, n, PAGE_READONLY, old);
      }
      for (auto& sc : img.sections)
@@ -576,7 +601,7 @@ index 4130e57..f9c669a 100644
      if (g_ec) ec_mark_image(at);
      base = at;
      return st::SUCCESS;
-@@ -556,6 +578,10 @@ void tidy_shared_images() {
+@@ -556,6 +598,10 @@ void tidy_shared_images() {
  }  // namespace
  
  void images_init(const std::string& root, bool tidy) {
@@ -587,7 +612,7 @@ index 4130e57..f9c669a 100644
      if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
      g_images = root + (old_cpu() ? ".images-old-cpu" : ".images");
      if (mkdir(g_images.c_str(), 0700) != 0 && errno != EEXIST) return g_images.clear();
-@@ -570,7 +596,7 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base) {
+@@ -570,7 +616,7 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base) {
      if (int fd = shared_image(*sec, o); fd >= 0) {
          NTSTATUS s = map_shared_image(sec, fd, o.base, base);
          ::close(fd);
@@ -596,6 +621,20 @@ index 4130e57..f9c669a 100644
      }
      auto& as = AddressSpace::get();
      u64 at = base ? base : img.image_base;
+diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
+index fd8c89e..7772cc2 100644
+--- a/kernel/src/image.hpp
++++ b/kernel/src/image.hpp
+@@ -98,6 +98,9 @@ int reopen_file(int fd);  // an open file of its own for fd's file: what it is m
+ constexpr u32 kPebEcCodeBitMap = 0x368, kPebChpeV2ProcessInfo = 0x338, kTebChpeV2CpuAreaInfo = 0x1788;
+ extern bool g_ec;                                // this is one
+ bool x64_allowed();                              // the translator is there
++#ifdef __OHOS__
++std::vector<std::pair<u64, u64>> ec_code_ranges(u64 base);
++#endif
+ void ec_mark(u64 at, u64 size, bool native);     // in the map of what is ARM64 code
+ void ec_mark_image(u64 base);
+ bool ec_native(u64 at);
 diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
 index 8af2b38..3501172 100644
 --- a/kernel/src/ke.cpp
@@ -733,7 +772,7 @@ index f19c622..50eb9bc 100644
  #include <netdb.h>
  #include <netinet/in.h>
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index fa664ee..230750e 100644
+index fa664ee..c69299b 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
 @@ -13,6 +13,7 @@
@@ -767,7 +806,24 @@ index fa664ee..230750e 100644
              sec->host_path = f->host_path;
              sec->nt_path = f->nt_path;
          } else {
-@@ -1397,6 +1405,10 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
+@@ -1369,11 +1377,13 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
+         *gp<u64>(base_ptr) = base;
+         if (size_ptr) *gp<u64>(size_ptr) = sec->img.size_of_image;
+         PN_INFO("[image] %s at %llx", narrow(sec->nt_path).c_str(), (unsigned long long)base);
+-        if (g_ec && !g_translator && sec->nt_path.find(u"\\xtajit64") != std::u16string::npos)
+-            g_translator_end = base + sec->img.size_of_image, g_translator = base;
+-        debug_image_mapped(narrow(sec->nt_path), base);
+         {
+             std::u16string up = upcase(sec->nt_path);
++            if (g_ec && !g_translator && (up.ends_with(u"\\XTAJIT64.DLL") || up.ends_with(u"\\XTAJIT64SE.DLL"))) {
++                g_translator_end = base + sec->img.size_of_image;
++                g_translator = base;
++            }
++            debug_image_mapped(narrow(sec->nt_path), base);
+             if (up.size() >= 10 && up.compare(up.size() - 10, 10, u"WIN32U.DLL") == 0) win32k::bind(base);
+         }
+         return st::SUCCESS;  // wherever it is: it has been relocated, and its header says so
+@@ -1397,6 +1407,10 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
      *gp<u64>(base_ptr) = base;
      if (size_ptr) *gp<u64>(size_ptr) = align_up(size, kPage);
      if (offset_ptr) *gp<u64>(offset_ptr) = aligned_off;
@@ -1267,10 +1323,10 @@ index 368865e..c83ccd8 100644
  
  // Descriptor numbers in a child: 0-2 the terminal, then these, then the inherited ones.
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index a7fa808..0c84c59 100644
+index a7fa808..8ecfc88 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -39,8 +39,28 @@ std::unordered_map<std::string, Handler>& registry() {
+@@ -39,27 +39,97 @@ std::unordered_map<std::string, Handler>& registry() {
  
  Slot g_table[0x10000];
  std::deque<std::string> g_names;  // owns the names of unimplemented services (never moves them)
@@ -1298,19 +1354,70 @@ index a7fa808..0c84c59 100644
 +
  SyscallRegistration::SyscallRegistration(const char* name, Handler h) { registry()[name] = h; }
  
- void bind_syscalls(u64 base, const char* image_name) {
-@@ -54,12 +74,28 @@ void bind_syscalls(u64 base, const char* image_name) {
-         g_ec = true;
-         return;
-     }
+-void bind_syscalls(u64 base, const char* image_name) {
+-    if (g_ec) {  // the numbers are the ones of the ARM64 view
+-        g_ec = false;
+-        NTSTATUS s;
+-        const std::string n = image_name;
+-        auto sec = open_image_section(u"\\??\\C:\\Windows\\System32\\" + std::u16string(n.begin(), n.end()), s);
+-        u64 at = 0;
+-        if (sec && nt_success(map_image(sec, at))) bind_syscalls(at, image_name);
+-        g_ec = true;
+-        return;
 +#ifdef __OHOS__
-+    auto& table = g_patched[std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1];
-+    if (table.load(std::memory_order_acquire)) return;
-+    auto* sites = new Stubs;
++static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
++    if (sites.empty()) fatal("no compatible Windows NT service stubs in %s", image_name);
++    std::sort(sites.begin(), sites.end());
++    sites.erase(std::unique(sites.begin(), sites.end()), sites.end());
++    auto& vm = AddressSpace::get();
++    for (auto i = sites.begin(); i != sites.end();) {
++        u64 page = align_down(i->first, kPage), size = kPage;
++        u32 original = 0, unused = 0;
++        if (!nt_success(vm.protect(page, size, PAGE_READWRITE, original)))
++            fatal("cannot prepare Windows NT stubs in %s", image_name);
++        do {
++            *gp<u32>(i->first) = kNtStubBreak;
++            ++i;
++        } while (i != sites.end() && i->first < page + kPage);
++        auto* code = gp<char>(page);
++        __builtin___clear_cache(code, code + kPage);
++        if (!nt_success(vm.protect(page, size, original, unused)))
++            fatal("cannot restore Windows NT stub protection in %s", image_name);
++    }
++    PN_INFO("[syscall] %s: %zu guest stubs prepared", image_name, sites.size());
++    g_patched[index].store(new Stubs(std::move(sites)), std::memory_order_release);
++}
++
++static void bind_ec_stubs(u64 base, size_t index, const char* image_name) {
++    Stubs sites;
++    for (const auto& [start, end] : ec_code_ranges(base)) {
++        for (u64 at = start; at + 8 <= end; at += 4) {
++            const u32 insn = *gp<u32>(at);
++            if ((insn & 0xFFE0001F) != 0xD4000001) continue;
++            const u32 number = (insn >> 5) & 0xFFFF;
++            if (!g_table[number].name) continue;
++            const u32 next = *gp<u32>(at + 4);
++            // ARM64EC can use a leaf SVC/RET stub or save a transition
++            // frame before dispatching the service.
++            const bool leaf = next == 0xD65F03C0;
++            const bool framed = at >= start + 16 && next == 0xF94003E9 &&
++                *gp<u32>(at - 4) == 0xF90003F0 && *gp<u32>(at - 16) == 0xD10043FF;
++            if (leaf || framed) sites.emplace_back(at, number);
++        }
+     }
++    publish_stubs(index, std::move(sites), image_name);
++}
++
++#endif
++
++static void bind_arm64_view(u64 base, const char* image_name, [[maybe_unused]] bool patch) {
++#ifdef __OHOS__
++    Stubs sites;
 +#endif
      int bound = 0, total = 0;
      pe_exports(base, [&](const char* name, u64 va) {
 -        if (name[0] != 'N' || name[1] != 't') return;
+-        u32 insn = *gp<u32>(va);
 +        const bool nt = name[0] == 'N' && name[1] == 't';
 +#ifdef __OHOS__
 +        const bool zw = name[0] == 'Z' && name[1] == 'w';
@@ -1319,44 +1426,54 @@ index a7fa808..0c84c59 100644
 +        if (!nt) return;
 +#endif
 +        if (!AddressSpace::get().readable(va, sizeof(u32))) return;
-         u32 insn = *gp<u32>(va);
++        const u32 insn = *gp<u32>(va);
          if ((insn & 0xFFE0001F) != 0xD4000001) return;  // svc #imm16
-         u32 ssn = (insn >> 5) & 0xFFFF;
+-        u32 ssn = (insn >> 5) & 0xFFFF;
++        const u32 ssn = (insn >> 5) & 0xFFFF;
 +#ifdef __OHOS__
-+        sites->emplace_back(va, ssn);
++        if (patch) sites.emplace_back(va, ssn);
 +        if (!nt) return;
 +#endif
          ++total;
          auto it = registry().find(name);
          Slot& s = g_table[ssn];
-@@ -72,6 +108,27 @@ void bind_syscalls(u64 base, const char* image_name) {
+@@ -72,9 +142,36 @@ void bind_syscalls(u64 base, const char* image_name) {
              s.name = g_names.back().c_str();
          }
      });
 +#ifdef __OHOS__
 +    if (!total) fatal("no ARM64 NT service stubs in %s", image_name);
-+    std::sort(sites->begin(), sites->end());
-+    sites->erase(std::unique(sites->begin(), sites->end()), sites->end());
-+    auto& vm = AddressSpace::get();
-+    for (auto i = sites->begin(); i != sites->end();) {
-+        u64 page = align_down(i->first, kPage), size = kPage;
-+        u32 original = 0, unused = 0;
-+        if (!nt_success(vm.protect(page, size, PAGE_READWRITE, original)))
-+            fatal("cannot prepare ARM64 NT stubs in %s", image_name);
-+        do {
-+            *gp<u32>(i->first) = kNtStubBreak;
-+            ++i;
-+        } while (i != sites->end() && i->first < page + kPage);
-+        auto* code = gp<char>(page);
-+        __builtin___clear_cache(code, code + kPage);
-+        if (!nt_success(vm.protect(page, size, original, unused)))
-+            fatal("cannot restore ARM64 NT stub protection in %s", image_name);
-+    }
-+    table.store(sites, std::memory_order_release);
++    if (patch) publish_stubs(std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1, std::move(sites), image_name);
 +#endif
      PN_INFO("[syscall] %s: %d services, %d implemented", image_name, total, bound);
  }
  
++void bind_syscalls(u64 base, const char* image_name) {
++#ifdef __OHOS__
++    const size_t index = std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1;
++    if (g_patched[index].load(std::memory_order_acquire)) return;
++#endif
++    if (!g_ec) {
++        bind_arm64_view(base, image_name, true);
++        return;
++    }
++    // Resolve names and service numbers from the native view. The x64
++    // process actually runs the ARM64EC view at base.
++    g_ec = false;
++    NTSTATUS status;
++    const std::string name = image_name;
++    auto sec = open_image_section(u"\\??\\C:\\Windows\\System32\\" + std::u16string(name.begin(), name.end()), status);
++    u64 arm64 = 0;
++    if (sec && nt_success(map_image(sec, arm64))) bind_arm64_view(arm64, image_name, false);
++    g_ec = true;
++#ifdef __OHOS__
++    bind_ec_stubs(base, index, image_name);
++#endif
++}
++
+ const char* syscall_name(u32 ssn) { return ssn < 0x10000 && g_table[ssn].name ? g_table[ssn].name : "?"; }
+ 
+ // ---- the last services called, for a report of what went wrong ----
 diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
 index c56db4c..2d6c1cd 100644
 --- a/kernel/src/syscall.hpp
@@ -1401,7 +1518,7 @@ index baecde6..899e0f1 100644
  
  const char* zone_of(const std::string& place) {
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index aa49901..630d6ea 100644
+index aa49901..034a31b 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
 @@ -1,5 +1,7 @@
@@ -1517,32 +1634,35 @@ index aa49901..630d6ea 100644
          case SIGFPE:
              rec.ExceptionCode = st::INTEGER_DIVIDE_BY_ZERO;
              break;
-@@ -535,6 +610,13 @@ static u64 guest_return_stub() {
+@@ -535,17 +610,26 @@ static u64 guest_return_stub() {
          p[1] = 0x910003E0;  // mov x0, sp
          p[2] = 0xD2800101;  // mov x1, #8
          p[3] = 0xD2800002;  // mov x2, #0
 +#ifdef __OHOS__
 +        // Return through the registered NtCallbackReturn stub so its trap can
 +        // be recognized by guest PC, without emitting a host SVC.
-+        p[4] = 0x58000050;  // ldr x16, the literal at p[6]
++        p[4] = 0x580000d0;  // ldr x16, the literal at p[10]
 +        p[5] = 0xD61F0200;  // br x16
-+        std::memcpy(p + 6, &svc, sizeof svc);
++        std::memcpy(p + 10, &svc, sizeof svc);
 +#else
          while ((*gp<u32>(svc) & 0xFFE0001F) != 0xD4000001) svc += 4;  // in an x64 program the stub makes a frame first
          p[4] = *gp<u32>(svc);  // svc #NtCallbackReturn
          p[5] = 0xD4200000;  // brk #0
-@@ -542,8 +624,10 @@ static u64 guest_return_stub() {
++#endif
+         // An x64 function returns to p[7], with its result in rax. The translator only goes back to what follows a call.
          p[6] = 0xD63F0200;  // blr x16
          p[7] = 0xAA0803E0;  // mov x0, x8
          p[8] = 0x17FFFFF8;  // b to the first
-+#endif
          u32 old = 0;
 -        as.protect(base, size, PAGE_EXECUTE_READ, old);
 +        if (!nt_success(as.protect(base, size, PAGE_EXECUTE_READ, old)))
 +            fatal("cannot make the guest call stub executable");
          ec_mark(base, size, true);
-         __builtin___clear_cache(gp<char>(base), gp<char>(base + 36));
+-        __builtin___clear_cache(gp<char>(base), gp<char>(base + 36));
++        __builtin___clear_cache(gp<char>(base), gp<char>(base + 48));
          return base;
+     }();
+     return stub;
 @@ -600,6 +684,12 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
      return r;
  }
@@ -1721,7 +1841,7 @@ index bef6b6d..010ba91 100644
      // Clears PAGE_GUARD from the page containing addr. Returns false when it had none.
      bool clear_guard(u64 addr);
 diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
-index 66e85f8..a228701 100644
+index 66e85f8..141315d 100644
 --- a/kernel/src/win32k/dxgk.cpp
 +++ b/kernel/src/win32k/dxgk.cpp
 @@ -28,6 +28,9 @@
@@ -1734,7 +1854,34 @@ index 66e85f8..a228701 100644
  
  namespace pn::win32k {
  
-@@ -782,6 +785,9 @@ NTSYS(NtGdiDdDDIEscape) {
+@@ -45,12 +48,16 @@ constexpr u32 kLuidLow = 0x9A5E, kGpuLuidLow = 0x9A5F, kLuidHigh = 0;
+ // The one that shows has the display: the software adapter where it is alone.
+ constexpr u32 kAdapterInfo[2][5] = {{kGpu, kGpuLuidLow, kLuidHigh, 1, 0}, {kAdapter, kLuidLow, kLuidHigh, 0, 0}}, kAlone[5] = {kAdapter, kLuidLow, kLuidHigh, 1, 0};
+ 
++const char16_t* gpu_driver() {
++    return g_ec ? u"C:\\Windows\\System32\\pntd3d64.dll" : u"C:\\Windows\\System32\\pntd3d.dll";
++}
++
+ bool have_gpu() {
+     static const bool yes = [] {
+         const char* v = std::getenv("POCKETNT_GPU");  // 0: do without it
+         if ((v && *v == '0') || !gpu_available()) return false;
+         ResolvedPath rp;
+-        return nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\pntd3d.dll", rp)) && rp.exists;  // and the driver
++        return nt_success(resolve_nt_path(dos_to_nt(gpu_driver()), rp)) && rp.exists;
+     }();
+     return yes;
+ }
+@@ -181,7 +188,7 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
+     case 1:  // UMDRIVERNAME {version, name[260]}
+         if (size < 0x20C) return st::BUFFER_TOO_SMALL;
+         if (gpu && *gp<u32>(data) > 2) return 0xC000000F;  // for Direct3D 10 and 11 only. STATUS_NO_SUCH_FILE
+-        put(data + 4, gpu ? u"C:\\Windows\\System32\\pntd3d.dll" : u"C:\\Windows\\System32\\d3d10warp.dll");
++        put(data + 4, gpu ? gpu_driver() : u"C:\\Windows\\System32\\d3d10warp.dll");
+         return st::SUCCESS;
+     case 3:  // GETSEGMENTSIZE {dedicated video, dedicated system, shared}
+         if (size < 0x18) return st::BUFFER_TOO_SMALL;
+@@ -782,6 +789,9 @@ NTSYS(NtGdiDdDDIEscape) {
          return st::SUCCESS;
      }
      if (code == 4) return st::SUCCESS;
