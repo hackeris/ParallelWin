@@ -168,6 +168,15 @@ Release 1000078 起，分析脚本按消息编号和操作类型显示观察区�
 
 同一台 SLG-W10 的两次「此电脑」采样中，`INTENTAPI_UPDATE` 各出现两次，合计分别耗时 342 ms 和 363 ms，几乎全部在 Windows 回调期间。两组都没有等待接收线程回复，窗口锁耗时不足 0.01 ms。同一窗口线程的 `NtUserScrollWindowEx` 两组累计约 34–37 ms。
 
+Release 1000079 将窗口滚动需要的旧像素改为按行读取。构建并运行以下程序可验证水平、垂直和斜向滚动，检查裁剪范围内外的像素，再测量 1280×720 窗口的滚动耗时。
+
+```bash
+zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/scroll-window.cpp \
+  -o ParallelWin-Scroll-Window.exe -luser32 -lgdi32
+```
+
+SLG-W10 上的签名 Release 1000078 和 1000079 均通过像素检查。七组各 96 次滚动的中位耗时从 117.8 ms 降至 32.4 ms。Release 1000079 的一次「此电脑」采样中，界面线程的 81 次 `NtUserScrollWindowEx` 合计约 14 ms。各版本首次拍到盘符的时间差小于截图采样间隔。
+
 调试原生 ARM64 Win32k 直调时，在应用私有目录将 `trace.win32k-direct` 写为 `1`，并重开 Windows。直调只接入 `NtUserGetProp` 和 `NtUserGetAncestor` 的 ARM64 导出。汇编入口核对线程身份，切换到有保护页的宿主栈，并用宿主的 x18 调用 C++。用户锁忙、线程控制请求待处理或入口栈尚未注册时，查询走原有的断点分发。x64、详细延迟采样会话和默认配置沿用断点分发。 [Windows ARM64 ABI](https://learn.microsoft.com/cpp/build/arm64-windows-abi-conventions)
 
 ```bash
