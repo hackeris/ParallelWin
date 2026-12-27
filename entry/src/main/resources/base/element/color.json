@@ -1,1 +1,11 @@
-{ "color": [{ "name": "background", "value": "#101821" }] }
+{
+  "color": [
+    { "name": "background", "value": "#101821" },
+    { "name": "workspace_background", "value": "#F0F4F8" },
+    { "name": "workspace_surface", "value": "#FFFFFF" },
+    { "name": "workspace_ink", "value": "#172A3C" },
+    { "name": "workspace_secondary", "value": "#455E74" },
+    { "name": "workspace_line", "value": "#D8E2EB" },
+    { "name": "workspace_control", "value": "#E9F1F6" }
+  ]
+}

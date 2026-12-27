@@ -7,9 +7,14 @@ const READ_PERMISSION: Permissions = 'ohos.permission.READ_PASTEBOARD';
 const WINDOWS_TEXT: string = 'hondows.windows.text';
 const SYNC_KEY: string = 'clipboardSync';
 
+export async function hasClipboardReadDeclaration(): Promise<boolean> {
+  const bundle = await bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_REQUESTED_PERMISSION);
+  return bundle.reqPermissionDetails.some((item) => item.name === READ_PERMISSION);
+}
+
 export async function loadClipboardSync(context: common.Context): Promise<boolean> {
   const settings = await preferences.getPreferences(context, 'desktop');
-  return (await settings.get(SYNC_KEY, false)) as boolean;
+  return (await settings.get(SYNC_KEY, true)) as boolean;
 }
 
 export async function saveClipboardSync(context: common.Context, enabled: boolean): Promise<void> {
@@ -23,7 +28,6 @@ export class DesktopClipboard {
   private active: boolean = false;
   private generation: number = 0;
   private enteredForeground: number = 0;
-  private temporary: boolean = false;
   private authorized: boolean = false;
   private hostChanged: boolean = false;
   private hostSeen: number = -1;
@@ -48,16 +52,12 @@ export class DesktopClipboard {
       AppStorage.get<number>('hondowsForegroundEpoch') === this.enteredForeground;
   }
 
-  private readAllowed(): boolean {
-    return this.active && (this.temporary || this.authorized);
-  }
-
-  async checkPermission(prompt?: common.UIAbilityContext): Promise<void> {
+  async checkPermission(prompt?: common.UIAbilityContext): Promise<boolean> {
     const generation = this.generation;
     try {
       const bundle = await bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_REQUESTED_PERMISSION);
       const index = bundle.reqPermissionDetails.findIndex((item) => item.name === READ_PERMISSION);
-      if (index < 0 || !this.stillActive(generation)) return;
+      if (index < 0 || (prompt ? !this.foreground() : !this.stillActive(generation))) return false;
       let allowed = bundle.permissionGrantStates[index] === bundleManager.PermissionGrantState.PERMISSION_GRANTED;
       if (!allowed && prompt) {
         const result = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(prompt, [READ_PERMISSION]);
@@ -65,14 +65,16 @@ export class DesktopClipboard {
       }
       if (this.stillActive(generation)) {
         this.authorized = allowed;
-        this.onReadAccess(this.readAllowed());
+        this.onReadAccess(allowed);
         if (allowed) this.hostChanged = true;
       }
+      return allowed;
     } catch (error) {
       if (this.stillActive(generation)) {
         this.authorized = false;
-        this.onReadAccess(this.readAllowed());
+        this.onReadAccess(false);
       }
+      return false;
     }
   }
 
@@ -80,13 +82,11 @@ export class DesktopClipboard {
     if (!this.active || !this.foreground()) return;
     this.windowsSeen = revision;
     this.hostSeen = host;
-    this.temporary = true;
     this.hostChanged = true;
-    this.onReadAccess(true);
     this.onPasteAvailable(false);
   }
 
-  async writeWindowsText(text: string): Promise<void> {
+  private async writeWindowsText(text: string): Promise<void> {
     const generation = this.generation;
     const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
     const property = data.getProperty();
@@ -117,7 +117,6 @@ export class DesktopClipboard {
     if (active === this.active) return;
     this.active = active;
     ++this.generation;
-    this.temporary = false;
     this.authorized = false;
     this.onReadAccess(false);
     this.onPasteAvailable(false);
@@ -188,7 +187,7 @@ export class DesktopClipboard {
         this.hostChanged = true;
         return;
       }
-      if (!hasText || !this.readAllowed()) {
+      if (!hasText || !this.authorized) {
         if (!hasText) this.hostSeen = host;
         this.onPasteAvailable(hasText);
         return;
@@ -198,8 +197,7 @@ export class DesktopClipboard {
     } catch (error) {
       if (!this.stillActive(generation)) return;
       const code = (error as BusinessError).code;
-      if (code === 201 && this.readAllowed()) {
-        this.temporary = false;
+      if (code === 201 && this.authorized) {
         this.authorized = false;
         this.onReadAccess(false);
         this.hostChanged = true;
