@@ -23,7 +23,7 @@ scripts/build.sh debug
 | 独立 ARM64 Windows 镜像提取器 | `out/native/pntsetup` |
 | PocketNT 的 ARM64 Windows 桌面程序 | `out/guest/pntshell.exe` |
 
-首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 会校验两份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的开源 `pntshell.exe`。Hvigor 的打包时间会改变 HAP 文件的字节内容。
+首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的开源 `pntshell.exe`。Hvigor 的打包时间会改变 HAP 文件的字节内容。
 
 ## 使用 WineHua 调试签名构建 Release HAP
 
@@ -34,8 +34,9 @@ scripts/build.sh debug
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
 
 1. 在应用里选择 ISO、WIM 或 ESD。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。成功更换后旧目录仍占用应用空间，界面暂未提供恢复和清理。要查看版本索引，可在 ARM64 Linux 上运行 `out/native/pntsetup list /path/to/image.iso`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
-2. 镜像提取完成后点击「启动 NT」。界面连接会话后可运行 `winver.exe`，或点击「Windows 桌面」启动随包的 PocketNT 桌面。程序路径也支持 `C:\Windows\System32\winver.exe` 这类绝对路径。
-3. 「导入 EXE」会把所选文件复制到 C 盘的独立目录。需要配套 DLL 和资源的应用，需将整套文件放到 Windows 根目录的同一位置。应用提供画面、触控点击和文字输入，并在界面上提供安装或会话日志。
+2. 镜像提取完成后点击「打开 Windows」。应用会启动 PocketNT 桌面，可切换全屏。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。「中文输入」使用鸿蒙输入法，提交后的文字发送给 Windows 当前获得焦点的控件。程序入口接受系统程序名、绝对路径和一个可选参数。
+3. C 盘对应所选 Windows 镜像的活动根目录。「导入 EXE」会把所选文件复制到 C 盘。需要配套 DLL 和资源的应用可以将整套文件放在同一目录，然后输入 EXE 的完整路径。
+4. 「文件」面板将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
 
 暂以原生 ARM64 Win32 桌面程序为范围。x86/x64、宿主 GPU 加速、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。
 
@@ -45,7 +46,9 @@ scripts/build.sh debug
 
 镜像提取和运行服务分别优化。当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源等内容。裁掉未映射的文件主要减少磁盘空间。PocketNT 已将大部分自动服务改为按需启动，并将部分服务放进同一 `svchost.exe`。以兼容性配置为基线，记录冷启动、桌面空闲和同一组应用并行运行时的宿主进程数、分摊内存（PSS）、启动耗时和占用磁盘空间。在确认应用依赖后，再把非必要服务的按需启动和额外组件的可选安装做成低内存配置。注册表、字体、语言和应用共用 DLL 随兼容性回归一起验收。
 
-SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节的文件。真机使用 `ps -A -o PID,PPID,NAME` 枚举应用进程，运行 `hidumper --mem <pid>` 后汇总各进程 `Total` 行的 PSS。首次桌面启动期间的一次快照为 4 个进程、224 MiB。再启动 `charmap.exe` 和 `regedit.exe` 后的快照为 6 个进程、427 MiB。两次均包含鸿蒙界面和 NT 会话进程，使用带跟踪日志的调试签名 Release HAP。此数据用于定位内存开销，正式发布需关闭跟踪后重测稳态和峰值。
+SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节的文件。真机使用 `ps -A -o PID,PPID,NAME` 枚举应用进程，运行 `hidumper --mem <pid>` 后汇总各进程的 PSS。关闭详细跟踪后，桌面启动阶段的两次快照中，兼容模式为 4 个进程、约 171 MiB，轻量模式为 4 个进程、约 159 MiB。两种模式使用同一镜像。轻量模式按需创建可跨进程共享的 DLL 映像缓存，保留需要改写 NT 调用桩的私有映像。缓存会占用额外磁盘空间，应用并行运行时需要进一步测量稳态与峰值。在 Hondows 私有目录写入内容为 1 的 trace.verbose 可开启详细跟踪。
+
+「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。PocketNT 已用鸿蒙 NativeBuffer 完成宿主 Vulkan 绘制及共享内存像素读回，Windows 客体的 OpenGL 1.1 绘制与像素读回也已通过。Direct3D 客体到宿主的连接仍在验收。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用 Hondows 自己的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
 
@@ -54,7 +57,7 @@ SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节的文件。真机�
 - 参考 `../sandbox` 的进程和描述符行为记录。主应用通过 HarmonyOS Native Child Process 启动 NT 会话。在初始化共享 NT 状态前，会话创建一个 zygote。每个 Windows 程序由 zygote `fork`，在子进程恢复共享会话和程序的文件描述符后，直接进入 PocketNT。命令行入口也使用这条 Windows 子进程启动路径。 [HarmonyOS Native Child Process API](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/capi-native-child-process-h/)
 - HarmonyOS 版本在客体内存中将 `ntdll.dll` 和 `win32u.dll` 的 ARM64 NT 调用桩转换为断点指令。异常处理器按已登记的客体指令地址调度原来的 NT 服务。文件里的 Windows DLL 原样保留。
 - Windows CRT 的 `CurrentEL` 探测按 EL0 应答。Win32k 服务在 HarmonyOS 信号处理程序返回后切到独立栈执行，避免 Windows 窗口回调跨过宿主的信号链。回调结束后由宿主信号把 ARM64 寄存器和浮点状态交还给客体。
-- PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 把画面写到 ArkUI XComponent 的 NativeWindow。上屏实现参考了 `../gamepunk`，应用沙箱及子进程接口的接入也查阅了 `../wineohos`。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/)
+- PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 把画面写到 ArkUI XComponent 的 NativeWindow。`../gamepunk` 的真机调研提供了 Vulkan 驱动可见性和外部内存的验证线索。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/)
 
 构建机的冒烟测试需要 `qemu-system-aarch64`、`cpio` 以及支持 QEMU `virt` 的 4 KiB 页 ARM64 Linux 内核。测试会从原始汇编生成自己的 PE 夹具，无需 Windows 镜像。可使用 [Debian ARM64 netboot 内核](https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux)。
 
@@ -67,5 +70,20 @@ python3 tests/smoke.py --kernel /path/to/arm64/linux
 测试覆盖独立入口和会话启动两条路径，校验 `CurrentEL` 探测、NT 服务返回到宿主的退出码，以及会话 socket 传出的帧缓冲描述符和头部。
 
 对已有的英文 ARM64 精简 Windows 根目录，可追加 `--windows-root /path/to/rootfs`。这一档从同一个会话入口启动原版 `winver.exe`，并检查窗口协议报告的「About Windows」标题。用 PocketNT 的 `scripts/make_rootfs.py --small --lang en-US` 可以从自备介质生成该根目录。两档测试在构建机运行，真机验收另外检查签名安装、文件选择器导入和触控上屏。
+
+### 桌面与图形真机回归
+
+使用 Zig 构建两个独立的原生 ARM64 Windows 测试程序。程序源码和构建方式在仓库里，随包只交付运行时。
+
+```bash
+zig c++ -target aarch64-windows-gnu -std=c++20 -municode -DUNICODE -D_UNICODE \
+  -Wl,--subsystem,windows -O2 tests/file-editor.cpp -o Hondows-File-Editor.exe -luser32 -lgdi32 -lshell32
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/graphics.cpp \
+  -o Hondows-Graphics.exe -ld3d11 -lopengl32 -lgdi32 -luser32
+```
+
+在 D 盘放入这两个测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已验证此流程，包括重启应用后恢复 E 盘授权。第三方编辑器仍需独立验证。
+
+给图形测试程序传入 `opengl`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。「检测图形」可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
 
 项目使用 [GPL-3.0](LICENSE)。

@@ -29,7 +29,18 @@ target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base
 add_executable(pntsetup setup_cli.cpp $<TARGET_OBJECTS:nt_setup>)
 target_link_options(pntsetup PRIVATE -static)
 
-add_library(hondows_child SHARED child_entry.cpp windows_root.cpp $<TARGET_OBJECTS:nt_kernel> $<TARGET_OBJECTS:nt_setup>)
+add_library(hondows_child SHARED child_entry.cpp graphics_probe.cpp windows_root.cpp $<TARGET_OBJECTS:nt_kernel> $<TARGET_OBJECTS:nt_setup>)
 target_link_options(hondows_child PRIVATE -Wl,--exclude-libs,ALL)
+target_link_libraries(hondows_child PRIVATE ipc_capi)
 add_library(hondows SHARED application.cpp display.cpp windows_root.cpp)
-target_link_libraries(hondows PRIVATE child_process libace_napi.z.so native_window native_buffer)
+target_link_libraries(hondows PRIVATE child_process ipc_capi libace_napi.z.so native_window native_buffer)
+
+add_library(hondows_renderer SHARED
+    renderer_probe.cpp
+    ${POCKETNT_SOURCE}/driver/gpu/bptc.cpp
+    ${POCKETNT_SOURCE}/driver/gpu/dxbc.cpp
+    ${POCKETNT_SOURCE}/driver/gpu/server.cpp)
+set_source_files_properties(${POCKETNT_SOURCE}/driver/gpu/server.cpp PROPERTIES COMPILE_DEFINITIONS main=pocketnt_gpu_main)
+set_target_properties(hondows_renderer PROPERTIES CXX_VISIBILITY_PRESET hidden)
+target_link_options(hondows_renderer PRIVATE -Wl,--exclude-libs,ALL)
+target_link_libraries(hondows_renderer PRIVATE vulkan native_buffer native_window)

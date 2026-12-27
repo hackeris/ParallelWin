@@ -1,7 +1,14 @@
 import { common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { systemDateTime } from '@kit.BasicServicesKit';
+import { window } from '@kit.ArkUI';
 import nt from 'libhondows.so';
+import { mouseButton, windowsKey } from './DesktopInput';
+import { appDownload, authorizedFolder, exchangeFiles, exportFile, importFile, setSharedFolder, sharedName, sharedUri,
+  supportsSharedFolder } from './DesktopFiles';
+
+const DESKTOP_FOCUS: string = 'windows-desktop';
 
 class DesktopSurface extends XComponentController {
   onSurfaceCreated(id: string): void {
@@ -22,18 +29,37 @@ struct Index {
   @State private showImagePicker: boolean = false;
   @State private windowsEdition: string = '';
   @State private program: string = 'winver.exe';
+  @State private programArgument: string = '';
   @State private input: string = '';
   @State private status: string = '请选择 Windows 11 ARM64 安装镜像';
   @State private details: string = '';
+  @State private lite: boolean = false;
+  @State private fullscreen: boolean = false;
+  @State private showKeyboard: boolean = false;
+  @State private showFiles: boolean = false;
+  @State private files: string[] = [];
+  @State private selection: string = '';
+  @State private shareUri: string = '';
+  @State private publicDownload: boolean = false;
+  @State private drawWidth: number = 1;
+  @State private drawHeight: number = 1;
   private home: string = '';
+  private exchange: string = '';
+  private downloadFolder: Promise<string> = Promise.resolve('');
   private importRoot: string = '';
   private installTotal: number = 0;
   private nextInstallUpdate: number = 0;
   private lastLog: string = '';
   private timer: number = -1;
-  private surfaceWidth: number = 1;
-  private surfaceHeight: number = 1;
-  private pressed: boolean = false;
+  private buttons: number = 0;
+  private cursorX: number = 0;
+  private cursorY: number = 0;
+  private finger: number = -1;
+  private heldKeys: Set<number> = new Set<number>();
+  private windowChange: Promise<void> = Promise.resolve();
+  private autoDesktop: boolean = false;
+  private scrollX: number = 0;
+  private scrollY: number = 0;
   private controller: DesktopSurface = new DesktopSurface();
 
   private context(): common.UIAbilityContext {
@@ -48,6 +74,20 @@ struct Index {
       }
       this.importRoot = nt.root(this.home);
       this.ready = this.hasWindows();
+      this.exchange = this.home + '/exchange';
+      if (!this.exists(this.exchange)) {
+        fs.mkdirSync(this.exchange, true);
+      }
+      this.downloadFolder = appDownload(this.context()).then((folder: string) => {
+        if (folder) {
+          this.exchange = folder;
+          this.publicDownload = true;
+        }
+        return folder;
+      }).catch(() => '');
+      void sharedUri(this.context()).then((uri: string) => this.shareUri = uri).catch(() => {});
+      const settings = preferences.getPreferencesSync(this.context(), { name: 'desktop' });
+      this.lite = settings.getSync('lite', false) === true;
       if (this.ready) {
         this.status = 'Windows 已准备';
       }
@@ -59,7 +99,20 @@ struct Index {
 
   aboutToDisappear(): void {
     clearInterval(this.timer);
+    this.releaseInput();
     nt.stop();
+  }
+
+  onPageHide(): void {
+    this.releaseInput();
+  }
+
+  onBackPress(): boolean {
+    if (this.fullscreen) {
+      this.arrangeWindow(false);
+      return true;
+    }
+    return false;
   }
 
   private exists(path: string): boolean {
@@ -87,6 +140,12 @@ struct Index {
     this.mode = state;
     if (state === 2) {
       this.status = 'NT 会话已连接';
+      if (this.autoDesktop) {
+        this.autoDesktop = false;
+        if (!nt.launch('pntshell.exe')) {
+          this.status = '桌面启动请求未发送';
+        }
+      }
     } else if (state === 0 && previous === 3) {
       this.ready = this.hasWindows();
       if (this.ready && nt.root(this.home) !== this.importRoot) {
@@ -95,7 +154,14 @@ struct Index {
       } else {
         this.status = this.ready ? '导入失败，仍可使用原环境' : '导入失败，可查看安装日志';
       }
+    } else if (state === 0 && previous === 4) {
+      this.status = '图形检测已结束';
+      void this.readLog();
     } else if (state === 0 && previous !== 0) {
+      this.releaseInput();
+      if (this.fullscreen) {
+        this.arrangeWindow(false);
+      }
       this.status = 'NT 会话已结束，可查看运行日志';
     }
   }
@@ -180,12 +246,15 @@ struct Index {
         await fs.close(file);
       }
       await fs.rename(temporary, shell);
-      const error = nt.start(this.home, systemDateTime.getTimezoneSync());
-      this.status = error || '正在启动 NT 会话';
+      const downloaded = await this.downloadFolder;
+      const shared = await authorizedFolder(this.shareUri).catch(() => '');
+      const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared, this.lite);
+      this.status = error || (this.shareUri && !shared ? '正在启动 Windows，E: 需要重新授权' : '正在启动 Windows');
       if (!error) {
         this.lastLog = '/session.log';
         this.details = '';
         this.mode = 1;
+        this.autoDesktop = true;
       }
     } catch (error) {
       this.status = '无法准备 Windows 桌面组件或启动会话';
@@ -211,6 +280,7 @@ struct Index {
         await fs.close(file);
       }
       this.program = 'C:\\Users\\user\\' + folder + '\\Application.exe';
+      this.programArgument = '';
       this.status = '已导入应用';
     } catch (error) {
       this.status = '无法导入应用';
@@ -220,23 +290,176 @@ struct Index {
   }
 
   private launch(): void {
-    if (!nt.launch(this.program.trim())) {
+    if (!nt.launch(this.program.trim(), this.programArgument.trim())) {
       this.status = '启动请求未发送，请检查程序路径和会话状态';
     }
   }
 
+  private arrangeWindow(fullscreen: boolean): void {
+    this.releaseInput();
+    this.fullscreen = fullscreen;
+    this.showFiles = false;
+    this.showKeyboard = false;
+    const context = this.context();
+    this.windowChange = this.windowChange.then(async () => {
+      const current = await window.getLastWindow(context);
+      await current.setWindowLayoutFullScreen(fullscreen);
+      await current.setSpecificSystemBarEnabled('status', !fullscreen);
+      await current.setSpecificSystemBarEnabled('navigationIndicator', !fullscreen);
+    }).catch(() => {});
+    if (fullscreen) {
+      this.focusDesktop();
+    }
+  }
+
+  private focusDesktop(): void {
+    this.getUIContext().getFocusController().requestFocus(DESKTOP_FOCUS);
+  }
+
+  private releaseInput(): void {
+    for (const key of this.heldKeys) {
+      nt.key(key, false);
+    }
+    this.heldKeys.clear();
+    if (this.buttons) {
+      nt.pointer(this.cursorX, this.cursorY, 0);
+    }
+    this.buttons = 0;
+    this.finger = -1;
+    this.scrollX = 0;
+    this.scrollY = 0;
+  }
+
+  private sendPointer(x: number, y: number): void {
+    this.cursorX = Math.round(10000 * x / this.drawWidth);
+    this.cursorY = Math.round(10000 * y / this.drawHeight);
+    nt.pointer(this.cursorX, this.cursorY, this.buttons);
+  }
+
   private handleTouch(event: TouchEvent): void {
-    if (this.mode !== 2 || event.changedTouches.length === 0) {
+    if (this.mode !== 2 || event.source === SourceType.Mouse) {
       return;
     }
-    const point = event.changedTouches[0];
-    if (event.type === TouchType.Down) {
-      this.pressed = true;
+    if (event.type === TouchType.Cancel) {
+      this.releaseInput();
+      return;
     }
-    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      this.pressed = false;
+    if (event.type === TouchType.Down && this.finger === -1 && event.changedTouches.length) {
+      this.focusDesktop();
+      this.finger = event.changedTouches[0].id;
+      this.buttons = 1;
     }
-    nt.pointer(Math.round(10000 * point.x / this.surfaceWidth), Math.round(10000 * point.y / this.surfaceHeight), this.pressed);
+    const point = event.changedTouches.find((touch: TouchObject) => touch.id === this.finger);
+    if (point === undefined) {
+      return;
+    }
+    if (event.type === TouchType.Up) {
+      this.finger = -1;
+      this.buttons = 0;
+    }
+    this.sendPointer(point.x, point.y);
+  }
+
+  private handleMouse(event: MouseEvent): void {
+    if (this.mode !== 2 || this.finger !== -1) {
+      return;
+    }
+    if (event.action === MouseAction.Press) {
+      this.focusDesktop();
+      this.buttons |= mouseButton(event.button);
+    } else if (event.action === MouseAction.Release) {
+      this.buttons &= ~mouseButton(event.button);
+    }
+    this.sendPointer(event.x, event.y);
+  }
+
+  private handleWheel(event: AxisEvent): void {
+    if (this.mode !== 2) {
+      return;
+    }
+    this.sendPointer(event.x, event.y);
+    const step = Math.max(1, event.scrollStep ?? 1);
+    this.scrollY -= event.getVerticalAxisValue() / step;
+    this.scrollX += event.getHorizontalAxisValue() / step;
+    const vertical = Math.trunc(this.scrollY);
+    const horizontal = Math.trunc(this.scrollX);
+    this.scrollY -= vertical;
+    this.scrollX -= horizontal;
+    nt.wheel(120 * vertical, 120 * horizontal);
+  }
+
+  private handleKey(event: KeyEvent): boolean {
+    const key = windowsKey(event.keyCode);
+    if (this.mode !== 2 || !key) {
+      return false;
+    }
+    const down = event.type === KeyType.Down;
+    if (down) {
+      this.heldKeys.add(key);
+    } else {
+      this.heldKeys.delete(key);
+    }
+    nt.key(key, down);
+    return true;
+  }
+
+  private async refreshFiles(): Promise<void> {
+    await this.downloadFolder;
+    this.files = await exchangeFiles(this.exchange).catch(() => []);
+    if (!this.files.includes(this.selection)) {
+      this.selection = '';
+    }
+  }
+
+  private async transfer(exporting: boolean): Promise<void> {
+    this.busy = true;
+    try {
+      await this.downloadFolder;
+      if (exporting) {
+        if (await exportFile(this.context(), this.exchange, this.selection)) {
+          this.status = '已导出 ' + this.selection;
+        }
+      } else {
+        const uri = await this.choose();
+        if (uri) {
+          this.selection = await importFile(uri, this.exchange);
+          this.status = '已导入 D:\\' + this.selection;
+          await this.refreshFiles();
+        }
+      }
+    } catch (error) {
+      this.status = exporting ? '导出文件失败' : '导入文件失败';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async updateShare(remove: boolean): Promise<void> {
+    this.busy = true;
+    try {
+      this.shareUri = await setSharedFolder(this.context(), remove);
+      this.status = this.shareUri ? '下次启动时映射到 E: ' + sharedName(this.shareUri) : '已取消 E: 共享';
+    } catch (error) {
+      this.shareUri = await sharedUri(this.context()).catch(() => '');
+      this.status = '共享文件夹授权操作失败';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async switchMode(): Promise<void> {
+    this.busy = true;
+    try {
+      const settings = await preferences.getPreferences(this.context(), 'desktop');
+      const next = !this.lite;
+      await settings.put('lite', next);
+      await settings.flush();
+      this.lite = next;
+    } catch (error) {
+      this.status = '无法保存运行模式';
+    } finally {
+      this.busy = false;
+    }
   }
 
   private async readLog(): Promise<void> {
@@ -253,87 +476,182 @@ struct Index {
     }
   }
 
-  build() {
-    Column({ space: 10 }) {
-      Row({ space: 10 }) {
-        Text('Hondows').fontSize(24).fontWeight(FontWeight.Bold).fontColor('#D8F2EC');
+  private async detectGraphics(): Promise<void> {
+    this.busy = true;
+    try {
+      await fs.unlink(this.home + '/graphics.log').catch(() => {});
+      const error = nt.probeGraphics(this.home);
+      this.status = error || '正在检测宿主 Vulkan';
+      if (!error) {
+        this.mode = 4;
+        this.details = '';
+        this.lastLog = '/graphics.log';
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  @Builder
+  private FilesPanel() {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Text(this.publicDownload ? 'D: 鸿蒙应用下载目录' : 'D: Hondows 交换目录').fontColor('#D8F2EC');
         Blank();
-        if (this.ready) {
+        Button('导入文件').enabled(!this.busy).onClick(() => void this.transfer(false));
+        Button('刷新文件').enabled(!this.busy).onClick(() => void this.refreshFiles());
+        if (this.mode === 2) {
+          Button('打开 D 盘').onClick(() => nt.launch('explorer.exe', 'D:\\'));
+        }
+      }.width('100%');
+      if (this.files.length) {
+        Row({ space: 8 }) {
+          Select(this.files.map((name: string): SelectOption => ({ value: name })))
+            .value(this.selection || '选择 D: 中的文件')
+            .fontColor('#D8F2EC')
+            .layoutWeight(1)
+            .onSelect((_index: number, name: string) => this.selection = name);
+          Button('导出文件').enabled(this.selection !== '' && !this.busy).onClick(() => void this.transfer(true));
+        }.width('100%');
+      }
+      if (supportsSharedFolder()) {
+        Row({ space: 8 }) {
+          Text(this.shareUri ? 'E: ' + sharedName(this.shareUri) : 'E: 未设置共享文件夹').fontColor('#D8F2EC');
+          Blank();
           if (this.mode === 0) {
-            Button(this.showImagePicker ? '取消更换' : '更换镜像')
-              .enabled(!this.busy)
-              .onClick(() => this.showImagePicker = !this.showImagePicker);
+            Button(this.shareUri ? '更换共享文件夹' : '选择共享文件夹')
+              .enabled(!this.busy).onClick(() => void this.updateShare(false));
+            if (this.shareUri) {
+              Button('取消共享').enabled(!this.busy).onClick(() => void this.updateShare(true));
+            }
           }
-          Button(this.mode === 0 ? '启动 NT' : '结束会话')
-            .enabled(this.mode !== 3 && !this.busy)
-            .onClick(() => {
-              if (this.mode === 0) {
-                void this.start();
-              } else {
-                nt.stop();
+        }.width('100%');
+      }
+    }.width('100%').padding(8).backgroundColor('#19242E').borderRadius(12);
+  }
+
+  build() {
+    Column({ space: this.fullscreen ? 0 : 10 }) {
+      if (!this.fullscreen) {
+        Row({ space: 10 }) {
+          Text('Hondows').fontSize(24).fontWeight(FontWeight.Bold).fontColor('#D8F2EC');
+          Blank();
+          if (this.mode === 0) {
+            Button('检测图形').enabled(!this.busy).onClick(() => void this.detectGraphics());
+          }
+          if (this.ready) {
+            Button(this.showFiles ? '收起文件' : '文件').enabled(this.mode !== 3 && !this.busy).onClick(() => {
+              this.showFiles = !this.showFiles;
+              if (this.showFiles) {
+                void this.refreshFiles();
               }
             });
-        }
-        Button(this.details ? '关闭日志' : '查看日志').onClick(() => void this.readLog());
-      }.width('100%');
-
-      if (!this.ready || this.showImagePicker || this.mode === 3) {
-        Row({ space: 8 }) {
-          TextInput({ placeholder: '版本索引（留空自动选择）', text: this.windowsEdition })
-            .type(InputType.Number)
-            .layoutWeight(1)
-            .enabled(this.mode === 0 && !this.busy)
-            .onChange((value: string) => this.windowsEdition = value);
-          Button('选择 Windows 镜像')
-            .enabled(this.mode === 0 && !this.busy)
-            .onClick(() => void this.importWindows());
-        }.width('100%');
-      } else {
-        Row({ space: 8 }) {
-          TextInput({ placeholder: 'System32 程序名或 C 盘路径', text: this.program })
-            .layoutWeight(1)
-            .onChange((value: string) => this.program = value)
-            .onSubmit(() => this.launch());
-          Button('导入 EXE').enabled(!this.busy).onClick(() => void this.importExecutable());
-          Button('运行').enabled(this.mode === 2).onClick(() => this.launch());
-          Button('Windows 桌面').enabled(this.mode === 2).onClick(() => {
-            if (!nt.launch('pntshell.exe')) {
-              this.status = '桌面启动请求未发送';
+            if (this.mode === 0) {
+              Button(this.lite ? '模式：轻量' : '模式：兼容').enabled(!this.busy).onClick(() => void this.switchMode());
+              Button(this.showImagePicker ? '取消更换' : '更换镜像')
+                .enabled(!this.busy)
+                .onClick(() => this.showImagePicker = !this.showImagePicker);
             }
-          });
+            if (this.mode === 2) {
+              Button('全屏').onClick(() => this.arrangeWindow(true));
+            }
+            Button(this.mode === 0 ? '打开 Windows' : '结束会话')
+              .enabled(this.mode < 3 && !this.busy)
+              .onClick(() => {
+                if (this.mode === 0) {
+                  void this.start();
+                } else {
+                  nt.stop();
+                }
+              });
+          }
+          Button(this.details ? '关闭日志' : '查看日志').onClick(() => void this.readLog());
         }.width('100%');
+
+        if (!this.ready || this.showImagePicker || this.mode === 3) {
+          Row({ space: 8 }) {
+            TextInput({ placeholder: '版本索引（留空自动选择）', text: this.windowsEdition })
+              .type(InputType.Number)
+              .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
+              .layoutWeight(1)
+              .enabled(this.mode === 0 && !this.busy)
+              .onChange((value: string) => this.windowsEdition = value);
+            Button('选择 Windows 镜像')
+              .enabled(this.mode === 0 && !this.busy)
+              .onClick(() => void this.importWindows());
+          }.width('100%');
+        } else {
+          Row({ space: 8 }) {
+            TextInput({ placeholder: 'System32 程序名或 C 盘路径', text: this.program })
+              .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
+              .layoutWeight(1)
+              .onChange((value: string) => this.program = value)
+              .onSubmit(() => this.launch());
+            TextInput({ placeholder: '文件路径或参数', text: this.programArgument })
+              .fontColor('#D8F2EC').placeholderColor('#A8C2D0').width('24%')
+              .onChange((value: string) => this.programArgument = value)
+              .onSubmit(() => this.launch());
+            Button('导入 EXE').enabled(!this.busy).onClick(() => void this.importExecutable());
+            Button('运行').enabled(this.mode === 2).onClick(() => this.launch());
+            Button('Windows 桌面').enabled(this.mode === 2).onClick(() => {
+              if (!nt.launch('pntshell.exe')) {
+                this.status = '桌面启动请求未发送';
+              }
+            });
+          }.width('100%');
+        }
+
+        if (this.showFiles) {
+          this.FilesPanel();
+        }
+        Text(this.status).fontColor('#A8C2D0').width('100%');
+        if (this.details) {
+          Scroll() {
+            Text(this.details).fontColor('#D8F2EC').fontSize(13).width('100%');
+          }.width('100%').height(135);
+        }
       }
 
-      Text(this.status).fontColor('#A8C2D0').width('100%');
-      if (this.details) {
-        Scroll() {
-          Text(this.details).fontColor('#D8F2EC').fontSize(13).width('100%');
-        }.width('100%').height(135);
-      }
-
-      XComponent({ type: XComponentType.SURFACE, controller: this.controller })
-        .backgroundColor('#071018')
-        .width('100%')
-        .layoutWeight(1)
+      Stack() {
+        XComponent({ type: XComponentType.SURFACE, controller: this.controller })
+          .id(DESKTOP_FOCUS)
+          .focusable(true)
+          .focusOnTouch(true)
+          .width(this.drawWidth).height(this.drawHeight)
+          .onTouch((event: TouchEvent) => this.handleTouch(event))
+          .onMouse((event: MouseEvent) => this.handleMouse(event))
+          .onAxisEvent((event: AxisEvent) => this.handleWheel(event))
+          .onKeyEvent((event: KeyEvent): boolean => this.handleKey(event))
+          .onBlur(() => this.releaseInput());
+        if (this.fullscreen) {
+          Row({ space: 6 }) {
+            Button('中文输入').onClick(() => this.showKeyboard = !this.showKeyboard);
+            Button('退出全屏').onClick(() => this.arrangeWindow(false));
+          }.position({ x: '50%', y: 4 }).markAnchor({ x: '50%', y: 0 });
+        }
+      }.width('100%').layoutWeight(1).backgroundColor('#071018')
         .onAreaChange((_old: Area, area: Area) => {
-          this.surfaceWidth = Math.max(1, Number(area.width));
-          this.surfaceHeight = Math.max(1, Number(area.height));
-        })
-        .onTouch((event: TouchEvent) => this.handleTouch(event));
+          const width = Math.max(1, Math.min(Number(area.width), Number(area.height) * 1.6));
+          this.drawWidth = width;
+          this.drawHeight = width / 1.6;
+        });
 
-      if (this.mode === 2) {
+      if (this.mode === 2 && (!this.fullscreen || this.showKeyboard)) {
         Row({ space: 8 }) {
-          TextInput({ placeholder: '向 Windows 输入文字', text: this.input })
+          TextInput({ placeholder: '向 Windows 输入文字（支持鸿蒙输入法）', text: this.input })
+            .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
+            .maxLength(1024)
             .layoutWeight(1)
             .onChange((value: string) => this.input = value);
           Button('发送').onClick(() => {
             nt.text(this.input);
             this.input = '';
+            this.focusDesktop();
           });
           Button('回车').onClick(() => nt.key(13));
           Button('退格').onClick(() => nt.key(8));
         }.width('100%');
       }
-    }.width('100%').height('100%').padding(12).backgroundColor('#101821');
+    }.width('100%').height('100%').padding(this.fullscreen ? 0 : 12).backgroundColor('#101821');
   }
 }

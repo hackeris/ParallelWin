@@ -1,5 +1,251 @@
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+index 0508b5c..b45ceab 100644
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -712,7 +712,9 @@ private:
+         for (auto& [i, r] : out_)
+             for (auto& s : r.system) (s.name == N_CLIP ? clip_n : s.name == N_CULL ? cull_n : clip) += s.name == N_CLIP || s.name == N_CULL ? count(s.mask) : 0;
+         clip = 0;
+-        for (auto& [i, r] : out_) {
++        for (auto& register_entry : out_) {
++            const auto i = register_entry.first;
++            auto& r = register_entry.second;
+             u32 value = 0;
+             auto whole = [&] {
+                 if (value) return value;
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+index 0eea9da..222a5b9 100644
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -10,6 +10,7 @@
+ #include <fcntl.h>
+ #include <linux/futex.h>
+ #include <pthread.h>
++#include <signal.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/prctl.h>
+@@ -18,6 +19,11 @@
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ #include <vulkan/vulkan.h>
++#ifdef __OHOS__
++#include <native_buffer/native_buffer.h>
++#include <native_window/external_window.h>
++#include <vulkan/vulkan_ohos.h>
++#endif
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -57,6 +63,7 @@ void log(const char* f, ...) {
+     (void)!write(2, s, size_t(n));
+ }
+ bool g_verbose = false, g_probe = false;
++struct ProbeFailure {};
+ 
+ Header* g_header;
+ u8* g_ring;
+@@ -67,7 +74,7 @@ void wake(volatile u32* at) { syscall(SYS_futex, at, FUTEX_WAKE, INT32_MAX, null
+     if (g_probe) {
+         printf("no: %s (%d)\n", why, code);
+         fflush(stdout);
+-        _exit(1);
++        throw ProbeFailure{};
+     }
+     log("[gpu] %s (%d)", why, code);
+     if (g_header) {
+@@ -94,6 +101,9 @@ VkPhysicalDeviceMemoryProperties g_memory;
+ bool g_custom_border = false, g_stream_queries = false;
+ VkPhysicalDeviceProperties g_props;
+ PFN_vkGetMemoryFdKHR p_fd;
++#ifdef __OHOS__
++PFN_vkGetNativeBufferPropertiesOHOS p_native_buffer;
++#endif
+ PFN_vkCmdBindTransformFeedbackBuffersEXT p_bind_xfb;
+ PFN_vkCmdBeginTransformFeedbackEXT p_begin_xfb;
+ PFN_vkCmdEndTransformFeedbackEXT p_end_xfb;
+@@ -208,6 +218,9 @@ void init_device() {
+         return false;
+     };
+     if (want("VK_KHR_external_memory_fd")) g_dma_buf = want("VK_EXT_external_memory_dma_buf");
++#ifdef __OHOS__
++    const bool native_buffer = want(VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME);
++#endif
+     if (g_verbose) log("[gpu] %s, %u vertex bindings", g_props.deviceName, g_props.limits.maxVertexInputBindings);
+     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
+@@ -276,13 +289,20 @@ void init_device() {
+     later_vk::load();
+     auto proc = [&](auto& p, const char* name) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(vkGetDeviceProcAddr(g_dev, name)); };
+     proc(p_fd, "vkGetMemoryFdKHR");
++#ifdef __OHOS__
++    if (native_buffer) proc(p_native_buffer, "vkGetNativeBufferPropertiesOHOS");
++#endif
+     if (has_xfb && xfb.transformFeedback) {
+         proc(p_bind_xfb, "vkCmdBindTransformFeedbackBuffersEXT");
+         proc(p_begin_xfb, "vkCmdBeginTransformFeedbackEXT");
+         proc(p_end_xfb, "vkCmdEndTransformFeedbackEXT");
+         if (draws_streamed) proc(p_draw_xfb, "vkCmdDrawIndirectByteCountEXT");
+     }
+-    if (!p_fd) die("no vkGetMemoryFdKHR");
++    if (!p_fd
++#ifdef __OHOS__
++        && !p_native_buffer
++#endif
++    ) die("no Vulkan external memory API");
+     proc(p_fd_types, "vkGetMemoryFdPropertiesKHR");
+ 
+     auto missing = [](std::initializer_list<VkFormat> formats, VkFormatFeatureFlags need) {
+@@ -333,6 +353,9 @@ struct Arena {
+     u8* map;
+     u64 size;
+     bool cached;
++#ifdef __OHOS__
++    OH_NativeBuffer* native_buffer;
++#endif
+ };
+ std::mutex g_arena_mu;
+ Arena g_arenas[1024];
+@@ -387,11 +410,79 @@ enum Way : u32 {
+     Plain,     // the same, but the buffer is not told: Xclipse has only memory out of the processor's reach for one that is
+     DmaBuf,    // exported as what Linux' drivers share among themselves
+     Imported,  // the other way round: Linux' memory, given to the driver
++#ifdef __OHOS__
++    NativeBuffer,
++#endif
+     kWays
+ };
+-constexpr const char* kWayNames[] = {"exported", "plain", "dmabuf", "imported"};
++constexpr const char* kWayNames[] = {"exported", "plain", "dmabuf", "imported"
++#ifdef __OHOS__
++    , "native-buffer"
++#endif
++};
++
++#ifdef __OHOS__
++int share_native_buffer(const ArenaRequest& q, Arena& a, const char*& why) {
++    a = {};
++    a.size = q.size;
++    int fd = -1;
++    auto fail = [&](const char* reason) {
++        why = reason;
++        if (a.map) munmap(a.map, q.size);
++        if (a.buffer) vkDestroyBuffer(g_dev, a.buffer, nullptr);
++        if (a.memory) vkFreeMemory(g_dev, a.memory, nullptr);
++        if (a.native_buffer) OH_NativeBuffer_Unreference(a.native_buffer);
++        if (fd >= 0) close(fd);
++        a = {};
++        return -1;
++    };
++    if (!p_native_buffer) return fail("no VK_OHOS_external_memory");
++    VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
++                                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OH_NATIVE_BUFFER_BIT_OHOS};
++    VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external, 0, q.size, 0x1FF};
++    if (p_begin_xfb) buffer.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
++    if (vkCreateBuffer(g_dev, &buffer, nullptr, &a.buffer) != VK_SUCCESS) return fail("cannot create an external Vulkan buffer");
++    VkMemoryRequirements req;
++    vkGetBufferMemoryRequirements(g_dev, a.buffer, &req);
++    if (req.size > INT32_MAX) return fail("native buffer size exceeds the platform limit");
++    OH_NativeBuffer_Config config{};
++    config.width = static_cast<int32_t>(req.size);
++    config.height = 1;
++    config.format = NATIVEBUFFER_PIXEL_FMT_BLOB;
++    config.usage = NATIVEBUFFER_USAGE_MEM_DMA | NATIVEBUFFER_USAGE_HW_TEXTURE | NATIVEBUFFER_USAGE_HW_RENDER |
++                   NATIVEBUFFER_USAGE_CPU_READ | NATIVEBUFFER_USAGE_CPU_WRITE;
++    a.native_buffer = OH_NativeBuffer_Alloc(&config);
++    if (!a.native_buffer) return fail("cannot allocate a native BLOB buffer");
++    VkNativeBufferPropertiesOHOS props{VK_STRUCTURE_TYPE_NATIVE_BUFFER_PROPERTIES_OHOS};
++    if (p_native_buffer(g_dev, a.native_buffer, &props) != VK_SUCCESS || props.allocationSize < req.size)
++        return fail("cannot import the native buffer's memory properties");
++    const u32 type = find_memory(req.memoryTypeBits & props.memoryTypeBits, 0);
++    if (type == ~0u) return fail("the native buffer has no compatible memory type");
++    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, VK_NULL_HANDLE, a.buffer};
++    VkImportNativeBufferInfoOHOS imported{VK_STRUCTURE_TYPE_IMPORT_NATIVE_BUFFER_INFO_OHOS, &dedicated, a.native_buffer};
++    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imported, props.allocationSize, type};
++    if (vkAllocateMemory(g_dev, &allocation, nullptr, &a.memory) != VK_SUCCESS ||
++        vkBindBufferMemory(g_dev, a.buffer, a.memory, 0) != VK_SUCCESS) return fail("cannot bind the native buffer to Vulkan");
++
++    auto* window_buffer = OH_NativeWindow_CreateNativeWindowBufferFromNativeBuffer(a.native_buffer);
++    if (!window_buffer) return fail("cannot obtain the native buffer handle");
++    const BufferHandle* handle = OH_NativeWindow_GetBufferHandleFromNative(window_buffer);
++    if (handle && handle->fd >= 0 && handle->size > 0 && static_cast<u64>(handle->size) >= q.size)
++        fd = fcntl(handle->fd, F_DUPFD_CLOEXEC, 0);
++    OH_NativeWindow_DestroyNativeWindowBuffer(window_buffer);
++    if (fd < 0) return fail("no exportable native buffer descriptor");
++    void* pixels = mmap(nullptr, q.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (pixels == MAP_FAILED) return fail("cannot map the native buffer descriptor");
++    a.map = static_cast<u8*>(pixels);
++    // CPU access uses the NativeBuffer descriptor, even when Vulkan exposes the import as device-local.
++    return fd;
++}
++#endif
+ 
+ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
++#ifdef __OHOS__
++    if (way == NativeBuffer) return share_native_buffer(q, a, why);
++#endif
+     const auto handle = way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+     a = {};
+     a.size = q.size;
+@@ -407,6 +498,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
+         return -1;
+     };
+     if (way >= DmaBuf && !g_dma_buf) return fail("no VK_EXT_external_memory_dma_buf");
++    if (way != Imported && !p_fd) return fail("no vkGetMemoryFdKHR");
+     if (way == Imported && !p_fd_types) return fail("no vkGetMemoryFdPropertiesKHR");
+ 
+     VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VkExternalMemoryHandleTypeFlags(handle)};
+@@ -2712,7 +2804,7 @@ void run(const Command* c) {
+ 
+ // Fills a picture with a colour and reads it back through memory that another process could share: this takes the
+ // device, a queue, rendering, and the export of memory, all of which every program needs.
+-[[noreturn]] void probe() {
++void probe() {
+     constexpr u32 kSide = 64, kColor = 0xFF8040C0;  // A, B, G, R
+     static Header own;  // nobody else looks at it
+     g_header = &own;
+@@ -2835,7 +2927,6 @@ void run(const Command* c) {
+     }
+     printf("ok\n");
+     fflush(stdout);
+-    _exit(0);
+ }
+ 
+ }  // namespace
+@@ -2845,7 +2936,12 @@ int main(int argc, char** argv) {
+     g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
+     if (argc > 1 && !strcmp(argv[1], "--probe")) {
+         g_probe = true;
+-        probe();
++        try {
++            probe();
++            return 0;
++        } catch (const ProbeFailure&) {
++            return 1;
++        }
+     }
+     signal(SIGPIPE, SIG_IGN);
+     void* m = mmap(nullptr, kHeader + kRingSize, PROT_READ | PROT_WRITE, MAP_SHARED, 1, 0);
+diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
+index bb4b91b..51ca32f 100644
+--- a/kernel/src/fs.cpp
++++ b/kernel/src/fs.cpp
+@@ -308,6 +308,13 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
+         bool last = k + 1 == comps.size();
+         if (find_entry(dir == "/" ? "" : cur, name, real)) {
+             cur = cur + "/" + real;
++#ifdef __OHOS__
++            if (volume->removable) {
++                struct stat entry{};
++                if (lstat(cur.c_str(), &entry) != 0 || (!S_ISREG(entry.st_mode) && !S_ISDIR(entry.st_mode)))
++                    return st::ACCESS_DENIED;
++            }
++#endif
+         } else {
+             if (!last) {
+                 out.parent_exists = false;
 diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 4130e57..df03a9c 100644
+index 4130e57..f9c669a 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
 @@ -64,12 +64,16 @@ static bool full_pread(int fd, void* dst, size_t len, off_t off) {
@@ -19,17 +265,86 @@ index 4130e57..df03a9c 100644
  }
  bool ImageInfo::runs() const {
      return il_only || (g_ec ? machine == IMAGE_FILE_MACHINE_AMD64 : machine == IMAGE_FILE_MACHINE_ARM64);
-@@ -556,6 +560,10 @@ void tidy_shared_images() {
+@@ -342,12 +346,12 @@ static bool lay_out(const Section& sec, u8* image, u64 base) {
+     return true;
+ }
+ 
+-static void protect_section(u64 at, const ImageInfo& img, const ImageInfo::Sec& sc, u32 prot) {
++static bool protect_section(u64 at, const ImageInfo& img, const ImageInfo::Sec& sc, u32 prot) {
+     u64 sb = at + align_down(sc.va, kPage);
+     u64 ss = align_up(at + sc.va + std::max(sc.vsize, sc.raw_size), kPage) - sb;
+     u32 old;
+     if (sb + ss > at + img.size_of_image) ss = at + img.size_of_image - sb;
+-    if (sb < at + img.size_of_image && ss) AddressSpace::get().protect(sb, ss, prot, old);
++    return sb >= at + img.size_of_image || !ss || nt_success(AddressSpace::get().protect(sb, ss, prot, old));
+ }
+ 
+ // ---- images that processes share ----
+@@ -460,6 +464,12 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
+ 
+ int shared_image(const Section& sec, Origin& o) {
+     if (g_images.empty() || sec.img.il_only || sec.img.size_of_image < kPage) return -1;
++#ifdef __OHOS__
++    // The loader rewrites service stubs in these modules in every Windows process.
++    const char* filename = std::strrchr(sec.host_path.c_str(), '/');
++    if (!(sec.img.characteristics & IMAGE_FILE_DLL) || !filename ||
++        strcasecmp(filename + 1, "ntdll.dll") == 0 || strcasecmp(filename + 1, "win32u.dll") == 0) return -1;
++#endif
+     bool installed = false;
+     for (auto& d : g_installed) installed |= sec.host_path.compare(0, d.size(), d) == 0;
+     if (!installed || !origin_of(sec.fd, sec.host_path, o)) return -1;
+@@ -489,9 +499,17 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
+         s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READONLY, fd, 0, false, sec);
+         if (!nt_success(s)) return s;
+     }
++    // Use private copies if the common address is unavailable on HarmonyOS.
++#ifdef __OHOS__
++    if (at != made_for) {
++        as.unmap_view(at);
++        return st::CONFLICTING_ADDRESSES;
++    }
++#endif
+     // Code first: it stays as it is in the file.
++    bool protected_all = true;
+     for (auto& sc : img.sections)
+-        if (runs_code(sc)) protect_section(at, img, sc, section_protection(sc.chars));
++        if (runs_code(sc)) protected_all &= protect_section(at, img, sc, section_protection(sc.chars));
+     if (at != made_for) {
+         u64 b = at, n = img.size_of_headers;
+         u32 old;
+@@ -512,7 +530,11 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
+         as.protect(b, n, PAGE_READONLY, old);
+     }
+     for (auto& sc : img.sections)
+-        if (!runs_code(sc)) protect_section(at, img, sc, section_protection(sc.chars));
++        if (!runs_code(sc)) protected_all &= protect_section(at, img, sc, section_protection(sc.chars));
++    if (!protected_all) {
++        as.unmap_view(at);
++        return st::INVALID_PAGE_PROTECTION;
++    }
+     if (g_ec) ec_mark_image(at);
+     base = at;
+     return st::SUCCESS;
+@@ -556,6 +578,10 @@ void tidy_shared_images() {
  }  // namespace
  
  void images_init(const std::string& root, bool tidy) {
 +#ifdef __OHOS__
-+    // Guest code needs per-process pages when translating NT service stubs.
-+    return;
++    const char* enabled = std::getenv("POCKETNT_SHARED_IMAGES");
++    if (!enabled || *enabled != '1') return;
 +#endif
      if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
      g_images = root + (old_cpu() ? ".images-old-cpu" : ".images");
      if (mkdir(g_images.c_str(), 0700) != 0 && errno != EEXIST) return g_images.clear();
+@@ -570,7 +596,7 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base) {
+     if (int fd = shared_image(*sec, o); fd >= 0) {
+         NTSTATUS s = map_shared_image(sec, fd, o.base, base);
+         ::close(fd);
+-        return s;
++        if (nt_success(s)) return s;
+     }
+     auto& as = AddressSpace::get();
+     u64 at = base ? base : img.image_base;
 diff --git a/kernel/src/main.cpp b/kernel/src/main.cpp
 index c5d079e..7ba9473 100644
 --- a/kernel/src/main.cpp
@@ -48,6 +363,26 @@ index c5d079e..7ba9473 100644
      signal(SIGPIPE, SIG_IGN);  // a write to a closed pipe fails with EPIPE (STATUS_PIPE_BROKEN)
      std::string root;
      int i = 1;
+diff --git a/kernel/src/nt.hpp b/kernel/src/nt.hpp
+index 558e3fb..2fb35e9 100644
+--- a/kernel/src/nt.hpp
++++ b/kernel/src/nt.hpp
+@@ -72,6 +72,7 @@ constexpr NTSTATUS OBJECT_NAME_NOT_FOUND = 0xC0000034;
+ constexpr NTSTATUS OBJECT_NAME_COLLISION = 0xC0000035;
+ constexpr NTSTATUS OBJECT_PATH_NOT_FOUND = 0xC000003A;
+ constexpr NTSTATUS OBJECT_PATH_SYNTAX_BAD = 0xC000003B;
++constexpr NTSTATUS SECTION_TOO_BIG = 0xC0000040;
+ constexpr NTSTATUS SHARING_VIOLATION = 0xC0000043;
+ constexpr NTSTATUS INVALID_PAGE_PROTECTION = 0xC0000045;
+ constexpr NTSTATUS MUTANT_NOT_OWNED = 0xC0000046;
+@@ -100,6 +101,7 @@ constexpr NTSTATUS CANNOT_DELETE = 0xC0000121;
+ constexpr NTSTATUS DLL_NOT_FOUND = 0xC0000135;
+ constexpr NTSTATUS ENTRYPOINT_NOT_FOUND = 0xC0000139;
+ constexpr NTSTATUS INVALID_ADDRESS = 0xC0000141;
++constexpr NTSTATUS MAPPED_FILE_SIZE_ZERO = 0xC0000156;
+ constexpr NTSTATUS PIPE_BROKEN = 0xC000014B;
+ constexpr NTSTATUS NOT_FOUND = 0xC0000225;
+ constexpr NTSTATUS PORT_NOT_SET = 0xC0000353;
 diff --git a/kernel/src/nt/dns.cpp b/kernel/src/nt/dns.cpp
 index f19c622..50eb9bc 100644
 --- a/kernel/src/nt/dns.cpp
@@ -60,6 +395,52 @@ index f19c622..50eb9bc 100644
  #include <arpa/inet.h>
  #include <netdb.h>
  #include <netinet/in.h>
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+index fa664ee..230750e 100644
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -13,6 +13,7 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <limits>
+ 
+ #include "../debug.hpp"
+ #include "../boot.hpp"
+@@ -1283,11 +1284,18 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
+             auto f = file_of(file_handle, s);
+             if (!f) return s;
+             struct stat sb;
+-            fstat(f->fd, &sb);
++            if (fstat(f->fd, &sb) != 0) return errno_status(errno);
+             if (!size) size = sb.st_size;
+-            if (!size) return 0xC0000156;  // STATUS_MAPPED_FILE_SIZE_ZERO
+-            if (size > static_cast<u64>(sb.st_size) && wants_write(f->access)) ftruncate(f->fd, size);
+-            sec->use_file(reopen_file(f->fd));
++            if (!size) return st::MAPPED_FILE_SIZE_ZERO;
++            if (size > static_cast<u64>(std::numeric_limits<off_t>::max())) return st::SECTION_TOO_BIG;
++            if (size > static_cast<u64>(sb.st_size)) {
++                if (!(prot & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) || !wants_write(f->access))
++                    return st::SECTION_TOO_BIG;
++                if (ftruncate(f->fd, static_cast<off_t>(size)) != 0) return errno_status(errno);
++            }
++            int fd = reopen_file(f->fd);
++            if (fd < 0) return errno_status(errno);
++            sec->use_file(fd);
+             sec->host_path = f->host_path;
+             sec->nt_path = f->nt_path;
+         } else {
+@@ -1397,6 +1405,10 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
+     *gp<u64>(base_ptr) = base;
+     if (size_ptr) *gp<u64>(size_ptr) = align_up(size, kPage);
+     if (offset_ptr) *gp<u64>(offset_ptr) = aligned_off;
++    PN_TRACE("    mapped section %llx + %llx, backing offset %llx, section size %llx, %s",
++             static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
++             static_cast<unsigned long long>(sec->fd_base + aligned_off), static_cast<unsigned long long>(sec->size),
++             sec->host_path.c_str());
+     (void)c;
+     return st::SUCCESS;
+ }
 diff --git a/kernel/src/nt/icmp.cpp b/kernel/src/nt/icmp.cpp
 index 55db2a6..0d73b12 100644
 --- a/kernel/src/nt/icmp.cpp
@@ -834,6 +1215,24 @@ index 0c30fd4..33fc506 100644
  
      // The write end stays open in every process of the session; the host reads end of file
      // when the last is gone.
+diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
+index 6f0bdd9..6ddfe84 100644
+--- a/kernel/src/win32k/window.cpp
++++ b/kernel/src/win32k/window.cpp
+@@ -514,6 +514,13 @@ NTSYS(NtUserCreateWindowEx) {
+     register_system_classes(c);
+     // The versioned name, from the activation context, is the one that counts.
+     WndClass* k = find_class(vname.atom || !vname.text.empty() ? vname : cname, hinst);
++#ifdef __OHOS__
++    // Use the system edit control when a redirected comctl32 Edit class has not registered yet.
++    if (!k && upcase(cname.text) == u"EDIT" && upcase(vname.text).ends_with(u"!EDIT")) {
++        WndClass* fallback = find_class(cname, hinst);
++        if (fallback && fallback->system) k = fallback;
++    }
++#endif
+     if (!k) {
+         PN_INFO("[win32k] CreateWindowEx: no class '%s' '%s' (atom %x)", narrow(cname.text).c_str(),
+                 narrow(vname.text).c_str(), cname.atom);
 diff --git a/setup/main.cpp b/setup/main.cpp
 index 6d71356..2d9d82f 100644
 --- a/setup/main.cpp

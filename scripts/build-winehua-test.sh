@@ -25,7 +25,7 @@ mkdir -p "$stage/entry/libs/arm64-v8a"
 cp -R entry/src "$stage/entry/"
 cp entry/{build-profile.json5,hvigorfile.ts,oh-package.json5,oh-package-lock.json5} "$stage/entry/"
 mkdir -p "$stage/entry/src/main/resources/rawfile"
-cp out/native/{libhondows,libhondows_child}.so "$stage/entry/libs/arm64-v8a/"
+cp out/native/{libhondows,libhondows_child,libhondows_renderer}.so "$stage/entry/libs/arm64-v8a/"
 cp out/guest/pntshell.exe "$stage/entry/src/main/resources/rawfile/"
 
 python3 - "$stage" "$signing_profile" "$version_code" <<'PY'

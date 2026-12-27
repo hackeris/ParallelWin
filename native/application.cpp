@@ -2,6 +2,9 @@
 #include "windows_root.hpp"
 
 #include <AbilityKit/native_child_process.h>
+#include <IPCKit/ipc_cparcel.h>
+#include <IPCKit/ipc_cremote_object.h>
+#include <fcntl.h>
 #include <napi/native_api.h>
 #include <signal.h>
 #include <unistd.h>
@@ -10,10 +13,13 @@
 #include <atomic>
 #include <chrono>
 #include <string>
+#include <thread>
 
 namespace {
 std::atomic<int32_t> session_pid{0};
 std::atomic<int32_t> install_pid{0};
+std::atomic_bool probe_running{false};
+std::atomic<int> probe_output{-1};
 
 void child_exited(int32_t pid, int32_t)
 {
@@ -80,24 +86,29 @@ napi_value install(napi_env env, napi_callback_info info)
     auto edition = text_value(env, argv[2]);
     if (home.empty() || edition.find_first_not_of("0123456789") != std::string::npos)
         return string_value(env, "请输入 Windows 镜像中的 ARM64 版本索引");
-    if (running(install_pid) || running(session_pid)) return string_value(env, "已有任务正在运行");
+    if (running(install_pid) || running(session_pid) || probe_running) return string_value(env, "已有任务正在运行");
     if (edition.empty()) edition = "auto";
     return string_value(env, start_child("libhondows_child.so:HondowsInstall", home + '\n' + edition, fd, install_pid));
 }
 
 napi_value start(napi_env env, napi_callback_info info)
 {
-    size_t argc = 2;
-    napi_value argv[2]{};
+    size_t argc = 5;
+    napi_value argv[5]{};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     const auto home = argc > 0 ? text_value(env, argv[0]) : "";
     const auto zone = argc > 1 ? text_value(env, argv[1]) : "";
+    const auto download = argc > 2 ? text_value(env, argv[2]) : "";
+    const auto shared = argc > 3 ? text_value(env, argv[3]) : "";
+    bool lite = false;
+    if (argc > 4) napi_get_value_bool(env, argv[4], &lite);
     if (home.empty()) return string_value(env, "应用目录不可用");
     if (running(session_pid)) return string_value(env, "");
-    if (running(install_pid)) return string_value(env, "正在导入 Windows");
+    if (running(install_pid) || probe_running) return string_value(env, "已有任务正在运行");
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto socket = "hondows." + std::to_string(getpid()) + "." + std::to_string(tick);
-    const auto error = start_child("libhondows_child.so:HondowsSession", home + '\n' + socket + '\n' + zone,
+    const auto error = start_child("libhondows_child.so:HondowsSession",
+                                   home + '\n' + socket + '\n' + zone + '\n' + download + '\n' + shared + '\n' + (lite ? '1' : '0'),
                                    -1, session_pid);
     if (error.empty()) display::begin(socket);
     return string_value(env, error);
@@ -116,6 +127,7 @@ napi_value poll(napi_env env, napi_callback_info)
     int state = 0;
     if (running(install_pid)) state = 3;
     else if (running(session_pid)) state = display::poll_frame();
+    else if (probe_running) state = 4;
     else display::end();
     napi_value result = nullptr;
     napi_create_int32(env, state, &result);
@@ -142,11 +154,63 @@ napi_value root(napi_env env, napi_callback_info info)
     return string_value(env, home.empty() ? "" : windows_root(home));
 }
 
+void finish_probe(int result, OHIPCRemoteProxy* remote)
+{
+    const int fd = probe_output.exchange(-1);
+    if (remote && result == NCP_NO_ERROR) {
+        auto* request = OH_IPCParcel_Create();
+        auto* reply = OH_IPCParcel_Create();
+        if (!request || !reply || OH_IPCParcel_WriteFileDescriptor(request, fd) != 0) {
+            result = -1;
+        } else {
+            result = OH_IPCRemoteProxy_SendRequest(remote, 1, request, reply, nullptr);
+        }
+        if (reply) OH_IPCParcel_Destroy(reply);
+        if (request) {
+            const OH_IPC_MessageOption option{OH_IPC_REQUEST_MODE_ASYNC, 0, nullptr};
+            OH_IPCRemoteProxy_SendRequest(remote, 2, request, nullptr, &option);
+            OH_IPCParcel_Destroy(request);
+        }
+    }
+    if (remote) OH_IPCRemoteProxy_Destroy(remote);
+    if (result != 0) dprintf(fd, "Vulkan probe IPC: %d\n", result);
+    close(fd);
+    probe_running = false;
+}
+
+void graphics_started(int result, OHIPCRemoteProxy* remote)
+{
+    std::thread(finish_probe, result, remote).detach();
+}
+
+napi_value probe_graphics(napi_env env, napi_callback_info info)
+{
+    const auto home = single_text(env, info);
+    if (home.empty()) return string_value(env, "应用目录不可用");
+    if (running(session_pid) || running(install_pid) || probe_running.exchange(true))
+        return string_value(env, "已有任务正在运行");
+    const int fd = open((home + "/graphics.log").c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        probe_running = false;
+        return string_value(env, "无法写入图形日志");
+    }
+    probe_output = fd;
+    const int result = OH_Ability_CreateNativeChildProcess("libhondows_child.so", graphics_started);
+    if (result == NCP_NO_ERROR) return string_value(env, "");
+    finish_probe(result, nullptr);
+    return string_value(env, "启动图形检测失败，错误码 " + std::to_string(result));
+}
+
 napi_value launch(napi_env env, napi_callback_info info)
 {
-    const auto program = single_text(env, info);
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    const auto program = argc ? text_value(env, args[0]) : "";
+    const auto argument = argc > 1 ? text_value(env, args[1]) : "";
     const bool sent = !program.empty() && program.front() != '-' &&
-        program.find('\t') == std::string::npos && display::send_line("r\t" + program);
+        program.find('\t') == std::string::npos && argument.find('\t') == std::string::npos &&
+        display::send_line("r\t" + program + (argument.empty() ? "" : '\t' + argument));
     napi_value result = nullptr;
     napi_get_boolean(env, sent, &result);
     return result;
@@ -158,10 +222,10 @@ napi_value pointer(napi_env env, napi_callback_info info)
     napi_value args[3]{};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t x = 0, y = 0;
-    bool down = false;
+    int32_t buttons = 0;
     if (argc == 3 && napi_get_value_int32(env, args[0], &x) == napi_ok &&
-        napi_get_value_int32(env, args[1], &y) == napi_ok && napi_get_value_bool(env, args[2], &down) == napi_ok)
-        display::pointer(std::clamp(x, 0, 10000), std::clamp(y, 0, 10000), down);
+        napi_get_value_int32(env, args[1], &y) == napi_ok && napi_get_value_int32(env, args[2], &buttons) == napi_ok)
+        display::pointer(std::clamp(x, 0, 10000), std::clamp(y, 0, 10000), buttons & 7);
     return nullptr;
 }
 
@@ -174,13 +238,32 @@ napi_value type_text(napi_env env, napi_callback_info info)
 
 napi_value key(napi_env env, napi_callback_info info)
 {
-    size_t argc = 1;
-    napi_value arg = nullptr;
-    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t vk = 0;
-    if (argc && napi_get_value_int32(env, arg, &vk) == napi_ok && vk > 0 && vk <= 255) {
+    if (argc && napi_get_value_int32(env, args[0], &vk) == napi_ok && vk > 0 && vk <= 255) {
         const auto prefix = "k " + std::to_string(vk);
-        if (display::send_line(prefix + " 1")) display::send_line(prefix + " 0");
+        bool down = false;
+        if (argc == 2 && napi_get_value_bool(env, args[1], &down) == napi_ok) {
+            display::send_line(prefix + (down ? " 1" : " 0"));
+        } else if (display::send_line(prefix + " 1")) {
+            display::send_line(prefix + " 0");
+        }
+    }
+    return nullptr;
+}
+
+napi_value wheel(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t vertical = 0, horizontal = 0;
+    if (argc == 2 && napi_get_value_int32(env, args[0], &vertical) == napi_ok &&
+        napi_get_value_int32(env, args[1], &horizontal) == napi_ok) {
+        if (vertical) display::send_line("w " + std::to_string(std::clamp(vertical, -1200, 1200)));
+        if (horizontal) display::send_line("h " + std::to_string(std::clamp(horizontal, -1200, 1200)));
     }
     return nullptr;
 }
@@ -190,6 +273,7 @@ napi_value setup_exports(napi_env env, napi_value exports)
     const napi_property_descriptor methods[] = {
         {"install", nullptr, install, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"root", nullptr, root, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probeGraphics", nullptr, probe_graphics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"start", nullptr, start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, poll, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -198,6 +282,7 @@ napi_value setup_exports(napi_env env, napi_value exports)
         {"pointer", nullptr, pointer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"text", nullptr, type_text, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"key", nullptr, key, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"wheel", nullptr, wheel, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);
     return exports;

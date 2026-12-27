@@ -1,10 +1,12 @@
 export const install: (fd: number, home: string, edition: string) => string;
 export const root: (home: string) => string;
-export const start: (home: string, timezone: string) => string;
+export const probeGraphics: (home: string) => string;
+export const start: (home: string, timezone: string, downloads: string, shared: string, lite: boolean) => string;
 export const stop: () => void;
 export const poll: () => number;
 export const setSurface: (id: string) => void;
-export const launch: (program: string) => boolean;
-export const pointer: (x: number, y: number, pressed: boolean) => void;
+export const launch: (program: string, argument?: string) => boolean;
+export const pointer: (x: number, y: number, buttons: number) => void;
 export const text: (value: string) => void;
-export const key: (value: number) => void;
+export const key: (value: number, down?: boolean) => void;
+export const wheel: (vertical: number, horizontal: number) => void;

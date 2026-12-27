@@ -3,6 +3,7 @@
 #include <AbilityKit/native_child_process.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -38,6 +39,23 @@ std::vector<char*> arguments(std::vector<std::string>& strings)
     args.push_back(nullptr);
     return args;
 }
+
+bool directory(const std::string& path)
+{
+    struct stat st{};
+    return !path.empty() && path[0] == '/' && path.find('=') == std::string::npos &&
+           lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && access(path.c_str(), R_OK | X_OK) == 0;
+}
+
+bool trace_enabled(const std::string& home)
+{
+    const int fd = open((home + "/trace.verbose").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char value = 0;
+    const auto bytes = read(fd, &value, sizeof(value));
+    close(fd);
+    return bytes == 1 && value == '1';
+}
 }
 
 extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChildProcess_Args args)
@@ -47,17 +65,23 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
     const auto home = field(params, at);
     const auto socket = field(params, at);
     const auto zone = field(params, at);
+    const auto download = field(params, at);
+    const auto shared = field(params, at);
+    const bool lite = field(params, at) == "1";
     if (home.empty() || socket.empty()) _exit(2);
 
     const std::string log = home + "/session.log";
     redirect(log);
     setenv("POCKETNT_GPU", "0", 1);
-    setenv("POCKETNT_SHARED_IMAGES", "0", 1);
+    setenv("POCKETNT_SHARED_IMAGES", lite ? "1" : "0", 1);
     setenv("POCKETNT_LOG_LIMIT", "2000000", 1);
     if (!zone.empty()) setenv("TZ", zone.c_str(), 1);
-    const bool trace = access((home + "/trace").c_str(), F_OK) == 0;
+    const bool trace = trace_enabled(home);
     std::vector<std::string> command = {"pocketnt", "--root", windows_root(home), "--log", log,
                                         trace ? "-vv" : "-v", "--session", socket};
+    command.insert(command.end(), {"--drive", "D=" + (directory(download) ? download : home + "/exchange") + "=Hondows"});
+    if (directory(shared)) command.insert(command.end(), {"--drive", "E=" + shared + "=Shared"});
+    else if (!shared.empty()) dprintf(STDERR_FILENO, "无法访问 E: 共享目录。\n");
     auto argv = arguments(command);
     _exit(pocketnt_main(static_cast<int>(command.size()), argv.data(), false));
 }

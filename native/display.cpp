@@ -245,9 +245,9 @@ bool send_line(const std::string& line)
     return false;
 }
 
-void pointer(int x, int y, bool pressed)
+void pointer(int x, int y, int buttons)
 {
     send_line("m " + std::to_string(x * (kWidth - 1) / 10000) + " " +
-              std::to_string(y * (kHeight - 1) / 10000) + (pressed ? " 1" : " 0"));
+              std::to_string(y * (kHeight - 1) / 10000) + " " + std::to_string(buttons));
 }
 }

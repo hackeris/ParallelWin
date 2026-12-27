@@ -11,7 +11,7 @@ scripts/build-native.sh
 scripts/build-shell.sh
 mkdir -p entry/libs/arm64-v8a entry/src/main/resources/rawfile out/hap
 cp out/guest/pntshell.exe entry/src/main/resources/rawfile/
-cp out/native/{libhondows,libhondows_child}.so entry/libs/arm64-v8a/
+cp out/native/{libhondows,libhondows_child,libhondows_renderer}.so entry/libs/arm64-v8a/
 ohpm install --all
 hvigorw assembleHap --mode module -p product=default -p buildMode="$mode" --no-daemon
 hap="out/hap/Hondows-$mode-unsigned.hap"

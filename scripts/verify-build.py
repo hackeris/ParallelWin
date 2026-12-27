@@ -17,7 +17,7 @@ def verify_arm64(data, kind, name):
 
 
 with zipfile.ZipFile(sys.argv[1]) as hap:
-    for library in ("libhondows.so", "libhondows_child.so"):
+    for library in ("libhondows.so", "libhondows_child.so", "libhondows_renderer.so"):
         path = f"libs/arm64-v8a/{library}"
         verify_arm64(hap.read(path), 3, path)
     if not any(path.endswith("modules.abc") for path in hap.namelist()):
@@ -40,7 +40,7 @@ exports = subprocess.check_output(
     [readelf, "--dyn-syms", "--wide", project / "out/native/libhondows_child.so"],
     text=True,
 )
-for symbol in ("HondowsSession", "HondowsInstall"):
+for symbol in ("HondowsSession", "HondowsInstall", "NativeChildProcess_OnConnect", "NativeChildProcess_MainProc"):
     if not any(line.endswith(" " + symbol) and "GLOBAL" in line and "UND" not in line for line in exports.splitlines()):
         raise SystemExit(f"missing native child process entry point: {symbol}")
 print("HAP, ARM64 NCP exports and standalone ELF verified")
