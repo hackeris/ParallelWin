@@ -13,6 +13,7 @@ const DESKTOP_FOCUS: string = 'windows-desktop';
 const GRAPHICS_SETTINGS: string = '/gpu.experimental';
 const TOUCH_LONG_PRESS_NS: number = 520_000_000;
 const TOUCH_DRAG_VP: number = 6;
+const TOUCH_SCROLL_STEP_VP: number = 30;
 const TOOL_SIZE: number = 36;
 const TOOL_MARGIN: number = 8;
 const TOOL_BACKGROUND: string = '#CC20242B';
@@ -22,6 +23,13 @@ const TOOL_SELECTED: string = '#A9CAFF';
 
 enum DesktopPanel {
   Closed, Menu, Keyboard, Programs, Files
+}
+
+interface TouchScroll {
+  peer: number;
+  x: number;
+  y: number;
+  ended: boolean;
 }
 
 class DesktopSurface extends XComponentController {
@@ -90,6 +98,7 @@ struct Index {
   private touchOriginY: number = 0;
   private touchDownTime: number = 0;
   private touchLeftHeld: boolean = false;
+  private touchScroll: TouchScroll | undefined = undefined;
   private heldKeys: Set<number> = new Set<number>();
   private clipboardShortcutHeld: boolean = false;
   private windowChange: Promise<void> = Promise.resolve();
@@ -604,6 +613,7 @@ struct Index {
     this.buttons = 0;
     this.finger = -1;
     this.touchLeftHeld = false;
+    this.touchScroll = undefined;
     this.scrollX = 0;
     this.scrollY = 0;
   }
@@ -614,6 +624,62 @@ struct Index {
     nt.pointer(this.cursorX, this.cursorY, this.buttons);
   }
 
+  private sendScroll(verticalDelta: number, horizontalDelta: number): void {
+    this.scrollY += verticalDelta;
+    this.scrollX += horizontalDelta;
+    const vertical = Math.trunc(this.scrollY);
+    const horizontal = Math.trunc(this.scrollX);
+    this.scrollY -= vertical;
+    this.scrollX -= horizontal;
+    if (vertical || horizontal) {
+      nt.wheel(120 * vertical, 120 * horizontal);
+    }
+  }
+
+  private beginTouchScroll(first: TouchObject, contacts: TouchObject[]): void {
+    const second = contacts.find((touch: TouchObject) => touch.id !== first.id);
+    if (second === undefined) {
+      return;
+    }
+    const x = (first.x + second.x) / 2;
+    const y = (first.y + second.y) / 2;
+    this.touchScroll = { peer: second.id, x: x, y: y, ended: false };
+    this.scrollX = 0;
+    this.scrollY = 0;
+    this.sendPointer(x, y);
+  }
+
+  private updateTouchScroll(event: TouchEvent, scroll: TouchScroll): void {
+    if (event.type === TouchType.Up) {
+      if (event.changedTouches.some((touch: TouchObject) => touch.id === this.finger || touch.id === scroll.peer)) {
+        scroll.ended = true;
+      }
+      if (!event.touches.some((touch: TouchObject) =>
+        !event.changedTouches.some((lifted: TouchObject) => lifted.id === touch.id))) {
+        this.finger = -1;
+        this.touchScroll = undefined;
+        this.scrollX = 0;
+        this.scrollY = 0;
+      }
+      return;
+    }
+    if (event.type !== TouchType.Move || scroll.ended) {
+      return;
+    }
+    const first = event.touches.find((touch: TouchObject) => touch.id === this.finger);
+    const second = event.touches.find((touch: TouchObject) => touch.id === scroll.peer);
+    if (first === undefined || second === undefined) {
+      scroll.ended = true;
+      return;
+    }
+    const x = (first.x + second.x) / 2;
+    const y = (first.y + second.y) / 2;
+    // Keep the pointer at the start so the gesture keeps scrolling the same window.
+    this.sendScroll((y - scroll.y) / TOUCH_SCROLL_STEP_VP, (scroll.x - x) / TOUCH_SCROLL_STEP_VP);
+    scroll.x = x;
+    scroll.y = y;
+  }
+
   private handleTouch(event: TouchEvent): void {
     if (this.mode !== 2 || event.source === SourceType.Mouse) {
       return;
@@ -622,9 +688,25 @@ struct Index {
       this.releaseInput();
       return;
     }
+    const scroll = this.touchScroll;
+    if (scroll !== undefined) {
+      if (event.type !== TouchType.Down ||
+        event.touches.some((touch: TouchObject) => touch.id === this.finger || touch.id === scroll.peer)) {
+        this.updateTouchScroll(event, scroll);
+        return;
+      }
+      this.releaseInput();
+    }
     if (event.type === TouchType.Down) {
       const point = event.changedTouches[0];
-      if (!point || event.touches.some((touch: TouchObject) => touch.id === this.finger)) {
+      if (!point) {
+        return;
+      }
+      const first = event.touches.find((touch: TouchObject) => touch.id === this.finger);
+      if (first !== undefined) {
+        if (!this.touchLeftHeld && event.sourceTool !== SourceTool.Pen) {
+          this.beginTouchScroll(first, event.touches);
+        }
         return;
       }
       if (this.finger !== -1) {
@@ -643,6 +725,8 @@ struct Index {
         this.touchLeftHeld = true;
         this.buttons = 1;
         this.sendPointer(point.x, point.y);
+      } else {
+        this.beginTouchScroll(point, event.touches);
       }
       return;
     }
@@ -701,13 +785,7 @@ struct Index {
     }
     this.sendPointer(event.x, event.y);
     const step = Math.max(1, event.scrollStep ?? 1);
-    this.scrollY -= event.getVerticalAxisValue() / step;
-    this.scrollX += event.getHorizontalAxisValue() / step;
-    const vertical = Math.trunc(this.scrollY);
-    const horizontal = Math.trunc(this.scrollX);
-    this.scrollY -= vertical;
-    this.scrollX -= horizontal;
-    nt.wheel(120 * vertical, 120 * horizontal);
+    this.sendScroll(-event.getVerticalAxisValue() / step, event.getHorizontalAxisValue() / step);
   }
 
   private handleKey(event: KeyEvent): boolean {
