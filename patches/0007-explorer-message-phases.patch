@@ -1,0 +1,180 @@
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -407,6 +407,7 @@
+     u64 dispatched;
+     u64 resuming;
+     u64 restored;
++    ExplorerMessage message;
+ };
+ 
+ namespace {
+@@ -420,7 +421,7 @@
+     ExplorerEvent events[kTraceCapacity];
+ };
+ 
+-static_assert(offsetof(ExplorerTrace, events) == 32 && sizeof(ExplorerEvent) == 104);
++static_assert(offsetof(ExplorerTrace, events) == 32 && sizeof(ExplorerEvent) == 136);
+ 
+ std::atomic<ExplorerTrace*> active_explorer_trace{nullptr};
+ 
+@@ -441,7 +442,7 @@
+     if (mapping == MAP_FAILED) return nullptr;
+ 
+     auto* trace = new (mapping) ExplorerTrace;
+-    std::memcpy(trace->magic, "PNTEXPL2", sizeof(trace->magic));
++    std::memcpy(trace->magic, "PNTEXPL3", sizeof(trace->magic));
+     trace->realtime = timestamp(CLOCK_REALTIME);
+     trace->monotonic = timestamp(CLOCK_MONOTONIC);
+     trace->claimed = 0;
+@@ -492,6 +493,10 @@
+         event->tid = static_cast<u32>(c.th->tid);
+         event->number = ssn;
+         if (name) std::strncpy(event->name, name, sizeof(event->name) - 1);
++        if (name && std::strcmp(name, "NtUserMessageCall") == 0) {
++            event->message = {c.arg32(1), c.arg32(5), 0, 0, 0};
++            c.explorer_message = &event->message;
++        }
+         __atomic_store_n(&event->began, timestamp(CLOCK_MONOTONIC), __ATOMIC_RELEASE);
+     }
+ 
+@@ -538,6 +543,9 @@
+     if (ssn & 0x1000) win32k::show_composition(true);
+     if (user) {
+         if (c.th && !c.th->win32) win32k::thread_attach(c);
++#ifdef __OHOS__
++        ExplorerMessageTimer lock_time(c, &ExplorerMessage::user_lock);
++#endif
+         win32k::user_lock_for(ssn);
+     }
+     if (s.fn) {
+diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
+--- a/kernel/src/syscall.hpp
++++ b/kernel/src/syscall.hpp
+@@ -28,6 +28,33 @@
+ struct ExplorerEvent;
+ #ifdef __OHOS__
+ u64 explorer_trace_time();
++
++// Timings belong to this invocation of NtUserMessageCall. A nested guest
++// syscall gets its own Call and cannot add its phases to the outer message.
++struct ExplorerMessage {
++    u32 id, operation;
++    u64 user_lock, receiver_wait, guest_callback;
++};
++
++class ExplorerMessageTimer {
++public:
++    ExplorerMessageTimer(Call& c, u64 ExplorerMessage::*phase)
++        : duration(c.explorer_message ? &(c.explorer_message->*phase) : nullptr),
++          began(duration ? explorer_trace_time() : 0) {}
++    ExplorerMessageTimer(const ExplorerMessageTimer&) = delete;
++    ~ExplorerMessageTimer() { stop(); }
++
++    void stop() {
++        if (!duration) return;
++        *duration += explorer_trace_time() - began;
++        duration = nullptr;
++    }
++
++private:
++    u64* duration;
++    u64 began;
++};
++
+ void trace_explorer_bridge(ExplorerEvent* event, u64 trapped, u64 dispatched, u64 resuming);
+ #endif
+ void dispatch_syscall(u32 ssn, Call& c, ExplorerEvent** sample = nullptr);
+diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
+--- a/kernel/src/thread.hpp
++++ b/kernel/src/thread.hpp
+@@ -97,11 +97,16 @@
+ std::shared_ptr<Process> process_ref();
+ extern thread_local Thread* t_self;
+ 
++struct ExplorerMessage;
++
+ // A Windows system call in progress.
+ struct Call {
+     ucontext_t* uc;
+     Thread* th;
+     bool replaced = false;  // handler loaded a new context; x0 must not be overwritten
++#ifdef __OHOS__
++    ExplorerMessage* explorer_message = nullptr;
++#endif
+ 
+     u64& x(int i) { return reinterpret_cast<u64*>(uc->uc_mcontext.regs)[i]; }
+     u64 sp() const { return uc->uc_mcontext.sp; }
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -589,6 +589,9 @@
+     th->callouts.push_back(&co);
+     u32 locked = win32k::user_unlock_all();  // user code runs without the user lock
+     ucontext_t* call = th->in_call.exchange(nullptr);  // it is in its program for as long
++#ifdef __OHOS__
++    ExplorerMessageTimer callback_time(c, &ExplorerMessage::guest_callback);
++#endif
+     if (sigsetjmp(co.back, 1) == 0) {
+         set_signal_stack(th->callout_stacks[depth]);
+         u64 regs[33] = {};
+@@ -600,7 +603,15 @@
+     }
+     ENTER_HOST();
+     th->in_call.store(call);
++#ifdef __OHOS__
++    callback_time.stop();
++    {
++        ExplorerMessageTimer lock_time(c, &ExplorerMessage::user_lock);
++        win32k::user_relock(locked);
++    }
++#else
+     win32k::user_relock(locked);
++#endif
+     th->callouts.pop_back();
+     if (out) *out = std::move(co.out);
+     return co.status;
+@@ -660,6 +671,9 @@
+     Thread::Callout co;
+     th->callouts.push_back(&co);
+     u32 locked = win32k::user_unlock_all();  // user code runs without the user lock
++#ifdef __OHOS__
++    ExplorerMessageTimer callback_time(c, &ExplorerMessage::guest_callback);
++#endif
+     if (sigsetjmp(co.back, 1) == 0) {
+         set_signal_stack(th->callout_stacks[depth]);
+         u64 regs[33] = {};
+@@ -687,7 +701,15 @@
+         pn_enter(regs);
+     }
+     ENTER_HOST();
++#ifdef __OHOS__
++    callback_time.stop();
++    {
++        ExplorerMessageTimer lock_time(c, &ExplorerMessage::user_lock);
++        win32k::user_relock(locked);
++    }
++#else
+     win32k::user_relock(locked);
++#endif
+     th->callouts.pop_back();
+     u64 r = 0;
+     if (co.out.size() >= 8) std::memcpy(&r, co.out.data(), 8);
+diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
+--- a/kernel/src/win32k/message.cpp
++++ b/kernel/src/win32k/message.cpp
+@@ -440,7 +440,14 @@
+         }
+         u32 seen = q.ev.seq.load();
+         u32 depth = user_unlock_all();
++#ifdef __OHOS__
++        ExplorerMessageTimer receiver_wait(c, &ExplorerMessage::receiver_wait);
++#endif
+         q.ev.wait(seen, std::min<u64>(end - t, 1000));
++#ifdef __OHOS__
++        receiver_wait.stop();
++        ExplorerMessageTimer lock_time(c, &ExplorerMessage::user_lock);
++#endif
+         user_relock(depth);
+     }
+     u64 r = s->result;

@@ -13,7 +13,17 @@ HEADER = struct.Struct("<8sQQII")
 EVENT_LAYOUTS = {
     b"PNTEXPL1": struct.Struct("<QQII48s"),
     b"PNTEXPL2": struct.Struct("<QQII48sQQQQ"),
+    b"PNTEXPL3": struct.Struct("<QQII48sQQQQIIQQQ"),
 }
+
+
+@dataclass
+class Message:
+    id: int
+    operation: int
+    user_lock: int
+    receiver_wait: int
+    guest_callback: int
 
 
 @dataclass
@@ -26,6 +36,7 @@ class Call:
     exclusive: int
     bridge_entry: int
     bridge_resume: int
+    message: Message | None
 
 
 def overlap(begin, end, start, finish):
@@ -49,7 +60,7 @@ def read_calls(path, start_ms, end_ms):
 
     threads = defaultdict(list)
     for index in range(claimed):
-        began, finished, tid, number, name, *bridge = event.unpack_from(data, HEADER.size + index * event.size)
+        began, finished, tid, number, name, *details = event.unpack_from(data, HEADER.size + index * event.size)
         if not began or began >= end or (finished and finished <= start):
             continue
         clipped_begin, clipped_end = max(start, began), min(end, finished or end)
@@ -57,13 +68,16 @@ def read_calls(path, start_ms, end_ms):
             continue
         label = name.split(b"\0", 1)[0].decode("ascii") or f"#{number:x}"
         entry = resume = 0
-        if bridge:
-            trapped, dispatched, resuming, restored = bridge
+        if details:
+            trapped, dispatched, resuming, restored = details[:4]
             if 0 < trapped <= dispatched <= began <= finished <= resuming <= restored:
                 entry = overlap(trapped, dispatched, start, end)
                 resume = overlap(resuming, restored, start, end)
+        message = None
+        if len(details) > 4 and label == "NtUserMessageCall" and start <= began <= finished <= end:
+            message = Message(*details[4:])
         threads[tid].append(Call(clipped_begin, clipped_end, number, label, began >= start,
-                                 clipped_end - clipped_begin, entry, resume))
+                                 clipped_end - clipped_begin, entry, resume, message))
     return threads
 
 
@@ -91,6 +105,38 @@ def summarize(calls):
 
 def started(calls):
     return sum(call.started_in_interval for call in calls)
+
+
+def print_message_phases(calls):
+    totals = defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0])
+    for call in calls:
+        message = call.message
+        if message is None:
+            continue
+        wall = call.end - call.begin
+        phases = message.user_lock + message.receiver_wait + message.guest_callback
+        if phases > wall:
+            raise ValueError("window message phases exceed its call duration")
+        row = totals[message.id, message.operation]
+        row[0] += 1
+        row[1] += wall
+        row[2] += message.user_lock
+        row[3] += message.receiver_wait
+        row[4] += message.guest_callback
+        row[5] += wall - phases
+        row[6] += wall - call.exclusive
+    if not totals:
+        return
+
+    print("\nWindow message phases (complete calls, inclusive milliseconds)")
+    print(f"{'Message':>8} {'Operation':>9} {'Calls':>7} {'Wall':>10} {'User lock':>10} "
+          f"{'Wait':>10} {'Callback':>10} {'Other':>10} {'Nested*':>10}")
+    for (message_id, operation), (count, *durations) in sorted(
+        totals.items(), key=lambda item: -item[1][1]
+    )[:15]:
+        times = " ".join(f"{duration / 1e6:10.3f}" for duration in durations)
+        print(f"{message_id:#8x} {operation:#9x} {count:7d} {times}")
+    print("* Nested NT and Win32k call time already included in the phase durations")
 
 
 def main():
@@ -132,6 +178,10 @@ def main():
     print(f"{'Service':<36} {'Calls':>8} {'Wall (ms)':>12} {'Exclusive (ms)':>15}")
     for name, (calls, wall, exclusive) in sorted(summaries[tid].items(), key=lambda item: -item[1][2])[:30]:
         print(f"{name:<36} {calls:8d} {wall / 1e6:12.3f} {exclusive / 1e6:15.3f}")
+    try:
+        print_message_phases(threads[tid])
+    except ValueError as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

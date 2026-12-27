@@ -164,6 +164,10 @@ Release 1000072 在查找客体可用地址时，对按地址排序的宿主映�
 
 Release 1000073 的一次同机采样窗口为 2.86 秒。Explorer 界面线程上，记录完整的 30402 次 Win32k 切换中，进入独立栈累计约 57 ms，第二次信号恢复累计约 232 ms，两段合计中位数为每次 7.66 µs。
 
+Release 1000078 起，分析脚本按消息编号和操作类型显示观察区间内完整的 `NtUserMessageCall`。`User lock` 统计取得窗口状态锁的耗时，`Wait` 统计等待接收线程回复期间的阻塞时间，`Callback` 统计进入 Windows 回调后到返回的时间。回调可继续调用 NT 和 Win32k，因此 `Nested` 已计入各阶段，父子消息行的耗时也可能重叠。
+
+同一台 SLG-W10 的两次「此电脑」采样中，`INTENTAPI_UPDATE` 各出现两次，合计分别耗时 342 ms 和 363 ms，几乎全部在 Windows 回调期间。两组都没有等待接收线程回复，窗口锁耗时不足 0.01 ms。同一窗口线程的 `NtUserScrollWindowEx` 两组累计约 34–37 ms。
+
 调试原生 ARM64 Win32k 直调时，在应用私有目录将 `trace.win32k-direct` 写为 `1`，并重开 Windows。直调只接入 `NtUserGetProp` 和 `NtUserGetAncestor` 的 ARM64 导出。汇编入口核对线程身份，切换到有保护页的宿主栈，并用宿主的 x18 调用 C++。用户锁忙、线程控制请求待处理或入口栈尚未注册时，查询走原有的断点分发。x64、详细延迟采样会话和默认配置沿用断点分发。 [Windows ARM64 ABI](https://learn.microsoft.com/cpp/build/arm64-windows-abi-conventions)
 
 ```bash
