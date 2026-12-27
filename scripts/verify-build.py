@@ -20,6 +20,14 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
     for library in ("libhondows.so", "libhondows_child.so", "libhondows_renderer.so"):
         path = f"libs/arm64-v8a/{library}"
         verify_arm64(hap.read(path), 3, path)
+    zink_libraries = ("libEGL_hondows.so", "libgallium-25.0.1.so", "libc++_shared.so")
+    if os.environ.get("HONDOWS_ZINK_LIBS") or f"libs/arm64-v8a/{zink_libraries[0]}" in hap.namelist():
+        for library in zink_libraries:
+            path = f"libs/arm64-v8a/{library}"
+            verify_arm64(hap.read(path), 3, path)
+        for notice in ("Mesa.rst", "libdrm.txt", "LLVM.txt"):
+            if not hap.read(f"resources/rawfile/zink-licenses/{notice}"):
+                raise SystemExit(f"HAP is missing the Zink dependency notice: {notice}")
     if not any(path.endswith("modules.abc") for path in hap.namelist()):
         raise SystemExit("HAP is missing compiled ArkTS code")
     guest_components = {

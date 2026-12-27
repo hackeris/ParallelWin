@@ -29,7 +29,7 @@ target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base
 add_executable(pntsetup setup_cli.cpp $<TARGET_OBJECTS:nt_setup>)
 target_link_options(pntsetup PRIVATE -static)
 
-add_library(hondows_child SHARED child_entry.cpp graphics_probe.cpp windows_root.cpp $<TARGET_OBJECTS:nt_kernel> $<TARGET_OBJECTS:nt_setup>)
+add_library(hondows_child SHARED child_entry.cpp graphics_probe.cpp opengl_probe.cpp windows_root.cpp $<TARGET_OBJECTS:nt_kernel> $<TARGET_OBJECTS:nt_setup>)
 target_include_directories(hondows_child PRIVATE "${POCKETNT_SOURCE}/kernel/src")
 target_link_options(hondows_child PRIVATE -Wl,--exclude-libs,ALL)
 target_link_libraries(hondows_child PRIVATE ipc_capi)

@@ -95,6 +95,19 @@ zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Proc
 
 复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。在「导入应用」中同时选择 `Hondows-Graphics.exe` 和解压得到的 `opengl32.dll`，以 `opengl-modern` 为参数运行。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
 
+### 宿主 OpenGL 加速验证
+
+SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建可将 Mesa Zink 加入鸿蒙原生图形子进程，通过 Maleoon 920 的 Vulkan 驱动运行桌面 OpenGL。「图形」面板的「检测图形」请求桌面上下文、编译着色器并绘制三角形，然后分别校验三角形内外的像素。检测报告的是 EGL 实际返回的版本。Windows 应用的 WGL 接入待完成。 [华为 OpenGL 接口](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/opengl/) [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html)
+
+额外使用 Meson、pkg-config、Bison、Flex、glslangValidator 和 Python Mako 构建 Zink 验证包。
+
+```bash
+scripts/build-zink.sh
+HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000028
+```
+
+构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。签名 Release 1000028 在 Maleoon 920 上创建了 OpenGL 3.2 核心上下文，并通过 GLSL 1.50 绘制和像素读回。真机未能创建 3.3 核心上下文。常规构建可以独立生成。
+
 ### 实验图形通道
 
 从固定版本的 PocketNT 源码构建图形通道测试。

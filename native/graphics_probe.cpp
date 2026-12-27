@@ -1,4 +1,5 @@
 #include "graphics_launcher.hpp"
+#include "opengl_probe.hpp"
 
 #include <IPCKit/ipc_cparcel.h>
 #include <IPCKit/ipc_cremote_object.h>
@@ -166,6 +167,7 @@ int handle_probe(uint32_t code, const OHIPCParcel* input, OHIPCParcel* output, v
         return 1909003;
     }
     if (probe_vulkan(log)) probe_renderer(log);
+    probe_desktop_gl(log);
     std::fclose(log);
     return 0;
 }
