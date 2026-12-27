@@ -793,7 +793,7 @@ index f19c622..50eb9bc 100644
  #include <netdb.h>
  #include <netinet/in.h>
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index fa664ee..c69299b 100644
+index fa664ee..575102a 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
 @@ -13,6 +13,7 @@
@@ -804,7 +804,104 @@ index fa664ee..c69299b 100644
  
  #include "../debug.hpp"
  #include "../boot.hpp"
-@@ -1283,11 +1284,18 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
+@@ -23,6 +24,7 @@
+ #include "../ke.hpp"
+ #include "../log.hpp"
+ #include "../oldlinux.hpp"
++#include "../spawn.hpp"
+ #include "../syscall.hpp"
+ #include "../vm.hpp"
+ #include "../win32k/session.hpp"
+@@ -1245,6 +1247,48 @@ NTSYS(NtSetEaFile) { return 0xC00000BB; }
+ 
+ // ---- sections -----------------------------------------------------------------------------
+ 
++#ifdef __OHOS__
++static std::shared_ptr<Section> app_opengl_section(const File& file, u32 attrs) {
++    constexpr u32 no_execute_image = SEC_IMAGE | 0x10000000u;
++    const char* drivers = std::getenv("HONDOWS_OPENGL_DIR");
++    if (!drivers || (attrs & no_execute_image) == no_execute_image ||
++        !upcase(file.nt_path).ends_with(u"\\OPENGL32.DLL") || !gpu_available() ||
++        upcase(host_to_dos(file.host_path)) != u"C:\\WINDOWS\\SYSTEM32\\OPENGL32.DLL") return {};
++
++    const auto& executable = process().image_path;
++    const auto slash = executable.rfind(u'\\');
++    if (slash == std::u16string::npos) return {};
++    ResolvedPath image;
++    if (!nt_success(resolve_nt_path(executable, image)) || !image.exists ||
++        !image.host.starts_with(fs_root() + '/')) return {};
++    const auto last = image.host.rfind('/');
++    const auto basename = image.host.substr(last + 1);
++    const auto marker = image.host.substr(0, last + 1) + ".hondows-opengl";
++    const int preference = ::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++    if (preference < 0) return {};
++    std::string selected(basename.size() + 1, '\0');
++    const auto length = ::read(preference, selected.data(), selected.size());
++    ::close(preference);
++    if (length != static_cast<ssize_t>(basename.size()) || selected.compare(0, basename.size(), basename)) return {};
++
++    ResolvedPath local;
++    if (nt_success(resolve_nt_path(executable.substr(0, slash + 1) + u"opengl32.dll", local)) && local.exists)
++        return {};
++
++    const auto driver = std::string(drivers) + (g_ec ? "/opengl-x64.dll" : "/opengl-arm64.dll");
++    const int fd = ::open(driver.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    if (fd < 0) return {};
++    auto sec = std::make_shared<Section>();
++    sec->image = true;
++    sec->use_file(fd);
++    if (!nt_success(read_image_info(fd, sec->img)) || !sec->img.runs()) return {};
++    sec->host_path = driver;
++    sec->nt_path = file.nt_path;
++    PN_INFO("[opengl] %s uses the bundled %s driver", basename.c_str(), g_ec ? "x64" : "ARM64");
++    return sec;
++}
++#endif
++
+ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u64 size_ptr, u32 prot,
+                                u32 alloc_attrs, u64 file_handle) {
+     std::shared_ptr<Section> sec;
+@@ -1252,22 +1296,27 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
+         NTSTATUS s;
+         auto f = file_of(file_handle, s);
+         if (!f) return s;
+-        sec = std::make_shared<Section>();
+-        sec->image = true;
+-        sec->use_file(reopen_file(f->fd));
+-        sec->host_path = f->host_path;
+-        sec->nt_path = f->nt_path;
+-        sec->attrs = alloc_attrs;
+-        sec->prot = prot;
+         // Windows' H.264 decoder is code that Windows' licensing unlocks, which there is not here. It is as in the editions of
+         // Windows without media: not there. Programs then take a decoder of their own, or say what they miss.
+         if (upcase(f->nt_path).ends_with(u"\\SYSTEM32\\MSMPEG2VDEC.DLL")) return st::DLL_NOT_FOUND;
+-        s = read_image_info(sec->fd, sec->img);
+-        if (!nt_success(s)) return st::INVALID_IMAGE_FORMAT;
+-        if (!sec->img.runs()) {
+-            PN_INFO("[section] %s is not ARM64 (machine 0x%x)", narrow(f->nt_path).c_str(), sec->img.machine);
+-            return st::INVALID_IMAGE_FORMAT;
++#ifdef __OHOS__
++        sec = app_opengl_section(*f, alloc_attrs);
++#endif
++        if (!sec) {
++            sec = std::make_shared<Section>();
++            sec->image = true;
++            sec->use_file(reopen_file(f->fd));
++            sec->host_path = f->host_path;
++            sec->nt_path = f->nt_path;
++            s = read_image_info(sec->fd, sec->img);
++            if (!nt_success(s)) return st::INVALID_IMAGE_FORMAT;
++            if (!sec->img.runs()) {
++                PN_INFO("[section] %s is not ARM64 (machine 0x%x)", narrow(f->nt_path).c_str(), sec->img.machine);
++                return st::INVALID_IMAGE_FORMAT;
++            }
+         }
++        sec->attrs = alloc_attrs;
++        sec->prot = prot;
+         sec->size = sec->img.size_of_image;
+         // Event Viewer asks the service manager whether the log's service runs, and does not start it.
+         std::u16string up = upcase(sec->nt_path);
+@@ -1283,11 +1332,18 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
              auto f = file_of(file_handle, s);
              if (!f) return s;
              struct stat sb;
@@ -827,7 +924,7 @@ index fa664ee..c69299b 100644
              sec->host_path = f->host_path;
              sec->nt_path = f->nt_path;
          } else {
-@@ -1369,11 +1377,13 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
+@@ -1369,11 +1425,13 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
          *gp<u64>(base_ptr) = base;
          if (size_ptr) *gp<u64>(size_ptr) = sec->img.size_of_image;
          PN_INFO("[image] %s at %llx", narrow(sec->nt_path).c_str(), (unsigned long long)base);
@@ -844,7 +941,7 @@ index fa664ee..c69299b 100644
              if (up.size() >= 10 && up.compare(up.size() - 10, 10, u"WIN32U.DLL") == 0) win32k::bind(base);
          }
          return st::SUCCESS;  // wherever it is: it has been relocated, and its header says so
-@@ -1397,6 +1407,10 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
+@@ -1397,6 +1455,10 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
      *gp<u64>(base_ptr) = base;
      if (size_ptr) *gp<u64>(size_ptr) = align_up(size, kPage);
      if (offset_ptr) *gp<u64>(offset_ptr) = aligned_off;

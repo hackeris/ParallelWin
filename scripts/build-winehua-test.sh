@@ -27,6 +27,8 @@ cp entry/{build-profile.json5,hvigorfile.ts,oh-package.json5,oh-package-lock.jso
 mkdir -p "$stage/entry/src/main/resources/rawfile"
 cp out/native/{libhondows,libhondows_child,libhondows_renderer}.so "$stage/entry/libs/arm64-v8a/"
 cp out/guest/{pntshell.exe,pntd3d.dll,pntd3d64.dll} "$stage/entry/src/main/resources/rawfile/"
+cp out/guest/wgl/opengl32.dll "$stage/entry/src/main/resources/rawfile/opengl-arm64.dll"
+cp out/guest/wgl64/opengl32.dll "$stage/entry/src/main/resources/rawfile/opengl-x64.dll"
 if [[ -n ${HONDOWS_ZINK_LIBS:-} ]]; then
     cp "$HONDOWS_ZINK_LIBS"/{libEGL_hondows.so,libgallium-25.0.1.so,libc++_shared.so} "$stage/entry/libs/arm64-v8a/"
     cp -R "$HONDOWS_ZINK_LIBS/licenses" "$stage/entry/src/main/resources/rawfile/zink-licenses"

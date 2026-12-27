@@ -43,6 +43,7 @@ struct Index {
   @State private showFiles: boolean = false;
   @State private showGraphics: boolean = false;
   @State private hardwareGraphics: boolean = false;
+  @State private openGLAvailable: boolean = false;
   @State private files: string[] = [];
   @State private selection: string = '';
   @State private shareUri: string = '';
@@ -54,6 +55,7 @@ struct Index {
   private home: string = '';
   private exchange: string = '';
   private downloadFolder: Promise<string> = Promise.resolve('');
+  private zinkAvailable: Promise<boolean> = Promise.resolve(false);
   private importRoot: string = '';
   private installTotal: number = 0;
   private nextInstallUpdate: number = 0;
@@ -86,6 +88,9 @@ struct Index {
       this.importRoot = nt.root(this.home);
       this.ready = this.hasWindows();
       this.hardwareGraphics = this.graphicsEnabled();
+      this.zinkAvailable = this.context().resourceManager.getRawFileContent('zink-licenses/Mesa.rst')
+        .then(() => true).catch(() => false);
+      void this.zinkAvailable.then((available: boolean) => this.openGLAvailable = available);
       this.exchange = this.home + '/exchange';
       if (!this.exists(this.exchange)) {
         fs.mkdirSync(this.exchange, true);
@@ -289,7 +294,7 @@ struct Index {
     this.hardwareGraphics = enabled;
     try {
       await this.replaceFile(this.home + GRAPHICS_SETTINGS, enabled ? '1\n' : '0\n');
-      this.status = enabled ? '下次启动 Windows 时启用 Direct3D 硬件加速' : '下次启动 Windows 时使用兼容渲染';
+      this.status = enabled ? '下次启动 Windows 时启用硬件图形加速' : '下次启动 Windows 时使用兼容渲染';
     } catch (error) {
       this.hardwareGraphics = previous;
       this.status = '无法保存图形设置';
@@ -298,9 +303,9 @@ struct Index {
     }
   }
 
-  private async installGuestComponent(system32: string, filename: string): Promise<void> {
+  private async installGuestComponent(directory: string, filename: string): Promise<void> {
     const bytes = await this.context().resourceManager.getRawFileContent(filename);
-    await this.replaceFile(system32 + '/' + filename, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    await this.replaceFile(directory + '/' + filename, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
   }
 
   private async start(): Promise<void> {
@@ -308,19 +313,25 @@ struct Index {
     try {
       const system32 = nt.root(this.home) + '/Windows/System32';
       await this.installGuestComponent(system32, 'pntshell.exe');
-      if (this.graphicsEnabled()) {
+      const hardware = this.graphicsEnabled();
+      const openGL = hardware && await this.zinkAvailable;
+      if (hardware) {
         try {
           await this.installGuestComponent(system32, 'pntd3d.dll');
           await this.installGuestComponent(system32, 'pntd3d64.dll');
+          if (openGL) {
+            await this.installGuestComponent(this.home, 'opengl-arm64.dll');
+            await this.installGuestComponent(this.home, 'opengl-x64.dll');
+          }
         } catch (error) {
-          this.status = '无法准备 Direct3D 驱动，可在图形设置中关闭硬件加速后重试';
+          this.status = '无法准备图形驱动，可在图形设置中关闭硬件加速后重试';
           return;
         }
       }
       const downloaded = await this.downloadFolder;
       const shared = await authorizedFolder(this.shareUri).catch(() => '');
       const dpi = Math.round(this.getUIContext().vp2px(96) / 24) * 24;
-      const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared, dpi);
+      const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared, dpi, openGL);
       this.status = error || (this.shareUri && !shared ? '正在启动 Windows，E: 需要重新授权' : '正在启动 Windows');
       if (!error) {
         this.lastLog = '/session.log';
@@ -337,21 +348,25 @@ struct Index {
     }
   }
 
-  private async importExecutable(): Promise<void> {
+  private async importExecutable(preferOpenGL: boolean = false): Promise<void> {
     this.busy = true;
     try {
       const files = await new picker.DocumentViewPicker(this.context()).select(new picker.DocumentSelectOptions());
       if (!files.length) {
         return;
       }
-      const executable = await importApplicationFiles(files, nt.root(this.home));
-      if (!executable) {
+      const imported = await importApplicationFiles(files, nt.root(this.home), preferOpenGL);
+      if (!imported) {
         this.status = '请选择 EXE 和配套文件，文件名不能重复';
         return;
       }
-      this.program = executable;
+      this.program = imported.path;
       this.programArgument = '';
-      this.status = '已导入应用';
+      if (imported.openGL) {
+        this.status = this.graphicsEnabled() ? '已为应用启用 OpenGL 加速' : '已配置 OpenGL，请开启硬件加速后启动 Windows';
+      } else {
+        this.status = preferOpenGL ? '已导入应用，保留应用自带的 OpenGL 配置' : '已导入应用';
+      }
     } catch (error) {
       this.status = '无法导入应用';
     } finally {
@@ -606,7 +621,7 @@ struct Index {
   @Builder
   private GraphicsPanel() {
     Row({ space: 12 }) {
-      Text('Direct3D 硬件加速（实验）').fontColor('#D8F2EC');
+      Text(this.openGLAvailable ? 'Direct3D 和 OpenGL 硬件加速（实验）' : 'Direct3D 硬件加速（实验）').fontColor('#D8F2EC');
       Toggle({ type: ToggleType.Switch, isOn: this.hardwareGraphics })
         .accessibilityText('Direct3D 硬件加速')
         .enabled(!this.busy)
@@ -692,7 +707,14 @@ struct Index {
           .onSubmit(() => this.launch());
       }.width('100%');
       Row({ space: 8 }) {
-        Button('导入应用').enabled(!this.busy).onClick(() => void this.importExecutable());
+        if (this.openGLAvailable) {
+          Button('导入应用').enabled(!this.busy).bindMenu([
+            { value: '普通导入', action: () => void this.importExecutable() },
+            { value: '导入并启用 OpenGL 加速', action: () => void this.importExecutable(true) },
+          ]);
+        } else {
+          Button('导入应用').enabled(!this.busy).onClick(() => void this.importExecutable());
+        }
         Button('运行').enabled(this.mode === 2 && !this.busy).onClick(() => this.launch());
         if (this.mode === 2) {
           Button('重新打开桌面').enabled(!this.busy).onClick(() => {

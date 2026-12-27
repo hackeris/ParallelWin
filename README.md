@@ -23,13 +23,13 @@ scripts/build.sh debug
 | 独立 ARM64 Windows 镜像提取器 | `out/native/pntsetup` |
 | PocketNT 的 ARM64 Windows 桌面程序 | `out/guest/pntshell.exe` |
 | PocketNT 的 Direct3D 用户态驱动 | ARM64 为 `out/guest/pntd3d.dll`，x64 为 `out/guest/pntd3d64.dll` |
-| 应用目录 OpenGL 验证驱动 | ARM64 为 `out/guest/wgl/opengl32.dll`，x64 为 `out/guest/wgl64/opengl32.dll` |
+| Windows OpenGL 桥接 DLL | ARM64 为 `out/guest/wgl/opengl32.dll`，x64 为 `out/guest/wgl64/opengl32.dll` |
 
-首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的开源 `pntshell.exe`、`pntd3d.dll`、`pntd3d64.dll`。Hvigor 的打包时间会改变 HAP 文件的字节内容。
+首次构建按 `pocketnt.lock` 获取 PocketNT 的固定提交。Git 缓存放在 `.temp/ref/PocketNT`，构建从该提交导出源码并应用 `patches/` 中的移植补丁。相邻项目只用于查阅实现，构建无需它们。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的 `pntshell.exe`、两种架构的 Direct3D 驱动和 OpenGL 桥接 DLL。Hvigor 的打包时间会改变 HAP 文件的字节内容。
 
 ## 使用 WineHua 调试签名构建 Release HAP
 
-`scripts/build-winehua-test.sh 1000040` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
+`scripts/build-winehua-test.sh 1000041` 使用 `app.hackeris.winehua` 和相邻 `../wineohos` 的调试签名，生成 `out/hap/Hondows-winehua-release-signed.hap`。升级时版本号至少与测试设备上已安装的包相同，也可用 `HONDOWS_SIGNING_PROFILE` 指定本地签名配置。构建使用 Release 模式，临时签名配置放在私有暂存目录中。安装该包会替换设备上同包名的应用。
 
 ## 功能入口
 
@@ -39,7 +39,7 @@ scripts/build.sh debug
 2. 镜像提取完成后点击「打开 Windows」。PocketNT 桌面默认全屏，客体分辨率跟随鸿蒙显示区域。屏幕右侧的「桌面工具」可在全屏内运行或导入程序、管理共享文件、查看日志和结束会话。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。平板上的 Windows 可编辑文本控件获得焦点时会唤起鸿蒙输入法，选词后文字直接进入控件。未识别的自绘控件可以使用工具菜单里的「中文输入」。程序入口接受系统程序名、绝对路径和一个可选参数。
 3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
 4. 「文件」面板将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用 Hondows 专用的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
-5. 在启动 Windows 前，可打开「图形」并开启「Direct3D 硬件加速（实验）」。应用会在启动会话时将随包驱动装入活动镜像。关掉开关后重新打开 Windows 即可回到兼容渲染。
+5. 在启动 Windows 前，可打开「图形」并开启硬件加速。含 Zink 的测试包还提供「桌面工具」→「应用」→「导入应用」→「导入并启用 OpenGL 加速」。可选择 EXE 和所需资源，Hondows 按实际运行的 ARM64 或 x64 架构加载随包驱动。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
 
 镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/27de6a177896b6d1b7e329af06eb0458803213cc/docs/architecture.md)
 
@@ -112,12 +112,14 @@ SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入�
 
 ```bash
 scripts/build-zink.sh
-HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000040
+HONDOWS_ZINK_LIBS="$PWD/out/zink" scripts/build-winehua-test.sh 1000041
 ```
 
 构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。
 
-在应用中一起导入 `Hondows-Graphics.exe` 和 `out/guest/wgl/opengl32.dll`，开启「Direct3D 硬件加速（实验）」后启动 Windows，给测试程序传入 `opengl-hardware`。该 DLL 由同目录的应用加载，通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。签名 Release 1000029 在 Maleoon 920 上通过 Win32 应用的 OpenGL 3.2 Core 创建、GLSL 1.50 编译、顶点缓冲上传、像素读回和 `SwapBuffers` 上屏。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。
+用「导入并启用 OpenGL 加速」选择 `Hondows-Graphics.exe`，开启硬件加速后启动 Windows，给测试程序传入 `opengl-hardware`。桥接 DLL 通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。需要单独测试某版桥接 DLL 时，可用普通导入将 EXE 和 `out/guest/wgl/opengl32.dll` 放进同一应用目录。
+
+签名 Release 1000041 在 SLG-W10 上通过文件选择器导入了 ARM64 和 x64 测试程序，两者均加载了随包驱动并通过 `opengl-textured`。只导入 EXE 的 x64 Dear ImGui 示例也通过这条路径显示了窗口。一起导入测试程序和 llvmpipe 的 `opengl32.dll` 时，程序继续加载自己目录里的 DLL，像素读回通过。关闭硬件加速重启会话后，已配置的 ARM64 测试程序重新使用系统 OpenGL 1.1，绘制和像素读回均通过。
 
 实验驱动覆盖窗口像素格式、上下文管理、着色器、2D 纹理、缓冲对象及索引绘制。`SwapBuffers` 将 GPU 像素读回共享缓冲区，由 Win32k 直接合成到窗口。更完整的 OpenGL API 和真实应用兼容性仍需验收，Maleoon 916 仍待真机验证。
 

@@ -69,12 +69,14 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
     const auto download = field(params, at);
     const auto shared = field(params, at);
     const auto dpi = field(params, at);
+    const bool opengl = field(params, at) == "1";
     if (home.empty() || socket.empty()) _exit(2);
 
     const std::string log = home + "/session.log";
     redirect(log);
     const bool graphics = args.fdList.head && pn::set_gpu_launcher(args.fdList.head->fd);
     setenv("POCKETNT_GPU", graphics ? "1" : "0", 1);
+    if (graphics && opengl) setenv("HONDOWS_OPENGL_DIR", home.c_str(), 1);
     setenv("POCKETNT_LOG_LIMIT", "2000000", 1);
     if (!zone.empty()) setenv("TZ", zone.c_str(), 1);
     if (!dpi.empty()) setenv("POCKETNT_DPI", dpi.c_str(), 1);

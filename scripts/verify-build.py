@@ -34,6 +34,10 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         f"resources/rawfile/{name}": project / "out/guest" / name
         for name in ("pntshell.exe", "pntd3d.dll", "pntd3d64.dll")
     }
+    guest_components.update({
+        "resources/rawfile/opengl-arm64.dll": project / "out/guest/wgl/opengl32.dll",
+        "resources/rawfile/opengl-x64.dll": project / "out/guest/wgl64/opengl32.dll",
+    })
     for path, component in guest_components.items():
         if hap.read(path) != component.read_bytes():
             raise SystemExit(f"HAP contains an unexpected guest component: {path}")
