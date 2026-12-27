@@ -336,9 +336,31 @@ struct Index {
     }
   }
 
+  private async guestComponentMatches(path: string, bytes: Uint8Array): Promise<boolean> {
+    try {
+      const file = await fs.open(path, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
+      try {
+        const info = await fs.stat(file.fd);
+        if (!info.isFile() || info.size !== bytes.byteLength) return false;
+        const current = new Uint8Array(bytes.byteLength);
+        if (await fs.read(file.fd, current.buffer) !== current.byteLength) return false;
+        for (let i = 0; i < current.byteLength; i++) {
+          if (current[i] !== bytes[i]) return false;
+        }
+        return true;
+      } finally {
+        await fs.close(file);
+      }
+    } catch (error) {
+      return false;
+    }
+  }
+
   private async installGuestComponent(directory: string, filename: string): Promise<void> {
     const bytes = await this.context().resourceManager.getRawFileContent(filename);
-    await this.replaceFile(directory + '/' + filename, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    const path = directory + '/' + filename;
+    if (await this.guestComponentMatches(path, bytes)) return;
+    await this.replaceFile(path, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
   }
 
   private async start(): Promise<void> {

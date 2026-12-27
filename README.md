@@ -74,6 +74,8 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 
 当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源。SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节。桌面沿用 PocketNT 的服务配置，大部分服务按需启动，部分服务共用 `svchost.exe`。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
 
+启动 Windows 前，平行窗对照 HAP 中的桌面程序和图形库，按文件内容更新客体组件。已有且内容一致的组件直接复用。
+
 排查桌面响应时，在同一私有目录写入内容为 `1` 的 `trace.latency`，重新打开 Windows。`session.log` 会带单调时钟时间戳，并记录超过 150 ms 的 NT 调用和按 5 秒汇总的调用频次。正常复测前将该文件改为 `0`。在同一镜像比较回收站时，分别记录新会话第一次双击和 Explorer 已运行时再次双击到窗口第一次显示的时间。SLG-W10 的简体中文 25H2 实测定位到 Explorer 的窗口创建和同步消息处理。在分别开启和关闭 DLL 映像缓存的对照中，窗口都在约 6 秒出现。
 
 在主界面的「更多设置」中可查看诊断日志。Windows 会话停止时，「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
@@ -112,6 +114,8 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/graphics.cpp \
 zig c++ -target aarch64-windows-gnu -O2 tests/sections.cpp -o Hondows-Sections.exe
 zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Process-Memory.exe
 zig c++ -target aarch64-windows-gnu -O2 tests/desktop-display.cpp -o Hondows-Display-Probe.exe -luser32 -lgdi32
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/explorer-drives.cpp \
+  -o ParallelWin-Explorer-Drives.exe -lshell32 -lshlwapi -lole32 -luuid
 zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.exe
 ```
 
@@ -134,6 +138,10 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.
 给 `Hondows-Sections.exe` 传入一个尚不存在的临时文件路径。SLG-W10 上已验证空文件映射返回 `0xc0000156`，超长只读映射返回 `0xc0000040`，可写映射把文件扩展到 16 KiB。
 
 运行 `Hondows-Process-Memory.exe`，检查会话日志报告挂起子进程、跨页读写和句柄权限测试通过。测试还验证了跨越只读页面时仅写入前一页。
+
+在已打开的资源管理器窗口中点击「此电脑」，记录点击到盘符和容量出现的时间。随后运行 `ParallelWin-Explorer-Drives.exe`，在会话日志中查看盘符、卷信息、可用空间和 Shell 文件夹枚举的单独耗时。测试 E 盘时，在挂载或取消共享目录后重新打开 Windows，并在相同镜像中重复这两项测量。
+
+签名 Release 1000068 在 SLG-W10 的简体中文 25H2 镜像中首次切到「此电脑」时，盘符和容量约 2–3 秒后出现，挂载 E 盘的样本耗时相近。逐项查询盘符和卷信息在 0.22 ms 以内，Shell 枚举 C、D 盘约 198 ms，枚举 C、D、E 盘约 209 ms。两个样本中都观察到 Explorer 的 `INTENTAPI_UPDATE` 同步窗口消息，分别耗时 671 ms 和 584 ms，包含 Windows 窗口回调的执行时间。
 
 运行 `Hondows-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
 
