@@ -88,6 +88,8 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
     }
     if (trace_enabled(home, "trace.explorer"))
         setenv("HONDOWS_EXPLORER_TRACE_DIR", home.c_str(), 1);
+    if (trace_enabled(home, "trace.win32k-direct"))
+        setenv("POCKETNT_WIN32K_DIRECT", "1", 1);
     std::vector<std::string> command = {"pocketnt", "--root", windows_root(home), "--log", log,
                                         trace ? "-vv" : "-v", "--session", socket};
     command.insert(command.end(), {"--drive", "D=" + (directory(download) ? download : home + "/exchange") + "=Hondows"});

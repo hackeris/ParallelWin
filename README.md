@@ -162,6 +162,19 @@ Release 1000072 在查找客体可用地址时，对按地址排序的宿主映�
 
 Release 1000073 的一次同机采样窗口为 2.86 秒。Explorer 界面线程上，记录完整的 30402 次 Win32k 切换中，进入独立栈累计约 57 ms，第二次信号恢复累计约 232 ms，两段合计中位数为每次 7.66 µs。
 
+调试原生 ARM64 Win32k 直调时，在应用私有目录将 `trace.win32k-direct` 写为 `1`，并重开 Windows。直调只接入 `NtUserGetProp` 和 `NtUserGetAncestor` 的 ARM64 导出。汇编入口核对线程身份，切换到有保护页的宿主栈，并用宿主的 x18 调用 C++。用户锁忙、线程控制请求待处理或入口栈尚未注册时，查询走原有的断点分发。x64、详细延迟采样会话和默认配置沿用断点分发。 [Windows ARM64 ABI](https://learn.microsoft.com/cpp/build/arm64-windows-abi-conventions)
+
+```bash
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/win32k-leaf.cpp tests/win32k-leaf-arm64.S \
+  -o ParallelWin-Win32k-ARM64.exe -luser32
+zig c++ -target x86_64-windows-gnu -std=c++20 -O2 tests/win32k-leaf.cpp \
+  -o ParallelWin-Win32k-X64.exe -luser32
+```
+
+同一台设备用开关开启和关闭各运行一遍。ARM64 测试核对寄存器、栈、嵌套窗口回调及并发查询时的挂起与恢复。x64 测试核对嵌套窗口回调和并发查询。完成后将 `trace.win32k-direct` 改为 `0` 并重开 Windows。
+
+Release 1000075 在 SLG-W10 上开启直调后，两项 ARM64 查询的微基准中位数从每次约 41 µs 降到约 0.2 µs，ARM64 回归通过，会话日志也确认了窗口回调内的直调。相同构建下，「此电脑」首次拍到盘符的单次样本从 2.94 秒变为 2.33 秒，差值约为一帧截图采样间隔。Release 1000074 的 x64 普通窗口回调和并发查询通过，额外的 `thread-control` 压力用例在关闭直调时已触发 fast-fail，退出码为 `0xc0000409`。
+
 运行 `Hondows-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
 
 在全屏下点击两个相隔较远的位置，再拖动一次。探针的 `preceding move matched` 表示 Windows 在按钮消息前已收到同一坐标的移动消息。Release 1000050 在 SLG-W10 验证了点击和拖动的消息顺序，拖动时移动消息保留左键按住的状态。x64 Dear ImGui 示例也在全屏下验证了从窗口空白处直接点按钮，每次点击计数增加一次。 [Win32 鼠标移动消息](https://learn.microsoft.com/windows/win32/inputdev/wm-mousemove)

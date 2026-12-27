@@ -1,0 +1,145 @@
+// Checks both a normal Win32 call and a query made from a window callback.
+#define WIN32_LEAN_AND_MEAN
+#define UNICODE
+#include <windows.h>
+
+#include <cstdio>
+#include <cstring>
+
+namespace {
+constexpr UINT query_property = WM_APP + 10;
+constexpr UINT nested_property = WM_APP + 11;
+constexpr ULONG_PTR mark = 42;
+ATOM property_atom = 0;
+
+using GetPropStub = HANDLE (WINAPI*)(HWND, ATOM);
+
+#if defined(__aarch64__)
+extern "C" unsigned check_leaf_registers(GetPropStub entry, HWND hwnd, ATOM atom, ULONG_PTR expected);
+#endif
+
+LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp)
+{
+    if (message == query_property) return SendMessageW(window, nested_property, 0, 0);
+    if (message == nested_property)
+        return reinterpret_cast<LRESULT>(GetPropW(window, MAKEINTATOM(property_atom)));
+    return DefWindowProcW(window, message, wp, lp);
+}
+
+struct Worker {
+    HWND window;
+    HWND parent;
+    HANDLE running;
+    LONG stop = 0;
+};
+
+DWORD WINAPI query_thread(void* argument)
+{
+    auto& worker = *static_cast<Worker*>(argument);
+    bool ready = false;
+    do {
+        if (GetAncestor(worker.window, GA_PARENT) != worker.parent ||
+            GetPropW(worker.window, MAKEINTATOM(property_atom)) != reinterpret_cast<HANDLE>(mark))
+            return 1;
+        if (!ready) {
+            SetEvent(worker.running);
+            ready = true;
+        }
+    } while (!InterlockedCompareExchange(&worker.stop, 0, 0));
+    return 0;
+}
+
+bool check_thread(HWND window, HWND parent, bool suspend)
+{
+    Worker worker{window, parent, CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!worker.running) return false;
+    HANDLE thread = CreateThread(nullptr, 0, query_thread, &worker, 0, nullptr);
+    bool ok = thread && WaitForSingleObject(worker.running, 2000) == WAIT_OBJECT_0;
+    for (int pass = 0; suspend && ok && pass < 10; ++pass) {
+        if (SuspendThread(thread) == DWORD(-1)) {
+            ok = false;
+            break;
+        }
+        CONTEXT context{};
+        context.ContextFlags = CONTEXT_CONTROL;
+        const BOOL got_context = GetThreadContext(thread, &context);
+        ok = ResumeThread(thread) != DWORD(-1) && got_context;
+    }
+    InterlockedExchange(&worker.stop, 1);
+    DWORD status = 1;
+    if (thread) {
+        // The worker uses this stack frame until it exits.
+        WaitForSingleObject(thread, INFINITE);
+        GetExitCodeThread(thread, &status);
+        CloseHandle(thread);
+    }
+    CloseHandle(worker.running);
+    return ok && status == 0;
+}
+
+template <typename Query>
+bool measure(const char* name, Query query, LONGLONG frequency)
+{
+    constexpr int loops = 100000;
+    for (int i = 0; i < 1000; ++i) if (!query()) return false;
+    LARGE_INTEGER before{}, after{};
+    QueryPerformanceCounter(&before);
+    for (int i = 0; i < loops; ++i) if (!query()) return false;
+    QueryPerformanceCounter(&after);
+    const double us = 1e6 * (after.QuadPart - before.QuadPart) / frequency / loops;
+    std::printf("WIN32K_LEAF %s %.3f us/call\n", name, us);
+    return true;
+}
+}
+
+int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const auto instance = GetModuleHandleW(nullptr);
+    WNDCLASSW cls{};
+    cls.lpfnWndProc = window_proc;
+    cls.hInstance = instance;
+    cls.lpszClassName = L"ParallelWinLeafTest";
+    if (!RegisterClassW(&cls)) return 1;
+
+    HWND parent = CreateWindowExW(0, cls.lpszClassName, L"Win32k test", WS_OVERLAPPEDWINDOW,
+                                  10, 10, 200, 100, nullptr, nullptr, instance, nullptr);
+    HWND child = CreateWindowExW(0, cls.lpszClassName, L"", WS_CHILD, 2, 2, 80, 30,
+                                 parent, nullptr, instance, nullptr);
+    if (!parent || !child) return 2;
+    property_atom = GlobalAddAtomW(L"ParallelWinLeafTiming");
+    const auto name = MAKEINTATOM(property_atom);
+    const auto marker = reinterpret_cast<HANDLE>(mark);
+    if (!property_atom || !SetPropW(child, name, marker)) return 3;
+    if (SendMessageW(child, query_property, 0, 0) != static_cast<LRESULT>(mark)) return 4;
+    std::puts("WIN32K_LEAF nested window callback passed");
+
+#if defined(__aarch64__)
+    const auto stub = reinterpret_cast<GetPropStub>(GetProcAddress(GetModuleHandleW(L"win32u.dll"), "NtUserGetProp"));
+    if (!stub) return 5;
+    const unsigned result = check_leaf_registers(stub, child, property_atom, mark);
+    if (result) {
+        std::printf("WIN32K_LEAF register check failed: %u\n", result);
+        return 5;
+    }
+    std::puts("WIN32K_LEAF guest registers and stack passed");
+    const bool suspend = true;
+#else
+    const bool suspend = argc == 2 && std::strcmp(argv[1], "thread-control") == 0;
+#endif
+    if (!check_thread(child, parent, suspend)) return 6;
+    std::puts(suspend ? "WIN32K_LEAF concurrent queries and suspend/resume passed" :
+                        "WIN32K_LEAF concurrent queries passed");
+
+    LARGE_INTEGER frequency{};
+    if (!QueryPerformanceFrequency(&frequency)) return 7;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (!measure("GetProp", [&] { return GetPropW(child, name) == marker; }, frequency.QuadPart) ||
+            !measure("GetAncestor", [&] { return GetAncestor(child, GA_PARENT) == parent; }, frequency.QuadPart))
+            return 8;
+    }
+    RemovePropW(child, name);
+    GlobalDeleteAtom(property_atom);
+    DestroyWindow(parent);
+    std::puts("WIN32K_LEAF_OK");
+}

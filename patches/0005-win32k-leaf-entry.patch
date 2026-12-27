@@ -1,0 +1,367 @@
+diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
+--- a/kernel/src/syscall.hpp
++++ b/kernel/src/syscall.hpp
+@@ -21,6 +21,8 @@
+ // An ARM64 Windows stub rewritten in the guest mapping to BRK, with its original SVC number.
+ constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
+ int patched_syscall(u64 pc);
++void register_win32k_leaf_stack(Thread& th);
++void unregister_win32k_leaf_stack();
+ #endif
+ 
+ struct ExplorerEvent;
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -22,6 +22,7 @@
+ #include <sys/mman.h>
+ #endif
+ #include <string>
++#include <utility>
+ #include <unordered_map>
+ #include <deque>
+ #include <vector>
+@@ -67,21 +68,164 @@
+ }
+ #endif
+ 
++#ifdef __OHOS__
++namespace {
++constexpr u64 kLeafStackBytes = 128 * 1024;
++constexpr unsigned kLeafSlots = 1024;
++
++// Keep this ABI in sync with win32k_leaf.S.
++struct LeafSlot {
++    std::atomic<u64> teb{0};
++    u64 tp, stack_top, host_scs;
++};
++static_assert(sizeof(LeafSlot) == 32 && offsetof(LeafSlot, tp) == 8 &&
++              offsetof(LeafSlot, stack_top) == 16 && offsetof(LeafSlot, host_scs) == 24);
++
++thread_local LeafSlot* t_leaf_slot = nullptr;
++thread_local bool t_leaf_registration = false;
++std::atomic<bool> leaf_stubs_ready{false};
++
++bool leaf_enabled() {
++    static const bool enabled = std::getenv("POCKETNT_WIN32K_DIRECT") &&
++        !std::getenv("HONDOWS_EXPLORER_TRACE_DIR") && !std::getenv("POCKETNT_SLOW");
++    return enabled && !g_ec;
++}
++
++bool direct_leaf(u32 number) {
++    const char* name = g_table[number].name;
++    return name && g_table[number].fn &&
++           (std::strcmp(name, "NtUserGetProp") == 0 || std::strcmp(name, "NtUserGetAncestor") == 0);
++}
++}
++
++extern "C" {
++__attribute__((visibility("hidden"))) LeafSlot pn_win32k_leaf_slots[kLeafSlots];
++void pn_win32k_leaf_entry();
++}
++
++void register_win32k_leaf_stack(Thread& th) {
++    if (!leaf_stubs_ready.load(std::memory_order_acquire) || t_leaf_registration) return;
++    t_leaf_registration = true;
++    auto& slot = pn_win32k_leaf_slots[(th.teb >> 16) & (kLeafSlots - 1)];
++    u64 vacant = 0;
++    if (!slot.teb.compare_exchange_strong(vacant, 1, std::memory_order_acquire)) return;
++    void* stack = mmap(nullptr, kLeafStackBytes + kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (stack == MAP_FAILED ||
++        mprotect(static_cast<u8*>(stack) + kPage, kLeafStackBytes, PROT_READ | PROT_WRITE) != 0) {
++        if (stack != MAP_FAILED) munmap(stack, kLeafStackBytes + kPage);
++        slot.teb.store(0, std::memory_order_release);
++        return;
++    }
++    asm volatile("mrs %0, tpidr_el0" : "=r"(slot.tp));
++    slot.stack_top = reinterpret_cast<u64>(stack) + kLeafStackBytes + kPage;
++    slot.host_scs = reinterpret_cast<u64>(th.host_scs);
++    t_leaf_slot = &slot;
++    slot.teb.store(th.teb, std::memory_order_release);
++}
++
++void unregister_win32k_leaf_stack() {
++    auto* slot = std::exchange(t_leaf_slot, nullptr);
++    if (!slot) return;
++    const u64 base = slot->stack_top - kLeafStackBytes - kPage;
++    slot->teb.store(0, std::memory_order_release);
++    munmap(reinterpret_cast<void*>(base), kLeafStackBytes + kPage);
++}
++
++extern "C" __attribute__((visibility("hidden")))
++u64 pn_win32k_try_leaf(u64 first, u64 second, u64 fallback, u64* result) {
++    Thread* th = t_self;
++    if (!th || !th->win32 || th->control.load() ||
++        th->in_call.load() || process().exiting.load()) return 0;
++    const int number = patched_syscall(fallback);
++    if (number < 0 || !direct_leaf(number) || !win32k::user_try_lock_for(number)) return 0;
++    // The audited handlers use only these arguments and never replace the context.
++    ucontext_t uc;
++    uc.uc_mcontext.regs[0] = first;
++    uc.uc_mcontext.regs[1] = second;
++    Call c{&uc, th};
++    win32k::show_composition(true);
++    *result = g_table[number].fn(c);
++    win32k::user_unlock();
++    static std::atomic<bool> announced[2]{};
++    const bool callback = !th->callouts.empty();
++    auto& reported = announced[callback];
++    if (!reported.load(std::memory_order_relaxed) && !reported.exchange(true))
++        PN_INFO("[win32k] direct ARM64 leaf dispatch active%s", callback ? " in a window callback" : "");
++    return 1;
++}
++#endif
++
+ SyscallRegistration::SyscallRegistration(const char* name, Handler h) { registry()[name] = h; }
+ 
+ #ifdef __OHOS__
++// Each direct veneer retains a BRK/RET pair for a busy user lock or an
++// unregistered thread. Only patch native exports whose SVC is followed by RET.
++struct DirectLeafPatch {
++    u64 site, fallback;
++    u32 number, branch;
++};
++
++static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
++    Stubs leaves;
++    for (const auto& site : sites) {
++        if (direct_leaf(site.second) && AddressSpace::get().readable(site.first + 4, 4) &&
++            *gp<u32>(site.first + 4) == 0xD65F03C0) leaves.push_back(site);
++    }
++    if (leaves.empty() || leaves.size() > kPage / 32) return {};
++
++    constexpr u64 half_reach = 64ull << 20;
++    const u64 first = leaves.front().first;
++    const VmPlacement near{0, first > half_reach ? first - half_reach : 0, first + half_reach - 1};
++    auto& vm = AddressSpace::get();
++    u64 code = 0, bytes = kPage;
++    if (!nt_success(vm.allocate(code, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, near))) return {};
++
++    std::vector<DirectLeafPatch> branches;
++    for (size_t i = 0; i < leaves.size(); ++i) {
++        const auto [site, number] = leaves[i];
++        const u64 veneer = code + i * 32;
++        const i64 offset = static_cast<i64>(veneer) - static_cast<i64>(site);
++        if (offset < -(1ll << 27) || offset >= (1ll << 27)) continue;
++        const u32 insns[] = {
++            0x580000d0,  // ldr x16, address at +24
++            0x10000071,  // adr x17, BRK at +16
++            0xd61f0200,  // br x16
++            0xd503201f,  // nop
++            kNtStubBreak,
++            0xd65f03c0,  // ret
++        };
++        std::memcpy(gp<void>(veneer), insns, sizeof(insns));
++        *gp<u64>(veneer + 24) = reinterpret_cast<u64>(pn_win32k_leaf_entry);
++        branches.push_back({site, veneer + 16, number,
++                            0x14000000 | (static_cast<u32>(offset / 4) & 0x03ffffff)});
++    }
++    __builtin___clear_cache(gp<char>(code), gp<char>(code + bytes));
++    u32 old = 0;
++    if (!nt_success(vm.protect(code, bytes, PAGE_EXECUTE_READ, old)) || branches.empty()) {
++        u64 released = 0;
++        vm.free(code, released, MEM_RELEASE);
++        return {};
++    }
++    return branches;
++}
++
+ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
+     if (sites.empty()) fatal("no compatible Windows NT service stubs in %s", image_name);
+     std::sort(sites.begin(), sites.end());
+     sites.erase(std::unique(sites.begin(), sites.end()), sites.end());
+     auto& vm = AddressSpace::get();
++    const auto direct = index == 1 && leaf_enabled() ? install_direct_leaves(sites) : std::vector<DirectLeafPatch>{};
++    auto branch = direct.begin();
+     for (auto i = sites.begin(); i != sites.end();) {
+         u64 page = align_down(i->first, kPage), size = kPage;
+         u32 original = 0, unused = 0;
+         if (!nt_success(vm.protect(page, size, PAGE_READWRITE, original)))
+             fatal("cannot prepare Windows NT stubs in %s", image_name);
+         do {
+-            *gp<u32>(i->first) = kNtStubBreak;
++            u32 instruction = kNtStubBreak;
++            if (branch != direct.end() && branch->site == i->first)
++                instruction = (branch++)->branch;
++            *gp<u32>(i->first) = instruction;
+             ++i;
+         } while (i != sites.end() && i->first < page + kPage);
+         auto* code = gp<char>(page);
+@@ -90,7 +234,13 @@
+             fatal("cannot restore Windows NT stub protection in %s", image_name);
+     }
+     PN_INFO("[syscall] %s: %zu guest stubs prepared", image_name, sites.size());
++    if (!direct.empty()) {
++        for (const auto& leaf : direct) sites.emplace_back(leaf.fallback, leaf.number);
++        std::sort(sites.begin(), sites.end());
++        PN_INFO("[win32k] prepared %zu direct ARM64 leaf stubs", direct.size());
++    }
+     g_patched[index].store(new Stubs(std::move(sites)), std::memory_order_release);
++    if (!direct.empty()) leaf_stubs_ready.store(true, std::memory_order_release);
+ }
+ 
+ static void bind_ec_stubs(u64 base, size_t index, const char* image_name) {
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -395,6 +395,7 @@
+ [[noreturn]] static void dispatch_win32k(Win32kCall* call) {
+     if (call->trapped) call->dispatched = explorer_trace_time();
+     run_nt_service(&call->guest, call->number, &call->sample);
++    if (t_self->win32 && t_self->callouts.empty()) register_win32k_leaf_stack(*t_self);
+     t_resume_guest = call;
+     if (call->sample) call->resuming = explorer_trace_time();
+     raise(guest_resume_signal());
+@@ -1166,6 +1167,7 @@
+     munmap(th->altstack, kAltStack);
+     for (void* s : th->callout_stacks) munmap(s, kAltStack);
+ #ifdef __OHOS__
++    unregister_win32k_leaf_stack();
+     for (void* stack : t_dispatch_stacks) munmap(stack, kDispatchStack);
+     t_dispatch_stacks.clear();
+ #endif
+diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
+--- a/kernel/src/win32k/session.cpp
++++ b/kernel/src/win32k/session.cpp
+@@ -195,6 +195,25 @@
+ void user_lock_for(u32 service) {
+     user_lock();
+     root()->service = service;
++}
++
++bool user_try_lock_for(u32 service) {
++    if (t_locks) return false;
++    const u32 me = self_tid();
++    ShmLock& lock = root()->user;
++    ++g_lockers;
++    u32 vacant = 0;
++    if (too_late(me) || !lock.word.compare_exchange_strong(vacant, me, std::memory_order_acquire)) {
++        --g_lockers;
++        return false;
++    }
++    t_locks = lock.depth = 1;
++    if (const u32 last = g_leaving.load(); last && last != me) {
++        lock.unlock();
++        return false;
++    }
++    root()->service = service;
++    return true;
+ }
+ 
+ void user_unlock() { root()->user.unlock(); }
+diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
+--- a/kernel/src/win32k/session.hpp
++++ b/kernel/src/win32k/session.hpp
+@@ -94,6 +94,7 @@
+ 
+ void user_lock();
+ void user_lock_for(u32 service);  // for a system service, which the log names if it holds others up
++bool user_try_lock_for(u32 service);
+ void user_unlock();
+ bool user_lock_held();  // by this thread
+ // For callbacks and waits: gives the lock up entirely, and takes it back as deep as it was.
+diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
+new file mode 100644
+--- /dev/null
++++ b/kernel/src/win32k_leaf.S
+@@ -0,0 +1,100 @@
++#ifdef __OHOS__
++// Entry from a verified ARM64 Windows export. x16 and x17 are the export's
++// scratch registers and x17 carries the address of the existing BRK fallback.
++// Use only Windows ABI volatile registers until the per-thread stack is found.
++    .text
++    .p2align 2
++    .global pn_win32k_leaf_entry
++    .hidden pn_win32k_leaf_entry
++    .hidden pn_win32k_leaf_slots
++    .hidden pn_win32k_try_leaf
++    .type pn_win32k_leaf_entry, %function
++pn_win32k_leaf_entry:
++    hint    #38  // BTI jc
++    mrs     x15, nzcv
++    ubfx    x16, x18, #16, #10
++    adrp    x9, pn_win32k_leaf_slots
++    add     x9, x9, :lo12:pn_win32k_leaf_slots
++    add     x16, x9, x16, lsl #5
++    ldar    x9, [x16]
++    cbz     x9, .Lfallback
++    cmp     x9, x18
++    b.ne    .Lfallback
++    ldr     x9, [x16, #8]
++    mrs     x10, tpidr_el0
++    cmp     x9, x10
++    b.ne    .Lfallback
++
++    ldp     x10, x11, [x16, #16]   // host SP, host x18
++    mov     x12, sp
++    mov     sp, x10
++    sub     sp, sp, #640
++    stp     x0, x1, [sp, #0]
++    stp     x2, x3, [sp, #16]
++    stp     x4, x5, [sp, #32]
++    stp     x6, x7, [sp, #48]
++    stp     x8, x17, [sp, #64]
++    stp     x18, x30, [sp, #80]
++    stp     x12, x15, [sp, #96]   // guest SP and flags
++    mrs     x9, fpcr
++    mrs     x10, fpsr
++    stp     x9, x10, [sp, #112]
++    stp     q0, q1, [sp, #128]
++    stp     q2, q3, [sp, #160]
++    stp     q4, q5, [sp, #192]
++    stp     q6, q7, [sp, #224]
++    stp     q8, q9, [sp, #256]
++    stp     q10, q11, [sp, #288]
++    stp     q12, q13, [sp, #320]
++    stp     q14, q15, [sp, #352]
++    stp     q16, q17, [sp, #384]
++    stp     q18, q19, [sp, #416]
++    stp     q20, q21, [sp, #448]
++    stp     q22, q23, [sp, #480]
++    stp     q24, q25, [sp, #512]
++    stp     q26, q27, [sp, #544]
++    stp     q28, q29, [sp, #576]
++    stp     q30, q31, [sp, #608]
++    mov     x18, x11
++    mov     x2, x17
++    mov     x3, sp               // replace the saved x0 only on success
++    bl      pn_win32k_try_leaf
++    mov     x16, x0
++
++    ldp     q0, q1, [sp, #128]
++    ldp     q2, q3, [sp, #160]
++    ldp     q4, q5, [sp, #192]
++    ldp     q6, q7, [sp, #224]
++    ldp     q8, q9, [sp, #256]
++    ldp     q10, q11, [sp, #288]
++    ldp     q12, q13, [sp, #320]
++    ldp     q14, q15, [sp, #352]
++    ldp     q16, q17, [sp, #384]
++    ldp     q18, q19, [sp, #416]
++    ldp     q20, q21, [sp, #448]
++    ldp     q22, q23, [sp, #480]
++    ldp     q24, q25, [sp, #512]
++    ldp     q26, q27, [sp, #544]
++    ldp     q28, q29, [sp, #576]
++    ldp     q30, q31, [sp, #608]
++    ldp     x9, x10, [sp, #112]
++    msr     fpcr, x9
++    msr     fpsr, x10
++    ldp     x12, x15, [sp, #96]
++    ldp     x18, x30, [sp, #80]
++    ldp     x8, x17, [sp, #64]
++    ldp     x6, x7, [sp, #48]
++    ldp     x4, x5, [sp, #32]
++    ldp     x2, x3, [sp, #16]
++    ldp     x0, x1, [sp, #0]
++    mov     sp, x12
++    cbz     x16, .Lfallback
++    msr     nzcv, x15
++    ret
++.Lfallback:
++    msr     nzcv, x15
++    br      x17
++    .size pn_win32k_leaf_entry, .-pn_win32k_leaf_entry
++#endif
++
++    .section .note.GNU-stack,"",%progbits
