@@ -1,4 +1,4 @@
-// Reports the Win32 events that arrive from the desktop's host mouse.
+// Reports the Win32 events that arrive from the desktop's host pointer.
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
 #include <windows.h>
@@ -8,6 +8,7 @@
 
 namespace {
 bool tracking = false;
+bool saw_drag = false;
 unsigned physical_buttons = 0;
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp)
@@ -28,6 +29,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_MOUSEMOVE:
+        if ((wp & MK_LBUTTON) && !saw_drag) {
+            saw_drag = true;
+            std::printf("DESKTOP_POINTER drag %d,%d state=%#x\n",
+                        GET_X_LPARAM(lp), GET_Y_LPARAM(lp), GET_KEYSTATE_WPARAM(wp));
+        }
         if (!tracking) {
             TRACKMOUSEEVENT track{sizeof(track), TME_HOVER | TME_LEAVE, window, 200};
             tracking = TrackMouseEvent(&track) != 0;
@@ -41,11 +47,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp)
         tracking = false;
         std::puts("DESKTOP_POINTER left");
         return 0;
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
     case WM_RBUTTONDOWN: case WM_RBUTTONUP:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP:
         std::printf("DESKTOP_POINTER mouse %#x state=%#x at %d,%d\n", message,
                     GET_KEYSTATE_WPARAM(wp), GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (message == WM_LBUTTONUP) saw_drag = false;
         break;
     case WM_XBUTTONDOWN: case WM_XBUTTONUP: case WM_XBUTTONDBLCLK:
     case WM_NCXBUTTONDOWN: case WM_NCXBUTTONUP: case WM_NCXBUTTONDBLCLK:

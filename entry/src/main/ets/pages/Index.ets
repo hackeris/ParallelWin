@@ -11,6 +11,8 @@ import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplica
 
 const DESKTOP_FOCUS: string = 'windows-desktop';
 const GRAPHICS_SETTINGS: string = '/gpu.experimental';
+const TOUCH_LONG_PRESS_NS: number = 520_000_000;
+const TOUCH_DRAG_VP: number = 6;
 const TOOL_SIZE: number = 36;
 const TOOL_MARGIN: number = 8;
 const TOOL_BACKGROUND: string = '#CC20242B';
@@ -84,6 +86,10 @@ struct Index {
   private cursorX: number = 0;
   private cursorY: number = 0;
   private finger: number = -1;
+  private touchOriginX: number = 0;
+  private touchOriginY: number = 0;
+  private touchDownTime: number = 0;
+  private touchLeftHeld: boolean = false;
   private heldKeys: Set<number> = new Set<number>();
   private clipboardShortcutHeld: boolean = false;
   private windowChange: Promise<void> = Promise.resolve();
@@ -597,6 +603,7 @@ struct Index {
     }
     this.buttons = 0;
     this.finger = -1;
+    this.touchLeftHeld = false;
     this.scrollX = 0;
     this.scrollY = 0;
   }
@@ -615,21 +622,55 @@ struct Index {
       this.releaseInput();
       return;
     }
-    if (event.type === TouchType.Down && this.finger === -1 && event.changedTouches.length) {
+    if (event.type === TouchType.Down) {
+      const point = event.changedTouches[0];
+      if (!point || event.touches.some((touch: TouchObject) => touch.id === this.finger)) {
+        return;
+      }
+      if (this.finger !== -1) {
+        this.releaseInput();
+      }
+      if (this.buttons) {
+        return;
+      }
       this.desktopPanel = DesktopPanel.Closed;
       this.focusDesktop();
-      this.finger = event.changedTouches[0].id;
-      this.buttons = 1;
+      this.finger = point.id;
+      this.touchOriginX = point.x;
+      this.touchOriginY = point.y;
+      this.touchDownTime = event.timestamp;
+      if (event.sourceTool === SourceTool.Pen) {
+        this.touchLeftHeld = true;
+        this.buttons = 1;
+        this.sendPointer(point.x, point.y);
+      }
+      return;
     }
     const point = event.changedTouches.find((touch: TouchObject) => touch.id === this.finger);
     if (point === undefined) {
       return;
     }
-    if (event.type === TouchType.Up) {
-      this.finger = -1;
-      this.buttons = 0;
+    const up = event.type === TouchType.Up;
+    const dx = point.x - this.touchOriginX;
+    const dy = point.y - this.touchOriginY;
+    if (!this.touchLeftHeld && dx * dx + dy * dy >= TOUCH_DRAG_VP * TOUCH_DRAG_VP) {
+      this.touchLeftHeld = true;
+      this.buttons = 1;
+      this.sendPointer(this.touchOriginX, this.touchOriginY);
     }
-    this.sendPointer(point.x, point.y);
+    if (this.touchLeftHeld) {
+      this.buttons = up ? 0 : 1;
+      this.sendPointer(point.x, point.y);
+    } else if (up) {
+      this.buttons = event.timestamp - this.touchDownTime >= TOUCH_LONG_PRESS_NS ? 2 : 1;
+      this.sendPointer(this.touchOriginX, this.touchOriginY);
+      this.buttons = 0;
+      this.sendPointer(this.touchOriginX, this.touchOriginY);
+    }
+    if (up) {
+      this.finger = -1;
+      this.touchLeftHeld = false;
+    }
   }
 
   private handleMouse(event: MouseEvent): void {
@@ -647,7 +688,7 @@ struct Index {
   }
 
   private handleWheel(event: AxisEvent): void {
-    if (this.mode !== 2) {
+    if (this.mode !== 2 || this.finger !== -1) {
       return;
     }
     if (event.action === AxisAction.CANCEL) {
