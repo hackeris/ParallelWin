@@ -144,6 +144,8 @@ Release 1000178 复用会话检测出的 Windows 安装语言，两个新进程�
 
 Release 1000179 合并了相邻且权限相同的映像页保护操作。同一平板的两个样本中，Explorer 的页保护阶段累计约 36 ms，上版约 41 ms。完整冷启动样本为 2.03 和 2.24 秒，后一个样本开启了服务诊断。
 
+关闭 DLL 缓存和服务诊断的 Release 1000181 在平板上测得 2.13 秒。Explorer 映像映射累计约 371 ms，首次窗口创建阶段约 251 ms。平板与 Android 的窗口可见时间仍有差距。
+
 开发验收使用应用私有目录中的 `install.log`、`session.log` 和 `graphics.log`。原生图形探针通过 HarmonyOS Create IPC 子进程查询 Vulkan 驱动与外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用平行窗的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
@@ -335,6 +337,8 @@ Release 1000163 启用 `trace.native-direct` 与启动诊断后，SLG-W10 上重
 在新会话中首次打开「此电脑」时，Release 1000168 的容量条出现在点击后 10.19–11.78 秒的截图区间。Explorer 为打开 Workstation 服务的命名管道进入了一次 9.53 秒的 `NtCreateFile`。服务已开始监听，但系统拒绝查询会话内存描述符的 inode 后，客户端和服务端分别用了各自的 PID 生成管道地址。
 
 Release 1000169 用已有的共享会话 ID 为命名管道命名。相同流程中，这次打开用时 0.17 秒，两条容量条出现在 0.59–2.20 秒的截图区间。Android 对照样本为 0.31–0.95 秒。测试打开相同的 C、D 盘布局，鸿蒙的 D 盘为下载目录，Android 的 D 盘为对照包私有目录。
+
+Release 1000181 在一次新会话打开资源管理器后，用 `ExplorerNavigation.exe` 测得首次出现两条容量条的区间为 1.015–1.025 秒，随后三次点击为 0.722–0.747 秒。这个时钟从点击「此电脑」开始计时，以 Windows 合成画面中的两条容量条为终点。
 
 跨进程管道可用下列探针复测。在 Windows 的「运行」中打开生成的程序，检查 `C:\NamedPipeProbe.txt` 中的 `PIPE PASS`。
 
