@@ -73,9 +73,13 @@ std::string text_value(napi_env env, napi_value value, bool multiline = false, s
 
 std::string start_child(const char* entry, std::string params, int fd, std::atomic<int32_t>& slot)
 {
-    static const auto callback_result = OH_Ability_RegisterNativeChildProcessExitCallback(child_exited);
-    if (callback_result != NCP_NO_ERROR)
-        return "注册子进程退出回调失败，错误码 " + std::to_string(callback_result);
+    static std::atomic_bool callback_registered{false};
+    if (!callback_registered) {
+        const auto result = OH_Ability_RegisterNativeChildProcessExitCallback(child_exited);
+        if (result != NCP_NO_ERROR)
+            return "注册子进程退出回调失败，错误码 " + std::to_string(result);
+        callback_registered = true;
+    }
     char input_key[] = "input";
     NativeChildProcess_Fd input{input_key, fd, nullptr};
     NativeChildProcess_Args args{params.data(), {fd >= 0 ? &input : nullptr}};
