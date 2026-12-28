@@ -26,10 +26,6 @@ const PANEL_BACKGROUND: string = '#EE20242B';
 const TOOL_TEXT: string = '#F5F7FA';
 const TOOL_SELECTED: string = '#C0F2E1';
 
-enum DesktopPanel {
-  Closed, Menu, Keyboard
-}
-
 enum DownloadAction {
   Restore, Refresh, Start, Pause, Discard
 }
@@ -69,7 +65,6 @@ struct Index {
   private installingDownloadedImage: boolean = false;
   private imageUri: string = '';
   private startupDeadline: number = 0;
-  @State private input: string = '';
   @State private status: string = '';
   @State private installPercent: number = -1;
   @State private touchpadMode: boolean = false;
@@ -80,7 +75,7 @@ struct Index {
   private shutdownTimer: number = -1;
   private shutdownPrompt: boolean = false;
   @State private fullscreen: boolean = false;
-  @State private desktopPanel: DesktopPanel = DesktopPanel.Closed;
+  @State private desktopToolsOpen: boolean = false;
   private clipboardBusy: boolean = false;
   @State private clipboardSync: boolean = true;
   @State private clipboardReadAllowed: boolean = false;
@@ -120,7 +115,7 @@ struct Index {
   private windowChange: Promise<void> = Promise.resolve();
   private autoDesktop: boolean = false;
   private desktopInput: DesktopInput = new DesktopInput(() => {
-    this.desktopPanel = DesktopPanel.Closed;
+    this.desktopToolsOpen = false;
     this.focusDesktop();
   }, () => void this.pasteAfterAuthorization(), (x: number, y: number, visible: boolean) => {
     this.cursorVisible = visible;
@@ -245,7 +240,7 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.fullscreen) {
-      this.selectDesktopPanel(this.desktopPanel === DesktopPanel.Closed ? DesktopPanel.Menu : DesktopPanel.Closed);
+      this.setDesktopToolsOpen(!this.desktopToolsOpen);
       return true;
     }
     return false;
@@ -270,7 +265,7 @@ struct Index {
   private tick(): void {
     const state = nt.poll();
     if (state === 2 && this.desktopFocusRequested && this.fullscreen && this.pageVisible && !this.shutdownPrompt &&
-      this.desktopPanel === DesktopPanel.Closed) {
+      !this.desktopToolsOpen) {
       try {
         this.getUIContext().getFocusController().requestFocus(DESKTOP_FOCUS);
         this.desktopFocusRequested = false;
@@ -280,8 +275,7 @@ struct Index {
     }
     this.clipboard.setActive(this.clipboardSync && state === 2 && this.fullscreen && this.pageVisible);
     if (!this.clipboardBusy) this.clipboard.poll();
-    if (state === 2 && this.fullscreen && this.pageVisible && this.desktopFocused &&
-        this.desktopPanel === DesktopPanel.Closed) {
+    if (state === 2 && this.fullscreen && this.pageVisible && this.desktopFocused && !this.desktopToolsOpen) {
       this.ime.sync(nt.textFocus(), this.getUIContext());
     } else {
       this.ime.sync('', this.getUIContext());
@@ -628,7 +622,7 @@ struct Index {
       this.touchpadMode = false;
       this.desktopInput.setTouchpad(false);
     }
-    this.desktopPanel = DesktopPanel.Closed;
+    this.desktopToolsOpen = false;
     this.toolOffsetX = 0;
     this.toolOffsetY = 0;
     this.toolsHeight = TOOL_SIZE;
@@ -666,14 +660,13 @@ struct Index {
     this.desktopFocusRequested = !this.desktopFocused;
   }
 
-  private selectDesktopPanel(panel: DesktopPanel): void {
-    if (this.desktopPanel === DesktopPanel.Keyboard && panel !== DesktopPanel.Keyboard) this.input = '';
-    this.desktopPanel = panel;
-    if (panel === DesktopPanel.Closed) {
+  private setDesktopToolsOpen(open: boolean): void {
+    this.desktopToolsOpen = open;
+    if (open) {
+      this.desktopInput.release();
+    } else {
       this.focusDesktop();
-      return;
     }
-    this.desktopInput.release();
   }
 
   private clampToolPosition(position: number, viewport: number, size: number): number {
@@ -689,8 +682,7 @@ struct Index {
   }
 
   private toolbarWidth(): number {
-    const width = this.desktopPanel === DesktopPanel.Menu ? 320 : 440;
-    return Math.max(1, Math.min(width, this.drawWidth - TOOL_MARGIN * 2));
+    return Math.max(1, Math.min(244, this.drawWidth - TOOL_MARGIN * 2));
   }
 
   private toolbarY(): number {
@@ -709,7 +701,7 @@ struct Index {
 
   private canFinishPaste(epoch: number, focus: string, revision: number): boolean {
     return this.pageVisible && this.fullscreen && this.mode === 2 && this.clipboardSync &&
-      this.desktopPanel === DesktopPanel.Closed && AppStorage.get<boolean>('hondowsForeground') === true &&
+      !this.desktopToolsOpen && AppStorage.get<boolean>('hondowsForeground') === true &&
       this.clipboardRequestEpoch === epoch && nt.textFocus() === focus && nt.clipboardRevision() === revision;
   }
 
@@ -764,7 +756,7 @@ struct Index {
   private handleKey(event: KeyEvent): boolean {
     if (this.mode !== 2) return false;
     const authorizePaste = this.clipboardSync && this.clipboardPermissionAvailable && this.clipboardPasteAvailable &&
-      !this.clipboardReadAllowed && this.fullscreen && this.desktopPanel === DesktopPanel.Closed;
+      !this.clipboardReadAllowed && this.fullscreen && !this.desktopToolsOpen;
     return this.desktopInput.key(event, authorizePaste);
   }
 
@@ -902,14 +894,8 @@ struct Index {
 
   private toggleTouchpad(): void {
     this.touchpadMode = !this.touchpadMode;
-    this.selectDesktopPanel(DesktopPanel.Closed);
+    this.setDesktopToolsOpen(false);
     this.desktopInput.setTouchpad(this.touchpadMode);
-  }
-
-  private sendManualInput(): void {
-    if (this.input) nt.text(this.input);
-    this.input = '';
-    this.selectDesktopPanel(DesktopPanel.Closed);
   }
 
   private async closeWindows(): Promise<void> {
@@ -924,7 +910,7 @@ struct Index {
   }
 
   private async confirmClosingWindows(): Promise<void> {
-    this.selectDesktopPanel(DesktopPanel.Closed);
+    this.setDesktopToolsOpen(false);
     const action = this.getUIContext().getPromptAction();
     const recovery = this.shutdownRecovery;
     const buttons: promptAction.Button[] = [{ text: '取消', color: '#455E74' }, { text: '关闭 Windows', color: '#9D302F' }];
@@ -1255,29 +1241,12 @@ struct Index {
   @Builder
   private DesktopTools() {
     if (this.drawWidth > 1) {
-      if (this.desktopPanel !== DesktopPanel.Closed) {
-        Blank().width('100%').height('100%').onClick(() => this.selectDesktopPanel(DesktopPanel.Closed));
-        Column({ space: 6 }) {
-          if (this.desktopPanel === DesktopPanel.Menu) {
-            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
-              this.DesktopToolButton(this.touchpadMode ? '关闭触控板模式' : '触控板模式', this.touchpadMode,
-                () => this.toggleTouchpad());
-              this.DesktopToolButton('键盘', false, () => this.selectDesktopPanel(DesktopPanel.Keyboard));
-              this.DesktopToolButton('关闭 Windows', false, () => void this.closeWindows());
-            }.width('100%');
-          } else {
-            TextInput({ placeholder: '输入文字', text: this.input }).id('windows-manual-input')
-              .fontColor(TOOL_TEXT).placeholderColor('#C8DDDF').backgroundColor('#344E55')
-              .maxLength(1024).width('100%').onChange((value: string) => this.input = value)
-              .onSubmit(() => this.sendManualInput());
-            Row() {
-              this.DesktopToolButton('取消', false, () => {
-                this.input = '';
-                this.selectDesktopPanel(DesktopPanel.Closed);
-              });
-              this.DesktopToolButton('输入到 Windows', false, () => this.sendManualInput());
-            }.width('100%').justifyContent(FlexAlign.End);
-          }
+      if (this.desktopToolsOpen) {
+        Blank().width('100%').height('100%').onClick(() => this.setDesktopToolsOpen(false));
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
+          this.DesktopToolButton(this.touchpadMode ? '关闭触控板模式' : '触控板模式', this.touchpadMode,
+            () => this.toggleTouchpad());
+          this.DesktopToolButton('关闭 Windows', false, () => void this.closeWindows());
         }.width(this.toolbarWidth()).padding(4).backgroundColor(PANEL_BACKGROUND).borderRadius(12)
           .position({
             x: this.clampToolPosition(this.toolX() + (TOOL_SIZE - this.toolbarWidth()) / 2, this.drawWidth, this.toolbarWidth()),
@@ -1285,12 +1254,12 @@ struct Index {
           }).onAreaChange((_old: Area, area: Area) => this.toolsHeight = Number(area.height));
       }
       Button({ type: ButtonType.Circle }) {
-        SymbolGlyph(this.desktopPanel === DesktopPanel.Closed ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_up'))
+        SymbolGlyph(this.desktopToolsOpen ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
           .fontSize(18).fontColor([TOOL_TEXT]);
       }.width(TOOL_SIZE).height(TOOL_SIZE).id('desktop-tools').backgroundColor(TOOL_BACKGROUND)
         .accessibilityGroup(true).accessibilityText('桌面工具').accessibilityDescription('桌面工具')
         .position({ x: this.toolX(), y: this.toolY() })
-        .onClick(() => this.selectDesktopPanel(this.desktopPanel === DesktopPanel.Closed ? DesktopPanel.Menu : DesktopPanel.Closed))
+        .onClick(() => this.setDesktopToolsOpen(!this.desktopToolsOpen))
         .gesture(PanGesture({ distance: 5 }).onActionStart((event: GestureEvent) => {
           this.dragToolX = this.toolX();
           this.dragToolY = this.toolY();
