@@ -156,6 +156,10 @@ Release 1000186 的 CPU 样本将热点指向 DIB 内存分配、字体匹配和
 
 Release 1000190 减少了客体地址分配时对已占用范围的重复查找。DIB 探针每组创建和删除 360 次，七组中位数由上版的 22.95 ms 降到 10.87 ms。关闭 DLL 缓存和服务诊断时，平板上两次冷启动测得 2.04–2.10 秒。Explorer 自身的 DLL 映像映射累计约 390–411 ms。Android 同镜像关闭 DLL 缓存的对照样本约为 0.83–0.93 秒。
 
+Release 1000192 在绑定 ARM64 系统调用时记录各入口的服务号和分发类型。鸿蒙读取大 PE 段时先触及即将写入的目标页。在同一实验构建中交替采样，Explorer 的映像布局累计时间由直接读取的 287–289 ms 降到 240–244 ms，计时包含目标页写入。签名 Release 1000192 关闭 DLL 缓存和服务诊断后，三次冷启动为 1.88、1.99、2.00 秒。同一 Windows 镜像的 Android 对照包新会话为 0.87 秒。首个窗口可见前耗时最长的一次尺寸调整，鸿蒙为 0.29–0.41 秒，Android 约 0.15 秒。
+
+在 Release 1000192 的另一个 Hiperf 样本中，用 `--clockid realtime` 将采样时间与启动日志对齐。耗时 343 ms 的尺寸调整中，主线程的用户态样本仍集中在匿名 DIB 的地址分配、Windows 的 `UIRibbon.dll` 和系统调用分发。总耗时以关闭 Hiperf 和服务诊断时的样本为准。
+
 开发验收使用应用私有目录中的 `install.log`、`session.log` 和 `graphics.log`。原生图形探针通过 HarmonyOS Create IPC 子进程查询 Vulkan 驱动与外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用平行窗的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
@@ -353,6 +357,8 @@ Release 1000181 在一次新会话打开资源管理器后，用 `ExplorerNaviga
 Release 1000188 在同一平板上首次测得 0.982–0.991 秒，随后三次为 0.542–0.569 秒。使用了同一套 C、D 盘、显示分辨率及探针坐标。
 
 Release 1000190 在同一流程中首次测得 0.879–0.888 秒，随后三次为 0.505–0.652 秒。
+
+Release 1000192 在首次导航中测得 0.948–0.957 秒，后三次为 0.515–0.556 秒。Android 对照包在新会话中用同一客体探针测得首次 0.548–0.557 秒，后三次为 0.454–0.552 秒。两边均为 240 DPI，鸿蒙桌面为 2800×1840，Android 为 3000×1920。
 
 跨进程管道可用下列探针复测。在 Windows 的「运行」中打开生成的程序，检查 `C:\NamedPipeProbe.txt` 中的 `PIPE PASS`。
 

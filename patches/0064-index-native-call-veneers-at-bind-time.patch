@@ -1,0 +1,226 @@
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index fbfc7bf..38b7f33 100644
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -17,8 +17,9 @@
+ #include <cstdlib>
+ #include <chrono>
+ #include <cstring>
+ #include <ctime>
++#include <memory>
+ #include <new>
+ #ifdef __OHOS__
+ #include <fcntl.h>
+ #include <sys/mman.h>
+@@ -51,11 +52,25 @@ std::deque<std::string> g_names;  // owns the names of unimplemented services (n
+ 
+ #ifdef __OHOS__
+ using Stub = std::pair<u64, u32>;
+ using Stubs = std::vector<Stub>;
++constexpr u64 kVeneerSize = 32, kVeneerFault = 16;
++enum class DirectNt : u8 { None, Poll, QueryKey, QueryValue, Native, CallbackReturn, Win32kLeaf };
++
++struct DirectService {
++    u32 number;
++    DirectNt kind;
++};
++
++struct BoundStubs {
++    Stubs traps;
++    u64 veneer_base = 0;
++    std::vector<DirectService> direct;
++};
++
+ // Separate tables for ntdll, win32u and the WOW64 Win32k thunks. Signal
+ // handlers can read a table after its guest instructions have been replaced.
+-std::atomic<const Stubs*> g_patched[3];
++std::atomic<const BoundStubs*> g_patched[3];
+ #endif
+ }  // namespace
+ 
+ #ifdef __OHOS__
+@@ -74,10 +89,10 @@ static u32 syscall_trap_instruction() {
+ int patched_syscall(u64 pc) {
+     for (const auto& table : g_patched) {
+         const auto* sites = table.load(std::memory_order_acquire);
+         if (!sites) continue;
+-        auto it = std::lower_bound(sites->begin(), sites->end(), Stub{pc, 0});
+-        if (it != sites->end() && it->first == pc && *gp<u32>(pc) == syscall_trap_instruction())
++        auto it = std::lower_bound(sites->traps.begin(), sites->traps.end(), Stub{pc, 0});
++        if (it != sites->traps.end() && it->first == pc && *gp<u32>(pc) == syscall_trap_instruction())
+             return static_cast<int>(it->second);
+     }
+     return -1;
+ }
+@@ -111,10 +126,8 @@ bool leaf_enabled(size_t index) {
+     static const bool win32k = std::getenv("POCKETNT_WIN32K_DIRECT");
+     return (index == 0 ? nt : index == 1 && win32k) && !measured && !g_ec && !g_wow && g_verbose < 2;
+ }
+ 
+-enum class DirectNt { None, Poll, QueryKey, QueryValue, Native, CallbackReturn };
+-
+ bool native_dispatch_enabled() {
+     static const bool enabled = std::getenv("POCKETNT_NATIVE_DIRECT");
+     return enabled;
+ }
+@@ -136,24 +149,32 @@ bool native_service(const char* name) {
+     };
+     return std::find(std::begin(names), std::end(names), service) != std::end(names);
+ }
+ 
+-DirectNt direct_nt(const char* name) {
++DirectNt classify_direct_service(u32 number) {
++    const auto& [name, fn] = g_table[number];
++    if (!name || !fn) return DirectNt::None;
+     if (std::strcmp(name, "NtWaitForSingleObject") == 0) return DirectNt::Poll;
+     if (std::strcmp(name, "NtQueryKey") == 0) return DirectNt::QueryKey;
+     if (std::strcmp(name, "NtQueryValueKey") == 0) return DirectNt::QueryValue;
+     if (native_dispatch_enabled() && std::strcmp(name, "NtCallbackReturn") == 0) return DirectNt::CallbackReturn;
+     if (native_service(name)) return DirectNt::Native;
++    if (std::strcmp(name, "NtUserGetProp") == 0 || std::strcmp(name, "NtUserGetAncestor") == 0 ||
++        std::strcmp(name, "NtGdiSelectBitmap") == 0 || std::strcmp(name, "NtGdiSelectFont") == 0 ||
++        std::strcmp(name, "NtGdiGetDCObject") == 0) return DirectNt::Win32kLeaf;
+     return DirectNt::None;
+ }
+ 
+-bool direct_leaf(u32 number) {
+-    const char* name = g_table[number].name;
+-    return name && g_table[number].fn &&
+-           (std::strcmp(name, "NtUserGetProp") == 0 || std::strcmp(name, "NtUserGetAncestor") == 0 ||
+-            std::strcmp(name, "NtGdiSelectBitmap") == 0 || std::strcmp(name, "NtGdiSelectFont") == 0 ||
+-            std::strcmp(name, "NtGdiGetDCObject") == 0 ||
+-            direct_nt(name) != DirectNt::None);
++DirectService find_direct_service(u64 fallback) {
++    for (const auto& table : g_patched) {
++        const auto* sites = table.load(std::memory_order_acquire);
++        if (!sites) continue;
++        const u64 offset = fallback - sites->veneer_base - kVeneerFault;
++        if (offset % kVeneerSize || offset / kVeneerSize >= sites->direct.size()) continue;
++        const auto service = sites->direct[offset / kVeneerSize];
++        if (service.kind != DirectNt::None && *gp<u32>(fallback) == syscall_trap_instruction()) return service;
++    }
++    return {};
+ }
+ 
+ bool try_poll(Thread& thread, u64 handle, u64 alertable, u64 timeout, u64& result) {
+     u64 deadline;
+@@ -229,20 +250,19 @@ extern "C" __attribute__((visibility("hidden")))
+ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+     Thread* th = t_self;
+     if (!th || th->control.load() ||
+         th->in_call.load() || process().exiting.load()) return 0;
+-    const int number = patched_syscall(fallback);
+-    if (number < 0 || !direct_leaf(number)) return 0;
+-    StartupSyscall startup(static_cast<u32>(number), true);
+-    const DirectNt nt = direct_nt(g_table[number].name);
++    const auto [number, nt] = find_direct_service(fallback);
++    if (nt == DirectNt::None) return 0;
++    StartupSyscall startup(number, true);
+     if (nt == DirectNt::CallbackReturn) {
+         if (th->callouts.empty()) return 0;
+         startup.complete();
+         return finish_native_callback(args[0], static_cast<u32>(args[1]), static_cast<NTSTATUS>(args[2]));
+     }
+     if (nt == DirectNt::Native) {
+         if ((number & 0x1000) && !th->win32) return 0;
+-        dispatch_native_service(static_cast<u32>(number), args, fallback + 4);
++        dispatch_native_service(number, args, fallback + 4);
+         return 1;
+     }
+     if (nt == DirectNt::Poll) {
+         if (!try_poll(*th, args[0], args[1], args[2], args[0])) return 0;
+@@ -251,9 +271,9 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+         if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
+             PN_INFO("[nt] direct ARM64 event polling active");
+         return 1;
+     }
+-    if (nt != DirectNt::None) {
++    if (nt != DirectNt::Win32kLeaf) {
+         if (!try_query_registry(args, nt == DirectNt::QueryValue, args[0])) return 0;
+         startup.complete();
+         static std::atomic<bool> announced{false};
+         if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
+@@ -288,28 +308,29 @@ struct DirectLeafPatch {
+     u64 site, fallback;
+     u32 number, branch;
+ };
+ 
+-static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
+-    Stubs leaves;
++static std::vector<DirectLeafPatch> install_direct_leaves(BoundStubs& bindings, const Stubs& sites) {
++    std::vector<std::pair<u64, DirectService>> leaves;
+     for (const auto& site : sites) {
+-        if (direct_leaf(site.second) && AddressSpace::get().readable(site.first + 4, 4) &&
+-            *gp<u32>(site.first + 4) == 0xD65F03C0) leaves.push_back(site);
++        const DirectNt kind = classify_direct_service(site.second);
++        if (kind != DirectNt::None && AddressSpace::get().readable(site.first + 4, 4) &&
++            *gp<u32>(site.first + 4) == 0xD65F03C0) leaves.emplace_back(site.first, DirectService{site.second, kind});
+     }
+     if (leaves.empty()) return {};
+ 
+-    constexpr u64 veneer_size = 32;
+     constexpr u64 half_reach = 64ull << 20;
+     const u64 first = leaves.front().first;
+     const VmPlacement near{0, first > half_reach ? first - half_reach : 0, first + half_reach - 1};
+     auto& vm = AddressSpace::get();
+-    u64 code = 0, bytes = align_up(leaves.size() * veneer_size, kPage);
++    u64 code = 0, bytes = align_up(leaves.size() * kVeneerSize, kPage);
+     if (!nt_success(vm.allocate(code, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, near))) return {};
+ 
+     std::vector<DirectLeafPatch> branches;
++    std::vector<DirectService> direct(leaves.size());
+     for (size_t i = 0; i < leaves.size(); ++i) {
+-        const auto [site, number] = leaves[i];
+-        const u64 veneer = code + i * veneer_size;
++        const auto [site, service] = leaves[i];
++        const u64 veneer = code + i * kVeneerSize;
+         const i64 offset = static_cast<i64>(veneer) - static_cast<i64>(site);
+         if (offset < -(1ll << 27) || offset >= (1ll << 27)) continue;
+         const u32 insns[] = {
+             0x580000d0,  // ldr x16, address at +24
+@@ -320,9 +341,10 @@ static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
+             0xd65f03c0,  // ret
+         };
+         std::memcpy(gp<void>(veneer), insns, sizeof(insns));
+         *gp<u64>(veneer + 24) = reinterpret_cast<u64>(pn_win32k_leaf_entry);
+-        branches.push_back({site, veneer + 16, number,
++        direct[i] = service;
++        branches.push_back({site, veneer + kVeneerFault, service.number,
+                             0x14000000 | (static_cast<u32>(offset / 4) & 0x03ffffff)});
+     }
+     __builtin___clear_cache(gp<char>(code), gp<char>(code + bytes));
+     u32 old = 0;
+@@ -330,17 +352,20 @@ static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
+         u64 released = 0;
+         vm.free(code, released, MEM_RELEASE);
+         return {};
+     }
++    bindings.veneer_base = code;
++    bindings.direct = std::move(direct);
+     return branches;
+ }
+ 
+ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
+     if (sites.empty()) fatal("no compatible Windows NT service stubs in %s", image_name);
+     std::sort(sites.begin(), sites.end());
+     sites.erase(std::unique(sites.begin(), sites.end()), sites.end());
+     auto& vm = AddressSpace::get();
+-    const auto direct = leaf_enabled(index) ? install_direct_leaves(sites) : std::vector<DirectLeafPatch>{};
++    auto bindings = std::make_unique<BoundStubs>();
++    const auto direct = leaf_enabled(index) ? install_direct_leaves(*bindings, sites) : std::vector<DirectLeafPatch>{};
+     auto branch = direct.begin();
+     for (auto i = sites.begin(); i != sites.end();) {
+         u64 page = align_down(i->first, kPage), size = kPage;
+         u32 original = 0, unused = 0;
+@@ -363,9 +388,10 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
+         for (const auto& leaf : direct) sites.emplace_back(leaf.fallback, leaf.number);
+         std::sort(sites.begin(), sites.end());
+         PN_INFO("[%s] prepared %zu direct ARM64 leaf stubs", index == 0 ? "nt" : "win32k", direct.size());
+     }
+-    g_patched[index].store(new Stubs(std::move(sites)), std::memory_order_release);
++    bindings->traps = std::move(sites);
++    g_patched[index].store(bindings.release(), std::memory_order_release);
+     if (!direct.empty()) leaf_stubs_ready.store(true, std::memory_order_release);
+ }
+ 
+ void bind_wow64win_syscalls(u64 base, const ImageInfo& image) {

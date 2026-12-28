@@ -1,0 +1,28 @@
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index 658dccc..1e53ad4 100644
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -420,9 +420,22 @@ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
+     if (!read_image_bytes(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
+     for (auto& sc : img.sections) {
+         u32 raw = std::min<u32>(sc.raw_size, sc.vsize ? static_cast<u32>(align_up(sc.vsize, 0x200)) : sc.raw_size);
+         raw = std::min<u32>(raw, img.size_of_image - std::min(sc.va, img.size_of_image));
+-        if (raw && sc.raw_off && !read_image_bytes(sec.fd, image + sc.va, raw, sc.raw_off)) return false;
++        if (!raw || !sc.raw_off) continue;
++        u8* start = image + sc.va;
++#ifdef __OHOS__
++        // Fault in the destination pages of large sections before the file read.
++        // On HongMeng the copy to fresh pages inside pread is more expensive.
++        // Touch only bytes that this read will replace, leaving zero-fill pages lazy.
++        constexpr u32 kLargeSection = 64 * 1024;
++        if (raw >= kLargeSection) {
++            const auto address = reinterpret_cast<uintptr_t>(start);
++            for (auto page = align_up(address, kPage); page < address + raw; page += kPage)
++                *reinterpret_cast<volatile u8*>(page) = 0;
++        }
++#endif
++        if (!read_image_bytes(sec.fd, start, raw, sc.raw_off)) return false;
+     }
+     make_changes(image, img.size_of_image, img.changes);
+     if (no_atomics() && img.wide) {
+         const auto code = arm64_code(image, img);
