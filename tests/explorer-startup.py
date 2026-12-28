@@ -115,6 +115,56 @@ def print_loading_stage(phases, pid, label, end):
     elapsed = (end - resume.start) / 1e6
     print(f"{label}: {elapsed:.1f} ms elapsed, image mappings active during {covered/1e6:.1f} ms.")
 
+def print_guest_usage(log, phases, pid, activation, launch, end):
+    usage = {}
+    initial = {}
+    window = {}
+    rows = re.findall(r"\[explorer-usage\] (\S+) ((?:-?\d+ ){11}-?\d+)", log)
+    for label, values in rows:
+        owner, tid, stamp, *counters = map(int, values.split())
+        if label == "guest-entry":
+            initial[owner] = tid, counters
+            continue
+        if owner not in initial:
+            continue
+        initial_tid, baseline = initial[owner]
+        diff = [end_value - start_value if min(end_value, start_value) >= 0 else -1
+                for start_value, end_value in zip(baseline, counters)]
+        if tid != initial_tid:
+            diff[3:5] = [-1, -1]
+            diff[7:] = [-1, -1]
+        if owner == pid and label in {"window-create", "window-visible"} and (label == "window-visible" or stamp <= end):
+            usage.setdefault(label, diff)
+            window.setdefault(label, (tid, stamp, counters))
+        elif activation and launch and owner == activation.child and label == "com-reply" and stamp <= launch.start:
+            usage[label] = diff
+    if not usage:
+        return
+    print("Resource usage from guest entry to each checkpoint")
+    print(f"{'Checkpoint':<18} {'Wall (ms)':>10} {'Process U/S (ms)':>19} {'Main U/S (ms)':>17} "
+          f"{'Minor/Major faults':>20} {'Main context switches':>23}")
+    for label, row in usage.items():
+        wall, user, system, thread_user, thread_system, minor, major, sleep, preempt = row
+        process_ms = f"{user/1e6:.1f}/{system/1e6:.1f}" if user >= 0 else "-"
+        thread_ms = f"{thread_user/1e6:.1f}/{thread_system/1e6:.1f}" if thread_user >= 0 else "-"
+        faults = f"{minor}/{major}" if minor >= 0 else "-"
+        switches = f"{sleep}/{preempt}" if sleep >= 0 else "-"
+        print(f"{label:<18} {wall/1e6:10.1f} {process_ms:>19} {thread_ms:>17} "
+              f"{faults:>20} {switches:>23}")
+    create = window.get("window-create")
+    visible = window.get("window-visible")
+    if create and visible and create[0] == visible[0]:
+        start, stop = create[2], visible[2]
+        if min(*start[3:5], *stop[3:5]) >= 0:
+            lower_bound = max((phase.cpu for phase in phases if (phase.pid, phase.tid) == (pid, create[0])
+                               and create[1] <= phase.start and phase.end <= visible[1]), default=0)
+            user, system = stop[3]-start[3], stop[4]-start[4]
+            if user + system + 1_000_000 < lower_bound:
+                print("Window thread getrusage and phase CPU clocks disagree.")
+            else:
+                print(f"Window thread from create to visible: {(stop[0]-start[0])/1e6:.1f} ms wall, "
+                      f"{user/1e6:.1f} ms user CPU, {system/1e6:.1f} ms system CPU.")
+
 
 def print_report(log, capture, first_frame):
     phases = read_phases(log)
@@ -169,6 +219,7 @@ def print_report(log, capture, first_frame):
     if activation and launch:
         print_loading_stage(phases, activation.child, "COM helper resume to Explorer creation request", launch.start)
     print_loading_stage(phases, pid, "Explorer resume to window creation", cabinet.start)
+    print_guest_usage(log, phases, pid, activation, launch, end)
     if visible:
         first_paint = next((phase for phase in phases if phase.name == "first-client-paint"), None)
         if first_paint:
@@ -177,7 +228,7 @@ def print_report(log, capture, first_frame):
 
     for label, kinds in (("First guest loader calls", {"loader-service"}),
                          ("Slow service bodies", {"slow-service"}),
-                         ("Slow directory enumeration phases", {"directory-snapshot", "directory-entries"})):
+                         ("Slow directory enumeration phases", {"directory-read", "directory-snapshot", "directory-entries"})):
         relevant = [phase for phase in phases if phase.name in kinds and phase.end <= end]
         if relevant:
             slow = kinds == {"slow-service"}

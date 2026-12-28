@@ -54,6 +54,18 @@ extract_sections("0051-profile-image-copy-and-startup-services.patch", "android-
                  {"registry.cpp"})
 extract_sections("0053-trace-worker-and-window-surface-setup.patch", "android-worker.patch",
                  {"main.cpp", "win32k/dc.cpp", "win32k/window.cpp"})
+extract_sections("0075-profile-explorer-rpc-and-cpu-usage.patch", "android-usage.patch",
+                 {"explorer_startup.hpp", "nt/alpc.cpp", "win32k/window.cpp"})
+path = stage / "kernel/src/trap.cpp"
+source = path.read_text()
+source, used = re.subn(r'(?m)^        regs\[32\] = g_ntdll\.LdrInitializeThunk;\n',
+    '''        regs[32] = g_ntdll.LdrInitializeThunk;
+        if (startup_services_enabled() && th->tid == process().main_tid &&
+            startup_program(process().image_path, process().command_line)) startup_usage_checkpoint("guest-entry");
+''', source)
+if used != 1 or source.count('#include "log.hpp"') != 1:
+    raise SystemExit("Update the Android probe for the new PocketNT guest entry")
+path.write_text(source.replace('#include "log.hpp"', '#include "log.hpp"\n#include "explorer_startup.hpp"'))
 path = stage / "kernel/src/syscall.cpp"
 source = path.read_text()
 for line, insertion in (
@@ -102,6 +114,7 @@ for phases in slow journal worker; do
 done
 patch -d "$stage" -p1 --batch --fuzz=0 --no-backup-if-mismatch \
     < patches/0056-profile-window-procedures-and-surface-sizes.patch
+patch -d "$stage" -p1 --batch --fuzz=0 --no-backup-if-mismatch < "$stage/android-usage.patch"
 
 platform=$(printf '%s\n' "$sdk"/platforms/android-* | sort -V | tail -n 1)
 javap=${JAVA_HOME:+$JAVA_HOME/bin/}javap

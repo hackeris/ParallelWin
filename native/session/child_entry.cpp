@@ -134,6 +134,8 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
         setenv("POCKETNT_NT_DIRECT", "1", 1);
     if (trace_enabled(home, "trace.native-direct", true))
         setenv("POCKETNT_NATIVE_DIRECT", "1", 1);
+    if (!trace_enabled(home, "trace.dir-batch", true))
+        setenv("POCKETNT_READDIR_COMPAT", "1", 1);
     if (trace_enabled(home, "trace.breakpoint-traps"))
         setenv("POCKETNT_BREAKPOINT_SYSCALL_TRAP", "1", 1);
     if (trace_enabled(home, "trace.shared-images"))

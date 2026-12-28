@@ -200,6 +200,19 @@ zig c++ -target aarch64-windows-gnu -O2 -s -Wl,--subsystem,windows \
   tests/registry-children.cpp -o RegistryChildren.exe -ladvapi32
 ```
 
+Release 1000202 的同包交替试验把 Explorer 启动时的异常分发从约 4490 次降到约 1820 次，两组三次首窗耗时的中位数均约为 1.75 秒。后续发布版沿用原有直调范围。
+
+Release 1000204 批量读取宿主目录，并以文件原名建立 ASCII 大小写不敏感的索引。文件属性查询复用路径解析时取得的元数据。在同一平板上，COM 辅助进程和 Explorer 首次读取 System32 的四条记录为 9.9–11.4 ms，1000203 的兼容读取记录为 15.7–16.8 ms。将 `trace.dir-batch` 写为 `0` 后重开 Windows，可在当前版本中对照 libc 读取方式。四次常规采集的 Explorer 首窗为 1.71–2.01 秒。关闭详细诊断后，首次打开「此电脑」到盘符显示为 0.83–0.84 秒。
+
+开启 `trace.startup-services` 可记录本地 RPC 同步回复，以及客体入口和窗口检查点的资源计数。同一轮中，平板从 COM 辅助进程恢复到请求创建 Explorer 为 199–222 ms，从 Explorer 恢复到创建窗口为 421–491 ms。Android 的单次对照分别约为 74 和 170 ms。Explorer 从恢复到建窗期间，达到记录阈值的同步 RPC 等待在平板上占 22–26 ms，Android 约 7 ms。平板窗口线程的 `getrusage` 与阶段 CPU 时钟读数有差异，报告会显示该情况。
+
+运行目录探针可复测跨批次枚举、创建、改名和删除，以及带中文文件名的大小写不敏感查找。探针在 Windows 临时目录创建 1501 项，完成后清理这些条目，并把结果写到 C 盘的 `DirectoryEnumeration.txt`。
+
+```bash
+zig c++ -target aarch64-windows-gnu -O2 -s -Wl,--subsystem,windows \
+  tests/directory-enumeration.cpp -o DirectoryEnumeration.exe
+```
+
 在同一实验构建中，串行读取和缓存同步的两次冷启动为 1.75 和 2.02 秒，并行读取以及并行读取加缓存同步的样本分别为 1.96 和 1.91 秒。新进程写入 8 MiB 已分配内存的拷贝中位数为鸿蒙 0.43 ms、Android 0.35 ms。换成尚未触及的匿名页后为 4.29 和 1.71 ms。同一 Windows 文件读入新页的中位数为 6.58 和 2.84 ms，读入已分配页为 1.71 和 0.99 ms。
 
 在两台设备的同一 Windows 镜像中运行下列探针，结果写入 C 盘的 `PeIoProbe.txt`。探针以 `shell32.dll` 为输入，重复读取相同的 8 MiB，并核对每次读到的内容。
