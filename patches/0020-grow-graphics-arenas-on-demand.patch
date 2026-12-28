@@ -1,0 +1,89 @@
+--- a/driver/umd/client.hpp
++++ b/driver/umd/client.hpp
+@@ -55,10 +55,13 @@
+     u32 context = 0;  // whose commands these are
+
+ private:
++    struct Range { u32 arena, offset, size; };
++
+     bool connect();
+     bool escape(u32 op, u32 a, u32& b, u64& p);
+     void wake();
+     u32 add_arena(gpu::ArenaKind kind, u64 size);
++    Range grow_pool(gpu::ArenaKind kind, u32 bytes, u32& next_size);
+     void reclaim();
+
+     gpu::Header* header_ = nullptr;
+@@ -66,10 +69,10 @@
+     u32 head_ = 0, pending_ = 0, serial_ = 1;
+     std::vector<u8*> bases_{nullptr};
+
+-    struct Range { u32 arena, offset, size; };
+     struct Pool {
+         std::vector<Slice> free[16];  // of 256 bytes, 512, ... up to 4 MB
+         Range bump{};
++        u32 next_small_arena = 0, next_large_arena = 0;
+         std::vector<Range> big;       // free parts of the arenas for larger ones
+     } pools_[2];
+     struct Used { Slice slice; u32 serial; };
+--- a/driver/umd/client.cpp
++++ b/driver/umd/client.cpp
+@@ -23,7 +23,7 @@
+     UINT size, context;
+ };
+ LONG(WINAPI* g_escape)(const KmtEscape*);
+-constexpr u32 kArena = 64u << 20, kLargest = 4u << 20;
++constexpr u32 kFirstArena = 4u << 20, kMaxArena = 64u << 20, kLargest = 4u << 20;
+ }  // namespace
+
+ bool Client::escape(u32 op, u32 a, u32& b, u64& p) {
+@@ -128,6 +128,17 @@
+     return b;
+ }
+
++Client::Range Client::grow_pool(gpu::ArenaKind kind, u32 bytes, u32& next_size) {
++    const u32 target = next_size ? next_size : kFirstArena;
++    const u64 required = u64(bytes) + gpu::kArenaTail;
++    const u64 size = required > target ? required : target;
++    const u32 arena = add_arena(kind, size);
++    if (!arena) return {};
++    // A large individual resource gets a suitably sized arena without raising the pool's target.
++    if (size <= kMaxArena) next_size = target < kMaxArena ? target * 2 : kMaxArena;
++    return {arena, 0, static_cast<u32>(size - gpu::kArenaTail)};
++}
++
+ void Client::reclaim() {
+     while (used_at_ < used_.size() && done(used_[used_at_].serial)) {
+         const Slice& s = used_[used_at_++].slice;
+@@ -174,14 +185,14 @@
+                 p.free[__builtin_ctz(part) - 8].push_back({p.bump.arena, p.bump.offset, part, u8(kind)});
+                 p.bump.offset += part, p.bump.size -= part;
+             }
+-            u32 a = add_arena(kind, kArena);
+-            if (!a) return {};
+-            p.bump = {a, 0, kArena - gpu::kArenaTail};
++            p.bump = grow_pool(kind, size, p.next_small_arena);
++            if (!p.bump.arena) return {};
+         }
+         Slice s{p.bump.arena, p.bump.offset, size, u8(kind)};
+         p.bump.offset += size, p.bump.size -= size;
+         return s;
+     }
++    if (size > UINT32_MAX - 0xFFFF) return {};
+     size = (size + 0xFFFF) & ~0xFFFFu;
+     for (int pass = 0; pass < 3; ++pass) {
+         for (size_t i = 0; i < p.big.size(); ++i) {
+@@ -196,10 +207,9 @@
+             reclaim();
+             if (used_bytes_ > 256u << 20) wait(used_[used_at_].serial), reclaim();
+         } else if (pass == 1) {
+-            u32 room = size > kArena - gpu::kArenaTail ? size : kArena - gpu::kArenaTail;
+-            u32 a = add_arena(kind, u64(room) + gpu::kArenaTail);
+-            if (!a) return {};
+-            p.big.push_back({a, 0, room});
++            const auto room = grow_pool(kind, size, p.next_large_arena);
++            if (!room.arena) return {};
++            p.big.push_back(room);
+         }
+     }
+     return {};

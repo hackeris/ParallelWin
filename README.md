@@ -374,6 +374,10 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 \
 
 将测试程序放入 D 盘。开启「图形加速」并打开 Windows，再运行 `D:\Hondows-Graphics-Transport.exe`。预期日志报告三轮 Vulkan 拷贝、256 个像素以及设备支持时的时间戳查询通过校验，进程退出码为 0。
 
+Direct3D 的上传和读回缓冲从 4 MiB 起按需分配，Vulkan 图像内存块从 8 MiB 起。两者的池大小逐步增长，大资源按所需大小分配。传入 `growth` 可验证分配扩容、提交后复用，以及同时使用五张纹理后销毁重建。传入 `hold` 可在小纹理测试通过后保持渲染进程 35 秒，用会话日志里的渲染进程 PID 运行 `hidumper --mem`。
+
+同一台 SLG-W10 上，签名 Release 1000109 和 1000111 运行同一个 ARM64 小纹理探针时，渲染进程的 DMA 占用从 128 MiB 降到 8 MiB，PSS 从约 212 MiB 降到 50 MiB。单次对照中，首次分配上传和读回缓冲的耗时从 33.3 ms 降到 9.9 ms。 ARM64、x64 和 x64 的 Vulkan 1.2 兼容档均通过扩容与纹理重建测试。x64 的 SDL 3 Direct3D 11 流式纹理和缩放回归通过。
+
 鸿蒙渲染器用实际的 Vulkan 图像格式和用途查询 MSAA 采样数，并向 Direct3D 报告同一 DXGI 格式族共同支持的采样数。签名 Release 1000045 上，SLG-W10 的 Maleoon 920 通过了 ARM64 和 x64 的 BGRA8、BGRA8 sRGB 配合 D24S8 的 2×、4× 绘制与像素读回。该设备的 RGBA8 格式族保持单采样，驱动缺少其中 SNORM 格式作为颜色附件的支持。 [Direct3D 格式能力](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d10ddi_checkformatsupport) [Vulkan 图像格式查询](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetPhysicalDeviceImageFormatProperties.html)
 
 用以下探针复测 Direct3D 11 的 `GenerateMips`。复测 x64 时，将编译目标换为 `x86_64-windows-gnu`。开启「图形加速」后运行，检查日志中的 `D3D11_MIPS` 结果。

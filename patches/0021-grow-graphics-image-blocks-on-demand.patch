@@ -1,0 +1,35 @@
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -753,16 +753,20 @@
+     u32 type = 0;
+     std::vector<std::pair<u64, u64>> free;  // offset, size; in order
+     u64 size = 0;
++    bool pooled = false;
+ };
+ std::vector<MemoryBlock> g_blocks;
+
+ Piece take_memory(const VkMemoryRequirements& r) {
+     u32 t = memory_type(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+     u64 align = std::max<u64>(r.alignment, 4096), size = (r.size + 4095) & ~4095ull;
++    constexpr u64 first_block = 8u << 20, max_block = 64u << 20;
++    u64 next_block = first_block;
+     for (u32 pass = 0; pass < 2; ++pass) {
+         for (u32 b = 0; b < g_blocks.size(); ++b) {
+             auto& m = g_blocks[b];
+             if (m.type != t || !m.memory) continue;
++            if (m.pooled) next_block = std::max(next_block, std::min(max_block, m.size * 2));
+             for (size_t i = 0; i < m.free.size(); ++i) {
+                 auto [at, room] = m.free[i];
+                 u64 start = (at + align - 1) & ~(align - 1);
+@@ -776,7 +780,10 @@
+         if (pass) break;
+         MemoryBlock m;
+         m.type = t;
+-        m.size = std::max<u64>(size, size > 16u << 20 ? size : 64u << 20);
++        // Base pool growth on live blocks of this memory type. Large resources
++        // keep their own allocation and do not raise the pool's block size.
++        m.pooled = size <= (16u << 20);
++        m.size = m.pooled ? std::max(size, next_block) : size;
+         VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, m.size, t};
+         if (VkResult e = vkAllocateMemory(g_dev, &ma, nullptr, &m.memory)) die("out of memory", e);
+         m.free.push_back({0, m.size});
