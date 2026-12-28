@@ -477,6 +477,17 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/d3d11-depth-stencil.cpp
 
 签名 Release 1000117 在 SLG-W10 的 Maleoon 920 上通过 ARM64 和 x64 硬件路径的测试。x64 探针在 Vulkan 1.2 兼容档也通过。探针逐像素检查各 mip 层和数组切片，覆盖应用映射前的连续复制，以及 CPU 写入后再上传和读回。渲染器在 Vulkan 中分别传输深度和模板，并在读回完成后组合为 Windows 的纹理字节布局。上一版的硬件路径在两种格式中都丢失了模板值。 [Direct3D 资源复制](https://learn.microsoft.com/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-copyresource) · [Vulkan 深度和模板传输](https://docs.vulkan.org/spec/latest/chapters/copies.html)
 
+复测 Direct3D 11 双源混合时，开启「图形加速」后运行探针并检查 `D3D11_DUAL_SOURCE_OK`。探针使用系统的 `d3dcompiler_47.dll` 编译着色器。传入 `warp` 可用 Windows 软件驱动对照。
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/d3d11-dual-source.cpp \
+    -o "ParallelWin-DualSource-$cpu.exe" -ld3d11
+done
+```
+
+签名 Release 1000121 在 SLG-W10 的 Maleoon 920 上通过 ARM64 和 x64 硬件测试，x64 WARP 对照通过。探针在一次绘制中提交两个重叠三角形，逐像素核对 RGBA8、BGRA8 及其 sRGB 格式的结果，并在同一混合状态下更换混合常量和检查颜色写入掩码。渲染器对这些单目标、单采样格式，在支持动态渲染和加速一致颜色读取的设备上，通过片元着色器取得当前像素并按光栅顺序完成混合。 [Direct3D 混合因子](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_blend) · [Vulkan 片元颜色附件读取](https://docs.vulkan.org/spec/latest/chapters/fragops.html#fragops-shader-tileimage-reads)
+
 渲染器根据驱动报告的队列和设备能力选择路径。调试时，在应用的 `files/hondows/gpu.experimental` 写入 `2` 可在支持的设备上强制验证 Vulkan 1.2 路径，并关闭宿主查询重置、几何着色器、双源混合、逻辑操作和空描述符。SLG-W10 的 Maleoon 920 已通过这个档位的拷贝、绘制和时间戳测试，以及 Direct3D 11 硬件绘制和像素读回。Maleoon 916 需要在实际设备上验证原生子进程、外部内存、客体像素读回与上屏。 [鸿蒙原生子进程接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/capi-native-child-process-h)
 
 项目使用 [GPL-3.0](LICENSE)。

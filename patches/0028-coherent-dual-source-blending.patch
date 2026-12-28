@@ -1,0 +1,301 @@
+diff --git a/driver/gpu/spirv.hpp b/driver/gpu/spirv.hpp
+--- a/driver/gpu/spirv.hpp
++++ b/driver/gpu/spirv.hpp
+@@ -36,9 +36,13 @@
+     OpAtomicCompareExchange = 230, OpAtomicIAdd = 234, OpAtomicISub = 235, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238,
+     OpAtomicUMax = 239, OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248,
+     OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
+-    OpDemoteToHelperInvocation = 5380,
++    OpColorAttachmentReadEXT = 4160, OpDemoteToHelperInvocation = 5380,
+ };
+-enum Storage : u32 { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7, StorageBuffer = 12 };
++enum Storage : u32 {
++    UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7,
++    PushConstant = 9, StorageBuffer = 12, TileImageEXT = 4172
++};
++constexpr u32 kTileImageColorReadAccessEXT = 4166, kDimTileImageDataEXT = 4173;
+ enum Decoration : u32 {
+     Block = 2, ArrayStride = 6, BuiltIn = 11, NoPerspective = 13, Flat = 14, Patch = 15, Centroid = 16, Sample = 17, NonWritable = 24,
+     NonReadable = 25, Stream = 29, Location = 30, Component = 31, Index = 32, Binding = 33, DescriptorSet = 34, Offset = 35, XfbBuffer = 36,
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -29,6 +29,12 @@
+     u32 offset;
+ };
+ 
++struct TileBlend {
++    u8 src, dst, op, src_alpha, dst_alpha, op_alpha;
++    bool enabled() const { return src != 0; }
++    bool operator==(const TileBlend&) const = default;
++};
++
+ // What a translation depends on besides the bytecode.
+ struct Key {
+     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
+@@ -36,6 +42,7 @@
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
++    TileBlend tile_blend{};     // pixel shader: blend both outputs with the current UNORM color attachment
+     u8 patch = 0;               // hull shader: control points that come in
+     u32 pass = 0;               // hull shader: the registers that come in, for one that only passes its control points on
+     std::vector<StreamOut> so;
+@@ -43,6 +50,7 @@
+     u32 so_id = 0;              // which declaration that is
+     bool operator==(const Key& o) const {
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
++        if (tile_blend != o.tile_blend) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i]) return false;
+         for (int i = 0; i < 8; ++i) if (out[i] != o.out[i]) return false;
+         return true;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -574,7 +574,8 @@
+         T t = stage_ == Stage::Pixel && i < 8 ? T(key_.out[i] == 1 ? U : key_.out[i] == 2 ? I : F) : F;
+         r.link_type = t;
+         bool linked = r.system.empty() || key_.link_all || stage_ == Stage::Hull;
+-        if (linked) {
++        const bool tile_output = stage_ == Stage::Pixel && key_.tile_blend.enabled() && i < 2;
++        if (linked && !(tile_output && i == 1)) {
+             u32 ty = type(t, 4);
+             if (stage_ == Stage::Hull) ty = m_.array(ty, std::max(out_points_, 1u));
+             r.link = m_.global(Output, ty);
+@@ -588,7 +589,7 @@
+             info_.outputs |= 1u << (i & 31);
+         }
+         if (stage_ == Stage::Hull) return r;
+-        bool direct = r.system.empty() && t == F && !index_out_ && key_.so.empty();
++        bool direct = !tile_output && r.system.empty() && t == F && !index_out_ && key_.so.empty();
+         if (direct) {
+             r.var = r.link;
+             r.storage = Output;
+@@ -706,6 +707,75 @@
+ 
+     // Copies the output registers to where Vulkan looks for them: at the end, or for each vertex emitted.
+     std::vector<u32> clip_, cull_;  // variables' sizes are known once all is declared
++    u32 blend_with_tile(u32 source) {
++        const u32 vec = m_.f32(4);
++        const u32 zero = m_.null(vec);
++        const u32 one = m_.splat(m_.cf(1), vec, 4);
++        m_.cap(kTileImageColorReadAccessEXT);
++        m_.ext("SPV_EXT_shader_tile_image");
++        const u32 image = m_.type(OpTypeImage, {m_.f32(), kDimTileImageDataEXT, 0, 0, 0, 2, 0});
++        const u32 tile = m_.global(TileImageEXT, image);
++        m_.decorate(tile, Location, {0});
++        const u32 dest = m_.op(OpColorAttachmentReadEXT, vec, {m_.op(OpLoad, image, {tile})});
++        const auto second_output = out_.find(1);
++        const u32 weight = second_output == out_.end() ? zero : m_.op(OpLoad, vec, {second_output->second.var});
++
++        const auto clamp = [&](u32 v) { return m_.glsl(NClamp, vec, {v, zero, one}); };
++        source = clamp(source);
++        const u32 second = clamp(weight);
++        u32 blend_constant = 0;
++        const auto constant = [&] {
++            if (!blend_constant) {
++                const u32 block = m_.own_type(OpTypeStruct, {vec});
++                m_.decorate(block, Block);
++                m_.decorate_member(block, 0, Offset, {0});
++                const u32 push = m_.global(PushConstant, block);
++                const u32 value = m_.op(OpAccessChain, m_.pointer(PushConstant, vec), {push, m_.cu(0)});
++                blend_constant = clamp(m_.op(OpLoad, vec, {value}));
++            }
++            return blend_constant;
++        };
++        const auto alpha = [&](u32 v) { return m_.op(OpVectorShuffle, vec, {v, v, 3, 3, 3, 3}); };
++        const auto inverse = [&](u32 v) { return m_.op(OpFSub, vec, {one, v}); };
++        const auto factor = [&](u32 f) -> u32 {
++            switch (f) {
++            case 1: return zero;
++            case 2: return one;
++            case 3: return source;
++            case 4: return inverse(source);
++            case 5: return alpha(source);
++            case 6: return inverse(alpha(source));
++            case 7: return alpha(dest);
++            case 8: return inverse(alpha(dest));
++            case 9: return dest;
++            case 10: return inverse(dest);
++            case 11: {
++                u32 rgb = m_.glsl(NMin, vec, {alpha(source), inverse(alpha(dest))});
++                return m_.op(OpVectorShuffle, vec, {rgb, one, 0, 1, 2, 7});
++            }
++            case 14: return constant();
++            case 15: return inverse(constant());
++            case 16: return second;
++            case 17: return inverse(second);
++            case 18: return alpha(second);
++            case 19: return inverse(alpha(second));
++            default: return one;
++            }
++        };
++        const auto apply = [&](u32 sf, u32 df, u32 op) {
++            if (op == 4 || op == 5) return m_.glsl(op == 4 ? NMin : NMax, vec, {source, dest});
++            const u32 s = m_.op(OpFMul, vec, {source, factor(sf)});
++            const u32 d = m_.op(OpFMul, vec, {dest, factor(df)});
++            if (op == 2) return m_.op(OpFSub, vec, {s, d});
++            if (op == 3) return m_.op(OpFSub, vec, {d, s});
++            return m_.op(OpFAdd, vec, {s, d});
++        };
++        const auto& blend = key_.tile_blend;
++        const u32 rgb = apply(blend.src, blend.dst, blend.op);
++        const u32 a = apply(blend.src_alpha, blend.dst_alpha, blend.op_alpha);
++        return m_.op(OpVectorShuffle, vec, {rgb, a, 0, 1, 2, 7});
++    }
++
+     void store_outputs() {
+         if (stage_ == Stage::Hull) return;
+         u32 clip_n = 0, cull_n = 0, clip = 0, cull = 0;
+@@ -727,7 +797,10 @@
+                 (void)st;
+                 return value = m_.op(OpLoad, m_.f32(4), {from});
+             };
+-            if (r.link && (r.link != r.var || out_array_)) m_.put(OpStore, {r.link, as(whole(), F, T(r.link_type), 4)});
++            if (r.link && (r.link != r.var || out_array_)) {
++                const u32 value = i == 0 && key_.tile_blend.enabled() ? blend_with_tile(whole()) : whole();
++                m_.put(OpStore, {r.link, as(value, F, T(r.link_type), 4)});
++            }
+             for (auto& s : r.system) {
+                 switch (s.name) {
+                 case N_POSITION: m_.put(OpStore, {builtin(BPosition, Output, m_.f32(4)), whole()}); break;
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -119,6 +119,7 @@
+ u32 g_timestamp_bits = 0;
+ PFN_vkGetMemoryFdPropertiesKHR p_fd_types;
+ VkPhysicalDeviceFeatures g_can;
++bool g_tile_blend = false;
+ 
+ // These are of Vulkan 1.2 and 1.3: an older driver may have them as extensions.
+ #define PNT_LATER(X)                                                                                                        \
+@@ -347,7 +348,17 @@
+     if (want("VK_KHR_maintenance5")) chain(m5);
+     VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+     if (want("VK_EXT_custom_border_color")) chain(border);
++    VkPhysicalDeviceShaderTileImageFeaturesEXT tile{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT};
++    if (!g_old && !lacks("tile-blend") && want(VK_EXT_SHADER_TILE_IMAGE_EXTENSION_NAME)) chain(tile);
+     vkGetPhysicalDeviceFeatures2(g_physical, &f);
++    if (tile.shaderTileImageColorReadAccess && v13.dynamicRendering && !f.features.dualSrcBlend) {
++        VkPhysicalDeviceShaderTileImagePropertiesEXT tile_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT};
++        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &tile_props};
++        vkGetPhysicalDeviceProperties2(g_physical, &props);
++        g_tile_blend = tile_props.shaderTileImageCoherentReadAccelerated;
++    }
++    tile.shaderTileImageColorReadAccess = g_tile_blend;
++    tile.shaderTileImageDepthReadAccess = tile.shaderTileImageStencilReadAccess = VK_FALSE;
+     bool draws_streamed = false;
+     if (has_xfb) {
+         VkPhysicalDeviceTransformFeedbackPropertiesEXT xp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};
+@@ -388,6 +399,7 @@
+     if (tell) log("[gpu] requested Vulkan %u.%u, queue %u, host query reset %u, geometry %u, dual-source blend %u, logic op %u",
+                   VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api), g_queue_family, g_host_query_reset,
+                   g_can.geometryShader, g_can.dualSrcBlend, g_can.logicOp);
++    if (tell && g_tile_blend) log("[gpu] dual-source shader blending uses coherent color attachment reads");
+     auto proc = [&](auto& p, const char* name) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(vkGetDeviceProcAddr(g_dev, name)); };
+     proc(p_fd, "vkGetMemoryFdKHR");
+ #ifdef __OHOS__
+@@ -1148,12 +1160,18 @@
+ std::unordered_map<Bytes, VkPipelineLayout, BytesHash> g_pipeline_layouts;
+ VkDescriptorSetLayout g_empty_set;
+ 
+-VkPipelineLayout pipeline_layout(const VkDescriptorSetLayout* sets, u32 n) {
++VkPipelineLayout pipeline_layout(const VkDescriptorSetLayout* sets, u32 n, bool tile_blend = false) {
+     Bytes k;
+     k.b.assign(reinterpret_cast<const u8*>(sets), reinterpret_cast<const u8*>(sets + n));
++    k.b.push_back(tile_blend);
+     auto& l = g_pipeline_layouts[k];
+     if (!l) {
+         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, n, sets};
++        const VkPushConstantRange blend_factor{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float)};
++        if (tile_blend) {
++            li.pushConstantRangeCount = 1;
++            li.pPushConstantRanges = &blend_factor;
++        }
+         VK(vkCreatePipelineLayout(g_dev, &li, nullptr, &l));
+     }
+     return l;
+@@ -1217,6 +1235,7 @@
+ struct Pipeline {
+     VkPipeline pipeline = {};
+     VkPipelineLayout layout = {};
++    bool tile_blend = false;
+ };
+ struct KeyHash {
+     size_t operator()(const PipelineKey& k) const { return hash(&k, sizeof k); }
+@@ -1280,7 +1299,8 @@
+         set = v->set;
+         n = std::max(n, set_of(i) + 1);
+     }
+-    p.layout = pipeline_layout(sets, n);
++    p.tile_blend = k.stage[0] && k.stage[0]->key.tile_blend.enabled();
++    p.layout = pipeline_layout(sets, n, p.tile_blend);
+     std::vector<VkPipelineShaderStageCreateInfo> stages;
+     for (u32 i = 0; i < 5; ++i)
+         if (k.stage[i]) stages.push_back({VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, kStageBits[i], k.stage[i]->module, "main", nullptr});
+@@ -1883,6 +1903,31 @@
+         }
+ }
+ 
++bool uses_second_source(const BlendTarget& blend) {
++    for (u32 f : {blend.src, blend.dst, blend.src_alpha, blend.dst_alpha})
++        if (f >= 16 && f <= 19) return true;
++    return false;
++}
++
++const BlendTarget* tile_blend(const Context& x) {
++    if (!g_tile_blend) return nullptr;
++    const auto* blend = g_blends.get(x.blend);
++    const auto* target = g_views.get(x.targets.target[0]);
++    if (!blend || !blend->is.target[0].enable || !uses_second_source(blend->is.target[0]) ||
++        !target || !target->view || target->samples != 1 ||
++        !(g_header->formats[target->is.format] & Blendable)) return nullptr;
++    switch (target->format) {
++    case VK_FORMAT_R8G8B8A8_UNORM:
++    case VK_FORMAT_B8G8R8A8_UNORM:
++    case VK_FORMAT_R8G8B8A8_SRGB:
++    case VK_FORMAT_B8G8R8A8_SRGB: break;
++    default: return nullptr;
++    }
++    for (u32 i = 1; i < 8; ++i)
++        if (g_views.get(x.targets.target[i])) return nullptr;
++    return &blend->is.target[0];
++}
++
+ // Blending with two sources, on a GPU that has not got it: first what is there times its factor, for which the shader's
+ // second colour comes out as its first, then the first colour is added. Whether that gives the same here. (A count of
+ // pixels that is under way counts these twice.)
+@@ -1890,6 +1935,7 @@
+ bool two_passes() {
+     if (g_can.dualSrcBlend) return false;
+     auto& x = *g_ctx;
++    if (tile_blend(x)) return false;
+     auto* blend = g_blends.get(x.blend);
+     if (!blend || !blend->is.target[0].enable || x.targets.uav_count) return false;  // what a shader writes, it writes once
+     for (u32 i = 1; i < 8; ++i)
+@@ -1942,8 +1988,13 @@
+         if (blend) k.blend[i] = blend->is.target[i];
+         if (v->type || !(g_header->formats[v->is.format] & Blendable)) k.blend[i].enable = 0;
+     }
+-    if (blend && k.blend[0].enable && g_can.dualSrcBlend)
+-        for (u32 f : {k.blend[0].src, k.blend[0].dst, k.blend[0].src_alpha, k.blend[0].dst_alpha}) key[0].dual_source |= f >= 16;
++    if (k.blend[0].enable && g_can.dualSrcBlend) key[0].dual_source = uses_second_source(k.blend[0]);
++    if (sh[0]) {
++        if (const auto* b = tile_blend(x)) {
++            key[0].tile_blend = {u8(b->src), u8(b->dst), u8(b->op), u8(b->src_alpha), u8(b->dst_alpha), u8(b->op_alpha)};
++            k.blend[0].enable = 0;
++        }
++    }
+     if (g_passes == 2) {
+         auto& b = k.blend[0];
+         if (g_first_pass) {
+@@ -2099,6 +2150,8 @@
+     // Moving buffers and textures into place may need work outside of rendering: there is none now.
+     start_queries();
+     begin_rendering();
++    if (g_pipe->tile_blend && (g_rec.state || g_rec.layout != g_pipe->layout))
++        vkCmdPushConstants(g_cmd, g_pipe->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(x.factor), x.factor);
+     if (g_rec.pipeline != g_pipe->pipeline) {
+         vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe->pipeline);
+         g_rec.pipeline = g_pipe->pipeline;
