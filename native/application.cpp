@@ -262,9 +262,18 @@ napi_value launch(napi_env env, napi_callback_info info)
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     const auto program = argc ? text_value(env, args[0]) : "";
     const auto argument = argc > 1 ? text_value(env, args[1]) : "";
-    const bool sent = !program.empty() && program.front() != '-' &&
-        program.find('\t') == std::string::npos && argument.find('\t') == std::string::npos &&
-        display::send_line("r\t" + program + (argument.empty() ? "" : '\t' + argument));
+    bool sent = false;
+    if (!program.empty() && program.front() != '-' && program.find('\t') == std::string::npos &&
+        argument.find('\t') == std::string::npos) {
+        std::string line = "r";
+        if (program.size() > 3 && program[1] == ':' && (program[2] == '\\' || program[2] == '/')) {
+            const auto last_separator = program.find_last_of("\\/");
+            line += "\t--cwd\t" + program.substr(0, last_separator + 1);
+        }
+        line += '\t' + program;
+        if (!argument.empty()) line += '\t' + argument;
+        sent = display::send_line(line);
+    }
     napi_value result = nullptr;
     napi_get_boolean(env, sent, &result);
     return result;
