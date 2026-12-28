@@ -1,0 +1,168 @@
+diff --git a/kernel/src/main.cpp b/kernel/src/main.cpp
+index 26d64b7..850a992 100644
+--- a/kernel/src/main.cpp
++++ b/kernel/src/main.cpp
+@@ -211,11 +211,11 @@ int pocketnt_main(int argc, char** argv, bool worker) {
+ 
+     // The system account, with the privileges a service starts with (all but a few).
+     if (as_system) set_process_token(system_token_state());
+     StartupSpan host_setup("worker-host-setup", program);
+-    AddressSpace::get().init();
++    auto host_executable = AddressSpace::get().init();
+     win32k::session_register();
+-    trap_init();  // before any Windows code is mapped
++    trap_init(std::move(host_executable));  // before any Windows code is mapped
+     host_setup.finish();
+     worker_init.finish();
+     boot(spec);
+ }
+diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
+index 073caff..d91875d 100644
+--- a/kernel/src/thread.hpp
++++ b/kernel/src/thread.hpp
+@@ -123,9 +123,9 @@ struct Call {
+ void context_from_uc(const ucontext_t* uc, Context& c);
+ void context_to_uc(const Context& c, ucontext_t* uc);
+ 
+ // Installs signal handlers and the seccomp filter. Call before mapping any Windows code.
+-void trap_init();
++void trap_init(std::vector<std::pair<u64, u64>> host_executable);
+ void trap_report_init();  // SIGUSR2 makes a thread log where it is
+ // Per-thread setup: alternate signal stack and host x18 area.
+ void trap_thread_init(Thread* th);
+ 
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+index 4e516fe..a8094ee 100644
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -1118,20 +1118,8 @@ static void on_stop(int, siginfo_t*, void* ucv) {
+ }
+ 
+ // ---- seccomp ------------------------------------------------------------------------------
+ 
+-static void record_host_text() {
+-    FILE* f = std::fopen("/proc/self/maps", "re");
+-    if (!f) fatal("cannot read /proc/self/maps");
+-    char line[512];
+-    while (std::fgets(line, sizeof(line), f)) {
+-        unsigned long long a, b;
+-        char perms[8] = {};
+-        if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[2] == 'x') g_host_text.emplace_back(a, b);
+-    }
+-    std::fclose(f);
+-}
+-
+ #ifndef __OHOS__
+ static void install_seccomp() {
+     // Split ranges so each lies within one 4 GiB window; BPF compares 32 bits at a time.
+     std::vector<std::pair<u64, u64>> parts;
+@@ -1182,13 +1170,13 @@ void trap_report_init() {
+     };
+     sigaction(SIGUSR2, &sa, nullptr);
+ }
+ 
+-void trap_init() {
++void trap_init(std::vector<std::pair<u64, u64>> host_executable) {
+     struct sigaction sa{};
+     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+     sigemptyset(&sa.sa_mask);
+-    record_host_text();
++    g_host_text = std::move(host_executable);
+ #ifndef __OHOS__
+     sa.sa_sigaction = on_sigsys;
+     sigaction(SIGSYS, &sa, nullptr);
+ #endif
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index e0b2c1e..5bf3bdb 100644
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -8,8 +8,9 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <charconv>
+ #include <cstdio>
+ #include <cstring>
+ 
+ #include "image.hpp"
+@@ -48,9 +49,9 @@ int host_prot(u32 p) {
+     }
+     return PROT_NONE;
+ }
+ 
+-void AddressSpace::init() {
++std::vector<std::pair<u64, u64>> AddressSpace::init() {
+     // Phones often give user space 39 bits (512 GB); desktops and boards give 47 or 48.
+     // The stack is in the upper half of it, whether or not the last page is free.
+     const u64 stack = reinterpret_cast<u64>(__builtin_frame_address(0));
+     for (int bits = 47; bits >= 36; --bits) {
+@@ -61,21 +62,36 @@ void AddressSpace::init() {
+             munmap(p, kPage);
+             break;
+         }
+     }
+-    reload_host_ranges();
++    std::vector<std::pair<u64, u64>> executable;
++    reload_host_ranges(&executable);
+     PN_INFO("[vm] user address space limit 0x%llx", static_cast<unsigned long long>(limit_));
++    return executable;
+ }
+ 
+-void AddressSpace::reload_host_ranges() {
++void AddressSpace::reload_host_ranges(std::vector<std::pair<u64, u64>>* executable) {
+     host_.clear();
+     search_hints_.fill({});
+     FILE* f = std::fopen("/proc/self/maps", "re");
+-    if (!f) return;
++    if (!f) {
++        if (executable) fatal("cannot read /proc/self/maps");
++        return;
++    }
+     char line[512];
+     while (std::fgets(line, sizeof(line), f)) {
+-        unsigned long long a, b;
+-        if (std::sscanf(line, "%llx-%llx", &a, &b) == 2) host_.emplace_back(a, b);
++        const char* end = line + std::strlen(line);
++        u64 start, stop;
++        const auto [dash, first] = std::from_chars(static_cast<const char*>(line), end, start, 16);
++        if (first != std::errc{} || dash == end || *dash != '-') continue;
++        const auto [after, second] = std::from_chars(dash + 1, end, stop, 16);
++        if (second != std::errc{} || stop <= start) continue;
++        host_.emplace_back(start, stop);
++        if (!executable) continue;
++        const char* permissions = after;
++        while (permissions < end && (*permissions == ' ' || *permissions == '\t')) ++permissions;
++        if (end - permissions >= 4 && permissions[2] == 'x')
++            executable->emplace_back(start, stop);
+     }
+     std::fclose(f);
+     std::sort(host_.begin(), host_.end());
+ }
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+index 0127159..59caa48 100644
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -41,9 +41,10 @@ struct VmPlacement {
+ class AddressSpace {
+ public:
+     static AddressSpace& get();
+ 
+-    void init();
++    // Reserve guest addresses around the host mappings and return the host executable ranges.
++    std::vector<std::pair<u64, u64>> init();
+     u64 limit() const { return limit_; }                  // first address user mode cannot use
+     // What programs are told: Windows' own number. Phones often have 39 bits of address space, which some
+     // programs take for a mistake; that nothing can be had above limit() looks like memory in use.
+     static constexpr u64 kHighestUserAddress = 0x7FFFFFFEFFFF;
+@@ -118,9 +119,9 @@ private:
+     u64 find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top_down);
+     bool range_free(u64 base, u64 size) const;
+     void split_at(u64 addr);
+     void apply(u64 start, u64 end, u32 state, u32 prot);
+-    void reload_host_ranges();
++    void reload_host_ranges(std::vector<std::pair<u64, u64>>* executable = nullptr);
+     void avoid(u64 base, u64 size);
+     void release_search_hints(u64 base);
+     auto host_after(u64 base) const;
+     const Region* accessible_region(u64 addr, size_t size, bool write) const;

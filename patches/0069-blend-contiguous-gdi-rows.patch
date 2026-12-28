@@ -1,0 +1,193 @@
+diff --git a/kernel/src/win32k/blend.hpp b/kernel/src/win32k/blend.hpp
+index 4455e21..dda190e 100644
+--- a/kernel/src/win32k/blend.hpp
++++ b/kernel/src/win32k/blend.hpp
+@@ -1,6 +1,7 @@
+ // Rows of pixels with alpha on top of others: B8G8R8A8, colours multiplied by alpha.
+ #pragma once
++#include <algorithm>
+ #include <arm_neon.h>
+ 
+ #include "../nt.hpp"
+ 
+@@ -36,5 +37,43 @@ inline void over_row(u32* d, const u32* s, i32 n, u32 solid = 0) {
+     }
+     for (; x < n; ++x) d[x] = over_one(s[x], d[x]);
+ }
+ 
++struct GdiBlend {
++    u8 scale;
++    bool source_alpha;
++
++    u32 pixel(u32 s, u32 d) const {
++        const u32 a = source_alpha ? (s >> 24) * scale / 255 : scale;
++        u32 out = 0;
++        for (int shift = 0; shift < 32; shift += 8) {
++            const u32 v = (s >> shift & 255) * scale / 255 +
++                          ((d >> shift & 255) * (255 - a) + 127) / 255;
++            out |= std::min(v, 255u) << shift;
++        }
++        return out;
++    }
++
++    void row(u32* dest, const u32* src, i32 width) const {
++        // Products, including the rounding term, fit in this exact divide-by-255 range.
++        const auto div255 = [](uint16x8_t p) {
++            return vshrn_n_u16(vaddq_u16(vaddq_u16(p, vdupq_n_u16(1)), vshrq_n_u16(p, 8)), 8);
++        };
++        const uint8x8_t scale8 = vdup_n_u8(scale), full = vdup_n_u8(255);
++        const uint16x8_t rounding = vdupq_n_u16(127);
++        i32 x = 0;
++        for (; x + 8 <= width; x += 8) {
++            const auto s = vld4_u8(reinterpret_cast<const u8*>(src + x));
++            auto d = vld4_u8(reinterpret_cast<const u8*>(dest + x));
++            const auto inverse = vsub_u8(full, source_alpha ? div255(vmull_u8(s.val[3], scale8)) : scale8);
++            for (unsigned channel = 0; channel < 4; ++channel) {
++                const auto front = div255(vmull_u8(s.val[channel], scale8));
++                const auto back = div255(vmlal_u8(rounding, d.val[channel], inverse));
++                d.val[channel] = vqadd_u8(front, back);
++            }
++            vst4_u8(reinterpret_cast<u8*>(dest + x), d);
++        }
++        for (; x < width; ++x) dest[x] = pixel(src[x], dest[x]);
++    }
++};
++
+ }  // namespace pn::win32k
+diff --git a/kernel/src/win32k/dib.cpp b/kernel/src/win32k/dib.cpp
+index fc59c54..6d95dc0 100644
+--- a/kernel/src/win32k/dib.cpp
++++ b/kernel/src/win32k/dib.cpp
+@@ -9,8 +9,9 @@
+ #include "../log.hpp"
+ #include "../object.hpp"
+ #include "../syscall.hpp"
+ #include "../vm.hpp"
++#include "blend.hpp"
+ #include "draw.hpp"
+ #include "window.hpp"
+ 
+ namespace pn::win32k {
+@@ -282,8 +283,9 @@ NTSYS(NtGdiCreateDIBSection) {
+     b->width = d.width;
+     b->height = d.height;
+     b->bpp = static_cast<u16>(d.bpp);
+     b->dib_bits = base;
++    b->private_dib = !b->view;
+     b->dib_stride = d.stride;
+     b->bottom_up = d.bottom_up;
+     b->colors = d.palette;
+     std::memcpy(b->masks, d.masks, sizeof b->masks);
+@@ -631,20 +633,14 @@ NTSYS(NtGdiExtCreatePen) {
+ // NtGdiAlphaBlend(hdc, x, y, cx, cy, hdcSrc, xs, ys, cxs, cys, BLENDFUNCTION, xform)
+ NTSYS(NtGdiAlphaBlend) {
+     auto d = dc_get(c.arg(0)), s = dc_get(c.arg(5));
+     if (!d || !s) return 0;
+-    u32 bf = c.arg32(10), sca = bf >> 16 & 255;
+-    bool per_pixel = bf >> 24 & 1;
+-    PixelOp op = [=](u32 p, u32 q) {
+-        u32 a = per_pixel ? (p >> 24) * sca / 255 : sca, out = 0;
+-        for (int sh = 0; sh < 32; sh += 8) {
+-            u32 v = (p >> sh & 255) * sca / 255 + ((q >> sh & 255) * (255 - a) + 127) / 255;
+-            out |= std::min(v, 255u) << sh;
+-        }
+-        return out;
+-    };
++    const u32 bf = c.arg32(10);
++    const GdiBlend blend{static_cast<u8>(bf >> 16), (bf & 0x1000000) != 0};
++    const PixelOp op = [blend](u32 p, u32 q) { return blend.pixel(p, q); };
++    const PixelRowOp rows = [blend](u32* d, const u32* s, i32 width) { blend.row(d, s, width); };
+     blit(*d, i32(c.arg32(1)), i32(c.arg32(2)), i32(c.arg32(3)), i32(c.arg32(4)), s.get(), i32(c.arg32(6)), i32(c.arg32(7)),
+-         i32(c.arg32(8)), i32(c.arg32(9)), 0xCC0020, &op);
++         i32(c.arg32(8)), i32(c.arg32(9)), 0xCC0020, &op, &rows);
+     return 1;
+ }
+ 
+ // NtGdiTransparentBlt(hdc, x, y, cx, cy, hdcSrc, xs, ys, cxs, cys, color)
+diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
+index fd6a94f..dc5c9de 100644
+--- a/kernel/src/win32k/draw.cpp
++++ b/kernel/src/win32k/draw.cpp
+@@ -383,9 +383,9 @@ static std::shared_ptr<Bitmap> shrink(Bitmap& from, const Rect& part, i32 cx, i3
+     return out;
+ }
+ 
+ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cxs, i32 cys, u32 rop,
+-          const PixelOp* op) {
++          const PixelOp* op, const PixelRowOp* row_op) {
+     if (!dst.surface || !cx || !cy) return;
+     u32 code = rop >> 16 & 0xFF;
+     bool null = false;
+     u32 pat = brush_pixel(dst, *gp<u64>(dst.user + dca::hbrush), null);
+@@ -404,8 +404,12 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
+     Bitmap& db = *dst.surface;
+     if (sb && sb == screen().get() && &db != sb) sb = shown_screen();
+     bool mono = sb && sb->bpp == 1 && db.bpp != 1;
+     bool to_mono = sb && sb->bpp != 1 && db.bpp == 1;  // the source's background becomes 1, the rest 0
++    const auto private_pixels = [](const Bitmap& b) {
++        return b.private_dib || (!b.external && !b.deferred_window && (!b.dib_bits || b.shadow));
++    };
++    const bool row_blend = row_op && op && sb && (private_pixels(db) || private_pixels(*sb));
+     u32 src_bg = to_mono && src->user ? to_pixel(*gp<u32>(src->user + dca::crBackground) & 0xFFFFFF) : 0;
+     if (sb && code == 0xCC && !mono && !to_mono && !op && !mx && !my && *gp<u8>(dst.user + dca::jStretchBltMode) == 4 &&
+         cxs >= cx && cys >= cy && (cxs > cx || cys > cy)) {
+         const Rect part{src->org_x + xs, src->org_y + ys, src->org_x + xs + cxs, src->org_y + ys + cys};
+@@ -438,12 +442,24 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
+                 if (my) j = cys - 1 - j;
+                 if (sy0 + j < 0 || sy0 + j >= sb->height) continue;
+                 from = copy.empty() ? sb->row(sy0 + j) + sx0 : copy.data() + size_t(j) * cxs;
+             }
+-            if (sb && code == 0xCC && !mono && !to_mono && !op && cxs == cx && !mx && sx0 + (r.left - to.left) >= 0 &&
++            if (sb && (row_blend || (code == 0xCC && !op)) && !mono && !to_mono && cxs == cx && !mx &&
++                sx0 + (r.left - to.left) >= 0 &&
+                 sx0 + (r.right - to.left) <= sb->width) {
+-                std::memcpy(row + r.left, from + (r.left - to.left), size_t(r.width()) * 4);
+-                continue;
++                const u32* source_row = from + (r.left - to.left);
++                u32* dest_row = row + r.left;
++                const size_t bytes = size_t(r.width()) * sizeof(u32);
++                if (!op) {
++                    std::memcpy(dest_row, source_row, bytes);
++                    continue;
++                }
++                const auto source_address = reinterpret_cast<uintptr_t>(source_row);
++                const auto dest_address = reinterpret_cast<uintptr_t>(dest_row);
++                if (source_address + bytes <= dest_address || dest_address + bytes <= source_address) {
++                    (*row_op)(dest_row, source_row, r.width());
++                    continue;
++                }
+             }
+             for (i32 px = r.left; px < r.right; ++px) {
+                 u32 s = 0;
+                 if (sb) {
+diff --git a/kernel/src/win32k/draw.hpp b/kernel/src/win32k/draw.hpp
+index 3d02bc7..6040132 100644
+--- a/kernel/src/win32k/draw.hpp
++++ b/kernel/src/win32k/draw.hpp
+@@ -73,10 +73,11 @@ void fill_brush(Dc& d, const Rect& r, u64 hbrush, u32 rop = 0xF00021);
+ void draw_line(Dc& d, i32 x0, i32 y0, i32 x1, i32 y1, u32 pixel);
+ // Copies or combines a source rectangle (null: none), stretching. op: a pixel function of
+ // (source, destination) in place of the raster operation.
+ using PixelOp = std::function<u32(u32, u32)>;
++using PixelRowOp = std::function<void(u32*, const u32*, i32)>;
+ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cxs, i32 cys, u32 rop,
+-          const PixelOp* op = nullptr);
++          const PixelOp* op = nullptr, const PixelRowOp* row_op = nullptr);
+ // Puts `from` of a program's finished frame at `to`, stretched as needed. rgba: red comes first.
+ void put_frame(Dc& dst, const Rect& to, Bitmap& frame, const Rect& from, bool rgba);
+ // The pixels of a DIB: BITMAPINFO (or BITMAPCOREINFO) and bits, all of them or some rows.
+ std::shared_ptr<Bitmap> dib_decode(u64 info, u64 bits, u32 usage, i32 rows = -1);
+diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
+index afb6bfd..71f8fcb 100644
+--- a/kernel/src/win32k/gdi.hpp
++++ b/kernel/src/win32k/gdi.hpp
+@@ -48,8 +48,9 @@ struct Bitmap : GdiObject {
+     // others through `pixels`, read (load) before and written back (store) after.
+     u64 dib_bits = 0;
+     u32 dib_stride = 0;  // bytes
+     bool bottom_up = false, shadow = false;
++    bool private_dib = false;  // anonymous DIB storage cannot alias through another mapping
+     std::vector<u32> colors;  // of an indexed DIB, as pixels
+     u32 masks[3] = {0x7C00, 0x3E0, 0x1F};
+     void load();
+     void store(i32 top, i32 bottom);

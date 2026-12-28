@@ -164,6 +164,17 @@ Release 1000192 在绑定 ARM64 系统调用时记录各入口的服务号和分
 
 Release 1000195 复用注册表路径中的字符串片段，回放日志时重用连续写入同一键的查找结果。关闭 DLL 缓存和服务诊断后，三次冷启动分别为 1.88、1.90、2.08 秒。最新 Android 对照样本为 0.85 秒。
 
+Release 1000197 从同一次宿主地址表读取中获取已占用范围和可执行范围。Explorer 子进程的宿主初始化用时从对照样本的 8.8–11.3 ms 降到 5.0–5.8 ms。关闭 DLL 缓存、服务诊断和 CPU 采样后，三次冷启动为 1.84、1.88、1.99 秒。
+
+在同一实验构建中，串行读取和缓存同步的两次冷启动为 1.75 和 2.02 秒，并行读取以及并行读取加缓存同步的样本分别为 1.96 和 1.91 秒。新进程写入 8 MiB 已分配内存的拷贝中位数为鸿蒙 0.43 ms、Android 0.35 ms。换成尚未触及的匿名页后为 4.29 和 1.71 ms。同一 Windows 文件读入新页的中位数为 6.58 和 2.84 ms，读入已分配页为 1.71 和 0.99 ms。
+
+在两台设备的同一 Windows 镜像中运行下列探针，结果写入 C 盘的 `PeIoProbe.txt`。探针以 `shell32.dll` 为输入，重复读取相同的 8 MiB，并核对每次读到的内容。
+
+```bash
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -Wl,--subsystem,windows \
+  tests/explorer-image-io.cpp -o PeIoProbe.exe
+```
+
 在 Windows 的「运行」中打开下列探针。探针用两个进程验证临时注册表键的写入、删除值、改名和同名重建，结果写入 `C:\RegistryReplayProbe.txt`。
 
 ```bash
@@ -374,6 +385,13 @@ Release 1000190 在同一流程中首次测得 0.879–0.888 秒，随后三次�
 Release 1000192 在首次导航中测得 0.948–0.957 秒，后三次为 0.515–0.556 秒。Android 对照包在新会话中用同一客体探针测得首次 0.548–0.557 秒，后三次为 0.454–0.552 秒。两边均为 240 DPI，鸿蒙桌面为 2800×1840，Android 为 3000×1920。
 
 Release 1000195 在关闭 CPU 采样的新会话中首次测得 0.854–0.863 秒，重复三次为 0.482–0.568 秒。此前 Release 1000194 的首次导航采样显示，宿主仍在进行 GDI AlphaBlend、PE 映射和系统调用分发，客体仍在运行 `UIRibbon.dll`、`windows.storage.dll` 和 `combase.dll`。
+
+Release 1000197 对符合条件的连续 DIB 像素使用 ARM64 向量混合。32 次 800×520 位图混合的五组中位数从 144.34 ms 降到 12.70 ms。探针校验了不同全局透明度、逐像素透明度、裁剪及缩放的结果。本版「此电脑」首次出现容量条用时 0.888–0.897 秒，后三次为 0.514–0.546 秒。
+
+```bash
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -Wl,--subsystem,windows \
+  tests/gdi-alpha-blend.cpp -o GdiAlphaBlendProbe.exe -lmsimg32 -lgdi32
+```
 
 跨进程管道可用下列探针复测。在 Windows 的「运行」中打开生成的程序，检查 `C:\NamedPipeProbe.txt` 中的 `PIPE PASS`。
 
