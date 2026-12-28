@@ -1,0 +1,31 @@
+diff --git a/kernel/src/explorer_startup.hpp b/kernel/src/explorer_startup.hpp
+index caeb368..1924a78 100644
+--- a/kernel/src/explorer_startup.hpp
++++ b/kernel/src/explorer_startup.hpp
+@@ -35,2 +35,4 @@ inline const char* startup_program(std::u16string_view path, std::u16string_view
+         return "rundll32.exe";
++    if (startup_image_is(path, u"sc.exe") && cmdline.find(u"LanmanWorkstation") != cmdline.npos)
++        return "sc.exe";
+     return nullptr;
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+index 6e68908..539d1dc 100644
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -352,2 +352,3 @@ NTSYS(NtCreateNamedPipeFile) {
+             fd = listener(inst->address, messages);
++            StartupSpan ready("workstation-listening", fd >= 0 && up.ends_with(u"\\WKSSVC") && startup_services_enabled());
+         } else {
+diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
+index ce1686b..c34f39b 100644
+--- a/kernel/src/win32k/host.cpp
++++ b/kernel/src/win32k/host.cpp
+@@ -58,2 +58,3 @@
+ #include "../boot.hpp"
++#include "../explorer_startup.hpp"
+ #include "../fs.hpp"
+@@ -869,3 +870,4 @@ i64 now_us() {
+             display().workstation = 2;
+-            run_program("r\t--no-console\t--system\tsc.exe\tstart\tLanmanWorkstation", true);
++            StartupSpan launch("workstation-launch", startup_services_enabled(), "sc.exe");
++            launch.child(run_program("r\t--no-console\t--system\tsc.exe\tstart\tLanmanWorkstation", true));
+         }

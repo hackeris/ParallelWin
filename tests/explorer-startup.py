@@ -166,7 +166,41 @@ def print_guest_usage(log, phases, pid, activation, launch, end):
                       f"{user/1e6:.1f} ms user CPU, {system/1e6:.1f} ms system CPU.")
 
 
-def print_scheduler_time(log, trace_path, navigation_path=None):
+def read_navigation_samples(path):
+    samples = re.findall(
+        r"EXPLORER_NAV sample=(\d+) .*?input_unix_ns=(\d+) bars_unix_ns=(\d+)", path.read_text()
+    )
+    if not samples:
+        raise ValueError("no completed drive navigation samples")
+    return [tuple(map(int, sample)) for sample in samples]
+
+
+def print_navigation_services(log, samples):
+    phases = sorted(read_phases(log), key=lambda phase: phase.start)
+    tracked = {"workstation-pipe", "workstation-launch", "workstation-listening"}
+    bootstrap = {"child-prepare", "guest-entry-to-first-signal", "guest-initial-loader"}
+    print(f"{'Navigation phase':<25} {'PID':>7} {'After click (ms)':>16} {'Wall (ms)':>11} {'CPU (ms)':>10}")
+    for sample, start, stop in samples:
+        print(f"This PC sample {sample} reached both drive capacity bars in {(stop-start)/1e6:.1f} ms")
+        relevant = [phase for phase in phases if start <= phase.start < stop and phase.name in tracked]
+        if not relevant:
+            print("  Recorded 0 Workstation startup phases.")
+            continue
+        starters = {phase.child for phase in relevant if phase.name == "workstation-launch"}
+        images = {(pid, "sc.exe") for pid in starters}
+        images.update((phase.pid, "wkssvc.dll") for phase in relevant if phase.name == "workstation-listening")
+        for phase in phases:
+            if not start <= phase.start < stop:
+                continue
+            image = phase.name == "map-image" and (phase.pid, phase.detail.lower()) in images
+            preparing = phase.name in bootstrap and phase.pid in starters
+            if phase.name not in tracked and not (image or preparing):
+                continue
+            print(f"{phase.name:<25} {phase.pid:7} {(phase.start-start)/1e6:16.1f} "
+                  f"{phase.wall/1e6:11.1f} {phase.cpu/1e6:10.1f} {phase.detail}")
+
+
+def print_scheduler_time(log, trace_path, navigation_samples=()):
     checkpoints = re.findall(
         r"\[explorer-usage\] (guest-entry|com-reply|window-create|window-visible) (\d+) (\d+) (\d+) (\d+)", log
     )
@@ -186,14 +220,8 @@ def print_scheduler_time(log, trace_path, navigation_path=None):
         stages.append(("Explorer loader thread", begin.child, begin.start, create.start))
     if create:
         stages.append(("Explorer window thread", visible.tid, create.start, visible.start))
-    if navigation_path:
-        samples = re.findall(
-            r"EXPLORER_NAV sample=(\d+) .*?input_unix_ns=(\d+) bars_unix_ns=(\d+)", navigation_path.read_text()
-        )
-        if not samples:
-            raise ValueError("no completed drive navigation samples")
-        stages.extend((f"This PC sample {sample}", visible.tid, int(start), int(stop))
-                      for sample, start, stop in samples)
+    stages.extend((f"This PC sample {sample}", visible.tid, start, stop)
+                  for sample, start, stop in navigation_samples)
     if not stages:
         raise ValueError("no scheduler intervals match this session log")
 
@@ -554,13 +582,14 @@ def main():
     parser.add_argument("--scheduler-trace", type=Path, help="monotonic hitrace or Android atrace text with scheduling events")
     parser.add_argument("--navigation-log", type=Path, help="add sample intervals from the guest ExplorerNavigation.txt")
     args = parser.parse_args()
-    if args.navigation_log and not args.scheduler_trace:
-        parser.error("--navigation-log requires --scheduler-trace")
     try:
         session = args.session_log.read_text()
         print_report(session, args.capture_timeline.read_text(), args.first_visible_frame)
+        navigation_samples = read_navigation_samples(args.navigation_log) if args.navigation_log else ()
+        if navigation_samples:
+            print_navigation_services(session, navigation_samples)
         if args.scheduler_trace:
-            print_scheduler_time(session, args.scheduler_trace, args.navigation_log)
+            print_scheduler_time(session, args.scheduler_trace, navigation_samples)
     except (KeyError, OSError, ValueError) as error:
         parser.error(str(error))
 

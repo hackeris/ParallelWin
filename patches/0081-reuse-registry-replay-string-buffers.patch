@@ -1,0 +1,36 @@
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+index 5df2e13..2a0ddb8 100644
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -341,17 +341,17 @@ void replay() {
+     };
+     auto getstr = [&](std::u16string& s) {
+         u32 n;
+         if (!get32(n) || at + n > buf.size()) return false;
+-        s.assign(reinterpret_cast<const char16_t*>(&buf[at]), n / 2);
++        s.resize(n / sizeof(char16_t));
++        if (!s.empty()) std::memcpy(s.data(), buf.data() + at, s.size() * sizeof(char16_t));
+         at += n;
+         return true;
+     };
+-    std::u16string value_path;
++    std::u16string path, name, value_path;
+     std::shared_ptr<RegNode> value_key;
+     for (;;) {
+         u32 op, type, size;
+-        std::u16string path, name;
+         if (!get32(op) || !get32(type) || !getstr(path) || !getstr(name) || !get32(size) || at + size > buf.size())
+             break;
+         const u8* data = buf.data() + at;
+         u64 record = g_seen;
+@@ -379,9 +379,9 @@ void replay() {
+                 // registry lock is held, and key changes invalidate this lookup.
+                 if (path != value_path) {
+                     value_key.reset();
+                     reg_open(path, true, value_key);
+-                    value_path = std::move(path);
++                    value_path.swap(path);
+                 }
+                 if (!value_key) break;
+                 if (op == kSetValue) {
+                     reg_set_value(*value_key, name, type, data, size);

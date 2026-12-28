@@ -56,6 +56,17 @@ extract_sections("0053-trace-worker-and-window-surface-setup.patch", "android-wo
                  {"main.cpp", "win32k/dc.cpp", "win32k/window.cpp"})
 extract_sections("0075-profile-explorer-rpc-and-cpu-usage.patch", "android-usage.patch",
                  {"explorer_startup.hpp", "nt/alpc.cpp", "win32k/window.cpp"})
+extract_sections("0080-profile-workstation-service-startup.patch", "android-workstation.patch",
+                 {"explorer_startup.hpp", "nt/pipe.cpp", "win32k/host.cpp"})
+path = stage / "kernel/src/nt/pipe.cpp"
+source = path.read_text()
+include = '#include "../file.hpp"'
+request = "        win32k::want_workstation();"
+if source.count(include) != 1 or source.count(request) != 1:
+    raise SystemExit("Update the Android probe for the new Workstation pipe path")
+path.write_text(source.replace(include, '#include "../explorer_startup.hpp"\n' + include).replace(
+    request, '        StartupSpan start("workstation-pipe", startup_services_enabled());\n' + request
+))
 path = stage / "kernel/src/trap.cpp"
 source = path.read_text()
 source, used = re.subn(r'(?m)^        regs\[32\] = g_ntdll\.LdrInitializeThunk;\n',
@@ -115,6 +126,7 @@ done
 patch -d "$stage" -p1 --batch --fuzz=0 --no-backup-if-mismatch \
     < patches/0056-profile-window-procedures-and-surface-sizes.patch
 patch -d "$stage" -p1 --batch --fuzz=0 --no-backup-if-mismatch < "$stage/android-usage.patch"
+patch -d "$stage" -p1 --batch --fuzz=0 --no-backup-if-mismatch < "$stage/android-workstation.patch"
 
 platform=$(printf '%s\n' "$sdk"/platforms/android-* | sort -V | tail -n 1)
 javap=${JAVA_HOME:+$JAVA_HOME/bin/}javap
