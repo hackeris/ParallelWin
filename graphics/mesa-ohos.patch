@@ -252,3 +252,295 @@
  }
  
  void
+--- a/src/gallium/drivers/zink/zink_device_info.py
++++ b/src/gallium/drivers/zink/zink_device_info.py
+@@ -198,6 +198,12 @@
+     Extension("VK_KHR_dynamic_rendering",
+               alias="dynamic_render",
+               features=True),
++    Extension("VK_EXT_shader_tile_image",
++              alias="tile_image",
++              features=True,
++              properties=True,
++              conditions=["info->have_KHR_dynamic_rendering", "info->feats.features.sampleRateShading",
++                          "$feats.shaderTileImageColorReadAccess", "$props.shaderTileImageCoherentReadAccelerated"]),
+     Extension("VK_KHR_dynamic_rendering_local_read",
+               alias="drlr",
+               features=True),
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -807,7 +807,8 @@
+ #else
+    caps->fbfetch = 1;
+ #endif
+-   caps->fbfetch_coherent = screen->info.have_EXT_rasterization_order_attachment_access;
++   caps->fbfetch_coherent = screen->info.have_EXT_rasterization_order_attachment_access ||
++                            screen->info.have_EXT_shader_tile_image;
+ 
+    caps->memobj =
+       screen->instance_info->have_KHR_external_memory_capabilities &&
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -840,6 +840,7 @@
+           */
+          uint32_t legacy_shadow_mask;
+          nir_variable *fbfetch; //for fs output
++         bool tile_fbfetch;
+       } fs;
+    };
+ };
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -2689,6 +2689,17 @@
+ bool
+ zink_update_fbfetch(struct zink_context *ctx)
+ {
++   if (zink_screen(ctx->base.screen)->info.have_EXT_shader_tile_image) {
++      struct zink_shader *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
++      struct pipe_surface *color = ctx->fb_state.cbufs[0];
++      struct zink_surface *transient = zink_transient_surface(color);
++      bool ms = fs && fs->fs.tile_fbfetch && color &&
++                (color->texture->nr_samples > 1 || color->nr_samples > 1 ||
++                 (transient && transient->base.nr_samples > 1));
++      if (zink_get_fs_base_key(ctx)->fbfetch_ms != ms)
++         zink_set_fs_base_key(ctx)->fbfetch_ms = ms;
++      return false;
++   }
+    const bool had_fbfetch = ctx->di.fbfetch.imageLayout == VK_IMAGE_LAYOUT_GENERAL;
+    if (!ctx->gfx_stages[MESA_SHADER_FRAGMENT] ||
+        !ctx->gfx_stages[MESA_SHADER_FRAGMENT]->info.fs.uses_fbfetch_output) {
+@@ -4166,6 +4177,9 @@
+    if (!ctx->framebuffer || !ctx->framebuffer->state.num_attachments)
+       return;
+ 
++   if (flags == PIPE_TEXTURE_BARRIER_FRAMEBUFFER && zink_screen(pctx->screen)->info.have_EXT_shader_tile_image)
++      return; /* Coherent tile reads already observe previous color writes in raster order. */
++
+    /* if this is a fb barrier, flush all pending clears */
+    if (ctx->rp_clears_enabled && dst == VK_ACCESS_INPUT_ATTACHMENT_READ_BIT)
+       zink_batch_rp(ctx);
+@@ -5248,7 +5262,7 @@
+    struct zink_shader *zs = state;
+    info->zsbuf_write_fs |= zs->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) | BITFIELD64_BIT(FRAG_RESULT_STENCIL));
+    /* TODO: if >1 fbfetch attachment is ever supported */
+-   info->cbuf_fbfetch |= zs->info.fs.uses_fbfetch_output ? BITFIELD_BIT(0) : 0;
++   info->cbuf_fbfetch |= zs->info.fs.uses_fbfetch_output && !zs->fs.tile_fbfetch ? BITFIELD_BIT(0) : 0;
+ }
+ 
+ void
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -1603,10 +1603,16 @@
+  * - load it as an image
+  * - overwrite the previous load
+  */
++struct fbfetch_lowering {
++   nir_variable *image;
++   bool ms;
++};
++
+ static bool
+ lower_fbfetch_instr(nir_builder *b, nir_instr *instr, void *data)
+ {
+-   bool ms = data != NULL;
++   struct fbfetch_lowering *lowering = data;
++   bool ms = lowering->ms;
+    if (instr->type != nir_instr_type_intrinsic)
+       return false;
+    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+@@ -1616,20 +1622,19 @@
+    if (!var->data.fb_fetch_output)
+       return false;
+    b->cursor = nir_after_instr(instr);
+-   nir_variable *fbfetch = nir_variable_clone(var, b->shader);
+-   /* If Dim is SubpassData, ... Image Format must be Unknown
+-    * - SPIRV OpTypeImage specification
+-    */
+-   fbfetch->data.image.format = 0;
+-   fbfetch->data.index = 0; /* fix this if more than 1 fbfetch target is supported */
+-   fbfetch->data.mode = nir_var_uniform;
+-   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
+-   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
+-   fbfetch->data.sample = ms;
+-   enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
+-   fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
+-   nir_shader_add_variable(b->shader, fbfetch);
+-   nir_def *deref = &nir_build_deref_var(b, fbfetch)->def;
++   if (!lowering->image) {
++      nir_variable *fbfetch = nir_variable_clone(var, b->shader);
++      fbfetch->data.image.format = 0; /* The attachment determines the format. */
++      fbfetch->data.index = 0;
++      fbfetch->data.mode = nir_var_uniform;
++      fbfetch->data.binding = ZINK_FBFETCH_BINDING;
++      fbfetch->data.sample = ms;
++      enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
++      fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
++      nir_shader_add_variable(b->shader, fbfetch);
++      lowering->image = fbfetch;
++   }
++   nir_def *deref = &nir_build_deref_var(b, lowering->image)->def;
+    nir_def *sample = ms ? nir_load_sample_id(b) : nir_undef(b, 1, 32);
+    nir_def *load = nir_image_deref_load(b, 4, 32, deref, nir_imm_vec4(b, 0, 0, 0, 1), sample, nir_imm_int(b, 0));
+    nir_def_rewrite_uses(&intr->def, load);
+@@ -1648,7 +1653,8 @@
+    assert(*fbfetch);
+    if (!*fbfetch)
+       return false;
+-   return nir_shader_instructions_pass(shader, lower_fbfetch_instr, nir_metadata_dominance, (void*)ms);
++   struct fbfetch_lowering lowering = { .ms = ms };
++   return nir_shader_instructions_pass(shader, lower_fbfetch_instr, nir_metadata_dominance, &lowering);
+ }
+ 
+ /*
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -2006,16 +2006,17 @@
+          ctx->blend_state_changed = true;
+          ctx->ds3_states |= BITFIELD_BIT(ZINK_DS3_BLEND_A2C);
+       }
+-      if (info->fs.uses_fbfetch_output) {
++      bool subpass_fbfetch = info->fs.uses_fbfetch_output && !ctx->gfx_stages[MESA_SHADER_FRAGMENT]->fs.tile_fbfetch;
++      if (subpass_fbfetch) {
+          if (info->outputs_read & (BITFIELD_BIT(FRAG_RESULT_DEPTH) | BITFIELD_BIT(FRAG_RESULT_STENCIL)))
+             ctx->fbfetch_outputs |= BITFIELD_BIT(PIPE_MAX_COLOR_BUFS);
+          ctx->fbfetch_outputs |= info->outputs_read >> FRAG_RESULT_DATA0;
+       }
+       zink_update_fs_key_samples(ctx);
+       if (zink_screen(pctx->screen)->info.have_EXT_rasterization_order_attachment_access) {
+-         if (ctx->gfx_pipeline_state.rast_attachment_order != info->fs.uses_fbfetch_output)
++         if (ctx->gfx_pipeline_state.rast_attachment_order != subpass_fbfetch)
+             ctx->gfx_pipeline_state.dirty = true;
+-         ctx->gfx_pipeline_state.rast_attachment_order = info->fs.uses_fbfetch_output;
++         ctx->gfx_pipeline_state.rast_attachment_order = subpass_fbfetch;
+       }
+       zink_set_zs_needs_shader_swizzle_key(ctx, MESA_SHADER_FRAGMENT, false);
+       if (shadow_mask != ctx->gfx_stages[MESA_SHADER_FRAGMENT]->fs.legacy_shadow_mask &&
+@@ -2316,12 +2317,16 @@
+    else
+       nir = (struct nir_shader *)shader->ir.nir;
+ 
+-   if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output)
++   bool fbfetch = nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output;
++   bool tile_fbfetch = fbfetch && screen->info.have_EXT_shader_tile_image;
++   if (fbfetch && !tile_fbfetch)
+       zink_descriptor_util_init_fbfetch(zink_context(pctx));
+    if (nir->info.uses_bindless)
+       zink_descriptors_init_bindless(zink_context(pctx));
+ 
+    struct zink_shader *zs = zink_shader_create(zink_screen(pctx->screen), nir);
++   if (tile_fbfetch)
++      zs->fs.tile_fbfetch = true;
+    if (zink_debug & ZINK_DEBUG_NOBGC)
+       gfx_shader_init_job(zs, screen, 0);
+    else
+--- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+@@ -39,6 +39,7 @@
+     * variables in the interface.
+     */
+    bool spirv_1_4_interfaces;
++   bool tile_fbfetch;
+ 
+    bool explicit_lod; //whether to set lod=0 for texture()
+ 
+@@ -1135,7 +1136,10 @@
+    bool is_ms;
+ 
+    if (var->data.fb_fetch_output) {
+-      spirv_builder_emit_cap(&ctx->builder, SpvCapabilityInputAttachment);
++      if (ctx->tile_fbfetch)
++         spirv_builder_emit_cap(&ctx->builder, SpvCapabilityTileImageColorReadAccessEXT);
++      else
++         spirv_builder_emit_cap(&ctx->builder, SpvCapabilityInputAttachment);
+    } else if (!is_sampler && !var->data.image.format) {
+       if (!(var->data.access & ACCESS_NON_WRITEABLE))
+          spirv_builder_emit_cap(&ctx->builder, SpvCapabilityStorageImageWriteWithoutFormat);
+@@ -1144,6 +1148,8 @@
+    }
+ 
+    SpvDim dimension = type_to_dim(glsl_get_sampler_dim(type), &is_ms);
++   if (var->data.fb_fetch_output && ctx->tile_fbfetch)
++      dimension = SpvDimTileImageDataEXT;
+    if (dimension == SpvDim1D) {
+       if (is_sampler)
+          spirv_builder_emit_cap(&ctx->builder, SpvCapabilitySampled1D);
+@@ -1203,12 +1209,10 @@
+                                               emit_uint_const(ctx, 32, glsl_get_aoa_size(var->type)));
+       spirv_builder_emit_array_stride(&ctx->builder, var_type, sizeof(void*));
+    }
+-   SpvId pointer_type = spirv_builder_type_pointer(&ctx->builder,
+-                                                   SpvStorageClassUniformConstant,
+-                                                   var_type);
+-
+-   SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
+-                                         SpvStorageClassUniformConstant);
++   bool tile = var->data.fb_fetch_output && ctx->tile_fbfetch;
++   SpvStorageClass storage = tile ? SpvStorageClassTileImageEXT : SpvStorageClassUniformConstant;
++   SpvId pointer_type = spirv_builder_type_pointer(&ctx->builder, storage, var_type);
++   SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type, storage);
+ 
+    if (mediump) {
+       spirv_builder_emit_decoration(&ctx->builder, var_id,
+@@ -1218,6 +1222,15 @@
+    if (var->name)
+       spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+ 
++   if (tile) {
++      spirv_builder_emit_location(&ctx->builder, var_id, var->data.index);
++      _mesa_hash_table_insert(ctx->vars, var, (void *)(intptr_t)var_id);
++      _mesa_hash_table_insert(&ctx->image_types, var, (void *)(intptr_t)image_type);
++      if (ctx->spirv_1_4_interfaces)
++         ctx->entry_ifaces[ctx->num_entry_ifaces++] = var_id;
++      return var_id;
++   }
++
+    if (var->data.fb_fetch_output)
+       spirv_builder_emit_input_attachment_index(&ctx->builder, var_id, var->data.index);
+ 
+@@ -2977,15 +2990,19 @@
+    const struct glsl_type *type = glsl_without_array(var->type);
+    SpvId base_type = get_glsl_basetype(ctx, glsl_get_sampler_result_type(type));
+    SpvId img = spirv_builder_emit_load(&ctx->builder, img_type, img_var);
+-   SpvId coord = get_image_coords(ctx, type, &intr->src[1]);
+    bool use_sample = glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_MS ||
+                      glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_SUBPASS_MS;
+    SpvId sample = use_sample ? get_src(ctx, &intr->src[2], &atype) : 0;
+    SpvId dest_type = spirv_builder_type_vector(&ctx->builder, base_type,
+                                                intr->def.num_components);
+-   SpvId result = spirv_builder_emit_image_read(&ctx->builder,
+-                                 dest_type,
+-                                 img, coord, 0, sample, 0, sparse);
++   SpvId result;
++   if (var->data.fb_fetch_output && ctx->tile_fbfetch) {
++      result = sample ? emit_binop(ctx, SpvOpColorAttachmentReadEXT, dest_type, img, sample) :
++                        emit_unop(ctx, SpvOpColorAttachmentReadEXT, dest_type, img);
++   } else {
++      SpvId coord = get_image_coords(ctx, type, &intr->src[1]);
++      result = spirv_builder_emit_image_read(&ctx->builder, dest_type, img, coord, 0, sample, 0, sparse);
++   }
+    if (sparse)
+       result = extract_sparse_load(ctx, result, dest_type, &intr->def);
+ 
+@@ -4416,6 +4433,10 @@
+    ctx.builder.mem_ctx = ctx.mem_ctx;
+    assert(spirv_version >= SPIRV_VERSION(1, 0));
+    ctx.spirv_1_4_interfaces = spirv_version >= SPIRV_VERSION(1, 4);
++   ctx.tile_fbfetch = s->info.stage == MESA_SHADER_FRAGMENT && s->info.fs.uses_fbfetch_output &&
++                      screen->info.have_EXT_shader_tile_image;
++   if (ctx.tile_fbfetch)
++      spirv_builder_emit_extension(&ctx.builder, "SPV_EXT_shader_tile_image");
+ 
+    ctx.bindless_set_idx = sinfo->bindless_set_idx;
+    ctx.glsl_types = _mesa_pointer_hash_table_create(ctx.mem_ctx);
+--- a/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.c
+@@ -1392,7 +1392,8 @@
+       sampled_type, dim, depth ? 1 : 0, arrayed ? 1 : 0, ms ? 1 : 0, sampled,
+       image_format
+    };
+-   if (sampled == 2 && ms && dim != SpvDimSubpassData)
++   /* Multisampled attachment reads do not use storage images. */
++   if (sampled == 2 && ms && dim != SpvDimSubpassData && dim != SpvDimTileImageDataEXT)
+       spirv_builder_emit_cap(b, SpvCapabilityStorageImageMultisample);
+    return get_type_def(b, SpvOpTypeImage, args, ARRAY_SIZE(args));
+ }

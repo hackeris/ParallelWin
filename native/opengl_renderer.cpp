@@ -48,8 +48,10 @@ struct OpenGL {
     GL_ENTRY(IsEnabled);
     GL_ENTRY(Scissor);
     GL_ENTRY(PolygonMode);
+    GL_ENTRY(BlendEquation);
     GL_ENTRY(BlendEquationSeparate);
     GL_ENTRY(BlendFuncSeparate);
+    GL_ENTRY(BlendBarrierKHR);
     GL_ENTRY(ActiveTexture);
     GL_ENTRY(GenTextures);
     GL_ENTRY(BindTexture);
@@ -245,6 +247,7 @@ struct Context {
     bool core = false;
     bool sampler_objects = false;
     bool timer_queries = false;
+    bool advanced_blend = false;
     bool restart_supported = false, fixed_restart_supported = false;
     std::array<ArrayState, static_cast<size_t>(ClientArray::Count)> arrays{};
     GLuint client_buffer = 0;
@@ -313,11 +316,13 @@ public:
         if (request.op == Op::Bind) {
             if (!bind(context, a[0], a[1])) return {};
             return {1, (context.sampler_objects ? kSamplerObjects : 0) |
-                       (context.timer_queries ? kTimerQueries : 0), 0};
+                       (context.timer_queries ? kTimerQueries : 0) |
+                       (context.advanced_blend ? kAdvancedBlend : 0), 0};
         }
         if (request.op == Op::ShareLists) return {share_lists(context, a[0]), 0, 0};
         if (request.op >= Op::GenSamplers && request.op <= Op::GetSamplerParameter && !context.sampler_objects) return {};
         if (request.op >= Op::GenQueries && request.op <= Op::GetInteger64v && !context.timer_queries) return {};
+        if ((request.op == Op::BlendEquation || request.op == Op::BlendBarrier) && !context.advanced_blend) return {};
         if (!select(context)) return {};
 
         auto* text = static_cast<char*>(transfer_);
@@ -372,8 +377,10 @@ public:
         case Op::IsEnabled: return {1, gl_.IsEnabled(a[0]), 0};
         case Op::Scissor: gl_.Scissor(a[0], a[1], a[2], a[3]); break;
         case Op::PolygonMode: gl_.PolygonMode(a[0], a[1]); break;
+        case Op::BlendEquation: gl_.BlendEquation(a[0]); break;
         case Op::BlendEquationSeparate: gl_.BlendEquationSeparate(a[0], a[1]); break;
         case Op::BlendFuncSeparate: gl_.BlendFuncSeparate(a[0], a[1], a[2], a[3]); break;
+        case Op::BlendBarrier: gl_.BlendBarrierKHR(); break;
         case Op::ActiveTexture: gl_.ActiveTexture(a[0]); break;
         case Op::BindTexture: gl_.BindTexture(a[0], a[1]); break;
         case Op::TexParameteri: gl_.TexParameteri(a[0], a[1], a[2]); break;
@@ -832,6 +839,7 @@ private:
         case GL_POINT_SIZE:
         case GL_SAMPLER_BINDING:
         case GL_TIMESTAMP:
+        case GL_BLEND_ADVANCED_COHERENT_KHR:
         case GL_DEPTH_CLEAR_VALUE: break;
         default: return {};
         }
@@ -961,6 +969,7 @@ private:
         case GL_BLEND_DST_ALPHA:
         case GL_BLEND_EQUATION_RGB:
         case GL_BLEND_EQUATION_ALPHA:
+        case GL_BLEND_ADVANCED_COHERENT_KHR:
         case GL_DRAW_FRAMEBUFFER_BINDING:
         case GL_READ_FRAMEBUFFER_BINDING:
         case GL_RENDERBUFFER_BINDING:
@@ -1117,6 +1126,9 @@ private:
             if (version) std::sscanf(version, "%d.%d", &major, &minor);
             context.sampler_objects = gl_.has_sampler_objects(major, minor);
             context.timer_queries = gl_.has_timer_queries(major, minor);
+            context.advanced_blend = gl_.BlendEquation && gl_.BlendBarrierKHR &&
+                gl_.has_extension(major, "GL_KHR_blend_equation_advanced") &&
+                gl_.has_extension(major, "GL_KHR_blend_equation_advanced_coherent");
             if (!context.core) {
                 context.restart_supported = major > 3 || (major == 3 && minor >= 1);
                 const auto* extensions = reinterpret_cast<const char*>(gl_.GetString(GL_EXTENSIONS));

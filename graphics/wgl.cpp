@@ -23,8 +23,14 @@ constexpr const char* kCompatibilityExtensions[] = {
     "GL_EXT_framebuffer_object", "GL_ARB_shader_objects", "GL_ARB_shading_language_100",
     "GL_ARB_vertex_shader", "GL_ARB_fragment_shader",
 };
-constexpr char kSamplerExtension[] = "GL_ARB_sampler_objects";
-constexpr char kTimerExtension[] = "GL_ARB_timer_query";
+struct Extension { uint32_t feature; const char* name; };
+constexpr Extension kOptionalExtensions[] = {
+    {kSamplerObjects, "GL_ARB_sampler_objects"},
+    {kTimerQueries, "GL_ARB_timer_query"},
+    {kAdvancedBlend, "GL_KHR_blend_equation_advanced"},
+    {kAdvancedBlend, "GL_KHR_blend_equation_advanced_coherent"},
+};
+constexpr uint32_t kOptionalFeatures = kSamplerObjects | kTimerQueries | kAdvancedBlend;
 
 struct KmtEscape {
     UINT adapter, device, type, flags;
@@ -435,7 +441,14 @@ void APIENTRY get_program_info_log(GLuint name, GLsizei capacity, GLsizei* lengt
 
 void APIENTRY active_texture(GLenum unit) { gl_call(Op::ActiveTexture, {unit}); }
 void APIENTRY blend_equation_separate(GLenum rgb, GLenum alpha) { gl_call(Op::BlendEquationSeparate, {rgb, alpha}); }
-void APIENTRY blend_equation(GLenum mode) { blend_equation_separate(mode, mode); }
+void APIENTRY blend_equation(GLenum mode)
+{
+    if (current.state && (current.state->features & kAdvancedBlend))
+        gl_call(Op::BlendEquation, {mode});
+    else
+        blend_equation_separate(mode, mode);
+}
+void APIENTRY blend_barrier() { gl_call(Op::BlendBarrier); }
 void APIENTRY blend_func_separate(GLenum src_rgb, GLenum dst_rgb, GLenum src_alpha, GLenum dst_alpha)
 {
     gl_call(Op::BlendFuncSeparate, {src_rgb, dst_rgb, src_alpha, dst_alpha});
@@ -571,8 +584,9 @@ GLhandleARB APIENTRY get_shader_object_handle(GLenum name)
 size_t extension_count()
 {
     if (!current.state) return 0;
-    return (current.state->core ? 0 : std::size(kCompatibilityExtensions)) +
-        std::popcount(current.state->features & (kSamplerObjects | kTimerQueries));
+    size_t count = current.state->core ? 0 : std::size(kCompatibilityExtensions);
+    for (const auto& ext : kOptionalExtensions) count += (current.state->features & ext.feature) != 0;
+    return count;
 }
 
 const GLubyte* APIENTRY get_string_i(GLenum name, GLuint index)
@@ -580,9 +594,10 @@ const GLubyte* APIENTRY get_string_i(GLenum name, GLuint index)
     if (name == GL_EXTENSIONS && index < extension_count()) {
         const auto base = current.state->core ? 0 : std::size(kCompatibilityExtensions);
         if (index < base) return reinterpret_cast<const GLubyte*>(kCompatibilityExtensions[index]);
-        if (index == base && (current.state->features & kSamplerObjects))
-            return reinterpret_cast<const GLubyte*>(kSamplerExtension);
-        return reinterpret_cast<const GLubyte*>(kTimerExtension);
+        index -= base;
+        for (const auto& ext : kOptionalExtensions)
+            if ((current.state->features & ext.feature) && index-- == 0)
+                return reinterpret_cast<const GLubyte*>(ext.name);
     }
     bridge_error = name == GL_EXTENSIONS ? GL_INVALID_VALUE : GL_INVALID_ENUM;
     return nullptr;
@@ -1140,6 +1155,8 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
             if (std::strcmp(name, fn.name) == 0) return fn.proc;
         }
     }
+    if ((current.state->features & kAdvancedBlend) && std::strcmp(name, "glBlendBarrierKHR") == 0)
+        return reinterpret_cast<PROC>(blend_barrier);
 #undef GL_FUNCTION
     return nullptr;
 }
@@ -1148,18 +1165,25 @@ EXPORT const GLubyte* APIENTRY glGetString(GLenum name)
 {
     if (name == GL_EXTENSIONS && current.state && !current.state->core) {
         static const auto names = [] {
-            std::string text;
+            std::string base;
             for (const char* name : kCompatibilityExtensions) {
-                if (!text.empty()) text.push_back(' ');
-                text += name;
+                if (!base.empty()) base.push_back(' ');
+                base += name;
             }
-            return text;
+            std::array<std::string, kOptionalFeatures + 1> values;
+            for (uint32_t features = 0; features < values.size(); ++features) {
+                auto& text = values[features];
+                text = base;
+                for (const auto& ext : kOptionalExtensions) {
+                    if (features & ext.feature) {
+                        text.push_back(' ');
+                        text += ext.name;
+                    }
+                }
+            }
+            return values;
         }();
-        static const std::array extended{
-            names, names + ' ' + kSamplerExtension, names + ' ' + kTimerExtension,
-            names + ' ' + kSamplerExtension + ' ' + kTimerExtension,
-        };
-        return reinterpret_cast<const GLubyte*>(extended[current.state->features & (kSamplerObjects | kTimerQueries)].c_str());
+        return reinterpret_cast<const GLubyte*>(names[current.state->features & kOptionalFeatures].c_str());
     }
     unsigned index;
     switch (name) {

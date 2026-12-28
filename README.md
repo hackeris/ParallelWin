@@ -406,6 +406,19 @@ done
 
 「检测图形」在 SLG-W10 上报告 `dualSrcBlend 0`、`rasterizationOrderColorAttachmentAccess 0`、`shaderTileImageColorReadAccess 1`。当前 Mesa 将双源混合作为 OpenGL 3.3 的条件，设备拒绝 3.3 Core 上下文后，3.2 Core 的着色器绘制和像素读回通过。 [OpenGL 双源混合规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_blend_func_extended.txt)
 
+### OpenGL 高级混合
+
+使用当前 Mesa 补丁重新运行 `scripts/build-zink.sh`，再构建签名 Release 包。支持加速、按光栅顺序读取颜色附件的驱动可让 Zink 用 Vulkan 动态渲染实现 `GL_KHR_blend_equation_advanced_coherent`。Windows 程序可以通过 `glBlendEquation` 设置高级混合方程，并通过 `wglGetProcAddress` 取得 `glBlendBarrierKHR`。
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -std=c++20 tests/opengl-advanced-blend.cpp \
+    -o "ParallelWin-Advanced-Blend-$cpu.exe" -lopengl32 -lgdi32 -luser32
+done
+```
+
+开启图形加速，用「导入并启用 OpenGL 加速」导入探针。传入 `msaa` 一并验证 4× 多采样路径，传入 `compat` 验证兼容上下文。签名 Release 1000124 在 Maleoon 920 上通过 ARM64 和 x64 的重叠图元乘积混合、显式同步后的滤色混合，以及不同样本颜色的解析和读回。x64 兼容上下文的单采样测试也通过。日志输出 `OPENGL_ADVANCED_BLEND_OK`。 [OpenGL 高级混合规范](https://registry.khronos.org/OpenGL/extensions/KHR/KHR_blend_equation_advanced.txt) · [Vulkan 片元颜色附件读取](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
+
 ### SDL 3 渲染验证
 
 将 `SDL3_SDK` 指向解压后的 SDL 3.2.30 Windows SDK，分别为 ARM64 和 x64 构建探针。使用 SDK 中同架构的 `SDL3.dll`，将 EXE 和 DLL 放在同一目录。 [SDL 3.2.30 官方发布](https://github.com/libsdl-org/SDL/releases/tag/release-3.2.30)
