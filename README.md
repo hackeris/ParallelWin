@@ -160,6 +160,19 @@ done
 
 SLG-W10 的签名 Release 1000111 上，四个进程报告 4096 次追加成功，C 盘文件只保留了 3382 条记录。Release 1000113 使用宿主 `O_APPEND` 将查找文件末尾和写入合为一次操作。C 盘 ARM64、D 盘 x64，以及 E 盘 ARM64 和 x64 四组测试均完整保留了 4096 条记录。 [Windows NtWriteFile](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntwritefile) · [Linux O_APPEND](https://man7.org/linux/man-pages/man2/open.2.html)
 
+用以下命令构建文件刷新探针。传入一个尚不存在的文件路径，检查 `FILE_FLUSH_OK`。探针验证 Win32 和 NT 刷新接口、只追加句柄、只读句柄和非法参数，并在关闭后重新打开文件核对内容。Windows 的数据刷新标志映射到宿主 `fdatasync`，完整刷新映射到 `fsync`。对于 Windows 要求只写回缓存的标志，宿主也会同步到存储。 [Windows NtFlushBuffersFileEx](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex) · [Linux fsync 和 fdatasync](https://man7.org/linux/man-pages/man2/fsync.2.html)
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -std=c++20 -municode tests/file-flush.cpp \
+    -o "ParallelWin-File-Flush-$cpu.exe"
+done
+```
+
+SLG-W10 上，签名 Release 1000113 对无效句柄和只读句柄误报刷新成功。Release 1000114 通过了 C 盘 ARM64、D 盘 x64 和 E 盘 ARM64 测试。C 盘测试从鸿蒙取回的数据共 24576 字节，内容逐字节一致。
+
+给同一探针传入一个尚不存在的 `.db` 路径，可以用 Windows 自带的 SQLite 复测。探针使用 WAL 和 `synchronous=FULL`，提交 128 条 UTF-8 中文记录，回滚一次删除操作，截断 WAL 后重新打开数据库，核对完整性及记录内容。签名 Release 1000114 的 C 盘 ARM64 和 E 盘 x64 均报告 `SQLITE_FLUSH_OK`。从鸿蒙取回 C 盘数据库后，用宿主 SQLite 独立核对了全部 128 条记录。 [SQLite 同步模式](https://www.sqlite.org/pragma.html#pragma_synchronous)
+
 在签名 Release 1000040 上，打开标准 Win32 编辑框或点击 x64 Notepad++ 编辑区时，SLG-W10 会自动显示鸿蒙软键盘。真机验证了拼音选词、退格、保存后读回 UTF-8，以及关闭文本窗口后收起键盘。
 
 签名 Release 1000046 在 SLG-W10 上验证了双向剪贴板。从 x64 Notepad++ 复制 5649 字节的 UTF-8 文本到鸿蒙，改变 Windows 剪贴板后，从鸿蒙粘贴到另一份文档。保存的文件与原文逐字节一致，包含中文、换行、空行及反斜杠。 [鸿蒙粘贴控件](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/pastebutton)
