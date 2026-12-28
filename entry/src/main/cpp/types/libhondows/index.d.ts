@@ -4,6 +4,7 @@ export const probeGraphics: (home: string) => string;
 export const start: (home: string, timezone: string, downloads: string, shared: string, dpi?: number, openGL?: boolean) => string;
 export const stop: () => void;
 export const poll: () => number;
+export const presentFrame: () => void;
 export const setSurface: (id: string) => void;
 export const resizeDesktop: (width: number, height: number) => void;
 export const launch: (program: string, argument?: string) => boolean;

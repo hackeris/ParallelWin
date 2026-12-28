@@ -168,13 +168,19 @@ napi_value poll(napi_env env, napi_callback_info)
 {
     int state = 0;
     if (running(install_pid)) state = 3;
-    else if (running(session_pid)) state = display::poll_frame();
+    else if (running(session_pid)) state = display::poll_session();
     else if (probe_running) state = 4;
     else display::end();
     finish_clipboard(env, state);
     napi_value result = nullptr;
     napi_create_int32(env, state, &result);
     return result;
+}
+
+napi_value present_frame(napi_env, napi_callback_info)
+{
+    display::present_frame();
+    return nullptr;
 }
 
 std::string single_text(napi_env env, napi_callback_info info)
@@ -408,6 +414,7 @@ napi_value setup_exports(napi_env env, napi_value exports)
         {"start", nullptr, start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, poll, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"presentFrame", nullptr, present_frame, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSurface", nullptr, surface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"resizeDesktop", nullptr, resize_desktop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"launch", nullptr, launch, nullptr, nullptr, nullptr, napi_default, nullptr},

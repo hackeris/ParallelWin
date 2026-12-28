@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { pasteboard, systemDateTime } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { displaySync } from '@kit.ArkGraphics2D';
 import nt from 'libhondows.so';
 import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync, saveClipboardSync } from '../desktop/DesktopClipboard';
 import { DesktopIme } from '../desktop/DesktopIme';
@@ -81,6 +82,7 @@ struct Index {
   private nextInstallUpdate: number = 0;
   private lastLog: string = '';
   private timer: number = -1;
+  private desktopFrames?: displaySync.DisplaySync;
   private windowChange: Promise<void> = Promise.resolve();
   private autoDesktop: boolean = false;
   private desktopInput: DesktopInput = new DesktopInput(() => {
@@ -135,6 +137,7 @@ struct Index {
   aboutToDisappear(): void {
     clearInterval(this.timer);
     clearTimeout(this.resizeTimer);
+    this.stopDesktopFrames();
     this.ime.sync('', this.getUIContext());
     this.clipboard.setActive(false);
     this.desktopInput.release();
@@ -143,6 +146,7 @@ struct Index {
 
   onPageHide(): void {
     this.pageVisible = false;
+    this.stopDesktopFrames();
     this.clipboardRequestEpoch++;
     this.clipboard.setActive(false);
     this.ime.sync('', this.getUIContext());
@@ -151,6 +155,23 @@ struct Index {
 
   onPageShow(): void {
     this.pageVisible = true;
+    if (this.fullscreen) this.startDesktopFrames();
+  }
+
+  private startDesktopFrames(): void {
+    if (this.desktopFrames || !this.pageVisible) return;
+    const frames = displaySync.create();
+    frames.setExpectedFrameRateRange({ min: 0, max: 60, expected: 60 });
+    frames.on('frame', () => nt.presentFrame());
+    frames.start();
+    this.desktopFrames = frames;
+  }
+
+  private stopDesktopFrames(): void {
+    if (!this.desktopFrames) return;
+    this.desktopFrames.stop();
+    this.desktopFrames.off('frame');
+    this.desktopFrames = undefined;
   }
 
   onBackPress(): boolean {
@@ -374,6 +395,11 @@ struct Index {
   private arrangeWindow(fullscreen: boolean): void {
     this.desktopInput.release();
     this.fullscreen = fullscreen;
+    if (fullscreen) {
+      this.startDesktopFrames();
+    } else {
+      this.stopDesktopFrames();
+    }
     this.showFiles = false;
     this.desktopPanel = DesktopPanel.Closed;
     this.toolOffsetX = 0;

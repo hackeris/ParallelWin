@@ -15,6 +15,7 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -70,7 +71,14 @@ Size requested{1280, 800};
 Size sent, frame, displayed, buffer_size;
 int copy_trace = -1;
 bool copy_full_frame = false;
+bool trace_timing = false;
 CopyStatistics copy_statistics;
+
+long long monotonic_us()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 void reset_buffer_versions()
 {
@@ -274,6 +282,7 @@ uint64_t copy_pixels(void* pixels, const BufferHandle& handle, DamageRect area)
 
 bool present(uint64_t& sequence)
 {
+    const auto began = trace_timing ? monotonic_us() : 0;
     if (buffer_size != frame) {
         if (OH_NativeWindow_NativeWindowHandleOpt(window, SET_BUFFER_GEOMETRY, frame.width, frame.height) != 0)
             return false;
@@ -339,6 +348,12 @@ bool present(uint64_t& sequence)
         return false;
     }
     if (version && consistent) version->sequence = sequence;
+    if (trace_timing) {
+        const auto finished = monotonic_us();
+        dprintf(copy_trace, "frame time_us=%lld sequence=%llu submit_us=%lld copied_bytes=%llu\n",
+                finished, static_cast<unsigned long long>(sequence), finished - began,
+                static_cast<unsigned long long>(copied_bytes));
+    }
     if (copy_trace >= 0) {
         ++copy_statistics.frames;
         if (copied_bytes < full_bytes) ++copy_statistics.partial;
@@ -358,9 +373,10 @@ void begin(std::string name, const std::string& home)
     char mode = 0;
     const auto count = read(fd, &mode, 1);
     close(fd);
-    if (count != 1 || (mode != '1' && mode != '2')) return;
+    if (count != 1 || (mode != '1' && mode != '2' && mode != '3')) return;
     copy_full_frame = mode == '2';
     copy_trace = open((home + "/display.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    trace_timing = mode == '3' && copy_trace >= 0;
 }
 
 void end()
@@ -378,6 +394,7 @@ void end()
     }
     copy_statistics = {};
     copy_full_frame = false;
+    trace_timing = false;
 }
 
 void surface(const std::string& id)
@@ -413,7 +430,7 @@ void resize(int width, int height)
     requested = {width, height};
 }
 
-int poll_frame()
+int poll_session()
 {
     if (socket_name.empty()) return 0;
     if (socket_fd < 0 && !connect_session()) return 1;
@@ -422,14 +439,17 @@ int poll_frame()
         close_socket();
         return 1;
     }
-    if (!header) return 1;
+    return displayed.width ? 2 : 1;
+}
+
+void present_frame()
+{
+    if (!window || !header) return;
     uint64_t sequence = __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE);
-    if (!frame_ready()) return displayed.width ? 2 : 1;
-    if (window && sequence != seen && present(sequence)) {
+    if (sequence != seen && frame_ready() && present(sequence)) {
         seen = sequence;
         displayed = frame;
     }
-    return displayed.width ? 2 : 1;
 }
 
 bool send_line(const std::string& line)
@@ -440,6 +460,8 @@ bool send_line(const std::string& line)
 void pointer(int x, int y, int buttons)
 {
     if (!displayed.width) return;
+    if (trace_timing && buttons)
+        dprintf(copy_trace, "pointer time_us=%lld x=%d y=%d buttons=%d\n", monotonic_us(), x, y, buttons);
     send_line("m " + std::to_string(x * (displayed.width - 1) / 10000) + " " +
               std::to_string(y * (displayed.height - 1) / 10000) + " " + std::to_string(buttons));
 }
