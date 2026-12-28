@@ -1,0 +1,200 @@
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -26,6 +26,9 @@
+     if (f >= 94 && f <= 99) return {16, 4};
+     return {u8(f == 85 || f == 86 || f == 115 ? 2 : 4), 1};
+ }
++bool packed_depth_stencil(u32 format) {
++    return (format >= 19 && format <= 22) || (format >= 44 && format <= 47);  // D32S8 and D24S8 families
++}
+ u32 max_u(u32 a, u32 b) { return a > b ? a : b; }
+ u32 min_u(u32 a, u32 b) { return a < b ? a : b; }
+
+@@ -45,6 +48,7 @@
+     Slice written;    // how many bytes stream output has put in this buffer
+     Slice memory;     // a buffer's, a staging or dynamic texture's
+     u32 busy;         // the last submission that uses a staging resource
++    u32 depth_readback;  // the last submission that packs depth and stencil into staging memory
+     u32 mapped;       // which part of a dynamic texture
+     Surface* surface;
+
+@@ -427,7 +431,12 @@
+         u32 at = offset(to, to_sub, x, y, z, q);
+         transfer(u, Op::ImageReadback, from, from_sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, to.memory.place(at), q.row, q.slice);
+         to.busy = u.c.serial();
++        if (packed_depth_stencil(from.format)) to.depth_readback = to.busy;
+     } else if (from.staging) {
++        // The renderer packs a depth-stencil readback after its GPU copy completes.
++        // Wait for that CPU work before asking it to unpack the same staging memory.
++        if (packed_depth_stencil(to.format) && !u.c.wait(from.depth_readback))
++            return u.d.error(HRESULT(0x887A0005));  // DXGI_ERROR_DEVICE_REMOVED
+         u32 at = offset(from, from_sub, u32(b.left), u32(b.top), u32(b.front), q);
+         transfer(u, Op::ImageUpload, to, to_sub, x, y, z, w, h, d, from.memory.place(at), q.row, q.slice);
+         from.busy = u.c.serial();
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -27,6 +27,7 @@
+
+ #include <algorithm>
+ #include <atomic>
++#include <bit>
+ #include <cerrno>
+ #include <condition_variable>
+ #include <cstdarg>
+@@ -928,6 +929,15 @@
+     Place to;
+     Slots slots;
+ };
++struct DepthStencilTransfer {
++    TransferCmd command;
++    u8* planes;
++    u64 depth_bytes;
++    bool guest_float, host_float;
++};
++template<bool upload>
++void repack_depth_stencil(const DepthStencilTransfer& t);
++
+ struct Submission {
+     VkCommandPool pool = {};
+     VkCommandBuffer cmd = {};
+@@ -938,6 +948,7 @@
+     std::vector<Finished> queries;
+     std::vector<Place> read_at;
+     std::vector<u64> read_size;
++    std::vector<DepthStencilTransfer> depth_stencil_reads;
+     u32 serial = 0;
+ };
+ std::mutex g_mu;
+@@ -978,6 +989,7 @@
+         VkResult r = vkWaitForFences(g_dev, 1, &s->fence, VK_TRUE, ~0ull);
+         if (r != VK_SUCCESS) die("the GPU has stopped", r);
+         for (size_t i = 0; i < s->read_at.size(); ++i) sync_range(s->read_at[i], s->read_size[i], false);
++        for (const auto& t : s->depth_stencil_reads) repack_depth_stencil<false>(t);
+         for (auto& q : s->queries) finish_query(q);
+         std::atomic_thread_fence(std::memory_order_seq_cst);
+         g_header->completed = s->serial;
+@@ -1015,6 +1027,7 @@
+         s->queries.clear();
+         s->read_at.clear();
+         s->read_size.clear();
++        s->depth_stencil_reads.clear();
+         vkResetFences(g_dev, 1, &s->fence);
+         vkResetCommandPool(g_dev, s->pool, 0);
+         for (auto p : s->pools) vkResetDescriptorPool(g_dev, p, 0);
+@@ -2256,12 +2269,89 @@
+     r.bufferOffset = c.at.offset;
+     r.bufferRowLength = c.row_pitch / im.format.bytes * block;
+     r.bufferImageHeight = c.slice_pitch && c.row_pitch ? c.slice_pitch / c.row_pitch * block : 0;
+-    r.imageSubresource = {im.aspects() & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT), c.mip, c.layer, 1};
++    r.imageSubresource = {im.aspects(), c.mip, c.layer, 1};
+     r.imageOffset = {int(c.x), int(c.y), int(c.z)};
+     r.imageExtent = {c.w, c.h, c.d};
+     return r;
+ }
+
++// Vulkan transfers each depth/stencil aspect separately. The guest stores D24 in the
++// low 24 bits with stencil in the high byte, or float depth followed by stencil and padding.
++template<bool upload>
++void repack_depth_stencil(const DepthStencilTransfer& t) {
++    constexpr u32 depth24 = 0xffffff;
++    const auto& k = t.command;
++    const u32 guest_stride = t.guest_float ? 8 : 4;
++    u8* guest = g_arenas[k.at.arena].map + k.at.offset;
++    u8* stencil_plane = t.planes + t.depth_bytes;
++    for (u32 z = 0; z < k.d; ++z) {
++        for (u32 y = 0; y < k.h; ++y) {
++            const u64 first = (u64(z) * k.h + y) * k.w;
++            u8* packed = guest + u64(z) * k.slice_pitch + u64(y) * k.row_pitch;
++            u8* depth = t.planes + first * sizeof(u32);
++            u8* stencil = stencil_plane + first;
++            for (u32 x = 0; x < k.w; ++x, packed += guest_stride, depth += sizeof(u32), ++stencil) {
++                u32 word;
++                if constexpr (upload) {
++                    memcpy(&word, packed, sizeof(word));
++                    *stencil = packed[t.guest_float ? 4 : 3];
++                    if (!t.guest_float) {
++                        word &= depth24;
++                        if (t.host_float) word = std::bit_cast<u32>(static_cast<float>(double(word) / depth24));
++                    }
++                    memcpy(depth, &word, sizeof(word));
++                } else {
++                    memcpy(&word, depth, sizeof(word));
++                    if (t.guest_float) {
++                        memcpy(packed, &word, sizeof(word));
++                        u32 stencil_word = *stencil;
++                        memcpy(packed + 4, &stencil_word, sizeof(stencil_word));
++                    } else {
++                        if (t.host_float) {
++                            const float value = std::bit_cast<float>(word);
++                            const double clamped = value > 0 ? std::min(1.0, double(value)) : 0.0;
++                            word = static_cast<u32>(clamped * depth24 + 0.5);
++                        }
++                        word = (word & depth24) | (u32(*stencil) << 24);
++                        memcpy(packed, &word, sizeof(word));
++                    }
++                }
++            }
++        }
++    }
++}
++
++bool transfer_depth_stencil(const TransferCmd& k, const Image& im, bool upload) {
++    if (k.mip >= im.is.mips || k.layer >= im.is.layers || !k.w || !k.h || !k.d ||
++        u64(k.x) + k.w > im.width(k.mip) || u64(k.y) + k.h > im.height(k.mip) || u64(k.z) + k.d > im.depth(k.mip) ||
++        k.at.arena >= std::size(g_arenas)) return false;
++    const u64 row_bytes = u64(k.w) * im.format.bytes;
++    const u64 span = u64(k.d - 1) * k.slice_pitch + u64(k.h - 1) * k.row_pitch + row_bytes;
++    const auto& arena = g_arenas[k.at.arena];
++    if (k.row_pitch < row_bytes || (k.d > 1 && k.slice_pitch < u64(k.h) * k.row_pitch) || !arena.map ||
++        k.at.offset > arena.size || span > arena.size - k.at.offset) return false;
++
++    const u64 pixels = u64(k.w) * k.h * k.d;
++    auto [buffer, map] = scratch(pixels * 5, upload ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT);
++    DepthStencilTransfer t{k, static_cast<u8*>(map), pixels * sizeof(u32), im.format.bytes == 8,
++                            im.vk() == VK_FORMAT_D32_SFLOAT_S8_UINT};
++    VkBufferImageCopy planes[2]{};
++    planes[0].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, k.mip, k.layer, 1};
++    planes[0].imageOffset = {int(k.x), int(k.y), int(k.z)};
++    planes[0].imageExtent = {k.w, k.h, k.d};
++    planes[1] = planes[0];
++    planes[1].bufferOffset = t.depth_bytes;
++    planes[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
++    if (upload) {
++        repack_depth_stencil<true>(t);
++        vkCmdCopyBufferToImage(g_cmd, buffer, im.image, VK_IMAGE_LAYOUT_GENERAL, 2, planes);
++    } else {
++        vkCmdCopyImageToBuffer(g_cmd, im.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 2, planes);
++        g_now->depth_stencil_reads.push_back(t);
++    }
++    return true;
++}
++
+ void upload_decoded(const TransferCmd& k, const Image& im) {
+     static constexpr u32 kTexel[8] = {0, 4, 4, 4, 1, 2, 8, 4};
+     u32 which = im.format.decode, texel = kTexel[which], block = im.format.bytes, bw = (k.w + 3) / 4, bh = (k.h + 3) / 4, row = bw * 4 * texel;
+@@ -2798,16 +2888,18 @@
+             else log("[gpu] reading back format %u is not implemented", im->is.format);
+             break;
+         }
++        if (im->aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) {
++            if (transfer_depth_stencil(k, *im, up)) g_dirty = true;
++            else log("[gpu] invalid packed depth-stencil transfer");
++            break;
++        }
+         auto r = region(k, *im);
+         u64 bytes = u64(k.slice_pitch ? k.slice_pitch : k.row_pitch) * k.d;
+         sync_range(k.at, bytes, true);
+         VkBuffer b = g_arenas[k.at.arena].buffer;
+-        VkBufferImageCopy rs[2] = {r, r};
+-        u32 n = 1;
+-        if (im->aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) log("[gpu] a transfer of a depth and stencil buffer has only its depth");
+-        if (up) vkCmdCopyBufferToImage(g_cmd, b, im->image, VK_IMAGE_LAYOUT_GENERAL, n, rs);
++        if (up) vkCmdCopyBufferToImage(g_cmd, b, im->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+         else {
+-            vkCmdCopyImageToBuffer(g_cmd, im->image, VK_IMAGE_LAYOUT_GENERAL, b, n, rs);
++            vkCmdCopyImageToBuffer(g_cmd, im->image, VK_IMAGE_LAYOUT_GENERAL, b, 1, &r);
+             g_now->read_at.push_back(k.at);
+             g_now->read_size.push_back(bytes);
+         }

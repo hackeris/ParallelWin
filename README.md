@@ -453,6 +453,15 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/d3d11-uav-clear.cpp \
 
 签名 Release 1000109 在 SLG-W10 上通过 ARM64 和 x64 的纹理读回。x64 探针在同一设备的 Vulkan 1.2 兼容档也通过。整数清除保留每个通道指定的低位，浮点清除按视图格式编码。纹理底层格式与清除格式不一致，或视图只选中 3D 纹理的部分深度切片时，渲染器顺序复用一张单切片临时图像。探针逐个检查 mip 层、数组切片和 3D 深度切片，在视图外核对初始值。 [Direct3D 整数清除](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-clearunorderedaccessviewuint) · [Direct3D 3D 纹理 UAV](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_tex3d_uav) · [Vulkan 图像拷贝](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdCopyImage.html)
 
+复测 Direct3D 11 的 D24S8 和 D32S8 深度模板纹理时，开启「图形加速」，运行探针并检查 `D3D11_DEPTH_STENCIL_OK`。复测 x64 时，将编译目标换为 `x86_64-windows-gnu`。传入 `warp` 可用 Windows 软件驱动对照。
+
+```bash
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/d3d11-depth-stencil.cpp \
+  -o ParallelWin-D3D11-DepthStencil.exe -ld3d11
+```
+
+签名 Release 1000117 在 SLG-W10 的 Maleoon 920 上通过 ARM64 和 x64 硬件路径的测试。x64 探针在 Vulkan 1.2 兼容档也通过。探针逐像素检查各 mip 层和数组切片，覆盖应用映射前的连续复制，以及 CPU 写入后再上传和读回。渲染器在 Vulkan 中分别传输深度和模板，并在读回完成后组合为 Windows 的纹理字节布局。上一版的硬件路径在两种格式中都丢失了模板值。 [Direct3D 资源复制](https://learn.microsoft.com/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-copyresource) · [Vulkan 深度和模板传输](https://docs.vulkan.org/spec/latest/chapters/copies.html)
+
 渲染器根据驱动报告的队列和设备能力选择路径。调试时，在应用的 `files/hondows/gpu.experimental` 写入 `2` 可在支持的设备上强制验证 Vulkan 1.2 路径，并关闭宿主查询重置、几何着色器、双源混合、逻辑操作和空描述符。SLG-W10 的 Maleoon 920 已通过这个档位的拷贝、绘制和时间戳测试，以及 Direct3D 11 硬件绘制和像素读回。Maleoon 916 需要在实际设备上验证原生子进程、外部内存、客体像素读回与上屏。 [鸿蒙原生子进程接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/capi-native-child-process-h)
 
 项目使用 [GPL-3.0](LICENSE)。
