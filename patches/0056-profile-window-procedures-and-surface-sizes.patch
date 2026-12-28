@@ -1,0 +1,57 @@
+diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
+index d1c6d69..642660b 100644
+--- a/kernel/src/win32k/message.cpp
++++ b/kernel/src/win32k/message.cpp
+@@ -1,9 +1,11 @@
+ // Messages: sending, thread queues, input and activation, timers, GetMessage.
+ #include <algorithm>
++#include <cstdio>
+ #include <cstring>
+ 
+ #include "narrow.hpp"
+ #include "../boot.hpp"
++#include "../explorer_startup.hpp"
+ #include "../log.hpp"
+ #include "../nls.hpp"
+ #include "../syscall.hpp"
+@@ -290,7 +292,13 @@ u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u
+     *gp<u64>(cinfo + ci::CallbackWnd) = w->hwnd;
+     *gp<u64>(cinfo + ci::CallbackWnd + 8) = w->pwnd;
+     std::vector<u8> out;
++    const bool trace = startup_services_enabled() && startup_counting();
++    char detail[48]{};
++    if (trace) std::snprintf(detail, sizeof(detail), "message=0x%04x hwnd=0x%llx",
++                             msg, static_cast<unsigned long long>(w->hwnd));
++    StartupSpan callback("window-procedure", trace, detail);
+     NTSTATUS s = user_callback(c, CB_fnDWORD, &in, sizeof(in), &out);
++    callback.finish(3000000);
+     *gp<u64>(cinfo + ci::CallbackWnd) = saved_h;
+     *gp<u64>(cinfo + ci::CallbackWnd + 8) = saved_p;
+     if (!nt_success(s)) PN_INFO("[win32k] message %x: callback failed (0x%x)", msg, s);
+diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
+index 02cad25..04fcd5f 100644
+--- a/kernel/src/win32k/window.cpp
++++ b/kernel/src/win32k/window.cpp
+@@ -1,4 +1,5 @@
+ // Window objects: creation, the window tree, position, visibility, destruction.
++#include <cstdio>
+ #include <cstring>
+ #include <mutex>
+ 
+@@ -425,10 +426,14 @@ void ensure_surface(Window* t) {
+     cy = std::min(cy, 8192);
+     if (t->surf && t->surf_w == cx && t->surf_h == cy) return;
+     const bool trace = startup_counting();
+-    StartupSpan reserve("gdi-window-surface-alloc", trace);
++    char detail[96]{};
++    if (trace) std::snprintf(detail, sizeof(detail), "hwnd=0x%llx %dx%d->%dx%d %s",
++                             static_cast<unsigned long long>(t->hwnd), t->surf_w, t->surf_h, cx, cy,
++                             t->visible() ? "visible" : "hidden");
++    StartupSpan reserve("gdi-window-surface-alloc", trace, detail);
+     auto* n = gp<u32>(shm_alloc(u64(cx) * u64(cy) * 4));
+     reserve.finish(2000000);
+-    StartupSpan initialize("gdi-window-surface-fill", trace);
++    StartupSpan initialize("gdi-window-surface-fill", trace, detail);
+     for (i32 y = 0; y < cy; ++y) {
+         i32 keep = t->surf && y < t->surf_h ? std::min(cx, t->surf_w) : 0;
+         if (keep) std::memcpy(n + size_t(y) * cx, t->surf + size_t(y) * t->surf_w, size_t(keep) * 4);

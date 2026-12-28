@@ -146,6 +146,16 @@ Release 1000179 合并了相邻且权限相同的映像页保护操作。同一�
 
 关闭 DLL 缓存和服务诊断的 Release 1000181 在平板上测得 2.13 秒。Explorer 映像映射累计约 371 ms，首次窗口创建阶段约 251 ms。平板与 Android 的窗口可见时间仍有差距。
 
+启用服务诊断后，报告还会记录窗口过程的消息号、窗口句柄、CPU 时间和非 CPU 时间。Android 对照构建共用这组探针，可在采集环境中加上 `POCKETNT_EXPLORER_STARTUP_SERVICES=1`。关闭 DLL 缓存的样本中，鸿蒙和 Android 都在 Explorer 启动时为五个隐藏窗口填充了像素，累计分别约 70 和 18 ms。鸿蒙现将这类窗口的像素分配放到第一次读写像素或显示窗口时。隐藏窗口 DC 的裁剪、位图读回及窗口缩放后的像素保留可用 `tests/hidden-window-dc.cpp` 复测。
+
+Release 1000184 使用已排序的注册表子键列表查找待移除的 Shell 关联，并将 C 盘路径的原样匹配合并为一次宿主查询。Explorer 和 COM 辅助进程的注册表初始化在相邻版本样本中分别从约 60 和 48 ms 降到约 24 ms。
+
+平板上的 Hiperf 样本是从会话 zygote 和各 Windows 进程收集的。用 `hiperf record -p "$SESSION_PIDS" -d 6 -e sw-task-clock:u -f 503 -s fp -o "$PERF_DATA"` 开始记录后，在平板打开回收站。报告使用 `hiperf report -i "$PERF_DATA" --pids "$EXPLORER_PID" --symbol-dir "$SYMBOL_DIR"` 过滤 Explorer。符号目录需要同一版本未剥离的 `libhondows_child.so`。用 Windows 窗口可见事件比较启动耗时，用 CPU 样本定位热点。
+
+Release 1000186 的 CPU 样本将热点指向 DIB 内存分配、字体匹配和字形光栅化。匿名 DIB 所需的预留与提交现由一次宿主映射完成。GDI 重用已选字体的匹配结果，文本宽度和边界查询只计算字形度量。字体度量与灰度位图可用 `tests/gdi-font-metrics.cpp` 对照，匿名及节支持的 DIB 可用 `tests/gdi-dib.cpp` 复测。
+
+Release 1000190 减少了客体地址分配时对已占用范围的重复查找。DIB 探针每组创建和删除 360 次，七组中位数由上版的 22.95 ms 降到 10.87 ms。关闭 DLL 缓存和服务诊断时，平板上两次冷启动测得 2.04–2.10 秒。Explorer 自身的 DLL 映像映射累计约 390–411 ms。Android 同镜像关闭 DLL 缓存的对照样本约为 0.83–0.93 秒。
+
 开发验收使用应用私有目录中的 `install.log`、`session.log` 和 `graphics.log`。原生图形探针通过 HarmonyOS Create IPC 子进程查询 Vulkan 驱动与外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用平行窗的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
@@ -339,6 +349,10 @@ Release 1000163 启用 `trace.native-direct` 与启动诊断后，SLG-W10 上重
 Release 1000169 用已有的共享会话 ID 为命名管道命名。相同流程中，这次打开用时 0.17 秒，两条容量条出现在 0.59–2.20 秒的截图区间。Android 对照样本为 0.31–0.95 秒。测试打开相同的 C、D 盘布局，鸿蒙的 D 盘为下载目录，Android 的 D 盘为对照包私有目录。
 
 Release 1000181 在一次新会话打开资源管理器后，用 `ExplorerNavigation.exe` 测得首次出现两条容量条的区间为 1.015–1.025 秒，随后三次点击为 0.722–0.747 秒。这个时钟从点击「此电脑」开始计时，以 Windows 合成画面中的两条容量条为终点。
+
+Release 1000188 在同一平板上首次测得 0.982–0.991 秒，随后三次为 0.542–0.569 秒。使用了同一套 C、D 盘、显示分辨率及探针坐标。
+
+Release 1000190 在同一流程中首次测得 0.879–0.888 秒，随后三次为 0.505–0.652 秒。
 
 跨进程管道可用下列探针复测。在 Windows 的「运行」中打开生成的程序，检查 `C:\NamedPipeProbe.txt` 中的 `PIPE PASS`。
 

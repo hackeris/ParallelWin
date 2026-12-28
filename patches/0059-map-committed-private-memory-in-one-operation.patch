@@ -1,0 +1,62 @@
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index df75a3f..ece5dcc 100644
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -181,8 +181,8 @@ static u64 zero_bits_limit(u64 zero_bits, u64 limit) {
+     return std::min<u64>(limit, l);
+ }
+ 
+-static void* host_reserve(u64 base, u64 size) {
+-    return map_at(base, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
++static void* host_reserve(u64 base, u64 size, int protection) {
++    return map_at(base, size, protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
+ }
+ 
+ // The placeholder that is exactly there.
+@@ -262,13 +262,19 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const
+         return invalid_param(5);
+ 
+     if (type & MEM_RESERVE) {
++        const bool committed = type & MEM_COMMIT;
++        const int protection = committed ? host_prot(prot) : PROT_NONE;
++        // Reserve and commit ordinary writable or read-only pages in one
++        // host operation. Keep executable memory on its existing transition.
++        const bool executable = protection & PROT_EXEC;
++        const int initial = executable ? PROT_NONE : protection;
+         u64 start, len;
+         if (base) {
+             start = align_down(base, kAllocationGranularity);
+             len = align_up(base + size, kPage) - start;
+             if (start + len > limit_) return st::INVALID_PARAMETER;
+             if (!range_free(start, len)) return st::CONFLICTING_ADDRESSES;
+-            if (host_reserve(start, len) == MAP_FAILED) return st::CONFLICTING_ADDRESSES;
++            if (host_reserve(start, len, initial) == MAP_FAILED) return st::CONFLICTING_ADDRESSES;
+         } else {
+             len = align_up(size, kPage);
+             // Browsers keep room for a sandbox, half as much each time that there is not enough. With 39 bits the first that
+@@ -284,18 +290,18 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const
+                 start = find_free(len, lowest, lim, where.alignment, type & MEM_TOP_DOWN);
+                 if (!start && lowest == 1ull << 31) start = find_free(len, lowest = 1ull << 32, lim = limit_ - kAllocationGranularity, where.alignment, false);
+                 if (!start) return st::NO_MEMORY;
+-                if (host_reserve(start, len) != MAP_FAILED) break;
++                if (host_reserve(start, len, initial) != MAP_FAILED) break;
+                 if (tries > 8) return st::NO_MEMORY;
+                 avoid(start, len);
+             }
+         }
+-        regions_[start] = Region{start + len, start, prot, MEM_RESERVE, 0, MEM_PRIVATE};
+-        allocs_[start] = Alloc{len, MEM_PRIVATE, nullptr, 0, (type & MEM_RESERVE_PLACEHOLDER) != 0};
+-        if (type & MEM_COMMIT) {
+-            if (mprotect(reinterpret_cast<void*>(start), len, host_prot(prot)) != 0) return st::NO_MEMORY;
+-            regions_[start].state = MEM_COMMIT;
+-            regions_[start].prot = prot;
++        if (executable && mprotect(reinterpret_cast<void*>(start), len, protection) != 0) {
++            munmap(reinterpret_cast<void*>(start), len);
++            return st::NO_MEMORY;
+         }
++        regions_[start] = Region{start + len, start, prot, committed ? MEM_COMMIT : MEM_RESERVE,
++                                 committed ? prot : 0, MEM_PRIVATE};
++        allocs_[start] = Alloc{len, MEM_PRIVATE, nullptr, 0, (type & MEM_RESERVE_PLACEHOLDER) != 0};
+         base = start;
+         size = len;
+         return st::SUCCESS;

@@ -1,0 +1,48 @@
+diff --git a/kernel/src/win32k/font.cpp b/kernel/src/win32k/font.cpp
+index 20d364b..8865025 100644
+--- a/kernel/src/win32k/font.cpp
++++ b/kernel/src/win32k/font.cpp
+@@ -343,17 +343,25 @@ void add_quad(std::vector<Edge>& e, float x0, float y0, float cx, float cy, floa
+ // exact coverage across.
+ void rasterize(const std::vector<Edge>& edges, i32 w, i32 h, std::vector<u8>& out) {
+     constexpr int kSub = 4;
+-    std::vector<float> acc(size_t(w) * h + 2, 0.0f);
++    std::vector<const Edge*> ordered;
++    ordered.reserve(edges.size());
++    for (const auto& edge : edges) ordered.push_back(&edge);
++    std::sort(ordered.begin(), ordered.end(), [](const Edge* a, const Edge* b) { return a->y0 < b->y0; });
++    auto next = ordered.begin();
++    std::vector<const Edge*> active;
+     std::vector<std::pair<float, int>> xs;
++    std::vector<float> row(w);
++    out.resize(size_t(w) * h);
+     for (i32 y = 0; y < h; ++y) {
+-        float* row = acc.data() + size_t(y) * w;
++        std::fill(row.begin(), row.end(), 0.0f);
+         for (int s = 0; s < kSub; ++s) {
+             float sy = y + (s + 0.5f) / kSub;
++            while (next != ordered.end() && (*next)->y0 <= sy) active.push_back(*next++);
++            std::erase_if(active, [sy](const Edge* edge) { return edge->y1 <= sy; });
+             xs.clear();
+-            for (const Edge& e : edges) {
+-                if (sy < e.y0 || sy >= e.y1) continue;
+-                float x = e.x0 + (sy - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0);
+-                xs.emplace_back(x, e.dir);
++            for (const Edge* e : active) {
++                float x = e->x0 + (sy - e->y0) * (e->x1 - e->x0) / (e->y1 - e->y0);
++                xs.emplace_back(x, e->dir);
+             }
+             if (xs.size() < 2) continue;
+             std::sort(xs.begin(), xs.end());
+@@ -375,9 +383,9 @@ void rasterize(const std::vector<Edge>& edges, i32 w, i32 h, std::vector<u8>& ou
+                 if (iz < w) row[iz] += (z - iz) * k;
+             }
+         }
++        auto* pixels = out.data() + size_t(y) * w;
++        for (i32 x = 0; x < w; ++x) pixels[x] = static_cast<u8>(std::min(1.0f, row[x]) * 255.0f + 0.5f);
+     }
+-    out.resize(size_t(w) * h);
+-    for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<u8>(std::min(1.0f, acc[i]) * 255.0f + 0.5f);
+ }
+ 
+ i32 glyph_advance(const FontFile& f, u16 g, float scale, bool bold) {

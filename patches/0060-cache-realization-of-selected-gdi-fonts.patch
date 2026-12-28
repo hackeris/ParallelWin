@@ -1,0 +1,126 @@
+diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
+index 82f362c..25e4598 100644
+--- a/kernel/src/win32k/draw.cpp
++++ b/kernel/src/win32k/draw.cpp
+@@ -169,16 +169,26 @@ std::shared_ptr<FontInstance> dc_font(Dc& d, float scale) {
+     auto f = gdi_get_as<Font>(d.font ? d.font : stock_object(13), GDI_FONT);
+     if (!f) f = gdi_get_as<Font>(stock_object(13), GDI_FONT);
+     if (!f) return nullptr;
+-    std::u16string face = f->face;
+-    i32 h = f->height;
+-    if (face == u"System" || face == u"MS Shell Dlg" || face.empty()) {
+-        if (face == u"System") h = dp(-12);
+-        face = installed_language().ui_font;
+-    }
+-    auto i = font_instance(face, h, f->weight, f->italic, f->underline, f->strikeout, f->charset);
+-    if (!i || scale == 1) return i;
+-    h = static_cast<i32>(std::lround((h ? h : -i->em) * scale));
+-    return font_instance(face, h ? h : -1, f->weight, f->italic, f->underline, f->strikeout, f->charset);
++    const bool system = f->face == u"System";
++    const i32 height = system ? dp(-12) : f->height;
++    const u64 catalog = font_catalog_generation();
++    if (f->realized && f->realized_catalog == catalog && f->realized_height == height && f->realized_scale == scale)
++        return f->realized;
++
++    const std::u16string face = system || f->face == u"MS Shell Dlg" || f->face.empty()
++                                    ? installed_language().ui_font : f->face;
++    auto instance = font_instance(face, height, f->weight, f->italic, f->underline, f->strikeout, f->charset);
++    if (instance && scale != 1) {
++        const i32 scaled = static_cast<i32>(std::lround((height ? height : -instance->em) * scale));
++        instance = font_instance(face, scaled ? scaled : -1, f->weight, f->italic, f->underline, f->strikeout, f->charset);
++    }
++    if (instance) {
++        f->realized = instance;
++        f->realized_catalog = catalog;
++        f->realized_height = height;
++        f->realized_scale = scale;
++    }
++    return instance;
+ }
+ 
+ i32 text_width(FontInstance& f, const char16_t* s, size_t n, bool glyphs) {
+diff --git a/kernel/src/win32k/font.cpp b/kernel/src/win32k/font.cpp
+index 0f472d7..a481c81 100644
+--- a/kernel/src/win32k/font.cpp
++++ b/kernel/src/win32k/font.cpp
+@@ -484,6 +484,7 @@ FaceFile face_file(const std::u16string& name_in, i32 weight) {
+ }
+ 
+ std::mutex g_mu;
++std::atomic<u64> g_catalog_generation{1};
+ std::map<std::string, std::shared_ptr<FontFile>> g_files;
+ std::map<std::string, std::shared_ptr<FontInstance>> g_instances;
+ 
+@@ -559,6 +560,10 @@ static std::vector<std::shared_ptr<FontFile>>& font_list() {
+ }
+ const std::vector<std::shared_ptr<FontFile>>& all_fonts() { return font_list(); }
+ 
++u64 font_catalog_generation() {
++    return g_catalog_generation.load(std::memory_order_relaxed);
++}
++
+ int add_fonts(const std::string& host_path) {
+     static std::mutex mu;
+     std::lock_guard lk(mu);
+@@ -566,12 +571,16 @@ int add_fonts(const std::string& host_path) {
+     int n = 0;
+     for (auto& f : list)
+         if (f->path == host_path) f->removed = false, ++n;
+-    if (n) return n;
++    if (n) {
++        g_catalog_generation.fetch_add(1, std::memory_order_relaxed);
++        return n;
++    }
+     auto first = FontFile::open(host_path, 0);
+     if (!first || !first->num_glyphs || first->families.empty()) return 0;
+     const u32 count = first->u32_(0) == 0x74746366 ? std::min(first->u32_(8), 16u) : 1;
+     for (u32 i = 0; i < count && list.size() < list.capacity(); ++i)
+         if (auto f = i ? FontFile::open(host_path, i) : first) list.push_back(f), ++n;
++    if (n) g_catalog_generation.fetch_add(1, std::memory_order_relaxed);
+     return n;
+ }
+ 
+@@ -579,6 +588,7 @@ bool remove_fonts(const std::string& host_path) {
+     bool any = false;
+     for (auto& f : font_list())
+         if (f->path == host_path && !f->removed.exchange(true)) any = true;
++    if (any) g_catalog_generation.fetch_add(1, std::memory_order_relaxed);
+     return any;
+ }
+ 
+diff --git a/kernel/src/win32k/font.hpp b/kernel/src/win32k/font.hpp
+index 74e8c67..32cc244 100644
+--- a/kernel/src/win32k/font.hpp
++++ b/kernel/src/win32k/font.hpp
+@@ -109,6 +109,7 @@ std::shared_ptr<FontInstance> font_instance(const std::u16string& face, i32 heig
+ // Every face in C:\\Windows\\Fonts, and after them those the program added for itself. Its order stays, as programs know a face
+ // by its place.
+ const std::vector<std::shared_ptr<FontFile>>& all_fonts();
++u64 font_catalog_generation();
+ int add_fonts(const std::string& host_path);  // how many faces the file has
+ bool remove_fonts(const std::string& host_path);
+ // The character sets (LOGFONT.lfCharSet) a font covers.
+diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
+index e962495..afb6bfd 100644
+--- a/kernel/src/win32k/gdi.hpp
++++ b/kernel/src/win32k/gdi.hpp
+@@ -80,12 +80,19 @@ struct Pen : GdiObject {
+     u32 color = 0;
+ };
+ 
++struct FontInstance;
++
+ struct Font : GdiObject {
+     Font() : GdiObject(GDI_FONT) {}
+     // LOGFONTW
+     i32 height = 0, width = 0, escapement = 0, orientation = 0, weight = 400;
+     u8 italic = 0, underline = 0, strikeout = 0, charset = 1;
+     std::u16string face;
++    // The same selected font is commonly used for both metrics and drawing.
++    std::shared_ptr<FontInstance> realized;
++    u64 realized_catalog = 0;
++    i32 realized_height = 0;
++    float realized_scale = 1;
+ };
+ 
+ struct Region : GdiObject {

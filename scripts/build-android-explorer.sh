@@ -25,6 +25,17 @@ import re
 import sys
 
 stage = Path(sys.argv[1])
+
+def extract_sections(filename, destination, paths):
+    source = Path("patches", filename).read_text()
+    sections = re.split(r"(?=^diff --git )", source, flags=re.MULTILINE)
+    selected = [section for section in sections
+                if any(section.startswith(f"diff --git a/kernel/src/{path} ") for path in paths)]
+    if len(selected) != len(paths):
+        raise SystemExit(f"Could not find all portable probes in {filename}")
+    (stage / destination).write_text("".join(selected))
+
+
 source = Path("patches/0041-explorer-startup-timeline.patch").read_text()
 patch = re.split(r"(?=^diff --git )", source, flags=re.MULTILINE)
 (stage / "android-timeline.patch").write_text(
@@ -37,6 +48,12 @@ shared_result = "        if (nt_success(s)) return s;"
     breakdown.replace("-" + shared_result, "-        return s;")
              .replace("+" + "    " + shared_result, "+            return s;")
 )
+extract_sections("0045-measure-explorer-slow-services.patch", "android-slow.patch",
+                 {"explorer_startup.hpp", "registry.cpp"})
+extract_sections("0051-profile-image-copy-and-startup-services.patch", "android-journal.patch",
+                 {"registry.cpp"})
+extract_sections("0053-trace-worker-and-window-surface-setup.patch", "android-worker.patch",
+                 {"main.cpp", "win32k/dc.cpp", "win32k/window.cpp"})
 path = stage / "kernel/src/syscall.cpp"
 source = path.read_text()
 for line, insertion in (
@@ -47,6 +64,15 @@ for line, insertion in (
     if source.count(line) != 1:
         raise SystemExit(f"Update the Android probe for the new PocketNT dispatcher ({line})")
     source = source.replace(line, line + insertion)
+needle = "        r = s.fn(c);"
+if source.count(needle) != 1:
+    raise SystemExit("Could not find the Android service body for the startup probe")
+source = source.replace(needle, '''        static const bool trace_startup_process = startup_services_enabled() &&
+            (startup_program(process().image_path, process().command_line) ||
+             startup_image_is(process().image_path, u"pntshell.exe"));
+        StartupSpan service("slow-service", trace_startup_process, s.name);
+        r = s.fn(c);
+        service.finish(5000000);''')
 path.write_text(source)
 
 # With this private directory the test device has the same C/D layout.
@@ -71,6 +97,11 @@ path.write_text(source.replace(original, comparison))
 PY
 patch -d "$stage" -p1 --batch --no-backup-if-mismatch < "$stage/android-timeline.patch"
 patch -d "$stage" -p1 --batch --no-backup-if-mismatch < "$stage/android-breakdown.patch"
+for phases in slow journal worker; do
+    patch -d "$stage" -p1 --batch --fuzz=0 --no-backup-if-mismatch < "$stage/android-$phases.patch"
+done
+patch -d "$stage" -p1 --batch --fuzz=0 --no-backup-if-mismatch \
+    < patches/0056-profile-window-procedures-and-surface-sizes.patch
 
 platform=$(printf '%s\n' "$sdk"/platforms/android-* | sort -V | tail -n 1)
 javap=${JAVA_HOME:+$JAVA_HOME/bin/}javap

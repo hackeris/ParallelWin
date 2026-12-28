@@ -1,0 +1,98 @@
+diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
+index c0f40db..4d70c73 100644
+--- a/kernel/src/fs.cpp
++++ b/kernel/src/fs.cpp
+@@ -355,8 +355,21 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, std::st
+     }
+ 
+     std::string cur = volume->host;
++    struct stat sb;
++    bool exists = false;
++    if (drive == u'C' && comps.size() > 1) {
++        // Resolve an exact spelling in the private Windows volume with one
++        // host lookup. A miss still needs per-directory case folding.
++        std::string exact = cur;
++        for (const auto& component : comps) {
++            exact += '/';
++            exact += narrow(component);
++        }
++        exists = exact.find('\0') == std::string::npos && stat(exact.c_str(), &sb) == 0;
++        if (exists) cur = std::move(exact);
++    }
+     out.parent_exists = true;
+-    for (size_t k = 0; k < comps.size(); ++k) {
++    for (size_t k = 0; !exists && k < comps.size(); ++k) {
+         std::string name = narrow(comps[k]);
+         std::string real;
+         std::string dir = cur.empty() ? "/" : cur;
+@@ -384,23 +397,28 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, std::st
+         }
+     }
+     if (cur.empty()) cur = "/";
+-    struct stat sb;
+     // Windows' own library for audio devices needs its audio service, and that a sound card's driver:
+     // who loads it gets ours (driver/audio).
+     // An x64 program gets the x64 ones of our libraries.
+     if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"SysWOW64") && ieq(comps[2], u"MMDevAPI.dll")) {
+         const std::string ours = cur.substr(0, cur.rfind('/') + 1) + "pntaudio.dll";
+-        if (stat(ours.c_str(), &sb) == 0) cur = ours;
++        if (stat(ours.c_str(), &sb) == 0) {
++            cur = ours;
++            exists = true;
++        }
+     }
+     if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"System32")) {
+         const bool audio = ieq(comps[2], u"MMDevAPI.dll") || (g_ec && ieq(comps[2], u"pntaudio.dll"));
+         if (audio || (g_ec && ieq(comps[2], u"pntd3d.dll"))) {
+             std::string ours = cur.substr(0, cur.rfind('/') + 1) + (audio ? "pntaudio" : "pntd3d") + (g_ec ? "64.dll" : ".dll");
+-            if (stat(ours.c_str(), &sb) == 0) cur = ours;
++            if (stat(ours.c_str(), &sb) == 0) {
++                cur = std::move(ours);
++                exists = true;
++            }
+         }
+     }
+     out.host = cur;
+-    out.exists = stat(cur.c_str(), &sb) == 0;
++    out.exists = exists || stat(cur.c_str(), &sb) == 0;
+     return st::SUCCESS;
+ }
+ 
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+index 2e24463..20d0c60 100644
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -556,12 +556,15 @@ void set_sz(RegNode& n, const std::u16string& name, const std::u16string& s, u32
+ 
+ void drop_value(RegNode& n, const std::u16string& name) {
+     reg_load(n);
+-    std::erase_if(n.values, [&](auto& v) { return upcase(v.name) == upcase(name); });
++    std::erase_if(n.values, [&](auto& v) { return same_name(v.name, name); });
+ }
+ 
+ void drop_key(RegNode& n, const std::u16string& name) {
+     reg_load(n);
+-    std::erase_if(n.kids, [&](auto& k) { return upcase(k->name) == upcase(name); });
++    auto first = std::lower_bound(n.kids.begin(), n.kids.end(), std::u16string_view(name), name_less);
++    auto last = first;
++    while (last != n.kids.end() && same_name((*last)->name, name)) ++last;
++    n.kids.erase(first, last);
+ }
+ 
+ std::u16string sz_of(RegNode& n, const std::u16string& name) {
+@@ -1344,6 +1347,7 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
+     drop_key(ensure(ensure(all, u"shellex", false), u"ContextMenuHandlers", false), u"Open With");
+     // These have a type with a program that is not in the image, such as Media Player, or with none at all: then the
+     // first verb there is would run, which is to print a picture.
++    StartupSpan associations("registry-associations", startup_services_enabled());
+     const bool viewer = program_there(u"\"%ProgramFiles%\\Windows Photo Viewer\\PhotoViewer.dll\"");
+     std::set<std::u16string> gone;
+     for (const char16_t* ext : {u".jpg", u".jpeg", u".jpe", u".jfif", u".png", u".gif", u".bmp", u".dib", u".ico", u".tif", u".tiff", u".wdp", u".jxr",
+@@ -1403,6 +1407,7 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
+                 if (RegNode* verb = reg_child(*shell, u"setdesktopwallpaper")) command(*verb, u"background");
+     // Printing pictures is Photo Viewer's, too.
+     if (!viewer) drop_key(ensure(ensure(kinds, u"image", false), u"shell", false), u"print");
++    associations.finish();
+     // The Settings app needs the app platform. Its links open what the Control Panel has for them, or the menu of PocketNT.
+     RegNode& settings = ensure(*classes, u"ms-settings", false);
+     set_sz(settings, u"URL Protocol", u"");

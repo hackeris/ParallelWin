@@ -59,7 +59,7 @@ def frame_window(capture, first_frame):
     return frame.get(("START", first_frame - 1), input_window(capture)[1]), frame["END", first_frame]
 
 
-def service_cpu_without_recorded_children(phases):
+def cpu_without_recorded_children(phases):
     cpu = {phase: phase.cpu for phase in phases}
     stack = []
     for phase in sorted(phases, key=lambda p: (p.pid, p.tid, p.start, -p.end)):
@@ -72,6 +72,31 @@ def service_cpu_without_recorded_children(phases):
             cpu[stack[-1]] -= phase.cpu
         stack.append(phase)
     return {phase: max(0, ns) for phase, ns in cpu.items()}
+
+
+def print_window_work(phases, pid, end):
+    callbacks = [phase for phase in phases if phase.name == "window-procedure" and phase.pid == pid]
+    work = [phase for phase in phases if phase.pid == pid and phase.end <= end
+            and phase.name in {"window-procedure", "slow-service"}]
+    if callbacks:
+        cpu = cpu_without_recorded_children(work)
+        grouped = Counter()
+        for phase in callbacks:
+            if phase in cpu:
+                message = phase.detail.split()[0].removeprefix("message=")
+                grouped[message] += cpu[phase] / 1e6
+        if grouped:
+            print("Window procedure CPU excluding recorded nested callbacks and services")
+            for message, elapsed in grouped.most_common(8):
+                print(f"  {message:<8} {elapsed:8.1f} ms")
+
+    fills = [phase for phase in phases if phase.pid == pid and phase.name == "gdi-window-surface-fill"]
+    if fills:
+        for visibility in ("hidden", "visible"):
+            matches = [phase for phase in fills if phase.detail.endswith(f" {visibility}")]
+            if matches:
+                elapsed = sum(phase.wall for phase in matches) / 1e6
+                print(f"{len(matches)} recorded {visibility} window surface fills took {elapsed:.1f} ms.")
 
 
 def print_report(log, capture, first_frame):
@@ -136,7 +161,7 @@ def print_report(log, capture, first_frame):
         relevant = [phase for phase in phases if phase.name in kinds and phase.end <= end]
         if relevant:
             slow = kinds == {"slow-service"}
-            own_cpu = service_cpu_without_recorded_children(relevant) if slow else {}
+            own_cpu = cpu_without_recorded_children(relevant) if slow else {}
             grouped = {}
             for phase in relevant:
                 detail = f"{phase.name} {phase.detail}" if phase.name.startswith("directory-") else phase.detail
@@ -151,6 +176,8 @@ def print_report(log, capture, first_frame):
                 print(f"{row} {own/1e6:15.1f}" if slow else row)
             if slow:
                 print("CPU excl. subtracts recorded nested service calls on the same thread.")
+
+    print_window_work(phases, pid, end)
 
     groups = {"Explorer": lambda phase: phase.pid == pid}
     if activation:

@@ -1,0 +1,125 @@
+diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
+index 8fdfdab..7cd2b08 100644
+--- a/kernel/src/win32k/dc.cpp
++++ b/kernel/src/win32k/dc.cpp
+@@ -78,6 +78,23 @@ static void set_origin(Dc& d) {
+     d.org_y = d.base_y + (d.user ? v[1] - w[1] : 0) + static_cast<i32>(std::lround(d.world[5]));
+ }
+ 
++void Bitmap::attach_window_pixels() {
++    UserGuard guard;
++    Window* top = window(deferred_window);
++    deferred_window = 0;
++    if (top && !top->destroying) {
++        const Point size = window_surface_size(top);
++        if (size.x == width && size.y == height) {
++            ensure_surface(top);
++            external = top->surf;
++            return;
++        }
++    }
++    // A DC may outlive its drawable. A detached bitmap that never had
++    // backing pixels still contains its original white background.
++    pixels.assign(size_t(width) * height, 0x00FFFFFF);
++}
++
+ std::shared_ptr<Dc> dc_get(u64 hdc) {
+     auto d = gdi_get_as<Dc>(hdc, GDI_DC);
+     if (!d) return nullptr;
+@@ -95,13 +112,17 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
+             base.push_back(Rect{0, 0, screen()->width, screen()->height});
+         } else if (w) {
+             Window* t = w->top();
+-            ensure_surface(t);
++            const u64 deferred = !t->surf && !really_visible(t) ? t->hwnd : 0;
++            if (!deferred) ensure_surface(t);
+             gen = layout_generation();
+-            if (!d->surface || d->surface->external != t->surf || d->surface->width != t->surf_w) {
++            const Point size = window_surface_size(t);
++            if (!d->surface || d->surface->external != t->surf || d->surface->deferred_window != deferred ||
++                d->surface->width != size.x || d->surface->height != size.y) {
+                 d->surface = std::make_shared<Bitmap>();
+-                d->surface->width = t->surf_w;
+-                d->surface->height = t->surf_h;
++                d->surface->width = size.x;
++                d->surface->height = size.y;
+                 d->surface->external = t->surf;
++                d->surface->deferred_window = deferred;
+             }
+             d->top_x = t->rect().left;
+             d->top_y = t->rect().top;
+@@ -110,7 +131,7 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
+             d->base_y = r.top - d->top_y;
+             if (!t->own_picture)
+                 base = intersect_with(shifted(visible_region(w, d->whole, d->clip_children, d->clip_siblings), -d->top_x, -d->top_y),
+-                                      Rect{0, 0, t->surf_w, t->surf_h});
++                                      Rect{0, 0, size.x, size.y});
+         }
+     } else if (d->surface) {
+         base.push_back(Rect{0, 0, d->surface->width, d->surface->height});
+diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
+index 5909232..e962495 100644
+--- a/kernel/src/win32k/gdi.hpp
++++ b/kernel/src/win32k/gdi.hpp
+@@ -43,6 +43,7 @@ struct Bitmap : GdiObject {
+     u16 bpp = 32, planes = 1;
+     std::vector<u32> pixels;
+     u32* external = nullptr;  // pixels kept elsewhere: a window's surface
++    u64 deferred_window = 0;  // hidden window that has no backing pixels yet
+     // A DIB section: its pixels are the program's memory. 32-bit ones are drawn on in place;
+     // others through `pixels`, read (load) before and written back (store) after.
+     u64 dib_bits = 0;
+@@ -53,7 +54,11 @@ struct Bitmap : GdiObject {
+     void load();
+     void store(i32 top, i32 bottom);
+     u64 selected_into = 0;  // HDC
+-    u32* bits() { return external ? external : pixels.data(); }
++    void attach_window_pixels();
++    u32* bits() {
++        if (deferred_window) attach_window_pixels();
++        return external ? external : pixels.data();
++    }
+     u32* row(i32 y) {
+         if (dib_bits && !shadow) return gp<u32>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride);
+         return bits() + size_t(y) * width;
+diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
+index 04fcd5f..fb3dd59 100644
+--- a/kernel/src/win32k/window.cpp
++++ b/kernel/src/win32k/window.cpp
+@@ -420,10 +420,12 @@ MinMaxInfo min_max_info(Call& c, Window* w) {
+ 
+ // ---- surfaces and z-order -----------------------------------------------------------------
+ 
++Point window_surface_size(const Window* top) {
++    return {std::clamp(top->rect().width(), 1, 8192), std::clamp(top->rect().height(), 1, 8192)};
++}
++
+ void ensure_surface(Window* t) {
+-    i32 cx = std::max(t->rect().width(), 1), cy = std::max(t->rect().height(), 1);
+-    cx = std::min(cx, 8192);
+-    cy = std::min(cy, 8192);
++    const auto [cx, cy] = window_surface_size(t);
+     if (t->surf && t->surf_w == cx && t->surf_h == cy) return;
+     const bool trace = startup_counting();
+     char detail[96]{};
+diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+index 1cdca42..4687bf5 100644
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -10,6 +10,7 @@
+ namespace pn::win32k {
+ 
+ struct Painter;
++struct Point;
+ 
+ // ---- atoms (atom.cpp) ---------------------------------------------------------------------
+ 
+@@ -165,7 +166,8 @@ void each_descendant(Window* w, F&& f) {
+     }
+ }
+ Window* window_from_point(i32 x, i32 y, bool all = false);
++Point window_surface_size(const Window* top);
+ void ensure_surface(Window* top);
+ void set_window_text(Window* w, const std::u16string& s);
+ 
+ // ---- messages (message.cpp) ---------------------------------------------------------------

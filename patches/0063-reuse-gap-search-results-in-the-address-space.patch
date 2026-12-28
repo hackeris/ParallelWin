@@ -1,0 +1,32 @@
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index ece5dcc..2a90762 100644
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -126,17 +126,19 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
+         u64 cand = lowest;
+         for (int attempts = 0; attempts < 100000; ++attempts) {
+             cand = align_up(cand, align);
+-            if (cand + size > limit || cand + size < cand) return 0;
+-            u64 lo;
+-            if (!conflict(cand, lo)) return cand;
+-            // Skip past the occupant.
++            const u64 end = cand + size;
++            if (end > limit || end < cand) return 0;
++            // In either ordered set of non-overlapping ranges, the last range
++            // starting before end is enough to reject or accept this candidate.
++            // Its end also tells us where to resume the bottom-up search.
+             u64 next = cand;
+-            auto it = regions_.upper_bound(cand + size - 1);
+-            if (it != regions_.begin() && std::prev(it)->second.end > cand) next = std::prev(it)->second.end;
+-            auto host = std::lower_bound(host_.begin(), host_.end(), cand + size,
++            auto it = regions_.lower_bound(end);
++            if (it != regions_.begin()) next = std::max(next, std::prev(it)->second.end);
++            auto host = std::lower_bound(host_.begin(), host_.end(), end,
+                                          [](const auto& range, u64 address) { return range.first < address; });
+             if (host != host_.begin()) next = std::max(next, std::prev(host)->second);
+-            cand = next > cand ? next : cand + align;
++            if (next == cand) return cand;
++            cand = next;
+         }
+         return 0;
+     }
