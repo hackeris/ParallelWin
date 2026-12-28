@@ -61,6 +61,26 @@ int main() {
             if (std::memcmp(&readback[y * width], &input[source_y * width], width * sizeof(Pixel)) != 0) return 4;
         }
     }
+    constexpr int first_scan = 2;
+    constexpr int scans = 3;
+    for (int requested_width : {width - 7, width + 3}) {
+        auto partial = bitmap_info(height);
+        partial.bmiHeader.biWidth = requested_width;
+        std::fill_n(readback.data(), requested_width * scans, 0xFFFFFFFF);
+        if (GetDIBits(dc, source, first_scan, scans, readback.data(), &partial, DIB_RGB_COLORS) != scans) {
+            std::printf("GDI_THEME FAIL partial GetDIBits width=%d\n", requested_width);
+            return 9;
+        }
+        for (int scan = 0; scan < scans; ++scan)
+            for (int x = 0; x < requested_width; ++x) {
+                const int y = height - 1 - first_scan - scan;
+                const Pixel expected = x < width ? input[y * width + x] : 0;
+                if (readback[scan * requested_width + x] != expected) {
+                    std::printf("GDI_THEME FAIL partial GetDIBits width=%d scan=%d x=%d\n", requested_width, scan, x);
+                    return 10;
+                }
+            }
+    }
 
     HGDIOBJ old = SelectObject(dc, dest);
     if (!old || !IntersectClipRect(dc, 3, 0, width - 2, height - 5)) return 5;

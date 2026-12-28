@@ -234,6 +234,10 @@ zig c++ -target aarch64-windows-gnu -O2 -s -Wl,--subsystem,windows \
 
 同一对照中，Explorer 恢复后至建窗有映像映射正在进行的时间分别为 252 和 81 ms。这个区间合并了多个线程重叠的映射，按实际经过时间计入加载阶段。
 
+保留 `-O2` 的 ThinLTO 对照使用相同代码和 Windows 安装。启用 ThinLTO 的 1000206 和 1000208 各测三次，中位数分别为 1.62 和 1.90 秒，期间关闭 ThinLTO 的 1000207 三次中位数为 1.65 秒。1000209 沿用常规 Release 构建。
+
+首次导航的调度对照中，1000209 的「此电脑」约 0.91 秒显示容量条，Android 约 0.49 秒。两边的 Explorer 界面线程分别执行约 443 和 291 ms、排队 24 和 10 ms、阻塞 444 和 187 ms。另两轮开启服务诊断的样本中，Pad 在点击后 107–311 ms 连续出现八次约 25 ms 的 `NtUserMsgWaitForMultipleObjectsEx`，Android 在点击后 70–145 ms 连续出现三次。
+
 运行目录探针可复测跨批次枚举、创建、改名和删除，以及带中文文件名的大小写不敏感查找。探针在 Windows 临时目录创建 1501 项，完成后清理这些条目，并把结果写到 C 盘的 `DirectoryEnumeration.txt`。
 
 ```bash
