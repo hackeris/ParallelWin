@@ -44,7 +44,7 @@ bool probe_vulkan(FILE* log)
     if (version) version(&supported);
     std::fprintf(log, "Vulkan loader API %u.%u\n", VK_API_VERSION_MAJOR(supported), VK_API_VERSION_MINOR(supported));
     VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    application.pApplicationName = "Hondows graphics probe";
+    application.pApplicationName = "ParallelWin graphics probe";
     application.apiVersion = supported >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;
     VkInstanceCreateInfo config{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     config.pApplicationInfo = &application;

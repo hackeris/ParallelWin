@@ -132,7 +132,7 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
         setenv("POCKETNT_WIN32K_DIRECT", "1", 1);
     std::vector<std::string> command = {"pocketnt", "--root", windows_root(home), "--log", log,
                                         trace ? "-vv" : "-v", "--session", socket};
-    command.insert(command.end(), {"--drive", "D=" + (directory(download) ? download : home + "/exchange") + "=Hondows"});
+    command.insert(command.end(), {"--drive", "D=" + (directory(download) ? download : home + "/exchange") + "=下载"});
     if (directory(shared)) command.insert(command.end(), {"--drive", "E=" + shared + "=Shared"});
     else if (!shared.empty()) dprintf(STDERR_FILENO, "无法访问 E: 共享目录。\n");
     auto argv = arguments(command);

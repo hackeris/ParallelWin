@@ -71,7 +71,7 @@ int main()
     cls.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     cls.lpszClassName = L"HondowsDisplayProbe";
     if (!RegisterClassW(&cls)) return 1;
-    HWND window = CreateWindowExW(0, cls.lpszClassName, L"Hondows Display Probe", WS_OVERLAPPEDWINDOW,
+    HWND window = CreateWindowExW(0, cls.lpszClassName, L"ParallelWin Display Probe", WS_OVERLAPPEDWINDOW,
                                   100, 120, 960, 600, nullptr, nullptr, cls.hInstance, nullptr);
     if (!window) return 2;
     ShowWindow(window, SW_SHOWMAXIMIZED);

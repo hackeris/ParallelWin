@@ -34,7 +34,7 @@ int main(int argc, char** argv)
     Child child;
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
-    wchar_t command[] = L"Hondows-Process-Memory.exe child";
+    wchar_t command[] = L"ParallelWin-Process-Memory.exe child";
     if (!CreateProcessW(executable, command, nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr,
                         &startup, &child.info)) {
         std::printf("Process memory test: CreateProcessW failed (%lu)\n", GetLastError());

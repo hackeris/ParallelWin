@@ -1035,7 +1035,7 @@ struct Index {
       Row({ space: 12 }) {
         this.DriveLabel('D:');
         Column({ space: 3 }) {
-          Text('平行窗交换盘').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.workspace_ink'));
+          Text('下载').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.workspace_ink'));
           if (this.downloadReady) {
             Text(this.publicDownload ? '在鸿蒙「文件」的平行窗下载目录中取放文件' : '在鸿蒙与 Windows 的 D 盘之间传文件')
               .fontSize(13).fontColor($r('app.color.workspace_secondary'));

@@ -13,7 +13,7 @@ scripts/stage-runtime.sh entry
 mkdir -p out/hap
 ohpm install --all
 hvigorw assembleHap --mode module -p product=default -p buildMode="$mode" --no-daemon
-hap="out/hap/Hondows-$mode-unsigned.hap"
+hap="out/hap/ParallelWin-$mode-unsigned.hap"
 cp entry/build/default/outputs/default/entry-default-unsigned.hap "$hap"
 python3 scripts/verify-build.py "$hap"
 printf '%s\n' "$hap"

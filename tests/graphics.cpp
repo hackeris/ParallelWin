@@ -196,7 +196,7 @@ int direct3d_window(D3D_DRIVER_TYPE driver)
     wc.lpszClassName = L"HondowsDirect3DPresent";
     if (!RegisterClassW(&wc)) return 21;
     const bool hardware = driver == D3D_DRIVER_TYPE_HARDWARE;
-    const auto title = hardware ? L"Hondows D3D11 hardware present" : L"Hondows D3D11 WARP present";
+    const auto title = hardware ? L"ParallelWin D3D11 hardware present" : L"ParallelWin D3D11 WARP present";
     const HWND window = CreateWindowExW(0, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
                                          120, 80, 500, 360, nullptr, nullptr, instance, nullptr);
     if (!window) return 22;
@@ -828,7 +828,7 @@ int opengl(GlProbe kind)
     wc.hInstance = instance;
     wc.lpszClassName = L"HondowsGraphicsProbe";
     if (!RegisterClassW(&wc)) return 10;
-    const auto title = hardware ? L"Hondows OpenGL via Zink" : L"OpenGL probe";
+    const auto title = hardware ? L"ParallelWin OpenGL via Zink" : L"OpenGL probe";
     const int size = hardware ? 360 : 120;
     const int width = kind == GlProbe::Present ? 1056 : size;
     const int height = kind == GlProbe::Present ? 648 : size;

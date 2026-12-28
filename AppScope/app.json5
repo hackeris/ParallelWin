@@ -1,7 +1,7 @@
 {
   "app": {
     "bundleName": "app.hackeris.parallelwin",
-    "vendor": "Hondows",
+    "vendor": "ParallelWin",
     "versionCode": 1,
     "versionName": "0.1.0",
     "icon": "$media:icon",

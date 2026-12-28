@@ -1,4 +1,4 @@
-# Hondows
+# 平行窗
 
 平行窗将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT 内核移植到 HarmonyOS。PocketNT 在应用沙箱内提供 NT 系统调用和 Win32 窗口服务，原生执行 ARM64 程序，并可使用 Windows 11 ARM64 镜像中的 Prism 运行 x64 和 32 位 x86 程序。HAP 面向支持 Native Child Process 的 ARM64 鸿蒙平板和 2-in-1 设备，目标 SDK 为 HarmonyOS 6.0.2（API 22）。
 
@@ -37,11 +37,11 @@ SDK 和工具路径由开发者提供。若 `hvigorw` 已在 `PATH` 中，构建
 | `MESA_SOURCE` | 构建 Zink 时使用的 Mesa Git 仓库 |
 | `LIBDRM_SOURCE` | 构建 Zink 时使用的 libdrm Git 仓库 |
 
-工具目录使用绝对路径，源码仓库也可使用相对于 Hondows 项目根目录的路径。使用 `scripts/build.sh debug` 或 `scripts/build.sh release` 生成 HAP。只需要两个独立的 ARM64 命令行工具和原生库时，运行 `scripts/build-native.sh`，该步骤无需 Zig 或 Hvigor。
+工具目录使用绝对路径，源码仓库也可使用相对于项目根目录的路径。使用 `scripts/build.sh debug` 或 `scripts/build.sh release` 生成 HAP。只需要两个独立的 ARM64 命令行工具和原生库时，运行 `scripts/build-native.sh`，该步骤无需 Zig 或 Hvigor。
 
 | 产物 | 路径 |
 | --- | --- |
-| 未签名 HAP | `out/hap/Hondows-debug-unsigned.hap` 或 `out/hap/Hondows-release-unsigned.hap` |
+| 未签名 HAP | `out/hap/ParallelWin-debug-unsigned.hap` 或 `out/hap/ParallelWin-release-unsigned.hap` |
 | 独立 ARM64 NT 运行时 | `out/native/pocketnt` |
 | 独立 ARM64 Windows 镜像提取器 | `out/native/pntsetup` |
 | PocketNT 的 ARM64 Windows 桌面程序 | `out/guest/pntshell.exe` |
@@ -73,10 +73,10 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 1. 首次使用时，点击「下载 Windows 11」从微软获取简体中文 ARM64 安装镜像，或通过「选择本地镜像」导入已有的 Windows 11 ARM64 ISO、WIM 或 ESD。下载完成并通过校验后，点击「选择 Windows 版本」。安装完成后点击「打开 Windows」。要更换系统，在关闭 Windows 后打开「设置」→「更换 Windows 镜像」。只有新系统完整展开后才会切换 C 盘。要继续使用的 C 盘文件请先放到 D 盘或 E 盘。
 2. Windows 桌面就绪后自动全屏，分辨率随鸿蒙显示区域调整。点击顶部的圆形箭头展开桌面工具，拖动箭头可以改变位置。手指默认直接操作屏幕，支持轻点、长按右键、拖动和双指滚动。开启「触控板模式」后，单指滑动移动光标，轻点在光标处左击，长按松手右击，双击后按住第二次可拖动，双指可上下或左右滚动。实体键鼠也可直接使用。
 3. 在 Windows 可编辑控件中点击输入位置会拉起鸿蒙输入法。自绘控件若未能触发输入法，展开桌面工具，选「键盘」后将文字输入 Windows。选「关闭 Windows」时由 Windows 通知正在运行的应用，应用可以先提示保存。关机完成后返回平行窗首页。关闭请求未完成时可从同一入口处理无响应会话。
-4. 首页「共享文件」可将用户授权的鸿蒙文件夹映射为 E 盘，下次启动生效。Windows 会直接读写原文件。D 盘对应平行窗的鸿蒙下载目录，无法使用下载目录时，首页会提供「传输文件」。从 Windows 资源管理器打开两块盘上的文件和应用。两块共享盘都独立于 C 盘。
+4. 首页「共享文件」可将用户授权的鸿蒙文件夹映射为 E 盘，下次启动生效。Windows 会直接读写原文件。Windows 里的「下载 (D:)」对应鸿蒙「文件」里的平行窗下载目录。系统未提供该目录时，D 盘使用应用内的交换目录，首页会提供「传输文件」。从 Windows 资源管理器打开两块盘上的文件和应用。两块共享盘都独立于 C 盘。
 5. 遇到画面问题，可在首页「设置」→「显示兼容性」切换渲染方式，重新打开 Windows 后生效。随包的 OpenGL 加速按应用架构加载。应用目录里的 `opengl32.dll` 仍优先使用。Windows 内可直接复制和粘贴，跨系统粘贴使用鸿蒙系统授予的权限。
 
-完整的 Windows 11 ARM64 镜像在导入时会安装随镜像提供的 WOW64 组件。旧安装包含 x86 转译器但缺少 `SysWOW64` 时，可在「设置」中选择「修复 32 位应用兼容性」，再选择当前系统的原始镜像。补装会核对镜像中的 ARM64 `ntdll.dll`。镜像内含 Prism 时也可直接运行 x64 程序。宿主音频和 Windows 应用的网络仍待鸿蒙端验收。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/v0.2.5/docs/architecture.md)
+完整的 Windows 11 ARM64 镜像在导入时会安装随镜像提供的 WOW64 组件。旧安装包含 x86 转译器但缺少 `SysWOW64` 时，可在「设置」中选择「修复 32 位应用兼容性」，再选择当前系统的原始镜像。补装会核对镜像中的 ARM64 `ntdll.dll`。镜像内含 Prism 时也可直接运行 x64 程序。宿主音频和 Windows 应用的网络仍待鸿蒙端验收。运行可信程序，因为 Windows 进程与平行窗在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/v0.2.5/docs/architecture.md)
 
 测试简体中文桌面时，使用 Windows 11 **ARM64 简体中文**安装镜像。在构建机用 `pntsetup list` 核对所选版本的语言是 `zh-CN`。导入器按镜像的默认语言提取对应的 MUI 资源和字体。导入后分别检查「开始」菜单、资源管理器和 `winver.exe` 的显示语言。更换镜像前，将当前 C 盘需要保留的文件复制到 D 盘或 E 盘。 [微软 Windows 11 Arm64 镜像](https://www.microsoft.com/zh-cn/software-download/windows11arm64)
 
@@ -96,7 +96,7 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 
 首版以可本地使用的 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录应用架构、版本和已验证的操作。音频和网络另行验收。
 
-当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源。SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节。桌面沿用 PocketNT 的服务配置，大部分服务按需启动，部分服务共用 `svchost.exe`。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
+当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源。SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节。桌面沿用 PocketNT 的服务配置，大部分服务按需启动，部分服务共用 `svchost.exe`。在平行窗的私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
 
 启动 Windows 前，平行窗对照 HAP 中的桌面程序和图形库，按文件内容更新客体组件。已有且内容一致的组件直接复用。
 
@@ -106,7 +106,7 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 
 开发验收使用应用私有目录中的 `install.log`、`session.log` 和 `graphics.log`。原生图形探针通过 HarmonyOS Create IPC 子进程查询 Vulkan 驱动与外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
-上架验证使用 Hondows 自己的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
+上架验证使用平行窗的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
 
 ## 实现与验证
 
@@ -115,7 +115,7 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 - 32 位 x86 进程使用 64 位 `win32u.dll` 的服务号表。鸿蒙内核单独处理 `wow64win.dll` 中的 ARM64 Win32k 调用桩，并从 `SysWOW64` 为 32 位应用加载图形 DLL。
 - Windows CRT 的 `CurrentEL` 探测按 EL0 应答。Win32k 服务在 HarmonyOS 信号处理程序返回后切到独立栈执行，避免 Windows 窗口回调跨过宿主的信号链。回调结束后由宿主信号把 ARM64 寄存器和浮点状态交还给客体。
 - Windows 进程之间用 PocketNT 的会话内 RPC 读取和写入客体内存。目标进程核对请求来源、地址范围和页面保护，随后复制自己的内存。SLG-W10 上已验证 `services.exe` 能启动 RPCSS，客体能注册 `\RPC Control\epmapper`。
-- PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 按 NativeBuffer 序列号记录每个上屏缓冲已包含的桌面帧，分别复制此后的变化区域。新缓冲、分辨率变化或历史不足时复制整帧。Win32k 写入期间延后准备缓冲区，复制过程中发生并发写入则放弃该缓冲区。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/) [HarmonyOS NativeBuffer](https://developer.huawei.com/consumer/en/doc/doccenter-capabilities/native-buffer-guidelines/)
+- PocketNT 通过 Unix socket 和共享内存交付画面。平行窗按 NativeBuffer 序列号记录每个上屏缓冲已包含的桌面帧，分别复制此后的变化区域。新缓冲、分辨率变化或历史不足时复制整帧。Win32k 写入期间延后准备缓冲区，复制过程中发生并发写入则放弃该缓冲区。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/) [HarmonyOS NativeBuffer](https://developer.huawei.com/consumer/en/doc/doccenter-capabilities/native-buffer-guidelines/)
 
 构建机的冒烟测试需要 `qemu-system-aarch64`、`cpio` 以及支持 QEMU `virt` 的 4 KiB 页 ARM64 Linux 内核。测试会从原始汇编生成自己的 PE 夹具，无需 Windows 镜像。将 `ARM64_KERNEL` 设为内核文件的路径。可使用 [Debian ARM64 netboot 内核](https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux)。
 
@@ -147,19 +147,19 @@ zig c++ -target x86-windows-gnu -std=c++20 -O2 tests/graphics.cpp -o ParallelWin
 
 ```bash
 zig c++ -target aarch64-windows-gnu -std=c++20 -municode -DUNICODE -D_UNICODE \
-  -Wl,--subsystem,windows -O2 tests/file-editor.cpp -o Hondows-File-Editor.exe -luser32 -lgdi32 -lshell32
+  -Wl,--subsystem,windows -O2 tests/file-editor.cpp -o ParallelWin-File-Editor.exe -luser32 -lgdi32 -lshell32
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/graphics.cpp \
-  -o Hondows-Graphics.exe -ld3d11 -lopengl32 -lgdi32 -luser32
+  -o ParallelWin-Graphics.exe -ld3d11 -lopengl32 -lgdi32 -luser32
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/gdi-dib.cpp \
   -o ParallelWin-DIB-Bench.exe -lgdi32
-zig c++ -target aarch64-windows-gnu -O2 tests/sections.cpp -o Hondows-Sections.exe
-zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o Hondows-Process-Memory.exe
-zig c++ -target aarch64-windows-gnu -O2 tests/desktop-display.cpp -o Hondows-Display-Probe.exe -luser32 -lgdi32
+zig c++ -target aarch64-windows-gnu -O2 tests/sections.cpp -o ParallelWin-Sections.exe
+zig c++ -target aarch64-windows-gnu -O2 tests/process-memory.cpp -o ParallelWin-Process-Memory.exe
+zig c++ -target aarch64-windows-gnu -O2 tests/desktop-display.cpp -o ParallelWin-Display-Probe.exe -luser32 -lgdi32
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/desktop-motion.cpp \
   -o ParallelWin-Desktop-Motion.exe -luser32
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/explorer-drives.cpp \
   -o ParallelWin-Explorer-Drives.exe -lshell32 -lshlwapi -lole32 -luuid
-zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o Hondows-X64-Probe.exe
+zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o ParallelWin-X64-Probe.exe
 ```
 
 在 D 盘放入测试程序。给编辑器填写一个已有 UTF-8 文件的路径，使用「发送」输入中文，按 Ctrl+S 保存，再从鸿蒙读取同一个文件。SLG-W10 已使用 Notepad++ 8.9.9 ARM64 版打开、编辑和保存 E 盘 UTF-8 文件，并从鸿蒙读回核对。真机还验证了重启应用后恢复 E 盘授权，以及从 D 盘导出到鸿蒙「文档」。
@@ -218,13 +218,13 @@ SLG-W10 上，签名 Release 1000113 对无效句柄和只读句柄误报刷新�
 
 签名 Release 1000056 在 SLG-W10 上验证了主界面、更换镜像入口、文件管理和全屏工具栏。工具栏提供应用、文件和结束会话。Windows 编辑框仍会自动唤起鸿蒙输入法，长按桌面圆钮可打开手动输入。普通调试包可在 Windows 内直接复制和粘贴，也可将 Windows 文本自动复制到鸿蒙。
 
-运行 `Hondows-X64-Probe.exe` 检查 AMD64 系统信息、x64 新线程和退出状态。SLG-W10 的签名 Release 1000033 上，测试程序自动加载镜像内的 Prism 并以状态 0 退出。SLG-W10 上的 x64 Notepad++ 8.9.9 也通过了 E 盘 UTF-8 文件的打开、中文输入、保存和宿主读回。 [Notepad++ 8.9.9 发布页](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9)
+运行 `ParallelWin-X64-Probe.exe` 检查 AMD64 系统信息、x64 新线程和退出状态。SLG-W10 的签名 Release 1000033 上，测试程序自动加载镜像内的 Prism 并以状态 0 退出。SLG-W10 上的 x64 Notepad++ 8.9.9 也通过了 E 盘 UTF-8 文件的打开、中文输入、保存和宿主读回。 [Notepad++ 8.9.9 发布页](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9)
 
 给图形测试程序传入 `opengl`、`opengl-modern`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。`warp-window` 和 `hardware-window` 使用各自的 Direct3D 交换链在桌面上显示绿色窗口。`hardware-msaa` 使用镜像内的 `d3dcompiler_47.dll` 编译着色器，逐个检查 RGBA8、BGRA8 和 BGRA8 sRGB 的采样数。用例开启深度模板缓冲，只写入一个颜色样本，再核对合成后的像素。`hardware`、`hardware-window` 和 `hardware-msaa` 需要开启实验图形通道。图形探针可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
 
-给 `Hondows-Sections.exe` 传入一个尚不存在的临时文件路径。SLG-W10 上已验证空文件映射返回 `0xc0000156`，超长只读映射返回 `0xc0000040`，可写映射把文件扩展到 16 KiB。
+给 `ParallelWin-Sections.exe` 传入一个尚不存在的临时文件路径。SLG-W10 上已验证空文件映射返回 `0xc0000156`，超长只读映射返回 `0xc0000040`，可写映射把文件扩展到 16 KiB。
 
-运行 `Hondows-Process-Memory.exe`，检查会话日志报告挂起子进程、跨页读写和句柄权限测试通过。测试还验证了跨越只读页面时仅写入前一页。
+运行 `ParallelWin-Process-Memory.exe`，检查会话日志报告挂起子进程、跨页读写和句柄权限测试通过。测试还验证了跨越只读页面时仅写入前一页。
 
 在已打开的资源管理器窗口中点击「此电脑」，记录点击到盘符和容量出现的时间。随后运行 `ParallelWin-Explorer-Drives.exe`，在会话日志中查看盘符、卷信息、可用空间和 Shell 文件夹枚举的单独耗时。测试 E 盘时，在挂载或取消共享目录后重新打开 Windows，并在相同镜像中重复这两项测量。
 
@@ -288,7 +288,7 @@ zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/explorer-navigation.cpp
 
 签名 Release 1000094 默认启用这两项查询的 ARM64 直调。SLG-W10 上通过了 1024 次挂起和恢复、x64 窗口回调和并发查询，以及三次「此电脑」导航。首次出现 C、D 盘容量条约耗时 2.00 秒。原版记事本从 D 盘打开 UTF-8 文件，通过鸿蒙拼音输入「测试」，按 Ctrl+S 保存并重新打开，宿主读回内容逐字节一致。开启逐调用日志后，两项查询均出现在普通分发的日志中。将直调开关显式设为 `0` 后，ARM64 探针也通过了回调、寄存器和线程控制测试。
 
-运行 `Hondows-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
+运行 `ParallelWin-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
 
 运行 `ParallelWin-Desktop-Motion.exe`，观察窗口移动、文本滚动以及最小化、还原后的画面。在应用私有目录将 `trace.display` 写为 `1` 统计局部复制，写为 `2` 统计整帧对照。每次修改后重开 Windows，结束会话时从 `display.log` 读取上屏帧数和复制字节数。将文件改为 `0` 可关闭统计。Release 1000076 在 SLG-W10 的 2800×1840 全屏桌面上，285 帧中有 264 帧使用了局部复制，平均每帧复制约 2.76 MiB。相同用例的整帧对照平均每帧复制 19.65 MiB。窗口关闭后，移动区域的截图与测试前逐像素一致。
 
@@ -317,7 +317,7 @@ Release 1000085 在 SLG-W10 上用触控输入验证了轻点、双击、左键�
 
 Release 1000088 在 SLG-W10 上验证了记事本和资源管理器的双指上下滚动，以及记事本的鼠标滚轮。运行桌面输入探针可检查双指纵向和横向的滚轮方向，以及抬手时是否产生鼠标按键消息。窗口滚动探针的 ARM64 和 x64 版本均通过了两条标准滚动条的范围、页大小和位置检查，以及 Win32 Edit 控件的纵向和横向滚动检查。 [Win32 滚轮消息](https://learn.microsoft.com/windows/win32/inputdev/wm-mousewheel) · [Win32 滚动条查询](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getscrollinfo)
 
-复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。将 `Hondows-Graphics.exe` 与解压得到的 `opengl32.dll` 放在共享盘的同一目录，从 Windows 运行该程序并传入 `opengl-modern`。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
+复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。将 `ParallelWin-Graphics.exe` 与解压得到的 `opengl32.dll` 放在共享盘的同一目录，从 Windows 运行该程序并传入 `opengl-modern`。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
 
 ### OpenGL 硬件加速验证
 
@@ -332,7 +332,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" ZINK_LIBS="$PWD/out/zink" scripts/build-s
 
 构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。
 
-开启硬件加速后启动 Windows，从共享盘或 C 盘运行 `Hondows-Graphics.exe`，传入 `opengl-hardware`。桥接 DLL 通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。需要单独测试某版桥接 DLL 时，可把 EXE 和 `out/guest/wgl/opengl32.dll` 放进共享盘的同一应用目录。
+开启硬件加速后启动 Windows，从共享盘或 C 盘运行 `ParallelWin-Graphics.exe`，传入 `opengl-hardware`。桥接 DLL 通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。需要单独测试某版桥接 DLL 时，可把 EXE 和 `out/guest/wgl/opengl32.dll` 放进共享盘的同一应用目录。
 
 签名 Release 1000041 在 SLG-W10 上通过文件选择器导入了 ARM64 和 x64 测试程序，两者均加载了随包驱动并通过 `opengl-textured`。只导入 EXE 的 x64 Dear ImGui 示例也通过这条路径显示了窗口。一起导入测试程序和 llvmpipe 的 `opengl32.dll` 时，程序继续加载自己目录里的 DLL，像素读回通过。关闭硬件加速重启会话后，已配置的 ARM64 测试程序重新使用系统 OpenGL 1.1，绘制和像素读回均通过。
 
@@ -540,10 +540,10 @@ scripts/build-shell.sh
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 \
   -I out/pocketnt-source/driver/umd -I out/pocketnt-source/driver/gpu \
   tests/graphics-transport.cpp out/pocketnt-source/driver/umd/client.cpp \
-  -o out/guest/Hondows-Graphics-Transport.exe -lntdll
+  -o out/guest/ParallelWin-Graphics-Transport.exe -lntdll
 ```
 
-将测试程序放入 D 盘。开启「图形加速」并打开 Windows，再运行 `D:\Hondows-Graphics-Transport.exe`。预期日志报告三轮 Vulkan 拷贝、256 个像素以及设备支持时的时间戳查询通过校验，进程退出码为 0。
+将测试程序放入 D 盘。开启「图形加速」并打开 Windows，再运行 `D:\ParallelWin-Graphics-Transport.exe`。预期日志报告三轮 Vulkan 拷贝、256 个像素以及设备支持时的时间戳查询通过校验，进程退出码为 0。
 
 Direct3D 的上传和读回缓冲从 4 MiB 起按需分配，Vulkan 图像内存块从 8 MiB 起。两者的池大小逐步增长，大资源按所需大小分配。传入 `growth` 可验证分配扩容、提交后复用，以及同时使用五张纹理后销毁重建。传入 `hold` 可在小纹理测试通过后保持渲染进程 35 秒，用会话日志里的渲染进程 PID 运行 `hidumper --mem`。
 

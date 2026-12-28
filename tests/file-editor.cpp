@@ -62,7 +62,7 @@ LRESULT CALLBACK editor_window(HWND window, UINT message, WPARAM wp, LPARAM lp)
             return 0;
         case WM_COMMAND:
             if (LOWORD(wp) == save) {
-                SetWindowTextW(window, write_document() ? L"Hondows 文件测试 · 已保存" : L"Hondows 文件测试 · 保存失败");
+                SetWindowTextW(window, write_document() ? L"平行窗文件测试 · 已保存" : L"平行窗文件测试 · 保存失败");
                 return 0;
             }
             break;
@@ -89,7 +89,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     if (!RegisterClassW(&cls)) return 2;
     HMENU menu = CreateMenu();
     AppendMenuW(menu, MF_STRING, save, L"保存（Ctrl+S）");
-    HWND window = CreateWindowExW(0, cls.lpszClassName, L"Hondows 文件测试", WS_OVERLAPPEDWINDOW,
+    HWND window = CreateWindowExW(0, cls.lpszClassName, L"平行窗文件测试", WS_OVERLAPPEDWINDOW,
                                    100, 70, 600, 360, nullptr, menu, instance, nullptr);
     if (!window) return 3;
     ShowWindow(window, show);
