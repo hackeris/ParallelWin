@@ -1,5 +1,6 @@
 import { KeyCode } from '@kit.InputKit';
 import nt from 'libhondows.so';
+import { DesktopTouchpad } from './DesktopTouchpad';
 
 const virtualKeys = new Map<number, number>([
   [KeyCode.KEYCODE_DEL, 0x08], [KeyCode.KEYCODE_TAB, 0x09], [KeyCode.KEYCODE_ENTER, 0x0D],
@@ -71,8 +72,11 @@ export class DesktopInput {
   private width: number = 1;
   private height: number = 1;
   private buttons: number = 0;
-  private cursorX: number = 0;
-  private cursorY: number = 0;
+  private cursorX: number = 5000;
+  private cursorY: number = 5000;
+  private touchpadEnabled: boolean = false;
+  private readonly touchpad: DesktopTouchpad;
+  private readonly cursorChanged: (x: number, y: number, visible: boolean) => void;
   private finger: number = -1;
   private touchOriginX: number = 0;
   private touchOriginY: number = 0;
@@ -86,9 +90,24 @@ export class DesktopInput {
   private readonly activate: () => void;
   private readonly requestPasteAuthorization: () => void;
 
-  constructor(activate: () => void, requestPasteAuthorization: () => void) {
+  constructor(activate: () => void, requestPasteAuthorization: () => void,
+    cursorChanged: (x: number, y: number, visible: boolean) => void) {
     this.activate = activate;
     this.requestPasteAuthorization = requestPasteAuthorization;
+    this.cursorChanged = cursorChanged;
+    this.touchpad = new DesktopTouchpad((dx: number, dy: number) => {
+      this.cursorX = Math.min(10000, Math.max(0, this.cursorX + 10000 * dx / this.width));
+      this.cursorY = Math.min(10000, Math.max(0, this.cursorY + 10000 * dy / this.height));
+      this.sendCursor();
+      this.cursorChanged(this.cursorX, this.cursorY, true);
+    }, (mask: number) => {
+      this.buttons = mask;
+      this.sendCursor();
+      this.cursorChanged(this.cursorX, this.cursorY, true);
+    }, (vertical: number, horizontal: number) => this.sendScroll(vertical, horizontal), () => {
+      this.scrollX = 0;
+      this.scrollY = 0;
+    });
   }
 
   resize(width: number, height: number): void {
@@ -96,14 +115,22 @@ export class DesktopInput {
     this.height = height;
   }
 
+  setTouchpad(enabled: boolean): void {
+    this.release();
+    this.touchpadEnabled = enabled;
+    this.cursorChanged(this.cursorX, this.cursorY, enabled);
+  }
+
   release(): void {
+    this.touchpad.cancel();
     for (const key of this.heldKeys) {
       nt.key(key, false);
     }
     this.heldKeys.clear();
     this.clipboardShortcutHeld = false;
     if (this.buttons) {
-      nt.pointer(this.cursorX, this.cursorY, 0);
+      this.buttons = 0;
+      this.sendCursor();
     }
     this.buttons = 0;
     this.finger = -1;
@@ -116,7 +143,12 @@ export class DesktopInput {
   private sendPointer(x: number, y: number): void {
     this.cursorX = Math.round(10000 * x / this.width);
     this.cursorY = Math.round(10000 * y / this.height);
-    nt.pointer(this.cursorX, this.cursorY, this.buttons);
+    this.sendCursor();
+    if (this.touchpadEnabled) this.cursorChanged(this.cursorX, this.cursorY, false);
+  }
+
+  private sendCursor(): void {
+    nt.pointer(Math.round(this.cursorX), Math.round(this.cursorY), this.buttons);
   }
 
   private sendScroll(verticalDelta: number, horizontalDelta: number): void {
@@ -183,6 +215,15 @@ export class DesktopInput {
       this.release();
       return;
     }
+    if (this.touchpadEnabled && event.sourceTool !== SourceTool.Pen && this.finger === -1) {
+      if (event.type === TouchType.Down && !this.touchpad.inUse() && !this.buttons) {
+        this.activate();
+        this.sendCursor();
+        this.cursorChanged(this.cursorX, this.cursorY, true);
+      }
+      this.touchpad.touch(event, this.buttons !== 0 && !this.touchpad.inUse());
+      return;
+    }
     const scroll = this.touchScroll;
     if (scroll !== undefined) {
       if (event.type !== TouchType.Down ||
@@ -216,6 +257,7 @@ export class DesktopInput {
       this.touchOriginY = point.y;
       this.touchDownTime = event.timestamp;
       if (event.sourceTool === SourceTool.Pen) {
+        this.touchpad.cancel(true);
         this.touchLeftHeld = true;
         this.buttons = 1;
         this.sendPointer(point.x, point.y);
@@ -256,8 +298,11 @@ export class DesktopInput {
       return;
     }
     if (event.action === MouseAction.Press) {
+      if (this.touchpadEnabled) this.touchpad.cancel(true);
       this.activate();
       this.buttons |= mouseButton(event.button);
+    } else if (this.touchpad.inUse()) {
+      return;
     } else if (event.action === MouseAction.Release) {
       this.buttons &= ~mouseButton(event.button);
     }
@@ -265,7 +310,7 @@ export class DesktopInput {
   }
 
   wheel(event: AxisEvent): void {
-    if (this.finger !== -1) {
+    if (this.finger !== -1 || this.touchpad.inUse()) {
       return;
     }
     if (event.action === AxisAction.CANCEL) {

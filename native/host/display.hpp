@@ -15,6 +15,7 @@ void surface(const std::string& id);
 void set_visible(bool visible);
 void resize(int width, int height);
 int poll_session();
+bool desktop_ready();
 bool present_frame();
 bool send_line(const std::string& line);
 const std::string& text_focus();

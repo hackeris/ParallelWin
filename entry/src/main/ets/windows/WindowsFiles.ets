@@ -90,37 +90,6 @@ function regularName(name: string): boolean {
     !/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i.test(name);
 }
 
-export async function importApplicationFiles(uris: string[], root: string): Promise<string | null> {
-  const names = uris.map((uri: string) => new fileUri.FileUri(uri).name);
-  const lowerNames = names.map((name: string) => name.toLowerCase());
-  const executable = names.find((name: string) => name.toLowerCase().endsWith('.exe'));
-  if (!executable || names.some((name: string) => !regularName(name)) ||
-    new Set<string>(lowerNames).size !== names.length) {
-    return null;
-  }
-  const folder = 'Hondows-' + util.generateRandomUUID(false);
-  const profile = root + '/Users/user';
-  if (!(await fs.lstat(profile).catch(() => undefined))) {
-    await fs.mkdir(profile, true);
-  }
-  const destination = profile + '/' + folder;
-  await fs.mkdir(destination);
-  try {
-    for (let i = 0; i < uris.length; i++) {
-      const file = await fs.open(uris[i], fs.OpenMode.READ_ONLY);
-      try {
-        await fs.copyFile(file.fd, destination + '/' + names[i]);
-      } finally {
-        await fs.close(file);
-      }
-    }
-  } catch (error) {
-    await fs.rmdir(destination).catch(() => {});
-    throw new Error('Unable to copy the application files');
-  }
-  return 'C:\\Users\\user\\' + folder + '\\' + executable;
-}
-
 export async function exchangeFiles(directory: string): Promise<string[]> {
   const entries = await fs.listFile(directory);
   const files: string[] = [];

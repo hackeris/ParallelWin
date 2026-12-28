@@ -114,6 +114,20 @@ napi_value install(napi_env env, napi_callback_info info)
                                         home + '\n' + edition + '\n' + (add_x86 ? '1' : '0'), fd, install_pid));
 }
 
+napi_value inspect_image(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t fd = -1;
+    if (argc != 2 || napi_get_value_int32(env, args[0], &fd) != napi_ok || fd < 0)
+        return string_value(env, "无法打开安装镜像");
+    const auto home = text_value(env, args[1]);
+    if (home.empty() || running(install_pid) || running(session_pid) || probe_running)
+        return string_value(env, "暂时无法读取安装镜像");
+    return string_value(env, start_child("libhondows_child.so:HondowsInspectImage", home, fd, install_pid));
+}
+
 napi_value start(napi_env env, napi_callback_info info)
 {
     size_t argc = 6;
@@ -180,6 +194,13 @@ napi_value poll(napi_env env, napi_callback_info)
     napi_value result = nullptr;
     napi_create_int32(env, state, &result);
     return result;
+}
+
+napi_value desktop_ready(napi_env env, napi_callback_info)
+{
+    napi_value ready = nullptr;
+    napi_get_boolean(env, display::desktop_ready(), &ready);
+    return ready;
 }
 
 napi_value present_frame(napi_env env, napi_callback_info)
@@ -469,11 +490,13 @@ napi_value setup_exports(napi_env env, napi_value exports)
     }
     const napi_property_descriptor methods[] = {
         {"install", nullptr, install, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"inspectImage", nullptr, inspect_image, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"root", nullptr, root, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"probeGraphics", nullptr, probe_graphics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"start", nullptr, start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, poll, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"desktopReady", nullptr, desktop_ready, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"presentFrame", nullptr, present_frame, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onFrameAvailable", nullptr, on_frame_available, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSurface", nullptr, surface, nullptr, nullptr, nullptr, napi_default, nullptr},

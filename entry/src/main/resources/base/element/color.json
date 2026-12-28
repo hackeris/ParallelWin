@@ -1,11 +1,14 @@
 {
   "color": [
     { "name": "background", "value": "#101821" },
-    { "name": "workspace_background", "value": "#F0F4F8" },
+    { "name": "workspace_background", "value": "#F7F9F8" },
     { "name": "workspace_surface", "value": "#FFFFFF" },
-    { "name": "workspace_ink", "value": "#172A3C" },
-    { "name": "workspace_secondary", "value": "#455E74" },
-    { "name": "workspace_line", "value": "#D8E2EB" },
-    { "name": "workspace_control", "value": "#E9F1F6" }
+    { "name": "workspace_ink", "value": "#172830" },
+    { "name": "workspace_secondary", "value": "#48615F" },
+    { "name": "workspace_line", "value": "#E0E8E4" },
+    { "name": "workspace_control", "value": "#E8EFEC" },
+    { "name": "workspace_hero", "value": "#E7F0EB" },
+    { "name": "workspace_accent", "value": "#0E5B49" },
+    { "name": "workspace_on_accent", "value": "#FFFFFF" }
   ]
 }

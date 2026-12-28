@@ -59,7 +59,8 @@ for tool in ("pocketnt", "pntsetup"):
         raise SystemExit(f"{tool}: expected a standalone static binary")
 
 for library, symbols in (
-    ("libhondows_child.so", ("HondowsSession", "HondowsInstall", "NativeChildProcess_OnConnect", "NativeChildProcess_MainProc")),
+    ("libhondows_child.so", ("HondowsSession", "HondowsInstall", "HondowsInspectImage",
+                            "NativeChildProcess_OnConnect", "NativeChildProcess_MainProc")),
     ("libhondows_renderer.so", ("HondowsRendererProbe", "HondowsRendererRun")),
 ):
     exports = subprocess.check_output([readelf, "--dyn-syms", "--wide", project / "out/native" / library], text=True)

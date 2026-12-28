@@ -70,14 +70,13 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
 
-1. 在主界面选择 ISO、WIM 或 ESD。需指定版本时，在「更多设置」中打开「安装选项」。留空版本索引时优先选 ARM64 Professional，其次选第一个 ARM64 版本。应用显示文件展开进度。会话结束后可以选择「更换镜像」。应用会在新文件完整展开后切换环境，失败时可以继续使用原环境。验证新系统后，可以从「更多设置」清理旧 Windows 的系统文件。旧 C 盘的个人文件和应用目录仍保留在应用存储中。要查看版本索引，将 `WINDOWS_IMAGE` 设为安装介质路径，在 ARM64 Linux 上运行 `out/native/pntsetup list "$WINDOWS_IMAGE"`。x86-64 Linux 上可加 `qemu-aarch64` 前缀。
-2. 镜像提取完成后点击「打开 Windows」。PocketNT 桌面默认全屏，客体分辨率跟随鸿蒙显示区域。点顶部的圆形箭头可展开或收起桌面工具，拖动箭头可调整位置。工具栏提供应用、文件和结束会话。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。手指在 Windows 画面中轻点执行左键点击，长按约半秒后松手执行右键点击，移动手指执行左键拖动，两指滑动滚动窗口内容。平板上的 Windows 可编辑文本控件获得焦点时会唤起鸿蒙输入法，选词后文字直接进入控件。未识别的自绘控件可长按圆形箭头打开手动输入。程序入口接受系统程序名、绝对路径和一个可选参数。
-3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
-4. 在主界面的「管理文件」和桌面工具的「文件」中都可管理共享文件。平行窗将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用应用内的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
-5. 在启动 Windows 前，可在主界面开启「图形加速」。含 Zink 的构建会在 C、D、E 盘的应用请求系统 OpenGL 时，按 ARM64、x64 或 x86 架构加载随包驱动。共享盘上的应用直接从原目录运行。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
-6. 默认同步纯文本，可在「更多设置」→「剪贴板同步设置」关闭。Windows 内复制后会自动写入鸿蒙剪贴板。鸿蒙端读取获授权时，在鸿蒙复制后可直接在 Windows 里按 Ctrl+V 或使用右键粘贴。包声明且签名 Profile 获准使用剪贴板权限时，首次按 Ctrl+V 可直接向鸿蒙申请授权。普通调试包仍可使用 Windows 会话内的剪贴板，也可通过鸿蒙输入法手动输入或粘贴文本。
+1. 首次使用时点击「选择安装镜像」并选择 Windows 11 ARM64 ISO、WIM 或 ESD。安装前会显示可用版本和语言，多版本镜像可直接选择版本。安装完成后点击「打开 Windows」。要更换系统，在关闭 Windows 后打开「设置」→「更换 Windows 镜像」。只有新系统完整展开后才会切换 C 盘。要继续使用的 C 盘文件请先放到 D 盘或 E 盘。
+2. Windows 桌面就绪后自动全屏，分辨率随鸿蒙显示区域调整。点击顶部的圆形箭头展开桌面工具，拖动箭头可以改变位置。手指默认直接操作屏幕，支持轻点、长按右键、拖动和双指滚动。开启「触控板模式」后，单指滑动移动光标，轻点在光标处左击，长按松手右击，双击后按住第二次可拖动，双指可上下或左右滚动。实体键鼠也可直接使用。
+3. 在 Windows 可编辑控件中点击输入位置会拉起鸿蒙输入法。自绘控件若未能触发输入法，展开桌面工具，选「键盘」后将文字输入 Windows。选「关闭 Windows」时由 Windows 通知正在运行的应用，应用可以先提示保存。关机完成后返回平行窗首页。关闭请求未完成时可从同一入口处理无响应会话。
+4. 首页「共享文件」可将用户授权的鸿蒙文件夹映射为 E 盘，下次启动生效。Windows 会直接读写原文件。D 盘对应平行窗的鸿蒙下载目录，无法使用下载目录时，首页会提供「传输文件」。从 Windows 资源管理器打开两块盘上的文件和应用。两块共享盘都独立于 C 盘。
+5. 遇到画面问题，可在首页「设置」→「显示兼容性」切换渲染方式，重新打开 Windows 后生效。随包的 OpenGL 加速按应用架构加载。应用目录里的 `opengl32.dll` 仍优先使用。Windows 内可直接复制和粘贴，跨系统粘贴使用鸿蒙系统授予的权限。
 
-完整的 Windows 11 ARM64 镜像在导入时会安装随镜像提供的 WOW64 组件。已有 Windows 缺少 `SysWOW64` 时，结束会话后选择「更多设置」→「从原镜像补装 32 位应用组件」。补装会核对镜像中的 ARM64 `ntdll.dll` 与当前系统一致，再添加 x86 文件。镜像内含 Prism 时也可直接运行 x64 程序。宿主音频和 Windows 应用的网络仍待鸿蒙端验收。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/v0.2.5/docs/architecture.md)
+完整的 Windows 11 ARM64 镜像在导入时会安装随镜像提供的 WOW64 组件。旧安装包含 x86 转译器但缺少 `SysWOW64` 时，可在「设置」中选择「修复 32 位应用兼容性」，再选择当前系统的原始镜像。补装会核对镜像中的 ARM64 `ntdll.dll`。镜像内含 Prism 时也可直接运行 x64 程序。宿主音频和 Windows 应用的网络仍待鸿蒙端验收。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/v0.2.5/docs/architecture.md)
 
 测试简体中文桌面时，使用 Windows 11 **ARM64 简体中文**安装镜像。在构建机用 `pntsetup list` 核对所选版本的语言是 `zh-CN`。导入器按镜像的默认语言提取对应的 MUI 资源和字体。导入后分别检查「开始」菜单、资源管理器和 `winver.exe` 的显示语言。更换镜像前，将当前 C 盘需要保留的文件复制到 D 盘或 E 盘。 [微软 Windows 11 Arm64 镜像](https://www.microsoft.com/zh-cn/software-download/windows11arm64)
 
@@ -101,7 +100,7 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 
 签名 Release 1000128 在同一台平板上复测时，先确认新会话中尚未启动 `explorer.exe`，选中回收站后按 Enter。以平板截图为观察点，约 6 秒后首次出现资源管理器窗口。该次测量覆盖从启动 Explorer 到窗口首次上屏，与下文测量的窗口内「此电脑」导航对应两个操作。
 
-在主界面的「更多设置」中可查看诊断日志。Windows 会话停止时，「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
+开发验收使用应用私有目录中的 `install.log`、`session.log` 和 `graphics.log`。原生图形探针通过 HarmonyOS Create IPC 子进程查询 Vulkan 驱动与外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用 Hondows 自己的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
 
@@ -217,7 +216,7 @@ SLG-W10 上，签名 Release 1000113 对无效句柄和只读句柄误报刷新�
 
 运行 `Hondows-X64-Probe.exe` 检查 AMD64 系统信息、x64 新线程和退出状态。SLG-W10 的签名 Release 1000033 上，测试程序自动加载镜像内的 Prism 并以状态 0 退出。SLG-W10 上的 x64 Notepad++ 8.9.9 也通过了 E 盘 UTF-8 文件的打开、中文输入、保存和宿主读回。 [Notepad++ 8.9.9 发布页](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9)
 
-给图形测试程序传入 `opengl`、`opengl-modern`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。`warp-window` 和 `hardware-window` 使用各自的 Direct3D 交换链在桌面上显示绿色窗口。`hardware-msaa` 使用镜像内的 `d3dcompiler_47.dll` 编译着色器，逐个检查 RGBA8、BGRA8 和 BGRA8 sRGB 的采样数。用例开启深度模板缓冲，只写入一个颜色样本，再核对合成后的像素。`hardware`、`hardware-window` 和 `hardware-msaa` 需要开启实验图形通道。「检测图形」可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
+给图形测试程序传入 `opengl`、`opengl-modern`、`warp` 或 `hardware`，检查会话日志中的像素读回结果和退出状态。`warp-window` 和 `hardware-window` 使用各自的 Direct3D 交换链在桌面上显示绿色窗口。`hardware-msaa` 使用镜像内的 `d3dcompiler_47.dll` 编译着色器，逐个检查 RGBA8、BGRA8 和 BGRA8 sRGB 的采样数。用例开启深度模板缓冲，只写入一个颜色样本，再核对合成后的像素。`hardware`、`hardware-window` 和 `hardware-msaa` 需要开启实验图形通道。图形探针可在 Windows 会话外独立运行，日志中的 `PocketNT renderer status: 0` 表示宿主 Vulkan 绘制和读回已通过。
 
 给 `Hondows-Sections.exe` 传入一个尚不存在的临时文件路径。SLG-W10 上已验证空文件映射返回 `0xc0000156`，超长只读映射返回 `0xc0000040`，可写映射把文件扩展到 16 KiB。
 
@@ -310,13 +309,15 @@ zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/desktop-pointer.cpp \
 
 Release 1000085 在 SLG-W10 上用触控输入验证了轻点、双击、左键拖动和长按松手右键。长按探针窗口时会收到右键按下、释放和上下文菜单消息。长按桌面回收站可以打开 Windows 菜单。识别为触控笔的事件在笔尖落下时发送按钮按下。
 
+签名 Release 1000145 在 SLG-W10 上验证了新版首页、简体中文 ARM64 WIM 的版本预览、全屏桌面和从悬浮菜单正常关机。启用触控板模式后，桌面指针探针分别收到相对移动后同点的左右键、保持左键的拖动及释放、同一光标位置的纵向和横向滚轮消息。签名 Release 1000146 用悬浮菜单的「键盘」向 Windows「运行」输入 `notepad.exe`，启动了系统记事本。
+
 Release 1000088 在 SLG-W10 上验证了记事本和资源管理器的双指上下滚动，以及记事本的鼠标滚轮。运行桌面输入探针可检查双指纵向和横向的滚轮方向，以及抬手时是否产生鼠标按键消息。窗口滚动探针的 ARM64 和 x64 版本均通过了两条标准滚动条的范围、页大小和位置检查，以及 Win32 Edit 控件的纵向和横向滚动检查。 [Win32 滚轮消息](https://learn.microsoft.com/windows/win32/inputdev/wm-mousewheel) · [Win32 滚动条查询](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getscrollinfo)
 
-复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。在「导入应用」中同时选择 `Hondows-Graphics.exe` 和解压得到的 `opengl32.dll`，以 `opengl-modern` 为参数运行。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
+复测现代 OpenGL 时，将 [ApiTrace 提供的 Mesa llvmpipe 26.3.1 ARM64 构建](https://github.com/apitrace/build-mesa/releases/tag/26.3.1-1) 解压。`mesa-llvmpipe-arm64-26.3.1.7z` 的 SHA-256 为 `103a59b009cd2ec808cacadbeff6a0facde5235ec0f5162abe9ffb1a9bfb6539`。将 `Hondows-Graphics.exe` 与解压得到的 `opengl32.dll` 放在共享盘的同一目录，从 Windows 运行该程序并传入 `opengl-modern`。SLG-W10 上 Mesa 报告 OpenGL 4.6 核心上下文，GLSL 3.30 三角形的绘制和像素读回通过。llvmpipe 只随应用目录加载，用作 CPU 渲染的兼容基线。硬件 OpenGL 的性能另行验收。
 
 ### OpenGL 硬件加速验证
 
-SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入鸿蒙原生图形子进程，经 Maleoon 920 的 Vulkan 驱动运行桌面 OpenGL。「更多设置」中的「检测图形」直接测试宿主的上下文、着色器绘制和像素读回。检测报告 EGL 实际返回的版本。 [华为 OpenGL 接口](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/opengl/) [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html)
+SLG-W10 的系统 EGL 未开放桌面 OpenGL。实验构建将 Mesa Zink 加入鸿蒙原生图形子进程，经 Maleoon 920 的 Vulkan 驱动运行桌面 OpenGL。原生图形探针直接测试宿主的上下文、着色器绘制和像素读回。检测报告 EGL 实际返回的版本。 [华为 OpenGL 接口](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/opengl/) [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html)
 
 额外使用 Meson、pkg-config、Bison、Flex、glslangValidator 和 Python Mako 构建 Zink 验证包。
 
@@ -327,7 +328,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" ZINK_LIBS="$PWD/out/zink" scripts/build-s
 
 构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。
 
-开启硬件加速后启动 Windows，从共享盘或 C 盘运行 `Hondows-Graphics.exe`，传入 `opengl-hardware`。桥接 DLL 通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。需要单独测试某版桥接 DLL 时，可用普通导入将 EXE 和 `out/guest/wgl/opengl32.dll` 放进同一应用目录。
+开启硬件加速后启动 Windows，从共享盘或 C 盘运行 `Hondows-Graphics.exe`，传入 `opengl-hardware`。桥接 DLL 通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。需要单独测试某版桥接 DLL 时，可把 EXE 和 `out/guest/wgl/opengl32.dll` 放进共享盘的同一应用目录。
 
 签名 Release 1000041 在 SLG-W10 上通过文件选择器导入了 ARM64 和 x64 测试程序，两者均加载了随包驱动并通过 `opengl-textured`。只导入 EXE 的 x64 Dear ImGui 示例也通过这条路径显示了窗口。一起导入测试程序和 llvmpipe 的 `opengl32.dll` 时，程序继续加载自己目录里的 DLL，像素读回通过。关闭硬件加速重启会话后，已配置的 ARM64 测试程序重新使用系统 OpenGL 1.1，绘制和像素读回均通过。
 
@@ -446,7 +447,7 @@ done
 
 ### OpenGL 3.3 和双源混合
 
-「检测图形」在 SLG-W10 上报告 `dualSrcBlend 0` 和 `shaderTileImageColorReadAccess 1`。Zink 在片元着色器中读取当前颜色，结合应用的两个片元输出和混合状态计算目标像素。此路径公开 `GL_ARB_blend_func_extended`，支持一个双源混合的绘制缓冲区。签名 Release 1000127 在 Maleoon 920 上通过了 ARM64 和 x64 的 OpenGL 3.3 Core 前向兼容上下文测试。Zink 返回的版本为 4.0 Core。 [OpenGL 双源混合规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_blend_func_extended.txt) · [Vulkan 片元颜色附件读取](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
+宿主图形探针在 SLG-W10 上报告 `dualSrcBlend 0` 和 `shaderTileImageColorReadAccess 1`。Zink 在片元着色器中读取当前颜色，结合应用的两个片元输出和混合状态计算目标像素。此路径公开 `GL_ARB_blend_func_extended`，支持一个双源混合的绘制缓冲区。签名 Release 1000127 在 Maleoon 920 上通过了 ARM64 和 x64 的 OpenGL 3.3 Core 前向兼容上下文测试。Zink 返回的版本为 4.0 Core。 [OpenGL 双源混合规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_blend_func_extended.txt) · [Vulkan 片元颜色附件读取](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
 
 使用当前 Mesa 补丁重新运行 `scripts/build-zink.sh`，再构建签名 Release 包。开启图形加速后运行探针，传入 `msaa` 可额外验证 4× 多采样。探针使用 GLSL 330，核对重叠图元、混合常量、颜色写入掩码、逐样本读取和基于 Alpha 的样本覆盖率。检查窗口上屏和日志中的 `OPENGL_DUAL_SOURCE_OK`。
 
@@ -500,7 +501,7 @@ for cpu in aarch64 x86_64; do
 done
 ```
 
-开启图形加速，在 EXE 同级放置完整的 `resources` 目录。应用面板以绝对路径启动程序时使用其所在目录作为工作目录，由示例自行加载相对路径的着色器。 [raylib 5.5 实例化示例](https://github.com/raysan5/raylib/blob/c1ab645ca298a2801097931d1079b10ff7eb9df8/examples/shaders/shaders_mesh_instancing.c)
+开启图形加速，在 EXE 同级放置完整的 `resources` 目录。从资源管理器在应用目录里启动程序，由示例按相对路径加载着色器。 [raylib 5.5 实例化示例](https://github.com/raysan5/raylib/blob/c1ab645ca298a2801097931d1079b10ff7eb9df8/examples/shaders/shaders_mesh_instancing.c)
 
 签名 Release 1000130 在 Maleoon 920 上通过 ARM64 和 x64 的 Core 与兼容上下文像素探针，日志输出 `OPENGL_INSTANCING_OK`。两种架构的 raylib 示例均通过随包 Zink 加载着色器，并在 Windows 窗口内呈现 10000 个立方体。
 

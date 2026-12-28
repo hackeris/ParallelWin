@@ -1,27 +1,31 @@
 import { common } from '@kit.AbilityKit';
-import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { pasteboard, systemDateTime } from '@kit.BasicServicesKit';
-import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { KeyboardAvoidMode, LengthMetrics, promptAction, window } from '@kit.ArkUI';
 import { displaySync } from '@kit.ArkGraphics2D';
 import nt from 'libhondows.so';
-import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync, saveClipboardSync } from '../desktop/DesktopClipboard';
+import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync } from '../desktop/DesktopClipboard';
 import { DesktopIme } from '../desktop/DesktopIme';
 import { DesktopInput } from '../desktop/DesktopInput';
 import { graphicsEnabled, hasBundledOpenGL, hasWow64, installGraphicsDrivers, installGuestComponent,
   saveGraphicsSetting } from '../windows/GuestComponents';
-import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplicationFiles, importFile, setSharedFolder,
+import { appDownload, authorizedFolder, exchangeFiles, exportFile, importFile, setSharedFolder,
   sharedName, sharedUri, supportsSharedFolder } from '../windows/WindowsFiles';
+import { editionLabel, WindowsEdition, windowsEditions } from '../windows/WindowsImages';
 
 const DESKTOP_FOCUS: string = 'windows-desktop';
-const TOOL_SIZE: number = 36;
+const TOOL_SIZE: number = 44;
+const CURSOR_SIZE: number = 15;
+const STARTUP_TIMEOUT_MS: number = 45_000;
+const SHUTDOWN_RETRY_MS: number = 10_000;
 const TOOL_MARGIN: number = 8;
 const TOOL_BACKGROUND: string = '#CC20242B';
 const PANEL_BACKGROUND: string = '#EE20242B';
 const TOOL_TEXT: string = '#F5F7FA';
-const TOOL_SELECTED: string = '#A9CAFF';
+const TOOL_SELECTED: string = '#C0F2E1';
 
 enum DesktopPanel {
-  Closed, Menu, Keyboard, Programs, Files
+  Closed, Menu, Keyboard
 }
 
 class DesktopSurface extends XComponentController {
@@ -38,17 +42,29 @@ class DesktopSurface extends XComponentController {
 @Component
 struct Index {
   @State private ready: boolean = false;
-  @State private x86Installed: boolean = false;
+  @State private x86RepairAvailable: boolean = false;
   @State private mode: number = 0;
   @State private busy: boolean = false;
-  @State private showImagePicker: boolean = false;
-  @State private windowsEdition: string = '';
-  @State private program: string = '';
-  @State private programArgument: string = '';
+  @State private imageEditions: WindowsEdition[] = [];
+  @State private editionSelection: number = 0;
+  @State private installedEdition: string = '';
+  @State private imageName: string = '';
+  @State private opening: boolean = false;
+  @State private inspecting: boolean = false;
+  @State private addingX86: boolean = false;
+  @State private graphicsRecovery: boolean = false;
+  private imageUri: string = '';
+  private startupDeadline: number = 0;
   @State private input: string = '';
   @State private status: string = '';
   @State private installPercent: number = -1;
-  @State private details: string = '';
+  @State private touchpadMode: boolean = false;
+  @State private cursorVisible: boolean = false;
+  @State private cursorX: number = 0;
+  @State private cursorY: number = 0;
+  @State private shutdownRecovery: boolean = false;
+  private shutdownTimer: number = -1;
+  private shutdownPrompt: boolean = false;
   @State private fullscreen: boolean = false;
   @State private desktopPanel: DesktopPanel = DesktopPanel.Closed;
   private clipboardBusy: boolean = false;
@@ -56,15 +72,16 @@ struct Index {
   @State private clipboardReadAllowed: boolean = false;
   @State private clipboardPasteAvailable: boolean = false;
   @State private showFiles: boolean = false;
-  @State private showClipboardSettings: boolean = false;
+  @State private showOldSystems: boolean = false;
   @State private clipboardPermissionAvailable: boolean = false;
   @State private hardwareGraphics: boolean = false;
-  @State private openGLAvailable: boolean = false;
   @State private files: string[] = [];
   @State private oldSystems: string[] = [];
   @State private selection: string = '';
   @State private shareUri: string = '';
   @State private publicDownload: boolean = false;
+  @State private downloadReady: boolean = false;
+  @State private shareNeedsAuthorization: boolean = false;
   @State private drawWidth: number = 1;
   @State private drawHeight: number = 1;
   @State private toolOffsetX: number = 0;
@@ -82,7 +99,6 @@ struct Index {
   private installingX86: boolean = false;
   private installTotal: number = 0;
   private nextInstallUpdate: number = 0;
-  private lastLog: string = '';
   private timer: number = -1;
   private desktopFrames?: displaySync.DisplaySync;
   private desktopFramesRunning: boolean = false;
@@ -92,10 +108,17 @@ struct Index {
   private desktopInput: DesktopInput = new DesktopInput(() => {
     this.desktopPanel = DesktopPanel.Closed;
     this.focusDesktop();
-  }, () => void this.pasteAfterAuthorization());
+  }, () => void this.pasteAfterAuthorization(), (x: number, y: number, visible: boolean) => {
+    this.cursorVisible = visible;
+    if (visible) {
+      this.cursorX = x;
+      this.cursorY = y;
+    }
+  });
   private controller: DesktopSurface = new DesktopSurface();
   private ime: DesktopIme = new DesktopIme();
   private desktopFocused: boolean = false;
+  private desktopFocusRequested: boolean = false;
   private pageVisible: boolean = true;
   private clipboardRequestEpoch: number = 0;
   private clipboard: DesktopClipboard = new DesktopClipboard((allowed: boolean) => this.clipboardReadAllowed = allowed,
@@ -113,11 +136,11 @@ struct Index {
       }
       this.importRoot = nt.root(this.home);
       this.ready = this.hasWindows();
-      this.x86Installed = hasWow64(this.importRoot);
+      this.updateX86Repair(this.importRoot);
       this.refreshOldSystems();
+      void this.refreshInstalledEdition();
       this.hardwareGraphics = graphicsEnabled(this.home);
       this.zinkAvailable = hasBundledOpenGL(this.context());
-      void this.zinkAvailable.then((available: boolean) => this.openGLAvailable = available);
       this.exchange = this.home + '/exchange';
       if (!this.exists(this.exchange)) {
         fs.mkdirSync(this.exchange, true);
@@ -129,6 +152,7 @@ struct Index {
         }
         return folder;
       }).catch(() => '');
+      void this.downloadFolder.then(() => this.downloadReady = true);
       void sharedUri(this.context()).then((uri: string) => this.shareUri = uri).catch(() => {});
       void loadClipboardSync(this.context()).then((enabled: boolean) => this.clipboardSync = enabled).catch(() => {});
       void hasClipboardReadDeclaration().then((available: boolean) => this.clipboardPermissionAvailable = available)
@@ -143,6 +167,7 @@ struct Index {
   aboutToDisappear(): void {
     clearInterval(this.timer);
     clearTimeout(this.resizeTimer);
+    clearTimeout(this.shutdownTimer);
     nt.setDesktopVisible(false);
     this.stopDesktopFrames();
     this.desktopFrames?.off('frame');
@@ -166,11 +191,13 @@ struct Index {
 
   onPageShow(): void {
     this.pageVisible = true;
-    nt.setDesktopVisible(this.fullscreen);
+    if (this.opening && this.startupDeadline) this.startupDeadline = Date.now() + STARTUP_TIMEOUT_MS;
+    nt.setDesktopVisible(this.fullscreen || this.opening);
+    if (this.fullscreen) this.focusDesktop();
   }
 
   private requestDesktopFrame(): void {
-    if (!this.fullscreen || !this.pageVisible || this.desktopFramesRunning) return;
+    if ((!this.fullscreen && !this.opening) || !this.pageVisible || this.desktopFramesRunning) return;
     this.getUIContext().runScopedTask(() => {
       if (!this.desktopFrames) {
         const frames = displaySync.create();
@@ -214,8 +241,21 @@ struct Index {
     return this.exists(nt.root(this.home) + '/Windows/System32/ntdll.dll');
   }
 
+  private updateX86Repair(root: string): void {
+    this.x86RepairAvailable = !hasWow64(root) && this.exists(root + '/Windows/System32/xtajit.dll');
+  }
+
   private tick(): void {
     const state = nt.poll();
+    if (state === 2 && this.desktopFocusRequested && this.fullscreen && this.pageVisible && !this.shutdownPrompt &&
+      this.desktopPanel === DesktopPanel.Closed) {
+      try {
+        this.getUIContext().getFocusController().requestFocus(DESKTOP_FOCUS);
+        this.desktopFocusRequested = false;
+      } catch (error) {
+        // The next layout pass can run after the window enters immersive mode.
+      }
+    }
     this.clipboard.setActive(this.clipboardSync && state === 2 && this.fullscreen && this.pageVisible);
     if (!this.clipboardBusy) this.clipboard.poll();
     if (state === 2 && this.fullscreen && this.pageVisible && this.desktopFocused &&
@@ -224,48 +264,67 @@ struct Index {
     } else {
       this.ime.sync('', this.getUIContext());
     }
-    if (state === 3 && Date.now() >= this.nextInstallUpdate) {
+    if (state === 3 && !this.inspecting && Date.now() >= this.nextInstallUpdate) {
       this.nextInstallUpdate = Date.now() + 750;
       void this.updateInstallProgress();
     }
-    if (this.mode === state) {
-      return;
-    }
-    const previous = this.mode;
-    this.mode = state;
-    if (state === 2) {
-      this.status = 'NT 会话已连接';
-      if (this.autoDesktop) {
-        this.autoDesktop = false;
-        if (!nt.launch('pntshell.exe')) {
-          this.status = '桌面启动请求未发送';
+    if (this.mode !== state) {
+      const previous = this.mode;
+      this.mode = state;
+      if (state === 0 && previous === 3) {
+        if (this.inspecting) {
+          void this.finishImageInspection();
+        } else {
+          this.ready = this.hasWindows();
+          const root = nt.root(this.home);
+          this.updateX86Repair(root);
+          this.refreshOldSystems();
+          if (this.installingX86) {
+            this.status = hasWow64(root) ? '32 位应用兼容性已修复' : '无法修复，请选择当前 Windows 的原安装镜像';
+            this.installingX86 = false;
+          } else if (this.ready && root !== this.importRoot) {
+            this.status = '';
+            void this.refreshInstalledEdition();
+          } else {
+            this.status = this.ready ? '安装失败，仍可打开原来的 Windows' : '安装失败，请检查设备存储空间后重试';
+          }
+        }
+      } else if (state === 0 && previous !== 0) {
+        this.clipboardRequestEpoch++;
+        this.clipboard.resetSession();
+        if (this.opening) {
+          this.finishStartupFailure('Windows 未能启动，请重试');
+        } else if (this.fullscreen) {
+          this.arrangeWindow(false);
         }
       }
-    } else if (state === 0 && previous === 3) {
-      this.ready = this.hasWindows();
-      this.x86Installed = hasWow64(nt.root(this.home));
-      this.refreshOldSystems();
-      if (this.installingX86) {
-        this.status = this.x86Installed ? '已安装 32 位应用组件' : '32 位组件安装失败，可查看安装日志';
-        this.installingX86 = false;
-      } else if (this.ready && nt.root(this.home) !== this.importRoot) {
-        this.status = 'Windows 镜像已启用';
-        this.showImagePicker = false;
-      } else {
-        this.status = this.ready ? '导入失败，仍可使用原环境' : '导入失败，可查看安装日志';
-      }
-    } else if (state === 0 && previous === 4) {
-      this.status = '图形检测已结束';
-      void this.readLog();
-    } else if (state === 0 && previous !== 0) {
-      this.clipboardRequestEpoch++;
-      this.clipboard.resetSession();
-      this.desktopInput.release();
-      if (this.fullscreen) {
-        this.arrangeWindow(false);
-      }
-      this.status = '';
     }
+    if (!this.opening || !this.startupDeadline || !this.pageVisible) return;
+    if (state === 2 && nt.desktopReady()) {
+      this.opening = false;
+      this.startupDeadline = 0;
+      this.autoDesktop = false;
+      this.status = '';
+      this.arrangeWindow(true);
+    } else if (state === 2 && this.autoDesktop) {
+      this.autoDesktop = false;
+      if (!nt.launch('pntshell.exe')) {
+        this.finishStartupFailure('无法打开 Windows 桌面，请重试');
+      }
+    } else if (Date.now() >= this.startupDeadline) {
+      this.finishStartupFailure('Windows 桌面未能就绪，请重试');
+    }
+  }
+
+  private finishStartupFailure(message: string): void {
+    this.opening = false;
+    this.startupDeadline = 0;
+    this.autoDesktop = false;
+    this.graphicsRecovery = this.hardwareGraphics;
+    this.status = message;
+    nt.setDesktopVisible(false);
+    this.stopDesktopFrames();
+    if (this.mode !== 0) nt.stop();
   }
 
   private async updateInstallProgress(): Promise<void> {
@@ -300,34 +359,97 @@ struct Index {
     return files.length ? files[0] : '';
   }
 
-  private async importWindows(addX86: boolean = false): Promise<void> {
+  private async selectImage(addX86: boolean = false): Promise<void> {
+    if (this.busy || this.opening || this.mode !== 0) return;
     this.busy = true;
     try {
       const uri = await this.choose();
-      if (!uri) {
-        return;
-      }
+      if (!uri) return;
+      this.clearImageSelection();
+      this.addingX86 = addX86;
+      this.imageUri = uri;
+      this.imageName = new fileUri.FileUri(uri).name;
+      this.status = '';
+      const path = this.home + '/image-editions.log';
+      if (this.exists(path)) await fs.unlink(path);
       const image = await fs.open(uri, fs.OpenMode.READ_ONLY);
       try {
-        this.importRoot = nt.root(this.home);
-        const error = nt.install(image.fd, this.home, this.windowsEdition, addX86);
+        const error = nt.inspectImage(image.fd, this.home);
         if (error) {
+          this.clearImageSelection();
           this.status = error;
         } else {
-          this.installingX86 = addX86;
-          this.installTotal = 0;
-          this.installPercent = -1;
-          this.nextInstallUpdate = Date.now() + 750;
-          this.lastLog = '/install.log';
-          this.details = '';
+          this.inspecting = true;
           this.mode = 3;
-          this.status = addX86 ? '正在检查镜像与当前 Windows 是否匹配' : '正在读取 Windows 镜像';
         }
       } finally {
         await fs.close(image);
       }
     } catch (error) {
-      this.status = '无法读取选中的镜像';
+      this.clearImageSelection();
+      this.status = '无法读取所选镜像，请重新选择';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async finishImageInspection(): Promise<void> {
+    this.busy = true;
+    const log = await fs.readText(this.home + '/image-editions.log', { length: 128 * 1024 }).catch(() => '');
+    const editions = windowsEditions(log);
+    this.inspecting = false;
+    this.busy = false;
+    if (editions.length === 0) {
+      this.clearImageSelection();
+      this.status = '未找到适用版本，请选择 Windows 11 ARM64 安装镜像';
+      return;
+    }
+    this.imageEditions = editions;
+    this.editionSelection = Math.max(0, editions.findIndex((item: WindowsEdition) => item.id === 'Professional'));
+  }
+
+  private clearImageSelection(): void {
+    this.imageUri = '';
+    this.imageName = '';
+    this.imageEditions = [];
+    this.editionSelection = 0;
+    this.addingX86 = false;
+  }
+
+  private async refreshInstalledEdition(): Promise<void> {
+    const root = nt.root(this.home);
+    const record = await fs.readText(root + '/.parallelwin-edition', { length: 4096 }).catch(() => '');
+    if (root !== nt.root(this.home)) return;
+    const editions = windowsEditions(record);
+    this.installedEdition = editions.length ? editionLabel(editions[0]) : '';
+  }
+
+  private async installImage(): Promise<void> {
+    const edition = this.imageEditions[this.editionSelection];
+    if (!edition || !this.imageUri || this.busy || this.mode !== 0) return;
+    this.busy = true;
+    try {
+      const image = await fs.open(this.imageUri, fs.OpenMode.READ_ONLY);
+      try {
+        this.importRoot = nt.root(this.home);
+        const error = nt.install(image.fd, this.home, edition.index, this.addingX86);
+        if (error) {
+          this.status = '无法开始安装，请重试';
+        } else {
+          this.installingX86 = this.addingX86;
+          this.clearImageSelection();
+          this.installTotal = 0;
+          this.installPercent = -1;
+          this.nextInstallUpdate = Date.now() + 750;
+          this.mode = 3;
+          this.status = this.installingX86 ? '正在检查安装镜像' : '正在准备系统文件';
+        }
+      } finally {
+        await fs.close(image);
+      }
+    } catch (error) {
+      this.status = '无法打开所选镜像，请重新选择';
+      this.clearImageSelection();
     } finally {
       this.busy = false;
     }
@@ -343,6 +465,7 @@ struct Index {
     try {
       await saveGraphicsSetting(this.home, enabled);
       this.status = '';
+      this.graphicsRecovery = false;
     } catch (error) {
       this.hardwareGraphics = previous;
       this.status = '无法保存图形设置';
@@ -352,7 +475,11 @@ struct Index {
   }
 
   private async start(): Promise<void> {
+    if (this.busy || this.opening || this.mode !== 0 || !this.ready) return;
     this.busy = true;
+    this.opening = true;
+    this.status = '';
+    this.graphicsRecovery = false;
     try {
       const context = this.context();
       const root = nt.root(this.home);
@@ -366,57 +493,28 @@ struct Index {
         try {
           await installGraphicsDrivers(context, system32, syswow64, this.home, openGL);
         } catch (error) {
-          this.status = '无法准备图形驱动，可在图形设置中关闭硬件加速后重试';
+          this.finishStartupFailure('无法启动图形加速');
           return;
         }
       }
       const downloaded = await this.downloadFolder;
       const shared = await authorizedFolder(this.shareUri).catch(() => '');
+      this.shareNeedsAuthorization = this.shareUri !== '' && shared === '';
       const dpi = Math.round(this.getUIContext().vp2px(96) / 24) * 24;
       const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared, dpi, openGL);
-      this.status = error || (this.shareUri && !shared ? '正在启动 Windows，E: 需要重新授权' : '正在启动 Windows');
-      if (!error) {
-        this.lastLog = '/session.log';
-        this.details = '';
+      if (error) {
+        console.error('Windows start: ' + error);
+        this.finishStartupFailure('Windows 未能启动，请重试');
+      } else {
         this.mode = 1;
         this.autoDesktop = true;
-        this.arrangeWindow(true);
+        this.startupDeadline = Date.now() + STARTUP_TIMEOUT_MS;
+        nt.setDesktopVisible(this.pageVisible);
       }
     } catch (error) {
-      this.status = '无法准备 Windows 桌面组件或启动会话';
+      this.finishStartupFailure('无法准备 Windows 桌面，请重试');
     } finally {
       this.busy = false;
-    }
-  }
-
-  private async importExecutable(): Promise<void> {
-    this.busy = true;
-    try {
-      const files = await new picker.DocumentViewPicker(this.context()).select(new picker.DocumentSelectOptions());
-      if (!files.length) {
-        return;
-      }
-      const program = await importApplicationFiles(files, nt.root(this.home));
-      if (!program) {
-        this.status = '请选择 EXE 和配套文件，文件名不能重复';
-        return;
-      }
-      this.program = program;
-      this.programArgument = '';
-      this.status = '已导入应用';
-    } catch (error) {
-      this.status = '无法导入应用';
-    } finally {
-      this.busy = false;
-    }
-  }
-
-  private launch(): void {
-    if (this.mode !== 2 || this.busy) return;
-    if (!nt.launch(this.program.trim(), this.programArgument.trim())) {
-      this.status = '启动请求未发送，请检查程序路径和会话状态';
-    } else if (this.fullscreen) {
-      this.selectDesktopPanel(DesktopPanel.Closed);
     }
   }
 
@@ -424,8 +522,14 @@ struct Index {
     this.desktopInput.release();
     this.fullscreen = fullscreen;
     nt.setDesktopVisible(fullscreen && this.pageVisible);
-    if (!fullscreen) this.stopDesktopFrames();
-    this.showFiles = false;
+    if (!fullscreen) {
+      this.stopDesktopFrames();
+      this.desktopFocusRequested = false;
+      clearTimeout(this.shutdownTimer);
+      this.shutdownRecovery = false;
+      this.touchpadMode = false;
+      this.desktopInput.setTouchpad(false);
+    }
     this.desktopPanel = DesktopPanel.Closed;
     this.toolOffsetX = 0;
     this.toolOffsetY = 0;
@@ -461,20 +565,17 @@ struct Index {
   }
 
   private focusDesktop(): void {
-    this.getUIContext().getFocusController().requestFocus(DESKTOP_FOCUS);
+    this.desktopFocusRequested = !this.desktopFocused;
   }
 
   private selectDesktopPanel(panel: DesktopPanel): void {
+    if (this.desktopPanel === DesktopPanel.Keyboard && panel !== DesktopPanel.Keyboard) this.input = '';
     this.desktopPanel = panel;
     if (panel === DesktopPanel.Closed) {
       this.focusDesktop();
       return;
     }
     this.desktopInput.release();
-    if (panel === DesktopPanel.Files || panel === DesktopPanel.Programs) this.status = '';
-    if (panel === DesktopPanel.Files) {
-      void this.refreshFiles();
-    }
   }
 
   private clampToolPosition(position: number, viewport: number, size: number): number {
@@ -490,7 +591,7 @@ struct Index {
   }
 
   private toolbarWidth(): number {
-    const width = this.desktopPanel === DesktopPanel.Menu ? 238 : 560;
+    const width = this.desktopPanel === DesktopPanel.Menu ? 320 : 440;
     return Math.max(1, Math.min(width, this.drawWidth - TOOL_MARGIN * 2));
   }
 
@@ -512,16 +613,6 @@ struct Index {
     return this.pageVisible && this.fullscreen && this.mode === 2 && this.clipboardSync &&
       this.desktopPanel === DesktopPanel.Closed && AppStorage.get<boolean>('hondowsForeground') === true &&
       this.clipboardRequestEpoch === epoch && nt.textFocus() === focus && nt.clipboardRevision() === revision;
-  }
-
-  private async changeClipboardSync(enabled: boolean): Promise<void> {
-    this.clipboardSync = enabled;
-    this.clipboard.setActive(enabled && this.mode === 2 && this.fullscreen && this.pageVisible);
-    try {
-      await saveClipboardSync(this.context(), enabled);
-    } catch (error) {
-      this.status = '无法保存剪贴板同步设置';
-    }
   }
 
   private async pasteAfterAuthorization(): Promise<void> {
@@ -614,21 +705,15 @@ struct Index {
     this.busy = true;
     try {
       this.shareUri = await setSharedFolder(this.context(), remove);
-      this.status = this.shareUri ? '下次启动时映射到 E: ' + sharedName(this.shareUri) : '已取消 E: 共享';
+      this.shareNeedsAuthorization = this.shareUri !== '' &&
+        (await authorizedFolder(this.shareUri).catch(() => '')) === '';
+      this.status = '';
     } catch (error) {
       this.shareUri = await sharedUri(this.context()).catch(() => '');
       this.status = '共享文件夹授权操作失败';
     } finally {
       this.busy = false;
     }
-  }
-
-  private async readLog(): Promise<void> {
-    if (this.details) {
-      this.details = '';
-      return;
-    }
-    await this.loadLog();
   }
 
   private refreshOldSystems(): void {
@@ -684,340 +769,372 @@ struct Index {
     }
   }
 
-  private async loadLog(): Promise<void> {
-    const path = this.home + (this.lastLog || (this.exists(this.home + '/session.log') ? '/session.log' : '/install.log'));
+  private workspaceAvailable(): boolean {
+    return !this.busy && this.mode === 0 && !this.opening;
+  }
+
+  private async replaceWindows(): Promise<void> {
+    if (!this.workspaceAvailable()) return;
+    const answer = await this.getUIContext().getPromptAction().showDialog({
+      title: '更换 Windows 镜像？',
+      message: '新系统使用新的 C 盘，原有应用需要重新安装。要继续使用的文件，请先复制到 D 盘或共享文件夹。',
+      buttons: [{ text: '取消', color: '#455E74' }, { text: '选择镜像', color: '#0E5B49' }]
+    });
+    if (answer.index === 1) await this.selectImage();
+  }
+
+  private async changeRendering(): Promise<void> {
+    if (!this.workspaceAvailable()) return;
+    const graphics = this.hardwareGraphics;
+    const answer = await this.getUIContext().getPromptAction().showDialog({
+      title: '显示兼容性',
+      message: graphics ? '遇到黑屏或画面异常时，可以关闭图形加速。下次打开 Windows 时生效。' :
+        '当前使用兼容渲染。如果需要运行依赖图形加速的应用，可以在下次打开 Windows 时启用加速。',
+      buttons: [{ text: '取消', color: '#455E74' }, { text: graphics ? '使用兼容渲染' : '开启图形加速', color: '#0E5B49' }]
+    });
+    if (answer.index === 1) await this.setHardwareGraphics(!graphics);
+  }
+
+  private async useCompatibleRendering(): Promise<void> {
+    await this.setHardwareGraphics(false);
+    if (!this.hardwareGraphics) await this.start();
+  }
+
+  private toggleTouchpad(): void {
+    this.touchpadMode = !this.touchpadMode;
+    this.selectDesktopPanel(DesktopPanel.Closed);
+    this.desktopInput.setTouchpad(this.touchpadMode);
+  }
+
+  private sendManualInput(): void {
+    if (this.input) nt.text(this.input);
+    this.input = '';
+    this.selectDesktopPanel(DesktopPanel.Closed);
+  }
+
+  private async closeWindows(): Promise<void> {
+    if (this.shutdownPrompt) return;
+    this.shutdownPrompt = true;
     try {
-      const stats = await fs.stat(path);
-      this.details = await fs.readText(path, { offset: Math.max(0, stats.size - 4096), length: 4096 });
-    } catch (error) {
-      this.details = '暂无日志';
+      await this.confirmClosingWindows();
+    } finally {
+      this.shutdownPrompt = false;
+      this.focusDesktop();
     }
   }
 
-  private async detectGraphics(): Promise<void> {
-    this.busy = true;
-    try {
-      await fs.unlink(this.home + '/graphics.log').catch(() => {});
-      const error = nt.probeGraphics(this.home);
-      this.status = error || '正在检测宿主 Vulkan';
-      if (!error) {
-        this.mode = 4;
-        this.details = '';
-        this.lastLog = '/graphics.log';
+  private async confirmClosingWindows(): Promise<void> {
+    this.selectDesktopPanel(DesktopPanel.Closed);
+    const action = this.getUIContext().getPromptAction();
+    const recovery = this.shutdownRecovery;
+    const buttons: promptAction.Button[] = [{ text: '取消', color: '#455E74' }, { text: '关闭 Windows', color: '#9D302F' }];
+    if (recovery) buttons.push({ text: '强制关闭…', color: '#9D302F' });
+    const answer = await action.showDialog({
+      title: '关闭 Windows？',
+      message: recovery ? '请返回桌面处理 Windows 应用的保存提示。如果桌面无响应，可以强制关闭。' :
+        '请保存正在编辑的文件。Windows 关闭后会回到平行窗首页。',
+      buttons: buttons
+    });
+    if (this.mode !== 2 || !this.fullscreen) return;
+    if (answer.index === 2 && recovery) {
+      const force = await action.showDialog({
+        title: '强制关闭 Windows？', message: '未保存的内容可能丢失。',
+        buttons: [{ text: '取消', color: '#455E74' }, { text: '强制关闭', color: '#9D302F' }]
+      });
+      if (force.index === 1 && this.mode === 2 && this.fullscreen) nt.stop();
+    } else if (answer.index === 1) {
+      if (nt.launch('pntshell.exe', 'shutdown')) {
+        action.showToast({ message: '已请求关闭 Windows' });
+        clearTimeout(this.shutdownTimer);
+        this.shutdownTimer = setTimeout(() => this.shutdownRecovery = true, SHUTDOWN_RETRY_MS);
+      } else {
+        this.shutdownRecovery = true;
+        action.showToast({ message: '无法发送关闭请求' });
       }
-    } finally {
-      this.busy = false;
     }
   }
 
   @Builder
   private WorkspaceMenu() {
     Menu() {
-      if (!this.ready && this.mode === 0) {
-        MenuItem({ content: '安装选项' }).onClick(() => this.showImagePicker = !this.showImagePicker);
+      MenuItem({ content: '更换 Windows 镜像' }).onClick(() => void this.replaceWindows());
+      MenuItem({ content: '显示兼容性' }).onClick(() => void this.changeRendering());
+      if (this.x86RepairAvailable) {
+        MenuItem({ content: '修复 32 位应用兼容性' }).onClick(() => void this.selectImage(true));
       }
-      MenuItem({ content: '剪贴板同步设置' }).onClick(() => this.showClipboardSettings = !this.showClipboardSettings);
-      MenuItem({ content: this.details ? '关闭诊断日志' : '查看诊断日志' }).onClick(() => void this.readLog());
-      if (this.mode === 0) {
-        if (this.ready && !this.x86Installed) {
-          MenuItem({ content: '从原镜像补装 32 位应用组件' }).onClick(() => void this.importWindows(true));
-        }
-        MenuItem({ content: '检测图形' }).onClick(() => void this.detectGraphics());
-        ForEach(this.oldSystems, (name: string) => {
-          MenuItem({ content: this.oldSystemLabel(name) }).id('retire-' + name)
-            .onClick(() => void this.cleanOldSystem(name));
-        }, (name: string) => name);
+      if (this.oldSystems.length > 0) {
+        MenuItem({ content: '清理旧 Windows' }).onClick(() => this.showOldSystems = !this.showOldSystems);
       }
     }
   }
 
   @Builder
-  private FilesPanel() {
-    Column({ space: 8 }) {
-      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, justifyContent: FlexAlign.SpaceBetween }) {
-        Text(this.publicDownload ? 'D: 鸿蒙应用下载目录' : 'D: 平行窗交换目录')
-          .fontColor(this.fullscreen ? '#D8F2EC' : $r('app.color.workspace_ink')).margin({ right: 8 });
-        Button('导入文件').enabled(!this.busy).onClick(() => void this.transfer(false));
-        Button('刷新文件').enabled(!this.busy).onClick(() => void this.refreshFiles());
-        if (this.mode === 2) {
-          Button('打开 D 盘').onClick(() => {
-            if (nt.launch('explorer.exe', 'D:\\') && this.fullscreen) {
-              this.selectDesktopPanel(DesktopPanel.Closed);
-            }
-          });
-        }
-      }.width('100%');
-      if (this.files.length) {
-        Row({ space: 8 }) {
-          Select(this.files.map((name: string): SelectOption => ({ value: name })))
-            .value(this.selection || '选择 D: 中的文件')
-            .fontColor(this.fullscreen ? '#D8F2EC' : $r('app.color.workspace_ink'))
-            .layoutWeight(1)
-            .onSelect((_index: number, name: string) => this.selection = name);
-          Button('导出文件').enabled(this.selection !== '' && !this.busy).onClick(() => void this.transfer(true));
-        }.width('100%');
+  private SharedFolderMenu() {
+    Menu() {
+      MenuItem({ content: this.shareNeedsAuthorization ? '重新授权' : '更换共享文件夹' })
+        .onClick(() => void this.updateShare(false));
+      MenuItem({ content: '取消共享' }).onClick(() => void this.updateShare(true));
+    }
+  }
+
+  @Builder
+  private ActionButton(label: string, action: () => void, primary: boolean, enabled: boolean) {
+    Button(label, { type: ButtonType.Normal })
+      .constraintSize({ minHeight: 44 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+      .borderRadius(10).fontSize(15).fontWeight(FontWeight.Medium)
+      .backgroundColor(primary ? $r('app.color.workspace_accent') : $r('app.color.workspace_control'))
+      .fontColor(primary ? $r('app.color.workspace_on_accent') : $r('app.color.workspace_ink'))
+      .enabled(enabled).onClick(action);
+  }
+
+  @Builder
+  private DriveLabel(label: string) {
+    Text(label).fontSize(15).fontWeight(FontWeight.Medium).textAlign(TextAlign.Center)
+      .width(38).height(38).borderRadius(9)
+      .fontColor($r('app.color.workspace_ink')).backgroundColor($r('app.color.workspace_control'));
+  }
+
+  @Builder
+  private ExchangeActions() {
+    Flex({ alignItems: ItemAlign.Center, wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+      this.ActionButton('导入文件', () => void this.transfer(false), false, this.workspaceAvailable());
+      if (this.files.length > 0) {
+        Select(this.files.map((name: string): SelectOption => ({ value: name })))
+          .value(this.selection || '选择要导出的文件').constraintSize({ maxWidth: 280 })
+          .enabled(this.workspaceAvailable()).onSelect((_index: number, name: string) => this.selection = name);
+        this.ActionButton('导出文件', () => void this.transfer(true), false,
+          this.workspaceAvailable() && this.selection !== '');
       }
+    }.width('100%').padding({ bottom: 14 });
+  }
+
+  @Builder
+  private SharedFiles() {
+    Column() {
+      Text('共享文件').fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.workspace_ink'))
+        .margin({ top: 16, bottom: 3 });
       if (supportsSharedFolder()) {
-        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, justifyContent: FlexAlign.SpaceBetween }) {
-          Text(this.shareUri ? 'E: ' + sharedName(this.shareUri) : 'E: 未设置共享文件夹')
-            .fontColor(this.fullscreen ? '#D8F2EC' : $r('app.color.workspace_ink')).margin({ right: 8 });
-          if (this.mode === 0) {
-            Button(this.shareUri ? '更换共享文件夹' : '选择共享文件夹')
-              .enabled(!this.busy).onClick(() => void this.updateShare(false));
-            if (this.shareUri) {
-              Button('取消共享').enabled(!this.busy).onClick(() => void this.updateShare(true));
+        Row({ space: 12 }) {
+          this.DriveLabel('E:');
+          Column({ space: 3 }) {
+            Text(this.shareUri ? sharedName(this.shareUri) : '共享文件夹')
+              .fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.workspace_ink'));
+            Text(this.shareNeedsAuthorization ? '需要重新授权' : this.shareUri ? '在 Windows 的 E 盘直接读写' : '选择鸿蒙文件夹，在 Windows 中直接读写')
+              .fontSize(13).fontColor($r('app.color.workspace_secondary'));
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start);
+          if (this.shareUri) {
+            Button('管理', { type: ButtonType.Normal }).height(44).borderRadius(10).fontSize(14)
+              .backgroundColor($r('app.color.workspace_control')).fontColor($r('app.color.workspace_ink'))
+              .accessibilityText('管理共享文件夹').enabled(this.workspaceAvailable()).bindMenu(this.SharedFolderMenu);
+          } else {
+            this.ActionButton('选择文件夹', () => void this.updateShare(false), false, this.workspaceAvailable());
+          }
+        }.width('100%').padding({ top: 10, bottom: 10 });
+        Divider().color($r('app.color.workspace_line'));
+      }
+      Row({ space: 12 }) {
+        this.DriveLabel('D:');
+        Column({ space: 3 }) {
+          Text('平行窗交换盘').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.workspace_ink'));
+          if (this.downloadReady) {
+            Text(this.publicDownload ? '在鸿蒙「文件」的平行窗下载目录中取放文件' : '在鸿蒙与 Windows 的 D 盘之间传文件')
+              .fontSize(13).fontColor($r('app.color.workspace_secondary'));
+          }
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start);
+        if (this.downloadReady && !this.publicDownload) {
+          this.ActionButton(this.showFiles ? '收起' : '传输文件', () => {
+            this.showFiles = !this.showFiles;
+            if (this.showFiles) void this.refreshFiles();
+          }, false, this.workspaceAvailable());
+        }
+      }.width('100%').padding({ top: 10, bottom: 10 });
+      if (this.showFiles && !this.publicDownload) this.ExchangeActions();
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 18, right: 18, bottom: 4 })
+      .backgroundColor($r('app.color.workspace_surface')).borderRadius(16);
+  }
+
+  @Builder
+  private DesktopIllustration() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column().width('55%').height('65%').borderRadius(12).opacity(0.42)
+        .border({ width: 2, color: '#B6F1E1' }).translate({ x: 28, y: -17 }).rotate({ angle: -10 });
+      Stack({ alignContent: Alignment.Center }) {
+        Row({ space: 5 }) {
+          Column({ space: 5 }) {
+            Blank().width(15).height(15).borderRadius(3).backgroundColor('#D8F9EF');
+            Blank().width(15).height(15).borderRadius(3).backgroundColor('#D8F9EF');
+          }
+          Column({ space: 5 }) {
+            Blank().width(15).height(15).borderRadius(3).backgroundColor('#D8F9EF');
+            Blank().width(15).height(15).borderRadius(3).backgroundColor('#D8F9EF');
+          }
+        }
+      }.width('64%').height('65%').borderRadius(12).border({ width: 3, color: '#A8E6D6' })
+        .backgroundColor('#1D5455').translate({ x: -12, y: 10 }).rotate({ angle: -10 });
+    }.width(this.drawWidth >= 690 ? '42%' : '100%').height(this.drawWidth >= 690 ? 228 : 154)
+      .linearGradient({ angle: 130, colors: [['#103C3F', 0], ['#287D6D', 1]] })
+      .borderRadius(14).clip(true).accessibilityLevel('no-hide-descendants');
+  }
+
+  private workspaceTitle(): string {
+    if (this.opening) return '正在启动 Windows';
+    if (this.inspecting) return '正在读取安装镜像';
+    if (this.mode === 3) return this.installingX86 ? '正在修复应用兼容性' : '正在安装 Windows';
+    if (this.imageEditions.length > 0) return this.addingX86 ? '修复 32 位应用兼容性' : '安装 Windows 11';
+    return this.ready ? 'Windows 11' : '安装 Windows 11';
+  }
+
+  @Builder
+  private WorkspaceCard() {
+    Flex({ direction: this.drawWidth >= 690 ? FlexDirection.Row : FlexDirection.Column,
+      alignItems: ItemAlign.Center, justifyContent: FlexAlign.SpaceBetween, space: { cross: LengthMetrics.vp(20), main: LengthMetrics.vp(20) } }) {
+      Column({ space: 12 }) {
+        Text(this.workspaceTitle()).fontSize(this.drawWidth >= 690 ? 44 : 32).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.workspace_ink'));
+        if (this.opening) {
+          Text('桌面就绪后将自动进入全屏').fontSize(15).fontColor($r('app.color.workspace_secondary'));
+        } else if (this.mode === 3) {
+          if (!this.inspecting) {
+            if (this.installPercent >= 0) {
+              Progress({ value: this.installPercent, total: 100, type: ProgressType.Linear })
+                .width('100%').color($r('app.color.workspace_accent'));
             }
+            Text(this.status + (this.installPercent >= 0 ? '  ' + this.installPercent.toString() + '%' : ''))
+              .fontSize(14).fontColor($r('app.color.workspace_secondary'));
+          }
+        } else if (this.imageEditions.length > 0) {
+          Text(this.imageName).fontSize(14).fontColor($r('app.color.workspace_secondary')).maxLines(2);
+          if (this.imageEditions.length > 1) {
+            Select(this.imageEditions.map((edition: WindowsEdition): SelectOption => ({ value: editionLabel(edition) })))
+              .selected(this.editionSelection).value(editionLabel(this.imageEditions[this.editionSelection]))
+              .width('100%').accessibilityText('Windows 版本').enabled(this.workspaceAvailable())
+              .onSelect((index: number) => this.editionSelection = index);
+          } else {
+            Text(editionLabel(this.imageEditions[0])).fontSize(15).fontColor($r('app.color.workspace_secondary'));
+          }
+          Flex({ alignItems: ItemAlign.Center, wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+            this.ActionButton(this.addingX86 ? '开始修复' : '安装 Windows', () => void this.installImage(), true,
+              this.workspaceAvailable());
+            this.ActionButton('取消', () => { this.clearImageSelection(); this.status = ''; }, false,
+              this.workspaceAvailable());
+          }.width('100%');
+        } else if (this.ready) {
+          if (this.installedEdition) {
+            Text(this.installedEdition).fontSize(15).fontColor($r('app.color.workspace_secondary'));
+          }
+          Flex({ alignItems: ItemAlign.Center, wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+            this.ActionButton('打开 Windows', () => void this.start(), true, this.workspaceAvailable());
+            if (this.graphicsRecovery) {
+              this.ActionButton('使用兼容渲染重试', () => void this.useCompatibleRendering(), false,
+                this.workspaceAvailable());
+            }
+          }.width('100%');
+        } else {
+          Text('选择已有的 Windows 11 ARM64 安装镜像').fontSize(15).fontColor($r('app.color.workspace_secondary'));
+          this.ActionButton('选择安装镜像', () => void this.selectImage(), true, this.workspaceAvailable());
+        }
+        if (this.mode === 0 && this.status && !this.opening) {
+          Text(this.status).fontSize(14).fontColor($r('app.color.workspace_secondary'));
+        }
+      }.width(this.drawWidth >= 690 ? '52%' : '100%').alignItems(HorizontalAlign.Start);
+      this.DesktopIllustration();
+    }.width('100%').padding(this.drawWidth >= 690 ? 32 : 20)
+      .backgroundColor($r('app.color.workspace_hero')).borderRadius(18);
+  }
+
+  @Builder
+  private WorkspacePage() {
+    Scroll() {
+      Column({ space: 18 }) {
+        Row({ space: 10 }) {
+          Image($r('app.media.icon')).width(34).height(34).accessibilityLevel('no');
+          Text($r('app.string.app_name')).fontSize(22).fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.workspace_ink')).layoutWeight(1);
+          if (this.ready) {
+            Button('设置', { type: ButtonType.Normal }).height(44).borderRadius(10).fontSize(14)
+              .backgroundColor($r('app.color.workspace_control')).fontColor($r('app.color.workspace_ink'))
+              .accessibilityText('设置').enabled(this.workspaceAvailable() && this.imageEditions.length === 0)
+              .bindMenu(this.WorkspaceMenu);
           }
         }.width('100%');
-      }
-    }.width('100%').padding(8).backgroundColor(this.fullscreen ? '#19242E' : Color.Transparent).borderRadius(12);
-  }
-
-  @Builder
-  private KeyboardBar() {
-    Row({ space: 8 }) {
-      TextInput({ placeholder: '向 Windows 输入文字（支持鸿蒙输入法）', text: this.input })
-        .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
-        .maxLength(1024)
-        .layoutWeight(1)
-        .onChange((value: string) => this.input = value);
-      Button('发送').onClick(() => {
-        nt.text(this.input);
-        this.input = '';
-        this.selectDesktopPanel(DesktopPanel.Closed);
-      });
-      Button('回车').onClick(() => nt.key(13));
-      Button('退格').onClick(() => nt.key(8));
-    }.width('100%');
-  }
-
-  @Builder
-  private ProgramPanel() {
-    Column({ space: 8 }) {
-      Row({ space: 8 }) {
-        TextInput({ placeholder: 'Windows 程序名或路径', text: this.program })
-          .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
-          .layoutWeight(2)
-          .onChange((value: string) => this.program = value)
-          .onSubmit(() => this.launch());
-        TextInput({ placeholder: '文件路径或参数', text: this.programArgument })
-          .fontColor('#D8F2EC').placeholderColor('#A8C2D0')
-          .layoutWeight(1)
-          .onChange((value: string) => this.programArgument = value)
-          .onSubmit(() => this.launch());
-      }.width('100%');
-      Row({ space: 8 }) {
-        Button('导入应用').enabled(!this.busy).onClick(() => void this.importExecutable());
-        Button('运行').enabled(this.mode === 2 && this.program.trim() !== '' && !this.busy).onClick(() => this.launch());
-      }.width('100%').justifyContent(FlexAlign.End);
-    }.width('100%');
-  }
-
-  @Builder
-  private DesktopTool(label: string, panel: DesktopPanel) {
-    Button(label).height(TOOL_SIZE).padding({ left: 10, right: 10 }).fontSize(14)
-      .fontColor(this.desktopPanel === panel ? TOOL_SELECTED : TOOL_TEXT)
-      .backgroundColor(this.desktopPanel === panel ? '#26FFFFFF' : Color.Transparent)
-      .enabled(this.mode === 2)
-      .onClick(() => this.selectDesktopPanel(this.desktopPanel === panel ? DesktopPanel.Menu : panel));
-  }
-
-  @Builder
-  private DesktopToolPanel() {
-    Column({ space: 6 }) {
-      if (this.desktopPanel !== DesktopPanel.Keyboard) {
-        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
-          this.DesktopTool('应用', DesktopPanel.Programs);
-          this.DesktopTool('文件', DesktopPanel.Files);
-          Button('结束会话').height(TOOL_SIZE).padding({ left: 10, right: 10 }).fontSize(14)
-            .fontColor('#FFB5B5').backgroundColor(Color.Transparent)
-            .enabled(!this.busy).onClick(() => nt.stop());
-        }
-        .width(Math.min(238, this.toolbarWidth()))
-        .padding({ left: 4, right: 4 })
-        .backgroundColor(TOOL_BACKGROUND).borderRadius(12);
-      }
-      if (this.desktopPanel !== DesktopPanel.Menu) {
-        Column({ space: 8 }) {
-          if (this.desktopPanel === DesktopPanel.Keyboard) {
-            this.KeyboardBar();
-          } else if (this.desktopPanel === DesktopPanel.Programs) {
-            this.ProgramPanel();
-          } else if (this.desktopPanel === DesktopPanel.Files) {
-            this.FilesPanel();
-          }
-          if (this.status && (this.desktopPanel === DesktopPanel.Programs || this.desktopPanel === DesktopPanel.Files)) {
-            Text(this.status).fontSize(14).fontColor('#B9C4D0').width('100%');
+        this.WorkspaceCard();
+        if (this.ready && !this.opening && this.mode === 0 && !this.inspecting && this.imageEditions.length === 0) {
+          this.SharedFiles();
+          if (this.showOldSystems && this.oldSystems.length > 0) {
+            Column({ space: 8 }) {
+              ForEach(this.oldSystems, (name: string) => {
+                this.ActionButton(this.oldSystemLabel(name), () => void this.cleanOldSystem(name), false,
+                  this.workspaceAvailable());
+              }, (name: string) => name);
+            }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(16)
+              .backgroundColor($r('app.color.workspace_surface'));
           }
         }
-        .width('100%').padding(10).backgroundColor(PANEL_BACKGROUND).borderRadius(12);
-      }
-    }
-    .width(this.toolbarWidth())
-    .position({
-      x: this.clampToolPosition(this.toolX() + (TOOL_SIZE - this.toolbarWidth()) / 2, this.drawWidth, this.toolbarWidth()),
-      y: this.toolbarY()
-    })
-    .onAreaChange((_old: Area, area: Area) => this.toolsHeight = Number(area.height));
+      }.width('100%').constraintSize({ maxWidth: 1120 }).padding(this.drawWidth >= 690 ? 34 : 16);
+    }.width('100%').height('100%').align(Alignment.Top).backgroundColor($r('app.color.workspace_background'));
+  }
+
+  @Builder
+  private DesktopToolButton(label: string, selected: boolean, action: () => void) {
+    Button(label, { type: ButtonType.Normal }).height(TOOL_SIZE).padding({ left: 10, right: 10 })
+      .borderRadius(9).fontSize(14).fontColor(selected ? TOOL_SELECTED : TOOL_TEXT)
+      .backgroundColor(selected ? '#344E55' : Color.Transparent).enabled(this.mode === 2).onClick(action);
   }
 
   @Builder
   private DesktopTools() {
     if (this.drawWidth > 1) {
       if (this.desktopPanel !== DesktopPanel.Closed) {
-        this.DesktopToolPanel();
+        Blank().width('100%').height('100%').onClick(() => this.selectDesktopPanel(DesktopPanel.Closed));
+        Column({ space: 6 }) {
+          if (this.desktopPanel === DesktopPanel.Menu) {
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
+              this.DesktopToolButton(this.touchpadMode ? '关闭触控板模式' : '触控板模式', this.touchpadMode,
+                () => this.toggleTouchpad());
+              this.DesktopToolButton('键盘', false, () => this.selectDesktopPanel(DesktopPanel.Keyboard));
+              this.DesktopToolButton('关闭 Windows', false, () => void this.closeWindows());
+            }.width('100%');
+          } else {
+            TextInput({ placeholder: '输入文字', text: this.input }).id('windows-manual-input')
+              .fontColor(TOOL_TEXT).placeholderColor('#C8DDDF').backgroundColor('#344E55')
+              .maxLength(1024).width('100%').onChange((value: string) => this.input = value)
+              .onSubmit(() => this.sendManualInput());
+            Row() {
+              this.DesktopToolButton('取消', false, () => {
+                this.input = '';
+                this.selectDesktopPanel(DesktopPanel.Closed);
+              });
+              this.DesktopToolButton('输入到 Windows', false, () => this.sendManualInput());
+            }.width('100%').justifyContent(FlexAlign.End);
+          }
+        }.width(this.toolbarWidth()).padding(4).backgroundColor(PANEL_BACKGROUND).borderRadius(12)
+          .position({
+            x: this.clampToolPosition(this.toolX() + (TOOL_SIZE - this.toolbarWidth()) / 2, this.drawWidth, this.toolbarWidth()),
+            y: this.toolbarY()
+          }).onAreaChange((_old: Area, area: Area) => this.toolsHeight = Number(area.height));
       }
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph(this.desktopPanel === DesktopPanel.Closed ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_up'))
           .fontSize(18).fontColor([TOOL_TEXT]);
-      }
-      .width(TOOL_SIZE).height(TOOL_SIZE)
-      .id('desktop-tools').backgroundColor(TOOL_BACKGROUND)
-      .accessibilityGroup(true).accessibilityText('桌面工具').accessibilityDescription('桌面工具')
-      .position({ x: this.toolX(), y: this.toolY() })
-      .onClick(() => this.selectDesktopPanel(this.desktopPanel === DesktopPanel.Closed ? DesktopPanel.Menu : DesktopPanel.Closed))
-      .gesture(GestureGroup(GestureMode.Exclusive,
-        PanGesture({ distance: 5 })
-          .onActionStart((event: GestureEvent) => {
-            this.dragToolX = this.toolX();
-            this.dragToolY = this.toolY();
-            this.dragTool(event);
-          })
-          .onActionUpdate((event: GestureEvent) => this.dragTool(event)),
-        LongPressGesture({ duration: 550 }).onAction(() => {
-          if (this.mode === 2) this.selectDesktopPanel(DesktopPanel.Keyboard);
-        })));
+      }.width(TOOL_SIZE).height(TOOL_SIZE).id('desktop-tools').backgroundColor(TOOL_BACKGROUND)
+        .accessibilityGroup(true).accessibilityText('桌面工具').accessibilityDescription('桌面工具')
+        .position({ x: this.toolX(), y: this.toolY() })
+        .onClick(() => this.selectDesktopPanel(this.desktopPanel === DesktopPanel.Closed ? DesktopPanel.Menu : DesktopPanel.Closed))
+        .gesture(PanGesture({ distance: 5 }).onActionStart((event: GestureEvent) => {
+          this.dragToolX = this.toolX();
+          this.dragToolY = this.toolY();
+          this.dragTool(event);
+        }).onActionUpdate((event: GestureEvent) => this.dragTool(event)));
     }
   }
 
   @Builder
-  private WorkspaceCard() {
-    Column({ space: 18 }) {
-      Column({ space: 8 }) {
-        Text(this.mode === 3 && this.installingX86 ? '安装 32 位应用组件' :
-          this.mode === 3 || this.showImagePicker ? '安装 Windows 11' : 'Windows 11')
-          .fontSize(36).fontWeight(FontWeight.Bold).fontColor('#F6FAFF');
-        Text(this.ready && !this.showImagePicker && this.mode !== 3 ? '在全屏桌面运行你的 Windows 应用' :
-          '使用本地 Windows 11 ARM64 镜像，支持 ISO、WIM 和 ESD')
-          .fontSize(16).fontColor('#BED3E6');
-      }.alignItems(HorizontalAlign.Start);
-      if (this.mode === 3) {
-        if (this.installPercent >= 0) {
-          Progress({ value: this.installPercent, total: 100, type: ProgressType.Linear })
-            .width('100%').color('#82E5D5').backgroundColor('#3B596D');
-        }
-        Text(this.status + (this.installPercent >= 0 ? '  ' + this.installPercent.toString() + '%' : ''))
-          .fontSize(15).fontColor('#F6FAFF');
-      } else {
-        if (this.showImagePicker) {
-          TextInput({ placeholder: '版本索引（留空自动选择）', text: this.windowsEdition })
-            .type(InputType.Number).width('100%').constraintSize({ maxWidth: 280 })
-            .backgroundColor('#2A4258').fontColor('#F6FAFF').placeholderColor('#AAC3D7')
-            .enabled(this.mode === 0 && !this.busy).onChange((value: string) => this.windowsEdition = value);
-        }
-        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-          Button(this.ready && !this.showImagePicker ? '打开 Windows' : '选择 Windows 镜像')
-            .height(44).padding({ left: 20, right: 20 }).margin({ right: 12, bottom: 4 })
-            .backgroundColor('#82E5D5').fontColor('#102B3C').fontSize(16).fontWeight(FontWeight.Medium)
-            .enabled((this.mode === 0 || this.mode === 2) && !this.busy)
-            .onClick(() => {
-              if (this.mode === 2) {
-                this.arrangeWindow(true);
-              } else if (this.ready && !this.showImagePicker) {
-                void this.start();
-              } else {
-                void this.importWindows();
-              }
-            });
-          if (this.mode === 0 && (this.ready || this.showImagePicker)) {
-            Button(this.showImagePicker ? '取消' : '更换镜像').height(44).padding({ left: 14, right: 14 })
-              .margin({ bottom: 4 }).backgroundColor('#203E57').fontColor('#F4F9FF').enabled(!this.busy)
-              .onClick(() => this.showImagePicker = !this.showImagePicker);
-          }
-        }.width('100%');
-        if (this.status) {
-          Text(this.status).fontSize(14).fontColor('#BED3E6');
-        }
-      }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(28).backgroundColor('#142B42').borderRadius(24);
-  }
-
-  @Builder
-  private WorkspaceSettings() {
-    Column() {
-      Row({ space: 16 }) {
-        Column({ space: 5 }) {
-          Text('共享文件').fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.workspace_ink'));
-          Text(this.shareUri ? 'E: ' + sharedName(this.shareUri) : '通过 Windows 的 D: 盘交换文件')
-            .fontSize(14).fontColor($r('app.color.workspace_secondary')).maxLines(2);
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-        Button(this.showFiles ? '收起' : '管理文件').fontColor($r('app.color.workspace_ink'))
-          .backgroundColor($r('app.color.workspace_control')).enabled(this.mode !== 3 && !this.busy).onClick(() => {
-            this.showFiles = !this.showFiles;
-            if (this.showFiles) void this.refreshFiles();
-          });
-      }.width('100%').padding({ top: 15, bottom: 15 });
-      if (this.showFiles) {
-        this.FilesPanel();
-      }
-      Divider().color($r('app.color.workspace_line'));
-      Row({ space: 16 }) {
-        Column({ space: 5 }) {
-          Text('图形加速').fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.workspace_ink'));
-          Text(this.hardwareGraphics ? (this.openGLAvailable ? 'Direct3D 和 OpenGL 硬件加速' : 'Direct3D 硬件加速') :
-            '使用兼容渲染，可在启动前开启硬件加速')
-            .fontSize(14).fontColor($r('app.color.workspace_secondary')).maxLines(2);
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-        Toggle({ type: ToggleType.Switch, isOn: this.hardwareGraphics })
-          .accessibilityText('硬件图形加速').id('workspace-graphics').enabled(this.mode === 0 && !this.busy)
-          .onChange((enabled: boolean) => void this.setHardwareGraphics(enabled));
-      }.width('100%').padding({ top: 15, bottom: 15 });
-    }.width('100%').padding({ left: 20, right: 20 }).backgroundColor($r('app.color.workspace_surface')).borderRadius(20);
-  }
-
-  @Builder
-  private WorkspacePage() {
-    Scroll() {
-      Column({ space: 20 }) {
-        Row({ space: 12 }) {
-          Image($r('app.media.icon')).width(40).height(40).accessibilityLevel('no');
-          Text($r('app.string.app_name')).fontSize(24).fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.workspace_ink')).layoutWeight(1);
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(20).fontColor([$r('app.color.workspace_ink')]);
-          }.width(40).height(40).backgroundColor($r('app.color.workspace_surface'))
-            .enabled(!this.busy)
-            .accessibilityText('更多设置').accessibilityDescription('更多设置').bindMenu(this.WorkspaceMenu);
-        }.width('100%');
-        this.WorkspaceCard();
-        if (this.ready) {
-          this.WorkspaceSettings();
-        }
-        if (this.showClipboardSettings) {
-          Column({ space: 10 }) {
-            Row({ space: 12 }) {
-              Text('自动同步纯文本').fontSize(18).fontColor($r('app.color.workspace_ink')).layoutWeight(1);
-              Toggle({ type: ToggleType.Switch, isOn: this.clipboardSync }).id('clipboard-sync')
-                .accessibilityText('自动同步纯文本').onChange((enabled: boolean) => void this.changeClipboardSync(enabled));
-            }.width('100%');
-          }.width('100%').alignItems(HorizontalAlign.Start).padding(20)
-            .backgroundColor($r('app.color.workspace_surface')).borderRadius(20);
-        }
-        if (this.details) {
-          Column({ space: 8 }) {
-            Row() {
-              Text('诊断日志').fontSize(18).fontColor($r('app.color.workspace_ink')).layoutWeight(1);
-              Button('关闭').backgroundColor($r('app.color.workspace_control')).fontColor($r('app.color.workspace_ink'))
-                .onClick(() => this.details = '');
-            }.width('100%');
-            Scroll() {
-              Text(this.details).fontFamily('monospace').fontColor($r('app.color.workspace_secondary'))
-                .fontSize(13).width('100%');
-            }.width('100%').height(168);
-          }.width('100%').padding(20).backgroundColor($r('app.color.workspace_surface')).borderRadius(20);
-        }
-      }.width('100%').constraintSize({ maxWidth: 848 }).padding({ left: 24, right: 24, top: 28, bottom: 28 });
-    }.width('100%').height('100%').align(Alignment.Top).backgroundColor($r('app.color.workspace_background'));
+  private TouchpadCursor() {
+    Circle().width(CURSOR_SIZE).height(CURSOR_SIZE).fill('#9BEBDD').stroke('#153D3E').strokeWidth(2)
+      .position({
+        x: Math.min(this.drawWidth - CURSOR_SIZE, Math.max(0, this.drawWidth * this.cursorX / 10000 - CURSOR_SIZE / 2)),
+        y: Math.min(this.drawHeight - CURSOR_SIZE, Math.max(0, this.drawHeight * this.cursorY / 10000 - CURSOR_SIZE / 2))
+      }).hitTestBehavior(HitTestMode.None).accessibilityLevel('no');
   }
 
   build() {
@@ -1037,13 +1154,17 @@ struct Index {
           if (this.mode === 2) this.desktopInput.wheel(event);
         })
         .onKeyEvent((event: KeyEvent): boolean => this.handleKey(event))
-        .onFocus(() => this.desktopFocused = true)
+        .onFocus(() => {
+          this.desktopFocused = true;
+          this.desktopFocusRequested = false;
+        })
         .onBlur(() => {
           this.desktopFocused = false;
           this.ime.sync('', this.getUIContext());
           this.desktopInput.release();
         });
       if (this.fullscreen) {
+        if (this.touchpadMode && this.cursorVisible) this.TouchpadCursor();
         this.DesktopTools();
       } else {
         this.WorkspacePage();

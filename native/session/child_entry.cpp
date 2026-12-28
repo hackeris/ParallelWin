@@ -169,6 +169,7 @@ extern "C" __attribute__((visibility("default"))) void HondowsInstall(NativeChil
     }
     std::vector<std::string> command = {"pntsetup", add_x86 ? "add" : "install", "-", edition, staged};
     if (add_x86) command.insert(command.end(), {"x86", root});
+    else command.push_back("--record-edition");
     auto argv = arguments(command);
     const int status = pntsetup_main(static_cast<int>(command.size()), argv.data());
     fflush(stdout);
@@ -189,4 +190,19 @@ extern "C" __attribute__((visibility("default"))) void HondowsInstall(NativeChil
     }
     std::filesystem::remove_all(staged, ec);
     _exit(1);
+}
+
+extern "C" __attribute__((visibility("default"))) void HondowsInspectImage(NativeChildProcess_Args args)
+{
+    const std::string home = args.entryParams ? args.entryParams : "";
+    if (home.empty() || !args.fdList.head) _exit(2);
+    redirect(home + "/image-editions.log");
+    const int image = args.fdList.head->fd;
+    if (dup2(image, STDIN_FILENO) < 0) _exit(2);
+    if (image != STDIN_FILENO) close(image);
+    std::vector<std::string> command = {"pntsetup", "list", "-"};
+    auto argv = arguments(command);
+    const int status = pntsetup_main(static_cast<int>(command.size()), argv.data());
+    fflush(stdout);
+    _exit(status);
 }

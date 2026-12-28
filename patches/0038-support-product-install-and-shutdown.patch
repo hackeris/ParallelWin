@@ -1,0 +1,139 @@
+--- a/shell/taskbar.hpp
++++ b/shell/taskbar.hpp
+@@ -8,6 +8,7 @@
+ HWND desktop();     // null until shell32 has made it
+ void set_edge(int edge);  // what to leave free at both sides, before start()
+ UINT look_message();      // to its window later on; wParam: as many pixels. The theme may be another one too
++UINT shutdown_message();  // to its window to request normal Windows shutdown
+ constexpr ULONG_PTR kStartProgram = 0x504E5453;  // to its window as WM_COPYDATA: the path of a program from the list
+ 
+ // For the shell's other windows, on the same thread.
+--- a/shell/taskbar.cpp
++++ b/shell/taskbar.cpp
+@@ -309,6 +309,11 @@
+ 
+ UINT look_message() {
+     static const UINT message = RegisterWindowMessageW(L"PntLook");
++    return message;
++}
++
++UINT shutdown_message() {
++    static const UINT message = RegisterWindowMessageW(L"PntShutdown");
+     return message;
+ }
+ 
+@@ -470,6 +475,10 @@
+         changed();
+         return 0;
+     }
++    if (const UINT shutdown = shutdown_message(); shutdown && msg == shutdown) {
++        ui::end_session(false);
++        return 0;
++    }
+     if (msg == look_message()) {
+         ui::load_theme();
+         // Start and the other popups are drawn as they open. One that is open closes, as when another window comes to the front.
+--- a/shell/main.cpp
++++ b/shell/main.cpp
+@@ -248,6 +248,11 @@
+ }
+ 
+ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR line, int) {
++    if (!wcscmp(line, L"shutdown")) {
++        const HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr);
++        const UINT message = taskbar::shutdown_message();
++        return bar && message && PostMessageW(bar, message, 0, 0) ? 0 : 1;
++    }
+     if (!wcscmp(line, L"logon")) return log_user_on();
+     if (!wcscmp(line, L"native")) return native::run(true);
+     if (!wcscmp(line, L"programs")) return programs::list_for_android();
+--- a/shell/ui.cpp
++++ b/shell/ui.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <shellapi.h>
+ 
++#include <atomic>
+ #include <string>
+ 
+ #include "texts.hpp"
+@@ -174,6 +175,8 @@
+ }
+ 
+ void end_session(bool restart) {
++    static std::atomic_bool closing{false};
++    if (closing.exchange(true)) return;
+     HANDLE t = CreateThread(nullptr, 0, [](void *restart) -> DWORD {
+         // A program that has something to save says no, and asks its user.
+         HWND no = nullptr;
+@@ -196,13 +199,16 @@
+                 SendMessageTimeoutW(w, WM_ENDSESSION, go, 0, SMTO_ABORTIFHUNG, 3000, &done);
+             return TRUE;
+         }, no == nullptr);
+-        if (no) return 0;
+-        using Shutdown = LONG(NTAPI *)(int);
+-        FARPROC end = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtShutdownSystem");
+-        if (end) reinterpret_cast<Shutdown>(reinterpret_cast<void *>(end))(restart ? 1 : 2);
++        if (!no) {
++            using Shutdown = LONG(NTAPI *)(int);
++            FARPROC end = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtShutdownSystem");
++            if (end) reinterpret_cast<Shutdown>(reinterpret_cast<void *>(end))(restart ? 1 : 2);
++        }
++        closing = false;
+         return 0;
+     }, reinterpret_cast<void *>(static_cast<INT_PTR>(restart)), 0, nullptr);
+     if (t) CloseHandle(t);
+-}
+-
+-}
++    else closing = false;
++}
++
++}
+--- a/setup/main.cpp
++++ b/setup/main.cpp
+@@ -296,10 +296,24 @@
+ 
+ void unpack(const Entry& root, const Wim& wim, const std::string& out, bool resume = false);
+ 
+-void install(const Wim& wim, const char* index, const std::string& out, bool edge) {
++int print_edition(FILE* file, const Wim::Edition& e) {
++    return std::fprintf(file, "%d\t%s\t%s\t%s\t%d\t%d\t%s\n", e.index, e.id.c_str(), e.name.c_str(),
++                        e.language.c_str(), e.architecture, e.build, e.kind.c_str());
++}
++
++void install(const Wim& wim, const char* index, const std::string& out, bool edge, bool record) {
+     const Wim::Edition& e = edition(wim, index);
+     const std::unique_ptr<Node> image = wim.tree(e.index);
+     unpack(choose(*image, e.language.empty() ? "en-US" : e.language, edge), wim, out);
++    if (record) {
++        const auto path = out + "/.parallelwin-edition";
++        const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
++        if (fd < 0) fail("Cannot save the installed Windows edition.");
++        FILE* file = fdopen(fd, "w");
++        if (!file) { close(fd); fail("Cannot save the installed Windows edition."); }
++        const int written = print_edition(file, e);
++        if (std::fclose(file) != 0 || written < 0) fail("Cannot save the installed Windows edition.");
++    }
+ }
+ 
+ bool whole(const std::string& path, u64 size, const Sha1& hash) {
+@@ -441,11 +455,14 @@
+     if (!open_iso(fd, source)) source = std::make_unique<Source>(fd);
+     const Wim wim(std::move(source));
+     if (what == "list") {
+-        for (auto& e : wim.editions())
+-            std::printf("%d\t%s\t%s\t%s\t%d\t%d\t%s\n", e.index, e.id.c_str(), e.name.c_str(), e.language.c_str(),
+-                        e.architecture, e.build, e.kind.c_str());
++        for (const auto& e : wim.editions()) print_edition(stdout, e);
+     } else if (what == "install") {
+-        install(wim, argv[3], argv[4], argc > 5 && std::strcmp(argv[5], "--edge") == 0);
++        bool edge = false, record = false;
++        for (int i = 5; i < argc; ++i) {
++            edge |= std::strcmp(argv[i], "--edge") == 0;
++            record |= std::strcmp(argv[i], "--record-edition") == 0;
++        }
++        install(wim, argv[3], argv[4], edge, record);
+         std::printf("ok\n");
+     } else if (what == "add") {
+         add(wim, argv[3], argv[4], argv[5], argc > 6 ? argv[6] : "");

@@ -88,6 +88,7 @@ size_t next_buffer_version = 0;
 uint64_t seen = UINT64_MAX;
 OHNativeWindow* window = nullptr;
 bool visible = false;
+bool shell_ready = false;
 PreparedFrame prepared;
 Size requested{1280, 800};
 Size sent, frame, displayed, buffer_size;
@@ -145,6 +146,7 @@ void close_socket()
     sent = {};
     lines.clear();
     ime_focus.clear();
+    shell_ready = false;
     clipboard_expected.clear();
     clipboard_reply.clear();
     windows_clipboard_revision = 0;
@@ -261,6 +263,7 @@ bool receive()
             const auto line = lines.substr(0, newline);
             lines.erase(0, newline + 1);
             if (line.starts_with("f ") && !map_frame(line)) return false;
+            if (line == "h 1") shell_ready = true;
             if (line.starts_with("I ")) ime_focus = line.substr(2);
             if (line.starts_with("C ")) {
                 const auto end = line.data() + line.size();
@@ -590,6 +593,11 @@ int poll_session()
     if (!send_size()) return header ? 2 : 1;
     if (!socket_watch && !read_session()) return 1;
     return displayed.width ? 2 : 1;
+}
+
+bool desktop_ready()
+{
+    return shell_ready && displayed.width != 0;
 }
 
 bool present_frame()
