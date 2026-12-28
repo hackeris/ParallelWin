@@ -82,6 +82,8 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 
 排查桌面响应时，在同一私有目录写入内容为 `1` 的 `trace.latency`，重新打开 Windows。`session.log` 会带单调时钟时间戳，并记录超过 150 ms 的 NT 调用和按 5 秒汇总的调用频次。正常复测前将该文件改为 `0`。在同一镜像比较回收站时，分别记录新会话第一次双击和 Explorer 已运行时再次双击到窗口第一次显示的时间。SLG-W10 的简体中文 25H2 实测定位到 Explorer 的窗口创建和同步消息处理。在分别开启和关闭 DLL 映像缓存的对照中，窗口都在约 6 秒出现。
 
+签名 Release 1000128 在同一台平板上复测时，先确认新会话中尚未启动 `explorer.exe`，选中回收站后按 Enter。以平板截图为观察点，约 6 秒后首次出现资源管理器窗口。该次测量覆盖从启动 Explorer 到窗口首次上屏，与下文测量的窗口内「此电脑」导航对应两个操作。
+
 在主界面的「更多设置」中可查看诊断日志。Windows 会话停止时，「检测图形」通过 HarmonyOS Create IPC 原生子进程查询 Vulkan 驱动和外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用 Hondows 自己的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
