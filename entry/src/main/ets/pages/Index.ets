@@ -875,14 +875,18 @@ struct Index {
     if (answer.index === 2) this.openImageDownload();
   }
 
+  private graphicsActionLabel(): string {
+    return this.hardwareGraphics ? '关闭图形加速' : '开启图形加速';
+  }
+
   private async changeRendering(): Promise<void> {
     if (!this.workspaceAvailable()) return;
     const graphics = this.hardwareGraphics;
+    const label = this.graphicsActionLabel();
     const answer = await this.getUIContext().getPromptAction().showDialog({
-      title: '显示兼容性',
-      message: graphics ? '遇到黑屏或画面异常时，可以关闭图形加速。下次打开 Windows 时生效。' :
-        '当前使用兼容渲染。如果需要运行依赖图形加速的应用，可以在下次打开 Windows 时启用加速。',
-      buttons: [{ text: '取消', color: '#455E74' }, { text: graphics ? '使用兼容渲染' : '开启图形加速', color: '#0E5B49' }]
+      title: label + '？',
+      message: graphics ? '下次打开 Windows 时将使用兼容渲染。' : '下次打开 Windows 时生效。',
+      buttons: [{ text: '取消', color: '#455E74' }, { text: label, color: '#0E5B49' }]
     });
     if (answer.index === 1) await this.setHardwareGraphics(!graphics);
   }
@@ -944,7 +948,7 @@ struct Index {
   private WorkspaceMenu() {
     Menu() {
       MenuItem({ content: '更换 Windows 镜像' }).onClick(() => void this.replaceWindows());
-      MenuItem({ content: '显示兼容性' }).onClick(() => void this.changeRendering());
+      MenuItem({ content: this.graphicsActionLabel() }).onClick(() => void this.changeRendering());
       if (this.x86RepairAvailable) {
         MenuItem({ content: '修复 32 位应用兼容性' }).onClick(() => void this.selectImage(true));
       }
