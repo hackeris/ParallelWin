@@ -123,7 +123,7 @@ void fixed_function_vector(Op op, GLenum target, GLenum name, const GLfloat* val
     gl_call(op, {target, name, words[0], words[1], words[2], words[3]});
 }
 
-HGLRC create_context(HDC dc, HGLRC share, uint32_t major, uint32_t minor, bool core)
+HGLRC create_context(HDC dc, HGLRC share, uint32_t major, uint32_t minor, bool core, uint32_t flags = 0)
 {
     RECT bounds{};
     if (!area(dc, bounds)) {
@@ -136,19 +136,22 @@ HGLRC create_context(HDC dc, HGLRC share, uint32_t major, uint32_t minor, bool c
         SetLastError(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    auto packet = make_call(Op::Create, parent, {major, minor, core});
+    auto packet = make_call(Op::Create, parent, {major, minor, core, flags});
     if (!send(packet) || !packet.reply.value) {
         SetLastError(ERROR_NOT_SUPPORTED);
         return nullptr;
     }
-    contexts[packet.reply.value].core = core;
+    contexts[packet.reply.value].core = core || (flags & kContextForwardCompatible);
     return handle_of(packet.reply.value);
 }
 
 HGLRC WINAPI create_context_attributes(HDC dc, HGLRC share, const int* attrs)
 {
+    static_assert(kContextDebug == WGL_CONTEXT_DEBUG_BIT_ARB);
+    static_assert(kContextForwardCompatible == WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB);
     uint32_t major = 1, minor = 0;
-    bool core = false;
+    uint32_t flags = 0;
+    int profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB;
     for (unsigned i = 0; attrs && attrs[i]; i += 2) {
         if (i == 32) {
             SetLastError(ERROR_INVALID_PARAMETER);
@@ -158,14 +161,9 @@ HGLRC WINAPI create_context_attributes(HDC dc, HGLRC share, const int* attrs)
         switch (attrs[i]) {
         case WGL_CONTEXT_MAJOR_VERSION_ARB: major = value; break;
         case WGL_CONTEXT_MINOR_VERSION_ARB: minor = value; break;
-        case WGL_CONTEXT_PROFILE_MASK_ARB:
-            if (value == WGL_CONTEXT_CORE_PROFILE_BIT_ARB || value == WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB) {
-                core = value == WGL_CONTEXT_CORE_PROFILE_BIT_ARB;
-                break;
-            }
-            SetLastError(ERROR_INVALID_PROFILE_ARB);
-            return nullptr;
-        case WGL_CONTEXT_FLAGS_ARB:
+        case WGL_CONTEXT_PROFILE_MASK_ARB: profile = value; break;
+        case WGL_CONTEXT_FLAGS_ARB: flags = static_cast<uint32_t>(value); break;
+        case WGL_CONTEXT_LAYER_PLANE_ARB:
             if (value == 0) break;
             [[fallthrough]];
         default:
@@ -173,11 +171,20 @@ HGLRC WINAPI create_context_attributes(HDC dc, HGLRC share, const int* attrs)
             return nullptr;
         }
     }
-    if (!major || major > 4 || minor > 9) {
+    if (flags & ~(kContextDebug | kContextForwardCompatible)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (!major || major > 4 || minor > 9 || ((flags & kContextForwardCompatible) && major < 3)) {
         SetLastError(ERROR_INVALID_VERSION_ARB);
         return nullptr;
     }
-    return create_context(dc, share, major, minor, core);
+    const bool has_profile = major > 3 || (major == 3 && minor >= 2);
+    if (has_profile && profile != WGL_CONTEXT_CORE_PROFILE_BIT_ARB && profile != WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB) {
+        SetLastError(ERROR_INVALID_PROFILE_ARB);
+        return nullptr;
+    }
+    return create_context(dc, share, major, minor, has_profile && profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB, flags);
 }
 
 const char* WINAPI extension_string(HDC)

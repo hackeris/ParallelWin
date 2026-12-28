@@ -240,7 +240,7 @@ public:
         const auto& a = request.args;
         if (request.input_size > kTransferBytes || request.output_capacity > kTransferBytes) return {};
         if (request.op >= Op::Begin && request.op <= Op::DeleteLists && !fixed_function_) return {};
-        if (request.op == Op::Create) return create(a[0], a[1], a[2] != 0, request.context);
+        if (request.op == Op::Create) return create(a[0], a[1], a[2] != 0, a[3], request.context);
 
         auto found = contexts_.find(request.context);
         if (found == contexts_.end()) return {};
@@ -912,26 +912,40 @@ private:
         return {1, 0, 0};
     }
 
-    Reply create(uint32_t major, uint32_t minor, bool core, uint32_t share_id)
+    Reply create(uint32_t major, uint32_t minor, bool core, uint32_t flags, uint32_t share_id)
     {
+        static_assert(kContextDebug == EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR);
+        static_assert(kContextForwardCompatible == EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR);
         const auto other = contexts_.find(share_id);
         if (share_id && other == contexts_.end()) return {};
         const EGLContext share = share_id ? other->second.egl : EGL_NO_CONTEXT;
-        if (!next_id_ || major > 4 || minor > 9 || (core && (major < 3 || (major == 3 && minor < 2)))) return {};
-        const EGLint defaults[] = {EGL_NONE};
-        const EGLint version[] = {EGL_CONTEXT_MAJOR_VERSION, static_cast<EGLint>(major),
-                                 EGL_CONTEXT_MINOR_VERSION, static_cast<EGLint>(minor), EGL_NONE};
-        const EGLint profile[] = {EGL_CONTEXT_MAJOR_VERSION, static_cast<EGLint>(major),
-                                 EGL_CONTEXT_MINOR_VERSION, static_cast<EGLint>(minor), EGL_CONTEXT_OPENGL_PROFILE_MASK,
-                                 core ? EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT : EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT,
-                                 EGL_NONE};
         const bool has_profile = major > 3 || (major == 3 && minor >= 2);
-        const EGLContext context = egl_.create_context(display_, config_, share,
-                                                        major == 0 ? defaults : (has_profile ? profile : version));
+        if (!next_id_ || major > 4 || minor > 9 || (core && !has_profile) ||
+            (flags & ~(kContextDebug | kContextForwardCompatible)) ||
+            ((flags & kContextForwardCompatible) && major < 3)) return {};
+
+        EGLint attributes[9];
+        auto* next = attributes;
+        if (major) {
+            *next++ = EGL_CONTEXT_MAJOR_VERSION;
+            *next++ = static_cast<EGLint>(major);
+            *next++ = EGL_CONTEXT_MINOR_VERSION;
+            *next++ = static_cast<EGLint>(minor);
+        }
+        if (has_profile) {
+            *next++ = EGL_CONTEXT_OPENGL_PROFILE_MASK;
+            *next++ = core ? EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT : EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT;
+        }
+        if (flags) {
+            *next++ = EGL_CONTEXT_FLAGS_KHR;
+            *next++ = static_cast<EGLint>(flags);
+        }
+        *next = EGL_NONE;
+        const EGLContext context = egl_.create_context(display_, config_, share, attributes);
         if (context == EGL_NO_CONTEXT) return {};
         const auto id = next_id_++;
         Context entry{context};
-        entry.core = core;
+        entry.core = core || (flags & kContextForwardCompatible);
         if (share_id) {
             auto& group = other->second.share_group;
             if (!group) group = share_id;

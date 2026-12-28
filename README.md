@@ -329,7 +329,11 @@ cp out/guest/wgl/opengl32.dll out/gears/aarch64/
 cp out/guest/wgl64/opengl32.dll out/gears/x86_64/
 ```
 
-在 Linux 上复测该示例时，将 `IMGUI_SOURCE` 设为要使用的 Dear ImGui 源码目录。已有对应提交的检出时可跳过 `git clone`。以下命令为 Zig 提供 Windows 示例所用的大小写兼容头，生成两个架构的程序，并将各自的桥接 DLL 放在同一目录。
+用 `opengl-context-flags` 验证 OpenGL 3.2 Core 上下文的前向兼容和调试标志。探针检查单独请求两个标志、同时请求两个标志，以及非法版本、标志和配置的错误返回，并进行硬件绘制和上屏。签名 Release 1000115 在 SLG-W10 的 ARM64 和 x64 进程中均读到与请求一致的 `GL_CONTEXT_FLAGS`。桥接层将这些请求交给宿主 EGL。 [Khronos WGL 上下文规范](https://registry.khronos.org/OpenGL/extensions/ARB/WGL_ARB_create_context.txt) · [Khronos EGL 上下文规范](https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_create_context.txt)
+
+GLFW 3.4 原版 Heightmap 在签名 Release 1000114 的 ARM64 和 x64 进程中均因 WGL 上下文创建失败而退出。在同一台 SLG-W10 上，Release 1000115 的两个架构均经 Zink 在窗口中呈现地形。x64 固定管线和 SDL 3 Direct3D 11 探针也通过了回归。复测 Heightmap 时，将上方 GLFW 构建命令中的 `examples/gears.c` 和输出名 `gears.exe` 分别改为 `examples/heightmap.c` 和 `heightmap.exe`。 [GLFW Heightmap 示例](https://github.com/glfw/glfw/blob/7b6aead9fb88b3623e3b3725ebb42670cbe4c579/examples/heightmap.c)
+
+在 Linux 上复测 Dear ImGui 的 Win32 OpenGL3 示例时，将 `IMGUI_SOURCE` 设为要使用的 Dear ImGui 源码目录。已有对应提交的检出时可跳过 `git clone`。以下命令为 Zig 提供 Windows 示例所用的大小写兼容头，生成两个架构的程序，并将各自的桥接 DLL 放在同一目录。
 
 ```bash
 git clone --depth 1 --branch v1.91.9b https://github.com/ocornut/imgui.git "${IMGUI_SOURCE:?}"

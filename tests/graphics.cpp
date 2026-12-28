@@ -767,7 +767,54 @@ bool draw_fixed_function_texture(HDC dc, const RECT& bounds)
         element_buffer && preserved && mixed && buffered_vertices && empty_draw && invalid_count && presented;
 }
 
-enum class GlProbe { Legacy, Modern, Hardware, Textured, Present, Framebuffer, FixedFunction };
+bool context_flags_match(GLint expected)
+{
+    GLint flags = 0, profile = 0;
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile);
+    const auto error = glGetError();
+    std::printf("OpenGL context flags %#x, profile %#x, error %#x\n", flags, profile, error);
+    return (flags & (GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT | GL_CONTEXT_FLAG_DEBUG_BIT)) == expected &&
+        profile == GL_CONTEXT_CORE_PROFILE_BIT && error == GL_NO_ERROR;
+}
+
+bool check_context_requests(PFNWGLCREATECONTEXTATTRIBSARBPROC create, HDC dc, HGLRC original)
+{
+    const auto rejects = [&](const int* attrs, DWORD expected) {
+        const auto context = create(dc, nullptr, attrs);
+        const auto error = GetLastError();
+        if (context) wglDeleteContext(context);
+        if (!context && error == expected) return true;
+        std::printf("Rejected context expected error %#lx, got %#lx\n", expected, error);
+        return false;
+    };
+    const int old_forward[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 2, WGL_CONTEXT_MINOR_VERSION_ARB, 1,
+                               WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB, 0};
+    const int unknown_flag[] = {WGL_CONTEXT_FLAGS_ARB, 0x4000, 0};
+    const int invalid_profile[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 2,
+                                   WGL_CONTEXT_PROFILE_MASK_ARB, 0, 0};
+    if (!rejects(old_forward, ERROR_INVALID_VERSION_ARB) || !rejects(unknown_flag, ERROR_INVALID_PARAMETER) ||
+        !rejects(invalid_profile, ERROR_INVALID_PROFILE_ARB)) return false;
+
+    for (const int flag : {WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB, WGL_CONTEXT_DEBUG_BIT_ARB}) {
+        // The profile defaults to core for OpenGL 3.2 and later.
+        const int attrs[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 2,
+                             WGL_CONTEXT_LAYER_PLANE_ARB, 0, WGL_CONTEXT_FLAGS_ARB, flag, 0};
+        const auto context = create(dc, nullptr, attrs);
+        if (!context) {
+            std::printf("OpenGL context request bits %#x failed: %#lx\n", flag, GetLastError());
+            return false;
+        }
+        const auto expected = flag == WGL_CONTEXT_DEBUG_BIT_ARB ? GL_CONTEXT_FLAG_DEBUG_BIT : GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
+        const bool matched = wglMakeCurrent(dc, context) && context_flags_match(expected);
+        const bool restored = wglMakeCurrent(dc, original);
+        wglDeleteContext(context);
+        if (!matched || !restored) return false;
+    }
+    return true;
+}
+
+enum class GlProbe { Legacy, Modern, Hardware, Textured, Present, Framebuffer, FixedFunction, ContextFlags };
 
 int opengl(GlProbe kind)
 {
@@ -810,8 +857,11 @@ int opengl(GlProbe kind)
     }
     if (modern) {
         const auto create_context = gl_entry<PFNWGLCREATECONTEXTATTRIBSARBPROC>("wglCreateContextAttribsARB");
+        const bool check_flags = kind == GlProbe::ContextFlags;
+        if (check_flags && (!create_context || !check_context_requests(create_context, dc, gl))) return 19;
+        const int flags = check_flags ? WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB | WGL_CONTEXT_DEBUG_BIT_ARB : 0;
         const int attributes[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, hardware ? 2 : 3,
-                                  WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0};
+                                  WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, WGL_CONTEXT_FLAGS_ARB, flags, 0};
         const HGLRC core = create_context ? create_context(dc, nullptr, attributes) : nullptr;
         if (!core || !wglMakeCurrent(dc, core)) {
             std::printf("OpenGL 3.%d core context is unavailable\n", hardware ? 2 : 3);
@@ -819,6 +869,7 @@ int opengl(GlProbe kind)
         }
         wglDeleteContext(gl);
         gl = core;
+        if (check_flags && !context_flags_match(GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT | GL_CONTEXT_FLAG_DEBUG_BIT)) return 19;
         if (kind != GlProbe::Framebuffer && !draw_core_triangle(hardware, bounds.right, bounds.bottom, textured)) {
             std::puts("OpenGL core shader draw failed");
             return 16;
@@ -899,5 +950,6 @@ int main(int argc, char** argv)
     if (std::strcmp(argv[1], "opengl-present") == 0) return opengl(GlProbe::Present);
     if (std::strcmp(argv[1], "opengl-framebuffer") == 0) return opengl(GlProbe::Framebuffer);
     if (std::strcmp(argv[1], "opengl-fixed-function") == 0) return opengl(GlProbe::FixedFunction);
+    if (std::strcmp(argv[1], "opengl-context-flags") == 0) return opengl(GlProbe::ContextFlags);
     return 20;
 }
