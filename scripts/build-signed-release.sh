@@ -29,14 +29,10 @@ stage=$(mktemp -d "$project/.temp/signed-release.XXXXXXXX")
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$stage"' EXIT
 cp -R AppScope hvigor "$stage/"
 cp build-profile.json5 hvigorfile.ts oh-package.json5 "$stage/"
-mkdir -p "$stage/entry/libs/arm64-v8a"
+mkdir -p "$stage/entry"
 cp -R entry/src "$stage/entry/"
 cp entry/{build-profile.json5,hvigorfile.ts,oh-package.json5,oh-package-lock.json5} "$stage/entry/"
-mkdir -p "$stage/entry/src/main/resources/rawfile"
-cp out/native/{libhondows,libhondows_child,libhondows_renderer}.so "$stage/entry/libs/arm64-v8a/"
-cp out/guest/{pntshell.exe,pntd3d.dll,pntd3d64.dll} "$stage/entry/src/main/resources/rawfile/"
-cp out/guest/wgl/opengl32.dll "$stage/entry/src/main/resources/rawfile/opengl-arm64.dll"
-cp out/guest/wgl64/opengl32.dll "$stage/entry/src/main/resources/rawfile/opengl-x64.dll"
+scripts/stage-runtime.sh "$stage/entry"
 if [[ -n ${ZINK_LIBS:-} ]]; then
     cp "$ZINK_LIBS"/{libEGL_hondows.so,libgallium-25.0.1.so,libc++_shared.so} "$stage/entry/libs/arm64-v8a/"
     cp -R "$ZINK_LIBS/licenses" "$stage/entry/src/main/resources/rawfile/zink-licenses"

@@ -4,6 +4,19 @@
 
 当前交付包括 ARM64 的 `pocketnt`、`pntsetup` 和 HarmonyOS HAP。在 SLG-W10 平板（API 26，4 KiB 页）上，签名 Release HAP 已从系统文件选择器导入 Windows 11 26H2 build 26300.10251 的精简 WIM 和英文 ARM64 安装 ESD，验证了换镜像失败后的原环境，以及 PocketNT 桌面、任务栏、原版 `winver.exe` 和字符映射表 `charmap.exe`。
 
+## 代码结构
+
+| 目录 | 职责 |
+| --- | --- |
+| `AppScope/`、`entry/` | HarmonyOS 应用配置、ArkTS 界面、资源和原生接口类型 |
+| `entry/src/main/ets/pages/`、`desktop/`、`windows/` | 页面组合和界面状态，桌面输入、剪贴板和输入法，Windows 文件共享和客体组件准备 |
+| `native/host/`、`session/`、`graphics/`、`cli/` | 原生接口和上屏，Windows 子进程与镜像根目录，宿主图形与 IPC，独立命令行入口 |
+| `graphics/` | Windows 侧的 OpenGL 桥接 DLL 源码和 Mesa 移植补丁 |
+| `pocketnt.lock`、`patches/` | 固定的 PocketNT 提交和按顺序应用的移植补丁 |
+| `scripts/`、`tests/` | 构建、打包和验收工具，以及 Windows 和宿主回归探针 |
+
+修改 PocketNT 时，在 `patches/` 维护差异。构建根据 `pocketnt.lock` 重新生成 `out/pocketnt-source`，原生库与命令行工具共用这份源码。签名和未签名 HAP 通过 `scripts/stage-runtime.sh` 复制相同的原生组件和 Windows DLL。
+
 ## 构建
 
 需要 Linux 构建机、Git、Bash、patch、Python 3、CMake、Ninja、DevEco 命令行工具与 HarmonyOS Native SDK。完整 HAP 还需要 Zig 0.17.0 来编译 PocketNT 的 ARM64 Windows 桌面组件。已使用 DevEco 命令行工具 26.0.0.851 和 Hvigor 6.26.8 构建。
@@ -33,7 +46,7 @@ SDK 和工具路径由开发者提供。若 `hvigorw` 已在 `PATH` 中，构建
 
 各源码参数均可单独设置。未指定某个仓库时，脚本按固定提交下载该依赖，并在项目内的 `.temp/ref` 缓存 Git 对象。构建会导出指定提交到 `out/`，然后在导出的源码中应用移植补丁。开发者提供的仓库只用于读取固定提交。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的 `pntshell.exe`、两种架构的 Direct3D 驱动和 OpenGL 桥接 DLL。Hvigor 的打包时间会改变 HAP 文件的字节内容。
 
-`native/` 维护 Hondows 的 C++ 源码和 CMake 配置。`entry/` 维护 ArkTS 界面和原生接口的类型声明。`scripts/build.sh` 先编译原生库和 Windows 组件，再调用 Hvigor 组装 HAP。
+`scripts/build.sh` 先编译原生库和 Windows 组件，再调用 Hvigor 组装 HAP。
 
 PocketNT 原生组件固定使用 CMake Release，鸿蒙 SDK 生成的编译参数包含 `-O2 -DNDEBUG`。Windows 侧的桌面组件、Direct3D 和 OpenGL DLL 由 Zig 使用 `-O2 -s` 构建。HAP 编译模式和签名类型均独立于这两组优化参数。
 

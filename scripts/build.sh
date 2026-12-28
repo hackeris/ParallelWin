@@ -9,11 +9,8 @@ case "$mode" in
 esac
 scripts/build-native.sh
 scripts/build-shell.sh
-mkdir -p entry/libs/arm64-v8a entry/src/main/resources/rawfile out/hap
-cp out/guest/{pntshell.exe,pntd3d.dll,pntd3d64.dll} entry/src/main/resources/rawfile/
-cp out/guest/wgl/opengl32.dll entry/src/main/resources/rawfile/opengl-arm64.dll
-cp out/guest/wgl64/opengl32.dll entry/src/main/resources/rawfile/opengl-x64.dll
-cp out/native/{libhondows,libhondows_child,libhondows_renderer}.so entry/libs/arm64-v8a/
+scripts/stage-runtime.sh entry
+mkdir -p out/hap
 ohpm install --all
 hvigorw assembleHap --mode module -p product=default -p buildMode="$mode" --no-daemon
 hap="out/hap/Hondows-$mode-unsigned.hap"

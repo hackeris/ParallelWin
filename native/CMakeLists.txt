@@ -24,22 +24,32 @@ add_library(nt_setup OBJECT ${setup_sources})
 set_target_properties(nt_setup PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
 
-add_executable(pocketnt kernel_cli.cpp $<TARGET_OBJECTS:nt_kernel>)
+add_executable(pocketnt cli/kernel_cli.cpp $<TARGET_OBJECTS:nt_kernel>)
 target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base=0x20000000)
-add_executable(pntsetup setup_cli.cpp $<TARGET_OBJECTS:nt_setup>)
+add_executable(pntsetup cli/setup_cli.cpp $<TARGET_OBJECTS:nt_setup>)
 target_link_options(pntsetup PRIVATE -static)
 
-add_library(hondows_child SHARED child_entry.cpp graphics_probe.cpp opengl_probe.cpp opengl_renderer.cpp
-    windows_root.cpp $<TARGET_OBJECTS:nt_kernel> $<TARGET_OBJECTS:nt_setup>)
+add_library(hondows_child SHARED
+    session/child_entry.cpp
+    session/windows_root.cpp
+    graphics/graphics_probe.cpp
+    graphics/opengl_probe.cpp
+    graphics/opengl_renderer.cpp
+    $<TARGET_OBJECTS:nt_kernel>
+    $<TARGET_OBJECTS:nt_setup>)
 target_include_directories(hondows_child PRIVATE "${POCKETNT_SOURCE}/kernel/src" "${POCKETNT_SOURCE}/driver/common")
 target_link_options(hondows_child PRIVATE -Wl,--exclude-libs,ALL)
 target_link_libraries(hondows_child PRIVATE ipc_capi)
-add_library(hondows SHARED application.cpp display.cpp graphics_launcher.cpp windows_root.cpp)
-target_include_directories(hondows PRIVATE "${POCKETNT_SOURCE}/driver/common")
+add_library(hondows SHARED
+    host/application.cpp
+    host/display.cpp
+    session/windows_root.cpp
+    graphics/graphics_launcher.cpp)
+target_include_directories(hondows PRIVATE session graphics "${POCKETNT_SOURCE}/driver/common")
 target_link_libraries(hondows PRIVATE child_process ipc_capi libace_napi.z.so native_window native_buffer)
 
 add_library(hondows_renderer SHARED
-    renderer_probe.cpp
+    graphics/renderer_probe.cpp
     ${POCKETNT_SOURCE}/driver/gpu/bptc.cpp
     ${POCKETNT_SOURCE}/driver/gpu/dxbc.cpp
     ${POCKETNT_SOURCE}/driver/gpu/server.cpp)

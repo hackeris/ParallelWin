@@ -3,17 +3,15 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { pasteboard, systemDateTime } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import nt from 'libhondows.so';
-import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync, saveClipboardSync } from './DesktopClipboard';
-import { DesktopIme } from './DesktopIme';
-import { mouseButton, windowsKey, windowsPasteShortcut } from './DesktopInput';
+import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync, saveClipboardSync } from '../desktop/DesktopClipboard';
+import { DesktopIme } from '../desktop/DesktopIme';
+import { DesktopInput } from '../desktop/DesktopInput';
+import { graphicsEnabled, hasBundledOpenGL, installGraphicsDrivers, installGuestComponent,
+  saveGraphicsSetting } from '../windows/GuestComponents';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplicationFiles, importFile, setSharedFolder,
-  sharedName, sharedUri, supportsSharedFolder } from './DesktopFiles';
+  sharedName, sharedUri, supportsSharedFolder } from '../windows/WindowsFiles';
 
 const DESKTOP_FOCUS: string = 'windows-desktop';
-const GRAPHICS_SETTINGS: string = '/gpu.experimental';
-const TOUCH_LONG_PRESS_NS: number = 520_000_000;
-const TOUCH_DRAG_VP: number = 6;
-const TOUCH_SCROLL_STEP_VP: number = 30;
 const TOOL_SIZE: number = 36;
 const TOOL_MARGIN: number = 8;
 const TOOL_BACKGROUND: string = '#CC20242B';
@@ -23,13 +21,6 @@ const TOOL_SELECTED: string = '#A9CAFF';
 
 enum DesktopPanel {
   Closed, Menu, Keyboard, Programs, Files
-}
-
-interface TouchScroll {
-  peer: number;
-  x: number;
-  y: number;
-  ended: boolean;
 }
 
 class DesktopSurface extends XComponentController {
@@ -90,21 +81,12 @@ struct Index {
   private nextInstallUpdate: number = 0;
   private lastLog: string = '';
   private timer: number = -1;
-  private buttons: number = 0;
-  private cursorX: number = 0;
-  private cursorY: number = 0;
-  private finger: number = -1;
-  private touchOriginX: number = 0;
-  private touchOriginY: number = 0;
-  private touchDownTime: number = 0;
-  private touchLeftHeld: boolean = false;
-  private touchScroll: TouchScroll | undefined = undefined;
-  private heldKeys: Set<number> = new Set<number>();
-  private clipboardShortcutHeld: boolean = false;
   private windowChange: Promise<void> = Promise.resolve();
   private autoDesktop: boolean = false;
-  private scrollX: number = 0;
-  private scrollY: number = 0;
+  private desktopInput: DesktopInput = new DesktopInput(() => {
+    this.desktopPanel = DesktopPanel.Closed;
+    this.focusDesktop();
+  }, () => void this.pasteAfterAuthorization());
   private controller: DesktopSurface = new DesktopSurface();
   private ime: DesktopIme = new DesktopIme();
   private desktopFocused: boolean = false;
@@ -126,9 +108,8 @@ struct Index {
       this.importRoot = nt.root(this.home);
       this.ready = this.hasWindows();
       this.refreshOldSystems();
-      this.hardwareGraphics = this.graphicsEnabled();
-      this.zinkAvailable = this.context().resourceManager.getRawFileContent('zink-licenses/Mesa.rst')
-        .then(() => true).catch(() => false);
+      this.hardwareGraphics = graphicsEnabled(this.home);
+      this.zinkAvailable = hasBundledOpenGL(this.context());
       void this.zinkAvailable.then((available: boolean) => this.openGLAvailable = available);
       this.exchange = this.home + '/exchange';
       if (!this.exists(this.exchange)) {
@@ -156,7 +137,7 @@ struct Index {
     clearTimeout(this.resizeTimer);
     this.ime.sync('', this.getUIContext());
     this.clipboard.setActive(false);
-    this.releaseInput();
+    this.desktopInput.release();
     nt.stop();
   }
 
@@ -165,7 +146,7 @@ struct Index {
     this.clipboardRequestEpoch++;
     this.clipboard.setActive(false);
     this.ime.sync('', this.getUIContext());
-    this.releaseInput();
+    this.desktopInput.release();
   }
 
   onPageShow(): void {
@@ -234,7 +215,7 @@ struct Index {
     } else if (state === 0 && previous !== 0) {
       this.clipboardRequestEpoch++;
       this.clipboard.resetSession();
-      this.releaseInput();
+      this.desktopInput.release();
       if (this.fullscreen) {
         this.arrangeWindow(false);
       }
@@ -306,33 +287,6 @@ struct Index {
     }
   }
 
-  private graphicsEnabled(): boolean {
-    try {
-      const setting = fs.readTextSync(this.home + GRAPHICS_SETTINGS, { length: 1 });
-      return setting === '1' || setting === '2';
-    } catch (error) {
-      return false;
-    }
-  }
-
-  private async replaceFile(path: string, content: ArrayBuffer | string): Promise<void> {
-    const temporary = path + '.new';
-    try {
-      const file = await fs.open(temporary, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      try {
-        const length = typeof content === 'string' ? content.length : content.byteLength;
-        if (await fs.write(file.fd, content) !== length) {
-          throw new Error('Incomplete file write');
-        }
-      } finally {
-        await fs.close(file);
-      }
-      await fs.rename(temporary, path);
-    } finally {
-      await fs.unlink(temporary).catch(() => {});
-    }
-  }
-
   private async setHardwareGraphics(enabled: boolean): Promise<void> {
     if (this.busy || this.mode !== 0 || this.hardwareGraphics === enabled) {
       return;
@@ -341,7 +295,7 @@ struct Index {
     const previous = this.hardwareGraphics;
     this.hardwareGraphics = enabled;
     try {
-      await this.replaceFile(this.home + GRAPHICS_SETTINGS, enabled ? '1\n' : '0\n');
+      await saveGraphicsSetting(this.home, enabled);
       this.status = '';
     } catch (error) {
       this.hardwareGraphics = previous;
@@ -351,48 +305,17 @@ struct Index {
     }
   }
 
-  private async guestComponentMatches(path: string, bytes: Uint8Array): Promise<boolean> {
-    try {
-      const file = await fs.open(path, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
-      try {
-        const info = await fs.stat(file.fd);
-        if (!info.isFile() || info.size !== bytes.byteLength) return false;
-        const current = new Uint8Array(bytes.byteLength);
-        if (await fs.read(file.fd, current.buffer) !== current.byteLength) return false;
-        for (let i = 0; i < current.byteLength; i++) {
-          if (current[i] !== bytes[i]) return false;
-        }
-        return true;
-      } finally {
-        await fs.close(file);
-      }
-    } catch (error) {
-      return false;
-    }
-  }
-
-  private async installGuestComponent(directory: string, filename: string): Promise<void> {
-    const bytes = await this.context().resourceManager.getRawFileContent(filename);
-    const path = directory + '/' + filename;
-    if (await this.guestComponentMatches(path, bytes)) return;
-    await this.replaceFile(path, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-  }
-
   private async start(): Promise<void> {
     this.busy = true;
     try {
+      const context = this.context();
       const system32 = nt.root(this.home) + '/Windows/System32';
-      await this.installGuestComponent(system32, 'pntshell.exe');
-      const hardware = this.graphicsEnabled();
+      await installGuestComponent(context, system32, 'pntshell.exe');
+      const hardware = graphicsEnabled(this.home);
       const openGL = hardware && await this.zinkAvailable;
       if (hardware) {
         try {
-          await this.installGuestComponent(system32, 'pntd3d.dll');
-          await this.installGuestComponent(system32, 'pntd3d64.dll');
-          if (openGL) {
-            await this.installGuestComponent(this.home, 'opengl-arm64.dll');
-            await this.installGuestComponent(this.home, 'opengl-x64.dll');
-          }
+          await installGraphicsDrivers(context, system32, this.home, openGL);
         } catch (error) {
           this.status = '无法准备图形驱动，可在图形设置中关闭硬件加速后重试';
           return;
@@ -449,7 +372,7 @@ struct Index {
   }
 
   private arrangeWindow(fullscreen: boolean): void {
-    this.releaseInput();
+    this.desktopInput.release();
     this.fullscreen = fullscreen;
     this.showFiles = false;
     this.desktopPanel = DesktopPanel.Closed;
@@ -496,7 +419,7 @@ struct Index {
       this.focusDesktop();
       return;
     }
-    this.releaseInput();
+    this.desktopInput.release();
     if (panel === DesktopPanel.Files || panel === DesktopPanel.Programs) this.status = '';
     if (panel === DesktopPanel.Files) {
       void this.refreshFiles();
@@ -590,6 +513,7 @@ struct Index {
     }
     this.drawWidth = width;
     this.drawHeight = height;
+    this.desktopInput.resize(width, height);
     clearTimeout(this.resizeTimer);
     const ui = this.getUIContext();
     this.resizeTimer = setTimeout(() => {
@@ -597,218 +521,11 @@ struct Index {
     }, 120);
   }
 
-  private releaseInput(): void {
-    for (const key of this.heldKeys) {
-      nt.key(key, false);
-    }
-    this.heldKeys.clear();
-    this.clipboardShortcutHeld = false;
-    if (this.buttons) {
-      nt.pointer(this.cursorX, this.cursorY, 0);
-    }
-    this.buttons = 0;
-    this.finger = -1;
-    this.touchLeftHeld = false;
-    this.touchScroll = undefined;
-    this.scrollX = 0;
-    this.scrollY = 0;
-  }
-
-  private sendPointer(x: number, y: number): void {
-    this.cursorX = Math.round(10000 * x / this.drawWidth);
-    this.cursorY = Math.round(10000 * y / this.drawHeight);
-    nt.pointer(this.cursorX, this.cursorY, this.buttons);
-  }
-
-  private sendScroll(verticalDelta: number, horizontalDelta: number): void {
-    this.scrollY += verticalDelta;
-    this.scrollX += horizontalDelta;
-    const vertical = Math.trunc(this.scrollY);
-    const horizontal = Math.trunc(this.scrollX);
-    this.scrollY -= vertical;
-    this.scrollX -= horizontal;
-    if (vertical || horizontal) {
-      nt.wheel(120 * vertical, 120 * horizontal);
-    }
-  }
-
-  private beginTouchScroll(first: TouchObject, contacts: TouchObject[]): void {
-    const second = contacts.find((touch: TouchObject) => touch.id !== first.id);
-    if (second === undefined) {
-      return;
-    }
-    const x = (first.x + second.x) / 2;
-    const y = (first.y + second.y) / 2;
-    this.touchScroll = { peer: second.id, x: x, y: y, ended: false };
-    this.scrollX = 0;
-    this.scrollY = 0;
-    this.sendPointer(x, y);
-  }
-
-  private updateTouchScroll(event: TouchEvent, scroll: TouchScroll): void {
-    if (event.type === TouchType.Up) {
-      if (event.changedTouches.some((touch: TouchObject) => touch.id === this.finger || touch.id === scroll.peer)) {
-        scroll.ended = true;
-      }
-      if (!event.touches.some((touch: TouchObject) =>
-        !event.changedTouches.some((lifted: TouchObject) => lifted.id === touch.id))) {
-        this.finger = -1;
-        this.touchScroll = undefined;
-        this.scrollX = 0;
-        this.scrollY = 0;
-      }
-      return;
-    }
-    if (event.type !== TouchType.Move || scroll.ended) {
-      return;
-    }
-    const first = event.touches.find((touch: TouchObject) => touch.id === this.finger);
-    const second = event.touches.find((touch: TouchObject) => touch.id === scroll.peer);
-    if (first === undefined || second === undefined) {
-      scroll.ended = true;
-      return;
-    }
-    const x = (first.x + second.x) / 2;
-    const y = (first.y + second.y) / 2;
-    // Keep the pointer at the start so the gesture keeps scrolling the same window.
-    this.sendScroll((y - scroll.y) / TOUCH_SCROLL_STEP_VP, (scroll.x - x) / TOUCH_SCROLL_STEP_VP);
-    scroll.x = x;
-    scroll.y = y;
-  }
-
-  private handleTouch(event: TouchEvent): void {
-    if (this.mode !== 2 || event.source === SourceType.Mouse) {
-      return;
-    }
-    if (event.type === TouchType.Cancel) {
-      this.releaseInput();
-      return;
-    }
-    const scroll = this.touchScroll;
-    if (scroll !== undefined) {
-      if (event.type !== TouchType.Down ||
-        event.touches.some((touch: TouchObject) => touch.id === this.finger || touch.id === scroll.peer)) {
-        this.updateTouchScroll(event, scroll);
-        return;
-      }
-      this.releaseInput();
-    }
-    if (event.type === TouchType.Down) {
-      const point = event.changedTouches[0];
-      if (!point) {
-        return;
-      }
-      const first = event.touches.find((touch: TouchObject) => touch.id === this.finger);
-      if (first !== undefined) {
-        if (!this.touchLeftHeld && event.sourceTool !== SourceTool.Pen) {
-          this.beginTouchScroll(first, event.touches);
-        }
-        return;
-      }
-      if (this.finger !== -1) {
-        this.releaseInput();
-      }
-      if (this.buttons) {
-        return;
-      }
-      this.desktopPanel = DesktopPanel.Closed;
-      this.focusDesktop();
-      this.finger = point.id;
-      this.touchOriginX = point.x;
-      this.touchOriginY = point.y;
-      this.touchDownTime = event.timestamp;
-      if (event.sourceTool === SourceTool.Pen) {
-        this.touchLeftHeld = true;
-        this.buttons = 1;
-        this.sendPointer(point.x, point.y);
-      } else {
-        this.beginTouchScroll(point, event.touches);
-      }
-      return;
-    }
-    const point = event.changedTouches.find((touch: TouchObject) => touch.id === this.finger);
-    if (point === undefined) {
-      return;
-    }
-    const up = event.type === TouchType.Up;
-    const dx = point.x - this.touchOriginX;
-    const dy = point.y - this.touchOriginY;
-    if (!this.touchLeftHeld && dx * dx + dy * dy >= TOUCH_DRAG_VP * TOUCH_DRAG_VP) {
-      this.touchLeftHeld = true;
-      this.buttons = 1;
-      this.sendPointer(this.touchOriginX, this.touchOriginY);
-    }
-    if (this.touchLeftHeld) {
-      this.buttons = up ? 0 : 1;
-      this.sendPointer(point.x, point.y);
-    } else if (up) {
-      this.buttons = event.timestamp - this.touchDownTime >= TOUCH_LONG_PRESS_NS ? 2 : 1;
-      this.sendPointer(this.touchOriginX, this.touchOriginY);
-      this.buttons = 0;
-      this.sendPointer(this.touchOriginX, this.touchOriginY);
-    }
-    if (up) {
-      this.finger = -1;
-      this.touchLeftHeld = false;
-    }
-  }
-
-  private handleMouse(event: MouseEvent): void {
-    if (this.mode !== 2 || this.finger !== -1) {
-      return;
-    }
-    if (event.action === MouseAction.Press) {
-      this.desktopPanel = DesktopPanel.Closed;
-      this.focusDesktop();
-      this.buttons |= mouseButton(event.button);
-    } else if (event.action === MouseAction.Release) {
-      this.buttons &= ~mouseButton(event.button);
-    }
-    this.sendPointer(event.x, event.y);
-  }
-
-  private handleWheel(event: AxisEvent): void {
-    if (this.mode !== 2 || this.finger !== -1) {
-      return;
-    }
-    if (event.action === AxisAction.CANCEL) {
-      this.scrollX = 0;
-      this.scrollY = 0;
-    }
-    // ArkUI can retain the previous delta on the final event of a gesture.
-    if (event.action !== AxisAction.UPDATE) {
-      return;
-    }
-    this.sendPointer(event.x, event.y);
-    const step = Math.max(1, event.scrollStep ?? 1);
-    this.sendScroll(-event.getVerticalAxisValue() / step, event.getHorizontalAxisValue() / step);
-  }
-
   private handleKey(event: KeyEvent): boolean {
-    const key = windowsKey(event.keyCode);
-    if (this.mode !== 2 || !key) {
-      return false;
-    }
-    const down = event.type === KeyType.Down;
-    if (this.clipboardShortcutHeld && key === 0x56) {
-      this.clipboardShortcutHeld = down;
-      return true;
-    }
-    if (down && this.clipboardSync && this.clipboardPermissionAvailable && this.clipboardPasteAvailable &&
-      !this.clipboardReadAllowed &&
-      this.fullscreen && this.desktopPanel === DesktopPanel.Closed && windowsPasteShortcut(key, this.heldKeys)) {
-      this.releaseInput();
-      this.clipboardShortcutHeld = true;
-      void this.pasteAfterAuthorization();
-      return true;
-    }
-    if (down) {
-      this.heldKeys.add(key);
-    } else if (!this.heldKeys.delete(key)) {
-      return true;
-    }
-    nt.key(key, down);
-    return true;
+    if (this.mode !== 2) return false;
+    const authorizePaste = this.clipboardSync && this.clipboardPermissionAvailable && this.clipboardPasteAvailable &&
+      !this.clipboardReadAllowed && this.fullscreen && this.desktopPanel === DesktopPanel.Closed;
+    return this.desktopInput.key(event, authorizePaste);
   }
 
   private async refreshFiles(): Promise<void> {
@@ -1255,15 +972,21 @@ struct Index {
         .focusable(this.fullscreen)
         .focusOnTouch(this.fullscreen)
         .width('100%').height('100%').backgroundColor('#071018')
-        .onTouch((event: TouchEvent) => this.handleTouch(event))
-        .onMouse((event: MouseEvent) => this.handleMouse(event))
-        .onAxisEvent((event: AxisEvent) => this.handleWheel(event))
+        .onTouch((event: TouchEvent) => {
+          if (this.mode === 2) this.desktopInput.touch(event);
+        })
+        .onMouse((event: MouseEvent) => {
+          if (this.mode === 2) this.desktopInput.mouse(event);
+        })
+        .onAxisEvent((event: AxisEvent) => {
+          if (this.mode === 2) this.desktopInput.wheel(event);
+        })
         .onKeyEvent((event: KeyEvent): boolean => this.handleKey(event))
         .onFocus(() => this.desktopFocused = true)
         .onBlur(() => {
           this.desktopFocused = false;
           this.ime.sync('', this.getUIContext());
-          this.releaseInput();
+          this.desktopInput.release();
         });
       if (this.fullscreen) {
         this.DesktopTools();
