@@ -323,6 +323,10 @@ cp out/guest/wgl/opengl32.dll out/imgui/aarch64/
 cp out/guest/wgl64/opengl32.dll out/imgui/x86_64/
 ```
 
+签名 Release 1000108 的 OpenGL 兼容桥接支持默认顶点数组对象上的客户端索引绘制。应用可以把索引和顶点放在普通内存或缓冲对象中。桥接保留索引顺序和顶点基址，并在绘制后恢复应用的缓冲绑定。单次传输使用 64 MiB 的共享缓冲。在 SLG-W10 上使用随包驱动运行 `opengl-fixed-function`，ARM64 和 x64 均通过三种索引宽度、负顶点基址、图元重启、混合数据来源和窗口像素核对。 [Windows glDrawElements 文档](https://learn.microsoft.com/windows/win32/opengl/gldrawelements)
+
+同一版本在 SLG-W10 上通过了未修改的 Dear ImGui GLFW OpenGL2 示例。ARM64 和 x64 都显示了演示窗口，点击按钮后计数从 0 变成 1。可使用本节的 GLFW 3.4 和 Dear ImGui 1.91.9b 源码复测，将 GLFW 对象文件与 ImGui 核心源码、示例和两个后端编译链接，再用「导入并启用 OpenGL 加速」导入生成的 EXE。 [Dear ImGui GLFW OpenGL2 示例](https://github.com/ocornut/imgui/tree/v1.91.9b/examples/example_glfw_opengl2)
+
 Release 1000080 的 OpenGL 桥接支持 `wglShareLists`。Mesa 在保留目标上下文的情况下共享显示列表和纹理。此功能需要用仓库当前的补丁重新运行 `scripts/build-zink.sh`。 [Windows wglShareLists 文档](https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-wglsharelists)
 
 ```bash

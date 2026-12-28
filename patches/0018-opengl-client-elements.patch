@@ -1,0 +1,59 @@
+--- a/driver/common/opengl_bridge.hpp
++++ b/driver/common/opengl_bridge.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+
+ #include <stdint.h>
++#include <string.h>
+
+ namespace pntgl {
+
+@@ -38,6 +39,8 @@
+     GetFloatv, LineWidth, PointSize, RasterPos2i, Rectf, TexCoord2f, TexEnvf, DrawPixels,
+     EnableClientArray, SetClientArray, DrawClientArrays, FramebufferTexture1D, FramebufferTexture3D,
+     IsShader,
++    ClientElementState, ReadElementIndices, DrawClientElements,
++    PushAttrib, PopAttrib, TexEnvi, GetTexEnviv,
+ };
+
+ // Only fixed-size values cross the host socket. Variable-length data goes
+@@ -85,6 +88,39 @@
+     }
+ }
+
++inline uint32_t client_index_bytes(uint32_t type)
++{
++    switch (type) {
++    case 0x1401: return 1;  // GL_UNSIGNED_BYTE
++    case 0x1403: return 2;  // GL_UNSIGNED_SHORT
++    case 0x1405: return 4;  // GL_UNSIGNED_INT
++    default: return 0;
++    }
++}
++
++inline uint32_t client_index(const char* data, uint32_t bytes)
++{
++    uint32_t index = 0;
++    memcpy(&index, data, bytes);
++    return index;
++}
++
++// Both bridge endpoints consume indices from little-endian OpenGL clients.
++inline bool client_vertex_end(const char* indices, uint32_t count, uint32_t bytes,
++                              int32_t base, uint64_t restart, uint64_t& end)
++{
++    end = 0;
++    for (uint32_t i = 0; i < count; ++i, indices += bytes) {
++        const uint32_t index = client_index(indices, bytes);
++        if (index == restart) continue;
++        const int64_t sum = int64_t(index) + base;
++        if (sum < 0) return false;
++        const uint64_t next = uint64_t(static_cast<uint32_t>(sum)) + 1;
++        if (next > end) end = next;
++    }
++    return true;
++}
++
+ struct Escape {
+     uint32_t magic;
+     uint32_t reserved;

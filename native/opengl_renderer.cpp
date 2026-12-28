@@ -103,6 +103,8 @@ struct OpenGL {
     GL_ENTRY(BindBuffer);
     GL_ENTRY(BufferData);
     GL_ENTRY(BufferSubData);
+    GL_ENTRY(GetBufferParameteriv);
+    GL_ENTRY(GetBufferSubData);
     GL_ENTRY(DeleteBuffers);
     GL_ENTRY(VertexAttribPointer);
     GL_ENTRY(EnableVertexAttribArray);
@@ -143,6 +145,10 @@ struct OpenGL {
     GL_ENTRY(Rectf);
     GL_ENTRY(TexCoord2f);
     GL_ENTRY(TexEnvf);
+    GL_ENTRY(TexEnvi);
+    GL_ENTRY(GetTexEnviv);
+    GL_ENTRY(PushAttrib);
+    GL_ENTRY(PopAttrib);
     GL_ENTRY(DrawPixels);
     GL_ENTRY(EnableClientState);
     GL_ENTRY(DisableClientState);
@@ -179,6 +185,7 @@ struct Context {
     GLint default_read_buffer = GL_BACK;
     uint32_t share_group = 0;
     bool core = false;
+    bool restart_supported = false, fixed_restart_supported = false;
     std::array<ArrayState, static_cast<size_t>(ClientArray::Count)> arrays{};
     GLuint client_buffer = 0;
 };
@@ -214,7 +221,8 @@ public:
             gl_.PolygonMode && gl_.BlendEquationSeparate && gl_.BlendFuncSeparate && gl_.ActiveTexture &&
             gl_.GenTextures && gl_.BindTexture && gl_.DeleteTextures && gl_.TexParameteri && gl_.TexImage2D &&
             gl_.TexSubImage2D && gl_.PixelStorei && gl_.GetShaderInfoLog && gl_.GetProgramInfoLog &&
-            gl_.DetachShader && gl_.IsProgram && gl_.BufferSubData && gl_.DisableVertexAttribArray &&
+            gl_.DetachShader && gl_.IsProgram && gl_.BufferSubData && gl_.GetBufferParameteriv &&
+            gl_.GetBufferSubData && gl_.DisableVertexAttribArray &&
             gl_.GetUniformLocation && gl_.Uniform1i && gl_.UniformMatrix4fv &&
             gl_.Uniform1fv && gl_.Uniform2fv && gl_.Uniform3fv && gl_.Uniform4fv && gl_.ClearDepth &&
             gl_.DepthFunc && gl_.DepthMask && gl_.ClearStencil && gl_.StencilFunc && gl_.StencilMask && gl_.StencilOp &&
@@ -281,6 +289,9 @@ public:
         case Op::EnableClientArray: return enable_client_array(context, a[0], a[1] != 0);
         case Op::SetClientArray: return set_client_array(context, a);
         case Op::DrawClientArrays: return draw_client_arrays(context, request);
+        case Op::ClientElementState: return client_element_state(context, request);
+        case Op::ReadElementIndices: return read_element_indices(context, request);
+        case Op::DrawClientElements: return draw_client_elements(context, request);
         case Op::DrawElementsBaseVertex: {
             GLint buffer = 0;
             gl_.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &buffer);
@@ -528,6 +539,25 @@ public:
             if (!gl_.TexEnvf) return {};
             gl_.TexEnvf(a[0], a[1], std::bit_cast<GLfloat>(a[2]));
             break;
+        case Op::TexEnvi:
+            if (context.core || !gl_.TexEnvi) return {};
+            gl_.TexEnvi(a[0], a[1], std::bit_cast<GLint>(a[2]));
+            break;
+        case Op::GetTexEnviv: {
+            const uint32_t size = (a[1] == GL_TEXTURE_ENV_COLOR ? 4 : 1) * sizeof(GLint);
+            if (context.core || !gl_.GetTexEnviv || size > request.output_capacity) return {};
+            std::memset(transfer_, 0, size);
+            gl_.GetTexEnviv(a[0], a[1], static_cast<GLint*>(transfer_));
+            return {1, 0, size};
+        }
+        case Op::PushAttrib:
+            if (context.core || !gl_.PushAttrib) return {};
+            gl_.PushAttrib(a[0]);
+            break;
+        case Op::PopAttrib:
+            if (context.core || !gl_.PopAttrib) return {};
+            gl_.PopAttrib();
+            break;
         case Op::DrawPixels: return draw_pixels(request);
         default: return {};
         }
@@ -584,38 +614,112 @@ private:
         return {1, buffer ? 2u : 1u, 0};
     }
 
-    Reply draw_client_arrays(Context& context, const Request& request)
+    bool validate_client_streams(const Context& context, uint32_t stream_count, uint64_t end,
+                                 uint32_t data_start, uint32_t input_size) const
     {
-        const auto& a = request.args;
-        if (a[1] > INT32_MAX || !a[2] || a[2] > INT32_MAX || !a[3] || a[3] > context.arrays.size() ||
-            a[3] * sizeof(ClientStream) > request.input_size || !default_legacy_array(context)) return {};
+        if (stream_count > context.arrays.size() || data_start > input_size) return false;
         const auto* streams = static_cast<const ClientStream*>(transfer_);
-        const uint64_t end = uint64_t(a[1]) + a[2];
         std::array<bool, static_cast<size_t>(ClientArray::Count)> seen{};
-        for (uint32_t index = 0; index < a[3]; ++index) {
+        for (uint32_t index = 0; index < stream_count; ++index) {
             const auto& stream = streams[index];
             const auto item_bytes = client_element_bytes(stream.array, stream.components, stream.type);
             const auto role = static_cast<size_t>(stream.array);
-            if (!item_bytes || stream.offset < a[3] * sizeof(ClientStream) || stream.offset % 8 ||
-                stream.offset + end * item_bytes > request.input_size || seen[role] ||
-                !context.arrays[role].enabled || context.arrays[role].buffer_backed) return {};
+            if (!item_bytes || stream.offset < data_start || stream.offset % 8 ||
+                stream.offset + end * item_bytes > input_size || seen[role] ||
+                !context.arrays[role].enabled || context.arrays[role].buffer_backed) return false;
             seen[role] = true;
         }
         for (size_t index = 0; index < seen.size(); ++index)
-            if (context.arrays[index].enabled && !context.arrays[index].buffer_backed && !seen[index]) return {};
+            if (context.arrays[index].enabled && !context.arrays[index].buffer_backed && !seen[index]) return false;
+        return true;
+    }
 
+    bool push_client_data(Context& context, uint32_t stream_count, uint32_t input_size)
+    {
         if (!context.client_buffer) gl_.GenBuffers(1, &context.client_buffer);
-        if (!context.client_buffer) return {};
+        if (!context.client_buffer) return false;
         gl_.PushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
         gl_.BindBuffer(GL_ARRAY_BUFFER, context.client_buffer);
-        gl_.BufferData(GL_ARRAY_BUFFER, request.input_size, transfer_, GL_STREAM_DRAW);
-        for (uint32_t index = 0; index < a[3]; ++index) {
+        gl_.BufferData(GL_ARRAY_BUFFER, input_size, transfer_, GL_STREAM_DRAW);
+        const auto* streams = static_cast<const ClientStream*>(transfer_);
+        for (uint32_t index = 0; index < stream_count; ++index) {
             const auto& stream = streams[index];
             configure_array(stream.array, stream.components, stream.type, 0,
                             reinterpret_cast<const void*>(static_cast<uintptr_t>(stream.offset)));
             gl_.EnableClientState(client_arrays_[static_cast<size_t>(stream.array)]);
         }
+        return true;
+    }
+
+    Reply draw_client_arrays(Context& context, const Request& request)
+    {
+        const auto& a = request.args;
+        if (a[1] > INT32_MAX || !a[2] || a[2] > INT32_MAX || !a[3] || a[3] > context.arrays.size() ||
+            !default_legacy_array(context) ||
+            !validate_client_streams(context, a[3], uint64_t(a[1]) + a[2], a[3] * sizeof(ClientStream), request.input_size) ||
+            !push_client_data(context, a[3], request.input_size)) return {};
         gl_.DrawArrays(a[0], a[1], a[2]);
+        gl_.PopClientAttrib();
+        return {1, 0, 0};
+    }
+
+    uint64_t restart_index(const Context& context, uint32_t index_bytes) const
+    {
+        if (context.fixed_restart_supported && gl_.IsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX))
+            return UINT32_MAX >> (32 - 8 * index_bytes);
+        if (context.restart_supported && gl_.IsEnabled(GL_PRIMITIVE_RESTART)) {
+            GLint index = 0;
+            gl_.GetIntegerv(GL_PRIMITIVE_RESTART_INDEX, &index);
+            return static_cast<uint32_t>(index);
+        }
+        return UINT64_MAX;
+    }
+
+    Reply client_element_state(const Context& context, const Request& request)
+    {
+        const auto bytes = request.args[1];
+        if ((bytes != 1 && bytes != 2 && bytes != 4) || request.output_capacity < sizeof(uint64_t) ||
+            !default_legacy_array(context)) return {};
+        GLint buffer = 0;
+        gl_.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &buffer);
+        const uint64_t restart = request.args[0] ? restart_index(context, bytes) : UINT64_MAX;
+        std::memcpy(transfer_, &restart, sizeof(restart));
+        return {1, static_cast<uint32_t>(buffer), sizeof(restart)};
+    }
+
+    Reply read_element_indices(const Context& context, const Request& request)
+    {
+        if (!default_legacy_array(context)) return {};
+        const uint64_t offset = (uint64_t(request.args[1]) << 32) | request.args[0];
+        const uint32_t bytes = request.output_capacity;
+        GLint buffer = 0, size = 0, mapped = 0;
+        gl_.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &buffer);
+        if (!buffer || !bytes) return {};
+        gl_.GetBufferParameteriv(GL_ELEMENT_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
+        gl_.GetBufferParameteriv(GL_ELEMENT_ARRAY_BUFFER, GL_BUFFER_MAPPED, &mapped);
+        if (mapped || size < 0 || offset > static_cast<uint32_t>(size) ||
+            bytes > static_cast<uint32_t>(size) - offset) return {};
+        gl_.GetBufferSubData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(offset), bytes, transfer_);
+        return {1, 0, bytes};
+    }
+
+    Reply draw_client_elements(Context& context, const Request& request)
+    {
+        const auto& a = request.args;
+        const uint32_t bytes = client_index_bytes(a[2]), count = a[1], stream_count = a[4];
+        const auto base = std::bit_cast<int32_t>(a[3]);
+        if (!bytes || count > INT32_MAX || stream_count > context.arrays.size() ||
+            !default_legacy_array(context)) return {};
+        const uint32_t indices = stream_count * sizeof(ClientStream);
+        const uint64_t data_start = indices + uint64_t(count) * bytes;
+        if (data_start > request.input_size) return {};
+        uint64_t end = 0;
+        if (stream_count && !client_vertex_end(static_cast<const char*>(transfer_) + indices,
+                                                count, bytes, base, restart_index(context, bytes), end)) return {};
+        if (!validate_client_streams(context, stream_count, end, static_cast<uint32_t>(data_start), request.input_size) ||
+            !push_client_data(context, stream_count, request.input_size)) return {};
+        gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, context.client_buffer);
+        gl_.DrawElementsBaseVertex(a[0], count, a[2], reinterpret_cast<const void*>(static_cast<uintptr_t>(indices)), base);
         gl_.PopClientAttrib();
         return {1, 0, 0};
     }
@@ -707,6 +811,7 @@ private:
         case GL_CONTEXT_FLAGS:
         case GL_CONTEXT_PROFILE_MASK:
         case GL_ACTIVE_TEXTURE:
+        case GL_SHADE_MODEL:
         case GL_CURRENT_PROGRAM:
         case GL_TEXTURE_BINDING_2D:
         case GL_TEXTURE_BINDING_2D_MULTISAMPLE:
@@ -863,7 +968,18 @@ private:
             return false;
         }
         const auto previous = context.pbuffer;
-        if (previous == EGL_NO_SURFACE) gl_.GetIntegerv(GL_READ_BUFFER, &context.default_read_buffer);
+        if (previous == EGL_NO_SURFACE) {
+            gl_.GetIntegerv(GL_READ_BUFFER, &context.default_read_buffer);
+            if (!context.core) {
+                int major = 0, minor = 0;
+                const auto* version = reinterpret_cast<const char*>(gl_.GetString(GL_VERSION));
+                if (version) std::sscanf(version, "%d.%d", &major, &minor);
+                context.restart_supported = major > 3 || (major == 3 && minor >= 1);
+                const auto* extensions = reinterpret_cast<const char*>(gl_.GetString(GL_EXTENSIONS));
+                context.fixed_restart_supported = major > 4 || (major == 4 && minor >= 3) ||
+                    (extensions && std::strstr(extensions, "GL_ARB_ES3_compatibility"));
+            }
+        }
         context.pbuffer = next;
         context.width = width;
         context.height = height;

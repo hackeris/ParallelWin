@@ -422,21 +422,6 @@ void APIENTRY get_program_info_log(GLuint name, GLsizei capacity, GLsizei* lengt
     info_log(Op::GetProgramInfoLog, name, capacity, length, log);
 }
 
-void APIENTRY draw_elements_base_vertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint base_vertex)
-{
-    if (current.state && !current.state->core && !current.state->vertex_array) {
-        for (const auto& array : current.state->client_arrays) {
-            if (array.enabled && !array.buffer_backed) {
-                bridge_error = GL_INVALID_OPERATION;
-                return;
-            }
-        }
-    }
-    const auto offset = reinterpret_cast<uintptr_t>(indices);
-    gl_call(Op::DrawElementsBaseVertex, {mode, static_cast<uint32_t>(count), type,
-        static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32), static_cast<uint32_t>(base_vertex)});
-}
-
 void APIENTRY active_texture(GLenum unit) { gl_call(Op::ActiveTexture, {unit}); }
 void APIENTRY blend_equation_separate(GLenum rgb, GLenum alpha) { gl_call(Op::BlendEquationSeparate, {rgb, alpha}); }
 void APIENTRY blend_equation(GLenum mode) { blend_equation_separate(mode, mode); }
@@ -649,39 +634,53 @@ void set_client_array(ClientArray array, GLint components, GLenum type, GLsizei 
     state.buffer_backed = mode == 2;
 }
 
+using ClientStreams = std::array<ClientStream, static_cast<size_t>(ClientArray::Count)>;
+
+uint32_t client_streams(const Context& context, ClientStreams& streams)
+{
+    uint32_t stream_count = 0;
+    for (size_t index = 0; index < context.client_arrays.size(); ++index) {
+        const auto& array = context.client_arrays[index];
+        if (array.enabled && !array.buffer_backed)
+            streams[stream_count++] = {ClientArray(index), array.components, array.type, 0};
+    }
+    return stream_count;
+}
+
+bool lay_out_client_streams(const Context& context, ClientStreams& streams, uint32_t stream_count,
+                            uint64_t end, uint64_t& total)
+{
+    for (uint32_t index = 0; index < stream_count; ++index) {
+        auto& stream = streams[index];
+        const auto& array = context.client_arrays[static_cast<size_t>(stream.array)];
+        const uint32_t item_bytes = client_element_bytes(stream.array, stream.components, stream.type);
+        const uint32_t stride = array.stride ? array.stride : item_bytes;
+        const uint64_t source_span = end ? (end - 1) * stride + item_bytes : 0;
+        total = (total + 7) & ~uint64_t(7);
+        stream.offset = static_cast<uint32_t>(total);
+        total += end * item_bytes;
+        if ((end && !array.pointer) || !item_bytes || total > kTransferBytes ||
+            source_span > UINTPTR_MAX - reinterpret_cast<uintptr_t>(array.pointer)) {
+            bridge_error = GL_INVALID_OPERATION;
+            return false;
+        }
+    }
+    return true;
+}
+
 bool draw_client_arrays(GLenum primitive, GLint first, GLsizei count)
 {
     if (!current.state || current.state->core || current.state->vertex_array || count == 0) return false;
     auto& state = *current.state;
-    std::array<ClientStream, static_cast<size_t>(ClientArray::Count)> streams{};
-    uint32_t stream_count = 0;
-    for (size_t index = 0; index < state.client_arrays.size(); ++index) {
-        const auto& array = state.client_arrays[index];
-        if (array.enabled && !array.buffer_backed)
-            streams[stream_count++] = {ClientArray(index), array.components, array.type, 0};
-    }
+    ClientStreams streams{};
+    const uint32_t stream_count = client_streams(state, streams);
     if (!stream_count) return false;
     if (first < 0 || count < 0) {
         bridge_error = GL_INVALID_VALUE;
         return true;
     }
-    const auto end = uint64_t(first) + count;
     uint64_t total = stream_count * sizeof(ClientStream);
-    for (uint32_t index = 0; index < stream_count; ++index) {
-        auto& stream = streams[index];
-        const auto& array = state.client_arrays[static_cast<size_t>(stream.array)];
-        const uint32_t item_bytes = client_element_bytes(stream.array, stream.components, stream.type);
-        const uint32_t stride = array.stride ? array.stride : item_bytes;
-        const uint64_t source_span = (end - 1) * stride + item_bytes;
-        total = (total + 7) & ~uint64_t(7);
-        stream.offset = static_cast<uint32_t>(total);
-        total += end * item_bytes;
-        if (!array.pointer || !item_bytes || total > kTransferBytes ||
-            source_span > UINTPTR_MAX - reinterpret_cast<uintptr_t>(array.pointer)) {
-            bridge_error = GL_INVALID_OPERATION;
-            return true;
-        }
-    }
+    if (!lay_out_client_streams(state, streams, stream_count, uint64_t(first) + count, total)) return true;
     auto& block = state.draw_data;
     block.resize(total);
     std::memcpy(block.data(), streams.data(), stream_count * sizeof(ClientStream));
@@ -702,6 +701,83 @@ bool draw_client_arrays(GLenum primitive, GLint first, GLsizei count)
     gl_call(Op::DrawClientArrays, {primitive, static_cast<uint32_t>(first), static_cast<uint32_t>(count), stream_count},
             block.data(), static_cast<uint32_t>(block.size()));
     return true;
+}
+
+bool draw_client_elements(Context& state, GLenum mode, GLsizei count, GLenum type, const void* indices,
+                          GLint base_vertex)
+{
+    const uint32_t index_bytes = client_index_bytes(type);
+    if (!index_bytes || count < 0) {
+        bridge_error = index_bytes ? GL_INVALID_VALUE : GL_INVALID_ENUM;
+        return true;
+    }
+
+    ClientStreams streams{};
+    const uint32_t stream_count = client_streams(state, streams);
+    uint32_t buffer = 0;
+    uint64_t restart = UINT64_MAX;
+    if (gl_call(Op::ClientElementState, {stream_count, index_bytes}, nullptr, 0,
+                &restart, sizeof(restart), &buffer) != sizeof(restart)) return true;
+    if (buffer && !stream_count) return false;
+
+    const auto address = reinterpret_cast<uintptr_t>(indices);
+    const uint32_t header = stream_count * sizeof(ClientStream);
+    const uint64_t index_size = uint64_t(count) * index_bytes;
+    uint64_t total = header + index_size;
+    if (total > kTransferBytes || (!buffer && index_size && (!indices || index_size > UINTPTR_MAX - address))) {
+        bridge_error = GL_INVALID_OPERATION;
+        return true;
+    }
+    auto& block = state.draw_data;
+    block.resize(total);
+    if (index_size) {
+        auto* target = block.data() + header;
+        if (buffer) {
+            if (gl_call(Op::ReadElementIndices, {static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)},
+                        nullptr, 0, target, static_cast<uint32_t>(index_size)) != index_size) return true;
+        } else {
+            std::memcpy(target, indices, index_size);
+        }
+    }
+
+    if (stream_count) {
+        uint64_t end = 0;
+        if (!client_vertex_end(block.data() + header, count, index_bytes, base_vertex, restart, end)) {
+            bridge_error = GL_INVALID_OPERATION;
+            return true;
+        }
+        if (!lay_out_client_streams(state, streams, stream_count, end, total)) return true;
+        block.resize(total);
+        std::memcpy(block.data(), streams.data(), header);
+        for (uint32_t i = 0; i < stream_count; ++i) {
+            const auto& stream = streams[i];
+            const auto& array = state.client_arrays[static_cast<size_t>(stream.array)];
+            const uint32_t item_bytes = client_element_bytes(stream.array, stream.components, stream.type);
+            const uint32_t stride = array.stride ? array.stride : item_bytes;
+            const char* input = static_cast<const char*>(array.pointer);
+            const char* index_data = block.data() + header;
+            char* output = block.data() + stream.offset;
+            for (GLsizei j = 0; j < count; ++j, index_data += index_bytes) {
+                const uint32_t index = client_index(index_data, index_bytes);
+                if (index == restart) continue;
+                const uint64_t vertex = static_cast<uint32_t>(int64_t(index) + base_vertex);
+                std::memcpy(output + vertex * item_bytes, input + vertex * stride, item_bytes);
+            }
+        }
+    }
+    gl_call(Op::DrawClientElements, {mode, static_cast<uint32_t>(count), type,
+        static_cast<uint32_t>(base_vertex), stream_count}, block.data(), static_cast<uint32_t>(block.size()));
+    return true;
+}
+
+void APIENTRY draw_elements_base_vertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint base_vertex)
+{
+    if (auto* state = current.state; state && !state->core && !state->vertex_array &&
+        draw_client_elements(*state, mode, count, type, indices, base_vertex)) return;
+
+    const auto offset = reinterpret_cast<uintptr_t>(indices);
+    gl_call(Op::DrawElementsBaseVertex, {mode, static_cast<uint32_t>(count), type,
+        static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32), static_cast<uint32_t>(base_vertex)});
 }
 }
 
@@ -1018,6 +1094,21 @@ EXPORT void APIENTRY glTexEnvf(GLenum target, GLenum name, GLfloat value)
 {
     gl_call(Op::TexEnvf, {target, name, std::bit_cast<uint32_t>(value)});
 }
+
+EXPORT void APIENTRY glTexEnvi(GLenum target, GLenum name, GLint value)
+{
+    gl_call(Op::TexEnvi, {target, name, static_cast<uint32_t>(value)});
+}
+
+EXPORT void APIENTRY glGetTexEnviv(GLenum target, GLenum name, GLint* values)
+{
+    GLint result[4]{};
+    const auto bytes = gl_call(Op::GetTexEnviv, {target, name}, nullptr, 0, result, sizeof(result));
+    if (bytes && bytes <= sizeof(result)) std::memcpy(values, result, bytes);
+}
+
+EXPORT void APIENTRY glPushAttrib(GLbitfield groups) { gl_call(Op::PushAttrib, {groups}); }
+EXPORT void APIENTRY glPopAttrib() { gl_call(Op::PopAttrib); }
 
 EXPORT void APIENTRY glLineWidth(GLfloat width) { gl_call(Op::LineWidth, {std::bit_cast<uint32_t>(width)}); }
 EXPORT void APIENTRY glPointSize(GLfloat size) { gl_call(Op::PointSize, {std::bit_cast<uint32_t>(size)}); }

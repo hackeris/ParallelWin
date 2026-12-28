@@ -683,13 +683,13 @@ bool draw_fixed_function_texture(HDC dc, const RECT& bounds)
                     mode, passed ? "passed" : "failed", actual[0], actual[1], actual[2], actual[3], error);
         return passed;
     };
-    constexpr GLfloat positions[][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
-    constexpr GLfloat texcoords[][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    constexpr GLfloat positions[][2] = {{2, 2}, {-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    constexpr GLfloat texcoords[][2] = {{0, 0}, {0, 0}, {1, 0}, {1, 1}, {0, 1}};
     glClear(GL_COLOR_BUFFER_BIT);
     glBegin(GL_QUADS);
-    for (const auto& position : positions) {
+    for (size_t vertex = 1; vertex < std::size(positions); ++vertex) {
         glTexCoord2f(0.5f, 0.5f);
-        glVertex2f(position[0], position[1]);
+        glVertex2f(positions[vertex][0], positions[vertex][1]);
     }
     glEnd();
     const bool immediate = check("immediate", x, y, center);
@@ -699,15 +699,72 @@ bool draw_fixed_function_texture(HDC dc, const RECT& bounds)
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
     glVertexPointer(2, GL_FLOAT, 0, positions);
     glTexCoordPointer(2, GL_FLOAT, 0, texcoords);
-    glDrawArrays(GL_QUADS, 0, 4);
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-    glDisableClientState(GL_VERTEX_ARRAY);
+    glDrawArrays(GL_QUADS, 1, 4);
     const bool array_center = check("array center", x, y, center);
     const bool array_edge = check("array edge", bounds.right / 8, bounds.bottom / 8, edge);
+
+    constexpr GLushort indices[] = {0, 3, 1, 2, 4, 1, 3};
+    constexpr GLuint offset_indices[] = {12, 10, 11, 13, 10, 12};
+    constexpr GLubyte restart_indices[] = {1, 2, 3, 0, 1, 3, 4};
+    const auto draw_base = gl_entry<PFNGLDRAWELEMENTSBASEVERTEXPROC>("glDrawElementsBaseVertex");
+    const auto gen_buffers = gl_entry<PFNGLGENBUFFERSPROC>("glGenBuffers");
+    const auto bind_buffer = gl_entry<PFNGLBINDBUFFERPROC>("glBindBuffer");
+    const auto buffer_data = gl_entry<PFNGLBUFFERDATAPROC>("glBufferData");
+    const auto delete_buffers = gl_entry<PFNGLDELETEBUFFERSPROC>("glDeleteBuffers");
+    if (!draw_base || !gen_buffers || !bind_buffer || !buffer_data || !delete_buffers) return false;
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, indices + 1);
+    const bool client_indices = check("client indices", x, y, center);
+    glClear(GL_COLOR_BUFFER_BIT);
+    draw_base(GL_TRIANGLES, 6, GL_UNSIGNED_INT, offset_indices, -9);
+    const bool base_vertex = check("client base vertex", x, y, center);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_PRIMITIVE_RESTART);
+    glDrawElements(GL_TRIANGLE_FAN, 7, GL_UNSIGNED_BYTE, restart_indices);
+    glDisable(GL_PRIMITIVE_RESTART);
+    const bool restart_lower = check("client restart first triangle", 5 * bounds.right / 8, 3 * bounds.bottom / 8, center);
+    const bool restart_upper = check("client restart second triangle", 3 * bounds.right / 8, 5 * bounds.bottom / 8, center);
+
+    GLuint buffers[3]{};
+    gen_buffers(3, buffers);
+    bind_buffer(GL_ELEMENT_ARRAY_BUFFER, buffers[0]);
+    buffer_data(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    bind_buffer(GL_ARRAY_BUFFER, buffers[1]);
+    buffer_data(GL_ARRAY_BUFFER, sizeof(positions), positions, GL_STATIC_DRAW);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(sizeof(GLushort)));
+    const bool element_buffer = check("buffered indices with client vertices", x, y, center);
+    GLint vertex_binding = 0, element_binding = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vertex_binding);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &element_binding);
+    const bool preserved = static_cast<GLuint>(vertex_binding) == buffers[1] &&
+        static_cast<GLuint>(element_binding) == buffers[0];
+    std::printf("OpenGL indexed draw buffer bindings: %s\n", preserved ? "passed" : "failed");
+
+    glVertexPointer(2, GL_FLOAT, 0, nullptr);
+    bind_buffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, indices + 1);
+    const bool mixed = check("client indices with mixed vertex arrays", x, y, center);
+    bind_buffer(GL_ARRAY_BUFFER, buffers[2]);
+    buffer_data(GL_ARRAY_BUFFER, sizeof(texcoords), texcoords, GL_STATIC_DRAW);
+    glTexCoordPointer(2, GL_FLOAT, 0, nullptr);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, indices + 1);
+    const bool buffered_vertices = check("client indices with buffered vertices", x, y, center);
+    glDrawElements(GL_TRIANGLES, 0, GL_UNSIGNED_BYTE, nullptr);
+    const bool empty_draw = glGetError() == GL_NO_ERROR;
+    glDrawElements(GL_TRIANGLES, -1, GL_UNSIGNED_BYTE, nullptr);
+    const bool invalid_count = glGetError() == GL_INVALID_VALUE;
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    delete_buffers(3, buffers);
     const bool presented = SwapBuffers(dc) && GetPixel(dc, x, bounds.bottom - 1 - y) == RGB(center[0], center[1], center[2]);
     std::printf("OpenGL fixed-function texture window: %s\n", presented ? "passed" : "failed");
     glDeleteTextures(1, &texture);
-    return immediate && array_center && array_edge && presented;
+    return immediate && array_center && array_edge && client_indices && base_vertex && restart_lower && restart_upper &&
+        element_buffer && preserved && mixed && buffered_vertices && empty_draw && invalid_count && presented;
 }
 
 enum class GlProbe { Legacy, Modern, Hardware, Textured, Present, Framebuffer, FixedFunction };
