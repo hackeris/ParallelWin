@@ -1,0 +1,346 @@
+diff --git a/kernel/src/native_call_frame.h b/kernel/src/native_call_frame.h
+new file mode 100644
+index 0000000..5a00e10
+--- /dev/null
++++ b/kernel/src/native_call_frame.h
+@@ -0,0 +1,12 @@
++#pragma once
++
++// AArch64 HarmonyOS ucontext offsets for the native syscall entry.
++// trap.cpp checks the layout against the SDK and Win32kCall.
++#define PN_CALL_FRAME_SIZE 4608
++#define PN_CALL_REGS 184
++#define PN_CALL_SP 432
++#define PN_CALL_PC 440
++#define PN_CALL_PSTATE 448
++#define PN_CALL_FPSIMD 464
++#define PN_CALL_FPSR 8
++#define PN_CALL_VREGS 16
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index 6f2a6b0..34e599f 100644
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -246,23 +246,24 @@ void unregister_win32k_leaf_stack() {
+     t_nested_service_stacks.clear();
+ }
+ 
+ extern "C" __attribute__((visibility("hidden")))
+-u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
++u64 pn_win32k_try_leaf(ucontext_t* context, u64 fallback) {
+     Thread* th = t_self;
+     if (!th || th->control.load() ||
+         th->in_call.load() || process().exiting.load()) return 0;
+     const auto [number, nt] = find_direct_service(fallback);
+     if (nt == DirectNt::None) return 0;
++    u64* args = context->uc_mcontext.regs;
+     StartupSyscall startup(number, true);
+     if (nt == DirectNt::CallbackReturn) {
+         if (th->callouts.empty()) return 0;
+         startup.complete();
+         return finish_native_callback(args[0], static_cast<u32>(args[1]), static_cast<NTSTATUS>(args[2]));
+     }
+     if (nt == DirectNt::Native) {
+         if ((number & 0x1000) && !th->win32) return 0;
+-        dispatch_native_service(number, args, fallback + 4);
++        dispatch_native_service(number, context);
+         return 1;
+     }
+     if (nt == DirectNt::Poll) {
+         if (!try_poll(*th, args[0], args[1], args[2], args[0])) return 0;
+@@ -282,16 +283,13 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+     }
+     if (!th->win32) return 0;
+     if (!win32k::user_try_lock_for(number)) {
+         if (!native_dispatch_enabled()) return 0;
+-        dispatch_native_service(number, args, fallback + 4);
++        dispatch_native_service(number, context);
+         return 1;
+     }
+     // The audited handlers use only these arguments and never replace the context.
+-    ucontext_t uc;
+-    uc.uc_mcontext.regs[0] = args[0];
+-    uc.uc_mcontext.regs[1] = args[1];
+-    Call c{&uc, th};
++    Call c{context, th};
+     win32k::show_composition(true);
+     args[0] = g_table[number].fn(c);
+     win32k::user_unlock();
+     startup.complete();
+diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
+index fb0daf7..d295431 100644
+--- a/kernel/src/syscall.hpp
++++ b/kernel/src/syscall.hpp
+@@ -27,9 +27,9 @@ int patched_syscall(u64 pc);
+ int syscall_trap_signal();
+ void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
+ void register_win32k_leaf_stack(Thread& th);
+ void unregister_win32k_leaf_stack();
+-void dispatch_native_service(u32 number, u64* frame, u64 return_pc);
++void dispatch_native_service(u32 number, ucontext_t* context);
+ bool finish_native_callback(u64 data, u32 size, NTSTATUS status);
+ class NativeServiceStack {
+ public:
+     NativeServiceStack();
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+index ab8025c..6a72d02 100644
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -29,8 +29,11 @@
+ #include "spawn.hpp"
+ #include "nt/power.hpp"
+ #include "ke.hpp"
+ #include "log.hpp"
++#ifdef __OHOS__
++#include "native_call_frame.h"
++#endif
+ #include "oldcpu.hpp"
+ #include "syscall.hpp"
+ #include "vm.hpp"
+ #include "win32k/session.hpp"
+@@ -392,8 +395,17 @@ struct Win32kCall {
+     u32 number;
+     ExplorerEvent* sample;
+     u64 trapped, dispatched, resuming;
+ };
++static_assert(sizeof(Win32kCall) == PN_CALL_FRAME_SIZE && offsetof(Win32kCall, guest) == 0);
++static_assert(offsetof(ucontext_t, uc_mcontext.regs) == PN_CALL_REGS);
++static_assert(offsetof(ucontext_t, uc_mcontext.sp) == PN_CALL_SP);
++static_assert(offsetof(ucontext_t, uc_mcontext.pc) == PN_CALL_PC);
++static_assert(offsetof(ucontext_t, uc_mcontext.pstate) == PN_CALL_PSTATE);
++static_assert(offsetof(ucontext_t, uc_mcontext.__reserved) == PN_CALL_FPSIMD);
++static_assert(offsetof(fpsimd_context, fpsr) == PN_CALL_FPSR);
++static_assert(offsetof(fpsimd_context, fpcr) == PN_CALL_FPSR + sizeof(u32));
++static_assert(offsetof(fpsimd_context, vregs) == PN_CALL_VREGS);
+ static thread_local std::vector<Win32kCall*> t_dispatch_stacks;
+ static thread_local const Win32kCall* t_resume_guest = nullptr;
+ 
+ static int guest_resume_signal() { return SIGRTMIN + 2; }
+@@ -1072,34 +1084,18 @@ static bool run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample, b
+     return changed;
+ }
+ 
+ #ifdef __OHOS__
+-void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
+-    // The frame offsets match win32k_leaf.S. Volatile scratch registers used by the
+-    // veneer are unspecified at this verified native export boundary.
+-    Win32kCall call;
+-    call.sample = nullptr;
+-    auto& uc = call.guest;
+-    auto& regs = uc.uc_mcontext.regs;
++void dispatch_native_service(u32 number, ucontext_t* context) {
++    auto& uc = *context;
+     uc.uc_flags = 0;
+     uc.uc_link = nullptr;
+     uc.uc_stack = {};
+     uc.uc_sigmask = {};
+     uc.uc_mcontext.fault_address = 0;
+-    std::memcpy(regs, frame, 9 * sizeof(u64));
+-    std::fill_n(regs + 9, 9, 0);
+-    std::memcpy(regs + 19, frame + 80, 11 * sizeof(u64));
+-    regs[18] = frame[10];
+-    regs[30] = frame[11];
+-    uc.uc_mcontext.sp = frame[12];
+-    uc.uc_mcontext.pc = return_pc;
+-    uc.uc_mcontext.pstate = frame[13];
+     auto* fpsimd = reinterpret_cast<fpsimd_context*>(uc.uc_mcontext.__reserved);
+     fpsimd->head.magic = FPSIMD_MAGIC;
+     fpsimd->head.size = sizeof(*fpsimd);
+-    fpsimd->fpcr = frame[14];
+-    fpsimd->fpsr = frame[15];
+-    std::memcpy(fpsimd->vregs, frame + 16, sizeof(fpsimd->vregs));
+     // There are no further records in a synthetic context. The current signal
+     // mask is captured below only when a replaced context needs resumption.
+     static_assert(sizeof(uc.uc_mcontext.__reserved) >= sizeof(fpsimd_context) + sizeof(_aarch64_ctx));
+     *reinterpret_cast<_aarch64_ctx*>(fpsimd + 1) = {};
+@@ -1108,16 +1104,15 @@ void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
+     {
+         NativeServiceStack stack;
+         changed = run_nt_service(&uc, number, nullptr, true);
+     }
+-    if (!changed) {
+-        frame[0] = regs[0];
+-        return;
+-    }
++    if (!changed) return;
+     // A thread control request can replace the registers even in an ordinary NT
+     // service. Publish that full context through the existing resumption signal.
+     pthread_sigmask(SIG_SETMASK, nullptr, &uc.uc_sigmask);
+-    t_resume_guest = &call;
++    auto* call = reinterpret_cast<Win32kCall*>(context);
++    call->sample = nullptr;
++    t_resume_guest = call;
+     raise(guest_resume_signal());
+     fatal("cannot resume the replaced native NT context");
+ }
+ #endif
+diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
+index becdb2d..f1b79b8 100644
+--- a/kernel/src/win32k_leaf.S
++++ b/kernel/src/win32k_leaf.S
+@@ -1,5 +1,6 @@
+ #ifdef __OHOS__
++#include "native_call_frame.h"
+ // Entry from a verified ARM64 Windows export. x16 and x17 are the export's
+ // scratch registers and x17 carries the address of the existing fault fallback.
+ // Use only Windows ABI volatile registers until the per-thread stack is found.
+     .text
+@@ -28,78 +29,94 @@ pn_win32k_leaf_entry:
+     ldp     x10, x11, [x16, #16]   // host SP, host x18
+     cbz     x10, .Lfallback
+     mov     x12, sp
+     mov     sp, x10
+-    sub     sp, sp, #736
+-    stp     x0, x1, [sp, #0]
+-    stp     x2, x3, [sp, #16]
+-    stp     x4, x5, [sp, #32]
+-    stp     x6, x7, [sp, #48]
+-    stp     x8, x17, [sp, #64]
+-    stp     x18, x30, [sp, #80]
+-    stp     x12, x15, [sp, #96]   // guest SP and flags
+-    mrs     x9, fpcr
+-    mrs     x10, fpsr
+-    stp     x9, x10, [sp, #112]
+-    stp     q0, q1, [sp, #128]
+-    stp     q2, q3, [sp, #160]
+-    stp     q4, q5, [sp, #192]
+-    stp     q6, q7, [sp, #224]
+-    stp     q8, q9, [sp, #256]
+-    stp     q10, q11, [sp, #288]
+-    stp     q12, q13, [sp, #320]
+-    stp     q14, q15, [sp, #352]
+-    stp     q16, q17, [sp, #384]
+-    stp     q18, q19, [sp, #416]
+-    stp     q20, q21, [sp, #448]
+-    stp     q22, q23, [sp, #480]
+-    stp     q24, q25, [sp, #512]
+-    stp     q26, q27, [sp, #544]
+-    stp     q28, q29, [sp, #576]
+-    stp     q30, q31, [sp, #608]
+-    str     x19, [sp, #640]
+-    str     x20, [sp, #648]
+-    str     x21, [sp, #656]
+-    str     x22, [sp, #664]
+-    str     x23, [sp, #672]
+-    str     x24, [sp, #680]
+-    str     x25, [sp, #688]
+-    str     x26, [sp, #696]
+-    str     x27, [sp, #704]
+-    str     x28, [sp, #712]
+-    str     x29, [sp, #720]
++    sub     sp, sp, #4096
++    sub     sp, sp, #(PN_CALL_FRAME_SIZE - 4096)
++    // Build the guest context here so the dispatcher can publish it to
++    // other threads without copying register state to a second frame.
++    add     x13, sp, #PN_CALL_REGS
++    stp     x0, x1, [x13, #0]
++    stp     x2, x3, [x13, #16]
++    stp     x4, x5, [x13, #32]
++    stp     x6, x7, [x13, #48]
++    // x9 through x17 were scratch at this Windows export boundary.
++    stp     x8, xzr, [x13, #64]
++    stp     xzr, xzr, [x13, #80]
++    stp     xzr, xzr, [x13, #96]
++    stp     xzr, xzr, [x13, #112]
++    stp     xzr, xzr, [x13, #128]
++    stp     x18, x19, [x13, #144]
++    stp     x20, x21, [x13, #160]
++    stp     x22, x23, [x13, #176]
++    stp     x24, x25, [x13, #192]
++    stp     x26, x27, [x13, #208]
++    stp     x28, x29, [x13, #224]
++    str     x30, [x13, #240]
++    str     x12, [sp, #PN_CALL_SP]
++    add     x9, x17, #4          // Windows resumes at the RET after the fault site
++    str     x9, [sp, #PN_CALL_PC]
++    str     x15, [sp, #PN_CALL_PSTATE]
++
++    add     x13, sp, #(PN_CALL_FPSIMD + PN_CALL_VREGS)
++    mrs     x9, fpsr
++    mrs     x10, fpcr
++    stp     w9, w10, [x13, #(PN_CALL_FPSR - PN_CALL_VREGS)]
++    stp     q0, q1, [x13, #0]
++    stp     q2, q3, [x13, #32]
++    stp     q4, q5, [x13, #64]
++    stp     q6, q7, [x13, #96]
++    stp     q8, q9, [x13, #128]
++    stp     q10, q11, [x13, #160]
++    stp     q12, q13, [x13, #192]
++    stp     q14, q15, [x13, #224]
++    stp     q16, q17, [x13, #256]
++    stp     q18, q19, [x13, #288]
++    stp     q20, q21, [x13, #320]
++    stp     q22, q23, [x13, #352]
++    stp     q24, q25, [x13, #384]
++    stp     q26, q27, [x13, #416]
++    stp     q28, q29, [x13, #448]
++    stp     q30, q31, [x13, #480]
+     mov     x18, x11
+-    mov     x0, sp               // replace the saved x0 only on success
++    mov     x0, sp
+     mov     x1, x17
+     bl      pn_win32k_try_leaf
+     mov     x16, x0
+ 
+-    ldp     q0, q1, [sp, #128]
+-    ldp     q2, q3, [sp, #160]
+-    ldp     q4, q5, [sp, #192]
+-    ldp     q6, q7, [sp, #224]
+-    ldp     q8, q9, [sp, #256]
+-    ldp     q10, q11, [sp, #288]
+-    ldp     q12, q13, [sp, #320]
+-    ldp     q14, q15, [sp, #352]
+-    ldp     q16, q17, [sp, #384]
+-    ldp     q18, q19, [sp, #416]
+-    ldp     q20, q21, [sp, #448]
+-    ldp     q22, q23, [sp, #480]
+-    ldp     q24, q25, [sp, #512]
+-    ldp     q26, q27, [sp, #544]
+-    ldp     q28, q29, [sp, #576]
+-    ldp     q30, q31, [sp, #608]
+-    ldp     x9, x10, [sp, #112]
+-    msr     fpcr, x9
+-    msr     fpsr, x10
+-    ldp     x12, x15, [sp, #96]
+-    ldp     x18, x30, [sp, #80]
+-    ldp     x8, x17, [sp, #64]
+-    ldp     x6, x7, [sp, #48]
+-    ldp     x4, x5, [sp, #32]
+-    ldp     x2, x3, [sp, #16]
+-    ldp     x0, x1, [sp, #0]
++    add     x13, sp, #(PN_CALL_FPSIMD + PN_CALL_VREGS)
++    ldp     q0, q1, [x13, #0]
++    ldp     q2, q3, [x13, #32]
++    ldp     q4, q5, [x13, #64]
++    ldp     q6, q7, [x13, #96]
++    ldp     q8, q9, [x13, #128]
++    ldp     q10, q11, [x13, #160]
++    ldp     q12, q13, [x13, #192]
++    ldp     q14, q15, [x13, #224]
++    ldp     q16, q17, [x13, #256]
++    ldp     q18, q19, [x13, #288]
++    ldp     q20, q21, [x13, #320]
++    ldp     q22, q23, [x13, #352]
++    ldp     q24, q25, [x13, #384]
++    ldp     q26, q27, [x13, #416]
++    ldp     q28, q29, [x13, #448]
++    ldp     q30, q31, [x13, #480]
++    ldp     w9, w10, [x13, #(PN_CALL_FPSR - PN_CALL_VREGS)]
++    msr     fpsr, x9
++    msr     fpcr, x10
++
++    ldr     x12, [sp, #PN_CALL_SP]
++    ldr     x15, [sp, #PN_CALL_PSTATE]
++    ldr     x17, [sp, #PN_CALL_PC]
++    sub     x17, x17, #4
++    add     x13, sp, #PN_CALL_REGS
++    ldr     x18, [x13, #144]
++    ldr     x30, [x13, #240]
++    ldr     x8, [x13, #64]
++    ldp     x6, x7, [x13, #48]
++    ldp     x4, x5, [x13, #32]
++    ldp     x2, x3, [x13, #16]
++    ldp     x0, x1, [x13, #0]
+     mov     sp, x12
+     cbz     x16, .Lfallback
+     msr     nzcv, x15
+     ret

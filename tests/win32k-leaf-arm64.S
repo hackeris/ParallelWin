@@ -1,9 +1,9 @@
-// unsigned check_leaf_registers(entry, hwnd, atom, expected);
+// unsigned check_service_registers(entry, first, second, expected);
 // Call the win32u export directly so a user32 wrapper cannot alter the sample.
     .text
-    .globl check_leaf_registers
+    .globl check_service_registers
     .p2align 2
-check_leaf_registers:
+check_service_registers:
     stp     x29, x30, [sp, #-96]!
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
@@ -16,6 +16,10 @@ check_leaf_registers:
     mov     x22, x3
     mrs     x23, fpcr
     mrs     x24, fpsr
+    mov     x10, #0x400000   // non-default rounding mode
+    msr     fpcr, x10
+    mov     x10, #0x10       // inexact-operation flag
+    msr     fpsr, x10
     mov     x0, x1
     mov     x1, x2
     movi    v8.16b, #0xa5
@@ -40,11 +44,12 @@ check_leaf_registers:
     b.ne    .Lfinish
     mov     w8, #5
     mrs     x10, fpcr
-    cmp     x10, x23
+    mov     x11, #0x400000
+    cmp     x10, x11
     b.ne    .Lfinish
     mov     w8, #6
     mrs     x10, fpsr
-    cmp     x10, x24
+    cmp     x10, #0x10
     b.ne    .Lfinish
     mov     w8, #7
     movi    v0.16b, #0xa5

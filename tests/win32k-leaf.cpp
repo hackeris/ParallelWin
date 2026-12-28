@@ -12,10 +12,8 @@ constexpr UINT nested_property = WM_APP + 11;
 constexpr ULONG_PTR mark = 42;
 ATOM property_atom = 0;
 
-using GetPropStub = HANDLE (WINAPI*)(HWND, ATOM);
-
 #if defined(__aarch64__)
-extern "C" unsigned check_leaf_registers(GetPropStub entry, HWND hwnd, ATOM atom, ULONG_PTR expected);
+extern "C" unsigned check_service_registers(FARPROC entry, ULONG_PTR first, ULONG_PTR second, ULONG_PTR expected);
 #endif
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp)
@@ -137,11 +135,16 @@ int main(int argc, char* argv[])
     std::puts("WIN32K_LEAF nested window callback passed");
 
 #if defined(__aarch64__)
-    const auto stub = reinterpret_cast<GetPropStub>(GetProcAddress(GetModuleHandleW(L"win32u.dll"), "NtUserGetProp"));
-    if (!stub) return 5;
-    const unsigned result = check_leaf_registers(stub, child, property_atom, mark);
-    if (result) {
-        std::printf("WIN32K_LEAF register check failed: %u\n", result);
+    const auto win32u = GetModuleHandleW(L"win32u.dll");
+    const auto stub = GetProcAddress(win32u, "NtUserGetProp");
+    const auto placement_stub = GetProcAddress(win32u, "NtUserGetWindowPlacement");
+    if (!stub || !placement_stub) return 5;
+    const unsigned leaf = check_service_registers(stub, reinterpret_cast<ULONG_PTR>(child), property_atom, mark);
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    const unsigned full = check_service_registers(placement_stub, reinterpret_cast<ULONG_PTR>(parent),
+                                                   reinterpret_cast<ULONG_PTR>(&placement), TRUE);
+    if (leaf || full || placement.rcNormalPosition.left >= placement.rcNormalPosition.right) {
+        std::printf("WIN32K_LEAF register check failed: leaf=%u full=%u\n", leaf, full);
         return 5;
     }
     std::puts("WIN32K_LEAF guest registers and stack passed");

@@ -1,0 +1,162 @@
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+index f309819..6e68908 100644
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -23,8 +23,9 @@
+ #include <mutex>
+ #include <vector>
+ 
+ #include "../file.hpp"
++#include "../explorer_startup.hpp"
+ #include "../log.hpp"
+ #include "../syscall.hpp"
+ #include "../thread.hpp"
+ #include "../win32k/session.hpp"
+@@ -115,10 +116,16 @@ int listener(const std::string& address, bool messages) {
+     // A client that waits for the name may hold it for a moment.
+     for (int i = 0; i < 200; ++i) {
+         int s = bound_socket((messages ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_NONBLOCK, address + "+");
+         if (s >= 0) {
+-            ::listen(s, 0);
+-            return s;
++            if (::listen(s, 0) == 0) {
++                win32k::pipe_listeners().notify_all();
++                return s;
++            }
++            const int error = errno;
++            ::close(s);
++            errno = error;
++            return -1;
+         }
+         if (errno != EADDRINUSE) return -1;
+         ::usleep(500);
+     }
+@@ -229,28 +236,10 @@ NTSTATUS finish_now(Call& c, const std::shared_ptr<File>& f, NTSTATUS s, u64 inf
+ }
+ 
+ }  // namespace
+ 
+-NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::shared_ptr<File>& out) {
+-    if (name.empty()) {  // the file system root, which CreatePipe creates its pipe relative to
+-        out = make_fd_file(-1, false, Device::Pipe);
+-        out->pipe_dir = true;
+-        out->nt_path = kRoot;
+-        out->options = options;
+-        return st::SUCCESS;
+-    }
+-    {
+-        std::lock_guard lk(g_anonymous_mu);
+-        if (auto it = g_anonymous.find(name); it != g_anonymous.end()) {
+-            auto inst = it->second.lock();
+-            g_anonymous.erase(it);
+-            if (!inst || inst->client_fd < 0) return PIPE_NOT_AVAILABLE;
+-            out = pipe_file(std::exchange(inst->client_fd, -1), name, options, inst->messages);
+-            out->access = access;
+-            return st::SUCCESS;
+-        }
+-    }
+-    std::string base = address_base(name);
++static NTSTATUS connect_named_pipe(const std::string& base, const std::u16string& name, u32 access, u32 options,
++                                   std::shared_ptr<File>& out) {
+     bool any = false;
+     u32 missing = 0;
+     for (u32 i = 0; i < kMaxInstances && missing < 4; ++i) {
+         std::string address = base + std::to_string(i);
+@@ -270,18 +259,50 @@ NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::sha
+         }
+         if (address_taken(address)) any = true, missing = 0;
+         else ++missing;
+     }
+-    if (!any && upcase(name) == u"WKSSVC" && win32k::want_services()) {  // it starts when it is asked for
+-        static std::atomic<bool> gave_up{false};
+-        win32k::want_workstation();
+-        for (int k = 0; k < 600 && !gave_up; ++k) {
+-            ::usleep(15000);
+-            if (address_taken(base + "1") || address_taken(base + "2")) return pipe_open(name, access, options, out);
++    return any ? PIPE_NOT_AVAILABLE : st::OBJECT_NAME_NOT_FOUND;  // all busy: WaitNamedPipe, then again
++}
++
++NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::shared_ptr<File>& out) {
++    if (name.empty()) {  // the file system root, which CreatePipe creates its pipe relative to
++        out = make_fd_file(-1, false, Device::Pipe);
++        out->pipe_dir = true;
++        out->nt_path = kRoot;
++        out->options = options;
++        return st::SUCCESS;
++    }
++    {
++        std::lock_guard lk(g_anonymous_mu);
++        if (auto it = g_anonymous.find(name); it != g_anonymous.end()) {
++            auto inst = it->second.lock();
++            g_anonymous.erase(it);
++            if (!inst || inst->client_fd < 0) return PIPE_NOT_AVAILABLE;
++            out = pipe_file(std::exchange(inst->client_fd, -1), name, options, inst->messages);
++            out->access = access;
++            return st::SUCCESS;
+         }
+-        gave_up = true;
+     }
+-    return any ? PIPE_NOT_AVAILABLE : st::OBJECT_NAME_NOT_FOUND;  // all busy: WaitNamedPipe, then again
++    const std::string base = address_base(name);
++    auto& listeners = win32k::pipe_listeners();
++    u32 seen = listeners.seq.load(std::memory_order_acquire);
++    NTSTATUS status = connect_named_pipe(base, name, access, options, out);
++    // Workstation starts on demand. Read the generation before checking the
++    // listener so one created during connect or the request cannot be missed.
++    static std::atomic<bool> gave_up{false};
++    if (status != st::OBJECT_NAME_NOT_FOUND || gave_up.load(std::memory_order_relaxed) ||
++        upcase(name) != u"WKSSVC" || !win32k::want_services()) return status;
++    StartupSpan start("workstation-pipe", startup_services_enabled());
++    win32k::want_workstation();
++    const u64 end = win32k::now_ms() + 9000;
++    for (u64 now = win32k::now_ms(); now < end; now = win32k::now_ms()) {
++        listeners.wait(seen, end - now);
++        seen = listeners.seq.load(std::memory_order_acquire);
++        status = connect_named_pipe(base, name, access, options, out);
++        if (status != st::OBJECT_NAME_NOT_FOUND) return status;
++    }
++    gave_up.store(true, std::memory_order_relaxed);
++    return status;
+ }
+ 
+ // NtCreateNamedPipeFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, ShareAccess,
+ //   CreateDisposition, CreateOptions, NamedPipeType, ReadMode, CompletionMode, MaximumInstances,
+diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
+index b69f35b..a1b1206 100644
+--- a/kernel/src/win32k/session.cpp
++++ b/kernel/src/win32k/session.cpp
+@@ -42,8 +42,9 @@ struct Root {
+     u64 id;
+     u64 bump;
+     u64 bins[kBins];  // free blocks by size class, linked through their first word
+     u64 slots[SLOT_COUNT];
++    ShmEvent pipe_listeners;
+ };
+ 
+ struct Block {  // in front of every allocation
+     u32 magic;
+@@ -277,8 +278,10 @@ void ShmEvent::wait(u32 seen, u64 ms) {
+     timespec ts{static_cast<time_t>(ms / 1000), static_cast<long>(ms % 1000) * 1000000};
+     futex(&seq, FUTEX_WAIT, seen, &ts);
+ }
+ 
++ShmEvent& pipe_listeners() { return root()->pipe_listeners; }
++
+ // ---- memory -------------------------------------------------------------------------------
+ 
+ u64 shm_alloc(u64 size) {
+     HeapGuard g;
+diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
+index cd0db39..181c1f6 100644
+--- a/kernel/src/win32k/session.hpp
++++ b/kernel/src/win32k/session.hpp
+@@ -124,8 +124,9 @@ struct ShmEvent {
+     void notify_all();
+     // Until notified after `seen` was read, or the timeout.
+     void wait(u32 seen, u64 timeout_ms);
+ };
++ShmEvent& pipe_listeners();  // a named pipe in this session started listening
+ 
+ // ---- the session's root -------------------------------------------------------------------
+ 
+ // Each module keeps its shared state in a slot, made on first use (under the lock).
