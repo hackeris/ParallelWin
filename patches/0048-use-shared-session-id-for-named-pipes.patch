@@ -1,0 +1,25 @@
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+index a3ce4aa..f309819 100644
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -13,7 +13,6 @@
+ #include <poll.h>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+-#include <sys/stat.h>
+ #include <sys/un.h>
+ #include <unistd.h>
+ 
+@@ -67,10 +66,8 @@ std::mutex g_anonymous_mu;
+ std::map<std::u16string, std::weak_ptr<PipeInstance>> g_anonymous;
+ 
+ std::string address_base(const std::u16string& name) {
+-    static const u64 session = [] {
+-        struct stat sb;
+-        return fstat(win32k::kSessionFd, &sb) == 0 ? static_cast<u64>(sb.st_ino) : static_cast<u64>(getpid());
+-    }();
++    // Both ends use the shared session identity, including on hosts that deny fstat on the session descriptor.
++    const u64 session = win32k::session_id();
+     std::u16string upper = upcase(name);
+     // Other names of the pipe of lsass, as the registry has them for the driver (Services\Npfs\Aliases).
+     for (const char16_t* alias : {u"LSARPC", u"SAMR", u"NETLOGON"})

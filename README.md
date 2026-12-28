@@ -312,7 +312,7 @@ zig c++ -target aarch64-windows-gnu -O2 -std=c++20 -Wl,--subsystem,windows tests
   -o ParallelWin-Explorer-Navigation.exe -luser32 -lgdi32
 ```
 
-在同一分辨率下将资源管理器的回收站窗口最大化。先确认「此电脑」左侧入口、顶部返回按钮和 C、D 盘蓝色容量条的位置，再回到回收站。在「运行」中打开探针并传入一个逗号分隔的参数，顺序为入口 X、入口 Y、返回 X、返回 Y、第一条容量条 X、第二条容量条 X、两条容量条共用的 Y、重复次数。探针等资源管理器回到前台，从点击开始计时，检测两条容量条出现后返回回收站。在 `C:\\ExplorerNavigation.txt` 中，`EXPLORER_NAV` 的两个时间值给出最后一次未检出到首次检出的区间，测量终点在 Windows 合成画面，鸿蒙屏幕的最终刷新发生在后续。
+在同一分辨率下将资源管理器的回收站窗口最大化。先确认「此电脑」左侧入口、顶部返回按钮和 C、D 盘蓝色容量条的位置，再回到回收站。在「运行」中打开探针并传入一个逗号分隔的参数，顺序为入口 X、入口 Y、返回 X、返回 Y、第一条容量条 X、第二条容量条 X、两条容量条共用的 Y、重复次数。探针等资源管理器回到前台，从点击开始计时，检测两条容量条出现后返回回收站。在 `C:\ExplorerNavigation.txt` 中，`EXPLORER_NAV` 的两个时间值给出最后一次未检出到首次检出的区间，测量终点在 Windows 合成画面，鸿蒙屏幕的最终刷新发生在后续。
 
 比较直调开关时，将 `trace.explorer` 和 `trace.latency` 置为 `0`。按 `0,1,1,0,1,0,0,1` 的顺序设置 `trace.win32k-direct`，每次改动后重开 Windows。等回收站窗口绘制稳定后运行探针，每次测量四次导航，将第一次和后三次分别统计。确认开启组日志里有 `direct ARM64 leaf dispatch active in a window callback`，然后恢复原调试设置。SLG-W10 的 2800×1840 桌面上，本轮探针参数为 `175,1402,50,415,675,1300,611,4`。
 
@@ -321,6 +321,17 @@ zig c++ -target aarch64-windows-gnu -O2 -std=c++20 -Wl,--subsystem,windows tests
 签名 Release 1000094 默认启用这两项查询的 ARM64 直调。SLG-W10 上通过了 1024 次挂起和恢复、x64 窗口回调和并发查询，以及三次「此电脑」导航。首次出现 C、D 盘容量条约耗时 2.00 秒。原版记事本从 D 盘打开 UTF-8 文件，通过鸿蒙拼音输入「测试」，按 Ctrl+S 保存并重新打开，宿主读回内容逐字节一致。开启逐调用日志后，两项查询均出现在普通分发的日志中。将直调开关显式设为 `0` 后，ARM64 探针也通过了回调、寄存器和线程控制测试。
 
 Release 1000163 启用 `trace.native-direct` 与启动诊断后，SLG-W10 上重复四次「此电脑」导航，出现 C、D 盘容量条用时 0.74–0.89 秒。相同 Windows 11 25H2 镜像、240 DPI、C 和 D 盘的 Android 对照包重复四次测得 0.32–0.50 秒。这个对照覆盖已打开的窗口内导航。
+
+在新会话中首次打开「此电脑」时，Release 1000168 的容量条出现在点击后 10.19–11.78 秒的截图区间。Explorer 为打开 Workstation 服务的命名管道进入了一次 9.53 秒的 `NtCreateFile`。服务已开始监听，但系统拒绝查询会话内存描述符的 inode 后，客户端和服务端分别用了各自的 PID 生成管道地址。
+
+Release 1000169 用已有的共享会话 ID 为命名管道命名。相同流程中，这次打开用时 0.17 秒，两条容量条出现在 0.59–2.20 秒的截图区间。Android 对照样本为 0.31–0.95 秒。测试打开相同的 C、D 盘布局，鸿蒙的 D 盘为下载目录，Android 的 D 盘为对照包私有目录。
+
+跨进程管道可用下列探针复测。在 Windows 的「运行」中打开生成的程序，检查 `C:\NamedPipeProbe.txt` 中的 `PIPE PASS`。
+
+```bash
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode -Wl,--subsystem,windows \
+  tests/named-pipe.cpp -o NamedPipeProbe.exe
+```
 
 运行 `ParallelWin-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
 
