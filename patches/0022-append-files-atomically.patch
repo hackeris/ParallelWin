@@ -1,0 +1,127 @@
+diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
+--- a/kernel/src/file.hpp
++++ b/kernel/src/file.hpp
+@@ -58,6 +58,7 @@
+     bool shared() const override { return wait_on != nullptr || Object::shared(); }
+
+     std::mutex mu;
++    int append_fd = -1;  // Lazily opened under mu, or fd itself if opened to append only.
+     // The current offset is the host descriptor's, which duplicates share, in other processes too.
+     u64 pos() const { off_t p = ::lseek(fd, 0, SEEK_CUR); return p < 0 ? 0 : static_cast<u64>(p); }
+     void set_pos(u64 p) { ::lseek(fd, static_cast<off_t>(p), SEEK_SET); }
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -28,12 +28,13 @@
+     if (fd >= 0) ::close(fd);
+ }
+
+-int reopen_file(int fd) {
++int reopen_file(int fd, bool append) {
+     char path[32];
+     std::snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+     int mode = fcntl(fd, F_GETFL);
+-    int own = mode < 0 ? -1 : ::open(path, (mode & O_ACCMODE) | O_CLOEXEC);
+-    return own >= 0 ? own : dup(fd);
++    int own = mode < 0 ? -1 : ::open(path, (mode & O_ACCMODE) | O_CLOEXEC | (append ? O_APPEND : 0));
++    // A duplicate shares status flags with fd. It cannot serve as an independent append open.
++    return own >= 0 || append ? own : dup(fd);
+ }
+
+ void Section::use_file(int file) {
+diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
+--- a/kernel/src/image.hpp
++++ b/kernel/src/image.hpp
+@@ -89,7 +89,7 @@
+     std::u16string nt_path;  // for images: \??\C:\... of the file
+     void use_file(int file);  // takes it for its own; `image` is set already
+ };
+-int reopen_file(int fd);  // an open file of its own for fd's file: what it is marked with ends with it
++int reopen_file(int fd, bool append = false);  // An independent append open may fail.
+
+ // ---- x64 programs ---------------------------------------------------------------------------
+ // Windows brings their translator, xtajit64.dll; docs/architecture.md says what the kernel does for it. In the process of such
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -69,6 +69,7 @@
+             (directory ? rmdir(host_path.c_str()) : unlink(host_path.c_str())) != 0)
+             PN_TRACE("    %s stays: %s", host_path.c_str(), std::strerror(errno));
+     }
++    if (append_fd >= 0 && append_fd != fd) ::close(append_fd);
+     if (fd >= 0 && owns_fd) ::close(fd);
+ }
+
+@@ -193,6 +194,10 @@
+     return access & (0x2 | 0x4 | 0x40000000 | 0x10000000 | 0x02000000);  // WRITE/APPEND/GENERIC_WRITE/ALL/MAX
+ }
+
++static bool append_only(u32 access) {
++    return (access & 6) == 4 && !(access & 0x52000000);
++}
++
+ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 iosb, u32 disposition,
+                           u32 options, u32 share, u64 ea = 0, u32 ea_len = 0, u32 attributes = 0) {
+     std::u16string path;
+@@ -301,7 +306,8 @@
+     if (dir) {
+         fd = ::open(rp.host.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+     } else {
+-        fd = wants_write(access) ? ::open(rp.host.c_str(), O_RDWR | O_CLOEXEC) : -1;
++        const int flags = O_RDWR | O_CLOEXEC | (append_only(access) ? O_APPEND : 0);
++        fd = wants_write(access) ? ::open(rp.host.c_str(), flags) : -1;
+         if (fd < 0) fd = ::open(rp.host.c_str(), O_RDONLY | O_CLOEXEC);
+     }
+     if (fd < 0) return errno_status(errno);
+@@ -401,6 +407,28 @@
+     return st::SUCCESS;
+ }
+
++// Called with file.mu held. On a regular write handle, use a separate open file
++// description so append mode cannot change later positional writes.
++static ssize_t append_to_file(File& file, const void* buf, size_t len) {
++    if (file.append_fd < 0) {
++        const int flags = fcntl(file.fd, F_GETFL);
++        if (flags < 0) return -1;
++        if ((flags & O_ACCMODE) == O_RDONLY) {
++            errno = EBADF;
++            return -1;
++        }
++        file.append_fd = flags & O_APPEND ? file.fd : reopen_file(file.fd, true);
++        if (file.append_fd < 0) return -1;
++    }
++    // write selects EOF and appends atomically with respect to other opens.
++    const ssize_t n = ::write(file.append_fd, buf, len);
++    if (n > 0 && file.append_fd != file.fd) {
++        const off_t pos = lseek(file.append_fd, 0, SEEK_CUR);
++        if (pos >= 0) file.set_pos(static_cast<u64>(pos));
++    }
++    return n;
++}
++
+ NTSYS(NtWriteFile) {
+     NTSTATUS s;
+     auto f = file_of(c.arg(0), s);
+@@ -428,17 +456,14 @@
+     } else {
+         std::lock_guard lk(f->mu);
+         int64_t off = off_ptr ? *gp<int64_t>(off_ptr) : -2;
+-        u64 at;
+         // FILE_WRITE_TO_END_OF_FILE, or a file opened to append (FILE_APPEND_DATA without FILE_WRITE_DATA).
+-        if (off == -1 || ((f->access & 6) == 4 && !(f->access & 0x52000000))) {
+-            struct stat sb;
+-            fstat(f->fd, &sb);
+-            at = sb.st_size;
++        if (off == -1 || append_only(f->access)) {
++            n = append_to_file(*f, gp<void>(buf), len);
+         } else {
+-            at = (off == -2 || !off_ptr) ? f->pos() : static_cast<u64>(off);
++            const u64 at = (off == -2 || !off_ptr) ? f->pos() : static_cast<u64>(off);
++            n = pwrite(f->fd, gp<void>(buf), len, at);
++            if (n > 0) f->set_pos(at + n);
+         }
+-        n = pwrite(f->fd, gp<void>(buf), len, at);
+-        if (n > 0) f->set_pos(at + n);
+     }
+     if (n < 0) return errno_status(errno);
+     complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, n);
