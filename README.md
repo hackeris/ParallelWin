@@ -432,6 +432,40 @@ done
 
 开启图形加速，用「导入并启用 OpenGL 加速」导入探针。传入 `msaa` 一并验证 4× 多采样路径，传入 `compat` 验证兼容上下文。签名 Release 1000124 在 Maleoon 920 上通过 ARM64 和 x64 的重叠图元乘积混合、显式同步后的滤色混合，以及不同样本颜色的解析和读回。x64 兼容上下文的单采样测试也通过。日志输出 `OPENGL_ADVANCED_BLEND_OK`。 [OpenGL 高级混合规范](https://registry.khronos.org/OpenGL/extensions/KHR/KHR_blend_equation_advanced.txt) · [Vulkan 片元颜色附件读取](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
 
+### OpenGL 实例化绘制
+
+宿主支持实例化时，桥接层公开 `GL_ARB_draw_instanced` 和 `GL_ARB_instanced_arrays`。探针以 3.3 Core 或兼容上下文检查顶点属性除数、索引和负顶点基址、零实例、错误查询、像素读回及上屏。用「导入并启用 OpenGL 加速」运行探针，传入 `compat` 时使用兼容上下文和客户端索引。 [实例化绘制规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_draw_instanced.txt) · [实例化顶点数组规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_instanced_arrays.txt)
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -std=c++20 tests/opengl-instancing.cpp \
+    -o "ParallelWin-OpenGL-Instancing-$cpu.exe" -lopengl32 -luser32 -lgdi32
+done
+```
+
+用 raylib 5.5 的 `shaders_mesh_instancing.c` 测试应用级兼容性。该示例的片元着色器会读取 `fragColor`，构建测试资源时将顶点着色器的这一输出初始化为白色。将 `RAYLIB_SOURCE` 指向该版本的源码目录，分别构建两个架构的示例及其着色器资源。
+
+```bash
+for cpu in aarch64 x86_64; do
+  dir="raylib-instancing-$cpu"
+  mkdir -p "$dir/resources/shaders/glsl330"
+  shaders="$RAYLIB_SOURCE/examples/shaders/resources/shaders/glsl330"
+  cp "$shaders/lighting.fs" "$dir/resources/shaders/glsl330/"
+  sed 's|//fragColor = vertexColor;|fragColor = vec4(1.0);|' "$shaders/lighting_instancing.vs" \
+    > "$dir/resources/shaders/glsl330/lighting_instancing.vs"
+  zig cc -target "$cpu-windows-gnu" -O2 -std=gnu99 -DPLATFORM_DESKTOP -DPLATFORM_DESKTOP_GLFW \
+    -DGRAPHICS_API_OPENGL_33 \
+    -I"$RAYLIB_SOURCE/src" -I"$RAYLIB_SOURCE/src/external/glfw/include" \
+    "$RAYLIB_SOURCE"/src/{rcore,rshapes,rtextures,rtext,rmodels,rglfw,utils}.c \
+    "$RAYLIB_SOURCE/examples/shaders/shaders_mesh_instancing.c" \
+    -o "$dir/raylib-instancing.exe" -lopengl32 -lgdi32 -lwinmm -lshell32 -luser32
+done
+```
+
+为示例 EXE 启用随包 OpenGL 驱动，在 EXE 同级放置完整的 `resources` 目录。应用面板以绝对路径启动程序时使用其所在目录作为工作目录，由示例自行加载相对路径的着色器。 [raylib 5.5 实例化示例](https://github.com/raysan5/raylib/blob/c1ab645ca298a2801097931d1079b10ff7eb9df8/examples/shaders/shaders_mesh_instancing.c)
+
+签名 Release 1000130 在 Maleoon 920 上通过 ARM64 和 x64 的 Core 与兼容上下文像素探针，日志输出 `OPENGL_INSTANCING_OK`。两种架构的 raylib 示例均通过随包 Zink 加载着色器，并在 Windows 窗口内呈现 10000 个立方体。
+
 ### SDL 3 渲染验证
 
 将 `SDL3_SDK` 指向解压后的 SDL 3.2.30 Windows SDK，分别为 ARM64 和 x64 构建探针。使用 SDK 中同架构的 `SDL3.dll`，将 EXE 和 DLL 放在同一目录。 [SDL 3.2.30 官方发布](https://github.com/libsdl-org/SDL/releases/tag/release-3.2.30)

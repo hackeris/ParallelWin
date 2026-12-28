@@ -30,8 +30,10 @@ constexpr Extension kOptionalExtensions[] = {
     {kAdvancedBlend, "GL_KHR_blend_equation_advanced"},
     {kAdvancedBlend, "GL_KHR_blend_equation_advanced_coherent"},
     {kDualBlend, "GL_ARB_blend_func_extended"},
+    {kInstancing, "GL_ARB_draw_instanced"},
+    {kInstancing, "GL_ARB_instanced_arrays"},
 };
-constexpr uint32_t kOptionalFeatures = kSamplerObjects | kTimerQueries | kAdvancedBlend | kDualBlend;
+constexpr uint32_t kOptionalFeatures = kSamplerObjects | kTimerQueries | kAdvancedBlend | kDualBlend | kInstancing;
 
 struct KmtEscape {
     UINT adapter, device, type, flags;
@@ -360,6 +362,36 @@ void APIENTRY vertex_attrib_pointer(GLuint index, GLint size, GLenum type, GLboo
 
 void APIENTRY enable_vertex_attrib_array(GLuint index) { gl_call(Op::EnableVertexAttribArray, {index}); }
 void APIENTRY disable_vertex_attrib_array(GLuint index) { gl_call(Op::DisableVertexAttribArray, {index}); }
+void APIENTRY vertex_attrib_divisor(GLuint index, GLuint divisor) { gl_call(Op::VertexAttribDivisor, {index, divisor}); }
+
+void APIENTRY vertex_attrib_4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+{
+    gl_call(Op::VertexAttrib4f, {index, std::bit_cast<uint32_t>(x), std::bit_cast<uint32_t>(y),
+                               std::bit_cast<uint32_t>(z), std::bit_cast<uint32_t>(w)});
+}
+
+template<size_t count>
+void APIENTRY vertex_attrib_fv(GLuint index, const GLfloat* values)
+{
+    if (!values) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    GLfloat components[4] = {0.f, 0.f, 0.f, 1.f};
+    std::memcpy(components, values, count * sizeof(GLfloat));
+    vertex_attrib_4f(index, components[0], components[1], components[2], components[3]);
+}
+
+template<VertexAttribValue type, class T>
+void APIENTRY get_vertex_attrib(GLuint index, GLenum name, T* values)
+{
+    if (!values) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    const uint32_t bytes = (name == GL_CURRENT_VERTEX_ATTRIB ? 4 : 1) * sizeof(T);
+    gl_call(Op::GetVertexAttrib, {index, name, static_cast<uint32_t>(type)}, nullptr, 0, values, bytes);
+}
 
 GLint location(Op op, GLuint program, const GLchar* name)
 {
@@ -372,6 +404,12 @@ GLint APIENTRY get_attrib_location(GLuint program, const GLchar* name) { return 
 GLint APIENTRY get_uniform_location(GLuint program, const GLchar* name) { return location(Op::GetUniformLocation, program, name); }
 GLint APIENTRY get_frag_data_location(GLuint program, const GLchar* name) { return location(Op::GetFragDataLocation, program, name); }
 GLint APIENTRY get_frag_data_index(GLuint program, const GLchar* name) { return location(Op::GetFragDataIndex, program, name); }
+
+void APIENTRY bind_attrib_location(GLuint program, GLuint index, const GLchar* name)
+{
+    const auto size = std::strlen(name) + 1;
+    if (size <= kTransferBytes) gl_call(Op::BindAttribLocation, {program, index}, name, size);
+}
 
 void APIENTRY bind_frag_data_location_indexed(GLuint program, GLuint color, GLuint index, const GLchar* name)
 {
@@ -390,10 +428,10 @@ void APIENTRY uniform_1i(GLint location, GLint value)
     gl_call(Op::Uniform1i, {static_cast<uint32_t>(location), static_cast<uint32_t>(value)});
 }
 
-template<uint32_t Components>
-void APIENTRY uniform_fv(GLint location, GLsizei count, const GLfloat* values)
+template<Op op, uint32_t Components, class T>
+void APIENTRY uniform_vector(GLint location, GLsizei count, const T* values)
 {
-    constexpr uint32_t vector_bytes = Components * sizeof(GLfloat);
+    constexpr uint32_t vector_bytes = Components * sizeof(T);
     if (count < 0 || static_cast<uint32_t>(count) > kTransferBytes / vector_bytes) {
         bridge_error = GL_INVALID_VALUE;
         return;
@@ -403,7 +441,13 @@ void APIENTRY uniform_fv(GLint location, GLsizei count, const GLfloat* values)
         bridge_error = GL_INVALID_VALUE;
         return;
     }
-    gl_call(Op::UniformFloats, {static_cast<uint32_t>(location), Components}, values, bytes);
+    gl_call(op, {static_cast<uint32_t>(location), Components}, values, bytes);
+}
+
+template<uint32_t Components>
+void APIENTRY uniform_fv(GLint location, GLsizei count, const GLfloat* values)
+{
+    uniform_vector<Op::UniformFloats, Components>(location, count, values);
 }
 
 void APIENTRY uniform_1f(GLint location, GLfloat x) { uniform_fv<1>(location, 1, &x); }
@@ -785,7 +829,7 @@ bool lay_out_client_streams(const Context& context, ClientStreams& streams, uint
     return true;
 }
 
-bool draw_client_arrays(GLenum primitive, GLint first, GLsizei count)
+bool draw_client_arrays(GLenum primitive, GLint first, GLsizei count, GLsizei instances = 0)
 {
     if (!current.state || current.state->core || current.state->vertex_array || count == 0) return false;
     auto& state = *current.state;
@@ -815,13 +859,14 @@ bool draw_client_arrays(GLenum primitive, GLint first, GLsizei count)
                 std::memcpy(output + uint64_t(i) * item_bytes, input + uint64_t(i) * stride, item_bytes);
         }
     }
-    gl_call(Op::DrawClientArrays, {primitive, static_cast<uint32_t>(first), static_cast<uint32_t>(count), stream_count},
-            block.data(), static_cast<uint32_t>(block.size()));
+    gl_call(Op::DrawClientArrays,
+            {primitive, static_cast<uint32_t>(first), static_cast<uint32_t>(count), stream_count,
+             static_cast<uint32_t>(instances)}, block.data(), static_cast<uint32_t>(block.size()));
     return true;
 }
 
 bool draw_client_elements(Context& state, GLenum mode, GLsizei count, GLenum type, const void* indices,
-                          GLint base_vertex)
+                          GLint base_vertex, GLsizei instances = 0)
 {
     const uint32_t index_bytes = client_index_bytes(type);
     if (!index_bytes || count < 0) {
@@ -883,7 +928,8 @@ bool draw_client_elements(Context& state, GLenum mode, GLsizei count, GLenum typ
         }
     }
     gl_call(Op::DrawClientElements, {mode, static_cast<uint32_t>(count), type,
-        static_cast<uint32_t>(base_vertex), stream_count}, block.data(), static_cast<uint32_t>(block.size()));
+        static_cast<uint32_t>(base_vertex), stream_count, static_cast<uint32_t>(instances)},
+        block.data(), static_cast<uint32_t>(block.size()));
     return true;
 }
 
@@ -895,6 +941,38 @@ void APIENTRY draw_elements_base_vertex(GLenum mode, GLsizei count, GLenum type,
     const auto offset = reinterpret_cast<uintptr_t>(indices);
     gl_call(Op::DrawElementsBaseVertex, {mode, static_cast<uint32_t>(count), type,
         static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32), static_cast<uint32_t>(base_vertex)});
+}
+
+void APIENTRY draw_arrays_instanced(GLenum mode, GLint first, GLsizei count, GLsizei instances)
+{
+    if (instances < 0) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    if (instances && draw_client_arrays(mode, first, count, instances)) return;
+    gl_call(Op::DrawArraysInstanced, {mode, static_cast<uint32_t>(first), static_cast<uint32_t>(count),
+                                    static_cast<uint32_t>(instances)});
+}
+
+void APIENTRY draw_elements_instanced_base_vertex(GLenum mode, GLsizei count, GLenum type, const void* indices,
+                                                GLsizei instances, GLint base_vertex)
+{
+    if (instances < 0) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    if (auto* state = current.state; instances && state && !state->core && !state->vertex_array &&
+        draw_client_elements(*state, mode, count, type, indices, base_vertex, instances)) return;
+    const auto offset = reinterpret_cast<uintptr_t>(indices);
+    gl_call(Op::DrawElementsInstancedBaseVertex, {mode, static_cast<uint32_t>(count), type,
+        static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32), static_cast<uint32_t>(base_vertex),
+        static_cast<uint32_t>(instances)});
+}
+
+void APIENTRY draw_elements_instanced(GLenum mode, GLsizei count, GLenum type, const void* indices,
+                                     GLsizei instances)
+{
+    draw_elements_instanced_base_vertex(mode, count, type, indices, instances, 0);
 }
 }
 
@@ -1050,9 +1128,19 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
         GL_FUNCTION("glVertexAttribPointer", vertex_attrib_pointer),
         GL_FUNCTION("glEnableVertexAttribArray", enable_vertex_attrib_array),
         GL_FUNCTION("glDisableVertexAttribArray", disable_vertex_attrib_array),
+        GL_FUNCTION("glVertexAttrib4f", vertex_attrib_4f),
+        GL_FUNCTION("glVertexAttrib1fv", vertex_attrib_fv<1>),
+        GL_FUNCTION("glVertexAttrib2fv", vertex_attrib_fv<2>),
+        GL_FUNCTION("glVertexAttrib3fv", vertex_attrib_fv<3>),
+        GL_FUNCTION("glVertexAttrib4fv", vertex_attrib_fv<4>),
         GL_FUNCTION("glGetAttribLocation", get_attrib_location),
+        GL_FUNCTION("glBindAttribLocation", bind_attrib_location),
         GL_FUNCTION("glGetUniformLocation", get_uniform_location),
         GL_FUNCTION("glUniform1i", uniform_1i),
+        GL_FUNCTION("glUniform1iv", (uniform_vector<Op::UniformInts, 1, GLint>)),
+        GL_FUNCTION("glUniform2iv", (uniform_vector<Op::UniformInts, 2, GLint>)),
+        GL_FUNCTION("glUniform3iv", (uniform_vector<Op::UniformInts, 3, GLint>)),
+        GL_FUNCTION("glUniform4iv", (uniform_vector<Op::UniformInts, 4, GLint>)),
         GL_FUNCTION("glUniform1f", uniform_1f),
         GL_FUNCTION("glUniform2f", uniform_2f),
         GL_FUNCTION("glUniform3f", uniform_3f),
@@ -1134,6 +1222,23 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
     };
     for (const auto& fn : functions) {
         if (std::strcmp(name, fn.name) == 0) return fn.proc;
+    }
+    if (current.state->features & kInstancing) {
+        const GlFunction instanced_functions[] = {
+            GL_FUNCTION("glDrawArraysInstanced", draw_arrays_instanced),
+            GL_FUNCTION("glDrawArraysInstancedARB", draw_arrays_instanced),
+            GL_FUNCTION("glDrawElementsInstanced", draw_elements_instanced),
+            GL_FUNCTION("glDrawElementsInstancedARB", draw_elements_instanced),
+            GL_FUNCTION("glDrawElementsInstancedBaseVertex", draw_elements_instanced_base_vertex),
+            GL_FUNCTION("glVertexAttribDivisor", vertex_attrib_divisor),
+            GL_FUNCTION("glVertexAttribDivisorARB", vertex_attrib_divisor),
+            GL_FUNCTION("glGetVertexAttribiv", (get_vertex_attrib<VertexAttribValue::Int, GLint>)),
+            GL_FUNCTION("glGetVertexAttribfv", (get_vertex_attrib<VertexAttribValue::Float, GLfloat>)),
+            GL_FUNCTION("glGetVertexAttribdv", (get_vertex_attrib<VertexAttribValue::Double, GLdouble>)),
+        };
+        for (const auto& fn : instanced_functions) {
+            if (std::strcmp(name, fn.name) == 0) return fn.proc;
+        }
     }
     if (current.state->features & kSamplerObjects) {
         const GlFunction sampler_functions[] = {
@@ -1402,6 +1507,8 @@ EXPORT void APIENTRY glClearDepth(GLclampd value)
 }
 EXPORT void APIENTRY glDepthFunc(GLenum func) { gl_call(Op::DepthFunc, {func}); }
 EXPORT void APIENTRY glDepthMask(GLboolean enabled) { gl_call(Op::DepthMask, {enabled}); }
+EXPORT void APIENTRY glCullFace(GLenum mode) { gl_call(Op::CullFace, {mode}); }
+EXPORT void APIENTRY glFrontFace(GLenum mode) { gl_call(Op::FrontFace, {mode}); }
 EXPORT void APIENTRY glClearStencil(GLint value) { gl_call(Op::ClearStencil, {static_cast<uint32_t>(value)}); }
 EXPORT void APIENTRY glStencilFunc(GLenum func, GLint ref, GLuint mask)
 {
@@ -1504,6 +1611,15 @@ EXPORT void APIENTRY glBindTexture(GLenum target, GLuint name) { gl_call(Op::Bin
 EXPORT void APIENTRY glTexParameteri(GLenum target, GLenum name, GLint value)
 {
     gl_call(Op::TexParameteri, {target, name, static_cast<uint32_t>(value)});
+}
+
+EXPORT void APIENTRY glTexParameteriv(GLenum target, GLenum name, const GLint* values)
+{
+    if (!values) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    gl_call(Op::TexParameteriv, {target, name}, values, texture_parameter_bytes(name));
 }
 
 EXPORT void APIENTRY glPixelStorei(GLenum name, GLint value)

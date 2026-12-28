@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+#include <utility>
 
 namespace {
 using namespace pntgl;
@@ -37,12 +38,16 @@ struct OpenGL {
     GL_ENTRY(ClearDepth);
     GL_ENTRY(DepthFunc);
     GL_ENTRY(DepthMask);
+    GL_ENTRY(CullFace);
+    GL_ENTRY(FrontFace);
     GL_ENTRY(ClearStencil);
     GL_ENTRY(StencilFunc);
     GL_ENTRY(StencilMask);
     GL_ENTRY(StencilOp);
     GL_ENTRY(DrawArrays);
     GL_ENTRY(DrawElementsBaseVertex);
+    GL_ENTRY(DrawArraysInstanced);
+    GL_ENTRY(DrawElementsInstancedBaseVertex);
     GL_ENTRY(ReadPixels);
     GL_ENTRY(Enable);
     GL_ENTRY(Disable);
@@ -59,6 +64,7 @@ struct OpenGL {
     GL_ENTRY(BindTexture);
     GL_ENTRY(DeleteTextures);
     GL_ENTRY(TexParameteri);
+    GL_ENTRY(TexParameteriv);
     GL_ENTRY(GenSamplers);
     GL_ENTRY(DeleteSamplers);
     GL_ENTRY(IsSampler);
@@ -136,15 +142,25 @@ struct OpenGL {
     GL_ENTRY(GetBufferSubData);
     GL_ENTRY(DeleteBuffers);
     GL_ENTRY(VertexAttribPointer);
+    GL_ENTRY(VertexAttribDivisor);
+    GL_ENTRY(VertexAttrib4f);
+    GL_ENTRY(GetVertexAttribiv);
+    GL_ENTRY(GetVertexAttribfv);
+    GL_ENTRY(GetVertexAttribdv);
     GL_ENTRY(EnableVertexAttribArray);
     GL_ENTRY(DisableVertexAttribArray);
     GL_ENTRY(GetAttribLocation);
+    GL_ENTRY(BindAttribLocation);
     GL_ENTRY(GetUniformLocation);
     GL_ENTRY(BindFragDataLocation);
     GL_ENTRY(BindFragDataLocationIndexed);
     GL_ENTRY(GetFragDataLocation);
     GL_ENTRY(GetFragDataIndex);
     GL_ENTRY(Uniform1i);
+    GL_ENTRY(Uniform1iv);
+    GL_ENTRY(Uniform2iv);
+    GL_ENTRY(Uniform3iv);
+    GL_ENTRY(Uniform4iv);
     GL_ENTRY(Uniform1fv);
     GL_ENTRY(Uniform2fv);
     GL_ENTRY(Uniform3fv);
@@ -249,12 +265,14 @@ struct Context {
     EGLSurface pbuffer = EGL_NO_SURFACE;
     uint32_t width = 0, height = 0;
     GLint default_read_buffer = GL_BACK;
+    GLenum pending_error = GL_NO_ERROR;
     uint32_t share_group = 0;
     bool core = false;
     bool sampler_objects = false;
     bool timer_queries = false;
     bool advanced_blend = false;
     bool dual_blend = false;
+    bool instancing = false;
     bool restart_supported = false, fixed_restart_supported = false;
     std::array<ArrayState, static_cast<size_t>(ClientArray::Count)> arrays{};
     GLuint client_buffer = 0;
@@ -289,11 +307,14 @@ public:
             gl_.VertexAttribPointer && gl_.EnableVertexAttribArray && gl_.GetAttribLocation && gl_.Finish &&
             gl_.DrawElementsBaseVertex && gl_.Enable && gl_.Disable && gl_.IsEnabled && gl_.Scissor &&
             gl_.PolygonMode && gl_.BlendEquationSeparate && gl_.BlendFuncSeparate && gl_.ActiveTexture &&
-            gl_.GenTextures && gl_.BindTexture && gl_.DeleteTextures && gl_.TexParameteri && gl_.TexImage2D &&
+            gl_.GenTextures && gl_.BindTexture && gl_.DeleteTextures && gl_.TexParameteri && gl_.TexParameteriv &&
+            gl_.TexImage2D &&
             gl_.TexSubImage2D && gl_.PixelStorei && gl_.GetShaderInfoLog && gl_.GetProgramInfoLog &&
             gl_.DetachShader && gl_.IsProgram && gl_.BufferSubData && gl_.GetBufferParameteriv &&
             gl_.GetBufferSubData && gl_.DisableVertexAttribArray &&
             gl_.GetUniformLocation && gl_.Uniform1i && gl_.UniformMatrix4fv &&
+            gl_.BindAttribLocation && gl_.VertexAttrib4f && gl_.CullFace && gl_.FrontFace &&
+            gl_.Uniform1iv && gl_.Uniform2iv && gl_.Uniform3iv && gl_.Uniform4iv &&
             gl_.Uniform1fv && gl_.Uniform2fv && gl_.Uniform3fv && gl_.Uniform4fv && gl_.ClearDepth &&
             gl_.DepthFunc && gl_.DepthMask && gl_.ClearStencil && gl_.StencilFunc && gl_.StencilMask && gl_.StencilOp &&
             gl_.GenFramebuffers && gl_.BindFramebuffer && gl_.DeleteFramebuffers && gl_.IsFramebuffer &&
@@ -325,13 +346,15 @@ public:
             return {1, (context.sampler_objects ? kSamplerObjects : 0) |
                        (context.timer_queries ? kTimerQueries : 0) |
                        (context.advanced_blend ? kAdvancedBlend : 0) |
-                       (context.dual_blend ? kDualBlend : 0), 0};
+                       (context.dual_blend ? kDualBlend : 0) |
+                       (context.instancing ? kInstancing : 0), 0};
         }
         if (request.op == Op::ShareLists) return {share_lists(context, a[0]), 0, 0};
         if (request.op >= Op::GenSamplers && request.op <= Op::GetSamplerParameter && !context.sampler_objects) return {};
         if (request.op >= Op::GenQueries && request.op <= Op::GetInteger64v && !context.timer_queries) return {};
         if ((request.op == Op::BlendEquation || request.op == Op::BlendBarrier) && !context.advanced_blend) return {};
         if (request.op >= Op::BlendColor && request.op <= Op::GetFragDataIndex && !context.dual_blend) return {};
+        if (request.op >= Op::DrawArraysInstanced && request.op <= Op::GetVertexAttrib && !context.instancing) return {};
         if (!select(context)) return {};
 
         auto* text = static_cast<char*>(transfer_);
@@ -349,7 +372,8 @@ public:
             std::memcpy(transfer_, value, length);
             return {1, 0, static_cast<uint32_t>(length)};
         }
-        case Op::GetError: return {1, gl_.GetError(), 0};
+        case Op::GetError:
+            return {1, context.pending_error ? std::exchange(context.pending_error, GL_NO_ERROR) : gl_.GetError(), 0};
         case Op::GetIntegerv: return get_integers(request, gl_.GetIntegerv);
         case Op::GetInteger64v: return get_integers(request, gl_.GetInteger64v);
         case Op::GetFloatv: return get_floats(request, a[0]);
@@ -366,23 +390,37 @@ public:
         case Op::ClearDepth: gl_.ClearDepth(std::bit_cast<double>((uint64_t(a[1]) << 32) | a[0])); break;
         case Op::DepthFunc: gl_.DepthFunc(a[0]); break;
         case Op::DepthMask: gl_.DepthMask(a[0] != 0); break;
+        case Op::CullFace: gl_.CullFace(a[0]); break;
+        case Op::FrontFace: gl_.FrontFace(a[0]); break;
         case Op::ClearStencil: gl_.ClearStencil(a[0]); break;
         case Op::StencilFunc: gl_.StencilFunc(a[0], a[1], a[2]); break;
         case Op::StencilMask: gl_.StencilMask(a[0]); break;
         case Op::StencilOp: gl_.StencilOp(a[0], a[1], a[2]); break;
         case Op::DrawArrays: gl_.DrawArrays(a[0], a[1], a[2]); break;
+        case Op::DrawArraysInstanced:
+            if (a[3] > INT32_MAX) return {};
+            gl_.DrawArraysInstanced(a[0], a[1], a[2], a[3]);
+            break;
         case Op::EnableClientArray: return enable_client_array(context, a[0], a[1] != 0);
         case Op::SetClientArray: return set_client_array(context, a);
         case Op::DrawClientArrays: return draw_client_arrays(context, request);
         case Op::ClientElementState: return client_element_state(context, request);
         case Op::ReadElementIndices: return read_element_indices(context, request);
         case Op::DrawClientElements: return draw_client_elements(context, request);
-        case Op::DrawElementsBaseVertex: {
+        case Op::DrawElementsBaseVertex:
+        case Op::DrawElementsInstancedBaseVertex: {
             GLint buffer = 0;
             gl_.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &buffer);
-            if (!buffer) return {};
-            const uint64_t offset = (uint64_t(a[4]) << 32) | a[3];
-            gl_.DrawElementsBaseVertex(a[0], a[1], a[2], reinterpret_cast<const void*>(offset), a[5]);
+            const bool instanced = request.op == Op::DrawElementsInstancedBaseVertex;
+            if (!buffer && (!instanced || context.core || a[6])) return {};
+            const uint64_t offset = buffer ? (uint64_t(a[4]) << 32) | a[3] : 0;
+            const auto* indices = reinterpret_cast<const void*>(offset);
+            if (instanced) {
+                if (a[6] > INT32_MAX) return {};
+                gl_.DrawElementsInstancedBaseVertex(a[0], a[1], a[2], indices, a[6], a[5]);
+            } else {
+                gl_.DrawElementsBaseVertex(a[0], a[1], a[2], indices, a[5]);
+            }
             break;
         }
         case Op::Enable: gl_.Enable(a[0]); break;
@@ -399,6 +437,10 @@ public:
         case Op::ActiveTexture: gl_.ActiveTexture(a[0]); break;
         case Op::BindTexture: gl_.BindTexture(a[0], a[1]); break;
         case Op::TexParameteri: gl_.TexParameteri(a[0], a[1], a[2]); break;
+        case Op::TexParameteriv:
+            if (request.input_size != texture_parameter_bytes(a[1])) return {};
+            gl_.TexParameteriv(a[0], a[1], static_cast<const GLint*>(transfer_));
+            break;
         case Op::GenSamplers: return generate_names(request, gl_.GenSamplers);
         case Op::DeleteSamplers: return delete_names(request, gl_.DeleteSamplers);
         case Op::IsSampler: return {1, gl_.IsSampler(a[0]), 0};
@@ -556,6 +598,18 @@ public:
         }
         case Op::EnableVertexAttribArray: gl_.EnableVertexAttribArray(a[0]); break;
         case Op::DisableVertexAttribArray: gl_.DisableVertexAttribArray(a[0]); break;
+        case Op::VertexAttribDivisor: gl_.VertexAttribDivisor(a[0], a[1]); break;
+        case Op::VertexAttrib4f:
+            gl_.VertexAttrib4f(a[0], std::bit_cast<GLfloat>(a[1]), std::bit_cast<GLfloat>(a[2]),
+                               std::bit_cast<GLfloat>(a[3]), std::bit_cast<GLfloat>(a[4]));
+            break;
+        case Op::GetVertexAttrib:
+            switch (VertexAttribValue(a[2])) {
+            case VertexAttribValue::Int: return get_vertex_attrib(context, request, gl_.GetVertexAttribiv);
+            case VertexAttribValue::Float: return get_vertex_attrib(context, request, gl_.GetVertexAttribfv);
+            case VertexAttribValue::Double: return get_vertex_attrib(context, request, gl_.GetVertexAttribdv);
+            default: return {};
+            }
         case Op::GetAttribLocation:
         case Op::GetUniformLocation:
         case Op::GetFragDataLocation:
@@ -568,6 +622,10 @@ public:
             default: return {1, static_cast<uint32_t>(gl_.GetFragDataIndex(a[0], text)), 0};
             }
         }
+        case Op::BindAttribLocation:
+            if (!request.input_size || text[request.input_size - 1] != '\0') return {};
+            gl_.BindAttribLocation(a[0], a[1], text);
+            break;
         case Op::BindFragDataLocation:
         case Op::BindFragDataLocationIndexed:
             if (!request.input_size || text[request.input_size - 1] != '\0') return {};
@@ -575,16 +633,10 @@ public:
             else gl_.BindFragDataLocationIndexed(a[0], a[1], a[2], text);
             break;
         case Op::Uniform1i: gl_.Uniform1i(a[0], a[1]); break;
-        case Op::UniformFloats: {
-            const auto components = a[1];
-            if (components < 1 || components > 4) return {};
-            const uint32_t vector_bytes = components * sizeof(GLfloat);
-            if (request.input_size % vector_bytes) return {};
-            const decltype(gl_.Uniform1fv) setters[] = {gl_.Uniform1fv, gl_.Uniform2fv, gl_.Uniform3fv, gl_.Uniform4fv};
-            setters[components - 1](static_cast<GLint>(a[0]), request.input_size / vector_bytes,
-                                    static_cast<const GLfloat*>(transfer_));
-            break;
-        }
+        case Op::UniformFloats:
+            return uniform_vectors<GLfloat>(request, {gl_.Uniform1fv, gl_.Uniform2fv, gl_.Uniform3fv, gl_.Uniform4fv});
+        case Op::UniformInts:
+            return uniform_vectors<GLint>(request, {gl_.Uniform1iv, gl_.Uniform2iv, gl_.Uniform3iv, gl_.Uniform4iv});
         case Op::UniformMatrix4fv:
             if (request.input_size % (16 * sizeof(GLfloat))) return {};
             gl_.UniformMatrix4fv(a[0], request.input_size / (16 * sizeof(GLfloat)), a[1] != 0,
@@ -777,10 +829,12 @@ private:
     {
         const auto& a = request.args;
         if (a[1] > INT32_MAX || !a[2] || a[2] > INT32_MAX || !a[3] || a[3] > context.arrays.size() ||
+            a[4] > INT32_MAX || (a[4] && !context.instancing) ||
             !default_legacy_array(context) ||
             !validate_client_streams(context, a[3], uint64_t(a[1]) + a[2], a[3] * sizeof(ClientStream), request.input_size) ||
             !push_client_data(context, a[3], request.input_size)) return {};
-        gl_.DrawArrays(a[0], a[1], a[2]);
+        if (a[4]) gl_.DrawArraysInstanced(a[0], a[1], a[2], a[4]);
+        else gl_.DrawArrays(a[0], a[1], a[2]);
         gl_.PopClientAttrib();
         return {1, 0, 0};
     }
@@ -828,9 +882,10 @@ private:
     Reply draw_client_elements(Context& context, const Request& request)
     {
         const auto& a = request.args;
-        const uint32_t bytes = client_index_bytes(a[2]), count = a[1], stream_count = a[4];
+        const uint32_t bytes = client_index_bytes(a[2]), count = a[1], stream_count = a[4], instances = a[5];
         const auto base = std::bit_cast<int32_t>(a[3]);
         if (!bytes || count > INT32_MAX || stream_count > context.arrays.size() ||
+            instances > INT32_MAX || (instances && !context.instancing) ||
             !default_legacy_array(context)) return {};
         const uint32_t indices = stream_count * sizeof(ClientStream);
         const uint64_t data_start = indices + uint64_t(count) * bytes;
@@ -841,7 +896,9 @@ private:
         if (!validate_client_streams(context, stream_count, end, static_cast<uint32_t>(data_start), request.input_size) ||
             !push_client_data(context, stream_count, request.input_size)) return {};
         gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, context.client_buffer);
-        gl_.DrawElementsBaseVertex(a[0], count, a[2], reinterpret_cast<const void*>(static_cast<uintptr_t>(indices)), base);
+        const auto* index_offset = reinterpret_cast<const void*>(static_cast<uintptr_t>(indices));
+        if (instances) gl_.DrawElementsInstancedBaseVertex(a[0], count, a[2], index_offset, instances, base);
+        else gl_.DrawElementsBaseVertex(a[0], count, a[2], index_offset, base);
         gl_.PopClientAttrib();
         return {1, 0, 0};
     }
@@ -958,6 +1015,31 @@ private:
         if (request.input_size != sizeof(T) || request.output_capacity < sizeof(T)) return {};
         query(request.args[0], request.args[1], static_cast<T*>(transfer_));
         return {1, 0, sizeof(T)};
+    }
+
+    template<typename T>
+    Reply get_vertex_attrib(Context& context, const Request& request, void (*query)(GLuint, GLenum, T*))
+    {
+        const uint32_t bytes = (request.args[1] == GL_CURRENT_VERTEX_ATTRIB ? 4 : 1) * sizeof(T);
+        if (request.output_capacity < bytes) return {};
+        // Mesa can overwrite the destination on an invalid query.
+        const GLenum previous = gl_.GetError();
+        query(request.args[0], request.args[1], static_cast<T*>(transfer_));
+        const GLenum error = gl_.GetError();
+        if (!context.pending_error) context.pending_error = previous ? previous : error;
+        return {1, 0, error ? 0 : bytes};
+    }
+
+    template<typename T>
+    Reply uniform_vectors(const Request& request, const std::array<void (*)(GLint, GLsizei, const T*), 4>& setters)
+    {
+        const auto components = request.args[1];
+        if (!components || components > setters.size()) return {};
+        const uint32_t vector_bytes = components * sizeof(T);
+        if (request.input_size % vector_bytes) return {};
+        setters[components - 1](static_cast<GLint>(request.args[0]), request.input_size / vector_bytes,
+                                static_cast<const T*>(transfer_));
+        return {1, 0, 0};
     }
 
     template<typename T>
@@ -1164,6 +1246,11 @@ private:
             context.dual_blend = gl_.BlendColor && gl_.BindFragDataLocation && gl_.BindFragDataLocationIndexed &&
                 gl_.GetFragDataLocation && gl_.GetFragDataIndex &&
                 (major > 3 || (major == 3 && minor >= 3) || gl_.has_extension(major, "GL_ARB_blend_func_extended"));
+            context.instancing = gl_.DrawArraysInstanced && gl_.DrawElementsInstancedBaseVertex &&
+                gl_.VertexAttribDivisor && gl_.GetVertexAttribiv && gl_.GetVertexAttribfv && gl_.GetVertexAttribdv &&
+                (major > 3 || (major == 3 && minor >= 3) ||
+                 (gl_.has_extension(major, "GL_ARB_draw_instanced") && gl_.has_extension(major, "GL_ARB_instanced_arrays") &&
+                  gl_.has_extension(major, "GL_ARB_draw_elements_base_vertex")));
             if (!context.core) {
                 context.restart_supported = major > 3 || (major == 3 && minor >= 1);
                 const auto* extensions = reinterpret_cast<const char*>(gl_.GetString(GL_EXTENSIONS));
