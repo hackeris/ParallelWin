@@ -9,6 +9,7 @@ import { DesktopIme } from '../desktop/DesktopIme';
 import { DesktopInput } from '../desktop/DesktopInput';
 import { graphicsEnabled, hasBundledOpenGL, hasWow64, installGraphicsDrivers, installGuestComponent,
   saveGraphicsSetting } from '../windows/GuestComponents';
+import { ImageDownloadState, WINDOWS_ESD_BYTES, WINDOWS_ESD_LABEL, WindowsDownload } from '../windows/WindowsDownload';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importFile, setSharedFolder,
   sharedName, sharedUri, supportsSharedFolder } from '../windows/WindowsFiles';
 import { editionLabel, WindowsEdition, windowsEditions } from '../windows/WindowsImages';
@@ -18,6 +19,7 @@ const TOOL_SIZE: number = 44;
 const CURSOR_SIZE: number = 15;
 const STARTUP_TIMEOUT_MS: number = 45_000;
 const SHUTDOWN_RETRY_MS: number = 10_000;
+const WINDOWS_ESD_GB: string = (WINDOWS_ESD_BYTES / 1e9).toFixed(2);
 const TOOL_MARGIN: number = 8;
 const TOOL_BACKGROUND: string = '#CC20242B';
 const PANEL_BACKGROUND: string = '#EE20242B';
@@ -26,6 +28,10 @@ const TOOL_SELECTED: string = '#C0F2E1';
 
 enum DesktopPanel {
   Closed, Menu, Keyboard
+}
+
+enum DownloadAction {
+  Restore, Refresh, Start, Pause, Discard
 }
 
 class DesktopSurface extends XComponentController {
@@ -53,6 +59,14 @@ struct Index {
   @State private inspecting: boolean = false;
   @State private addingX86: boolean = false;
   @State private graphicsRecovery: boolean = false;
+  @State private showImageDownload: boolean = false;
+  @State private imageDownloadBusy: boolean = false;
+  @State private imageDownloadState: ImageDownloadState = ImageDownloadState.Idle;
+  @State private imageDownloadBytes: number = 0;
+  @State private imageDownloadStatus: string = '';
+  private imageDownload?: WindowsDownload;
+  private imageDownloadTimer: number = -1;
+  private installingDownloadedImage: boolean = false;
   private imageUri: string = '';
   private startupDeadline: number = 0;
   @State private input: string = '';
@@ -136,6 +150,13 @@ struct Index {
       }
       this.importRoot = nt.root(this.home);
       this.ready = this.hasWindows();
+      this.imageDownload = new WindowsDownload(this.context(), this.home);
+      void this.updateImageDownload(DownloadAction.Restore);
+      this.imageDownloadTimer = setInterval(() => {
+        if (this.pageVisible && this.showImageDownload && this.downloadInProgress()) {
+          void this.updateImageDownload(DownloadAction.Refresh);
+        }
+      }, 1500);
       this.updateX86Repair(this.importRoot);
       this.refreshOldSystems();
       void this.refreshInstalledEdition();
@@ -166,6 +187,7 @@ struct Index {
 
   aboutToDisappear(): void {
     clearInterval(this.timer);
+    clearInterval(this.imageDownloadTimer);
     clearTimeout(this.resizeTimer);
     clearTimeout(this.shutdownTimer);
     nt.setDesktopVisible(false);
@@ -285,9 +307,11 @@ struct Index {
           } else if (this.ready && root !== this.importRoot) {
             this.status = '';
             void this.refreshInstalledEdition();
+            if (this.installingDownloadedImage) void this.updateImageDownload(DownloadAction.Discard);
           } else {
             this.status = this.ready ? '安装失败，仍可打开原来的 Windows' : '安装失败，请检查设备存储空间后重试';
           }
+          this.installingDownloadedImage = false;
         }
       } else if (state === 0 && previous !== 0) {
         this.clipboardRequestEpoch++;
@@ -365,32 +389,105 @@ struct Index {
     try {
       const uri = await this.choose();
       if (!uri) return;
-      this.clearImageSelection();
-      this.addingX86 = addX86;
-      this.imageUri = uri;
-      this.imageName = new fileUri.FileUri(uri).name;
-      this.status = '';
-      const path = this.home + '/image-editions.log';
-      if (this.exists(path)) await fs.unlink(path);
-      const image = await fs.open(uri, fs.OpenMode.READ_ONLY);
-      try {
-        const error = nt.inspectImage(image.fd, this.home);
-        if (error) {
-          this.clearImageSelection();
-          this.status = error;
-        } else {
-          this.inspecting = true;
-          this.mode = 3;
-        }
-      } finally {
-        await fs.close(image);
-      }
+      await this.inspectImage(uri, new fileUri.FileUri(uri).name, addX86);
     } catch (error) {
       this.clearImageSelection();
       this.status = '无法读取所选镜像，请重新选择';
     } finally {
       this.busy = false;
     }
+  }
+
+  private async inspectImage(path: string, name: string, addX86: boolean = false): Promise<void> {
+    this.showImageDownload = false;
+    this.clearImageSelection();
+    this.addingX86 = addX86;
+    this.imageUri = path;
+    this.imageName = name;
+    this.status = '';
+    const log = this.home + '/image-editions.log';
+    if (this.exists(log)) await fs.unlink(log);
+    const image = await fs.open(path, fs.OpenMode.READ_ONLY);
+    try {
+      const error = nt.inspectImage(image.fd, this.home);
+      if (error) {
+        this.clearImageSelection();
+        this.status = error;
+      } else {
+        this.inspecting = true;
+        this.mode = 3;
+      }
+    } finally {
+      await fs.close(image);
+    }
+  }
+
+  private downloadInProgress(): boolean {
+    return this.imageDownloadState === ImageDownloadState.Waiting ||
+      this.imageDownloadState === ImageDownloadState.Downloading;
+  }
+
+  private async updateImageDownload(action: DownloadAction): Promise<void> {
+    const download = this.imageDownload;
+    if (!download || this.imageDownloadBusy) return;
+    this.imageDownloadBusy = true;
+    this.imageDownloadStatus = '';
+    try {
+      if (action === DownloadAction.Restore) await download.restore();
+      if (action === DownloadAction.Start && !await download.start()) {
+        this.imageDownloadStatus = '存储空间不足，请释放空间后重试';
+      }
+      if (action === DownloadAction.Pause) await download.pause();
+      if (action === DownloadAction.Discard) await download.discard();
+      let progress = await download.progress();
+      this.imageDownloadState = progress.state;
+      this.imageDownloadBytes = progress.bytes;
+      if (progress.state === ImageDownloadState.Checking && this.showImageDownload) {
+        progress = await download.verify();
+        this.imageDownloadState = progress.state;
+        this.imageDownloadBytes = progress.bytes;
+      }
+    } catch (error) {
+      this.imageDownloadStatus = '无法完成下载操作，请重试';
+      this.imageDownloadState = ImageDownloadState.Interrupted;
+    } finally {
+      this.imageDownloadBusy = false;
+    }
+  }
+
+  private openImageDownload(): void {
+    if (!this.workspaceAvailable() || this.imageDownloadBusy) return;
+    this.status = '';
+    this.showImageDownload = true;
+    const shouldStart = this.imageDownloadState === ImageDownloadState.Idle;
+    void this.updateImageDownload(shouldStart ? DownloadAction.Start : DownloadAction.Refresh);
+  }
+
+  private async inspectDownloadedImage(): Promise<void> {
+    const download = this.imageDownload;
+    if (!download || !this.workspaceAvailable() || this.imageDownloadBusy ||
+      this.imageDownloadState !== ImageDownloadState.Ready) return;
+    this.busy = true;
+    try {
+      await this.inspectImage(download.image, WINDOWS_ESD_LABEL);
+    } catch (error) {
+      this.clearImageSelection();
+      this.status = '无法读取下载的镜像，请重新下载';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async discardImageDownload(): Promise<void> {
+    const cached = this.imageDownloadState === ImageDownloadState.Ready;
+    const answer = await this.getUIContext().getPromptAction().showDialog({
+      title: cached ? '删除安装镜像？' : '取消下载？',
+      message: cached ? '删除后可以重新下载 Windows 安装镜像。' : '已下载的部分将被删除。',
+      buttons: [{ text: '返回', color: '#455E74' }, { text: '删除', color: '#9D302F' }]
+    });
+    if (answer.index !== 1) return;
+    await this.updateImageDownload(DownloadAction.Discard);
+    if (this.imageDownloadState === ImageDownloadState.Idle) this.showImageDownload = false;
   }
 
   private async finishImageInspection(): Promise<void> {
@@ -437,6 +534,7 @@ struct Index {
           this.status = '无法开始安装，请重试';
         } else {
           this.installingX86 = this.addingX86;
+          this.installingDownloadedImage = this.imageUri === this.imageDownload?.image;
           this.clearImageSelection();
           this.installTotal = 0;
           this.installPercent = -1;
@@ -778,9 +876,11 @@ struct Index {
     const answer = await this.getUIContext().getPromptAction().showDialog({
       title: '更换 Windows 镜像？',
       message: '新系统使用新的 C 盘，原有应用需要重新安装。要继续使用的文件，请先复制到 D 盘或共享文件夹。',
-      buttons: [{ text: '取消', color: '#455E74' }, { text: '选择镜像', color: '#0E5B49' }]
+      buttons: [{ text: '取消', color: '#455E74' }, { text: '选择本地镜像', color: '#0E5B49' },
+        { text: this.downloadEntryLabel(), color: '#0E5B49' }]
     });
     if (answer.index === 1) await this.selectImage();
+    if (answer.index === 2) this.openImageDownload();
   }
 
   private async changeRendering(): Promise<void> {
@@ -981,7 +1081,69 @@ struct Index {
     if (this.inspecting) return '正在读取安装镜像';
     if (this.mode === 3) return this.installingX86 ? '正在修复应用兼容性' : '正在安装 Windows';
     if (this.imageEditions.length > 0) return this.addingX86 ? '修复 32 位应用兼容性' : '安装 Windows 11';
+    if (this.showImageDownload) return '下载 Windows 11';
     return this.ready ? 'Windows 11' : '安装 Windows 11';
+  }
+
+  private downloadEntryLabel(): string {
+    if (this.imageDownloadState === ImageDownloadState.Ready) return '使用已下载镜像';
+    if (this.imageDownloadState !== ImageDownloadState.Idle) return '查看下载';
+    return '下载 Windows 11';
+  }
+
+  private imageDownloadMessage(): string {
+    if (this.imageDownloadStatus) return this.imageDownloadStatus;
+    switch (this.imageDownloadState) {
+      case ImageDownloadState.Waiting:
+        return '等待网络连接';
+      case ImageDownloadState.Downloading:
+        return '正在从微软下载';
+      case ImageDownloadState.Paused:
+        return '下载已暂停';
+      case ImageDownloadState.Interrupted:
+        return '下载中断，请重试';
+      case ImageDownloadState.Checking:
+        return '正在校验安装镜像';
+      case ImageDownloadState.Ready:
+        return '安装镜像已校验';
+      case ImageDownloadState.Invalid:
+        return '安装镜像校验失败，请重新下载';
+      default:
+        return this.imageDownloadBusy ? '正在准备下载' : '从微软下载安装镜像，约 ' + WINDOWS_ESD_GB + ' GB';
+    }
+  }
+
+  @Builder
+  private ImageDownloadControls() {
+    Text(WINDOWS_ESD_LABEL).fontSize(15).fontColor($r('app.color.workspace_secondary'));
+    Text(this.imageDownloadMessage()).fontSize(14).fontColor($r('app.color.workspace_secondary'));
+    if (this.downloadInProgress() || this.imageDownloadState === ImageDownloadState.Paused ||
+      this.imageDownloadState === ImageDownloadState.Interrupted) {
+      Progress({ value: Math.min(100, Math.floor(100 * this.imageDownloadBytes / WINDOWS_ESD_BYTES)), total: 100,
+        type: ProgressType.Linear }).width('100%').color($r('app.color.workspace_accent'));
+      Text((this.imageDownloadBytes / 1e9).toFixed(2) + ' / ' + WINDOWS_ESD_GB + ' GB').fontSize(13)
+        .fontColor($r('app.color.workspace_secondary'));
+    }
+    Flex({ alignItems: ItemAlign.Center, wrap: FlexWrap.Wrap,
+      space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+      if (this.imageDownloadState === ImageDownloadState.Ready) {
+        this.ActionButton('选择 Windows 版本', () => void this.inspectDownloadedImage(), true, true);
+        this.ActionButton('删除镜像', () => void this.discardImageDownload(), false, true);
+      } else if (this.imageDownloadState !== ImageDownloadState.Checking) {
+        if (this.downloadInProgress()) {
+          this.ActionButton('暂停', () => void this.updateImageDownload(DownloadAction.Pause), false, true);
+        } else {
+          this.ActionButton(this.imageDownloadState === ImageDownloadState.Paused ? '继续下载' :
+            (this.imageDownloadState === ImageDownloadState.Idle ? '开始下载' : '重试下载'),
+            () => void this.updateImageDownload(DownloadAction.Start), true, true);
+        }
+        if (this.downloadInProgress() || this.imageDownloadState === ImageDownloadState.Paused ||
+          this.imageDownloadState === ImageDownloadState.Interrupted) {
+          this.ActionButton('取消下载', () => void this.discardImageDownload(), false, true);
+        }
+      }
+      this.ActionButton('返回', () => this.showImageDownload = false, false, true);
+    }.width('100%');
   }
 
   @Builder
@@ -1018,6 +1180,8 @@ struct Index {
             this.ActionButton('取消', () => { this.clearImageSelection(); this.status = ''; }, false,
               this.workspaceAvailable());
           }.width('100%');
+        } else if (this.showImageDownload) {
+          this.ImageDownloadControls();
         } else if (this.ready) {
           if (this.installedEdition) {
             Text(this.installedEdition).fontSize(15).fontColor($r('app.color.workspace_secondary'));
@@ -1030,8 +1194,13 @@ struct Index {
             }
           }.width('100%');
         } else {
-          Text('选择已有的 Windows 11 ARM64 安装镜像').fontSize(15).fontColor($r('app.color.workspace_secondary'));
-          this.ActionButton('选择安装镜像', () => void this.selectImage(), true, this.workspaceAvailable());
+          Text('下载简体中文安装镜像（约 ' + WINDOWS_ESD_GB + ' GB），或选择本地 Windows 11 ARM64 ISO。').fontSize(15)
+            .fontColor($r('app.color.workspace_secondary'));
+          Flex({ alignItems: ItemAlign.Center, wrap: FlexWrap.Wrap,
+            space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+            this.ActionButton(this.downloadEntryLabel(), () => this.openImageDownload(), true, this.workspaceAvailable());
+            this.ActionButton('选择本地镜像', () => void this.selectImage(), false, this.workspaceAvailable());
+          }.width('100%');
         }
         if (this.mode === 0 && this.status && !this.opening) {
           Text(this.status).fontSize(14).fontColor($r('app.color.workspace_secondary'));
@@ -1053,12 +1222,14 @@ struct Index {
           if (this.ready) {
             Button('设置', { type: ButtonType.Normal }).height(44).borderRadius(10).fontSize(14)
               .backgroundColor($r('app.color.workspace_control')).fontColor($r('app.color.workspace_ink'))
-              .accessibilityText('设置').enabled(this.workspaceAvailable() && this.imageEditions.length === 0)
+              .accessibilityText('设置').enabled(this.workspaceAvailable() && !this.showImageDownload &&
+                this.imageEditions.length === 0)
               .bindMenu(this.WorkspaceMenu);
           }
         }.width('100%');
         this.WorkspaceCard();
-        if (this.ready && !this.opening && this.mode === 0 && !this.inspecting && this.imageEditions.length === 0) {
+        if (this.ready && !this.opening && this.mode === 0 && !this.inspecting && !this.showImageDownload &&
+          this.imageEditions.length === 0) {
           this.SharedFiles();
           if (this.showOldSystems && this.oldSystems.length > 0) {
             Column({ space: 8 }) {
