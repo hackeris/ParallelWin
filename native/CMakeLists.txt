@@ -46,7 +46,7 @@ add_library(hondows SHARED
     session/windows_root.cpp
     graphics/graphics_launcher.cpp)
 target_include_directories(hondows PRIVATE session graphics "${POCKETNT_SOURCE}/driver/common")
-target_link_libraries(hondows PRIVATE child_process ipc_capi libace_napi.z.so native_window native_buffer)
+target_link_libraries(hondows PRIVATE child_process ipc_capi libace_napi.z.so native_window native_buffer uv)
 
 add_library(hondows_renderer SHARED
     graphics/renderer_probe.cpp

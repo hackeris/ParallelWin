@@ -272,11 +272,13 @@ zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/explorer-navigation.cpp
 
 运行 `ParallelWin-Desktop-Motion.exe`，观察窗口移动、文本滚动以及最小化、还原后的画面。在应用私有目录将 `trace.display` 写为 `1` 统计局部复制，写为 `2` 统计整帧对照。每次修改后重开 Windows，结束会话时从 `display.log` 读取上屏帧数和复制字节数。将文件改为 `0` 可关闭统计。Release 1000076 在 SLG-W10 的 2800×1840 全屏桌面上，285 帧中有 264 帧使用了局部复制，平均每帧复制约 2.76 MiB。相同用例的整帧对照平均每帧复制 19.65 MiB。窗口关闭后，移动区域的截图与测试前逐像素一致。
 
-前台全屏桌面由 HarmonyOS DisplaySync 驱动，期望频率为 60 Hz。Windows 帧序号变化时才提交新的缓冲区。33 ms 的会话定时器负责处理连接、输入法和剪贴板消息。开始菜单在滑入期间复用已绘制的位图，菜单内容变化时重新绘制，动画结束或菜单关闭时释放临时位图。 [HarmonyOS DisplaySync](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-graphics-displaysync/)
+前台全屏桌面通过本地套接字接收 Win32k 的帧更新。宿主收到更新后准备一个原生窗口缓冲区，由 HarmonyOS DisplaySync 在下一次刷新时提交，期望频率为 60 Hz。连续两次检查没有待提交的帧后停止帧回调。窗口缓冲区只补写自上次使用以来的变化区域，分离的区域分别复制。遇到 Win32k 正在写入像素时等下一帧，复制期间遇到并发写入则放弃该缓冲区。开始菜单在滑入期间复用已绘制的位图，内容变化时重新绘制，动画结束或菜单关闭时释放位图。 [HarmonyOS DisplaySync](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-graphics-displaysync/)
 
-将 `trace.display` 写为 `3` 并重开 Windows，可在 `display.log` 查看触点、缓冲区提交时间和 Windows 帧序号。等到桌面稳定后，反复点开开始菜单，每次等菜单动画结束再点击桌面关闭。SLG-W10 的 2800×1840 全屏桌面上，签名 Release 1000133 和 1000135 各运行 13 轮，统计第 3 至 13 轮点击后 650 ms 内的提交记录。第一帧提交时间中位数分别为 137 ms 和 134 ms，最后一帧分别为 580 ms 和 226 ms。日志记录到鸿蒙显示缓冲区提交，屏幕实际刷新发生在后续。
+将 `trace.display` 写为 `3` 并重开 Windows，可在 `display.log` 查看触点、缓冲区提交时间和 Windows 帧序号。等到桌面稳定后，反复点开开始菜单，每次等动画结束后点击菜单区域外的桌面关闭。日志中的 `submit_us` 统计准备和提交缓冲区的耗时，`queue_us` 统计缓冲区准备好后等待提交的时间，`reason` 和 `regions` 记录复制原因和区域数量。日志记录到鸿蒙显示缓冲区提交，屏幕实际刷新发生在后续。
 
-同一 Release 已在 Maleoon 920 上验证 x64 Direct3D 11 硬件交换链上屏，以及 ARM64 OpenGL 3.2 的 Zink 绘制、像素读回和上屏。OpenGL 交换缓冲测试完成 120 帧交替绘制，并在窗口改变尺寸后通过像素核对。
+SLG-W10 在 2800×1840、240 DPI 全屏下，用上一版代码重建的签名包 1000139 和按需刷新版 1000140 各测试 13 轮。统计第 3 至 13 轮点击开始按钮后 650 ms 内的提交，达到或超过一整帧的复制分别为 58/74 和 11/66，平均每次提交的复制量由 18.75 MiB 降到 14.70 MiB。相邻提交间隔的中位数约为 17 ms，首帧耗时分别为 138 ms 和 127 ms，末帧耗时分别为 255 ms 和 253 ms。按需刷新版在一段 9.5 秒无新帧的区间内只进行了 5 次帧检查，包含静止时的收尾检查和下一次提交。
+
+Release 1000076 在 Maleoon 920 上验证了 x64 Direct3D 11 硬件交换链上屏，以及 ARM64 OpenGL 3.2 的 Zink 绘制、像素读回和上屏。OpenGL 交换缓冲测试完成 120 帧交替绘制，并在窗口改变尺寸后通过像素核对。
 
 在全屏下点击两个相隔较远的位置，再拖动一次。探针的 `preceding move matched` 表示 Windows 在按钮消息前已收到同一坐标的移动消息。Release 1000050 在 SLG-W10 验证了点击和拖动的消息顺序，拖动时移动消息保留左键按住的状态。x64 Dear ImGui 示例也在全屏下验证了从窗口空白处直接点按钮，每次点击计数增加一次。 [Win32 鼠标移动消息](https://learn.microsoft.com/windows/win32/inputdev/wm-mousemove)
 

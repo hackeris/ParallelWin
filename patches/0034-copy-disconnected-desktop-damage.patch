@@ -1,0 +1,71 @@
+--- a/driver/common/desktop_damage.hpp
++++ b/driver/common/desktop_damage.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
+ 
+ namespace pnt_desktop {
+@@ -39,31 +40,45 @@
+ };
+ static_assert(sizeof(FrameHeader) + sizeof(DamageHistory) <= 4096);
+ 
+-// Every queued native buffer has its own version of the desktop. Update it
+-// with the union of all changes since that version, if the history is intact.
+-inline DamageRect updates_since(const DamageHistory& history, uint64_t from, uint64_t to,
+-                                int32_t width, int32_t height) {
+-    const DamageRect full{0, 0, width, height};
+-    if (!from || from >= to || to - from > kHistoryFrames) return full;
++struct DamageRegions {
++    std::array<DamageRect, kHistoryFrames> rects;
++    unsigned count = 0;
++};
+ 
+-    DamageRect area{width, height, 0, 0};
++// A recycled native buffer needs the changes since its own version. An empty
++// result requires a full copy. Keep disconnected areas separate.
++inline DamageRegions updates_since(const DamageHistory& history, uint64_t from, uint64_t to,
++                                   int32_t width, int32_t height) {
++    if (!from || from >= to || to - from > kHistoryFrames) return {};
++    DamageRegions regions{};
+     for (uint64_t i = 1; i <= to - from; ++i) {
+         const uint64_t seq = from + i;
+         const auto& update = history.updates[seq % kHistoryFrames];
+-        if (__atomic_load_n(&update.sequence, __ATOMIC_RELAXED) != seq) return full;
+-        const DamageRect rect{
++        if (__atomic_load_n(&update.sequence, __ATOMIC_RELAXED) != seq) return {};
++        DamageRect area{
+             __atomic_load_n(&update.bounds.left, __ATOMIC_RELAXED),
+             __atomic_load_n(&update.bounds.top, __ATOMIC_RELAXED),
+             __atomic_load_n(&update.bounds.right, __ATOMIC_RELAXED),
+             __atomic_load_n(&update.bounds.bottom, __ATOMIC_RELAXED),
+         };
+-        if (!rect.fits(width, height)) return full;
+-        area.left = std::min(area.left, rect.left);
+-        area.top = std::min(area.top, rect.top);
+-        area.right = std::max(area.right, rect.right);
+-        area.bottom = std::max(area.bottom, rect.bottom);
++        if (!area.fits(width, height)) return {};
++        for (unsigned j = 0; j < regions.count;) {
++            const auto& rect = regions.rects[j];
++            if (area.left >= rect.right || area.right <= rect.left ||
++                area.top >= rect.bottom || area.bottom <= rect.top) {
++                ++j;
++                continue;
++            }
++            area.left = std::min(area.left, rect.left);
++            area.top = std::min(area.top, rect.top);
++            area.right = std::max(area.right, rect.right);
++            area.bottom = std::max(area.bottom, rect.bottom);
++            regions.rects[j] = regions.rects[--regions.count];
++            j = 0;
++        }
++        regions.rects[regions.count++] = area;
+     }
+-    return area;
++    return regions;
+ }
+ 
+ }  // namespace pnt_desktop

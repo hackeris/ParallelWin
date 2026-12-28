@@ -25,6 +25,8 @@ std::atomic_bool probe_running{false};
 std::atomic<int> probe_output{-1};
 napi_deferred clipboard_pending = nullptr;
 std::chrono::steady_clock::time_point clipboard_deadline;
+napi_env frame_env = nullptr;
+napi_ref frame_callback = nullptr;
 
 void child_exited(int32_t pid, int32_t)
 {
@@ -177,9 +179,41 @@ napi_value poll(napi_env env, napi_callback_info)
     return result;
 }
 
-napi_value present_frame(napi_env, napi_callback_info)
+napi_value present_frame(napi_env env, napi_callback_info)
 {
-    display::present_frame();
+    napi_value pending = nullptr;
+    napi_get_boolean(env, display::present_frame(), &pending);
+    return pending;
+}
+
+void clear_frame_callback()
+{
+    if (frame_callback) napi_delete_reference(frame_env, frame_callback);
+    frame_callback = nullptr;
+}
+
+void frame_available()
+{
+    if (!frame_callback) return;
+    napi_handle_scope scope = nullptr;
+    if (napi_open_handle_scope(frame_env, &scope) != napi_ok) return;
+    napi_value callback = nullptr, receiver = nullptr;
+    if (napi_get_reference_value(frame_env, frame_callback, &callback) == napi_ok &&
+        napi_get_undefined(frame_env, &receiver) == napi_ok)
+        napi_call_function(frame_env, receiver, callback, 0, nullptr, nullptr);
+    napi_close_handle_scope(frame_env, scope);
+}
+
+napi_value on_frame_available(napi_env env, napi_callback_info info)
+{
+    if (frame_env != env) return nullptr;
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    clear_frame_callback();
+    napi_valuetype type = napi_undefined;
+    if (argc && napi_typeof(env, arg, &type) == napi_ok && type == napi_function)
+        napi_create_reference(env, arg, 1, &frame_callback);
     return nullptr;
 }
 
@@ -194,6 +228,16 @@ std::string single_text(napi_env env, napi_callback_info info)
 napi_value surface(napi_env env, napi_callback_info info)
 {
     display::surface(single_text(env, info));
+    return nullptr;
+}
+
+napi_value desktop_visible(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    bool visible = false;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    if (argc && napi_get_value_bool(env, arg, &visible) == napi_ok) display::set_visible(visible);
     return nullptr;
 }
 
@@ -407,6 +451,19 @@ napi_value wheel(napi_env env, napi_callback_info info)
 
 napi_value setup_exports(napi_env env, napi_value exports)
 {
+    if (!frame_env && napi_add_env_cleanup_hook(env, [](void*) {
+        display::set_visible(false);
+        display::surface({});
+        display::end();
+        display::set_event_loop(nullptr, nullptr);
+        clear_frame_callback();
+        frame_env = nullptr;
+    }, nullptr) == napi_ok) {
+        frame_env = env;
+        uv_loop_s* loop = nullptr;
+        napi_get_uv_event_loop(env, &loop);
+        display::set_event_loop(loop, frame_available);
+    }
     const napi_property_descriptor methods[] = {
         {"install", nullptr, install, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"root", nullptr, root, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -415,7 +472,9 @@ napi_value setup_exports(napi_env env, napi_value exports)
         {"stop", nullptr, stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, poll, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"presentFrame", nullptr, present_frame, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"onFrameAvailable", nullptr, on_frame_available, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSurface", nullptr, surface, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setDesktopVisible", nullptr, desktop_visible, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"resizeDesktop", nullptr, resize_desktop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"launch", nullptr, launch, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pointer", nullptr, pointer, nullptr, nullptr, nullptr, napi_default, nullptr},

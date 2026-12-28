@@ -83,6 +83,8 @@ struct Index {
   private lastLog: string = '';
   private timer: number = -1;
   private desktopFrames?: displaySync.DisplaySync;
+  private desktopFramesRunning: boolean = false;
+  private desktopIdleFrames: number = 0;
   private windowChange: Promise<void> = Promise.resolve();
   private autoDesktop: boolean = false;
   private desktopInput: DesktopInput = new DesktopInput(() => {
@@ -128,6 +130,7 @@ struct Index {
       void loadClipboardSync(this.context()).then((enabled: boolean) => this.clipboardSync = enabled).catch(() => {});
       void hasClipboardReadDeclaration().then((available: boolean) => this.clipboardPermissionAvailable = available)
         .catch(() => {});
+      nt.onFrameAvailable(() => this.requestDesktopFrame());
       this.timer = setInterval(() => this.tick(), 33);
     } catch (error) {
       this.status = '应用目录不可用';
@@ -137,7 +140,11 @@ struct Index {
   aboutToDisappear(): void {
     clearInterval(this.timer);
     clearTimeout(this.resizeTimer);
+    nt.setDesktopVisible(false);
     this.stopDesktopFrames();
+    this.desktopFrames?.off('frame');
+    this.desktopFrames = undefined;
+    nt.onFrameAvailable();
     this.ime.sync('', this.getUIContext());
     this.clipboard.setActive(false);
     this.desktopInput.release();
@@ -146,6 +153,7 @@ struct Index {
 
   onPageHide(): void {
     this.pageVisible = false;
+    nt.setDesktopVisible(false);
     this.stopDesktopFrames();
     this.clipboardRequestEpoch++;
     this.clipboard.setActive(false);
@@ -155,23 +163,32 @@ struct Index {
 
   onPageShow(): void {
     this.pageVisible = true;
-    if (this.fullscreen) this.startDesktopFrames();
+    nt.setDesktopVisible(this.fullscreen);
   }
 
-  private startDesktopFrames(): void {
-    if (this.desktopFrames || !this.pageVisible) return;
-    const frames = displaySync.create();
-    frames.setExpectedFrameRateRange({ min: 0, max: 60, expected: 60 });
-    frames.on('frame', () => nt.presentFrame());
-    frames.start();
-    this.desktopFrames = frames;
+  private requestDesktopFrame(): void {
+    if (!this.fullscreen || !this.pageVisible || this.desktopFramesRunning) return;
+    this.getUIContext().runScopedTask(() => {
+      if (!this.desktopFrames) {
+        const frames = displaySync.create();
+        frames.setExpectedFrameRateRange({ min: 0, max: 60, expected: 60 });
+        frames.on('frame', () => {
+          if (!this.desktopFramesRunning) return;
+          this.desktopIdleFrames = nt.presentFrame() ? 0 : this.desktopIdleFrames + 1;
+          if (this.desktopIdleFrames >= 2) this.stopDesktopFrames();
+        });
+        this.desktopFrames = frames;
+      }
+      this.desktopIdleFrames = 0;
+      this.desktopFrames.start();
+      this.desktopFramesRunning = true;
+    });
   }
 
   private stopDesktopFrames(): void {
-    if (!this.desktopFrames) return;
-    this.desktopFrames.stop();
-    this.desktopFrames.off('frame');
-    this.desktopFrames = undefined;
+    if (!this.desktopFramesRunning) return;
+    this.desktopFramesRunning = false;
+    this.desktopFrames?.stop();
   }
 
   onBackPress(): boolean {
@@ -395,11 +412,8 @@ struct Index {
   private arrangeWindow(fullscreen: boolean): void {
     this.desktopInput.release();
     this.fullscreen = fullscreen;
-    if (fullscreen) {
-      this.startDesktopFrames();
-    } else {
-      this.stopDesktopFrames();
-    }
+    nt.setDesktopVisible(fullscreen && this.pageVisible);
+    if (!fullscreen) this.stopDesktopFrames();
     this.showFiles = false;
     this.desktopPanel = DesktopPanel.Closed;
     this.toolOffsetX = 0;

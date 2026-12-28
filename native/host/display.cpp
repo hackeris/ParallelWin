@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <uv.h>
 
 #include <algorithm>
 #include <array>
@@ -47,10 +48,29 @@ struct CopyStatistics {
     uint64_t partial = 0;
     uint64_t copied_bytes = 0;
     uint64_t full_bytes = 0;
+    uint64_t frame_checks = 0;
+    uint64_t idle_checks = 0;
+    uint64_t write_waits = 0;
+    uint64_t copy_races = 0;
+};
+
+struct PreparedFrame {
+    OHNativeWindowBuffer* buffer = nullptr;
+    BufferVersion* version = nullptr;
+    uint64_t sequence = 0;
+    uint64_t copied_bytes = 0;
+    uint64_t full_bytes = 0;
+    long long prepared_us = 0;
+    long long prepare_us = 0;
+    const char* reason = nullptr;
+    unsigned regions = 0;
 };
 
 std::string socket_name;
 int socket_fd = -1;
+uv_loop_t* event_loop = nullptr;
+uv_poll_t* socket_watch = nullptr;
+void (*frame_available)() = nullptr;
 std::string lines;
 std::string ime_focus;
 uint32_t clipboard_serial = 0;
@@ -67,6 +87,8 @@ std::array<BufferVersion, 8> buffer_versions{};
 size_t next_buffer_version = 0;
 uint64_t seen = UINT64_MAX;
 OHNativeWindow* window = nullptr;
+bool visible = false;
+PreparedFrame prepared;
 Size requested{1280, 800};
 Size sent, frame, displayed, buffer_size;
 int copy_trace = -1;
@@ -86,8 +108,16 @@ void reset_buffer_versions()
     next_buffer_version = 0;
 }
 
+void discard_prepared_frame()
+{
+    if (!prepared.buffer) return;
+    OH_NativeWindow_NativeWindowAbortBuffer(window, prepared.buffer);
+    prepared = {};
+}
+
 void clear_frame()
 {
+    discard_prepared_frame();
     if (mapping != MAP_FAILED) munmap(mapping, mapped_size);
     mapping = MAP_FAILED;
     header = nullptr;
@@ -98,8 +128,18 @@ void clear_frame()
     seen = UINT64_MAX;
 }
 
+void close_socket_watch()
+{
+    if (!socket_watch) return;
+    uv_close(reinterpret_cast<uv_handle_t*>(socket_watch), [](uv_handle_t* handle) {
+        delete reinterpret_cast<uv_poll_t*>(handle);
+    });
+    socket_watch = nullptr;
+}
+
 void close_socket()
 {
+    close_socket_watch();
     if (socket_fd >= 0) close(socket_fd);
     socket_fd = -1;
     sent = {};
@@ -131,21 +171,6 @@ bool send_size()
     return true;
 }
 
-bool connect_session()
-{
-    sockaddr_un addr{};
-    if (socket_name.size() >= sizeof(addr.sun_path) - 1) return false;
-    addr.sun_family = AF_UNIX;
-    std::memcpy(addr.sun_path + 1, socket_name.data(), socket_name.size());
-    socket_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (socket_fd < 0) return false;
-    const auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + socket_name.size());
-    if (connect(socket_fd, reinterpret_cast<const sockaddr*>(&addr), len) == 0 &&
-        send_size()) return true;
-    close_socket();
-    return false;
-}
-
 bool map_frame(const std::string& line)
 {
     if (frame_fds.empty()) return false;
@@ -172,6 +197,7 @@ bool map_frame(const std::string& line)
         munmap(data, length);
         return false;
     }
+    discard_prepared_frame();
     if (mapping != MAP_FAILED) munmap(mapping, mapped_size);
     mapping = data;
     mapped_size = length;
@@ -195,6 +221,14 @@ bool frame_ready()
            __atomic_load_n(&header->height, __ATOMIC_RELAXED) == static_cast<uint32_t>(frame.height) &&
            __atomic_load_n(&header->stride, __ATOMIC_RELAXED) == static_cast<uint32_t>(frame.width * 4);
 }
+
+bool has_new_frame()
+{
+    return visible && window && header && __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE) != seen &&
+           frame_ready();
+}
+
+void notify_frame();
 
 bool receive()
 {
@@ -244,6 +278,50 @@ bool receive()
     return true;
 }
 
+bool read_session()
+{
+    if (!receive()) {
+        close_socket();
+        return false;
+    }
+    notify_frame();
+    return true;
+}
+
+void watch_socket()
+{
+    if (!event_loop) return;
+    // Keep socket reads, frame mappings and the surface on the ArkTS event loop.
+    auto* watch = new uv_poll_t;
+    if (uv_poll_init_socket(event_loop, watch, socket_fd) != 0) {
+        delete watch;
+        return;
+    }
+    socket_watch = watch;
+    uv_unref(reinterpret_cast<uv_handle_t*>(watch));
+    if (uv_poll_start(watch, UV_READABLE, [](uv_poll_t*, int status, int) {
+        if (status < 0) close_socket();
+        else read_session();
+    }) != 0) close_socket_watch();
+}
+
+bool connect_session()
+{
+    sockaddr_un addr{};
+    if (socket_name.size() >= sizeof(addr.sun_path) - 1) return false;
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path + 1, socket_name.data(), socket_name.size());
+    socket_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (socket_fd < 0) return false;
+    const auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + socket_name.size());
+    if (connect(socket_fd, reinterpret_cast<const sockaddr*>(&addr), len) == 0 && send_size()) {
+        watch_socket();
+        return true;
+    }
+    close_socket();
+    return false;
+}
+
 BufferVersion& buffer_version(uint32_t id)
 {
     for (auto& entry : buffer_versions)
@@ -255,10 +333,15 @@ BufferVersion& buffer_version(uint32_t id)
 
 bool same_frame(uint64_t epoch)
 {
-    if (!damage_history || (epoch & 1)) return false;
+    if (!damage_history) return true;
     // Keep the pixel reads before the final epoch check.
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return __atomic_load_n(&damage_history->epoch, __ATOMIC_ACQUIRE) == epoch;
+}
+
+uint64_t frame_epoch()
+{
+    return damage_history ? __atomic_load_n(&damage_history->epoch, __ATOMIC_ACQUIRE) : 0;
 }
 
 uint64_t copy_pixels(void* pixels, const BufferHandle& handle, DamageRect area)
@@ -280,8 +363,12 @@ uint64_t copy_pixels(void* pixels, const BufferHandle& handle, DamageRect area)
     return uint64_t(area.right - area.left) * (area.bottom - area.top) * sizeof(uint32_t);
 }
 
-bool present(uint64_t& sequence)
+bool prepare_frame()
 {
+    if (frame_epoch() & 1) {
+        if (copy_trace >= 0) ++copy_statistics.write_waits;
+        return false;
+    }
     const auto began = trace_timing ? monotonic_us() : 0;
     if (buffer_size != frame) {
         if (OH_NativeWindow_NativeWindowHandleOpt(window, SET_BUFFER_GEOMETRY, frame.width, frame.height) != 0)
@@ -312,56 +399,107 @@ bool present(uint64_t& sequence)
     BufferVersion* version = nullptr;
     uint64_t copied_bytes = 0;
     uint64_t full_bytes = 0;
+    uint64_t sequence = 0;
     bool consistent = false;
+    const char* copy_reason = copy_full_frame ? "forced" : "no_history";
+    unsigned regions_copied = 1;
     if (rc == 0 && pixels) {
         const DamageRect full{0, 0, handle->width, handle->height};
         const bool incremental = !copy_full_frame && damage_history &&
             handle->width == frame.width && handle->height == frame.height;
-        const uint64_t epoch = incremental ? __atomic_load_n(&damage_history->epoch, __ATOMIC_ACQUIRE) : 1;
+        const uint64_t epoch = frame_epoch();
         sequence = __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE);
-        if (frame_ready()) {
-            DamageRect area = full;
+        if (epoch & 1) {
+            if (copy_trace >= 0) ++copy_statistics.write_waits;
+        } else if (frame_ready()) {
+            pnt_desktop::DamageRegions regions{};
             if (incremental) {
                 version = &buffer_version(OH_NativeBuffer_GetSeqNum(native));
-                if (!(epoch & 1))
-                    area = pnt_desktop::updates_since(*damage_history, version->sequence,
-                                                       sequence, frame.width, frame.height);
+                regions = pnt_desktop::updates_since(*damage_history, version->sequence,
+                                                      sequence, frame.width, frame.height);
+                copy_reason = version->sequence ? "history_gap" : "no_version";
                 version->sequence = 0;
             }
-            copied_bytes = copy_pixels(pixels, *handle, area);
+            if (regions.count) {
+                copy_reason = "damage";
+                regions_copied = regions.count;
+                for (unsigned i = 0; i < regions.count; ++i)
+                    copied_bytes += copy_pixels(pixels, *handle, regions.rects[i]);
+            } else {
+                copied_bytes = copy_pixels(pixels, *handle, full);
+            }
             full_bytes = uint64_t(handle->width) * handle->height * sizeof(uint32_t);
-            consistent = incremental && same_frame(epoch);
-            // If composition raced the partial copy, refresh the entire buffer.
-            // Leave its history invalid until a fully published frame is copied.
-            if (area != full && !consistent && frame_ready())
-                copied_bytes += copy_pixels(pixels, *handle, full);
+            consistent = same_frame(epoch);
+            if (!consistent && copy_trace >= 0) ++copy_statistics.copy_races;
         }
         rc = OH_NativeBuffer_Unmap(native);
-        if (rc == 0 && (!copied_bytes || !frame_ready())) rc = -EAGAIN;
+        if (rc == 0 && (!copied_bytes || !consistent || !frame_ready())) rc = -EAGAIN;
     } else if (rc == 0) {
         rc = -EFAULT;
     }
-    if (rc == 0) rc = OH_NativeWindow_NativeWindowFlushBuffer(window, buffer, -1, Region{});
     if (rc != 0) {
         OH_NativeWindow_NativeWindowAbortBuffer(window, buffer);
-        reset_buffer_versions();
+        // If the producer raced this copy, only the buffer just written lost its version.
+        if (rc != -EAGAIN) reset_buffer_versions();
         return false;
     }
-    if (version && consistent) version->sequence = sequence;
+    prepared.buffer = buffer;
+    prepared.version = version;
+    prepared.sequence = sequence;
+    prepared.copied_bytes = copied_bytes;
+    prepared.full_bytes = full_bytes;
+    prepared.reason = copy_reason;
+    prepared.regions = regions_copied;
     if (trace_timing) {
-        const auto finished = monotonic_us();
-        dprintf(copy_trace, "frame time_us=%lld sequence=%llu submit_us=%lld copied_bytes=%llu\n",
-                finished, static_cast<unsigned long long>(sequence), finished - began,
-                static_cast<unsigned long long>(copied_bytes));
-    }
-    if (copy_trace >= 0) {
-        ++copy_statistics.frames;
-        if (copied_bytes < full_bytes) ++copy_statistics.partial;
-        copy_statistics.copied_bytes += copied_bytes;
-        copy_statistics.full_bytes += full_bytes;
+        prepared.prepared_us = monotonic_us();
+        prepared.prepare_us = prepared.prepared_us - began;
     }
     return true;
 }
+
+void notify_frame()
+{
+    if (!frame_available || prepared.buffer || !has_new_frame()) return;
+    // Copy at publication time when the guest has just finished composing.
+    prepare_frame();
+    frame_available();
+}
+
+void submit_frame()
+{
+    const auto began = trace_timing ? monotonic_us() : 0;
+    if (OH_NativeWindow_NativeWindowFlushBuffer(window, prepared.buffer, -1, Region{}) != 0) {
+        discard_prepared_frame();
+        reset_buffer_versions();
+        return;
+    }
+    if (prepared.version) prepared.version->sequence = prepared.sequence;
+    seen = prepared.sequence;
+    displayed = frame;
+    if (trace_timing) {
+        const auto finished = monotonic_us();
+        dprintf(copy_trace,
+                "frame time_us=%lld sequence=%llu submit_us=%lld queue_us=%lld copied_bytes=%llu"
+                " reason=%s regions=%u checks=%llu\n",
+                finished, static_cast<unsigned long long>(prepared.sequence), prepared.prepare_us + finished - began,
+                began - prepared.prepared_us, static_cast<unsigned long long>(prepared.copied_bytes),
+                prepared.reason, prepared.regions,
+                static_cast<unsigned long long>(copy_statistics.frame_checks));
+    }
+    if (copy_trace >= 0) {
+        ++copy_statistics.frames;
+        if (prepared.copied_bytes < prepared.full_bytes) ++copy_statistics.partial;
+        copy_statistics.copied_bytes += prepared.copied_bytes;
+        copy_statistics.full_bytes += prepared.full_bytes;
+    }
+    prepared = {};
+}
+}
+
+void set_event_loop(uv_loop_s* loop, void (*callback)())
+{
+    event_loop = loop;
+    frame_available = callback;
 }
 
 void begin(std::string name, const std::string& home)
@@ -384,11 +522,17 @@ void end()
     close_socket();
     socket_name.clear();
     if (copy_trace >= 0) {
-        dprintf(copy_trace, "mode=%s frames=%llu partial=%llu copied_bytes=%llu full_bytes=%llu\n",
+        dprintf(copy_trace,
+                "mode=%s frames=%llu partial=%llu copied_bytes=%llu full_bytes=%llu checks=%llu idle_checks=%llu"
+                " write_waits=%llu copy_races=%llu\n",
                 copy_full_frame ? "full" : "damage", static_cast<unsigned long long>(copy_statistics.frames),
                 static_cast<unsigned long long>(copy_statistics.partial),
                 static_cast<unsigned long long>(copy_statistics.copied_bytes),
-                static_cast<unsigned long long>(copy_statistics.full_bytes));
+                static_cast<unsigned long long>(copy_statistics.full_bytes),
+                static_cast<unsigned long long>(copy_statistics.frame_checks),
+                static_cast<unsigned long long>(copy_statistics.idle_checks),
+                static_cast<unsigned long long>(copy_statistics.write_waits),
+                static_cast<unsigned long long>(copy_statistics.copy_races));
         close(copy_trace);
         copy_trace = -1;
     }
@@ -399,6 +543,7 @@ void end()
 
 void surface(const std::string& id)
 {
+    discard_prepared_frame();
     if (window) OH_NativeWindow_DestroyNativeWindow(window);
     window = nullptr;
     seen = UINT64_MAX;
@@ -417,6 +562,14 @@ void surface(const std::string& id)
         OH_NativeWindow_DestroyNativeWindow(window);
         window = nullptr;
     }
+    notify_frame();
+}
+
+void set_visible(bool value)
+{
+    visible = value;
+    if (visible) notify_frame();
+    else discard_prepared_frame();
 }
 
 void resize(int width, int height)
@@ -435,21 +588,23 @@ int poll_session()
     if (socket_name.empty()) return 0;
     if (socket_fd < 0 && !connect_session()) return 1;
     if (!send_size()) return header ? 2 : 1;
-    if (!receive()) {
-        close_socket();
-        return 1;
-    }
+    if (!socket_watch && !read_session()) return 1;
     return displayed.width ? 2 : 1;
 }
 
-void present_frame()
+bool present_frame()
 {
-    if (!window || !header) return;
-    uint64_t sequence = __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE);
-    if (sequence != seen && frame_ready() && present(sequence)) {
-        seen = sequence;
-        displayed = frame;
+    if (copy_trace >= 0) ++copy_statistics.frame_checks;
+    if (!prepared.buffer && !has_new_frame()) {
+        if (copy_trace >= 0) ++copy_statistics.idle_checks;
+        return false;
     }
+    if (prepared.buffer || prepare_frame()) {
+        submit_frame();
+        // A notification may have arrived while the previous buffer was waiting for VSync.
+        if (has_new_frame()) prepare_frame();
+    }
+    return true;
 }
 
 bool send_line(const std::string& line)

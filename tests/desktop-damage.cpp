@@ -43,17 +43,27 @@ int main()
         // The producer can publish frames faster than the window requests them.
         if (frame % 5 == 0) continue;
         auto& buffer = queue[(frame / 2) % queue.size()];
-        update(buffer.pixels, source, updates_since(history, buffer.version, frame, width, height));
+        const auto areas = updates_since(history, buffer.version, frame, width, height);
+        if (!areas.count) update(buffer.pixels, source, full);
+        for (unsigned i = 0; i < areas.count; ++i) update(buffer.pixels, source, areas.rects[i]);
         buffer.version = frame;
         assert(buffer.pixels == source);
     }
 
-    assert(updates_since(history, 0, 100, width, height) == full);
-    assert(updates_since(history, 67, 100, width, height) == full);
-    assert(updates_since(history, 100, 100, width, height) == full);
-    assert(updates_since(history, 97, 100, width, height) != full);
+    assert(!updates_since(history, 0, 100, width, height).count);
+    assert(!updates_since(history, 67, 100, width, height).count);
+    assert(!updates_since(history, 100, 100, width, height).count);
+    assert(updates_since(history, 97, 100, width, height).count);
     history.updates[99 % kHistoryFrames].sequence = 43;
-    assert(updates_since(history, 97, 100, width, height) == full);
+    assert(!updates_since(history, 97, 100, width, height).count);
     history.updates[100 % kHistoryFrames].bounds.right = width + 1;
-    assert(updates_since(history, 99, 100, width, height) == full);
+    assert(!updates_since(history, 99, 100, width, height).count);
+
+    history.updates[0] = {32, {0, 0, 5, 5}};
+    history.updates[1] = {33, {25, 19, 28, 21}};
+    history.updates[2] = {34, {4, 0, 8, 7}};
+    const auto areas = updates_since(history, 31, 34, width, height);
+    assert(areas.count == 2);
+    assert((areas.rects[0] == DamageRect{25, 19, 28, 21}));
+    assert((areas.rects[1] == DamageRect{0, 0, 8, 7}));
 }
