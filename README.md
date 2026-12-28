@@ -160,6 +160,17 @@ Release 1000192 在绑定 ARM64 系统调用时记录各入口的服务号和分
 
 在 Release 1000192 的另一个 Hiperf 样本中，用 `--clockid realtime` 将采样时间与启动日志对齐。耗时 343 ms 的尺寸调整中，主线程的用户态样本仍集中在匿名 DIB 的地址分配、Windows 的 `UIRibbon.dll` 和系统调用分发。总耗时以关闭 Hiperf 和服务诊断时的样本为准。
 
+分段计时显示，Explorer 启动期间 430 次匿名 DIB 分配的客体地址查找累计约 21.5 ms，宿主映射约 1.7 ms。Release 1000194 记录相同大小的低地址分配已经排除的范围，在释放地址时重新考虑可能受影响的范围。碎片化 DIB 探针中 360 次创建和删除的中位数降至 5.20 ms，共享节像素检查通过。
+
+Release 1000195 复用注册表路径中的字符串片段，回放日志时重用连续写入同一键的查找结果。关闭 DLL 缓存和服务诊断后，三次冷启动分别为 1.88、1.90、2.08 秒。最新 Android 对照样本为 0.85 秒。
+
+在 Windows 的「运行」中打开下列探针。探针用两个进程验证临时注册表键的写入、删除值、改名和同名重建，结果写入 `C:\RegistryReplayProbe.txt`。
+
+```bash
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode -Wl,--subsystem,windows \
+  tests/registry-replay.cpp -o RegistryReplayProbe.exe -ladvapi32
+```
+
 开发验收使用应用私有目录中的 `install.log`、`session.log` 和 `graphics.log`。原生图形探针通过 HarmonyOS Create IPC 子进程查询 Vulkan 驱动与外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用平行窗的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
@@ -340,6 +351,8 @@ zig c++ -target aarch64-windows-gnu -O2 -std=c++20 -Wl,--subsystem,windows tests
 
 在同一分辨率下将资源管理器的回收站窗口最大化。先确认「此电脑」左侧入口、顶部返回按钮和 C、D 盘蓝色容量条的位置，再回到回收站。在「运行」中打开探针并传入一个逗号分隔的参数，顺序为入口 X、入口 Y、返回 X、返回 Y、第一条容量条 X、第二条容量条 X、两条容量条共用的 Y、重复次数。探针等资源管理器回到前台，从点击开始计时，检测两条容量条出现后返回回收站。在 `C:\ExplorerNavigation.txt` 中，`EXPLORER_NAV` 的两个时间值给出最后一次未检出到首次检出的区间，测量终点在 Windows 合成画面，鸿蒙屏幕的最终刷新发生在后续。
 
+`input_unix_ns` 和 `bars_unix_ns` 记录点击和首次读到两条容量条的时间。用 `--clockid realtime` 录制 CPU 样本可按这两个时间截取 Explorer 的导航工作。性能对比使用关闭采样时的区间。
+
 比较直调开关时，将 `trace.explorer` 和 `trace.latency` 置为 `0`。按 `0,1,1,0,1,0,0,1` 的顺序设置 `trace.win32k-direct`，每次改动后重开 Windows。等回收站窗口绘制稳定后运行探针，每次测量四次导航，将第一次和后三次分别统计。确认开启组日志里有 `direct ARM64 leaf dispatch active in a window callback`，然后恢复原调试设置。SLG-W10 的 2800×1840 桌面上，本轮探针参数为 `175,1402,50,415,675,1300,611,4`。
 
 签名 Release 1000092 在 SLG-W10 的简体中文 25H2 镜像上完成了 8 次会话、32 次导航，检测区间宽度的中位数为 9.2 ms。开启两项 ARM64 直调后，每次会话的首次导航中位数从 2.26 秒降至 1.96 秒，四对样本各缩短约 0.14–0.37 秒。会话内重复导航的中位数从 2.74 秒降至 2.36 秒，关闭组范围为 2.22–4.12 秒，开启组范围为 2.07–2.70 秒。
@@ -359,6 +372,8 @@ Release 1000188 在同一平板上首次测得 0.982–0.991 秒，随后三次�
 Release 1000190 在同一流程中首次测得 0.879–0.888 秒，随后三次为 0.505–0.652 秒。
 
 Release 1000192 在首次导航中测得 0.948–0.957 秒，后三次为 0.515–0.556 秒。Android 对照包在新会话中用同一客体探针测得首次 0.548–0.557 秒，后三次为 0.454–0.552 秒。两边均为 240 DPI，鸿蒙桌面为 2800×1840，Android 为 3000×1920。
+
+Release 1000195 在关闭 CPU 采样的新会话中首次测得 0.854–0.863 秒，重复三次为 0.482–0.568 秒。此前 Release 1000194 的首次导航采样显示，宿主仍在进行 GDI AlphaBlend、PE 映射和系统调用分发，客体仍在运行 `UIRibbon.dll`、`windows.storage.dll` 和 `combase.dll`。
 
 跨进程管道可用下列探针复测。在 Windows 的「运行」中打开生成的程序，检查 `C:\NamedPipeProbe.txt` 中的 `PIPE PASS`。
 

@@ -58,6 +58,15 @@ LONGLONG counter()
     return now.QuadPart;
 }
 
+unsigned long long unix_time_ns()
+{
+    FILETIME now{};
+    GetSystemTimePreciseAsFileTime(&now);
+    constexpr uint64_t unix_epoch = 116444736000000000ULL;
+    const uint64_t time = (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    return (time - unix_epoch) * 100;
+}
+
 bool click(POINT point)
 {
     if (!SetCursorPos(point.x, point.y)) return false;
@@ -138,13 +147,16 @@ int main(int argc, char* argv[])
 
     for (int sample = 1; sample <= samples; ++sample) {
         double earliest = 0, latest = 0;
+        const auto input_time = unix_time_ns();
         const auto start = counter();
         if (GetForegroundWindow() != explorer || !click({nav_x, nav_y}) ||
             !wait_for(screen, 2, start, frequency.QuadPart, earliest, latest)) {
             std::printf("EXPLORER_NAV FAIL sample=%d drive bars did not appear\n", sample);
             return 1;
         }
-        std::printf("EXPLORER_NAV sample=%d earliest_ms=%.1f latest_ms=%.1f\n", sample, earliest, latest);
+        const auto ready_time = unix_time_ns();
+        std::printf("EXPLORER_NAV sample=%d earliest_ms=%.1f latest_ms=%.1f input_unix_ns=%llu bars_unix_ns=%llu\n",
+                    sample, earliest, latest, input_time, ready_time);
         Sleep(750);
         if (!click({back_x, back_y}) || !wait_for(screen, 0, counter(), frequency.QuadPart, earliest, latest)) {
             std::printf("EXPLORER_NAV FAIL sample=%d could not return to the initial page\n", sample);
