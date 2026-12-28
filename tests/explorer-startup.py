@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Report phases and sampled calls from one Explorer cold start."""
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+
+@dataclass(frozen=True)
+class Phase:
+    name: str
+    pid: int
+    tid: int
+    child: int
+    start: int
+    wall: int
+    cpu: int
+    detail: str
+
+    @property
+    def end(self):
+        return self.start + self.wall
+
+
+def read_phases(log):
+    fields = re.findall(
+        r"\[explorer-phase\] (\S+) (\d+) (\d+) (-?\d+) (\d+) (\d+) (\d+)(?: ([^\r\n]*))?", log
+    )
+    return [Phase(name, *map(int, values), detail.strip()) for name, *values, detail in fields]
+
+
+def read_syscalls(log, pid):
+    rows = []
+    for path, name, calls, samples, elapsed in re.findall(
+        rf"\[explorer-call\] {pid} (direct|trap) (\S+) (\d+) (\d+) (\d+)", log
+    ):
+        rows.append((path, name, int(calls), int(samples), int(elapsed)))
+    return rows
+
+
+def input_window(capture):
+    marks = dict(re.findall(r"^(BEFORE|AFTER)=(\d+)$", capture, flags=re.M))
+    return int(marks["BEFORE"]) * 1_000_000, int(marks["AFTER"]) * 1_000_000
+
+
+def frame_window(capture, first_frame):
+    if first_frame is None:
+        return None
+    frame = {
+        (kind, int(index)): int(stamp) * 1_000_000
+        for kind, index, stamp in re.findall(r"(START|END)-(\d+)-(\d+)", capture)
+    }
+    return frame.get(("START", first_frame - 1), input_window(capture)[1]), frame["END", first_frame]
+
+
+def print_report(log, capture, first_frame):
+    phases = read_phases(log)
+    cabinet = next((phase for phase in phases if phase.name == "create-window"), None)
+    if cabinet is None:
+        raise ValueError("No Explorer CabinetWClass creation in this session")
+    pid = cabinet.pid
+    input_start, input_end = input_window(capture)
+    visible = frame_window(capture, first_frame)
+    if cabinet.end < input_start or (visible and visible[1] < input_start):
+        raise ValueError("The Explorer session and input capture do not share the same device clock")
+    enter = next((phase for phase in phases if phase.name == "input-enter"
+                  and input_start <= phase.start < cabinet.start), None)
+    if enter:
+        print(f"Enter reached the Windows input queue {(enter.start-input_start)/1e6:.1f} ms after capture began.")
+        input_start = input_end = enter.start
+
+    activation = next((phase for phase in phases if phase.name == "launch-child"
+                       and phase.detail == "rundll32.exe" and input_start <= phase.start < cabinet.start), None)
+    launch = next((phase for phase in phases if phase.name == "launch-child" and phase.child == pid), None)
+    chosen = {pid}
+    if activation:
+        chosen.add(activation.child)
+    if launch:
+        chosen.add(launch.pid)
+    end = next((phase.start for phase in phases if phase.pid == pid and phase.name == "window-visible"),
+               cabinet.end)
+    phases = sorted(
+        (phase for phase in phases if phase.start >= input_start
+         and (phase.start <= end or phase.name == "first-client-paint" and phase.pid == pid)
+         and (phase.pid in chosen or phase.child in chosen or phase.name == "slow-service"
+              or phase.name.startswith(("image-", "map-image")))),
+        key=lambda phase: phase.start,
+    )
+
+    print(f"Explorer pid {pid}. Phase durations overlap where a call invokes a callback.")
+    print(f"{'Phase':<25} {'PID':>7} {'After input (ms)':>16} {'Wall (ms)':>11} {'CPU (ms)':>10} {'Off CPU (ms)':>13}")
+    for phase in phases:
+        if phase.name.startswith(("image-", "map-image")) or phase.name in {"slow-service", "loader-service"}:
+            continue
+        low = (phase.start - input_end) / 1e6
+        high = (phase.start - input_start) / 1e6
+        when = f"{low:.1f}" if enter else f"{low:.1f}–{high:.1f}"
+        print(f"{phase.name:<25} {phase.pid:7} {when:>16} {phase.wall/1e6:11.1f} {phase.cpu/1e6:10.1f} "
+              f"{max(0, phase.wall-phase.cpu)/1e6:13.1f} {phase.detail}")
+    if visible:
+        print(f"First visible host frame after input: {(visible[0]-input_end)/1e6:.1f}–"
+              f"{(visible[1]-input_start)/1e6:.1f} ms")
+    prep = next((phase for phase in phases if phase.name == "child-prepare" and phase.pid == pid), None)
+    if prep and prep.end < cabinet.start:
+        print(f"Guest loader and shell before the top-level window: {(cabinet.start-prep.end)/1e6:.1f} ms")
+    if visible:
+        first_paint = next((phase for phase in phases if phase.name == "first-client-paint"), None)
+        if first_paint:
+            print(f"First client paint to observed host frame: {(visible[0]-first_paint.end)/1e6:.1f}–"
+                  f"{(visible[1]-first_paint.end)/1e6:.1f} ms")
+
+    for label, kinds in (("First guest loader calls", {"loader-service"}),
+                         ("Slow service bodies", {"slow-service"})):
+        relevant = [phase for phase in phases if phase.name in kinds]
+        if relevant:
+            grouped = {}
+            for phase in relevant:
+                key = (phase.pid, phase.detail)
+                count, elapsed, cpu = grouped.get(key, (0, 0, 0))
+                grouped[key] = count + 1, elapsed + phase.wall, cpu + phase.cpu
+            print(f"{label} (top 12 by CPU, nested calls overlap)")
+            print(f"{'PID':>7} {'Service':<30} {'Calls':>8} {'Wall (ms)':>11} {'CPU (ms)':>11}")
+            for (owner, name), (count, elapsed, cpu) in sorted(grouped.items(), key=lambda item: -item[1][2])[:12]:
+                print(f"{owner:7} {name:<30} {count:8} {elapsed/1e6:11.1f} {cpu/1e6:11.1f}")
+
+    groups = {"Explorer": lambda phase: phase.pid == pid}
+    if activation:
+        groups["COM activation helper"] = lambda phase: phase.pid == activation.child
+    groups["Other processes before Explorer launch"] = (
+        lambda phase: phase.pid not in {pid, activation.child if activation else -1}
+        and launch is not None and phase.start < launch.start
+    )
+    for label, belongs in groups.items():
+        stages = Counter()
+        mib = 0
+        for phase in phases:
+            if belongs(phase) and phase.name.startswith(("image-", "map-image")):
+                stages[phase.name] += phase.wall / 1e6
+                if phase.name == "image-executable-copy":
+                    mib += int(phase.detail) / 2**20
+        if stages:
+            print(f"{label} image timings (ms, accumulated across threads)")
+            for stage, elapsed in stages.most_common():
+                size = f" ({mib:.1f} MiB)" if stage == "image-executable-copy" else ""
+                print(f"  {stage:<26} {elapsed:8.1f}{size}")
+
+    images = [phase for phase in phases if phase.name == "map-image" and phase.pid == pid]
+    if images:
+        total = sum(image.wall for image in images) / 1e6
+        print(f"{len(images)} image mappings took {total:.1f} ms in total across threads.")
+        print(f"{'Image':<44} {'Wall (ms)':>11} {'CPU (ms)':>11}")
+        for image in sorted(images, key=lambda phase: -phase.wall)[:10]:
+            print(f"{image.detail:<44} {image.wall/1e6:11.1f} {image.cpu/1e6:11.1f}")
+
+    calls = read_syscalls(log, pid)
+    if not calls:
+        return
+    totals = Counter()
+    for path, _, count, _, _ in calls:
+        totals[path] += count
+    print(f"{sum(totals.values())} calls were counted during startup "
+          f"({totals['direct']} direct and {totals['trap']} trapped).")
+    print(f"{'Service':<34} {'Path':<7} {'Calls':>8} {'Samples':>8} {'Mean (µs)':>10}")
+    for path, name, count, num_samples, elapsed in sorted(calls, key=lambda row: -row[2])[:30]:
+        mean = f"{elapsed/num_samples/1000:.2f}" if num_samples else "-"
+        print(f"{name:<34} {path:<7} {count:8} {num_samples:8} {mean:>10}")
+    print("Call samples time the body of each service and include nested work. The phase clocks include signal delivery.")
+
+
+def capture(args):
+    from PIL import Image
+
+    harmony = args.platform == "harmony"
+    tool = args.tool or ("hdc" if harmony else "adb")
+    target = [tool, "-t" if harmony else "-s", args.device]
+    shell = target + ["shell"]
+    device_log = "data/storage/el2/base/haps/entry/files/hondows/session.log" if harmony else "files/pocketnt.log"
+
+    def get_log(destination):
+        if harmony:
+            subprocess.run(target + ["file", "recv", "-b", args.package, device_log, str(destination)],
+                           check=True, stdout=subprocess.DEVNULL)
+        else:
+            with destination.open("wb") as out:
+                subprocess.run(target + ["exec-out", "run-as", args.package, "cat", device_log], check=True, stdout=out)
+
+    args.output.mkdir(parents=True, exist_ok=True)
+    before = args.output / "before.log"
+    get_log(before)
+    if re.search(r"\[process\] started.*\\explorer\.exe as child", before.read_text(), re.I):
+        raise ValueError("Explorer is already running. Open a fresh Windows session first.")
+
+    remote = subprocess.check_output(
+        shell + ["mktemp -d /data/local/tmp/parallelwin-explorer.XXXXXXXX"], text=True,
+    ).strip()
+    if not re.fullmatch(r"/data/local/tmp/parallelwin-explorer\.[A-Za-z0-9]+", remote):
+        raise ValueError(f"Could not create the device capture directory ({remote})")
+
+    timeline = args.output / "timeline"
+    session = args.output / "session.log"
+    try:
+        click = f"uitest uiInput click {args.x} {args.y}" if harmony else f"input tap {args.x} {args.y}"
+        enter = "uitest uiInput keyEvent 2054" if harmony else "input keyevent 66"
+        screenshot = "uitest screenCap -p" if harmony else "screencap -p"
+        command = (
+            f"set -e; {click}; echo BEFORE=$(date +%s%3N); {enter}; echo AFTER=$(date +%s%3N); "
+            f"for i in $(seq 1 {args.frames}); do echo START-$i-$(date +%s%3N); "
+            f'{screenshot} "{remote}/$i.png" >/dev/null; echo END-$i-$(date +%s%3N); done'
+        )
+        with timeline.open("w") as out:
+            subprocess.run(shell + [command], stdout=out, check=True)
+        get_log(session)
+
+        def shows_window(index):
+            screenshot_path = args.output / f"{index}.png"
+            fetch = ["file", "recv"] if harmony else ["pull"]
+            subprocess.run(target + fetch + [f"{remote}/{index}.png", str(screenshot_path)],
+                           check=True, stdout=subprocess.DEVNULL)
+            with Image.open(screenshot_path) as image:
+                w, h = image.size
+                center = image.convert("RGB").crop((w * 34 // 100, h * 24 // 100, w * 66 // 100, h * 73 // 100))
+                small = center.resize((60, 60))
+                pixels = getattr(small, "get_flattened_data", small.getdata)()
+                return sum(min(pixel) > 230 for pixel in pixels) * 10 > 7 * len(pixels)
+
+        # This capture is for the centered light-theme Recycle Bin. Keep the
+        # device untouched while sampling so the new window stays visible.
+        first_frame = None
+        if shows_window(args.frames):
+            low, high = 0, args.frames
+            while high - low > 1:
+                middle = (low + high) // 2
+                if shows_window(middle):
+                    high = middle
+                else:
+                    low = middle
+            first_frame = high
+        print_report(session.read_text(), timeline.read_text(), first_frame)
+        if first_frame:
+            (args.output / "first-visible-frame").write_text(f"{first_frame}\n")
+        else:
+            print("No light Recycle Bin window was detected in the sampled screen region.")
+    finally:
+        subprocess.run(shell + [f"rm -r {shlex.quote(remote)}"], check=False)
+
+
+def capture_cli(argv):
+    parser = argparse.ArgumentParser(description="Capture one Recycle Bin launch on a connected device.")
+    parser.add_argument("platform", choices=["harmony", "android"])
+    parser.add_argument("device")
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--x", required=True, type=int, help="screen x coordinate of the Recycle Bin")
+    parser.add_argument("--y", required=True, type=int, help="screen y coordinate of the Recycle Bin")
+    parser.add_argument("--package")
+    parser.add_argument("--tool")
+    parser.add_argument("--frames", default=24, type=int)
+    args = parser.parse_args(argv)
+    if args.frames < 2:
+        parser.error("at least two screenshots are required")
+    if args.package is None:
+        args.package = "app.hackeris.parallelwin" if args.platform == "harmony" else "com.pocketnt.app"
+    try:
+        capture(args)
+    except (ImportError, KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+
+
+def main():
+    if sys.argv[1:2] == ["capture"]:
+        return capture_cli(sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("session_log", type=Path)
+    parser.add_argument("capture_timeline", type=Path, help="device-clock input and screen capture timestamps")
+    parser.add_argument("--first-visible-frame", type=int, help="index of the first screenshot showing the window")
+    args = parser.parse_args()
+    try:
+        print_report(args.session_log.read_text(), args.capture_timeline.read_text(), args.first_visible_frame)
+    except (KeyError, OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Build the PocketNT comparison app with the portable Explorer startup probes.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+project=$PWD
+revision=$(<pocketnt.lock)
+source_dir=${POCKETNT_SOURCE:-.temp/ref/PocketNT}
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+: "${sdk:?Set ANDROID_HOME or ANDROID_SDK_ROOT to the Android SDK}"
+if ! git -C "$source_dir" cat-file -e "$revision^{commit}" 2>/dev/null; then
+    echo "Set POCKETNT_SOURCE to a Git checkout containing $revision" >&2
+    exit 2
+fi
+
+mkdir -p "$project/out"
+stage=$(mktemp -d "$project/out/android-explorer.XXXXXXXX")
+trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$stage"' EXIT
+git -C "$source_dir" archive "$revision" | tar -x -C "$stage"
+
+# On Android, syscalls enter the original PocketNT dispatcher through SIGSYS.
+# Share the phase probes and adapt only the call counter at that entry point.
+python3 - "$stage" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+stage = Path(sys.argv[1])
+source = Path("patches/0041-explorer-startup-timeline.patch").read_text()
+patch = re.split(r"(?=^diff --git )", source, flags=re.MULTILINE)
+(stage / "android-timeline.patch").write_text(
+    "".join(section for section in patch if not section.startswith("diff --git a/kernel/src/syscall.cpp "))
+)
+breakdown = Path("patches/0044-measure-explorer-activation-and-image-loading.patch").read_text()
+# Android returns a failed shared-view mapping to the caller as well.
+shared_result = "        if (nt_success(s)) return s;"
+(stage / "android-breakdown.patch").write_text(
+    breakdown.replace("-" + shared_result, "-        return s;")
+             .replace("+" + "    " + shared_result, "+            return s;")
+)
+path = stage / "kernel/src/syscall.cpp"
+source = path.read_text()
+for line, insertion in (
+    ('#include "syscall.hpp"', '\n#include "explorer_startup.hpp"'),
+    ("void dispatch_syscall(u32 ssn, Call& c) {", "\n    StartupSyscall startup(ssn, false);"),
+    ("    if (!c.replaced) c.x(0) = r;", "\n    startup.complete();"),
+):
+    if source.count(line) != 1:
+        raise SystemExit(f"Update the Android probe for the new PocketNT dispatcher ({line})")
+    source = source.replace(line, line + insertion)
+path.write_text(source)
+
+# With this private directory the test device has the same C/D layout.
+# The comparison never needs a grant to inspect the user's external files.
+path = stage / "app/src/com/pocketnt/app/Kernel.java"
+source = path.read_text()
+original = '''        driveD = Older.mayUseFiles(ctx);
+        if (driveD) {
+            cmd.add("--drive");
+            cmd.add("D=" + WindowsFiles.storage() + "=" + ctx.getString(R.string.phone));
+        }'''
+comparison = '''        File testDrive = new File(ctx.getFilesDir(), "explorer-probe-drive-d");
+        driveD = testDrive.isDirectory() || Older.mayUseFiles(ctx);
+        if (driveD) {
+            cmd.add("--drive");
+            cmd.add(testDrive.isDirectory() ? "D=" + testDrive + "=下载"
+                    : "D=" + WindowsFiles.storage() + "=" + ctx.getString(R.string.phone));
+        }'''
+if source.count(original) != 1:
+    raise SystemExit("Update the Android probe for the new PocketNT drive setup")
+path.write_text(source.replace(original, comparison))
+PY
+patch -d "$stage" -p1 --batch --no-backup-if-mismatch < "$stage/android-timeline.patch"
+patch -d "$stage" -p1 --batch --no-backup-if-mismatch < "$stage/android-breakdown.patch"
+
+platform=$(printf '%s\n' "$sdk"/platforms/android-* | sort -V | tail -n 1)
+javap=${JAVA_HOME:+$JAVA_HOME/bin/}javap
+if ! "$javap" -classpath "$platform/android.jar" android.view.View | grep 'POINTER_CAPTURE_MODE_ABSOLUTE' >/dev/null; then
+    # Older SDKs can build the measurement APK with ordinary pointer capture.
+    sed -i 's/panel\.requestPointerCapture(View\.POINTER_CAPTURE_MODE_ABSOLUTE)/panel.requestPointerCapture()/' \
+        "$stage/app/src/com/pocketnt/app/PanelActivity.java"
+fi
+
+if [[ -n ${ZIG:-} ]]; then
+    zig=$(realpath "$ZIG")
+    mkdir "$stage/tools"
+    ln -s "$zig" "$stage/tools/zig"
+    export PATH="$stage/tools:$PATH"
+fi
+command -v zig >/dev/null
+export ANDROID_HOME="$sdk"
+export POCKETNT_APP_ID=${POCKETNT_APP_ID:-com.pocketnt.app.explorerprobe}
+bash "$stage/scripts/build_apk.sh"
+install -m 0644 "$stage/build-apk/PocketNT.apk" "$project/out/PocketNT-Explorer.apk"
+printf '%s\n' "$project/out/PocketNT-Explorer.apk"

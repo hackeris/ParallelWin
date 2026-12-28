@@ -106,14 +106,33 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 
 Release 1000153 在 SLG-W10 上复测同一操作，首次上屏出现约 16 秒的慢样本，另一次采样约 5 秒。Android YLE-W09 使用同一 PocketNT v0.2.5 提交和同一简体中文 Windows 11 25H2 ARM64 专业版，首次上屏约 1–2 秒。两台设备的 `explorer.exe` 与 `ntdll.dll` 的 SHA-256 一致，Windows DPI 均为 240，桌面分辨率分别为 2800×1840 和 3000×1920。在 Explorer UI 线程上，一次对应的嵌套窗口创建在鸿蒙用时 821 ms，发起 29284 次系统调用，Android 用时 49 ms，发起 28971 次。两边该段均调用 `NtWaitForSingleObject` 约 2.05 万次。鸿蒙上此服务在处理函数内的中位数为 0.78 µs，完整调用还包括客体进入宿主与返回客体的过程。
 
-可把同一个 ARM64 探针放到两个客体的 C 盘根目录，在「运行」中打开 `C:\ExplorerHostProbe.exe`。探针在 `C:\ExplorerHostProbe.txt` 记录纯计算、NT 查询、零超时事件轮询、Win32k 属性查询和窗口回调，以及 GDI 填充的单次平均耗时。使用同一客体 DPI，并记录鸿蒙会话是否启用了 `trace.latency` 或 `trace.explorer`。这两项会停用 Win32k 直调。
+可把同一个 ARM64 探针放到两个客体的 C 盘根目录，在「运行」中打开 `C:\ExplorerHostProbe.exe`。探针在 `C:\ExplorerHostProbe.txt` 记录纯计算、NT 查询、零超时事件轮询、Win32k 属性查询和窗口回调，以及 GDI 填充的单次平均耗时。它还验证事件等待和注册表查询的返回语义。使用同一客体 DPI，并记录鸿蒙会话是否启用了 `trace.latency` 或 `trace.explorer`。这两项会停用直接分发。
 
 在上述两台真机上运行探针，三轮中位数显示零超时事件轮询在鸿蒙约 35 µs，Android 约 0.95 µs。窗口回调分别约 82 µs 和 1.94 µs。鸿蒙关闭采样并启用现有直调时，属性查询约 0.24 µs，采样时走异常入口约 41 µs。宿主最小异常往返在鸿蒙 NCP 内实测 `BRK` 约 17–18 µs、`UDF` 约 16–17 µs，Android 上两者均约 1.2 µs。这一差距随 Explorer 的大量短调用累积。
 
 ```bash
 zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/explorer-host-probe.cpp \
-  -o ExplorerHostProbe.exe -luser32 -lgdi32
+  -o ExplorerHostProbe.exe -luser32 -lgdi32 -ladvapi32
 ```
+
+完整启动对照可以启用单独的 `trace.startup`，并保持 `trace.latency` 和 `trace.explorer` 关闭。打开新 Windows 会话，保持回收站图标和浅色桌面可见。Android 对照包编入相同的启动记录后，可在其可调试包的 `files/environment` 写入 `POCKETNT_EXPLORER_STARTUP=1`。两边使用以下入口采集一次冷启动。参数分别为平台 `harmony` 或 `android`、设备地址或序列号、输出目录、包名和回收站图标坐标。采集需要 Pillow，保留原始日志、输入时间和用于判定首帧的截图。
+
+```bash
+python3 tests/explorer-startup.py capture "$PLATFORM" "$DEVICE" "$CAPTURE_DIR" \
+  --package "$PACKAGE" --x "$RECYCLE_X" --y "$RECYCLE_Y"
+```
+
+报告列出产生 Explorer 子进程、加载 DLL、窗口创建和定位、首帧的时序，窗口阶段同时提供线程 CPU 时间和等待或被调度移出的时间。两套分发路径都会计数，执行时间每 67 次调用取样一次。系统调用执行时间包含嵌套回调，计算总启动耗时时应使用外层阶段。
+
+使用 `scripts/build-android-explorer.sh` 可以根据 `pocketnt.lock` 构建独立的 Android 对照包。用 `POCKETNT_SOURCE`、`ANDROID_HOME`、`ANDROID_NDK_HOME` 和 `ZIG` 指定构建环境。对照包的 `files/explorer-probe-drive-d` 目录存在时映射为 D 盘，便于使用相同盘符复测资源管理器。鸿蒙可以单独启用 `trace.startup-services`，记录超过 5 ms 的服务和初始加载器的调用。对比完整启动耗时用 `trace.startup`，这时可关闭更细的服务记录。
+
+Release 1000160 的 ARM64 常规 NT 与 Win32k 直接分发通过 `trace.native-direct` 启用。它执行原有的服务处理函数，支持在独立宿主栈进入嵌套窗口回调。一次冷启动记录的 76616 次调用中，72134 次走直接分发。窗口定位回调由早期对照的约 698 ms 降至 270 ms。此开关仍用于调试验证。
+
+Release 1000161 的同镜像样本按 Enter 进入 Windows 输入队列开始计时。鸿蒙窗口首次可见用时 2.30 秒，Android 安装同版 Windows 并挂载 C、D 盘后测得 0.91 秒。开启鸿蒙 DLL 缓存的另一轮中，Explorer 映射约 398 ms，其中约 357 ms 用来把 157 MiB 代码复制进匿名内存。Android DLL 映射约 5 ms。两台设备的屏幕截图采样周期较长，窗口可见时间取自 Windows 窗口状态。
+
+Release 1000163 将目录搜索模式和文件名大小写转换移到枚举准备阶段，匹配后再排序。在 SLG-W10 的冷启动对照中，COM 辅助进程启动前，12 次超过 5 ms 的目录查询累计从 288 ms 降至 130 ms。系统 DLL 映射等阶段仍会影响完整耗时。
+
+在 SLG-W10 上，Explorer 和 COM 辅助进程的首条 BRK 各耗时约 150–220 ms。独立的宿主 BRK 探针复现了这段等待。Release 1000168 在同一台设备和同一镜像上的两次对照中，使用 BRK 时窗口在 2.33 秒可见，使用 UDF 时在 1.93 秒可见，两个进程的首次异常入口均约 0.2 ms。该版本默认使用 UDF。将 `trace.breakpoint-traps` 写为 `1` 并重新打开 Windows 可切回 BRK 做对照。设备上的 ARM64 线程挂起和恢复、x64 窗口回调、x86 线程与子进程，以及事件和注册表语义测试均通过。
 
 开发验收使用应用私有目录中的 `install.log`、`session.log` 和 `graphics.log`。原生图形探针通过 HarmonyOS Create IPC 子进程查询 Vulkan 驱动与外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
@@ -122,7 +141,7 @@ zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/explorer-host-probe.cpp
 ## 实现与验证
 
 - 主应用通过 HarmonyOS Native Child Process 启动 NT 会话。在初始化共享 NT 状态前，会话创建一个 zygote。每个 Windows 程序由 zygote `fork`，在子进程恢复共享会话和程序的文件描述符后，直接进入 PocketNT。命令行入口也使用这条 Windows 子进程启动路径。 [HarmonyOS Native Child Process API](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/capi-native-child-process-h/)
-- HarmonyOS 版本在客体内存中将 `ntdll.dll` 和 `win32u.dll` 的 ARM64 NT 调用桩转换为断点指令。异常处理器按已登记的客体指令地址调度原来的 NT 服务。文件里的 Windows DLL 原样保留。
+- HarmonyOS 版本在客体内存中将 `ntdll.dll` 和 `win32u.dll` 的 ARM64 NT 调用桩转换为 UDF 指令。异常处理器核对已登记的地址和指令，再调度原来的 NT 服务。Windows 文件保持原样。
 - 32 位 x86 进程使用 64 位 `win32u.dll` 的服务号表。鸿蒙内核单独处理 `wow64win.dll` 中的 ARM64 Win32k 调用桩，并从 `SysWOW64` 为 32 位应用加载图形 DLL。
 - Windows CRT 的 `CurrentEL` 探测按 EL0 应答。Win32k 服务在 HarmonyOS 信号处理程序返回后切到独立栈执行，避免 Windows 窗口回调跨过宿主的信号链。回调结束后由宿主信号把 ARM64 寄存器和浮点状态交还给客体。
 - Windows 进程之间用 PocketNT 的会话内 RPC 读取和写入客体内存。目标进程核对请求来源、地址范围和页面保护，随后复制自己的内存。SLG-W10 上已验证 `services.exe` 能启动 RPCSS，客体能注册 `\RPC Control\epmapper`。
@@ -273,6 +292,8 @@ SLG-W10 上的签名 Release 1000078 和 1000079 均通过像素检查。七组�
 
 平行窗默认直调 `NtUserGetProp` 和 `NtUserGetAncestor` 的原生 ARM64 导出。汇编入口核对线程身份，切换到有保护页的宿主栈，并用宿主的 x18 调用 C++。用户锁忙、线程控制请求待处理或入口栈尚未注册时，查询走原有的断点分发。x64 和开启逐调用日志、延迟追踪、调用计数或像素监视的会话也走断点分发。调试时，可把应用私有目录的 `trace.win32k-direct` 写为 `0` 并重开 Windows 来关闭直调，清空该文件后恢复默认。 [Windows ARM64 ABI](https://learn.microsoft.com/cpp/build/arm64-windows-abi-conventions)
 
+原生 ARM64 的零超时非警报事件等待、`NtQueryKey` 和 `NtQueryValueKey` 的已加载键查询也使用同一个入口。快路径只尝试获取锁，检查调用参数和客体缓冲区。阻塞或警报等待、需要同步注册表日志、键尚未加载和访存检查失败时，进入原有断点分发。把应用私有目录的 `trace.nt-direct` 写为 `0` 并重开 Windows，可以对照这三项 NT 调用的直接分发。
+
 ```bash
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/win32k-leaf.cpp tests/win32k-leaf-arm64.S \
   -o ParallelWin-Win32k-ARM64.exe -luser32
@@ -287,17 +308,19 @@ Release 1000075 在 SLG-W10 上开启直调后，两项 ARM64 查询的微基准
 需要更精细地对照「此电脑」导航时，可以构建一个读取 Windows 已合成画面的探针。
 
 ```bash
-zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/explorer-navigation.cpp \
+zig c++ -target aarch64-windows-gnu -O2 -std=c++20 -Wl,--subsystem,windows tests/explorer-navigation.cpp \
   -o ParallelWin-Explorer-Navigation.exe -luser32 -lgdi32
 ```
 
-在同一分辨率下将资源管理器的回收站窗口最大化。先确认「此电脑」左侧入口、顶部返回按钮和 C、D 盘蓝色容量条的位置，再回到回收站。运行探针并传入一个逗号分隔的参数，顺序为入口 X、入口 Y、返回 X、返回 Y、第一条容量条 X、第二条容量条 X、两条容量条共用的 Y、重复次数。探针从点击开始计时，每次读取一行像素，检测两条容量条出现并返回回收站。`EXPLORER_NAV` 的两个时间值给出最后一次未检出到首次检出的区间，测量终点在 Windows 合成画面，鸿蒙屏幕的最终刷新发生在后续。
+在同一分辨率下将资源管理器的回收站窗口最大化。先确认「此电脑」左侧入口、顶部返回按钮和 C、D 盘蓝色容量条的位置，再回到回收站。在「运行」中打开探针并传入一个逗号分隔的参数，顺序为入口 X、入口 Y、返回 X、返回 Y、第一条容量条 X、第二条容量条 X、两条容量条共用的 Y、重复次数。探针等资源管理器回到前台，从点击开始计时，检测两条容量条出现后返回回收站。在 `C:\\ExplorerNavigation.txt` 中，`EXPLORER_NAV` 的两个时间值给出最后一次未检出到首次检出的区间，测量终点在 Windows 合成画面，鸿蒙屏幕的最终刷新发生在后续。
 
 比较直调开关时，将 `trace.explorer` 和 `trace.latency` 置为 `0`。按 `0,1,1,0,1,0,0,1` 的顺序设置 `trace.win32k-direct`，每次改动后重开 Windows。等回收站窗口绘制稳定后运行探针，每次测量四次导航，将第一次和后三次分别统计。确认开启组日志里有 `direct ARM64 leaf dispatch active in a window callback`，然后恢复原调试设置。SLG-W10 的 2800×1840 桌面上，本轮探针参数为 `175,1402,50,415,675,1300,611,4`。
 
 签名 Release 1000092 在 SLG-W10 的简体中文 25H2 镜像上完成了 8 次会话、32 次导航，检测区间宽度的中位数为 9.2 ms。开启两项 ARM64 直调后，每次会话的首次导航中位数从 2.26 秒降至 1.96 秒，四对样本各缩短约 0.14–0.37 秒。会话内重复导航的中位数从 2.74 秒降至 2.36 秒，关闭组范围为 2.22–4.12 秒，开启组范围为 2.07–2.70 秒。
 
 签名 Release 1000094 默认启用这两项查询的 ARM64 直调。SLG-W10 上通过了 1024 次挂起和恢复、x64 窗口回调和并发查询，以及三次「此电脑」导航。首次出现 C、D 盘容量条约耗时 2.00 秒。原版记事本从 D 盘打开 UTF-8 文件，通过鸿蒙拼音输入「测试」，按 Ctrl+S 保存并重新打开，宿主读回内容逐字节一致。开启逐调用日志后，两项查询均出现在普通分发的日志中。将直调开关显式设为 `0` 后，ARM64 探针也通过了回调、寄存器和线程控制测试。
+
+Release 1000163 启用 `trace.native-direct` 与启动诊断后，SLG-W10 上重复四次「此电脑」导航，出现 C、D 盘容量条用时 0.74–0.89 秒。相同 Windows 11 25H2 镜像、240 DPI、C 和 D 盘的 Android 对照包重复四次测得 0.32–0.50 秒。这个对照覆盖已打开的窗口内导航。
 
 运行 `ParallelWin-Display-Probe.exe`，调整宿主窗口尺寸、点击测试窗口，再用鸿蒙输入法发送文字。日志记录 `WM_DISPLAYCHANGE`、Windows 屏幕尺寸、触控坐标和收到的 Unicode 字符。SLG-W10 在全屏时为 2800×1840、240 DPI。Release 1000037 也验证了从 2740×1176 的管理界面切回全屏时，正在运行的程序能收到分辨率更新。客体每边最多 3840 像素，超过时等比缩放。会话启动时按鸿蒙界面的像素比例选择 Windows DPI。
 

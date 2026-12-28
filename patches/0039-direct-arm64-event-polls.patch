@@ -1,0 +1,286 @@
+diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+index 03cc4c1..9f54473 100755
+--- a/kernel/src/ke.cpp
++++ b/kernel/src/ke.cpp
+@@ -180,6 +180,7 @@ void end_members(Job* job, u32 status, i32 but) {
+ }
+ 
+ void lock() { state().lock.lock(); }
++bool try_lock() { return state().lock.try_lock(); }
+ void unlock() { state().lock.unlock(); }
+ u64 my_slot_bit() { return g_slot < 0 ? 0 : 1ull << g_slot; }
+ 
+diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
+index 79f04ce..08123c4 100755
+--- a/kernel/src/ke.hpp
++++ b/kernel/src/ke.hpp
+@@ -83,9 +83,11 @@ struct Cell {
+ 
+ // The lock. Take wait_mutex() first if both are needed. Recursive.
+ void lock();
++bool try_lock();
+ void unlock();
+ struct Guard {
+     explicit Guard(bool on = true) : on(on) { if (on) lock(); }
++    explicit Guard(std::try_to_lock_t) : on(try_lock()) {}
+     ~Guard() { if (on) unlock(); }
+     Guard(const Guard&) = delete;
+     bool on;
+diff --git a/kernel/src/object.cpp b/kernel/src/object.cpp
+index 9317b61..03421d9 100755
+--- a/kernel/src/object.cpp
++++ b/kernel/src/object.cpp
+@@ -5,6 +5,7 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <optional>
+ 
+ #include "ke.hpp"
+ #include "thread.hpp"
+@@ -281,6 +282,29 @@ bool HandleTable::entry(u64 handle, HandleEntry& out) {
+     return true;
+ }
+ 
++#ifdef __OHOS__
++bool HandleTable::try_poll_event(u64 handle, NTSTATUS& result) {
++    handle &= ~3ull;
++    if (!handle || handle > 0xFFFFFFFFull) return false;
++    std::unique_lock lk(mu_, std::try_to_lock);
++    if (!lk.owns_lock()) return false;
++    const u64 idx = handle / 4 - 1;
++    if (idx >= entries_.size()) return false;
++    Object* object = entries_[idx].obj.get();
++    if (!object || object->type != ObjType::Event) return false;
++    auto& event = *static_cast<Event*>(object);
++    std::optional<ke::Guard> shared;
++    if (event.cell) {
++        shared.emplace(std::try_to_lock);
++        if (!shared->on) return false;
++    }
++    const bool signaled = event.get();
++    if (signaled) event.consume(nullptr);
++    result = signaled ? st::SUCCESS : st::TIMEOUT;
++    return true;
++}
++#endif
++
+ bool HandleTable::holds(const Object* obj) {
+     std::lock_guard lk(mu_);
+     return std::any_of(entries_.begin(), entries_.end(), [&](auto& e) { return e.obj.get() == obj; });
+diff --git a/kernel/src/object.hpp b/kernel/src/object.hpp
+index ef5c859..10450e1 100755
+--- a/kernel/src/object.hpp
++++ b/kernel/src/object.hpp
+@@ -131,6 +131,9 @@ public:
+     std::vector<std::pair<u64, HandleEntry>> snapshot();
+     std::shared_ptr<Object> get(u64 handle);
+     bool entry(u64 handle, HandleEntry& out);
++#ifdef __OHOS__
++    bool try_poll_event(u64 handle, NTSTATUS& result);  // wait_mutex() must be held
++#endif
+     NTSTATUS close(u64 handle);
+     bool holds(const Object* obj);
+ 
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index f8c82d5..a08439f 100755
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -86,18 +86,37 @@ thread_local LeafSlot* t_leaf_slot = nullptr;
+ thread_local bool t_leaf_registration = false;
+ std::atomic<bool> leaf_stubs_ready{false};
+ 
+-bool leaf_enabled() {
++bool leaf_enabled(size_t index) {
+     // These diagnostics run in the ordinary dispatcher.
+-    static const bool enabled = std::getenv("POCKETNT_WIN32K_DIRECT") &&
+-        !std::getenv("HONDOWS_EXPLORER_TRACE_DIR") && !std::getenv("POCKETNT_SLOW") &&
+-        !std::getenv("POCKETNT_COUNT") && !std::getenv("POCKETNT_WATCH");
+-    return enabled && !g_ec && !g_wow && g_verbose < 2;
++    static const bool measured = std::getenv("HONDOWS_EXPLORER_TRACE_DIR") || std::getenv("POCKETNT_SLOW") ||
++        std::getenv("POCKETNT_COUNT") || std::getenv("POCKETNT_WATCH");
++    static const bool nt = std::getenv("POCKETNT_NT_DIRECT");
++    static const bool win32k = std::getenv("POCKETNT_WIN32K_DIRECT");
++    return (index == 0 ? nt : index == 1 && win32k) && !measured && !g_ec && !g_wow && g_verbose < 2;
++}
++
++bool direct_poll(u32 number) {
++    const char* name = g_table[number].name;
++    return name && g_table[number].fn && std::strcmp(name, "NtWaitForSingleObject") == 0;
+ }
+ 
+ bool direct_leaf(u32 number) {
+     const char* name = g_table[number].name;
+     return name && g_table[number].fn &&
+-           (std::strcmp(name, "NtUserGetProp") == 0 || std::strcmp(name, "NtUserGetAncestor") == 0);
++           (std::strcmp(name, "NtUserGetProp") == 0 || std::strcmp(name, "NtUserGetAncestor") == 0 ||
++            direct_poll(number));
++}
++
++bool try_poll(Thread& thread, u64 handle, u64 alertable, u64 timeout, u64& result) {
++    u64 deadline;
++    if (static_cast<u8>(alertable) || !AddressSpace::get().try_read_private_word(timeout, deadline) || deadline)
++        return false;
++    std::unique_lock lk(wait_mutex(), std::try_to_lock);
++    if (!lk.owns_lock() || thread.control.load()) return false;
++    NTSTATUS status;
++    if (!handles().try_poll_event(handle, status)) return false;
++    result = status;
++    return true;
+ }
+ }
+ 
+@@ -135,12 +154,20 @@ void unregister_win32k_leaf_stack() {
+ }
+ 
+ extern "C" __attribute__((visibility("hidden")))
+-u64 pn_win32k_try_leaf(u64 first, u64 second, u64 fallback, u64* result) {
++u64 pn_win32k_try_leaf(u64 first, u64 second, u64 third, u64 fallback, u64* result) {
+     Thread* th = t_self;
+-    if (!th || !th->win32 || th->control.load() ||
++    if (!th || th->control.load() ||
+         th->in_call.load() || process().exiting.load()) return 0;
+     const int number = patched_syscall(fallback);
+-    if (number < 0 || !direct_leaf(number) || !win32k::user_try_lock_for(number)) return 0;
++    if (number < 0 || !direct_leaf(number)) return 0;
++    if (direct_poll(number)) {
++        if (!try_poll(*th, first, second, third, *result)) return 0;
++        static std::atomic<bool> announced{false};
++        if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
++            PN_INFO("[nt] direct ARM64 event polling active");
++        return 1;
++    }
++    if (!th->win32 || !win32k::user_try_lock_for(number)) return 0;
+     // The audited handlers use only these arguments and never replace the context.
+     ucontext_t uc;
+     uc.uc_mcontext.regs[0] = first;
+@@ -217,7 +244,7 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
+     std::sort(sites.begin(), sites.end());
+     sites.erase(std::unique(sites.begin(), sites.end()), sites.end());
+     auto& vm = AddressSpace::get();
+-    const auto direct = index == 1 && leaf_enabled() ? install_direct_leaves(sites) : std::vector<DirectLeafPatch>{};
++    const auto direct = leaf_enabled(index) ? install_direct_leaves(sites) : std::vector<DirectLeafPatch>{};
+     auto branch = direct.begin();
+     for (auto i = sites.begin(); i != sites.end();) {
+         u64 page = align_down(i->first, kPage), size = kPage;
+@@ -240,7 +267,7 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
+     if (!direct.empty()) {
+         for (const auto& leaf : direct) sites.emplace_back(leaf.fallback, leaf.number);
+         std::sort(sites.begin(), sites.end());
+-        PN_INFO("[win32k] prepared %zu direct ARM64 leaf stubs", direct.size());
++        PN_INFO("[%s] prepared %zu direct ARM64 leaf stubs", index == 0 ? "nt" : "win32k", direct.size());
+     }
+     g_patched[index].store(new Stubs(std::move(sites)), std::memory_order_release);
+     if (!direct.empty()) leaf_stubs_ready.store(true, std::memory_order_release);
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+index dccce31..e046b2f 100755
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -1168,6 +1168,9 @@ u64 next_client_id() {
+ [[noreturn]] void run_initial_thread(Thread* th, const Context& ctx) {
+     t_self = th;
+     trap_thread_init(th);
++#ifdef __OHOS__
++    register_win32k_leaf_stack(*th);
++#endif
+     // The thread starts in LdrInitializeThunk with a CONTEXT on its stack that NtContinue
+     // later resumes at RtlUserThreadStart.
+     u64 sp = align_down(ctx.Sp - sizeof(Context), 16);
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index a406caa..1409e9b 100755
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -604,6 +604,19 @@ bool AddressSpace::writable(u64 addr, u64 len) {
+ }
+ 
+ #ifdef __OHOS__
++bool AddressSpace::try_read_private_word(u64 addr, u64& value) {
++    if (!addr || addr % alignof(u64)) return false;
++    std::unique_lock lk(mu_, std::try_to_lock);
++    if (!lk.owns_lock()) return false;
++    auto it = regions_.upper_bound(addr);
++    if (it == regions_.begin()) return false;
++    const auto& region = std::prev(it)->second;
++    if (addr >= region.end || region.end - addr < sizeof(value) ||
++        region.type != MEM_PRIVATE || region.state != MEM_COMMIT || !access_ok(region.prot, false)) return false;
++    std::memcpy(&value, gp<const void>(addr), sizeof(value));
++    return true;
++}
++
+ size_t AddressSpace::copy_guest(u64 addr, void* host, size_t size, bool write) {
+     if (!size || !(write ? writable(addr, size) : readable(addr, size))) return 0;
+     iovec storage{host, size};
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+index 1a918cc..ca24647 100755
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -69,6 +69,8 @@ public:
+     bool readable(u64 addr, u64 len);
+     bool writable(u64 addr, u64 len);
+ #ifdef __OHOS__
++    // Read a poll deadline without waiting for the address space lock.
++    bool try_read_private_word(u64 addr, u64& value);
+     // Copy between host storage and this process's committed guest pages.
+     size_t copy_guest(u64 addr, void* host, size_t size, bool write);
+ #endif
+diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
+index 01b4318..b69f35b 100755
+--- a/kernel/src/win32k/session.cpp
++++ b/kernel/src/win32k/session.cpp
+@@ -205,18 +205,23 @@ void user_lock_for(u32 service) {
+     root()->service = service;
+ }
+ 
+-bool user_try_lock_for(u32 service) {
++bool ShmLock::try_lock() {
+     if (t_locks) return false;
+     const u32 me = self_tid();
+-    ShmLock& lock = root()->user;
+     ++g_lockers;
+     u32 vacant = 0;
+-    if (too_late(me) || !lock.word.compare_exchange_strong(vacant, me, std::memory_order_acquire)) {
++    if (too_late(me) || !word.compare_exchange_strong(vacant, me, std::memory_order_acquire)) {
+         --g_lockers;
+         return false;
+     }
+-    t_locks = lock.depth = 1;
+-    if (const u32 last = g_leaving.load(); last && last != me) {
++    t_locks = depth = 1;
++    return true;
++}
++
++bool user_try_lock_for(u32 service) {
++    ShmLock& lock = root()->user;
++    if (!lock.try_lock()) return false;
++    if (const u32 last = g_leaving.load(); last && last != self_tid()) {
+         lock.unlock();
+         return false;
+     }
+diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
+index b321ad8..c53a8cc 100755
+--- a/kernel/src/win32k/session.hpp
++++ b/kernel/src/win32k/session.hpp
+@@ -88,6 +88,7 @@ struct ShmLock {
+     std::atomic<u32> word{0};
+     u32 depth = 0;
+     void lock();
++    bool try_lock();
+     void unlock();
+     bool mine() const;
+ };
+diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
+index 76de147..2abd782 100755
+--- a/kernel/src/win32k_leaf.S
++++ b/kernel/src/win32k_leaf.S
+@@ -56,9 +56,9 @@ pn_win32k_leaf_entry:
+     stp     q28, q29, [sp, #576]
+     stp     q30, q31, [sp, #608]
+     mov     x18, x11
+-    mov     x2, x17
+-    mov     x3, sp               // replace the saved x0 only on success
++    mov     x3, x17
++    mov     x4, sp               // replace the saved x0 only on success
+     bl      pn_win32k_try_leaf
+     mov     x16, x0
+ 
+     ldp     q0, q1, [sp, #128]

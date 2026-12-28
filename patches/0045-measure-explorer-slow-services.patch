@@ -1,0 +1,181 @@
+diff --git a/kernel/src/explorer_startup.hpp b/kernel/src/explorer_startup.hpp
+index 3518864..da4606f 100644
+--- a/kernel/src/explorer_startup.hpp
++++ b/kernel/src/explorer_startup.hpp
+@@ -4,6 +4,7 @@
+ #include <atomic>
+ #include <cstdlib>
+ #include <ctime>
++#include <optional>
+ #include <string_view>
+ #include <unistd.h>
+ 
+@@ -47,10 +48,14 @@ public:
+           cpu_(enabled ? startup_clock(CLOCK_THREAD_CPUTIME_ID) : 0) {}
+     ~StartupSpan() { finish(); }
+     StartupSpan(const StartupSpan&) = delete;
+-    void finish() {
++    void finish(u64 minimum = 0) {
+         if (!real_) return;
+-        const u64 cpu_end = startup_clock(CLOCK_THREAD_CPUTIME_ID);
+         const u64 wall = startup_clock(CLOCK_MONOTONIC) - wall_;
++        if (wall < minimum) {
++            real_ = 0;
++            return;
++        }
++        const u64 cpu_end = startup_clock(CLOCK_THREAD_CPUTIME_ID);
+         logf("[explorer-phase] %s %d %d %d %llu %llu %llu %.*s", phase_, getpid(), gettid(), child_,
+              static_cast<unsigned long long>(real_), static_cast<unsigned long long>(wall),
+              static_cast<unsigned long long>(cpu_ && cpu_end >= cpu_ ? cpu_end - cpu_ : 0),
+@@ -65,6 +70,13 @@ private:
+     u64 real_, wall_, cpu_;
+ };
+ 
++inline bool startup_services_enabled() {
++    static const bool enabled = std::getenv("POCKETNT_EXPLORER_STARTUP_SERVICES") != nullptr;
++    return enabled && startup_trace_enabled();
++}
++
++inline thread_local std::optional<StartupSpan> startup_initial_loader;
++
+ constexpr u32 kStartupServices = 0x2000;
+ struct StartupCounters {
+     struct Entry {
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index 70e12cc..1207e27 100644
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -706,6 +706,7 @@ void images_init(const std::string& root, bool tidy) {
+ }
+ 
+ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
++    if (startup_initial_loader) startup_initial_loader.reset();
+     std::string_view file;
+     const bool count = startup_trace_enabled();
+     if (count) {
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+index bee8ea2..4ad4765 100644
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -3,6 +3,8 @@
+ #include "fs.hpp"
+ #include "registry.hpp"
+ 
++#include "explorer_startup.hpp"
++
+ #include "roots.hpp"
+ 
+ #include <fcntl.h>
+@@ -1188,6 +1190,7 @@ bool reg_is_users(const RegNode& n) {
+ }
+ 
+ void registry_init(const std::string& root, const std::u16string& user_sid) {
++    StartupSpan registry("registry-init", startup_trace_enabled());
+     g_user_sid = user_sid;
+     std::lock_guard lk(registry_mutex());
+     g_root = make_node(u"REGISTRY", false);
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index 715ad5a..b7b3147 100644
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -706,7 +706,13 @@ void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample,
+             for (int i = 0; i < 4; ++i) args[i] = c.x(i);
+             began = std::chrono::steady_clock::now();
+         }
++        static const bool trace_startup_process = startup_services_enabled() &&
++            (startup_program(process().image_path, process().command_line) ||
++             startup_image_is(process().image_path, u"pntshell.exe"));
++        const bool initial_loader = startup_initial_loader.has_value();
++        StartupSpan startup_service(initial_loader ? "loader-service" : "slow-service", trace_startup_process, s.name);
+         r = s.fn(c);
++        startup_service.finish(initial_loader ? 0 : 5000000);
+         if (count) count_call(ssn, (std::chrono::steady_clock::now() - began).count());
+         if (slow) {
+             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+index e613a5d..f8b8861 100644
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <charconv>
+ #ifndef __OHOS__
+ #include <asm/sigcontext.h>
+ #endif
+@@ -9,6 +10,8 @@
+ #include <sys/mman.h>
+ #include <sys/uio.h>
+ #include <sys/prctl.h>
++#include <sys/resource.h>
++#include <fcntl.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
+@@ -20,6 +23,7 @@
+ 
+ #include "boot.hpp"
+ #include "debug.hpp"
++#include "explorer_startup.hpp"
+ #include "console.hpp"
+ #include "image.hpp"
+ #include "spawn.hpp"
+@@ -441,10 +445,45 @@ static void schedule_win32k(ucontext_t* uc, u32 number) {
+ }
+ #endif
+ 
++struct GuestEntryUsage {
++    u64 ready_ns = 0;
++    rusage usage{};
++
++    GuestEntryUsage() {
++        getrusage(RUSAGE_THREAD, &usage);
++        int fd = open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC);
++        if (fd < 0) return;
++        char data[96]{};
++        const ssize_t size = read(fd, data, sizeof data - 1);
++        close(fd);
++        if (size <= 0) return;
++        u64 ran;
++        auto end = data + size;
++        auto first = std::from_chars(data, end, ran);
++        if (first.ec == std::errc{} && first.ptr < end && *first.ptr == ' ')
++            std::from_chars(first.ptr + 1, end, ready_ns);
++    }
++};
++
++thread_local std::optional<GuestEntryUsage> startup_guest_usage;
++thread_local std::optional<StartupSpan> startup_guest_entry;
++
+ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+     ENTER_HOST();
+     auto* uc = static_cast<ucontext_t*>(ucv);
+     u64 pc = uc->uc_mcontext.pc;
++    if (startup_guest_entry) {
++        startup_guest_entry.reset();
++        const GuestEntryUsage now;
++        const auto& before = *startup_guest_usage;
++        const u64 ready = now.ready_ns >= before.ready_ns ? now.ready_ns - before.ready_ns : 0;
++        logf("[explorer-entry] %d %d signal %d rva %llx ready_ns %llu voluntary %ld involuntary %ld minor %ld major %ld",
++             getpid(), gettid(), sig, static_cast<unsigned long long>(pc - g_ntdll.base),
++             static_cast<unsigned long long>(ready), now.usage.ru_nvcsw - before.usage.ru_nvcsw,
++             now.usage.ru_nivcsw - before.usage.ru_nivcsw, now.usage.ru_minflt - before.usage.ru_minflt,
++             now.usage.ru_majflt - before.usage.ru_majflt);
++        startup_guest_usage.reset();
++    }
+     if (Stand* s = t_stand; s && (sig == SIGSEGV || sig == SIGBUS)) {
+         s->sig = sig, s->code = si->si_code, s->addr = reinterpret_cast<u64>(si->si_addr);
+         siglongjmp(s->back, 1);
+@@ -1239,6 +1278,13 @@ u64 next_client_id() {
+         regs[18] = th->teb;
+         regs[31] = sp;
+         regs[32] = g_ntdll.LdrInitializeThunk;
++        if (startup_services_enabled() && th->tid == process().main_tid) {
++            if (const char* program = startup_program(process().image_path, process().command_line)) {
++                startup_guest_usage.emplace();
++                startup_guest_entry.emplace("guest-entry-to-first-signal", true, program);
++                startup_initial_loader.emplace("guest-initial-loader", true, program);
++            }
++        }
+         pn_enter(regs);
+     }
+     // NtTerminateThread jumped back here.

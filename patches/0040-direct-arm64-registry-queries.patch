@@ -1,0 +1,357 @@
+diff --git a/kernel/src/nt/registry.cpp b/kernel/src/nt/registry.cpp
+index 9918cde..b5720d8 100755
+--- a/kernel/src/nt/registry.cpp
++++ b/kernel/src/nt/registry.cpp
+@@ -347,6 +347,59 @@ NTSYS(NtQueryValueKey) {
+     return copy_out(blob, fixed, c.arg(3), c.arg32(4), c.arg(5));
+ }
+ 
++#ifdef __OHOS__
++bool try_query_registry(const u64* args, bool value_query, u64& result) {
++    auto& vm = AddressSpace::get();
++    std::u16string name;
++    const u32 info_class = args[value_query ? 2 : 1];
++    if (info_class > (value_query ? 4u : 9u)) return false;
++    if (value_query && args[1]) {
++        UnicodeString text{};
++        if (!vm.try_read_guest(args[1], &text, sizeof(text)) || text.Length % sizeof(char16_t)) return false;
++        name.resize(text.Length / sizeof(char16_t));
++        if (!vm.try_read_guest(text.Buffer, name.data(), text.Length)) return false;
++    }
++    RegistryLock lk(std::try_to_lock);
++    if (!lk) return false;
++    return handles().try_with_object(args[0], [&](Object& object) {
++        if (object.type != ObjType::Key) return false;
++        auto& node = *static_cast<Key&>(object).node;
++        if (!node.loaded || node.deleted) return false;
++
++        std::vector<u8> blob;
++        u32 fixed;
++        NTSTATUS status;
++        if (value_query) {
++            const RegValue* value = reg_value(node, name);
++            if (!value) {
++                result = st::OBJECT_NAME_NOT_FOUND;
++                return true;
++            }
++            if (setup_for_lsass(name)) return false;
++            status = value_info(*value, info_class, blob, fixed);
++        } else {
++            status = key_info(node, info_class, blob, fixed);
++        }
++        if (!nt_success(status)) {
++            result = status;
++            return true;
++        }
++
++        const u64 output = args[value_query ? 3 : 2];
++        const u32 length = args[value_query ? 4 : 3];
++        const u64 result_length = args[value_query ? 5 : 4];
++        const u32 required = blob.size();
++        const AddressSpace::PrivateWrite writes[] = {
++            {result_length, &required, result_length ? sizeof(required) : 0},
++            {output, blob.data(), length < fixed ? 0 : std::min(length, required)},
++        };
++        if (!vm.try_write_private(writes)) return false;
++        result = length < fixed ? st::BUFFER_TOO_SMALL : length < required ? st::BUFFER_OVERFLOW : st::SUCCESS;
++        return true;
++    });
++}
++#endif
++
+ NTSYS(NtEnumerateValueKey) {
+     // (KeyHandle, Index, KeyValueInformationClass, KeyValueInformation, Length, ResultLength)
+     NTSTATUS s;
+diff --git a/kernel/src/object.cpp b/kernel/src/object.cpp
+index 03421d9..2c77142 100755
+--- a/kernel/src/object.cpp
++++ b/kernel/src/object.cpp
+@@ -284,24 +284,19 @@ bool HandleTable::entry(u64 handle, HandleEntry& out) {
+ 
+ #ifdef __OHOS__
+ bool HandleTable::try_poll_event(u64 handle, NTSTATUS& result) {
+-    handle &= ~3ull;
+-    if (!handle || handle > 0xFFFFFFFFull) return false;
+-    std::unique_lock lk(mu_, std::try_to_lock);
+-    if (!lk.owns_lock()) return false;
+-    const u64 idx = handle / 4 - 1;
+-    if (idx >= entries_.size()) return false;
+-    Object* object = entries_[idx].obj.get();
+-    if (!object || object->type != ObjType::Event) return false;
+-    auto& event = *static_cast<Event*>(object);
+-    std::optional<ke::Guard> shared;
+-    if (event.cell) {
+-        shared.emplace(std::try_to_lock);
+-        if (!shared->on) return false;
+-    }
+-    const bool signaled = event.get();
+-    if (signaled) event.consume(nullptr);
+-    result = signaled ? st::SUCCESS : st::TIMEOUT;
+-    return true;
++    return try_with_object(handle, [&](Object& object) {
++        if (object.type != ObjType::Event) return false;
++        auto& event = static_cast<Event&>(object);
++        std::optional<ke::Guard> shared;
++        if (event.cell) {
++            shared.emplace(std::try_to_lock);
++            if (!shared->on) return false;
++        }
++        const bool signaled = event.get();
++        if (signaled) event.consume(nullptr);
++        result = signaled ? st::SUCCESS : st::TIMEOUT;
++        return true;
++    });
+ }
+ #endif
+ 
+diff --git a/kernel/src/object.hpp b/kernel/src/object.hpp
+index 10450e1..5812493 100755
+--- a/kernel/src/object.hpp
++++ b/kernel/src/object.hpp
+@@ -133,6 +133,15 @@ public:
+     bool entry(u64 handle, HandleEntry& out);
+ #ifdef __OHOS__
+     bool try_poll_event(u64 handle, NTSTATUS& result);  // wait_mutex() must be held
++    template <typename Visit>
++    bool try_with_object(u64 handle, Visit visit) {
++        handle &= ~3ull;
++        if (!handle || handle > 0xFFFFFFFFull) return false;
++        std::unique_lock lk(mu_, std::try_to_lock);
++        if (!lk.owns_lock()) return false;
++        const u64 idx = handle / 4 - 1;
++        return idx < entries_.size() && entries_[idx].obj && visit(*entries_[idx].obj);
++    }
+ #endif
+     NTSTATUS close(u64 handle);
+     bool holds(const Object* obj);
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+index 76a85d1..bee8ea2 100755
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -681,6 +681,14 @@ RegistryLock::RegistryLock() : lk_(registry_mutex()) {
+     sh.lock.unlock();
+ }
+ 
++#ifdef __OHOS__
++RegistryLock::RegistryLock(std::try_to_lock_t) : lk_(registry_mutex(), std::try_to_lock) {
++    // When the journal is ahead, the ordinary service applies it first.
++    if (lk_.owns_lock() && g_journal >= 0 &&
++        (!win32k::session_has(win32k::SLOT_REGISTRY) || g_replaying || shared().end != g_seen)) lk_.unlock();
++}
++#endif
++
+ // Which of Windows' services run. The rest of those that would start with the system need
+ // drivers and other services that do not exist here; a program can still start them by name.
+ // All use the system account: one Android user is behind every account anyway.
+diff --git a/kernel/src/registry.hpp b/kernel/src/registry.hpp
+index c3b92ea..c8d0f3b 100755
+--- a/kernel/src/registry.hpp
++++ b/kernel/src/registry.hpp
+@@ -53,6 +53,10 @@ std::recursive_mutex& registry_mutex();
+ class RegistryLock {
+ public:
+     RegistryLock();
++#ifdef __OHOS__
++    explicit RegistryLock(std::try_to_lock_t);
++    explicit operator bool() const { return lk_.owns_lock(); }
++#endif
+ private:
+     std::unique_lock<std::recursive_mutex> lk_;
+ };
+@@ -87,4 +91,8 @@ struct Object;
+ std::u16string key_path(Object* key);
+ std::shared_ptr<Object> open_key_path(const std::u16string& path);
+ 
++#ifdef __OHOS__
++bool try_query_registry(const u64* args, bool value, u64& result);
++#endif
++
+ }  // namespace pn
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index a08439f..d46d766 100755
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "win32k/session.hpp"
+ #include "win32k/win32k.hpp"
++#include "registry.hpp"
+ #include "vm.hpp"
+ 
+ #include <cstdlib>
+@@ -95,16 +96,20 @@ bool leaf_enabled(size_t index) {
+     return (index == 0 ? nt : index == 1 && win32k) && !measured && !g_ec && !g_wow && g_verbose < 2;
+ }
+ 
+-bool direct_poll(u32 number) {
+-    const char* name = g_table[number].name;
+-    return name && g_table[number].fn && std::strcmp(name, "NtWaitForSingleObject") == 0;
++enum class DirectNt { None, Poll, QueryKey, QueryValue };
++
++DirectNt direct_nt(const char* name) {
++    if (std::strcmp(name, "NtWaitForSingleObject") == 0) return DirectNt::Poll;
++    if (std::strcmp(name, "NtQueryKey") == 0) return DirectNt::QueryKey;
++    if (std::strcmp(name, "NtQueryValueKey") == 0) return DirectNt::QueryValue;
++    return DirectNt::None;
+ }
+ 
+ bool direct_leaf(u32 number) {
+     const char* name = g_table[number].name;
+     return name && g_table[number].fn &&
+            (std::strcmp(name, "NtUserGetProp") == 0 || std::strcmp(name, "NtUserGetAncestor") == 0 ||
+-            direct_poll(number));
++            direct_nt(name) != DirectNt::None);
+ }
+ 
+ bool try_poll(Thread& thread, u64 handle, u64 alertable, u64 timeout, u64& result) {
+@@ -154,27 +159,35 @@ void unregister_win32k_leaf_stack() {
+ }
+ 
+ extern "C" __attribute__((visibility("hidden")))
+-u64 pn_win32k_try_leaf(u64 first, u64 second, u64 third, u64 fallback, u64* result) {
++u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+     Thread* th = t_self;
+     if (!th || th->control.load() ||
+         th->in_call.load() || process().exiting.load()) return 0;
+     const int number = patched_syscall(fallback);
+     if (number < 0 || !direct_leaf(number)) return 0;
+-    if (direct_poll(number)) {
+-        if (!try_poll(*th, first, second, third, *result)) return 0;
++    const DirectNt nt = direct_nt(g_table[number].name);
++    if (nt == DirectNt::Poll) {
++        if (!try_poll(*th, args[0], args[1], args[2], args[0])) return 0;
+         static std::atomic<bool> announced{false};
+         if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
+             PN_INFO("[nt] direct ARM64 event polling active");
+         return 1;
+     }
++    if (nt != DirectNt::None) {
++        if (!try_query_registry(args, nt == DirectNt::QueryValue, args[0])) return 0;
++        static std::atomic<bool> announced{false};
++        if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
++            PN_INFO("[nt] direct ARM64 registry queries active");
++        return 1;
++    }
+     if (!th->win32 || !win32k::user_try_lock_for(number)) return 0;
+     // The audited handlers use only these arguments and never replace the context.
+     ucontext_t uc;
+-    uc.uc_mcontext.regs[0] = first;
+-    uc.uc_mcontext.regs[1] = second;
++    uc.uc_mcontext.regs[0] = args[0];
++    uc.uc_mcontext.regs[1] = args[1];
+     Call c{&uc, th};
+     win32k::show_composition(true);
+-    *result = g_table[number].fn(c);
++    args[0] = g_table[number].fn(c);
+     win32k::user_unlock();
+     static std::atomic<bool> announced[2]{};
+     const bool callback = !th->callouts.empty();
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index 1409e9b..dd7c380 100755
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -604,19 +604,53 @@ bool AddressSpace::writable(u64 addr, u64 len) {
+ }
+ 
+ #ifdef __OHOS__
++const AddressSpace::Region* AddressSpace::accessible_region(u64 addr, size_t size, bool write) const {
++    auto it = regions_.upper_bound(addr);
++    if (it == regions_.begin()) return nullptr;
++    const auto& region = std::prev(it)->second;
++    if (addr >= region.end || region.end - addr < size ||
++        region.state != MEM_COMMIT || !access_ok(region.prot, write)) return nullptr;
++    return &region;
++}
++
+ bool AddressSpace::try_read_private_word(u64 addr, u64& value) {
+     if (!addr || addr % alignof(u64)) return false;
+     std::unique_lock lk(mu_, std::try_to_lock);
+     if (!lk.owns_lock()) return false;
+-    auto it = regions_.upper_bound(addr);
+-    if (it == regions_.begin()) return false;
+-    const auto& region = std::prev(it)->second;
+-    if (addr >= region.end || region.end - addr < sizeof(value) ||
+-        region.type != MEM_PRIVATE || region.state != MEM_COMMIT || !access_ok(region.prot, false)) return false;
++    const Region* region = accessible_region(addr, sizeof(value), false);
++    if (!region || region->type != MEM_PRIVATE) return false;
+     std::memcpy(&value, gp<const void>(addr), sizeof(value));
+     return true;
+ }
+ 
++bool AddressSpace::try_read_guest(u64 addr, void* dest, size_t size) {
++    if (!size) return true;
++    std::unique_lock lk(mu_, std::try_to_lock);
++    if (!lk.owns_lock()) return false;
++    const Region* region = accessible_region(addr, size, false);
++    if (!region) return false;
++    if (region->type == MEM_PRIVATE) {
++        std::memcpy(dest, gp<const void>(addr), size);
++        return true;
++    }
++    // A backing file can be shortened by another process while we read it.
++    iovec local{dest, size}, remote{gp<void>(addr), size};
++    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
++}
++
++bool AddressSpace::try_write_private(std::span<const PrivateWrite> writes) {
++    std::unique_lock lk(mu_, std::try_to_lock);
++    if (!lk.owns_lock()) return false;
++    for (const auto& write : writes) {
++        if (!write.size) continue;
++        const Region* region = accessible_region(write.addr, write.size, true);
++        if (!region || region->type != MEM_PRIVATE) return false;
++    }
++    for (const auto& write : writes)
++        if (write.size) std::memcpy(gp<void>(write.addr), write.data, write.size);
++    return true;
++}
++
+ size_t AddressSpace::copy_guest(u64 addr, void* host, size_t size, bool write) {
+     if (!size || !(write ? writable(addr, size) : readable(addr, size))) return 0;
+     iovec storage{host, size};
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+index ca24647..1fd8fd9 100755
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -5,6 +5,7 @@
+ // state, protection, type) and applies it to the host mapping.
+ #pragma once
+ #include <map>
++#include <span>
+ #include <memory>
+ #include <mutex>
+ #include <vector>
+@@ -71,6 +72,9 @@ public:
+ #ifdef __OHOS__
+     // Read a poll deadline without waiting for the address space lock.
+     bool try_read_private_word(u64 addr, u64& value);
++    bool try_read_guest(u64 addr, void* dest, size_t size);
++    struct PrivateWrite { u64 addr; const void* data; size_t size; };
++    bool try_write_private(std::span<const PrivateWrite> writes);
+     // Copy between host storage and this process's committed guest pages.
+     size_t copy_guest(u64 addr, void* host, size_t size, bool write);
+ #endif
+@@ -110,6 +114,7 @@ private:
+     void reload_host_ranges();
+     void avoid(u64 base, u64 size);
+     auto host_after(u64 base) const;
++    const Region* accessible_region(u64 addr, size_t size, bool write) const;
+ 
+     std::recursive_mutex mu_;
+     u64 limit_ = 1ull << 39;
+diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
+index 2abd782..0ea6d74 100755
+--- a/kernel/src/win32k_leaf.S
++++ b/kernel/src/win32k_leaf.S
+@@ -56,9 +56,9 @@ pn_win32k_leaf_entry:
+     stp     q28, q29, [sp, #576]
+     stp     q30, q31, [sp, #608]
+     mov     x18, x11
+-    mov     x3, x17
+-    mov     x4, sp               // replace the saved x0 only on success
++    mov     x0, sp               // replace the saved x0 only on success
++    mov     x1, x17
+     bl      pn_win32k_try_leaf
+     mov     x16, x0
+ 
+     ldp     q0, q1, [sp, #128]

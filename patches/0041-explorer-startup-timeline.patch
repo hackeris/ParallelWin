@@ -1,0 +1,353 @@
+diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
+index cd85cc5..16dcd7f 100755
+--- a/kernel/src/boot.cpp
++++ b/kernel/src/boot.cpp
+@@ -1,6 +1,7 @@
+ // Process creation: everything the Windows kernel prepares before the first instruction of
+ // ntdll!LdrInitializeThunk runs.
+ #include "boot.hpp"
++#include "explorer_startup.hpp"
+ #include "console.hpp"
+ #include "registry.hpp"
+ #include "oldcpu.hpp"
+@@ -558,6 +559,8 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
+ }
+ 
+ [[noreturn]] void boot(const BootSpec& spec) {
++    const bool trace_startup = startup_explorer(spec.image);
++    StartupSpan preparation("child-prepare", trace_startup);
+     auto& as = AddressSpace::get();
+     auto& proc = process();
+     proc.pid = static_cast<u64>(getpid()) * 8;
+@@ -843,6 +846,8 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
+     ctx.X[1] = th->param;
+     ctx.X[18] = th->teb;
+     ctx.Sp = th->stack_base;
++    preparation.finish();
++    if (trace_startup) startup_count_begin();
+     PN_INFO("[boot] %s at %llx, ntdll at %llx, PEB %llx, TEB %llx", narrow(image_dos).c_str(), (unsigned long long)eb,
+             (unsigned long long)nb, (unsigned long long)p, (unsigned long long)th->teb);
+     // A child tells its parent where things are, then waits for NtResumeThread.
+diff --git a/kernel/src/explorer_startup.hpp b/kernel/src/explorer_startup.hpp
+new file mode 100644
+index 0000000..c8d48df
+--- /dev/null
++++ b/kernel/src/explorer_startup.hpp
+@@ -0,0 +1,115 @@
++// Opt-in timings for the first normal Explorer window in each session.
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <ctime>
++#include <string_view>
++#include <unistd.h>
++
++#include "log.hpp"
++#include "nt.hpp"
++
++namespace pn {
++
++inline bool startup_trace_enabled() {
++    static const bool enabled = std::getenv("POCKETNT_EXPLORER_STARTUP") != nullptr;
++    return enabled;
++}
++
++inline bool startup_explorer(std::u16string_view path) {
++    if (!startup_trace_enabled()) return false;
++    path.remove_prefix(path.find_last_of(u"\\/") + 1);
++    static constexpr std::u16string_view exe = u"explorer.exe";
++    return std::equal(path.begin(), path.end(), exe.begin(), exe.end(), [](char16_t a, char16_t b) {
++        return (a >= u'A' && a <= u'Z' ? a + (u'a' - u'A') : a) == b;
++    });
++}
++
++inline u64 startup_clock(clockid_t clock) {
++    timespec time{};
++    return clock_gettime(clock, &time) ? 0 : u64(time.tv_sec) * 1000000000 + time.tv_nsec;
++}
++
++class StartupSpan {
++public:
++    StartupSpan(const char* phase, bool enabled, std::string_view detail = {})
++        : phase_(phase), detail_(detail), real_(enabled ? startup_clock(CLOCK_REALTIME) : 0),
++          wall_(enabled ? startup_clock(CLOCK_MONOTONIC) : 0),
++          cpu_(enabled ? startup_clock(CLOCK_THREAD_CPUTIME_ID) : 0) {}
++    ~StartupSpan() { finish(); }
++    StartupSpan(const StartupSpan&) = delete;
++    void finish() {
++        if (!real_) return;
++        const u64 cpu_end = startup_clock(CLOCK_THREAD_CPUTIME_ID);
++        const u64 wall = startup_clock(CLOCK_MONOTONIC) - wall_;
++        logf("[explorer-phase] %s %d %d %d %llu %llu %llu %.*s", phase_, getpid(), gettid(), child_,
++             static_cast<unsigned long long>(real_), static_cast<unsigned long long>(wall),
++             static_cast<unsigned long long>(cpu_ && cpu_end >= cpu_ ? cpu_end - cpu_ : 0),
++             static_cast<int>(detail_.size()), detail_.empty() ? "" : detail_.data());
++        real_ = 0;
++    }
++    void child(int pid) { child_ = pid; }
++private:
++    const char* phase_;
++    std::string_view detail_;
++    int child_ = 0;
++    u64 real_, wall_, cpu_;
++};
++
++constexpr u32 kStartupServices = 0x2000;
++struct StartupCounters {
++    struct Entry {
++        std::atomic<u64> calls{}, samples{}, elapsed{};
++    };
++    Entry entry[2][kStartupServices];
++};
++inline std::atomic<StartupCounters*> startup_counters{nullptr};
++inline bool startup_counting() { return startup_counters.load(std::memory_order_relaxed) != nullptr; }
++
++inline void startup_count_begin() {
++    startup_counters.store(new StartupCounters, std::memory_order_release);
++}
++
++class StartupSyscall {
++public:
++    StartupSyscall(u32 number, bool direct) : direct_(direct) {
++        auto* counters = startup_counters.load(std::memory_order_acquire);
++        if (!counters || number >= kStartupServices) return;
++        entry_ = &counters->entry[direct][number];
++        if (!direct) entry_->calls.fetch_add(1, std::memory_order_relaxed);
++        static thread_local u32 sequence = 0;
++        if (++sequence % 67 == 0) begin_ = startup_clock(CLOCK_MONOTONIC);
++    }
++    void complete() {
++        if (!entry_) return;
++        if (direct_) entry_->calls.fetch_add(1, std::memory_order_relaxed);
++        if (begin_) {
++            entry_->elapsed.fetch_add(startup_clock(CLOCK_MONOTONIC) - begin_, std::memory_order_relaxed);
++            entry_->samples.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++private:
++    StartupCounters::Entry* entry_ = nullptr;
++    u64 begin_ = 0;
++    bool direct_;
++};
++
++inline void startup_count_report(const char* (*name)(u32)) {
++    // Readers inside an in-progress system call can still hold this process-lifetime buffer.
++    auto* counters = startup_counters.exchange(nullptr);
++    if (!counters) return;
++    for (size_t path = 0; path < 2; ++path) {
++        for (u32 number = 0; number < kStartupServices; ++number) {
++            auto& entry = counters->entry[path][number];
++            const u64 calls = entry.calls.load(std::memory_order_relaxed);
++            if (!calls) continue;
++            logf("[explorer-call] %d %s %s %llu %llu %llu", getpid(), path ? "direct" : "trap", name(number),
++                 static_cast<unsigned long long>(calls),
++                 static_cast<unsigned long long>(entry.samples.load()),
++                 static_cast<unsigned long long>(entry.elapsed.load()));
++        }
++    }
++}
++
++}  // namespace pn
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index 2bfa8bd..c825330 100755
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -1,4 +1,5 @@
+ #include "image.hpp"
++#include "explorer_startup.hpp"
+ 
+ #include "fs.hpp"
+ 
+@@ -705,6 +706,13 @@ void images_init(const std::string& root, bool tidy) {
+ }
+ 
+ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
++    std::string_view file;
++    const bool count = startup_counting();
++    if (count) {
++        file = sec->host_path;
++        file.remove_prefix(file.find_last_of('/') + 1);
++    }
++    StartupSpan mapping("map-image", count, file);
+     const ImageInfo& img = sec->img;
+     // A 32-bit program that looks into a 64-bit file has to get it where its pointers reach.
+     const u64 below = img.wide ? zero_bits : 0;
+diff --git a/kernel/src/nt/spawn.cpp b/kernel/src/nt/spawn.cpp
+index a0873cf..58bd34a 100755
+--- a/kernel/src/nt/spawn.cpp
++++ b/kernel/src/nt/spawn.cpp
+@@ -1,4 +1,5 @@
+ // NtCreateUserProcess: a new Windows process is a new host process (see spawn.hpp).
++#include "../explorer_startup.hpp"
+ #include <poll.h>
+ #include <signal.h>
+ #include <sys/socket.h>
+@@ -120,10 +121,12 @@ std::shared_ptr<Process> remote_process(u64 handle) {
+ // descriptors; the ones in `owned` are closed here.
+ static NTSTATUS start_child(const BootSpec& spec, std::vector<int> fds, const std::vector<int>& owned, const std::u16string& image_nt,
+                             const Section& sec, std::shared_ptr<Process>& proc, std::shared_ptr<Thread>& th) {
++    StartupSpan launch("launch-child", startup_explorer(image_nt));
+     int sv[2];
+     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return st::INSUFFICIENT_RESOURCES;
+     fds[kChildCtlFd] = sv[1];
+     int pid = spawn_child(fds);
++    launch.child(pid);
+     ::close(sv[1]);
+     for (int d : owned) ::close(d);
+     if (pid <= 0) {
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index d46d766..66dd3e5 100755
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -5,6 +5,7 @@
+ 
+ 
+ #include "syscall.hpp"
++#include "explorer_startup.hpp"
+ #include <unistd.h>
+ 
+ 
+@@ -165,9 +166,11 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+         th->in_call.load() || process().exiting.load()) return 0;
+     const int number = patched_syscall(fallback);
+     if (number < 0 || !direct_leaf(number)) return 0;
++    StartupSyscall startup(static_cast<u32>(number), true);
+     const DirectNt nt = direct_nt(g_table[number].name);
+     if (nt == DirectNt::Poll) {
+         if (!try_poll(*th, args[0], args[1], args[2], args[0])) return 0;
++        startup.complete();
+         static std::atomic<bool> announced{false};
+         if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
+             PN_INFO("[nt] direct ARM64 event polling active");
+@@ -175,6 +178,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+     }
+     if (nt != DirectNt::None) {
+         if (!try_query_registry(args, nt == DirectNt::QueryValue, args[0])) return 0;
++        startup.complete();
+         static std::atomic<bool> announced{false};
+         if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
+             PN_INFO("[nt] direct ARM64 registry queries active");
+@@ -189,6 +193,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+     win32k::show_composition(true);
+     args[0] = g_table[number].fn(c);
+     win32k::user_unlock();
++    startup.complete();
+     static std::atomic<bool> announced[2]{};
+     const bool callback = !th->callouts.empty();
+     auto& reported = announced[callback];
+@@ -590,6 +595,7 @@ void trace_explorer_bridge(ExplorerEvent* event, u64 trapped, u64 dispatched, u6
+ #endif
+ 
+ void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample) {
++    StartupSyscall startup(ssn, false);
+     const Slot& s = g_table[ssn & 0xFFFF];
+ #ifdef __OHOS__
+     ExplorerCall trace(ssn, s.name, c);
+@@ -668,6 +674,7 @@ void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample)
+     }
+     if (user) win32k::user_unlock();
+     if (!c.replaced) c.x(0) = r;
++    startup.complete();
+ }
+ 
+ }  // namespace pn
+diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
+index 0f3984d..d96424f 100755
+--- a/kernel/src/win32k/dc.cpp
++++ b/kernel/src/win32k/dc.cpp
+@@ -1,4 +1,5 @@
+ // Device contexts: window DCs, memory DCs, DC_ATTR, BeginPaint.
++#include "../explorer_startup.hpp"
+ #include <cmath>
+ #include <cstring>
+ 
+@@ -443,6 +444,14 @@ NTSYS(NtUserBeginPaint) {
+ NTSYS(NtUserEndPaint) {
+     u64 ps = c.arg(1);
+     if (ps) release_dc(*gp<u64>(ps));
++    if (startup_explorer(process().image_path)) {
++        static std::atomic<bool> painted{false};
++        Window* w = window(c.arg(0));
++        if (!painted.load(std::memory_order_relaxed) && w && w->cls && str(w->cls->name) == u"CabinetWClass" &&
++            !painted.exchange(true)) {
++            StartupSpan paint("first-client-paint", true);
++        }
++    }
+     return 1;
+ }
+ 
+diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
+index ca504f3..eb8458b 100755
+--- a/kernel/src/win32k/window.cpp
++++ b/kernel/src/win32k/window.cpp
+@@ -3,6 +3,7 @@
+ #include <mutex>
+ 
+ #include "../boot.hpp"
++#include "../explorer_startup.hpp"
+ #include "../image.hpp"
+ #include "../log.hpp"
+ #include "../nls.hpp"
+@@ -528,6 +529,8 @@ NTSYS(NtUserCreateWindowEx) {
+         set_last_error(c, 1407);  // ERROR_CANNOT_FIND_WND_CLASS: user32 then loads the class's DLL
+         return 0;
+     }
++    const bool explorer_window = startup_explorer(process().image_path) && str(k->name) == u"CabinetWClass";
++    StartupSpan creation("create-window", explorer_window);
+     Window* parent = nullptr;
+     Window* owner = nullptr;
+     if (hparent == static_cast<u64>(-3)) {  // HWND_MESSAGE: a message-only window
+@@ -664,18 +667,22 @@ NTSYS(NtUserCreateWindowEx) {
+         convert(cs.lpszClass, c.arg(1), cname.text, names[1]);
+     }
+     u64 h = w->hwnd;
++    StartupSpan non_client("non-client-callback", explorer_window);
+     if (!send_struct(c, w, 0x81 /*WM_NCCREATE*/, 0, cs)) {
+         PN_INFO("[win32k] CreateWindowEx: WM_NCCREATE failed for '%s'", narrow(str(k->name)).c_str());
+         if (window(h)) destroy_window(c, w);
+         return 0;
+     }
++    non_client.finish();
+     if (!window(h)) return 0;
+     calc_client(c, w);
++    StartupSpan create_callback("create-callback", explorer_window);
+     if (static_cast<i64>(send_struct(c, w, 0x01 /*WM_CREATE*/, 0, cs)) == -1) {
+         if (window(h)) destroy_window(c, w);
+         return 0;
+     }
+     if (!window(h)) return 0;
++    create_callback.finish();
+     // WM_SIZE and WM_MOVE report the client area; a top-level window hears when it is shown.
+     if (!w->child()) {
+         w->tell_size = true;
+@@ -698,6 +705,7 @@ NTSYS(NtUserCreateWindowEx) {
+     PN_TRACE("[win32k] window %llx '%s' class '%s' at %d,%d %dx%d", (unsigned long long)h,
+              narrow(w->title()).c_str(), narrow(str(k->name)).c_str(), w->rect().left, w->rect().top, w->rect().width(),
+              w->rect().height());
++    creation.finish();
+     return h;
+ }
+ 
+@@ -920,6 +928,8 @@ void thread_gone(u32 tid) {
+ 
+ bool set_window_pos(Call& c, Window* w, u64 hafter, i32 x, i32 y, i32 cx, i32 cy, u32 flags) {
+     if (!w || w == state().desktop || w->dead) return false;
++    const bool cabinet = startup_counting() && w->cls && str(w->cls->name) == u"CabinetWClass";
++    StartupSpan position("position-window", cabinet);
+     u64 h = w->hwnd;
+     Rect before = w->rect();
+     Rect before_client = w->client();
+@@ -967,6 +977,12 @@ bool set_window_pos(Call& c, Window* w, u64 hafter, i32 x, i32 y, i32 cx, i32 cy
+     bool shown = w->visible();
+     if (flags & 0x40 /*SWP_SHOWWINDOW*/) w->style() |= WS_VISIBLE;
+     if (flags & 0x80 /*SWP_HIDEWINDOW*/) w->style() &= ~WS_VISIBLE;
++    if (!shown && w->visible() && startup_explorer(process().image_path) &&
++        w->cls && str(w->cls->name) == u"CabinetWClass") {
++        StartupSpan visible("window-visible", true);
++        visible.finish();
++        startup_count_report(syscall_name);
++    }
+     if (shown != w->visible()) shell_event(shown ? kShellDestroyed : kShellCreated, w);
+     Rect nr = from_parent(w, Rect{x, y, x + cx, y + cy});
+     bool moved = nr.left != before.left || nr.top != before.top;

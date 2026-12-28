@@ -1,0 +1,252 @@
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index 175bf57..715ad5a 100755
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -73,7 +73,7 @@ int patched_syscall(u64 pc) {
+ 
+ #ifdef __OHOS__
+ namespace {
+-constexpr u64 kLeafStackBytes = 128 * 1024;
++constexpr u64 kLeafStackBytes = 512 * 1024;
+ constexpr unsigned kLeafSlots = 1024;
+ 
+ // Keep this ABI in sync with win32k_leaf.S.
+@@ -85,7 +85,10 @@ static_assert(sizeof(LeafSlot) == 32 && offsetof(LeafSlot, tp) == 8 &&
+               offsetof(LeafSlot, stack_top) == 16 && offsetof(LeafSlot, host_scs) == 24);
+ 
+ thread_local LeafSlot* t_leaf_slot = nullptr;
++thread_local void* t_leaf_stack = nullptr;
+ thread_local bool t_leaf_registration = false;
++thread_local std::vector<void*> t_nested_service_stacks;
++thread_local size_t t_native_depth = 0;
+ std::atomic<bool> leaf_stubs_ready{false};
+ 
+ bool leaf_enabled(size_t index) {
+@@ -97,13 +100,21 @@ bool leaf_enabled(size_t index) {
+     return (index == 0 ? nt : index == 1 && win32k) && !measured && !g_ec && !g_wow && g_verbose < 2;
+ }
+ 
+-enum class DirectNt { None, Poll, QueryKey, QueryValue, Native };
++enum class DirectNt { None, Poll, QueryKey, QueryValue, Native, CallbackReturn };
+ 
+-bool native_service(const char* name) {
++bool native_dispatch_enabled() {
+     static const bool enabled = std::getenv("POCKETNT_NATIVE_DIRECT");
+-    if (!enabled) return false;
+-    // These services use the ordinary NT dispatcher and never enter a guest window callback.
+-    // Waits, process/thread creation, APC delivery and context restore use the signal entry.
++    return enabled;
++}
++
++bool native_service(const char* name) {
++    if (!native_dispatch_enabled()) return false;
++    // Win32k already dispatches outside the host signal frame so it can call guest
++    // window procedures. The native entry runs the same dispatcher on a guarded stack.
++    const std::string_view service(name);
++    if (service.starts_with("NtUser") || service.starts_with("NtGdi")) return true;
++    // Keep NT waits, process/thread creation and explicit context changes on their
++    // signal entry. The ordinary synchronous services below use the same handlers.
+     constexpr std::string_view names[] = {
+         "NtAllocateVirtualMemory", "NtAllocateVirtualMemoryEx", "NtClose", "NtOpenKey", "NtOpenKeyEx",
+         "NtOpenProcessToken", "NtOpenProcessTokenEx", "NtOpenSection", "NtOpenThreadToken", "NtOpenThreadTokenEx",
+@@ -111,13 +122,14 @@ bool native_service(const char* name) {
+         "NtQueryInformationToken", "NtQuerySection", "NtQueryVirtualMemory", "NtSetInformationVirtualMemory",
+         "NtTraceControl",
+     };
+-    return std::find(std::begin(names), std::end(names), std::string_view(name)) != std::end(names);
++    return std::find(std::begin(names), std::end(names), service) != std::end(names);
+ }
+ 
+ DirectNt direct_nt(const char* name) {
+     if (std::strcmp(name, "NtWaitForSingleObject") == 0) return DirectNt::Poll;
+     if (std::strcmp(name, "NtQueryKey") == 0) return DirectNt::QueryKey;
+     if (std::strcmp(name, "NtQueryValueKey") == 0) return DirectNt::QueryValue;
++    if (native_dispatch_enabled() && std::strcmp(name, "NtCallbackReturn") == 0) return DirectNt::CallbackReturn;
+     if (native_service(name)) return DirectNt::Native;
+     return DirectNt::None;
+ }
+@@ -149,32 +161,56 @@ __attribute__((visibility("hidden"))) LeafSlot pn_win32k_leaf_slots[kLeafSlots];
+ void pn_win32k_leaf_entry();
+ }
+ 
++static void* allocate_leaf_stack() {
++    void* stack = mmap(nullptr, kLeafStackBytes + kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (stack == MAP_FAILED) return nullptr;
++    if (mprotect(static_cast<u8*>(stack) + kPage, kLeafStackBytes, PROT_READ | PROT_WRITE) == 0) return stack;
++    munmap(stack, kLeafStackBytes + kPage);
++    return nullptr;
++}
++
+ void register_win32k_leaf_stack(Thread& th) {
+     if (!leaf_stubs_ready.load(std::memory_order_acquire) || t_leaf_registration) return;
+     t_leaf_registration = true;
+     auto& slot = pn_win32k_leaf_slots[(th.teb >> 16) & (kLeafSlots - 1)];
+     u64 vacant = 0;
+     if (!slot.teb.compare_exchange_strong(vacant, 1, std::memory_order_acquire)) return;
+-    void* stack = mmap(nullptr, kLeafStackBytes + kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (stack == MAP_FAILED ||
+-        mprotect(static_cast<u8*>(stack) + kPage, kLeafStackBytes, PROT_READ | PROT_WRITE) != 0) {
+-        if (stack != MAP_FAILED) munmap(stack, kLeafStackBytes + kPage);
++    void* stack = allocate_leaf_stack();
++    if (!stack) {
+         slot.teb.store(0, std::memory_order_release);
+         return;
+     }
+     asm volatile("mrs %0, tpidr_el0" : "=r"(slot.tp));
+     slot.stack_top = reinterpret_cast<u64>(stack) + kLeafStackBytes + kPage;
+     slot.host_scs = reinterpret_cast<u64>(th.host_scs);
++    t_leaf_stack = stack;
+     t_leaf_slot = &slot;
+     slot.teb.store(th.teb, std::memory_order_release);
+ }
+ 
++NativeServiceStack::NativeServiceStack() : previous_(t_leaf_slot->stack_top) {
++    const size_t depth = t_native_depth++;
++    // Callbacks must not re-enter the stack that is still running their caller.
++    // A zero top tells the veneer to use its existing signal fallback.
++    if (depth == t_nested_service_stacks.size() && depth < 16) {
++        if (void* stack = allocate_leaf_stack()) t_nested_service_stacks.push_back(stack);
++    }
++    t_leaf_slot->stack_top = depth < t_nested_service_stacks.size()
++        ? reinterpret_cast<u64>(t_nested_service_stacks[depth]) + kLeafStackBytes + kPage : 0;
++}
++
++NativeServiceStack::~NativeServiceStack() {
++    t_leaf_slot->stack_top = previous_;
++    --t_native_depth;
++}
++
+ void unregister_win32k_leaf_stack() {
+     auto* slot = std::exchange(t_leaf_slot, nullptr);
+     if (!slot) return;
+-    const u64 base = slot->stack_top - kLeafStackBytes - kPage;
+     slot->teb.store(0, std::memory_order_release);
+-    munmap(reinterpret_cast<void*>(base), kLeafStackBytes + kPage);
++    munmap(std::exchange(t_leaf_stack, nullptr), kLeafStackBytes + kPage);
++    for (void* stack : t_nested_service_stacks) munmap(stack, kLeafStackBytes + kPage);
++    t_nested_service_stacks.clear();
+ }
+ 
+ extern "C" __attribute__((visibility("hidden")))
+@@ -186,7 +222,13 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+     if (number < 0 || !direct_leaf(number)) return 0;
+     StartupSyscall startup(static_cast<u32>(number), true);
+     const DirectNt nt = direct_nt(g_table[number].name);
++    if (nt == DirectNt::CallbackReturn) {
++        if (th->callouts.empty()) return 0;
++        startup.complete();
++        return finish_native_callback(args[0], static_cast<u32>(args[1]), static_cast<NTSTATUS>(args[2]));
++    }
+     if (nt == DirectNt::Native) {
++        if ((number & 0x1000) && !th->win32) return 0;
+         dispatch_native_service(static_cast<u32>(number), args, fallback + 4);
+         return 1;
+     }
+@@ -241,19 +283,20 @@ static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
+         if (direct_leaf(site.second) && AddressSpace::get().readable(site.first + 4, 4) &&
+             *gp<u32>(site.first + 4) == 0xD65F03C0) leaves.push_back(site);
+     }
+-    if (leaves.empty() || leaves.size() > kPage / 32) return {};
++    if (leaves.empty()) return {};
+ 
++    constexpr u64 veneer_size = 32;
+     constexpr u64 half_reach = 64ull << 20;
+     const u64 first = leaves.front().first;
+     const VmPlacement near{0, first > half_reach ? first - half_reach : 0, first + half_reach - 1};
+     auto& vm = AddressSpace::get();
+-    u64 code = 0, bytes = kPage;
++    u64 code = 0, bytes = align_up(leaves.size() * veneer_size, kPage);
+     if (!nt_success(vm.allocate(code, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, near))) return {};
+ 
+     std::vector<DirectLeafPatch> branches;
+     for (size_t i = 0; i < leaves.size(); ++i) {
+         const auto [site, number] = leaves[i];
+-        const u64 veneer = code + i * 32;
++        const u64 veneer = code + i * veneer_size;
+         const i64 offset = static_cast<i64>(veneer) - static_cast<i64>(site);
+         if (offset < -(1ll << 27) || offset >= (1ll << 27)) continue;
+         const u32 insns[] = {
+diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
+index 3f0b2f7..09c45ec 100755
+--- a/kernel/src/syscall.hpp
++++ b/kernel/src/syscall.hpp
+@@ -28,6 +28,15 @@ void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
+ void register_win32k_leaf_stack(Thread& th);
+ void unregister_win32k_leaf_stack();
+ void dispatch_native_service(u32 number, u64* frame, u64 return_pc);
++bool finish_native_callback(u64 data, u32 size, NTSTATUS status);
++class NativeServiceStack {
++public:
++    NativeServiceStack();
++    ~NativeServiceStack();
++    NativeServiceStack(const NativeServiceStack&) = delete;
++private:
++    u64 previous_ = 0;
++};
+ #endif
+ 
+ struct ExplorerEvent;
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+index 2a7b634..e613a5d 100755
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -737,14 +737,27 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
+ }
+ #endif
+ 
+-NTSYS(NtCallbackReturn) {
+-    Thread* th = c.th;
+-    if (!th || th->callouts.empty()) return st::NO_CALLBACK_ACTIVE;
++static Thread::Callout* save_callback_result(Thread* th, u64 p, u32 n, NTSTATUS status) {
++    if (!th || th->callouts.empty()) return nullptr;
+     Thread::Callout* co = th->callouts.back();
+-    u64 p = c.arg(0);
+-    u32 n = c.arg32(1);
+-    co->status = static_cast<NTSTATUS>(c.arg32(2));
++    co->status = status;
+     if (p && n && AddressSpace::get().readable(p, n)) co->out.assign(gp<u8>(p), gp<u8>(p) + n);
++    return co;
++}
++
++#ifdef __OHOS__
++bool finish_native_callback(u64 data, u32 size, NTSTATUS status) {
++    auto* callout = save_callback_result(t_self, data, size, status);
++    if (!callout) return false;
++    // This entry has no nested host signal frame to unwind.
++    siglongjmp(callout->back, 1);
++}
++#endif
++
++NTSYS(NtCallbackReturn) {
++    Thread* th = c.th;
++    Thread::Callout* co = save_callback_result(th, c.arg(0), c.arg32(1), static_cast<NTSTATUS>(c.arg32(2)));
++    if (!co) return st::NO_CALLBACK_ACTIVE;
+ #ifdef __OHOS__
+     // Complete the nested host signal delivery before jumping back into the
+     // outer handler. HarmonyOS libc runs its own signal-chain handlers first.
+@@ -1025,7 +1038,12 @@ void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
+     fpsimd->fpsr = frame[15];
+     std::memcpy(fpsimd->vregs, frame + 16, sizeof(fpsimd->vregs));
+ 
+-    if (!run_nt_service(&uc, number, nullptr, true)) {
++    bool changed;
++    {
++        NativeServiceStack stack;
++        changed = run_nt_service(&uc, number, nullptr, true);
++    }
++    if (!changed) {
+         frame[0] = regs[0];
+         return;
+     }
+diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
+index 4ea5fe7..5c18c3f 100755
+--- a/kernel/src/win32k_leaf.S
++++ b/kernel/src/win32k_leaf.S
+@@ -26,6 +26,7 @@ pn_win32k_leaf_entry:
+     b.ne    .Lfallback
+ 
+     ldp     x10, x11, [x16, #16]   // host SP, host x18
++    cbz     x10, .Lfallback
+     mov     x12, sp
+     mov     sp, x10
+     sub     sp, sp, #736

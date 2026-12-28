@@ -72,17 +72,23 @@ bool wait_for(const ScreenRow& row, int points, LONGLONG start, LONGLONG frequen
               double& earliest_ms, double& latest_ms)
 {
     LONGLONG previous = start;
+    int readbacks = 0;
     while (true) {
         const auto before = counter();
-        if (before - start >= frequency * 8) return false;
+        if (before - start >= frequency * 8) {
+            std::printf("EXPLORER_NAV no match for %d blue points in %d successful readbacks\n", points, readbacks);
+            return false;
+        }
         const int blue = row.blue_points();
-        if (blue < 0) return false;
         if (blue == points) {
             earliest_ms = 1000.0 * (previous - start) / frequency;
             latest_ms = 1000.0 * (counter() - start) / frequency;
             return true;
         }
-        previous = before;
+        if (blue >= 0) {
+            previous = before;
+            ++readbacks;
+        }
         Sleep(8);
     }
 }
@@ -90,6 +96,7 @@ bool wait_for(const ScreenRow& row, int points, LONGLONG start, LONGLONG frequen
 
 int main(int argc, char* argv[])
 {
+    if (!std::freopen("C:\\ExplorerNavigation.txt", "w", stdout)) return 3;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int nav_x, nav_y, back_x, back_y, left, right, row, samples;
     char trailing;
@@ -106,14 +113,20 @@ int main(int argc, char* argv[])
     if (!on_screen(nav_x, nav_y) || !on_screen(back_x, back_y) || !on_screen(left, row) ||
         !on_screen(right, row) || left >= right || samples < 1 || samples > 20) return 2;
 
-    const HWND explorer = GetForegroundWindow();
-    wchar_t class_name[32]{};
-    if (!GetClassNameW(explorer, class_name, 32) || std::wcscmp(class_name, L"CabinetWClass") != 0) {
-        std::puts("EXPLORER_NAV FAIL put the Explorer window in the foreground");
-        return 1;
+    HWND explorer = nullptr;
+    const auto focus_deadline = GetTickCount64() + 15000;
+    while (GetTickCount64() < focus_deadline) {
+        const HWND active = GetForegroundWindow();
+        wchar_t class_name[32]{};
+        if (active && GetClassNameW(active, class_name, 32) &&
+            std::wcscmp(class_name, L"CabinetWClass") == 0 && IsZoomed(active)) {
+            explorer = active;
+            break;
+        }
+        Sleep(50);
     }
-    if (!IsZoomed(explorer)) {
-        std::puts("EXPLORER_NAV FAIL maximize the Explorer window");
+    if (!explorer) {
+        std::puts("EXPLORER_NAV FAIL put a maximized Explorer window in the foreground");
         return 1;
     }
     const ScreenRow screen(left, right, row);
