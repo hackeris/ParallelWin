@@ -57,7 +57,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 2. 镜像提取完成后点击「打开 Windows」。PocketNT 桌面默认全屏，客体分辨率跟随鸿蒙显示区域。点顶部的圆形箭头可展开或收起桌面工具，拖动箭头可调整位置。工具栏提供应用、文件和结束会话。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。手指在 Windows 画面中轻点执行左键点击，长按约半秒后松手执行右键点击，移动手指执行左键拖动，两指滑动滚动窗口内容。平板上的 Windows 可编辑文本控件获得焦点时会唤起鸿蒙输入法，选词后文字直接进入控件。未识别的自绘控件可长按圆形箭头打开手动输入。程序入口接受系统程序名、绝对路径和一个可选参数。
 3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
 4. 在主界面的「管理文件」和桌面工具的「文件」中都可管理共享文件。平行窗将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用应用内的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
-5. 在启动 Windows 前，可在主界面开启「图形加速」。含 Zink 的测试包还提供「桌面工具」→「应用」→「导入应用」→「导入并启用 OpenGL 加速」。可选择 EXE 和所需资源，Hondows 按实际运行的 ARM64 或 x64 架构加载随包驱动。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
+5. 在启动 Windows 前，可在主界面开启「图形加速」。含 Zink 的构建会在 C、D、E 盘的应用请求系统 OpenGL 时，按 ARM64 或 x64 架构加载随包驱动。共享盘上的应用直接从原目录运行。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
 6. 默认同步纯文本，可在「更多设置」→「剪贴板同步设置」关闭。Windows 内复制后会自动写入鸿蒙剪贴板。鸿蒙端读取获授权时，在鸿蒙复制后可直接在 Windows 里按 Ctrl+V 或使用右键粘贴。包声明且签名 Profile 获准使用剪贴板权限时，首次按 Ctrl+V 可直接向鸿蒙申请授权。普通调试包仍可使用 Windows 会话内的剪贴板，也可通过鸿蒙输入法手动输入或粘贴文本。
 
 镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/27de6a177896b6d1b7e329af06eb0458803213cc/docs/architecture.md)
@@ -291,9 +291,11 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" ZINK_LIBS="$PWD/out/zink" scripts/build-s
 
 构建脚本固定 Mesa 与 libdrm 的提交，应用 `graphics/mesa-ohos.patch`，并随验证包附上组件许可。
 
-用「导入并启用 OpenGL 加速」选择 `Hondows-Graphics.exe`，开启硬件加速后启动 Windows，给测试程序传入 `opengl-hardware`。桥接 DLL 通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。需要单独测试某版桥接 DLL 时，可用普通导入将 EXE 和 `out/guest/wgl/opengl32.dll` 放进同一应用目录。
+开启硬件加速后启动 Windows，从共享盘或 C 盘运行 `Hondows-Graphics.exe`，传入 `opengl-hardware`。桥接 DLL 通过 Win32k 将 WGL 和 OpenGL 请求送往 Create IPC 图形子进程。日志应报告 Zink 和 Maleoon 920，桌面窗口应显示红色背景和绿色三角形。需要单独测试某版桥接 DLL 时，可用普通导入将 EXE 和 `out/guest/wgl/opengl32.dll` 放进同一应用目录。
 
 签名 Release 1000041 在 SLG-W10 上通过文件选择器导入了 ARM64 和 x64 测试程序，两者均加载了随包驱动并通过 `opengl-textured`。只导入 EXE 的 x64 Dear ImGui 示例也通过这条路径显示了窗口。一起导入测试程序和 llvmpipe 的 `opengl32.dll` 时，程序继续加载自己目录里的 DLL，像素读回通过。关闭硬件加速重启会话后，已配置的 ARM64 测试程序重新使用系统 OpenGL 1.1，绘制和像素读回均通过。
+
+签名 Release 1000131 在 SLG-W10 上从 E 盘直接启动 ARM64 和 x64 的实例化探针，二者均通过了 Maleoon 920 上的绘制和像素读回。在 E 盘测试程序旁放入 llvmpipe 的 `opengl32.dll` 后，程序加载了该 DLL。关闭图形加速并重开会话后，E 盘测试程序使用系统 OpenGL 1.1 通过绘制和读回检查。
 
 实验驱动覆盖窗口像素格式、上下文管理、着色器、2D 纹理、缓冲对象、索引绘制和离屏帧缓冲。离屏帧缓冲可挂载颜色和深度模板附件，支持多重采样后合成到单采样纹理。`SwapBuffers` 从窗口的默认帧缓冲读回像素到共享内存，由 Win32k 直接合成到窗口，并保留应用当前绑定的离屏帧缓冲。更完整的 OpenGL API 和真实应用兼容性仍需验收，Maleoon 916 仍待真机验证。 [OpenGL 帧缓冲绑定](https://docs.gl/gl4/glBindFramebuffer) [OpenGL 帧缓冲拷贝](https://docs.gl/gl3/glBlitFramebuffer)
 
@@ -355,7 +357,7 @@ cp out/guest/wgl64/opengl32.dll out/imgui/x86_64/
 
 签名 Release 1000108 的 OpenGL 兼容桥接支持默认顶点数组对象上的客户端索引绘制。应用可以把索引和顶点放在普通内存或缓冲对象中。桥接保留索引顺序和顶点基址，并在绘制后恢复应用的缓冲绑定。单次传输使用 64 MiB 的共享缓冲。在 SLG-W10 上使用随包驱动运行 `opengl-fixed-function`，ARM64 和 x64 均通过三种索引宽度、负顶点基址、图元重启、混合数据来源和窗口像素核对。 [Windows glDrawElements 文档](https://learn.microsoft.com/windows/win32/opengl/gldrawelements)
 
-同一版本在 SLG-W10 上通过了未修改的 Dear ImGui GLFW OpenGL2 示例。ARM64 和 x64 都显示了演示窗口，点击按钮后计数从 0 变成 1。可使用本节的 GLFW 3.4 和 Dear ImGui 1.91.9b 源码复测，将 GLFW 对象文件与 ImGui 核心源码、示例和两个后端编译链接，再用「导入并启用 OpenGL 加速」导入生成的 EXE。 [Dear ImGui GLFW OpenGL2 示例](https://github.com/ocornut/imgui/tree/v1.91.9b/examples/example_glfw_opengl2)
+同一版本在 SLG-W10 上通过了未修改的 Dear ImGui GLFW OpenGL2 示例。ARM64 和 x64 都显示了演示窗口，点击按钮后计数从 0 变成 1。可使用本节的 GLFW 3.4 和 Dear ImGui 1.91.9b 源码复测，将 GLFW 对象文件与 ImGui 核心源码、示例和两个后端编译链接，再在开启硬件加速的会话中运行生成的 EXE。 [Dear ImGui GLFW OpenGL2 示例](https://github.com/ocornut/imgui/tree/v1.91.9b/examples/example_glfw_opengl2)
 
 Release 1000080 的 OpenGL 桥接支持 `wglShareLists`。Mesa 在保留目标上下文的情况下共享显示列表和纹理。此功能需要用仓库当前的补丁重新运行 `scripts/build-zink.sh`。 [Windows wglShareLists 文档](https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-wglsharelists)
 
@@ -366,7 +368,7 @@ for cpu in aarch64 x86_64; do
 done
 ```
 
-用「导入并启用 OpenGL 加速」导入各架构测试程序，在开启硬件加速的 Windows 会话运行。测试检查已有私有显示列表时共享请求失败，删除该列表后可共享。随后验证目标视口不变、共享纹理像素正确，以及销毁原上下文后第三个窗口仍可绘制和上屏。签名 Release 1000080 在 SLG-W10 的 Maleoon 920 上，两种架构均输出 `OPENGL_SHARE_OK`。
+在开启硬件加速的 Windows 会话运行各架构测试程序。测试检查已有私有显示列表时共享请求失败，删除该列表后可共享。随后验证目标视口不变、共享纹理像素正确，以及销毁原上下文后第三个窗口仍可绘制和上屏。签名 Release 1000080 在 SLG-W10 的 Maleoon 920 上，两种架构均输出 `OPENGL_SHARE_OK`。
 
 Release 1000089 为 OpenGL 桥接增加了浮点 uniform 的标量、向量和数组写入，以及兼容上下文中的 8 位亮度、亮度与透明度、纯透明度纹理上传。ARM64 和 x64 共享探针均在 SLG-W10 上通过了着色器采样后的像素校验。原版 GLFW 3.4 双窗口示例也通过了两种架构的上屏验证。复测时，在上方 GLFW 构建命令中把 `examples/gears.c` 换成 `examples/sharing.c`，启用随包驱动后检查两个窗口是否用同一张灰度纹理呈现两种颜色。 [OpenGL uniform](https://docs.gl/gl2/glUniform) · [OpenGL 纹理格式](https://docs.gl/gl2/glTexImage2D)
 
@@ -395,7 +397,7 @@ done
 
 ### OpenGL GPU 计时
 
-开启图形加速，用「导入并启用 OpenGL 加速」导入探针。默认创建 OpenGL 3.2 Core 上下文，传入 `compat` 可测兼容上下文。探针检查 `GL_ARB_timer_query`、64 位 GPU 时间戳和绘制耗时、查询完成状态、错误调用时的输出值，以及同步和队列时间戳是否使用同一个纳秒时间基准。成功时输出 `OPENGL_TIMER_OK`。 [OpenGL 计时查询规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_timer_query.txt)
+开启图形加速后运行探针。默认创建 OpenGL 3.2 Core 上下文，传入 `compat` 可测兼容上下文。探针检查 `GL_ARB_timer_query`、64 位 GPU 时间戳和绘制耗时、查询完成状态、错误调用时的输出值，以及同步和队列时间戳是否使用同一个纳秒时间基准。成功时输出 `OPENGL_TIMER_OK`。 [OpenGL 计时查询规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_timer_query.txt)
 
 ```bash
 for cpu in aarch64 x86_64; do
@@ -410,7 +412,7 @@ done
 
 「检测图形」在 SLG-W10 上报告 `dualSrcBlend 0` 和 `shaderTileImageColorReadAccess 1`。Zink 在片元着色器中读取当前颜色，结合应用的两个片元输出和混合状态计算目标像素。此路径公开 `GL_ARB_blend_func_extended`，支持一个双源混合的绘制缓冲区。签名 Release 1000127 在 Maleoon 920 上通过了 ARM64 和 x64 的 OpenGL 3.3 Core 前向兼容上下文测试。Zink 返回的版本为 4.0 Core。 [OpenGL 双源混合规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_blend_func_extended.txt) · [Vulkan 片元颜色附件读取](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
 
-使用当前 Mesa 补丁重新运行 `scripts/build-zink.sh`，再构建签名 Release 包。开启图形加速，用「导入并启用 OpenGL 加速」导入探针，传入 `msaa` 可额外验证 4× 多采样。探针使用 GLSL 330，核对重叠图元、混合常量、颜色写入掩码、逐样本读取和基于 Alpha 的样本覆盖率。检查窗口上屏和日志中的 `OPENGL_DUAL_SOURCE_OK`。
+使用当前 Mesa 补丁重新运行 `scripts/build-zink.sh`，再构建签名 Release 包。开启图形加速后运行探针，传入 `msaa` 可额外验证 4× 多采样。探针使用 GLSL 330，核对重叠图元、混合常量、颜色写入掩码、逐样本读取和基于 Alpha 的样本覆盖率。检查窗口上屏和日志中的 `OPENGL_DUAL_SOURCE_OK`。
 
 ```bash
 for cpu in aarch64 x86_64; do
@@ -430,11 +432,11 @@ for cpu in aarch64 x86_64; do
 done
 ```
 
-开启图形加速，用「导入并启用 OpenGL 加速」导入探针。传入 `msaa` 一并验证 4× 多采样路径，传入 `compat` 验证兼容上下文。签名 Release 1000124 在 Maleoon 920 上通过 ARM64 和 x64 的重叠图元乘积混合、显式同步后的滤色混合，以及不同样本颜色的解析和读回。x64 兼容上下文的单采样测试也通过。日志输出 `OPENGL_ADVANCED_BLEND_OK`。 [OpenGL 高级混合规范](https://registry.khronos.org/OpenGL/extensions/KHR/KHR_blend_equation_advanced.txt) · [Vulkan 片元颜色附件读取](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
+开启图形加速后运行探针。传入 `msaa` 一并验证 4× 多采样路径，传入 `compat` 验证兼容上下文。签名 Release 1000124 在 Maleoon 920 上通过 ARM64 和 x64 的重叠图元乘积混合、显式同步后的滤色混合，以及不同样本颜色的解析和读回。x64 兼容上下文的单采样测试也通过。日志输出 `OPENGL_ADVANCED_BLEND_OK`。 [OpenGL 高级混合规范](https://registry.khronos.org/OpenGL/extensions/KHR/KHR_blend_equation_advanced.txt) · [Vulkan 片元颜色附件读取](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
 
 ### OpenGL 实例化绘制
 
-宿主支持实例化时，桥接层公开 `GL_ARB_draw_instanced` 和 `GL_ARB_instanced_arrays`。探针以 3.3 Core 或兼容上下文检查顶点属性除数、索引和负顶点基址、零实例、错误查询、像素读回及上屏。用「导入并启用 OpenGL 加速」运行探针，传入 `compat` 时使用兼容上下文和客户端索引。 [实例化绘制规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_draw_instanced.txt) · [实例化顶点数组规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_instanced_arrays.txt)
+宿主支持实例化时，桥接层公开 `GL_ARB_draw_instanced` 和 `GL_ARB_instanced_arrays`。探针以 3.3 Core 或兼容上下文检查顶点属性除数、索引和负顶点基址、零实例、错误查询、像素读回及上屏。在开启图形加速的会话中运行探针，传入 `compat` 时使用兼容上下文和客户端索引。 [实例化绘制规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_draw_instanced.txt) · [实例化顶点数组规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_instanced_arrays.txt)
 
 ```bash
 for cpu in aarch64 x86_64; do
@@ -462,7 +464,7 @@ for cpu in aarch64 x86_64; do
 done
 ```
 
-为示例 EXE 启用随包 OpenGL 驱动，在 EXE 同级放置完整的 `resources` 目录。应用面板以绝对路径启动程序时使用其所在目录作为工作目录，由示例自行加载相对路径的着色器。 [raylib 5.5 实例化示例](https://github.com/raysan5/raylib/blob/c1ab645ca298a2801097931d1079b10ff7eb9df8/examples/shaders/shaders_mesh_instancing.c)
+开启图形加速，在 EXE 同级放置完整的 `resources` 目录。应用面板以绝对路径启动程序时使用其所在目录作为工作目录，由示例自行加载相对路径的着色器。 [raylib 5.5 实例化示例](https://github.com/raysan5/raylib/blob/c1ab645ca298a2801097931d1079b10ff7eb9df8/examples/shaders/shaders_mesh_instancing.c)
 
 签名 Release 1000130 在 Maleoon 920 上通过 ARM64 和 x64 的 Core 与兼容上下文像素探针，日志输出 `OPENGL_INSTANCING_OK`。两种架构的 raylib 示例均通过随包 Zink 加载着色器，并在 Windows 窗口内呈现 10000 个立方体。
 
@@ -482,7 +484,7 @@ for cpu in aarch64 x86_64; do
 done
 ```
 
-开启图形加速，运行探针并传入 `direct3d11` 或 `opengl`。OpenGL 用例需要为探针启用随包驱动。日志中的 `SDL_RENDERER_OK` 表示局部流式纹理更新、离屏像素读回、窗口上屏和缩放后的重绘均通过。OpenGL 用例还记录实际渲染器名称。兼容上下文使用默认顶点数组对象时，桥接层把 `glDrawArrays` 使用的客户端顶点数据送入宿主的流式缓冲，并提供 SDL 着色器和帧缓冲路径使用的 ARB、EXT 入口。 [OpenGL 客户端顶点数组](https://docs.gl/gl2/glVertexPointer)
+开启图形加速，运行探针并传入 `direct3d11` 或 `opengl`。日志中的 `SDL_RENDERER_OK` 表示局部流式纹理更新、离屏像素读回、窗口上屏和缩放后的重绘均通过。OpenGL 用例还记录实际渲染器名称。兼容上下文使用默认顶点数组对象时，桥接层把 `glDrawArrays` 使用的客户端顶点数据送入宿主的流式缓冲，并提供 SDL 着色器和帧缓冲路径使用的 ARB、EXT 入口。 [OpenGL 客户端顶点数组](https://docs.gl/gl2/glVertexPointer)
 
 签名 Release 1000098 在 SLG-W10 的 Maleoon 920 上通过了两种架构的 SDL 3 OpenGL 和 Direct3D 11 硬件探针。OpenGL 日志报告 Zink 和 Vulkan 1.3，窗口从 512×320 放大到 644×392 后仍通过像素读回。指定 OpenGL 驱动后，原版 SDL 流式纹理示例也在两种架构上显示了移动色带。SDL 3 使用着色器进行纹理采样，独立的固定管线纹理采样探针在该设备上仍读到错误颜色。 [SDL 流式纹理示例](https://github.com/libsdl-org/SDL/tree/release-3.2.30/examples/renderer/07-streaming-textures)
 

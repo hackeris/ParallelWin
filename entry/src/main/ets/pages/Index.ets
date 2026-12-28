@@ -417,25 +417,21 @@ struct Index {
     }
   }
 
-  private async importExecutable(preferOpenGL: boolean = false): Promise<void> {
+  private async importExecutable(): Promise<void> {
     this.busy = true;
     try {
       const files = await new picker.DocumentViewPicker(this.context()).select(new picker.DocumentSelectOptions());
       if (!files.length) {
         return;
       }
-      const imported = await importApplicationFiles(files, nt.root(this.home), preferOpenGL);
-      if (!imported) {
+      const program = await importApplicationFiles(files, nt.root(this.home));
+      if (!program) {
         this.status = '请选择 EXE 和配套文件，文件名不能重复';
         return;
       }
-      this.program = imported.path;
+      this.program = program;
       this.programArgument = '';
-      if (imported.openGL) {
-        this.status = this.graphicsEnabled() ? '已为应用启用 OpenGL 加速' : '已配置 OpenGL，请开启硬件加速后启动 Windows';
-      } else {
-        this.status = preferOpenGL ? '已导入应用，保留应用自带的 OpenGL 配置' : '已导入应用';
-      }
+      this.status = '已导入应用';
     } catch (error) {
       this.status = '无法导入应用';
     } finally {
@@ -1040,14 +1036,7 @@ struct Index {
           .onSubmit(() => this.launch());
       }.width('100%');
       Row({ space: 8 }) {
-        if (this.openGLAvailable) {
-          Button('导入应用').enabled(!this.busy).bindMenu([
-            { value: '普通导入', action: () => void this.importExecutable() },
-            { value: '导入并启用 OpenGL 加速', action: () => void this.importExecutable(true) },
-          ]);
-        } else {
-          Button('导入应用').enabled(!this.busy).onClick(() => void this.importExecutable());
-        }
+        Button('导入应用').enabled(!this.busy).onClick(() => void this.importExecutable());
         Button('运行').enabled(this.mode === 2 && this.program.trim() !== '' && !this.busy).onClick(() => this.launch());
       }.width('100%').justifyContent(FlexAlign.End);
     }.width('100%');

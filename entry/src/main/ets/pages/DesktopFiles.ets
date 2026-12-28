@@ -5,12 +5,6 @@ import { util } from '@kit.ArkTS';
 
 const SETTINGS: string = 'desktop';
 const SHARE_KEY: string = 'sharedFolder';
-const OPENGL_MARKER: string = '.hondows-opengl';
-
-export interface ImportedApplication {
-  path: string;
-  openGL: boolean;
-}
 
 export function supportsSharedFolder(): boolean {
   return canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection') &&
@@ -96,8 +90,7 @@ function regularName(name: string): boolean {
     !/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i.test(name);
 }
 
-export async function importApplicationFiles(uris: string[], root: string,
-  preferOpenGL: boolean): Promise<ImportedApplication | null> {
+export async function importApplicationFiles(uris: string[], root: string): Promise<string | null> {
   const names = uris.map((uri: string) => new fileUri.FileUri(uri).name);
   const lowerNames = names.map((name: string) => name.toLowerCase());
   const executable = names.find((name: string) => name.toLowerCase().endsWith('.exe'));
@@ -105,8 +98,6 @@ export async function importApplicationFiles(uris: string[], root: string,
     new Set<string>(lowerNames).size !== names.length) {
     return null;
   }
-  const openGL = preferOpenGL && !lowerNames.includes('opengl32.dll') && !lowerNames.includes(OPENGL_MARKER);
-
   const folder = 'Hondows-' + util.generateRandomUUID(false);
   const profile = root + '/Users/user';
   if (!(await fs.lstat(profile).catch(() => undefined))) {
@@ -123,21 +114,11 @@ export async function importApplicationFiles(uris: string[], root: string,
         await fs.close(file);
       }
     }
-    if (openGL) {
-      const bytes = new util.TextEncoder('utf-8').encodeInto(executable);
-      const marker = await fs.open(destination + '/' + OPENGL_MARKER, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
-      try {
-        if (await fs.write(marker.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)) !==
-          bytes.byteLength) throw new Error('Unable to set OpenGL preference');
-      } finally {
-        await fs.close(marker);
-      }
-    }
   } catch (error) {
     await fs.rmdir(destination).catch(() => {});
     throw new Error('Unable to copy the application files');
   }
-  return { path: 'C:\\Users\\user\\' + folder + '\\' + executable, openGL: openGL };
+  return 'C:\\Users\\user\\' + folder + '\\' + executable;
 }
 
 export async function exchangeFiles(directory: string): Promise<string[]> {

@@ -1,0 +1,36 @@
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -1460,21 +1460,11 @@
+         !upcase(file.nt_path).ends_with(u"\\OPENGL32.DLL") || !gpu_available() ||
+         upcase(host_to_dos(file.host_path)) != u"C:\\WINDOWS\\SYSTEM32\\OPENGL32.DLL") return {};
+ 
+-    const auto& executable = process().image_path;
++    ResolvedPath image;
++    if (!nt_success(resolve_nt_path(process().image_path, image)) || !image.exists) return {};
++    const auto executable = host_to_dos(image.host);
+     const auto slash = executable.rfind(u'\\');
+     if (slash == std::u16string::npos) return {};
+-    ResolvedPath image;
+-    if (!nt_success(resolve_nt_path(executable, image)) || !image.exists ||
+-        !image.host.starts_with(fs_root() + '/')) return {};
+-    const auto last = image.host.rfind('/');
+-    const auto basename = image.host.substr(last + 1);
+-    const auto marker = image.host.substr(0, last + 1) + ".hondows-opengl";
+-    const int preference = ::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+-    if (preference < 0) return {};
+-    std::string selected(basename.size() + 1, '\0');
+-    const auto length = ::read(preference, selected.data(), selected.size());
+-    ::close(preference);
+-    if (length != static_cast<ssize_t>(basename.size()) || selected.compare(0, basename.size(), basename)) return {};
+ 
+     ResolvedPath local;
+     if (nt_success(resolve_nt_path(executable.substr(0, slash + 1) + u"opengl32.dll", local)) && local.exists)
+@@ -1489,7 +1479,7 @@
+     if (!nt_success(read_image_info(fd, sec->img)) || !sec->img.runs()) return {};
+     sec->host_path = driver;
+     sec->nt_path = file.nt_path;
+-    PN_INFO("[opengl] %s uses the bundled %s driver", basename.c_str(), g_ec ? "x64" : "ARM64");
++    PN_INFO("[opengl] %s uses the bundled %s driver", narrow(executable).c_str(), g_ec ? "x64" : "ARM64");
+     return sec;
+ }
+ #endif
