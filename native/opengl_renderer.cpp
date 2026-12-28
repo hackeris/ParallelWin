@@ -25,6 +25,7 @@ struct OpenGL {
     const Egl& egl;
 #define GL_ENTRY(name) decltype(&gl##name) name = reinterpret_cast<decltype(name)>(egl.get_proc("gl" #name))
     GL_ENTRY(GetString);
+    GL_ENTRY(GetStringi);
     GL_ENTRY(GetError);
     GL_ENTRY(GetIntegerv);
     GL_ENTRY(GetFloatv);
@@ -53,6 +54,18 @@ struct OpenGL {
     GL_ENTRY(BindTexture);
     GL_ENTRY(DeleteTextures);
     GL_ENTRY(TexParameteri);
+    GL_ENTRY(GenSamplers);
+    GL_ENTRY(DeleteSamplers);
+    GL_ENTRY(IsSampler);
+    GL_ENTRY(BindSampler);
+    GL_ENTRY(SamplerParameteriv);
+    GL_ENTRY(SamplerParameterfv);
+    GL_ENTRY(SamplerParameterIiv);
+    GL_ENTRY(SamplerParameterIuiv);
+    GL_ENTRY(GetSamplerParameteriv);
+    GL_ENTRY(GetSamplerParameterfv);
+    GL_ENTRY(GetSamplerParameterIiv);
+    GL_ENTRY(GetSamplerParameterIuiv);
     GL_ENTRY(TexImage2D);
     GL_ENTRY(TexSubImage2D);
     GL_ENTRY(TexImage2DMultisample);
@@ -172,6 +185,27 @@ struct OpenGL {
         return EnableClientState && DisableClientState && VertexPointer && ColorPointer && NormalPointer &&
             TexCoordPointer && PushClientAttrib && PopClientAttrib;
     }
+
+    bool has_sampler_objects(int major, int minor) const
+    {
+        if (!GenSamplers || !DeleteSamplers || !IsSampler || !BindSampler || !SamplerParameteriv || !SamplerParameterfv ||
+            !SamplerParameterIiv || !SamplerParameterIuiv || !GetSamplerParameteriv || !GetSamplerParameterfv ||
+            !GetSamplerParameterIiv || !GetSamplerParameterIuiv) return false;
+        if (major > 3 || (major == 3 && minor >= 3)) return true;
+        constexpr char extension[] = "GL_ARB_sampler_objects";
+        if (major < 3) {
+            const auto* names = reinterpret_cast<const char*>(GetString(GL_EXTENSIONS));
+            return names && std::strstr(names, extension);
+        }
+        if (!GetStringi) return false;
+        GLint count = 0;
+        GetIntegerv(GL_NUM_EXTENSIONS, &count);
+        for (GLint i = 0; i < count; ++i) {
+            const auto* name = reinterpret_cast<const char*>(GetStringi(GL_EXTENSIONS, i));
+            if (name && std::strcmp(name, extension) == 0) return true;
+        }
+        return false;
+    }
 };
 
 struct Context {
@@ -185,6 +219,7 @@ struct Context {
     GLint default_read_buffer = GL_BACK;
     uint32_t share_group = 0;
     bool core = false;
+    bool sampler_objects = false;
     bool restart_supported = false, fixed_restart_supported = false;
     std::array<ArrayState, static_cast<size_t>(ClientArray::Count)> arrays{};
     GLuint client_buffer = 0;
@@ -250,8 +285,12 @@ public:
             contexts_.erase(found);
             return {1, 0, 0};
         }
-        if (request.op == Op::Bind) return {bind(context, a[0], a[1]), 0, 0};
+        if (request.op == Op::Bind) {
+            if (!bind(context, a[0], a[1])) return {};
+            return {1, context.sampler_objects ? kSamplerObjects : 0, 0};
+        }
         if (request.op == Op::ShareLists) return {share_lists(context, a[0]), 0, 0};
+        if (request.op >= Op::GenSamplers && request.op <= Op::GetSamplerParameter && !context.sampler_objects) return {};
         if (!select(context)) return {};
 
         auto* text = static_cast<char*>(transfer_);
@@ -310,6 +349,12 @@ public:
         case Op::ActiveTexture: gl_.ActiveTexture(a[0]); break;
         case Op::BindTexture: gl_.BindTexture(a[0], a[1]); break;
         case Op::TexParameteri: gl_.TexParameteri(a[0], a[1], a[2]); break;
+        case Op::GenSamplers: return generate_names(request, gl_.GenSamplers);
+        case Op::DeleteSamplers: return delete_names(request, gl_.DeleteSamplers);
+        case Op::IsSampler: return {1, gl_.IsSampler(a[0]), 0};
+        case Op::BindSampler: gl_.BindSampler(a[0], a[1]); break;
+        case Op::SetSamplerParameter: return set_sampler_parameter(request);
+        case Op::GetSamplerParameter: return get_sampler_parameter(request);
         case Op::PixelStorei:
             if (a[0] != GL_UNPACK_ALIGNMENT && a[0] != GL_UNPACK_ROW_LENGTH) return {};
             gl_.PixelStorei(a[0], a[1]);
@@ -742,6 +787,7 @@ private:
         case GL_SMOOTH_POINT_SIZE_RANGE: count = 2; break;
         case GL_LINE_WIDTH:
         case GL_POINT_SIZE:
+        case GL_SAMPLER_BINDING:
         case GL_DEPTH_CLEAR_VALUE: break;
         default: return {};
         }
@@ -795,6 +841,35 @@ private:
         return {1, 0, 0};
     }
 
+    Reply set_sampler_parameter(const Request& request)
+    {
+        const auto& a = request.args;
+        if (request.input_size != sampler_parameter_bytes(a[1])) return {};
+        switch (static_cast<SamplerValue>(a[2])) {
+        case SamplerValue::Int: gl_.SamplerParameteriv(a[0], a[1], static_cast<const GLint*>(transfer_)); break;
+        case SamplerValue::Float: gl_.SamplerParameterfv(a[0], a[1], static_cast<const GLfloat*>(transfer_)); break;
+        case SamplerValue::SignedInteger: gl_.SamplerParameterIiv(a[0], a[1], static_cast<const GLint*>(transfer_)); break;
+        case SamplerValue::UnsignedInteger: gl_.SamplerParameterIuiv(a[0], a[1], static_cast<const GLuint*>(transfer_)); break;
+        default: return {};
+        }
+        return {1, 0, 0};
+    }
+
+    Reply get_sampler_parameter(const Request& request)
+    {
+        const auto& a = request.args;
+        const auto bytes = sampler_parameter_bytes(a[1]);
+        if (request.input_size != bytes || request.output_capacity < bytes) return {};
+        switch (static_cast<SamplerValue>(a[2])) {
+        case SamplerValue::Int: gl_.GetSamplerParameteriv(a[0], a[1], static_cast<GLint*>(transfer_)); break;
+        case SamplerValue::Float: gl_.GetSamplerParameterfv(a[0], a[1], static_cast<GLfloat*>(transfer_)); break;
+        case SamplerValue::SignedInteger: gl_.GetSamplerParameterIiv(a[0], a[1], static_cast<GLint*>(transfer_)); break;
+        case SamplerValue::UnsignedInteger: gl_.GetSamplerParameterIuiv(a[0], a[1], static_cast<GLuint*>(transfer_)); break;
+        default: return {};
+        }
+        return {1, 0, bytes};
+    }
+
     Reply get_integers(const Request& request, GLenum name)
     {
         // GL query destinations have different lengths. Only forward queries
@@ -815,6 +890,7 @@ private:
         case GL_CURRENT_PROGRAM:
         case GL_TEXTURE_BINDING_2D:
         case GL_TEXTURE_BINDING_2D_MULTISAMPLE:
+        case GL_SAMPLER_BINDING:
         case GL_PACK_ALIGNMENT:
         case GL_PACK_ROW_LENGTH:
         case GL_UNPACK_ALIGNMENT:
@@ -984,10 +1060,11 @@ private:
         const auto previous = context.pbuffer;
         if (previous == EGL_NO_SURFACE) {
             gl_.GetIntegerv(GL_READ_BUFFER, &context.default_read_buffer);
+            int major = 0, minor = 0;
+            const auto* version = reinterpret_cast<const char*>(gl_.GetString(GL_VERSION));
+            if (version) std::sscanf(version, "%d.%d", &major, &minor);
+            context.sampler_objects = gl_.has_sampler_objects(major, minor);
             if (!context.core) {
-                int major = 0, minor = 0;
-                const auto* version = reinterpret_cast<const char*>(gl_.GetString(GL_VERSION));
-                if (version) std::sscanf(version, "%d.%d", &major, &minor);
                 context.restart_supported = major > 3 || (major == 3 && minor >= 1);
                 const auto* extensions = reinterpret_cast<const char*>(gl_.GetString(GL_EXTENSIONS));
                 context.fixed_restart_supported = major > 4 || (major == 4 && minor >= 3) ||

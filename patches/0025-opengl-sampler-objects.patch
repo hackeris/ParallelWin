@@ -1,0 +1,28 @@
+diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+--- a/driver/common/opengl_bridge.hpp
++++ b/driver/common/opengl_bridge.hpp
+@@ -10,6 +10,7 @@
+ constexpr uint32_t kMaxSide = 4096;
+ constexpr uint32_t kContextDebug = 0x1;
+ constexpr uint32_t kContextForwardCompatible = 0x2;
++constexpr uint32_t kSamplerObjects = 0x1;  // Bind reply feature bit.
+
+ enum class Op : uint32_t {
+     Create,  // major, minor, core profile, context flags
+@@ -44,8 +45,16 @@
+     IsShader,
+     ClientElementState, ReadElementIndices, DrawClientElements,
+     PushAttrib, PopAttrib, TexEnvi, GetTexEnviv,
++    GenSamplers, DeleteSamplers, IsSampler, BindSampler, SetSamplerParameter, GetSamplerParameter,
+ };
+
++enum class SamplerValue : uint32_t { Int, Float, SignedInteger, UnsignedInteger };
++
++constexpr uint32_t sampler_parameter_bytes(uint32_t name)
++{
++    return (name == 0x1004 ? 4 : 1) * sizeof(uint32_t);  // GL_TEXTURE_BORDER_COLOR has four components.
++}
++
+ // Only fixed-size values cross the host socket. Variable-length data goes
+ // through a shared transfer buffer owned by the kernel and renderer.
+ struct Request {

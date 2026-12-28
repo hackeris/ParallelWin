@@ -23,6 +23,7 @@ constexpr const char* kCompatibilityExtensions[] = {
     "GL_EXT_framebuffer_object", "GL_ARB_shader_objects", "GL_ARB_shading_language_100",
     "GL_ARB_vertex_shader", "GL_ARB_fragment_shader",
 };
+constexpr char kSamplerExtension[] = "GL_ARB_sampler_objects";
 
 struct KmtEscape {
     UINT adapter, device, type, flags;
@@ -48,6 +49,7 @@ struct Context {
     DWORD owner = 0;
     uint32_t width = 0, height = 0;
     bool core = false;
+    bool sampler_objects = false;
     GLuint vertex_array = 0;
     std::array<ClientPointer, static_cast<size_t>(ClientArray::Count)> client_arrays{};
     std::vector<char> draw_data;
@@ -218,6 +220,7 @@ bool bind(Context& context, uint32_t id, const RECT& bounds)
     if (!send(packet)) return false;
     context.width = bounds.right;
     context.height = bounds.bottom;
+    context.sampler_objects = packet.reply.value & kSamplerObjects;
     return true;
 }
 
@@ -564,12 +567,50 @@ GLhandleARB APIENTRY get_shader_object_handle(GLenum name)
     return 0;
 }
 
+size_t extension_count()
+{
+    if (!current.state) return 0;
+    return (current.state->core ? 0 : std::size(kCompatibilityExtensions)) + current.state->sampler_objects;
+}
+
 const GLubyte* APIENTRY get_string_i(GLenum name, GLuint index)
 {
-    if (name == GL_EXTENSIONS && index < std::size(kCompatibilityExtensions) && current.state && !current.state->core)
-        return reinterpret_cast<const GLubyte*>(kCompatibilityExtensions[index]);
+    if (name == GL_EXTENSIONS && index < extension_count()) {
+        const auto base = current.state->core ? 0 : std::size(kCompatibilityExtensions);
+        return reinterpret_cast<const GLubyte*>(index < base ? kCompatibilityExtensions[index] : kSamplerExtension);
+    }
     bridge_error = name == GL_EXTENSIONS ? GL_INVALID_VALUE : GL_INVALID_ENUM;
     return nullptr;
+}
+
+void APIENTRY gen_samplers(GLsizei count, GLuint* names) { create_names(Op::GenSamplers, count, names); }
+void APIENTRY delete_samplers(GLsizei count, const GLuint* names) { delete_names(Op::DeleteSamplers, count, names); }
+GLboolean APIENTRY is_sampler(GLuint sampler) { return gl_call(Op::IsSampler, {sampler}) != 0; }
+void APIENTRY bind_sampler(GLuint unit, GLuint sampler) { gl_call(Op::BindSampler, {unit, sampler}); }
+
+template<SamplerValue kind, class T>
+void APIENTRY set_sampler_parameter(GLuint sampler, GLenum name, const T* values)
+{
+    gl_call(Op::SetSamplerParameter, {sampler, name, static_cast<uint32_t>(kind)},
+            values, sampler_parameter_bytes(name));
+}
+
+template<SamplerValue kind, class T>
+void APIENTRY set_sampler_scalar(GLuint sampler, GLenum name, T value)
+{
+    if (name == GL_TEXTURE_BORDER_COLOR) {
+        bridge_error = GL_INVALID_ENUM;
+        return;
+    }
+    set_sampler_parameter<kind>(sampler, name, &value);
+}
+
+template<SamplerValue kind, class T>
+void APIENTRY get_sampler_parameter(GLuint sampler, GLenum name, T* values)
+{
+    const auto bytes = sampler_parameter_bytes(name);
+    // A GL query that raises an error must leave the caller's values intact.
+    gl_call(Op::GetSamplerParameter, {sampler, name, static_cast<uint32_t>(kind)}, values, bytes, values, bytes);
 }
 
 bool texture_bytes(GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels, uint32_t& bytes)
@@ -912,7 +953,8 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
 {
     if (!name || !current.id) return nullptr;
 #define GL_FUNCTION(symbol, fn) {symbol, reinterpret_cast<PROC>(fn)}
-    const struct { const char* name; PROC proc; } functions[] = {
+    struct GlFunction { const char* name; PROC proc; };
+    const GlFunction functions[] = {
         GL_FUNCTION("wglCreateContextAttribsARB", create_context_attributes),
         GL_FUNCTION("wglGetExtensionsStringARB", extension_string),
         GL_FUNCTION("glCreateShader", create_shader),
@@ -1021,10 +1063,31 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
         GL_FUNCTION("glTexImage2DMultisample", tex_image_2d_multisample),
         GL_FUNCTION("glSampleMaski", sample_mask),
     };
-#undef GL_FUNCTION
     for (const auto& fn : functions) {
         if (std::strcmp(name, fn.name) == 0) return fn.proc;
     }
+    if (current.state->sampler_objects) {
+        const GlFunction sampler_functions[] = {
+            GL_FUNCTION("glGenSamplers", gen_samplers),
+            GL_FUNCTION("glDeleteSamplers", delete_samplers),
+            GL_FUNCTION("glIsSampler", is_sampler),
+            GL_FUNCTION("glBindSampler", bind_sampler),
+            GL_FUNCTION("glSamplerParameteri", (set_sampler_scalar<SamplerValue::Int, GLint>)),
+            GL_FUNCTION("glSamplerParameterf", (set_sampler_scalar<SamplerValue::Float, GLfloat>)),
+            GL_FUNCTION("glSamplerParameteriv", (set_sampler_parameter<SamplerValue::Int, GLint>)),
+            GL_FUNCTION("glSamplerParameterfv", (set_sampler_parameter<SamplerValue::Float, GLfloat>)),
+            GL_FUNCTION("glSamplerParameterIiv", (set_sampler_parameter<SamplerValue::SignedInteger, GLint>)),
+            GL_FUNCTION("glSamplerParameterIuiv", (set_sampler_parameter<SamplerValue::UnsignedInteger, GLuint>)),
+            GL_FUNCTION("glGetSamplerParameteriv", (get_sampler_parameter<SamplerValue::Int, GLint>)),
+            GL_FUNCTION("glGetSamplerParameterfv", (get_sampler_parameter<SamplerValue::Float, GLfloat>)),
+            GL_FUNCTION("glGetSamplerParameterIiv", (get_sampler_parameter<SamplerValue::SignedInteger, GLint>)),
+            GL_FUNCTION("glGetSamplerParameterIuiv", (get_sampler_parameter<SamplerValue::UnsignedInteger, GLuint>)),
+        };
+        for (const auto& fn : sampler_functions) {
+            if (std::strcmp(name, fn.name) == 0) return fn.proc;
+        }
+    }
+#undef GL_FUNCTION
     return nullptr;
 }
 
@@ -1039,7 +1102,8 @@ EXPORT const GLubyte* APIENTRY glGetString(GLenum name)
             }
             return text;
         }();
-        return reinterpret_cast<const GLubyte*>(names.c_str());
+        static const auto with_samplers = names + ' ' + kSamplerExtension;
+        return reinterpret_cast<const GLubyte*>((current.state->sampler_objects ? with_samplers : names).c_str());
     }
     unsigned index;
     switch (name) {
@@ -1243,8 +1307,8 @@ EXPORT void APIENTRY glFinish() { gl_call(Op::Finish); }
 
 EXPORT void APIENTRY glGetIntegerv(GLenum name, GLint* values)
 {
-    if (name == GL_NUM_EXTENSIONS && current.state && !current.state->core) {
-        *values = std::size(kCompatibilityExtensions);
+    if (name == GL_NUM_EXTENSIONS && current.state) {
+        *values = static_cast<GLint>(extension_count());
         return;
     }
     GLint result[4]{};

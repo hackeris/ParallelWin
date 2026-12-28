@@ -368,6 +368,29 @@ done
 
 Release 1000089 为 OpenGL 桥接增加了浮点 uniform 的标量、向量和数组写入，以及兼容上下文中的 8 位亮度、亮度与透明度、纯透明度纹理上传。ARM64 和 x64 共享探针均在 SLG-W10 上通过了着色器采样后的像素校验。原版 GLFW 3.4 双窗口示例也通过了两种架构的上屏验证。复测时，在上方 GLFW 构建命令中把 `examples/gears.c` 换成 `examples/sharing.c`，启用随包驱动后检查两个窗口是否用同一张灰度纹理呈现两种颜色。 [OpenGL uniform](https://docs.gl/gl2/glUniform) · [OpenGL 纹理格式](https://docs.gl/gl2/glTexImage2D)
 
+### OpenGL 采样器对象
+
+签名 Release 1000116 在宿主支持时公开 `GL_ARB_sampler_objects`。应用可以把独立采样器绑定到各纹理单元。探针核对参数读回、上下文共享、删除和解绑，并使用两个采样器从同一纹理读回最近邻和线性过滤的颜色。开启图形加速并为探针启用随包驱动，默认走 OpenGL 3.2 Core，传入 `compat` 可测试兼容上下文。SLG-W10 上的 ARM64 和 x64 均通过这两组测试，日志报告 `OPENGL_SAMPLERS_OK`。Maleoon 920 的自定义纹理边界色仍受底层 Vulkan 驱动限制。 [Khronos 采样器对象规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_sampler_objects.txt)
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -std=c++20 tests/opengl-samplers.cpp \
+    -o "ParallelWin-OpenGL-Samplers-$cpu.exe" -lopengl32 -lgdi32 -luser32
+done
+```
+
+Dear ImGui 集成用例在一个窗口中绘制同一纹理的两种过滤效果。沿用本节的 GLFW 3.4、Dear ImGui 1.91.9b 和前文构建 GLFW 示例时准备的 `glfw_sources` 数组，并为生成的 EXE 启用随包驱动。签名 Release 1000116 的 ARM64 和 x64 均在 SLG-W10 上报告 `IMGUI_SAMPLER_OK`，x64 点按按钮后计数从 0 变成 1。
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -D_GLFW_WIN32 -DUNICODE -D_UNICODE \
+    -I "$GLFW_SOURCE/include" -I "$GLFW_SOURCE/deps" -I "$IMGUI_SOURCE" -I "$IMGUI_SOURCE/backends" \
+    "${glfw_sources[@]}" tests/imgui-opengl-samplers.cpp "$IMGUI_SOURCE"/imgui{,_draw,_tables,_widgets}.cpp \
+    "$IMGUI_SOURCE/backends/imgui_impl_glfw.cpp" "$IMGUI_SOURCE/backends/imgui_impl_opengl3.cpp" \
+    -o "ParallelWin-ImGui-Samplers-$cpu.exe" -lopengl32 -lgdi32 -luser32 -lshell32
+done
+```
+
 ### SDL 3 渲染验证
 
 将 `SDL3_SDK` 指向解压后的 SDL 3.2.30 Windows SDK，分别为 ARM64 和 x64 构建探针。使用 SDK 中同架构的 `SDL3.dll`，将 EXE 和 DLL 放在同一目录。 [SDL 3.2.30 官方发布](https://github.com/libsdl-org/SDL/releases/tag/release-3.2.30)
@@ -387,6 +410,8 @@ done
 开启图形加速，运行探针并传入 `direct3d11` 或 `opengl`。OpenGL 用例需要为探针启用随包驱动。日志中的 `SDL_RENDERER_OK` 表示局部流式纹理更新、离屏像素读回、窗口上屏和缩放后的重绘均通过。OpenGL 用例还记录实际渲染器名称。兼容上下文使用默认顶点数组对象时，桥接层把 `glDrawArrays` 使用的客户端顶点数据送入宿主的流式缓冲，并提供 SDL 着色器和帧缓冲路径使用的 ARB、EXT 入口。 [OpenGL 客户端顶点数组](https://docs.gl/gl2/glVertexPointer)
 
 签名 Release 1000098 在 SLG-W10 的 Maleoon 920 上通过了两种架构的 SDL 3 OpenGL 和 Direct3D 11 硬件探针。OpenGL 日志报告 Zink 和 Vulkan 1.3，窗口从 512×320 放大到 644×392 后仍通过像素读回。指定 OpenGL 驱动后，原版 SDL 流式纹理示例也在两种架构上显示了移动色带。SDL 3 使用着色器进行纹理采样，独立的固定管线纹理采样探针在该设备上仍读到错误颜色。 [SDL 流式纹理示例](https://github.com/libsdl-org/SDL/tree/release-3.2.30/examples/renderer/07-streaming-textures)
+
+接入采样器对象后的签名 Release 1000116 在同一台设备上通过了 x64 SDL 3 OpenGL 和 Direct3D 11 两个后端的流式纹理与窗口缩放回归。
 
 ### 实验图形通道
 
