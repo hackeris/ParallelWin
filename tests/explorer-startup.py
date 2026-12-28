@@ -166,6 +166,138 @@ def print_guest_usage(log, phases, pid, activation, launch, end):
                       f"{user/1e6:.1f} ms user CPU, {system/1e6:.1f} ms system CPU.")
 
 
+def print_scheduler_time(log, trace_path, navigation_path=None):
+    checkpoints = re.findall(
+        r"\[explorer-usage\] (guest-entry|com-reply|window-create|window-visible) (\d+) (\d+) (\d+) (\d+)", log
+    )
+    phases = read_phases(log)
+    visible = next((phase for phase in phases if phase.name == "window-visible"), None)
+    if not visible:
+        raise ValueError("no Explorer window visibility event")
+    create = next((phase for phase in phases if phase.name == "create-window" and phase.pid == visible.pid), None)
+    begin = next((phase for phase in phases if phase.name == "parent-resume" and phase.child == visible.pid), None)
+    helper = next((phase for phase in phases if phase.name == "parent-resume" and phase.detail == "rundll32.exe"), None)
+    stages = []
+    if helper and begin:
+        request = next((phase for phase in phases if phase.name == "launch-child" and phase.child == visible.pid), None)
+        if request:
+            stages.append(("COM helper main thread", helper.child, helper.start, request.start))
+    if begin and create:
+        stages.append(("Explorer loader thread", begin.child, begin.start, create.start))
+    if create:
+        stages.append(("Explorer window thread", visible.tid, create.start, visible.start))
+    if navigation_path:
+        samples = re.findall(
+            r"EXPLORER_NAV sample=(\d+) .*?input_unix_ns=(\d+) bars_unix_ns=(\d+)", navigation_path.read_text()
+        )
+        if not samples:
+            raise ValueError("no completed drive navigation samples")
+        stages.extend((f"This PC sample {sample}", visible.tid, int(start), int(stop))
+                      for sample, start, stop in samples)
+    if not stages:
+        raise ValueError("no scheduler intervals match this session log")
+
+    # ftrace reports switch timestamps in the configured trace clock. A task
+    # leaves the CPU either runnable or blocked. A wakeup ends a blocked interval.
+    line_event = re.compile(r"\[\s*(\d+)\]\s+(?:\S+\s+)?(\d+)\.(\d+): sched_(switch|wakeup(?:_new)?): (.*)")
+    clock_sync = re.compile(r"(\d+)\.(\d+): tracing_mark_write: trace_event_clock_sync: parent_ts=(\d+)\.(\d+)")
+    real_clock_sync = re.compile(r"(\d+)\.(\d+): tracing_mark_write: trace_event_clock_sync: realtime_ts=(\d+)")
+    switch = re.compile(r"\bprev_pid=(\d+).*?\bprev_state=(\S+).*?\bnext_pid=(\d+)")
+    wake = re.compile(r"\bpid=(\d+)")
+    events = {tid: [] for _, tid, _, _ in stages}
+    low = high = None
+
+    def timestamp(seconds, fraction):
+        return int(seconds) * 1_000_000_000 + int(fraction.ljust(9, "0"))
+
+    # atrace emits a monotonic clock marker even when its timestamps use
+    # the suspend-inclusive boot clock. hitrace can record directly in mono.
+    clock_delta = 0
+    real_offset = None
+    with trace_path.open(errors="replace") as trace:
+        for line in trace:
+            sync = clock_sync.search(line)
+            if sync:
+                seconds, fraction, parent_seconds, parent_fraction = sync.groups()
+                clock_delta = timestamp(parent_seconds, parent_fraction) - timestamp(seconds, fraction)
+            real_sync = real_clock_sync.search(line)
+            if real_sync:
+                seconds, fraction, milliseconds = real_sync.groups()
+                real_offset = int(milliseconds) * 1_000_000 - timestamp(seconds, fraction)
+            match = line_event.search(line)
+            if not match:
+                continue
+            cpu, seconds, fraction, kind, data = match.groups()
+            stamp = timestamp(seconds, fraction)
+            if kind == "switch":
+                fields = switch.search(data)
+                if not fields:
+                    continue
+                prev, state, following = fields.groups()
+                prev, following = int(prev), int(following)
+                if prev in events:
+                    events[prev].append((stamp, "runnable" if state.startswith("R") else "blocked", None))
+                if following in events:
+                    events[following].append((stamp, "running", cpu))
+            else:
+                fields = wake.search(data)
+                if fields and int(fields[1]) in events:
+                    events[int(fields[1])].append((stamp, "wakeup", None))
+            low = stamp if low is None else min(stamp, low)
+            high = stamp if high is None else max(stamp, high)
+
+    if low is None:
+        raise ValueError("no scheduler events found")
+    if checkpoints:
+        clock = sorted(int(real) - int(mono) for _, _, _, real, mono in checkpoints)
+        if clock[-1] - clock[0] > 1_000_000:
+            raise ValueError("device realtime and monotonic clocks changed during the capture")
+        offset = clock[len(clock) // 2] + clock_delta
+    elif real_offset is not None:
+        offset = real_offset
+    else:
+        marker = re.search(rf"(\d+)\.(\d{{3}}) \[explorer-phase\] window-visible {visible.pid} {visible.tid}\b", log)
+        if not marker:
+            raise ValueError("no clock marker for aligning the scheduler trace")
+        # The log prefixes are monotonic timestamps in milliseconds, modulo
+        # 10,000 seconds. The trace and log come from the same short capture.
+        modulo = 10_000 * 1_000_000_000
+        partial = timestamp(*marker.groups())
+        time = partial + modulo * round(((low + high) // 2 - partial) / modulo)
+        offset = visible.start - time
+
+    print(f"{'Scheduler stage':<25} {'TID':>7} {'Running':>9} {'Runnable':>9} {'Blocked':>9} {'Unknown':>9}")
+    for label, tid, start, end in stages:
+        start, end = start - offset, end - offset
+        if not (low <= start <= end <= high):
+            print(f"{label:<25} {tid:7} outside the trace interval")
+            continue
+        totals = Counter()
+        cpus = Counter()
+        state, cpu, last = "unknown", None, start
+        for stamp, new_state, new_cpu in sorted(events[tid], key=lambda event: event[0]):
+            elapsed = max(0, min(stamp, end) - max(last, start))
+            totals[state] += elapsed
+            if state == "running":
+                cpus[cpu] += elapsed
+            last = stamp
+            if stamp >= end:
+                break
+            if new_state != "wakeup":
+                state, cpu = new_state, new_cpu
+            elif state != "running":
+                state, cpu = "runnable", None
+        if last < end:
+            elapsed = end - max(start, last)
+            totals[state] += elapsed
+            if state == "running":
+                cpus[cpu] += elapsed
+        times = " ".join(f"{totals[key] / 1e6:8.1f}" for key in ("running", "runnable", "blocked", "unknown"))
+        print(f"{label:<25} {tid:7} {times} ms")
+        if cpus:
+            print("  Running by CPU " + ", ".join(f"{int(cpu)}={time/1e6:.1f} ms" for cpu, time in cpus.most_common()))
+
+
 def print_report(log, capture, first_frame):
     phases = read_phases(log)
     cabinet = next((phase for phase in phases if phase.name == "create-window"), None)
@@ -419,9 +551,16 @@ def main():
     parser.add_argument("session_log", type=Path)
     parser.add_argument("capture_timeline", type=Path, help="device-clock input and screen capture timestamps")
     parser.add_argument("--first-visible-frame", type=int, help="index of the first screenshot showing the window")
+    parser.add_argument("--scheduler-trace", type=Path, help="monotonic hitrace or Android atrace text with scheduling events")
+    parser.add_argument("--navigation-log", type=Path, help="add sample intervals from the guest ExplorerNavigation.txt")
     args = parser.parse_args()
+    if args.navigation_log and not args.scheduler_trace:
+        parser.error("--navigation-log requires --scheduler-trace")
     try:
-        print_report(args.session_log.read_text(), args.capture_timeline.read_text(), args.first_visible_frame)
+        session = args.session_log.read_text()
+        print_report(session, args.capture_timeline.read_text(), args.first_visible_frame)
+        if args.scheduler_trace:
+            print_scheduler_time(session, args.scheduler_trace, args.navigation_log)
     except (KeyError, OSError, ValueError) as error:
         parser.error(str(error))
 

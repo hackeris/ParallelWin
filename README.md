@@ -126,6 +126,15 @@ python3 tests/explorer-startup.py capture "$PLATFORM" "$DEVICE" "$CAPTURE_DIR" \
 
 比较 Windows 窗口首次可见的时间时，可以给采集命令加 `--guest-only`，省去连续截屏和对应的 CPU 开销。这个模式记录从 Windows 收到 Enter 到窗口变为可见的时间，实际平板首帧仍用带截屏的模式验证。
 
+需要区分线程正在执行、等待被调度和阻塞的时间时，在鸿蒙用 `hitrace --trace_begin --trace_clock mono -b 65536 sched freq` 开始记录。采集完成后用 `hitrace --trace_finish` 导出文本。Android 使用 `atrace --async_start -b 32768 sched freq` 和 `atrace --async_stop`。保持采集跨度尽量短，避免环形缓冲区覆盖输入前后的记录。
+
+```bash
+python3 tests/explorer-startup.py "$CAPTURE_DIR/session.log" "$CAPTURE_DIR/timeline" \
+  --scheduler-trace "$SCHEDULER_TRACE"
+```
+
+如调度记录覆盖了「此电脑」导航，可以再加 `--navigation-log "$NAVIGATION_LOG"`，读取 Windows 探针输出的点击和容量条时间。调度报告按实际线程分别统计各区间，阻塞时间可以包含本进程其他线程正在完成的工作。
+
 使用 `scripts/build-android-explorer.sh` 可以根据 `pocketnt.lock` 构建独立的 Android 对照包。用 `POCKETNT_SOURCE`、`ANDROID_HOME`、`ANDROID_NDK_HOME` 和 `ZIG` 指定构建环境。对照包的 `files/explorer-probe-drive-d` 目录存在时映射为 D 盘，便于使用相同盘符复测资源管理器。鸿蒙可以单独启用 `trace.startup-services`，记录超过 5 ms 的服务和初始加载器的调用。对比完整启动耗时用 `trace.startup`，这时可关闭更细的服务记录。
 
 ARM64 常规 NT 与 Win32k 直接分发执行原有的服务处理函数，支持在独立宿主栈进入嵌套窗口回调。Release 1000173 在 SLG-W10 上关闭连续截图和 DLL 缓存，关闭直调的两次样本为 3.19–3.32 秒，开启后为 2.16–2.20 秒。启动期间约 7.67 万次调用中，约 7.22 万次走直接分发。Release 1000174 起默认启用，将 `trace.native-direct` 写为 `0` 后重新打开 Windows，可复测原异常分发路径。
@@ -205,6 +214,25 @@ Release 1000202 的同包交替试验把 Explorer 启动时的异常分发从约
 Release 1000204 批量读取宿主目录，并以文件原名建立 ASCII 大小写不敏感的索引。文件属性查询复用路径解析时取得的元数据。在同一平板上，COM 辅助进程和 Explorer 首次读取 System32 的四条记录为 9.9–11.4 ms，1000203 的兼容读取记录为 15.7–16.8 ms。将 `trace.dir-batch` 写为 `0` 后重开 Windows，可在当前版本中对照 libc 读取方式。四次常规采集的 Explorer 首窗为 1.71–2.01 秒。关闭详细诊断后，首次打开「此电脑」到盘符显示为 0.83–0.84 秒。
 
 开启 `trace.startup-services` 可记录本地 RPC 同步回复，以及客体入口和窗口检查点的资源计数。同一轮中，平板从 COM 辅助进程恢复到请求创建 Explorer 为 199–222 ms，从 Explorer 恢复到创建窗口为 421–491 ms。Android 的单次对照分别约为 74 和 170 ms。Explorer 从恢复到建窗期间，达到记录阈值的同步 RPC 等待在平板上占 22–26 ms，Android 约 7 ms。平板窗口线程的 `getrusage` 与阶段 CPU 时钟读数有差异，报告会显示该情况。
+
+Release 1000205 将连续的 32 位 DIB 像素按行复制，并让窗口主题的九宫格绘制复用 GDI 的向量化 alpha 混合。相同 Pad 上，64 次主题绘制的七组中位数从 223.4 ms 降到 25.3 ms。裁剪边界、alpha 通道和正反行序的像素验证均通过。
+
+```bash
+zig c++ -target aarch64-windows-gnu -O2 -s -Wl,--subsystem,windows \
+  tests/gdi-theme.cpp -o GdiTheme.exe -lgdi32
+```
+
+在 Windows 中运行 `GdiTheme.exe`，从 C 盘的 `GdiTheme.txt` 读取结果。完整冷启动在相同条件下三次为 1.80–1.87 秒。关闭详细诊断后，「此电脑」首次显示两个容量条约 0.84 秒，后三次约 0.53–0.59 秒。Android 单轮首次约 0.52 秒，后三次约 0.43–0.56 秒。局部的绘制收益在这几次完整操作中没有形成明显的总耗时差异。
+
+一次关闭详细诊断的调度对照中，Pad 与 Android 的首窗用时分别为 1.88 和 0.86 秒。以下数字只计算各阶段对应线程的调度时间，单位为毫秒。
+
+| 线程和阶段 | Pad 执行 | Android 执行 | Pad 排队 | Android 排队 | Pad 阻塞 | Android 阻塞 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| COM 辅助进程主线程至 Explorer 创建请求 | 137 | 44 | 1 | <1 | 78 | 17 |
+| Explorer 加载线程至建窗 | 308 | 90 | 10 | 4 | 223 | 70 |
+| Explorer 窗口线程至首窗可见 | 688 | 312 | 12 | 4 | 95 | 64 |
+
+同一对照中，Explorer 恢复后至建窗有映像映射正在进行的时间分别为 252 和 81 ms。这个区间合并了多个线程重叠的映射，按实际经过时间计入加载阶段。
 
 运行目录探针可复测跨批次枚举、创建、改名和删除，以及带中文文件名的大小写不敏感查找。探针在 Windows 临时目录创建 1501 项，完成后清理这些条目，并把结果写到 C 盘的 `DirectoryEnumeration.txt`。
 
