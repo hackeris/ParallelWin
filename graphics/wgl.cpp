@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
-#define EXPORT extern "C" __declspec(dllexport)
+#define EXPORT extern "C"
 
 namespace {
 using namespace pntgl;
@@ -357,7 +357,7 @@ void APIENTRY vertex_attrib_pointer(GLuint index, GLint size, GLenum type, GLboo
 {
     const auto offset = reinterpret_cast<uintptr_t>(pointer);
     gl_call(Op::VertexAttribPointer, {index, static_cast<uint32_t>(size), type, normalized, static_cast<uint32_t>(stride),
-                                    static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32)});
+                                    static_cast<uint32_t>(offset), static_cast<uint32_t>(uint64_t(offset) >> 32)});
 }
 
 void APIENTRY enable_vertex_attrib_array(GLuint index) { gl_call(Op::EnableVertexAttribArray, {index}); }
@@ -895,7 +895,7 @@ bool draw_client_elements(Context& state, GLenum mode, GLsizei count, GLenum typ
     if (index_size) {
         auto* target = block.data() + header;
         if (buffer) {
-            if (gl_call(Op::ReadElementIndices, {static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)},
+            if (gl_call(Op::ReadElementIndices, {static_cast<uint32_t>(address), static_cast<uint32_t>(uint64_t(address) >> 32)},
                         nullptr, 0, target, static_cast<uint32_t>(index_size)) != index_size) return true;
         } else {
             std::memcpy(target, indices, index_size);
@@ -940,7 +940,7 @@ void APIENTRY draw_elements_base_vertex(GLenum mode, GLsizei count, GLenum type,
 
     const auto offset = reinterpret_cast<uintptr_t>(indices);
     gl_call(Op::DrawElementsBaseVertex, {mode, static_cast<uint32_t>(count), type,
-        static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32), static_cast<uint32_t>(base_vertex)});
+        static_cast<uint32_t>(offset), static_cast<uint32_t>(uint64_t(offset) >> 32), static_cast<uint32_t>(base_vertex)});
 }
 
 void APIENTRY draw_arrays_instanced(GLenum mode, GLint first, GLsizei count, GLsizei instances)
@@ -965,7 +965,7 @@ void APIENTRY draw_elements_instanced_base_vertex(GLenum mode, GLsizei count, GL
         draw_client_elements(*state, mode, count, type, indices, base_vertex, instances)) return;
     const auto offset = reinterpret_cast<uintptr_t>(indices);
     gl_call(Op::DrawElementsInstancedBaseVertex, {mode, static_cast<uint32_t>(count), type,
-        static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32), static_cast<uint32_t>(base_vertex),
+        static_cast<uint32_t>(offset), static_cast<uint32_t>(uint64_t(offset) >> 32), static_cast<uint32_t>(base_vertex),
         static_cast<uint32_t>(instances)});
 }
 
@@ -1086,7 +1086,7 @@ EXPORT BOOL WINAPI wglSwapBuffers(HDC dc)
     if (!current.id || dc != current.dc) return FALSE;
     std::lock_guard lock(context_lock);
     auto& context = contexts.at(current.id);
-    const auto hdc = reinterpret_cast<uintptr_t>(dc);
+    const uint64_t hdc = reinterpret_cast<uintptr_t>(dc);
     auto packet = make_call(Op::PresentWindow, current.id, {static_cast<uint32_t>(hdc),
         static_cast<uint32_t>(hdc >> 32), context.width, context.height});
     if (!send(packet) && !present_legacy(dc, context)) return FALSE;

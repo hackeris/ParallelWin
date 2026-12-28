@@ -58,19 +58,31 @@ async function guestComponentMatches(path: string, bytes: Uint8Array): Promise<b
   }
 }
 
-export async function installGuestComponent(context: common.Context, directory: string, filename: string): Promise<void> {
+export function hasWow64(root: string): boolean {
+  try {
+    return fs.lstatSync(root + '/Windows/SysWOW64/ntdll.dll').isFile() &&
+      fs.lstatSync(root + '/Windows/System32/xtajit.dll').isFile();
+  } catch (error) {
+    return false;
+  }
+}
+
+export async function installGuestComponent(context: common.Context, directory: string, filename: string,
+  destination: string = filename): Promise<void> {
   const bytes = await context.resourceManager.getRawFileContent(filename);
-  const path = directory + '/' + filename;
+  const path = directory + '/' + destination;
   if (await guestComponentMatches(path, bytes)) return;
   await replaceFile(path, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 }
 
-export async function installGraphicsDrivers(context: common.Context, system32: string, home: string,
+export async function installGraphicsDrivers(context: common.Context, system32: string, syswow64: string, home: string,
   openGL: boolean): Promise<void> {
   await installGuestComponent(context, system32, 'pntd3d.dll');
   await installGuestComponent(context, system32, 'pntd3d64.dll');
+  if (syswow64) await installGuestComponent(context, syswow64, 'pntd3d32.dll', 'pntd3d.dll');
   if (openGL) {
     await installGuestComponent(context, home, 'opengl-arm64.dll');
     await installGuestComponent(context, home, 'opengl-x64.dll');
+    if (syswow64) await installGuestComponent(context, home, 'opengl-x86.dll');
   }
 }

@@ -7,7 +7,7 @@ import nt from 'libhondows.so';
 import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync, saveClipboardSync } from '../desktop/DesktopClipboard';
 import { DesktopIme } from '../desktop/DesktopIme';
 import { DesktopInput } from '../desktop/DesktopInput';
-import { graphicsEnabled, hasBundledOpenGL, installGraphicsDrivers, installGuestComponent,
+import { graphicsEnabled, hasBundledOpenGL, hasWow64, installGraphicsDrivers, installGuestComponent,
   saveGraphicsSetting } from '../windows/GuestComponents';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importApplicationFiles, importFile, setSharedFolder,
   sharedName, sharedUri, supportsSharedFolder } from '../windows/WindowsFiles';
@@ -38,6 +38,7 @@ class DesktopSurface extends XComponentController {
 @Component
 struct Index {
   @State private ready: boolean = false;
+  @State private x86Installed: boolean = false;
   @State private mode: number = 0;
   @State private busy: boolean = false;
   @State private showImagePicker: boolean = false;
@@ -78,6 +79,7 @@ struct Index {
   private downloadFolder: Promise<string> = Promise.resolve('');
   private zinkAvailable: Promise<boolean> = Promise.resolve(false);
   private importRoot: string = '';
+  private installingX86: boolean = false;
   private installTotal: number = 0;
   private nextInstallUpdate: number = 0;
   private lastLog: string = '';
@@ -111,6 +113,7 @@ struct Index {
       }
       this.importRoot = nt.root(this.home);
       this.ready = this.hasWindows();
+      this.x86Installed = hasWow64(this.importRoot);
       this.refreshOldSystems();
       this.hardwareGraphics = graphicsEnabled(this.home);
       this.zinkAvailable = hasBundledOpenGL(this.context());
@@ -240,8 +243,12 @@ struct Index {
       }
     } else if (state === 0 && previous === 3) {
       this.ready = this.hasWindows();
+      this.x86Installed = hasWow64(nt.root(this.home));
       this.refreshOldSystems();
-      if (this.ready && nt.root(this.home) !== this.importRoot) {
+      if (this.installingX86) {
+        this.status = this.x86Installed ? '已安装 32 位应用组件' : '32 位组件安装失败，可查看安装日志';
+        this.installingX86 = false;
+      } else if (this.ready && nt.root(this.home) !== this.importRoot) {
         this.status = 'Windows 镜像已启用';
         this.showImagePicker = false;
       } else {
@@ -278,7 +285,7 @@ struct Index {
         if (lines && this.mode === 3) {
           const extracted = Number(lines[lines.length - 1].slice(5));
           this.installPercent = Math.min(100, Math.floor(100 * extracted / this.installTotal));
-          this.status = '正在展开 Windows 文件';
+          this.status = this.installingX86 ? '正在展开 32 位应用组件' : '正在展开 Windows 文件';
         }
       }
     } catch (error) {
@@ -293,7 +300,7 @@ struct Index {
     return files.length ? files[0] : '';
   }
 
-  private async importWindows(): Promise<void> {
+  private async importWindows(addX86: boolean = false): Promise<void> {
     this.busy = true;
     try {
       const uri = await this.choose();
@@ -303,17 +310,18 @@ struct Index {
       const image = await fs.open(uri, fs.OpenMode.READ_ONLY);
       try {
         this.importRoot = nt.root(this.home);
-        const error = nt.install(image.fd, this.home, this.windowsEdition);
+        const error = nt.install(image.fd, this.home, this.windowsEdition, addX86);
         if (error) {
           this.status = error;
         } else {
+          this.installingX86 = addX86;
           this.installTotal = 0;
           this.installPercent = -1;
           this.nextInstallUpdate = Date.now() + 750;
           this.lastLog = '/install.log';
           this.details = '';
           this.mode = 3;
-          this.status = '正在读取 Windows 镜像';
+          this.status = addX86 ? '正在检查镜像与当前 Windows 是否匹配' : '正在读取 Windows 镜像';
         }
       } finally {
         await fs.close(image);
@@ -347,13 +355,16 @@ struct Index {
     this.busy = true;
     try {
       const context = this.context();
-      const system32 = nt.root(this.home) + '/Windows/System32';
+      const root = nt.root(this.home);
+      const system32 = root + '/Windows/System32';
+      const syswow64 = hasWow64(root) ? root + '/Windows/SysWOW64' : '';
       await installGuestComponent(context, system32, 'pntshell.exe');
+      if (syswow64) await installGuestComponent(context, syswow64, 'pntshell.exe');
       const hardware = graphicsEnabled(this.home);
       const openGL = hardware && await this.zinkAvailable;
       if (hardware) {
         try {
-          await installGraphicsDrivers(context, system32, this.home, openGL);
+          await installGraphicsDrivers(context, system32, syswow64, this.home, openGL);
         } catch (error) {
           this.status = '无法准备图形驱动，可在图形设置中关闭硬件加速后重试';
           return;
@@ -708,6 +719,9 @@ struct Index {
       MenuItem({ content: '剪贴板同步设置' }).onClick(() => this.showClipboardSettings = !this.showClipboardSettings);
       MenuItem({ content: this.details ? '关闭诊断日志' : '查看诊断日志' }).onClick(() => void this.readLog());
       if (this.mode === 0) {
+        if (this.ready && !this.x86Installed) {
+          MenuItem({ content: '从原镜像补装 32 位应用组件' }).onClick(() => void this.importWindows(true));
+        }
         MenuItem({ content: '检测图形' }).onClick(() => void this.detectGraphics());
         ForEach(this.oldSystems, (name: string) => {
           MenuItem({ content: this.oldSystemLabel(name) }).id('retire-' + name)
@@ -880,7 +894,8 @@ struct Index {
   private WorkspaceCard() {
     Column({ space: 18 }) {
       Column({ space: 8 }) {
-        Text(this.mode === 3 || this.showImagePicker ? '安装 Windows 11' : 'Windows 11')
+        Text(this.mode === 3 && this.installingX86 ? '安装 32 位应用组件' :
+          this.mode === 3 || this.showImagePicker ? '安装 Windows 11' : 'Windows 11')
           .fontSize(36).fontWeight(FontWeight.Bold).fontColor('#F6FAFF');
         Text(this.ready && !this.showImagePicker && this.mode !== 3 ? '在全屏桌面运行你的 Windows 应用' :
           '使用本地 Windows 11 ARM64 镜像，支持 ISO、WIM 和 ESD')

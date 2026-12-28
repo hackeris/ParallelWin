@@ -96,11 +96,11 @@ std::string start_child(const char* entry, std::string params, int fd, std::atom
 
 napi_value install(napi_env env, napi_callback_info info)
 {
-    size_t argc = 3;
-    napi_value argv[3]{};
+    size_t argc = 4;
+    napi_value argv[4]{};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     int32_t fd = -1;
-    if (argc != 3 || napi_get_value_int32(env, argv[0], &fd) != napi_ok || fd < 0)
+    if (argc < 3 || napi_get_value_int32(env, argv[0], &fd) != napi_ok || fd < 0)
         return string_value(env, "镜像文件未打开");
     const auto home = text_value(env, argv[1]);
     auto edition = text_value(env, argv[2]);
@@ -108,7 +108,10 @@ napi_value install(napi_env env, napi_callback_info info)
         return string_value(env, "请输入 Windows 镜像中的 ARM64 版本索引");
     if (running(install_pid) || running(session_pid) || probe_running) return string_value(env, "已有任务正在运行");
     if (edition.empty()) edition = "auto";
-    return string_value(env, start_child("libhondows_child.so:HondowsInstall", home + '\n' + edition, fd, install_pid));
+    bool add_x86 = false;
+    if (argc == 4) napi_get_value_bool(env, argv[3], &add_x86);
+    return string_value(env, start_child("libhondows_child.so:HondowsInstall",
+                                        home + '\n' + edition + '\n' + (add_x86 ? '1' : '0'), fd, install_pid));
 }
 
 napi_value start(napi_env env, napi_callback_info info)

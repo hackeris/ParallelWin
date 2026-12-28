@@ -1,6 +1,6 @@
 # Hondows
 
-平行窗将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT 内核移植到 HarmonyOS。PocketNT 在应用沙箱内提供 NT 系统调用和 Win32 窗口服务，原生执行 ARM64 程序，并可使用 Windows 11 ARM64 镜像中的 Prism 运行 x64 程序。HAP 面向支持 Native Child Process 的 ARM64 鸿蒙平板和 2-in-1 设备，目标 SDK 为 HarmonyOS 6.0.2（API 22）。
+平行窗将 [PocketNT](https://github.com/everettjf/PocketNT) 的用户态 NT 内核移植到 HarmonyOS。PocketNT 在应用沙箱内提供 NT 系统调用和 Win32 窗口服务，原生执行 ARM64 程序，并可使用 Windows 11 ARM64 镜像中的 Prism 运行 x64 和 32 位 x86 程序。HAP 面向支持 Native Child Process 的 ARM64 鸿蒙平板和 2-in-1 设备，目标 SDK 为 HarmonyOS 6.0.2（API 22）。
 
 当前交付包括 ARM64 的 `pocketnt`、`pntsetup` 和 HarmonyOS HAP。在 SLG-W10 平板（API 26，4 KiB 页）上，签名 Release HAP 已从系统文件选择器导入 Windows 11 26H2 build 26300.10251 的精简 WIM 和英文 ARM64 安装 ESD，验证了换镜像失败后的原环境，以及 PocketNT 桌面、任务栏、原版 `winver.exe` 和字符映射表 `charmap.exe`。
 
@@ -17,7 +17,7 @@
 
 修改 PocketNT 时，在 `patches/` 维护差异。构建根据 `pocketnt.lock` 重新生成 `out/pocketnt-source`，原生库与命令行工具共用这份源码。签名和未签名 HAP 通过 `scripts/stage-runtime.sh` 复制相同的原生组件和 Windows DLL。
 
-当前基线为 PocketNT `v0.2.5`。升级时同时更新 `pocketnt.lock` 和受影响的补丁。保留鸿蒙的 Native Child Process、`fork` 子进程、NT 调用分发和按需上屏。内核分配光盘盘符时从 F: 开始，E: 留给用户授权的共享目录。平行窗继续使用现有的安装镜像导入流程，暂未加入上游的 `SysWOW64` 增量安装或 32 位图形驱动打包。 [PocketNT v0.2.5](https://github.com/everettjf/PocketNT/releases/tag/v0.2.5)
+当前基线为 PocketNT `v0.2.5`。升级时同时更新 `pocketnt.lock` 和受影响的补丁。鸿蒙宿主使用 Native Child Process、`fork` 子进程、NT 调用分发和按需上屏。内核分配光盘盘符时从 F: 开始，E: 留给用户授权的共享目录。 [PocketNT v0.2.5](https://github.com/everettjf/PocketNT/releases/tag/v0.2.5)
 
 签名 Release 1000142 在 SLG-W10 上覆盖安装并打开原有简体中文 Windows 11 25H2。通过 D: 和 E: 的替换保存、备份读取及大小写重命名，逐字节核对鸿蒙端读回的新文件和备份。Windows 内挂载测试 ISO 后，可以在 F: 读文件、加载映像和运行程序，弹出后光驱从盘符列表消失。D3D11 在 Maleoon 920 上通过 ARM64 多重采样和 x64 交换链上屏，ARM64 和 x64 OpenGL 均通过 Zink 实例绘制。上游的显存分配顺序保留了鸿蒙 NativeBuffer 作为后备路径。Linux 与 Android 的 Vulkan ICD 启动协议和 OpenGL ES 示例没有接入 HAP。
 
@@ -45,10 +45,10 @@ SDK 和工具路径由开发者提供。若 `hvigorw` 已在 `PATH` 中，构建
 | 独立 ARM64 NT 运行时 | `out/native/pocketnt` |
 | 独立 ARM64 Windows 镜像提取器 | `out/native/pntsetup` |
 | PocketNT 的 ARM64 Windows 桌面程序 | `out/guest/pntshell.exe` |
-| PocketNT 的 Direct3D 用户态驱动 | ARM64 为 `out/guest/pntd3d.dll`，x64 为 `out/guest/pntd3d64.dll` |
-| Windows OpenGL 桥接 DLL | ARM64 为 `out/guest/wgl/opengl32.dll`，x64 为 `out/guest/wgl64/opengl32.dll` |
+| PocketNT 的 Direct3D 用户态驱动 | ARM64 为 `out/guest/pntd3d.dll`，x64 为 `out/guest/pntd3d64.dll`，x86 为 `out/guest/pntd3d32.dll` |
+| Windows OpenGL 桥接 DLL | ARM64 为 `out/guest/wgl/opengl32.dll`，x64 为 `out/guest/wgl64/opengl32.dll`，x86 为 `out/guest/wgl32/opengl32.dll` |
 
-各源码参数均可单独设置。未指定某个仓库时，脚本按固定提交下载该依赖，并在项目内的 `.temp/ref` 缓存 Git 对象。构建会导出指定提交到 `out/`，然后在导出的源码中应用移植补丁。开发者提供的仓库只用于读取固定提交。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的 `pntshell.exe`、两种架构的 Direct3D 驱动和 OpenGL 桥接 DLL。Hvigor 的打包时间会改变 HAP 文件的字节内容。
+各源码参数均可单独设置。未指定某个仓库时，脚本按固定提交下载该依赖，并在项目内的 `.temp/ref` 缓存 Git 对象。构建会导出指定提交到 `out/`，然后在导出的源码中应用移植补丁。开发者提供的仓库只用于读取固定提交。HAP 构建会校验三份 ARM64 原生库、NCP 导出、ArkTS 字节码和随包的 `pntshell.exe`、三种架构的 Direct3D 驱动和 OpenGL 桥接 DLL。Hvigor 的打包时间会改变 HAP 文件的字节内容。
 
 `scripts/build.sh` 先编译原生库和 Windows 组件，再调用 Hvigor 组装 HAP。
 
@@ -74,10 +74,10 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 2. 镜像提取完成后点击「打开 Windows」。PocketNT 桌面默认全屏，客体分辨率跟随鸿蒙显示区域。点顶部的圆形箭头可展开或收起桌面工具，拖动箭头可调整位置。工具栏提供应用、文件和结束会话。桌面获得焦点后会接收常用键盘按键、鼠标按键和滚轮。手指在 Windows 画面中轻点执行左键点击，长按约半秒后松手执行右键点击，移动手指执行左键拖动，两指滑动滚动窗口内容。平板上的 Windows 可编辑文本控件获得焦点时会唤起鸿蒙输入法，选词后文字直接进入控件。未识别的自绘控件可长按圆形箭头打开手动输入。程序入口接受系统程序名、绝对路径和一个可选参数。
 3. C 盘对应所选 Windows 镜像的活动根目录。「导入应用」可同时选择 EXE、同级 DLL 和资源文件，保留文件名并复制到 C 盘的同一目录。程序框会填入选中的第一个 EXE。应用依赖子目录时，可保留原有目录结构并从 D 盘或 E 盘运行。
 4. 在主界面的「管理文件」和桌面工具的「文件」中都可管理共享文件。平行窗将鸿蒙应用的 Download 目录作为 D 盘，系统无法授权该目录时使用应用内的交换目录。可通过文件选择器向 D 盘导入文件，或把 D 盘中的文件导出到鸿蒙。支持目录选择和授权的设备可在会话停止时选择一个文件夹，下次启动映射为 E 盘。E 盘会直接读写原文件。D 盘与 E 盘独立于活动 Windows 镜像。
-5. 在启动 Windows 前，可在主界面开启「图形加速」。含 Zink 的构建会在 C、D、E 盘的应用请求系统 OpenGL 时，按 ARM64 或 x64 架构加载随包驱动。共享盘上的应用直接从原目录运行。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
+5. 在启动 Windows 前，可在主界面开启「图形加速」。含 Zink 的构建会在 C、D、E 盘的应用请求系统 OpenGL 时，按 ARM64、x64 或 x86 架构加载随包驱动。共享盘上的应用直接从原目录运行。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
 6. 默认同步纯文本，可在「更多设置」→「剪贴板同步设置」关闭。Windows 内复制后会自动写入鸿蒙剪贴板。鸿蒙端读取获授权时，在鸿蒙复制后可直接在 Windows 里按 Ctrl+V 或使用右键粘贴。包声明且签名 Profile 获准使用剪贴板权限时，首次按 Ctrl+V 可直接向鸿蒙申请授权。普通调试包仍可使用 Windows 会话内的剪贴板，也可通过鸿蒙输入法手动输入或粘贴文本。
 
-镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络仍待鸿蒙端验收。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/v0.2.5/docs/architecture.md)
+完整的 Windows 11 ARM64 镜像在导入时会安装随镜像提供的 WOW64 组件。已有 Windows 缺少 `SysWOW64` 时，结束会话后选择「更多设置」→「从原镜像补装 32 位应用组件」。补装会核对镜像中的 ARM64 `ntdll.dll` 与当前系统一致，再添加 x86 文件。镜像内含 Prism 时也可直接运行 x64 程序。宿主音频和 Windows 应用的网络仍待鸿蒙端验收。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/v0.2.5/docs/architecture.md)
 
 测试简体中文桌面时，使用 Windows 11 **ARM64 简体中文**安装镜像。在构建机用 `pntsetup list` 核对所选版本的语言是 `zh-CN`。导入器按镜像的默认语言提取对应的 MUI 资源和字体。导入后分别检查「开始」菜单、资源管理器和 `winver.exe` 的显示语言。更换镜像前，将当前 C 盘需要保留的文件复制到 D 盘或 E 盘。 [微软 Windows 11 Arm64 镜像](https://www.microsoft.com/zh-cn/software-download/windows11arm64)
 
@@ -91,7 +91,7 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 
 ## 发布验收
 
-首版以可本地使用的 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录应用架构、版本和已验证的操作。32 位 x86、音频和网络另行验收。
+首版以可本地使用的 Win32 桌面为目标。用户应能从鸿蒙文件选择器导入安装介质、打开桌面、运行多个应用并保存和取回文档。用全屏、触控、实体键鼠和中文输入测试同一套流程。面向日常应用的兼容清单应记录应用架构、版本和已验证的操作。音频和网络另行验收。
 
 当前提取器从安装介质选取系统 DLL、应用、注册表、字体和语言资源。SLG-W10 对 6.44 GB ESD 实际展开了 4,379,120,445 字节。桌面沿用 PocketNT 的服务配置，大部分服务按需启动，部分服务共用 `svchost.exe`。在 Hondows 私有目录写入内容为 1 的 `trace.verbose` 可开启详细跟踪。
 
@@ -109,6 +109,7 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 
 - 主应用通过 HarmonyOS Native Child Process 启动 NT 会话。在初始化共享 NT 状态前，会话创建一个 zygote。每个 Windows 程序由 zygote `fork`，在子进程恢复共享会话和程序的文件描述符后，直接进入 PocketNT。命令行入口也使用这条 Windows 子进程启动路径。 [HarmonyOS Native Child Process API](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/capi-native-child-process-h/)
 - HarmonyOS 版本在客体内存中将 `ntdll.dll` 和 `win32u.dll` 的 ARM64 NT 调用桩转换为断点指令。异常处理器按已登记的客体指令地址调度原来的 NT 服务。文件里的 Windows DLL 原样保留。
+- 32 位 x86 进程使用 64 位 `win32u.dll` 的服务号表。鸿蒙内核单独处理 `wow64win.dll` 中的 ARM64 Win32k 调用桩，并从 `SysWOW64` 为 32 位应用加载图形 DLL。
 - Windows CRT 的 `CurrentEL` 探测按 EL0 应答。Win32k 服务在 HarmonyOS 信号处理程序返回后切到独立栈执行，避免 Windows 窗口回调跨过宿主的信号链。回调结束后由宿主信号把 ARM64 寄存器和浮点状态交还给客体。
 - Windows 进程之间用 PocketNT 的会话内 RPC 读取和写入客体内存。目标进程核对请求来源、地址范围和页面保护，随后复制自己的内存。SLG-W10 上已验证 `services.exe` 能启动 RPCSS，客体能注册 `\RPC Control\epmapper`。
 - PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 按 NativeBuffer 序列号记录每个上屏缓冲已包含的桌面帧，分别复制此后的变化区域。新缓冲、分辨率变化或历史不足时复制整帧。Win32k 写入期间延后准备缓冲区，复制过程中发生并发写入则放弃该缓冲区。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/) [HarmonyOS NativeBuffer](https://developer.huawei.com/consumer/en/doc/doccenter-capabilities/native-buffer-guidelines/)
@@ -126,6 +127,18 @@ python3 tests/smoke.py --kernel "${ARM64_KERNEL:?}"
 对已有的英文 ARM64 精简 Windows 根目录，将 `WINDOWS_ROOT` 设为该目录并追加 `--windows-root "$WINDOWS_ROOT"`。这一档从同一个会话入口启动原版 `winver.exe`，并检查窗口协议报告的「About Windows」标题。用 PocketNT 的 `scripts/make_rootfs.py --small --lang en-US` 可以从自备介质生成该根目录。两档测试在构建机运行，真机验收另外检查签名安装、文件选择器导入和触控上屏。
 
 ### 桌面与图形真机回归
+
+签名 Release 1000143 在 SLG-W10 上卸载旧 HAP 后全新安装，并重新导入来自微软简体中文 Windows 11 25H2 ARM64（26200.6584）的 WIM。用 32 位 Notepad++ 8.9.9 的 NSIS 安装器完成安装，从 D: 打开 UTF-8 文档，通过鸿蒙拼音输入「测试」并保存，从鸿蒙读回文件核对。Maleoon 920 上的 x86 Direct3D 11 硬件交换链、Zink OpenGL 4.0 绘制和像素读回也通过。 [Notepad++ 8.9.9 发布页](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9)
+
+同一签名包也用省略 WOW64 的 25H2 WIM 单独导入了 ARM64 环境。通过「从原镜像补装 32 位应用组件」补齐文件后，同一份 x86 探针通过。提取器会拒绝为 25H2 系统补装来自 26H2 的组件。
+
+```bash
+zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o ParallelWin-X86-Probe.exe -luser32
+zig c++ -target x86-windows-gnu -std=c++20 -O2 tests/graphics.cpp -o ParallelWin-X86-Graphics.exe \
+  -ld3d11 -lopengl32 -luser32 -lgdi32
+```
+
+从共享盘运行 `ParallelWin-X86-Probe.exe`，检查它能读取 x86 架构信息、创建线程、接收窗口回调并启动另一个 32 位进程。开启图形加速后，使用 `hardware-window` 和 `opengl-hardware` 参数运行 `ParallelWin-X86-Graphics.exe`，分别检查 Direct3D 11 换帧和 Zink 绘制上屏。
 
 使用 Zig 构建 ARM64 和 x64 Windows 测试程序。程序源码和构建方式在仓库里，随包只交付运行时。
 

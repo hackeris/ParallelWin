@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,43 @@ bool trace_enabled(const std::string& home, const char* name, bool default_enabl
     close(fd);
     if (bytes == 0) return default_enabled;
     return bytes == 1 && value == '1';
+}
+
+void move_missing_components(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    namespace fs = std::filesystem;
+    const auto source = fs::symlink_status(from);
+    const auto target = fs::symlink_status(to);
+    if (fs::is_regular_file(source) && fs::is_regular_file(target)) return;
+    if ((!fs::is_regular_file(source) && !fs::is_directory(source)) ||
+        (fs::exists(target) && !(fs::is_directory(source) && fs::is_directory(target))))
+        throw std::runtime_error("unexpected file type while adding WOW64 components");
+    if (!fs::exists(target)) {
+        fs::rename(from, to);
+        return;
+    }
+    std::vector<fs::path> children;
+    for (const auto& entry : fs::directory_iterator(from)) children.push_back(entry.path());
+    for (const auto& child : children) move_missing_components(child, to / child.filename());
+}
+
+bool activate_x86(const std::string& staged, const std::string& root)
+{
+    namespace fs = std::filesystem;
+    constexpr char loader[] = "Windows/SysWOW64/ntdll.dll";
+    const fs::path source(staged), target(root);
+    try {
+        fs::rename(source / loader, source / "ntdll.dll");
+        for (const char* top : {"Windows", "Program Files (x86)"})
+            if (fs::exists(source / top)) move_missing_components(source / top, target / top);
+        // The runtime uses the loader to detect WOW64. Publish it once all
+        // other files have been installed so a retry can finish a partial merge.
+        fs::rename(source / "ntdll.dll", target / loader);
+        return true;
+    } catch (const std::exception& error) {
+        dprintf(STDERR_FILENO, "无法安装 32 位组件：%s\n", error.what());
+        return false;
+    }
 }
 }
 
@@ -107,6 +145,7 @@ extern "C" __attribute__((visibility("default"))) void HondowsInstall(NativeChil
     size_t at = 0;
     const auto home = field(params, at);
     const auto edition = field(params, at);
+    const bool add_x86 = field(params, at) == "1";
     if (home.empty() || edition.empty() || !args.fdList.head) _exit(2);
 
     const int lock = open((home + "/install.lock").c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
@@ -115,17 +154,29 @@ extern "C" __attribute__((visibility("default"))) void HondowsInstall(NativeChil
     const int image = args.fdList.head->fd;
     if (dup2(image, STDIN_FILENO) < 0) _exit(2);
     if (image != STDIN_FILENO) close(image);
-    const std::string staged = home + "/rootfs.importing";
+    const auto root = windows_root(home);
+    const std::string staged = home + (add_x86 ? "/x86.importing" : "/rootfs.importing");
     std::error_code ec;
     std::filesystem::remove_all(staged, ec);
     if (ec) {
         dprintf(STDERR_FILENO, "清理上次未完成的导入失败。\n");
         _exit(1);
     }
-    std::vector<std::string> command = {"pntsetup", "install", "-", edition, staged};
+    if (add_x86 && (!std::filesystem::is_regular_file(root + "/Windows/System32/xtajit.dll", ec) ||
+                    std::filesystem::exists(root + "/Windows/SysWOW64/ntdll.dll", ec))) {
+        dprintf(STDERR_FILENO, "当前 Windows 缺少 x86 转译器，或已安装 32 位组件。\n");
+        _exit(1);
+    }
+    std::vector<std::string> command = {"pntsetup", add_x86 ? "add" : "install", "-", edition, staged};
+    if (add_x86) command.insert(command.end(), {"x86", root});
     auto argv = arguments(command);
     const int status = pntsetup_main(static_cast<int>(command.size()), argv.data());
     fflush(stdout);
+    if (status == 0 && add_x86) {
+        const bool activated = activate_x86(staged, root);
+        std::filesystem::remove_all(staged, ec);
+        _exit(activated ? 0 : 1);
+    }
     if (status == 0) {
         if (!std::filesystem::is_regular_file(staged + "/Windows/System32/ntdll.dll", ec)) {
             dprintf(STDERR_FILENO, "镜像缺少 Windows/System32/ntdll.dll。\n");

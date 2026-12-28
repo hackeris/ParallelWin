@@ -1,4 +1,4 @@
-export const install: (fd: number, home: string, edition: string) => string;
+export const install: (fd: number, home: string, edition: string, addX86?: boolean) => string;
 export const root: (home: string) => string;
 export const probeGraphics: (home: string) => string;
 export const start: (home: string, timezone: string, downloads: string, shared: string, dpi?: number, openGL?: boolean) => string;
