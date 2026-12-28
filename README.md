@@ -70,7 +70,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
 
-1. 首次使用时，点击「下载 Windows 11」从微软获取简体中文 ARM64 安装镜像，或通过「选择本地镜像」导入已有的 Windows 11 ARM64 ISO、WIM 或 ESD。下载完成并通过校验后，点击「选择 Windows 版本」。安装完成后点击「打开 Windows」。要更换系统，在关闭 Windows 后打开「设置」→「更换 Windows 镜像」。只有新系统完整展开后才会切换 C 盘。要继续使用的 C 盘文件请先放到 D 盘或 E 盘。
+1. 首次使用时，点击「下载 Windows 11」从微软获取简体中文 ARM64 安装镜像，或通过「选择本地镜像」导入已有的 Windows 11 ARM64 ISO、WIM 或 ESD。下载完成并通过校验后，点击「选择 Windows 版本」。安装完成后点击「打开 Windows」。需要重装时，关闭 Windows 后打开「设置」→「重装 Windows」。确认重装后，新系统安装成功才会删除原 C 盘里的文件、应用和设置。安装失败时仍可打开原来的 Windows。要保留的 C 盘文件请先复制到 D 盘或 E 盘。旧版本遗留的 C 盘可在「设置」→「删除旧 C 盘」中单独删除。
 2. Windows 桌面就绪后自动全屏，分辨率随鸿蒙显示区域调整。点击顶部的圆形箭头展开桌面工具，拖动箭头可以改变位置。手指默认直接操作屏幕，支持轻点、长按右键、拖动和双指滚动。开启「触控板模式」后，单指滑动移动光标，轻点在光标处左击，长按松手右击，双击后按住第二次可拖动，双指可上下或左右滚动。实体键鼠也可直接使用。
 3. 点击受支持的 Windows 文本输入框会拉起鸿蒙输入法。选「关闭 Windows」时由 Windows 通知正在运行的应用，应用可以先提示保存。关机完成后返回平行窗首页。关闭请求未完成时可从同一入口处理无响应会话。
 4. 首页「共享文件」可将用户授权的鸿蒙文件夹映射为 E 盘，下次启动生效。Windows 会直接读写原文件。Windows 里的「下载 (D:)」对应鸿蒙「文件」里的平行窗下载目录。系统未提供该目录时，D 盘使用应用内的交换目录，首页会提供「传输文件」。从 Windows 资源管理器打开两块盘上的文件和应用。两块共享盘都独立于 C 盘。
@@ -78,7 +78,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 
 完整的 Windows 11 ARM64 镜像在导入时会安装随镜像提供的 WOW64 组件。旧安装包含 x86 转译器但缺少 `SysWOW64` 时，可在「设置」中选择「修复 32 位应用兼容性」，再选择当前系统的原始镜像。补装会核对镜像中的 ARM64 `ntdll.dll`。镜像内含 Prism 时也可直接运行 x64 程序。宿主音频和 Windows 应用的网络仍待鸿蒙端验收。运行可信程序，因为 Windows 进程与平行窗在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/v0.2.5/docs/architecture.md)
 
-测试简体中文桌面时，使用 Windows 11 **ARM64 简体中文**安装镜像。在构建机用 `pntsetup list` 核对所选版本的语言是 `zh-CN`。导入器按镜像的默认语言提取对应的 MUI 资源和字体。导入后分别检查「开始」菜单、资源管理器和 `winver.exe` 的显示语言。更换镜像前，将当前 C 盘需要保留的文件复制到 D 盘或 E 盘。 [微软 Windows 11 Arm64 镜像](https://www.microsoft.com/zh-cn/software-download/windows11arm64)
+测试简体中文桌面时，使用 Windows 11 **ARM64 简体中文**安装镜像。在构建机用 `pntsetup list` 核对所选版本的语言是 `zh-CN`。导入器按镜像的默认语言提取对应的 MUI 资源和字体。导入后分别检查「开始」菜单、资源管理器和 `winver.exe` 的显示语言。 [微软 Windows 11 Arm64 镜像](https://www.microsoft.com/zh-cn/software-download/windows11arm64)
 
 应用内下载固定为 Windows 11 26H2 build 26300.10251 的简体中文 ARM64 消费者版 ESD，约 6.66 GB。鸿蒙后台下载服务允许暂停和继续，计量网络上会等待。程序在展开前核对文件大小和 SHA-256，安装成功后删除应用内下载的镜像。维护下载版本时，按 PocketNT 文档中的微软产品目录更新 `WindowsDownload.ets` 中的地址、大小和 SHA-256。 [PocketNT 镜像来源](https://github.com/everettjf/PocketNT/blob/v0.2.5/docs/windows-image.md)
 

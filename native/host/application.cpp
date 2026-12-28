@@ -96,8 +96,8 @@ std::string start_child(const char* entry, std::string params, int fd, std::atom
 
 napi_value install(napi_env env, napi_callback_info info)
 {
-    size_t argc = 4;
-    napi_value argv[4]{};
+    size_t argc = 5;
+    napi_value argv[5]{};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     int32_t fd = -1;
     if (argc < 3 || napi_get_value_int32(env, argv[0], &fd) != napi_ok || fd < 0)
@@ -109,9 +109,12 @@ napi_value install(napi_env env, napi_callback_info info)
     if (running(install_pid) || running(session_pid) || probe_running) return string_value(env, "已有任务正在运行");
     if (edition.empty()) edition = "auto";
     bool add_x86 = false;
-    if (argc == 4) napi_get_value_bool(env, argv[3], &add_x86);
+    bool reinstall = false;
+    if (argc > 3) napi_get_value_bool(env, argv[3], &add_x86);
+    if (argc > 4) napi_get_value_bool(env, argv[4], &reinstall);
     return string_value(env, start_child("libhondows_child.so:HondowsInstall",
-                                        home + '\n' + edition + '\n' + (add_x86 ? '1' : '0'), fd, install_pid));
+                                        home + '\n' + edition + '\n' + (add_x86 ? '1' : '0') + '\n' +
+                                            (reinstall ? '1' : '0'), fd, install_pid));
 }
 
 napi_value inspect_image(napi_env env, napi_callback_info info)

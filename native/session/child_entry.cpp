@@ -146,6 +146,7 @@ extern "C" __attribute__((visibility("default"))) void HondowsInstall(NativeChil
     const auto home = field(params, at);
     const auto edition = field(params, at);
     const bool add_x86 = field(params, at) == "1";
+    const bool reinstall = field(params, at) == "1";
     if (home.empty() || edition.empty() || !args.fdList.head) _exit(2);
 
     const int lock = open((home + "/install.lock").c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
@@ -181,10 +182,14 @@ extern "C" __attribute__((visibility("default"))) void HondowsInstall(NativeChil
     if (status == 0) {
         if (!std::filesystem::is_regular_file(staged + "/Windows/System32/ntdll.dll", ec)) {
             dprintf(STDERR_FILENO, "镜像缺少 Windows/System32/ntdll.dll。\n");
-        } else if (activate_windows_root(home, staged)) {
-            dprintf(STDOUT_FILENO, "Windows 镜像已启用。\n");
-            _exit(0);
         } else {
+            const auto activation = activate_windows_root(home, staged, reinstall);
+            if (activation != WindowsActivation::Failed) {
+                dprintf(STDOUT_FILENO, "Windows 镜像已启用。\n");
+                if (activation == WindowsActivation::CleanupPending)
+                    dprintf(STDERR_FILENO, "原 C 盘清理未完成。\n");
+                _exit(0);
+            }
             dprintf(STDERR_FILENO, "启用 Windows 镜像失败。\n");
         }
     }

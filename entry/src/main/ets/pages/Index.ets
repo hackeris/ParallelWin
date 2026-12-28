@@ -63,6 +63,7 @@ struct Index {
   private imageDownload?: WindowsDownload;
   private imageDownloadTimer: number = -1;
   private installingDownloadedImage: boolean = false;
+  private installingReinstall: boolean = false;
   private imageUri: string = '';
   private startupDeadline: number = 0;
   @State private status: string = '';
@@ -299,13 +300,15 @@ struct Index {
             this.status = hasWow64(root) ? '32 位应用兼容性已修复' : '无法修复，请选择当前 Windows 的原安装镜像';
             this.installingX86 = false;
           } else if (this.ready && root !== this.importRoot) {
-            this.status = '';
+            this.status = this.installingReinstall && this.exists(this.importRoot) ?
+              'Windows 已重装，原 C 盘清理未完成。可以在设置中删除旧 C 盘。' : '';
             void this.refreshInstalledEdition();
             if (this.installingDownloadedImage) void this.updateImageDownload(DownloadAction.Discard);
           } else {
             this.status = this.ready ? '安装失败，仍可打开原来的 Windows' : '安装失败，请检查设备存储空间后重试';
           }
           this.installingDownloadedImage = false;
+          this.installingReinstall = false;
         }
       } else if (state === 0 && previous !== 0) {
         this.clipboardRequestEpoch++;
@@ -520,14 +523,24 @@ struct Index {
     if (!edition || !this.imageUri || this.busy || this.mode !== 0) return;
     this.busy = true;
     try {
+      const reinstall = this.ready && !this.addingX86;
+      if (reinstall) {
+        const answer = await this.getUIContext().getPromptAction().showDialog({
+          title: '确认重装 Windows？',
+          message: '安装成功后会永久删除原 C 盘里的个人文件、应用和设置。请先把要保留的文件复制到 D 盘或共享文件夹。',
+          buttons: [{ text: '取消', color: '#455E74' }, { text: '重装并清空原 C 盘', color: '#9D302F' }]
+        }).catch(() => undefined);
+        if (answer?.index !== 1) return;
+      }
       const image = await fs.open(this.imageUri, fs.OpenMode.READ_ONLY);
       try {
         this.importRoot = nt.root(this.home);
-        const error = nt.install(image.fd, this.home, edition.index, this.addingX86);
+        const error = nt.install(image.fd, this.home, edition.index, this.addingX86, reinstall);
         if (error) {
           this.status = '无法开始安装，请重试';
         } else {
           this.installingX86 = this.addingX86;
+          this.installingReinstall = reinstall;
           this.installingDownloadedImage = this.imageUri === this.imageDownload?.image;
           this.clearImageSelection();
           this.installTotal = 0;
@@ -811,9 +824,7 @@ struct Index {
       const active = nt.root(this.home);
       this.oldSystems = fs.listFileSync(this.home).filter((name: string) => {
         const path = this.home + '/' + name;
-        return /^rootfs(-[0-9A-Za-z]{6})?$/.test(name) && path !== active &&
-          fs.lstatSync(path).isDirectory() &&
-          (this.exists(path + '/Windows/System32/ntdll.dll') || this.exists(path + '/.retired-system'));
+        return /^rootfs(-[0-9A-Za-z]{6})?$/.test(name) && path !== active && fs.lstatSync(path).isDirectory();
       });
     } catch (error) {
       this.oldSystems = [];
@@ -825,34 +836,28 @@ struct Index {
     try {
       const modified = new Date(fs.lstatSync(path).mtime * 1000);
       const date = modified.getMonth() + 1 + '月' + modified.getDate() + '日';
-      return '清理旧 Windows（' + date + '）';
+      return '删除旧 C 盘（' + date + '）';
     } catch (error) {
-      return '清理旧 Windows';
+      return '删除旧 C 盘';
     }
   }
 
-  private async cleanOldSystem(name: string): Promise<void> {
+  private async deleteOldSystem(name: string): Promise<void> {
     if (this.busy || this.mode !== 0 || !this.oldSystems.includes(name)) return;
     const path = this.home + '/' + name;
     this.busy = true;
     try {
       const selected = await this.getUIContext().getPromptAction().showDialog({
-        title: '清理旧 Windows 系统',
-        message: '删除旧环境中的 Windows 系统目录，保留其个人文件和应用目录。',
-        buttons: [{ text: '取消', color: '#455E74' }, { text: '清理', color: '#B13033' }]
-      });
-      if (selected.index !== 1 || this.mode !== 0 || nt.root(this.home) === path ||
+        title: '删除旧 C 盘？',
+        message: '此操作会永久删除这个旧 C 盘里的所有文件、应用和设置。',
+        buttons: [{ text: '取消', color: '#455E74' }, { text: '删除', color: '#B13033' }]
+      }).catch(() => undefined);
+      if (selected?.index !== 1 || this.mode !== 0 || nt.root(this.home) === path ||
         !this.oldSystems.includes(name) || !fs.lstatSync(path).isDirectory()) return;
-      const retired = path + '/.retired-system';
-      if (!this.exists(retired)) {
-        if (!fs.lstatSync(path + '/Windows').isDirectory()) return;
-        await fs.rename(path + '/Windows', retired);
-      }
-      if (!fs.lstatSync(retired).isDirectory()) return;
-      await fs.rmdir(retired);
-      this.status = '旧 Windows 系统文件已清理';
+      await fs.rmdir(path);
+      this.status = '旧 C 盘已删除';
     } catch (error) {
-      this.status = '无法清理旧 Windows 系统文件';
+      this.status = '无法删除旧 C 盘，请重试';
     } finally {
       this.refreshOldSystems();
       this.busy = false;
@@ -863,16 +868,15 @@ struct Index {
     return !this.busy && this.mode === 0 && !this.opening;
   }
 
-  private async replaceWindows(): Promise<void> {
+  private async reinstallWindows(): Promise<void> {
     if (!this.workspaceAvailable()) return;
     const answer = await this.getUIContext().getPromptAction().showDialog({
-      title: '更换 Windows 镜像？',
-      message: '新系统使用新的 C 盘，原有应用需要重新安装。要继续使用的文件，请先复制到 D 盘或共享文件夹。',
+      title: '重装 Windows',
       buttons: [{ text: '取消', color: '#455E74' }, { text: '选择本地镜像', color: '#0E5B49' },
         { text: this.downloadEntryLabel(), color: '#0E5B49' }]
-    });
-    if (answer.index === 1) await this.selectImage();
-    if (answer.index === 2) this.openImageDownload();
+    }).catch(() => undefined);
+    if (answer?.index === 1) await this.selectImage();
+    if (answer?.index === 2) this.openImageDownload();
   }
 
   private graphicsActionLabel(): string {
@@ -947,13 +951,13 @@ struct Index {
   @Builder
   private WorkspaceMenu() {
     Menu() {
-      MenuItem({ content: '更换 Windows 镜像' }).onClick(() => void this.replaceWindows());
+      MenuItem({ content: '重装 Windows' }).onClick(() => void this.reinstallWindows());
       MenuItem({ content: this.graphicsActionLabel() }).onClick(() => void this.changeRendering());
       if (this.x86RepairAvailable) {
         MenuItem({ content: '修复 32 位应用兼容性' }).onClick(() => void this.selectImage(true));
       }
       if (this.oldSystems.length > 0) {
-        MenuItem({ content: '清理旧 Windows' }).onClick(() => this.showOldSystems = !this.showOldSystems);
+        MenuItem({ content: '删除旧 C 盘' }).onClick(() => this.showOldSystems = !this.showOldSystems);
       }
     }
   }
@@ -1069,8 +1073,14 @@ struct Index {
   private workspaceTitle(): string {
     if (this.opening) return '正在启动 Windows';
     if (this.inspecting) return '正在读取安装镜像';
-    if (this.mode === 3) return this.installingX86 ? '正在修复应用兼容性' : '正在安装 Windows';
-    if (this.imageEditions.length > 0) return this.addingX86 ? '修复 32 位应用兼容性' : '安装 Windows 11';
+    if (this.mode === 3) {
+      if (this.installingX86) return '正在修复应用兼容性';
+      return this.installingReinstall ? '正在重装 Windows' : '正在安装 Windows';
+    }
+    if (this.imageEditions.length > 0) {
+      if (this.addingX86) return '修复 32 位应用兼容性';
+      return this.ready ? '重装 Windows' : '安装 Windows 11';
+    }
     if (this.showImageDownload) return '下载 Windows 11';
     return this.ready ? 'Windows 11' : '安装 Windows 11';
   }
@@ -1165,7 +1175,8 @@ struct Index {
             Text(editionLabel(this.imageEditions[0])).fontSize(15).fontColor($r('app.color.workspace_secondary'));
           }
           Flex({ alignItems: ItemAlign.Center, wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-            this.ActionButton(this.addingX86 ? '开始修复' : '安装 Windows', () => void this.installImage(), true,
+            this.ActionButton(this.addingX86 ? '开始修复' : this.ready ? '重装 Windows' : '安装 Windows',
+              () => void this.installImage(), true,
               this.workspaceAvailable());
             this.ActionButton('取消', () => { this.clearImageSelection(); this.status = ''; }, false,
               this.workspaceAvailable());
@@ -1224,7 +1235,7 @@ struct Index {
           if (this.showOldSystems && this.oldSystems.length > 0) {
             Column({ space: 8 }) {
               ForEach(this.oldSystems, (name: string) => {
-                this.ActionButton(this.oldSystemLabel(name), () => void this.cleanOldSystem(name), false,
+                this.ActionButton(this.oldSystemLabel(name), () => void this.deleteOldSystem(name), false,
                   this.workspaceAvailable());
               }, (name: string) => name);
             }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(16)

@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string_view>
 
 namespace {
@@ -31,11 +32,20 @@ std::string windows_root(const std::string& home)
     return home + "/rootfs";
 }
 
-bool activate_windows_root(const std::string& home, const std::string& staged)
+WindowsActivation activate_windows_root(const std::string& home, const std::string& staged, bool reinstall)
 {
+    const std::string previous = reinstall ? windows_root(home) : std::string{};
+    if (reinstall) {
+        const int source = open(staged.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (source < 0) return WindowsActivation::Failed;
+        // Finish writing the new disk before it replaces the active one.
+        const bool durable = syncfs(source) == 0;
+        close(source);
+        if (!durable) return WindowsActivation::Failed;
+    }
     std::string marker = home + active_root + ".XXXXXX";
     const int fd = mkstemp(marker.data());
-    if (fd < 0) return false;
+    if (fd < 0) return WindowsActivation::Failed;
 
     std::string root = home + '/' + std::string(root_prefix) + "XXXXXX";
     const bool allocated = mkdtemp(root.data()) != nullptr;
@@ -43,10 +53,21 @@ bool activate_windows_root(const std::string& home, const std::string& staged)
     const bool written = allocated && write(fd, id.data(), id.size()) == static_cast<ssize_t>(id.size()) && fsync(fd) == 0;
     const int closed = close(fd);
     if (written && closed == 0 && rename(staged.c_str(), root.c_str()) == 0) {
-        if (rename(marker.c_str(), (home + active_root).c_str()) == 0) return true;
+        if (rename(marker.c_str(), (home + active_root).c_str()) == 0) {
+            if (!reinstall || previous == root) return WindowsActivation::Installed;
+            // Persist the new root and active marker before deleting the old disk.
+            const int parent = open(home.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (parent < 0) return WindowsActivation::CleanupPending;
+            const bool durable = fsync(parent) == 0;
+            close(parent);
+            if (!durable) return WindowsActivation::CleanupPending;
+            std::error_code error;
+            std::filesystem::remove_all(previous, error);
+            return error ? WindowsActivation::CleanupPending : WindowsActivation::Installed;
+        }
         rename(root.c_str(), staged.c_str());
     }
     if (allocated) rmdir(root.c_str());
     unlink(marker.c_str());
-    return false;
+    return WindowsActivation::Failed;
 }

@@ -1,4 +1,4 @@
-export const install: (fd: number, home: string, edition: string, addX86?: boolean) => string;
+export const install: (fd: number, home: string, edition: string, addX86?: boolean, reinstall?: boolean) => string;
 export const inspectImage: (fd: number, home: string) => string;
 export const root: (home: string) => string;
 export const probeGraphics: (home: string) => string;
