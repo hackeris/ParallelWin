@@ -391,6 +391,21 @@ for cpu in aarch64 x86_64; do
 done
 ```
 
+### OpenGL GPU 计时
+
+开启图形加速，用「导入并启用 OpenGL 加速」导入探针。默认创建 OpenGL 3.2 Core 上下文，传入 `compat` 可测兼容上下文。探针检查 `GL_ARB_timer_query`、64 位 GPU 时间戳和绘制耗时、查询完成状态、错误调用时的输出值，以及同步和队列时间戳是否使用同一个纳秒时间基准。成功时输出 `OPENGL_TIMER_OK`。 [OpenGL 计时查询规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_timer_query.txt)
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -std=c++20 tests/opengl-timer.cpp \
+    -o "ParallelWin-OpenGL-Timer-$cpu.exe" -lopengl32 -lgdi32 -luser32
+done
+```
+
+使用当前补丁重新运行 `scripts/build-zink.sh`，再构建签名 Release 包。SLG-W10 的 Maleoon 920 缺少校准时间戳扩展，Zink 从 GPU 查询取得已换算为纳秒的时间戳。Release 1000118 在此路径上重复换算同步时间戳，探针检出读数相差约 156 倍。修正后，签名 Release 1000119 的 ARM64 和 x64 探针均通过 Core、兼容上下文的计时验证，x64 采样器绘制与窗口上屏回归也通过。
+
+「检测图形」在 SLG-W10 上报告 `dualSrcBlend 0`、`rasterizationOrderColorAttachmentAccess 0`、`shaderTileImageColorReadAccess 1`。当前 Mesa 将双源混合作为 OpenGL 3.3 的条件，设备拒绝 3.3 Core 上下文后，3.2 Core 的着色器绘制和像素读回通过。 [OpenGL 双源混合规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_blend_func_extended.txt)
+
 ### SDL 3 渲染验证
 
 将 `SDL3_SDK` 指向解压后的 SDL 3.2.30 Windows SDK，分别为 ARM64 和 x64 构建探针。使用 SDK 中同架构的 `SDL3.dll`，将 EXE 和 DLL 放在同一目录。 [SDL 3.2.30 官方发布](https://github.com/libsdl-org/SDL/releases/tag/release-3.2.30)

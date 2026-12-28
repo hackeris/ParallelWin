@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -58,6 +59,7 @@ bool probe_vulkan(FILE* log)
     auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get(instance, "vkEnumeratePhysicalDevices"));
     auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(get(instance, "vkGetPhysicalDeviceProperties"));
     auto extensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(get(instance, "vkEnumerateDeviceExtensionProperties"));
+    auto get_features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(get(instance, "vkGetPhysicalDeviceFeatures2"));
     auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(get(instance, "vkDestroyInstance"));
     uint32_t count = 0;
     if (enumerate(instance, &count, nullptr) == VK_SUCCESS && count) {
@@ -72,11 +74,32 @@ bool probe_vulkan(FILE* log)
                 if (extensions(device, nullptr, &size, nullptr) != VK_SUCCESS) continue;
                 std::vector<VkExtensionProperties> list(size);
                 if (extensions(device, nullptr, &size, list.data()) != VK_SUCCESS) continue;
-                for (const char* required : {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
-                                              "VK_EXT_external_memory_host", "VK_OHOS_external_memory"}) {
-                    bool supported = false;
-                    for (const auto& ext : list) supported |= std::strcmp(required, ext.extensionName) == 0;
-                    std::fprintf(log, "%s: %s\n", required, supported ? "yes" : "no");
+                const auto supports = [&](const char* name) {
+                    return std::any_of(list.begin(), list.end(),
+                                       [&](const auto& ext) { return std::strcmp(name, ext.extensionName) == 0; });
+                };
+                for (const char* name : {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+                                         "VK_EXT_external_memory_host", "VK_OHOS_external_memory",
+                                         "VK_EXT_calibrated_timestamps"}) {
+                    std::fprintf(log, "%s: %s\n", name, supports(name) ? "yes" : "no");
+                }
+                std::fprintf(log, "Vulkan timestamp period: %g ns\n", static_cast<double>(props.limits.timestampPeriod));
+                if (get_features) {
+                    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT ordered{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+                    VkPhysicalDeviceShaderTileImageFeaturesEXT tile{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT};
+                    if (supports(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME) ||
+                        supports(VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME)) {
+                        features.pNext = &ordered;
+                    }
+                    if (supports(VK_EXT_SHADER_TILE_IMAGE_EXTENSION_NAME)) {
+                        tile.pNext = features.pNext;
+                        features.pNext = &tile;
+                    }
+                    get_features(device, &features);
+                    std::fprintf(log, "Vulkan blending: dualSrcBlend %u, rasterizationOrderColorAttachmentAccess %u, shaderTileImageColorReadAccess %u\n",
+                                 features.features.dualSrcBlend, ordered.rasterizationOrderColorAttachmentAccess, tile.shaderTileImageColorReadAccess);
                 }
             }
         }

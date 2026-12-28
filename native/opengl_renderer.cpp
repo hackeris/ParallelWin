@@ -28,6 +28,7 @@ struct OpenGL {
     GL_ENTRY(GetStringi);
     GL_ENTRY(GetError);
     GL_ENTRY(GetIntegerv);
+    GL_ENTRY(GetInteger64v);
     GL_ENTRY(GetFloatv);
     GL_ENTRY(Viewport);
     GL_ENTRY(ClearColor);
@@ -66,6 +67,17 @@ struct OpenGL {
     GL_ENTRY(GetSamplerParameterfv);
     GL_ENTRY(GetSamplerParameterIiv);
     GL_ENTRY(GetSamplerParameterIuiv);
+    GL_ENTRY(GenQueries);
+    GL_ENTRY(DeleteQueries);
+    GL_ENTRY(IsQuery);
+    GL_ENTRY(BeginQuery);
+    GL_ENTRY(EndQuery);
+    GL_ENTRY(QueryCounter);
+    GL_ENTRY(GetQueryiv);
+    GL_ENTRY(GetQueryObjectiv);
+    GL_ENTRY(GetQueryObjectuiv);
+    GL_ENTRY(GetQueryObjecti64v);
+    GL_ENTRY(GetQueryObjectui64v);
     GL_ENTRY(TexImage2D);
     GL_ENTRY(TexSubImage2D);
     GL_ENTRY(TexImage2DMultisample);
@@ -192,7 +204,19 @@ struct OpenGL {
             !SamplerParameterIiv || !SamplerParameterIuiv || !GetSamplerParameteriv || !GetSamplerParameterfv ||
             !GetSamplerParameterIiv || !GetSamplerParameterIuiv) return false;
         if (major > 3 || (major == 3 && minor >= 3)) return true;
-        constexpr char extension[] = "GL_ARB_sampler_objects";
+        return has_extension(major, "GL_ARB_sampler_objects");
+    }
+
+    bool has_timer_queries(int major, int minor) const
+    {
+        return GenQueries && DeleteQueries && IsQuery && BeginQuery && EndQuery && QueryCounter &&
+            GetQueryiv && GetQueryObjectiv && GetQueryObjectuiv && GetQueryObjecti64v &&
+            GetQueryObjectui64v && GetInteger64v &&
+            (major > 3 || (major == 3 && minor >= 3) || has_extension(major, "GL_ARB_timer_query"));
+    }
+
+    bool has_extension(int major, const char* extension) const
+    {
         if (major < 3) {
             const auto* names = reinterpret_cast<const char*>(GetString(GL_EXTENSIONS));
             return names && std::strstr(names, extension);
@@ -220,6 +244,7 @@ struct Context {
     uint32_t share_group = 0;
     bool core = false;
     bool sampler_objects = false;
+    bool timer_queries = false;
     bool restart_supported = false, fixed_restart_supported = false;
     std::array<ArrayState, static_cast<size_t>(ClientArray::Count)> arrays{};
     GLuint client_buffer = 0;
@@ -287,10 +312,12 @@ public:
         }
         if (request.op == Op::Bind) {
             if (!bind(context, a[0], a[1])) return {};
-            return {1, context.sampler_objects ? kSamplerObjects : 0, 0};
+            return {1, (context.sampler_objects ? kSamplerObjects : 0) |
+                       (context.timer_queries ? kTimerQueries : 0), 0};
         }
         if (request.op == Op::ShareLists) return {share_lists(context, a[0]), 0, 0};
         if (request.op >= Op::GenSamplers && request.op <= Op::GetSamplerParameter && !context.sampler_objects) return {};
+        if (request.op >= Op::GenQueries && request.op <= Op::GetInteger64v && !context.timer_queries) return {};
         if (!select(context)) return {};
 
         auto* text = static_cast<char*>(transfer_);
@@ -309,7 +336,8 @@ public:
             return {1, 0, static_cast<uint32_t>(length)};
         }
         case Op::GetError: return {1, gl_.GetError(), 0};
-        case Op::GetIntegerv: return get_integers(request, a[0]);
+        case Op::GetIntegerv: return get_integers(request, gl_.GetIntegerv);
+        case Op::GetInteger64v: return get_integers(request, gl_.GetInteger64v);
         case Op::GetFloatv: return get_floats(request, a[0]);
         case Op::Viewport: gl_.Viewport(a[0], a[1], a[2], a[3]); break;
         case Op::ClearColor:
@@ -355,6 +383,21 @@ public:
         case Op::BindSampler: gl_.BindSampler(a[0], a[1]); break;
         case Op::SetSamplerParameter: return set_sampler_parameter(request);
         case Op::GetSamplerParameter: return get_sampler_parameter(request);
+        case Op::GenQueries: return generate_names(request, gl_.GenQueries);
+        case Op::DeleteQueries: return delete_names(request, gl_.DeleteQueries);
+        case Op::IsQuery: return {1, gl_.IsQuery(a[0]), 0};
+        case Op::BeginQuery: gl_.BeginQuery(a[0], a[1]); break;
+        case Op::EndQuery: gl_.EndQuery(a[0]); break;
+        case Op::QueryCounter: gl_.QueryCounter(a[0], a[1]); break;
+        case Op::GetQuery: return get_query(request, gl_.GetQueryiv);
+        case Op::GetQueryObject:
+            switch (static_cast<QueryValue>(a[2])) {
+            case QueryValue::Int: return get_query(request, gl_.GetQueryObjectiv);
+            case QueryValue::UnsignedInt: return get_query(request, gl_.GetQueryObjectuiv);
+            case QueryValue::Int64: return get_query(request, gl_.GetQueryObjecti64v);
+            case QueryValue::UnsignedInt64: return get_query(request, gl_.GetQueryObjectui64v);
+            }
+            return {};
         case Op::PixelStorei:
             if (a[0] != GL_UNPACK_ALIGNMENT && a[0] != GL_UNPACK_ROW_LENGTH) return {};
             gl_.PixelStorei(a[0], a[1]);
@@ -788,6 +831,7 @@ private:
         case GL_LINE_WIDTH:
         case GL_POINT_SIZE:
         case GL_SAMPLER_BINDING:
+        case GL_TIMESTAMP:
         case GL_DEPTH_CLEAR_VALUE: break;
         default: return {};
         }
@@ -870,11 +914,21 @@ private:
         return {1, 0, bytes};
     }
 
-    Reply get_integers(const Request& request, GLenum name)
+    template<typename T>
+    Reply get_query(const Request& request, void (*query)(GLuint, GLenum, T*))
+    {
+        if (request.input_size != sizeof(T) || request.output_capacity < sizeof(T)) return {};
+        query(request.args[0], request.args[1], static_cast<T*>(transfer_));
+        return {1, 0, sizeof(T)};
+    }
+
+    template<typename T>
+    Reply get_integers(const Request& request, void (*query)(GLenum, T*))
     {
         // GL query destinations have different lengths. Only forward queries
         // whose result size is known to the bridge.
-        auto* values = static_cast<GLint*>(transfer_);
+        auto* values = static_cast<T*>(transfer_);
+        const GLenum name = request.args[0];
         uint32_t count = 1;
         switch (name) {
         case GL_VIEWPORT:
@@ -885,6 +939,8 @@ private:
         case GL_MINOR_VERSION:
         case GL_CONTEXT_FLAGS:
         case GL_CONTEXT_PROFILE_MASK:
+        case GL_TIMESTAMP:
+        case GL_MAX_SERVER_WAIT_TIMEOUT:
         case GL_ACTIVE_TEXTURE:
         case GL_SHADE_MODEL:
         case GL_CURRENT_PROGRAM:
@@ -937,15 +993,11 @@ private:
             if (name < GL_DRAW_BUFFER0 || name > GL_DRAW_BUFFER15) return {};
             break;
         }
-        const uint32_t bytes = count * sizeof(GLint);
+        const uint32_t bytes = count * sizeof(T);
         if (bytes > request.output_capacity) return {};
         std::memset(values, 0, bytes);
-        if (name == GL_MAX_TEXTURE_SIZE || name == GL_MAX_RENDERBUFFER_SIZE) {
-            gl_.GetIntegerv(name, values);
-            if (*values > kMaxSide) *values = kMaxSide;
-        } else if (name != GL_NUM_EXTENSIONS) {
-            gl_.GetIntegerv(name, values);
-        }
+        if (name != GL_NUM_EXTENSIONS) query(name, values);
+        if ((name == GL_MAX_TEXTURE_SIZE || name == GL_MAX_RENDERBUFFER_SIZE) && *values > kMaxSide) *values = kMaxSide;
         return {1, 0, bytes};
     }
 
@@ -1064,6 +1116,7 @@ private:
             const auto* version = reinterpret_cast<const char*>(gl_.GetString(GL_VERSION));
             if (version) std::sscanf(version, "%d.%d", &major, &minor);
             context.sampler_objects = gl_.has_sampler_objects(major, minor);
+            context.timer_queries = gl_.has_timer_queries(major, minor);
             if (!context.core) {
                 context.restart_supported = major > 3 || (major == 3 && minor >= 1);
                 const auto* extensions = reinterpret_cast<const char*>(gl_.GetString(GL_EXTENSIONS));

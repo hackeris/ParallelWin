@@ -31,7 +31,7 @@ struct Surface {
         egl.terminate(display);
     }
 
-    const char* open(bool surfaceless)
+    const char* open(bool surfaceless, FILE* log)
     {
         display = surfaceless ? egl.get_platform_display(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr)
                               : egl.get_display(EGL_DEFAULT_DISPLAY);
@@ -50,7 +50,8 @@ struct Surface {
                 shader_version = minor == 3 ? 330 : 150;
                 break;
             }
-            if (minor == 3) egl.get_error();
+            if (minor == 3)
+                std::fprintf(log, "OpenGL 3.3 Core: eglCreateContext failed (EGL 0x%x)\n", egl.get_error());
         }
         if (context == EGL_NO_CONTEXT && surfaceless) {
             egl.get_error();
@@ -183,7 +184,7 @@ void probe_egl(FILE* log, const Egl& egl, bool zink)
         std::fprintf(log, "OH_Graphics_QueryGL: %s\n", query ? (query() ? "yes" : "no") : "unavailable");
     }
     Surface gl{egl};
-    if (const auto* error = gl.open(zink)) {
+    if (const auto* error = gl.open(zink, log)) {
         std::fprintf(log, "%s: %s failed (EGL 0x%x)\n", label, error, egl.get_error());
         return;
     }

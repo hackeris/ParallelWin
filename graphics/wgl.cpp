@@ -24,6 +24,7 @@ constexpr const char* kCompatibilityExtensions[] = {
     "GL_ARB_vertex_shader", "GL_ARB_fragment_shader",
 };
 constexpr char kSamplerExtension[] = "GL_ARB_sampler_objects";
+constexpr char kTimerExtension[] = "GL_ARB_timer_query";
 
 struct KmtEscape {
     UINT adapter, device, type, flags;
@@ -49,7 +50,7 @@ struct Context {
     DWORD owner = 0;
     uint32_t width = 0, height = 0;
     bool core = false;
-    bool sampler_objects = false;
+    uint32_t features = 0;
     GLuint vertex_array = 0;
     std::array<ClientPointer, static_cast<size_t>(ClientArray::Count)> client_arrays{};
     std::vector<char> draw_data;
@@ -220,7 +221,7 @@ bool bind(Context& context, uint32_t id, const RECT& bounds)
     if (!send(packet)) return false;
     context.width = bounds.right;
     context.height = bounds.bottom;
-    context.sampler_objects = packet.reply.value & kSamplerObjects;
+    context.features = packet.reply.value;
     return true;
 }
 
@@ -570,14 +571,18 @@ GLhandleARB APIENTRY get_shader_object_handle(GLenum name)
 size_t extension_count()
 {
     if (!current.state) return 0;
-    return (current.state->core ? 0 : std::size(kCompatibilityExtensions)) + current.state->sampler_objects;
+    return (current.state->core ? 0 : std::size(kCompatibilityExtensions)) +
+        std::popcount(current.state->features & (kSamplerObjects | kTimerQueries));
 }
 
 const GLubyte* APIENTRY get_string_i(GLenum name, GLuint index)
 {
     if (name == GL_EXTENSIONS && index < extension_count()) {
         const auto base = current.state->core ? 0 : std::size(kCompatibilityExtensions);
-        return reinterpret_cast<const GLubyte*>(index < base ? kCompatibilityExtensions[index] : kSamplerExtension);
+        if (index < base) return reinterpret_cast<const GLubyte*>(kCompatibilityExtensions[index]);
+        if (index == base && (current.state->features & kSamplerObjects))
+            return reinterpret_cast<const GLubyte*>(kSamplerExtension);
+        return reinterpret_cast<const GLubyte*>(kTimerExtension);
     }
     bridge_error = name == GL_EXTENSIONS ? GL_INVALID_VALUE : GL_INVALID_ENUM;
     return nullptr;
@@ -587,6 +592,35 @@ void APIENTRY gen_samplers(GLsizei count, GLuint* names) { create_names(Op::GenS
 void APIENTRY delete_samplers(GLsizei count, const GLuint* names) { delete_names(Op::DeleteSamplers, count, names); }
 GLboolean APIENTRY is_sampler(GLuint sampler) { return gl_call(Op::IsSampler, {sampler}) != 0; }
 void APIENTRY bind_sampler(GLuint unit, GLuint sampler) { gl_call(Op::BindSampler, {unit, sampler}); }
+
+void APIENTRY gen_queries(GLsizei count, GLuint* names) { create_names(Op::GenQueries, count, names); }
+void APIENTRY delete_queries(GLsizei count, const GLuint* names) { delete_names(Op::DeleteQueries, count, names); }
+GLboolean APIENTRY is_query(GLuint id) { return gl_call(Op::IsQuery, {id}) != 0; }
+void APIENTRY begin_query(GLenum target, GLuint id) { gl_call(Op::BeginQuery, {target, id}); }
+void APIENTRY end_query(GLenum target) { gl_call(Op::EndQuery, {target}); }
+void APIENTRY query_counter(GLuint id, GLenum target) { gl_call(Op::QueryCounter, {id, target}); }
+
+void APIENTRY get_query(GLenum target, GLenum name, GLint* value)
+{
+    gl_call(Op::GetQuery, {target, name}, value, sizeof(*value), value, sizeof(*value));
+}
+
+template<QueryValue kind, typename T>
+void APIENTRY get_query_object(GLuint id, GLenum name, T* value)
+{
+    gl_call(Op::GetQueryObject, {id, name, static_cast<uint32_t>(kind)}, value, sizeof(*value), value, sizeof(*value));
+}
+
+void APIENTRY get_integer64(GLenum name, GLint64* values)
+{
+    if (name == GL_NUM_EXTENSIONS && current.state) {
+        *values = static_cast<GLint64>(extension_count());
+        return;
+    }
+    GLint64 result[4]{};
+    const auto bytes = gl_call(Op::GetInteger64v, {name}, nullptr, 0, result, sizeof(result));
+    if (bytes && bytes <= sizeof(result)) std::memcpy(values, result, bytes);
+}
 
 template<SamplerValue kind, class T>
 void APIENTRY set_sampler_parameter(GLuint sampler, GLenum name, const T* values)
@@ -1066,7 +1100,7 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
     for (const auto& fn : functions) {
         if (std::strcmp(name, fn.name) == 0) return fn.proc;
     }
-    if (current.state->sampler_objects) {
+    if (current.state->features & kSamplerObjects) {
         const GlFunction sampler_functions[] = {
             GL_FUNCTION("glGenSamplers", gen_samplers),
             GL_FUNCTION("glDeleteSamplers", delete_samplers),
@@ -1087,6 +1121,25 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
             if (std::strcmp(name, fn.name) == 0) return fn.proc;
         }
     }
+    if (current.state->features & kTimerQueries) {
+        const GlFunction query_functions[] = {
+            GL_FUNCTION("glGenQueries", gen_queries),
+            GL_FUNCTION("glDeleteQueries", delete_queries),
+            GL_FUNCTION("glIsQuery", is_query),
+            GL_FUNCTION("glBeginQuery", begin_query),
+            GL_FUNCTION("glEndQuery", end_query),
+            GL_FUNCTION("glQueryCounter", query_counter),
+            GL_FUNCTION("glGetQueryiv", get_query),
+            GL_FUNCTION("glGetQueryObjectiv", (get_query_object<QueryValue::Int, GLint>)),
+            GL_FUNCTION("glGetQueryObjectuiv", (get_query_object<QueryValue::UnsignedInt, GLuint>)),
+            GL_FUNCTION("glGetQueryObjecti64v", (get_query_object<QueryValue::Int64, GLint64>)),
+            GL_FUNCTION("glGetQueryObjectui64v", (get_query_object<QueryValue::UnsignedInt64, GLuint64>)),
+            GL_FUNCTION("glGetInteger64v", get_integer64),
+        };
+        for (const auto& fn : query_functions) {
+            if (std::strcmp(name, fn.name) == 0) return fn.proc;
+        }
+    }
 #undef GL_FUNCTION
     return nullptr;
 }
@@ -1102,8 +1155,11 @@ EXPORT const GLubyte* APIENTRY glGetString(GLenum name)
             }
             return text;
         }();
-        static const auto with_samplers = names + ' ' + kSamplerExtension;
-        return reinterpret_cast<const GLubyte*>((current.state->sampler_objects ? with_samplers : names).c_str());
+        static const std::array extended{
+            names, names + ' ' + kSamplerExtension, names + ' ' + kTimerExtension,
+            names + ' ' + kSamplerExtension + ' ' + kTimerExtension,
+        };
+        return reinterpret_cast<const GLubyte*>(extended[current.state->features & (kSamplerObjects | kTimerQueries)].c_str());
     }
     unsigned index;
     switch (name) {

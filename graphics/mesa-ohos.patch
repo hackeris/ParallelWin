@@ -198,3 +198,57 @@
 +      rework_io_vars(nir, nir_var_shader_out, zs, arm_proprietary);
        nir_sort_variables_by_location(nir, nir_var_shader_in);
        nir_sort_variables_by_location(nir, nir_var_shader_out);
+--- a/src/gallium/drivers/zink/zink_query.c
++++ b/src/gallium/drivers/zink/zink_query.c
+@@ -1494,31 +1494,31 @@
+ zink_get_timestamp(struct pipe_screen *pscreen)
+ {
+    struct zink_screen *screen = zink_screen(pscreen);
+-   uint64_t timestamp, deviation;
+    if (screen->info.have_EXT_calibrated_timestamps) {
+       VkCalibratedTimestampInfoEXT cti = {0};
+       cti.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+       cti.timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
++      uint64_t timestamp, deviation;
+       VkResult result = VKSCR(GetCalibratedTimestampsEXT)(screen->dev, 1, &cti, &timestamp, &deviation);
+-      if (result != VK_SUCCESS) {
+-         mesa_loge("ZINK: vkGetCalibratedTimestampsEXT failed (%s)", vk_Result_to_str(result));
+-      }
+-   } else {
+-      zink_screen_lock_context(screen);
+-      struct pipe_context *pctx = &screen->copy_context->base;
+-      struct pipe_query *pquery = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+-      if (!pquery)
+-         return 0;
+-      union pipe_query_result result = {0};
+-      pctx->begin_query(pctx, pquery);
+-      pctx->end_query(pctx, pquery);
+-      pctx->get_query_result(pctx, pquery, true, &result);
+-      pctx->destroy_query(pctx, pquery);
+-      zink_screen_unlock_context(screen);
+-      timestamp = result.u64;
+-   }
+-   timestamp_to_nanoseconds(screen, &timestamp);
+-   return timestamp;
++      if (result == VK_SUCCESS) {
++         timestamp_to_nanoseconds(screen, &timestamp);
++         return timestamp;
++      }
++      mesa_loge("ZINK: vkGetCalibratedTimestampsEXT failed (%s)", vk_Result_to_str(result));
++   }
++
++   zink_screen_lock_context(screen);
++   struct pipe_context *pctx = &screen->copy_context->base;
++   struct pipe_query *query = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
++   union pipe_query_result result = {0};
++   if (query) {
++      if (pctx->begin_query(pctx, query) && pctx->end_query(pctx, query))
++         pctx->get_query_result(pctx, query, true, &result);
++      pctx->destroy_query(pctx, query);
++   }
++   zink_screen_unlock_context(screen);
++   /* Gallium query results are already in nanoseconds. */
++   return result.u64;
+ }
+ 
+ void
