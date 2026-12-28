@@ -1,7 +1,8 @@
 diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+index 7f50e0d..5f0d666 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -818,6 +818,7 @@
+@@ -839,6 +839,7 @@ struct Image {
      u32 width(u32 mip) const { return std::max(1u, is.width >> mip); }
      u32 height(u32 mip) const { return std::max(1u, is.height >> mip); }
      u32 depth(u32 mip) const { return std::max(1u, is.depth >> mip); }
@@ -9,7 +10,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  };
  struct Buffer {
      Place at;
-@@ -2292,7 +2293,7 @@
+@@ -2427,7 +2428,7 @@ void upload_decoded(const TransferCmd& k, const Image& im) {
      vkCmdCopyBufferToImage(g_cmd, buffer, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
  }
  
@@ -18,7 +19,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      auto im = std::make_shared<Image>();
      im->is = c;
      im->format = format_of(c.format);
-@@ -2300,7 +2301,7 @@
+@@ -2435,7 +2436,7 @@ void create_image(const ImageCmd& c) {
      if (!im->vk()) im->deep = im->format.depth != VK_FORMAT_UNDEFINED;
      if (!im->vk()) {
          log("[gpu] an image of format %u", c.format);
@@ -27,8 +28,8 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      }
      VkImageCreateInfo i{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
      i.flags = image_flags(im->format, im->deep);
-@@ -2315,7 +2316,7 @@
-     i.usage = image_usage(c.bind, im->deep);
+@@ -2460,7 +2461,7 @@ void create_image(const ImageCmd& c) {
+     }
      if (VkResult r = vkCreateImage(g_dev, &i, nullptr, &im->image)) {
          log("[gpu] an image of format %u, %ux%u, bind %x cannot be made (%d)", c.format, c.width, c.height, c.bind, r);
 -        return;
@@ -36,10 +37,10 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      }
      VkMemoryRequirements r;
      vkGetImageMemoryRequirements(g_dev, im->image, &r);
-@@ -2325,7 +2326,21 @@
-     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                            VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->image, {im->aspects(), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
-     vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+@@ -2483,7 +2484,21 @@ void create_image(const ImageCmd& c) {
+         barrier();
+         g_dirty = true;
+     }
 -    g_images[c.id] = im;
 +    return im;
 +}
@@ -59,7 +60,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  }
  
  VkImage temporary_color_image(u32 format, u32 width, u32 height, u32 samples) {
-@@ -2337,14 +2352,8 @@
+@@ -2495,14 +2510,8 @@ VkImage temporary_color_image(u32 format, u32 width, u32 height, u32 samples) {
      c.mips = c.layers = 1;
      c.samples = samples;
      c.bind = 0x20;
@@ -76,7 +77,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  }
  
  void resolve_image(const CopyImageCmd& k) {
-@@ -2379,19 +2388,66 @@
+@@ -2537,13 +2546,8 @@ void resolve_image(const CopyImageCmd& k) {
      g_dirty = true;
  }
  
@@ -92,13 +93,10 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          VkImageBlit b{};
          b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, first, layers};
          b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, first, layers};
-         b.srcOffsets[1] = {int(im.width(m - 1)), int(im.height(m - 1)), int(im.depth(m - 1))};
-         b.dstOffsets[1] = {int(im.width(m)), int(im.height(m)), int(im.depth(m))};
-         vkCmdBlitImage(g_cmd, im.image, VK_IMAGE_LAYOUT_GENERAL, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_LINEAR);
-+        barrier();
-+    }
-+}
-+
+@@ -2554,6 +2558,58 @@ void generate_mips(const View& v) {
+     }
+ }
+ 
 +void copy_mip(const Image& src, u32 src_mip, u32 src_layer, const Image& dst, u32 dst_mip, u32 dst_layer) {
 +    const VkImageCopy copy{{VK_IMAGE_ASPECT_COLOR_BIT, src_mip, src_layer, 1}, {},
 +                           {VK_IMAGE_ASPECT_COLOR_BIT, dst_mip, dst_layer, 1}, {}, src.extent(src_mip)};
@@ -147,6 +145,23 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 +        blit_mips(*typed, 0, mips, 0, 1);
 +        for (u32 mip = 1; mip < mips; ++mip)
 +            copy_mip(*typed, mip, 0, im, base + mip, layer);
-         barrier();
++        barrier();
++    }
++}
++
+ static std::shared_ptr<Image> g_resolve_image;
+ 
+ static Image* resolve_target(const Image& im) {
+@@ -2567,10 +2623,8 @@ static Image* resolve_target(const Image& im) {
+             });
+         }
+         ImageCmd r = im.is;
+-        r.samples = 1, r.mips = r.layers = 1, r.bind = 0x28, r.id = 0;
+-        create_image(r);
+-        g_resolve_image = g_images[0];
+-        g_images[0] = nullptr;
++        r.samples = 1, r.mips = r.layers = 1, r.bind = 0x28;
++        g_resolve_image = allocate_image(r);
      }
+     return g_resolve_image.get();
  }

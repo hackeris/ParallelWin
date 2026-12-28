@@ -1,6 +1,8 @@
+diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+index e25d1da..2053144 100644
 --- a/driver/common/opengl_bridge.hpp
 +++ b/driver/common/opengl_bridge.hpp
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,7 @@ constexpr uint32_t kSamplerObjects = 0x1;  // Bind reply feature bits.
  constexpr uint32_t kTimerQueries = 0x2;
  constexpr uint32_t kAdvancedBlend = 0x4;
  constexpr uint32_t kDualBlend = 0x8;
@@ -8,7 +10,7 @@
  
  enum class Op : uint32_t {
      Create,  // major, minor, core profile, context flags
-@@ -52,10 +53,13 @@
+@@ -52,10 +53,13 @@ enum class Op : uint32_t {
      GenQueries, DeleteQueries, IsQuery, BeginQuery, EndQuery, QueryCounter, GetQuery, GetQueryObject, GetInteger64v,
      BlendEquation, BlendBarrier,
      BlendColor, BindFragDataLocation, BindFragDataLocationIndexed, GetFragDataLocation, GetFragDataIndex, ColorMask,
@@ -22,7 +24,7 @@
  enum class SamplerValue : uint32_t { Int, Float, SignedInteger, UnsignedInteger };
  
  constexpr uint32_t sampler_parameter_bytes(uint32_t name)
-@@ -63,6 +67,11 @@
+@@ -63,6 +67,11 @@ constexpr uint32_t sampler_parameter_bytes(uint32_t name)
      return (name == 0x1004 ? 4 : 1) * sizeof(uint32_t);  // GL_TEXTURE_BORDER_COLOR has four components.
  }
  

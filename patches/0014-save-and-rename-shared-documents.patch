@@ -1,21 +1,8 @@
-diff --git a/kernel/src/fs.hpp b/kernel/src/fs.hpp
---- a/kernel/src/fs.hpp
-+++ b/kernel/src/fs.hpp
-@@ -43,7 +43,9 @@
- };
- 
- // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
--NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out);
-+// If the final component matched a different spelling, optionally return the
-+// path using the requested spelling and the already resolved parent.
-+NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, std::string* requested_leaf = nullptr);
- // "C:\\Windows\\System32\\x.dll" form of a host path, empty if outside any drive.
- std::u16string host_to_dos(const std::string& host);
- // \??\C:\... form of a DOS path.
 diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
+index 8640d9a..5049b03 100644
 --- a/kernel/src/fs.cpp
 +++ b/kernel/src/fs.cpp
-@@ -222,8 +222,9 @@
+@@ -222,8 +222,9 @@ static bool device_name(const std::u16string& name, std::u16string& dev) {
      return false;
  }
  
@@ -26,7 +13,7 @@ diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
      std::u16string p = nt_in;
      for (auto& c : p)
          if (c == u'/') c = u'\\';
-@@ -307,6 +308,7 @@
+@@ -310,6 +311,7 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
          std::string dir = cur.empty() ? "/" : cur;
          bool last = k + 1 == comps.size();
          if (find_entry(dir == "/" ? "" : cur, name, real)) {
@@ -34,7 +21,23 @@ diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
              cur = cur + "/" + real;
  #ifdef __OHOS__
              if (volume->removable) {
+diff --git a/kernel/src/fs.hpp b/kernel/src/fs.hpp
+index c06aa13..bb708a3 100644
+--- a/kernel/src/fs.hpp
++++ b/kernel/src/fs.hpp
+@@ -44,7 +44,9 @@ struct ResolvedPath {
+ };
+ 
+ // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
+-NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out);
++// If the final component matched a different spelling, optionally return the
++// path using the requested spelling and the already resolved parent.
++NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, std::string* requested_leaf = nullptr);
+ // "C:\\Windows\\System32\\x.dll" form of a host path, empty if outside any drive.
+ std::u16string host_to_dos(const std::string& host);
+ // \??\C:\... form of a DOS path.
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+index ff2f70a..e09662a 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
 @@ -13,6 +13,7 @@
@@ -45,7 +48,7 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
  #include <limits>
  
  #include "../debug.hpp"
-@@ -50,12 +51,14 @@
+@@ -52,13 +53,15 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& f, u32 code, u64 in, u
  
  // An open descriptor survives a rename. The remembered path can already
  // name a different file, especially on a drive that the host also edits.
@@ -58,12 +61,13 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
 +           lstat(path.c_str(), &named) == 0 &&
             opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
  }
-+
-+static bool path_names_open_file(const File& file) { return path_names_open_file(file, file.host_path); }
  
++static bool path_names_open_file(const File& file) { return path_names_open_file(file, file.host_path); }
++
  File::~File() {
      if (sock) afd_closed(*this);
-@@ -105,10 +108,12 @@
+     if (directory && state && !whole) notify_cancel(*this, 0, nullptr, true);
+@@ -110,10 +113,12 @@ static std::string base_name(const std::string& p) {
  constexpr char kAttributes[] = "user.nt.attributes";
  constexpr u32 kKeptAttributes = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x2000;  // read-only, hidden, system, archive, temporary, not indexed
  
@@ -78,12 +82,10 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
      else {
          a = type ? type : FILE_ATTRIBUTE_ARCHIVE;
          std::string name = base_name(path);
-@@ -125,6 +130,21 @@
- static bool set_attributes(const std::string& path, u32 a) {
-     a &= kKeptAttributes;
+@@ -132,6 +137,21 @@ static bool set_attributes(const std::string& path, u32 a) {
      return setxattr(path.c_str(), kAttributes, &a, sizeof a, 0) == 0;
-+}
-+
+ }
+ 
 +static bool set_attributes(const File& file, u32 a) {
 +    a &= kKeptAttributes;
 +    if (fsetxattr(file.fd, kAttributes, &a, sizeof(a), 0) == 0) return true;
@@ -97,10 +99,12 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
 +    PN_TRACE("    file attributes %#x could not be set: %s", a, std::strerror(error));
 +    errno = error;
 +    return false;
- }
- 
++}
++
  struct BasicInfo {
-@@ -571,6 +591,24 @@
+     u64 CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
+     u32 FileAttributes, pad;
+@@ -589,6 +609,24 @@ static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written)
              written = 0x60 + w;
              return s;
          }
@@ -125,12 +129,10 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
          case 34: {  // FileNetworkOpenInformation
              if (!need(0x38)) return st::INFO_LENGTH_MISMATCH;
              std::memset(gp<void>(buf), 0, 0x38);
-@@ -646,6 +684,61 @@
-     s = fill_file_info(f.get(), c.arg32(4), c.arg(2), c.arg32(3), written);
-     if (nt_success(s) || s == st::BUFFER_OVERFLOW) put_iosb(c.arg(1), s, written);
+@@ -674,6 +712,61 @@ NTSYS(NtQueryInformationFile) {
      return s;
-+}
-+
+ }
+ 
 +// Some shared file systems resolve either spelling in lstat(). Check the
 +// directory entries to distinguish that alias from two actual hard links.
 +enum class CaseAlias { None, AlreadySpelled, ChangeSpelling };
@@ -184,10 +186,12 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
 +        return error;
 +    }
 +    return st::OBJECT_NAME_COLLISION;
- }
- 
++}
++
  // A second name for a file. Android does not let apps have hard links, so there it becomes a copy.
-@@ -700,11 +793,7 @@
+ static NTSTATUS another_name(const std::string& from, const std::string& to) {
+     struct stat sb;
+@@ -726,11 +819,7 @@ NTSYS(NtSetInformationFile) {
              };
              set(t[0], b.LastAccessTime);
              set(t[1], b.LastWriteTime);
@@ -200,7 +204,7 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
              if (t[0].tv_nsec != UTIME_OMIT || t[1].tv_nsec != UTIME_OMIT) futimens(f->fd, t);
              break;
          }
-@@ -785,17 +874,37 @@
+@@ -812,20 +901,40 @@ NTSYS(NtSetInformationFile) {
                  name = dir.nt_path + u"\\" + name;
              }
              ResolvedPath rp;
@@ -227,10 +231,14 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
              if (link) {
                  s = rp.exists && rp.host == f->host_path ? st::SUCCESS : another_name(f->host_path, rp.host);
                  if (!nt_success(s)) return s;
+                 journal(rp.host, kCreated);
                  break;
              }
+-            journal(f->host_path, kOldName);
 -            if (rename(f->host_path.c_str(), rp.host.c_str()) != 0) return errno_status(errno);
+-            journal(rp.host, kNewName);
 +            if (case_only) rp.host = std::move(requested_leaf);
++            if ((alias == CaseAlias::None || alias == CaseAlias::ChangeSpelling)) journal(f->host_path, kOldName);
 +            if (alias == CaseAlias::ChangeSpelling) {
 +                s = change_case_alias(*f, rp.host);
 +                if (!nt_success(s)) return s;
@@ -239,6 +247,7 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
 +                                                          : rename_without_replace(f->host_path, rp.host);
 +                if (renamed != 0) return errno_status(errno);
 +            }
++            if ((alias == CaseAlias::None || alias == CaseAlias::ChangeSpelling)) journal(rp.host, kNewName);
              f->host_path = rp.host;
              f->nt_path = name;
              break;

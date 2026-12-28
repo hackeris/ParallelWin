@@ -1,26 +1,28 @@
+diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+index 0092934..2a537bc 100644
 --- a/driver/common/opengl_bridge.hpp
 +++ b/driver/common/opengl_bridge.hpp
 @@ -1,6 +1,7 @@
  #pragma once
-
+ 
  #include <stdint.h>
 +#include <string.h>
-
+ 
  namespace pntgl {
-
-@@ -38,6 +39,8 @@
+ 
+@@ -38,6 +39,8 @@ enum class Op : uint32_t {
      GetFloatv, LineWidth, PointSize, RasterPos2i, Rectf, TexCoord2f, TexEnvf, DrawPixels,
      EnableClientArray, SetClientArray, DrawClientArrays, FramebufferTexture1D, FramebufferTexture3D,
      IsShader,
 +    ClientElementState, ReadElementIndices, DrawClientElements,
 +    PushAttrib, PopAttrib, TexEnvi, GetTexEnviv,
  };
-
+ 
  // Only fixed-size values cross the host socket. Variable-length data goes
-@@ -85,6 +88,39 @@
+@@ -85,6 +88,39 @@ inline uint32_t client_element_bytes(ClientArray array, uint32_t components, uin
      }
  }
-
+ 
 +inline uint32_t client_index_bytes(uint32_t type)
 +{
 +    switch (type) {

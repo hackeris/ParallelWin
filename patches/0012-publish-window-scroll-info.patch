@@ -1,7 +1,8 @@
 diff --git a/kernel/src/win32k/internal.hpp b/kernel/src/win32k/internal.hpp
+index 95bf695..2deebac 100644
 --- a/kernel/src/win32k/internal.hpp
 +++ b/kernel/src/win32k/internal.hpp
-@@ -42,6 +42,8 @@
+@@ -45,6 +45,8 @@ constexpr u64 dpiMetrics = 30;
  constexpr u64 argbSystem = 0x11d8;    // COLORREF[31]: GetSysColor
  constexpr u64 ahbrSystem = 0x1258;    // HBRUSH[31]: GetSysColorBrush
  constexpr u64 hbrGray = 0x1350;       // the brush WM_CTLCOLORSCROLLBAR gets by default
@@ -10,7 +11,7 @@ diff --git a/kernel/src/win32k/internal.hpp b/kernel/src/win32k/internal.hpp
  constexpr u64 dwKeyCache = 0x1b48;    // u32: a thread's copies of the keys count while theirs is the same
  constexpr u64 dwAsyncKeyCache = 0x1b4c;  // u32: the same for GetAsyncKeyState
  constexpr u64 cCaptures = 0x1b50;     // u32: GetCapture asks only if there are any
-@@ -119,6 +121,7 @@
+@@ -123,6 +125,7 @@ constexpr u64 rcClient = 0x68;
  constexpr u64 lpfnWndProc = 0x78;
  constexpr u64 pcls = 0x80;
  constexpr u64 hrgnUpdate = 0x88;
@@ -19,13 +20,13 @@ diff --git a/kernel/src/win32k/internal.hpp b/kernel/src/win32k/internal.hpp
  constexpr u64 cbwndExtra = 0xc8;
  constexpr u64 dwUserData = 0xd8;
 diff --git a/kernel/src/win32k/scroll.cpp b/kernel/src/win32k/scroll.cpp
+index 8b5448a..7d35f9b 100644
 --- a/kernel/src/win32k/scroll.cpp
 +++ b/kernel/src/win32k/scroll.cpp
-@@ -11,6 +11,25 @@
-     smap<u64, ScrollState> by_key;  // hwnd << 2 | bar
+@@ -12,6 +12,25 @@ struct Bars {
  };
  Bars& bars() { return shared_state<Bars>(SLOT_SCROLL); }
-+
+ 
 +struct WindowScrollInfo {
 +    struct Range { i32 min, max, page, pos; };
 +    u32 flags;
@@ -44,10 +45,11 @@ diff --git a/kernel/src/win32k/scroll.cpp b/kernel/src/win32k/scroll.cpp
 +    range = {state.min, state.max, state.page, state.pos};
 +    if (!address) __atomic_store_n(&address, reinterpret_cast<u64>(info), __ATOMIC_RELEASE);
 +}
- 
++
  constexpr i32 kArrow = 17;  // at 96 DPI
  enum Part { NONE = 0, LINE_UP = 0x3C, PAGE_UP = 0x3E, THUMB = 0x40, PAGE_DOWN = 0x3F, LINE_DOWN = 0x3D };
-@@ -196,6 +215,7 @@
+ 
+@@ -196,6 +215,7 @@ NTSYS(NtUserSetScrollInfo) {
      if (mask & 2) s.page = std::clamp<i32>(*gp<i32>(si + 16), 0, s.max - s.min + 1);
      if (mask & 4) s.pos = *gp<i32>(si + 20);
      s.pos = std::max(std::min(s.pos, s.max - std::max(s.page - 1, 0)), s.min);
@@ -56,9 +58,10 @@ diff --git a/kernel/src/win32k/scroll.cpp b/kernel/src/win32k/scroll.cpp
      if (bar < 2 && (mask & 3)) {
          // A bar with nothing to scroll is hidden, unless it is to be shown disabled.
 diff --git a/kernel/src/win32k/sysparams.cpp b/kernel/src/win32k/sysparams.cpp
+index 8ac3103..328033d 100644
 --- a/kernel/src/win32k/sysparams.cpp
 +++ b/kernel/src/win32k/sysparams.cpp
-@@ -70,6 +70,7 @@
+@@ -70,6 +70,7 @@ i32 sys_metric(int i, u32 dpi) {
      case 62: return h + s(16);
      case 63: return 3;
      case 71: case 72: return s(15);
@@ -66,7 +69,7 @@ diff --git a/kernel/src/win32k/sysparams.cpp b/kernel/src/win32k/sysparams.cpp
      case 92: return s(4);
      default: return 0;
      }
-@@ -90,6 +91,8 @@
+@@ -90,6 +91,8 @@ void fill_server_metrics(u64 psi) {
          for (auto& m : kDpiMetric)
              *gp<i32>(psi + srv::aiSysMetDpi + u64(k) * srv::dpiMetrics * 4 + 4u * m[1]) = sys_metric(m[0], step_dpi(k));
      for (int i = 0; i < 31; ++i) *gp<u32>(psi + srv::argbSystem + 4u * i) = kColors[i];
@@ -75,25 +78,25 @@ diff --git a/kernel/src/win32k/sysparams.cpp b/kernel/src/win32k/sysparams.cpp
      *gp<u16>(psi + srv::dpiSystem) = static_cast<u16>(system_dpi());
      *gp<u16>(psi + srv::dpiSystem2) = static_cast<u16>(system_dpi());
      for (u32 k = 0; k < srv::dpiSteps; ++k) {
-@@ -214,9 +217,11 @@
+@@ -214,9 +217,11 @@ static u64 parameters(Call& c, u32 dpi) {
          if (pv) *gp<u32>(pv) = 1;
          return 1;
      case 0x68:  // SPI_GETWHEELSCROLLLINES
 -    case 0x6c:  // SPI_GETWHEELSCROLLCHARS
 -        if (pv) *gp<u32>(pv) = 3;
--        return 1;
 +    case 0x6c: {  // SPI_GETWHEELSCROLLCHARS
 +        const u64 offset = action == 0x68 ? srv::wheelScrollLines : srv::wheelScrollChars;
 +        if (pv) *gp<u32>(pv) = *gp<u32>(server_info() + offset);
-+        return 1;
+         return 1;
 +    }
      case 0x2006:  // SPI_GETCARETWIDTH
          if (pv) *gp<u32>(pv) = 1;
          return 1;
 diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
+index 0b2e5cc..ca504f3 100644
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
-@@ -225,6 +225,7 @@
+@@ -225,6 +225,7 @@ void bury(Window* w) {
          Window* o = yard.front();
          yard.pop_front();
          heap_free(o->f<u64>(wnd::pExtraBytes));

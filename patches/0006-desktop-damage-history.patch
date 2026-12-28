@@ -1,5 +1,6 @@
 diff --git a/driver/common/desktop_damage.hpp b/driver/common/desktop_damage.hpp
 new file mode 100644
+index 0000000..704da6b
 --- /dev/null
 +++ b/driver/common/desktop_damage.hpp
 @@ -0,0 +1,69 @@
@@ -73,9 +74,10 @@ new file mode 100644
 +
 +}  // namespace pnt_desktop
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
+index 21975a7..ce1686b 100644
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
-@@ -49,6 +49,9 @@
+@@ -51,6 +51,9 @@
  #include <mutex>
  #include <thread>
  
@@ -85,7 +87,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
  #include "../../../driver/common/sound.hpp"
  #include "../boot.hpp"
  #include "../fs.hpp"
-@@ -70,7 +73,14 @@
+@@ -72,7 +75,14 @@ namespace {
  struct FrameHeader {
      u32 magic, width, height, stride;
      std::atomic<u64> frames;
@@ -100,7 +102,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
  
  u8* g_frame = nullptr;  // the screen's
  i32 g_w = 0, g_h = 0;
-@@ -729,6 +739,9 @@
+@@ -755,6 +765,9 @@ i64 now_us() {
              }
              g_to = {reinterpret_cast<u32*>(g_frame + kFrameHeader), g_w, g_h, 0};
              if (!dirty.empty()) {
@@ -110,7 +112,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
                  if (drawn) drawn->before(g_to.pixels, g_w, g_h, 0, dirty);
                  compose(dirty);
                  if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
-@@ -737,10 +750,25 @@
+@@ -763,10 +776,25 @@ i64 now_us() {
          for (auto& c : all)
              for (auto& l : own[c.get()]) say(*c, l);
          if (!dirty.empty()) {
@@ -133,10 +135,10 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
              h->stride = static_cast<u32>(g_w * 4);
              h->frames.fetch_add(1, std::memory_order_release);
 +#endif
-             say(numbers('d', {dirty.left, dirty.top, dirty.width(), dirty.height()}));
-             unwritten = true;
-         }
-@@ -1152,6 +1180,10 @@
+             // Not to one that does not know the frame's size yet.
+             for (auto& c : all)
+                 if (c->known && !c->view && !c->fresh) say(*c, numbers('d', {dirty.left, dirty.top, dirty.width(), dirty.height()}));
+@@ -1190,6 +1218,10 @@ void host_main(int liveness, int liveness_write, int w, int h, const std::string
      fh->width = static_cast<u32>(w);
      fh->height = static_cast<u32>(h);
      fh->stride = static_cast<u32>(w * 4);

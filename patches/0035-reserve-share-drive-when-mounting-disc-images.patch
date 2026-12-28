@@ -1,0 +1,32 @@
+diff --git a/kernel/src/main.cpp b/kernel/src/main.cpp
+index a4fce23..7f91eec 100644
+--- a/kernel/src/main.cpp
++++ b/kernel/src/main.cpp
+@@ -31,7 +31,7 @@ static void usage() {
+                  "usage: pocketnt [options] PROGRAM [ARGS...]\n"
+                  "  --root DIR     Windows root directory (contains Windows\\System32); drive C:\n"
+                  "  --drive D=DIR[=LABEL]  another drive\n"
+-                 "  --iso FILE     put this disc image into drive E:, where it stays\n"
++                 "  --iso FILE     mount this image as a persistent optical drive\n"
+                  "  --cwd PATH     current directory (default C:\\Users\\user)\n"
+                  "  --acp N        ANSI code page (default: detected)\n"
+                  "  --log FILE     write the kernel log to FILE\n"
+diff --git a/kernel/src/nt/disc.cpp b/kernel/src/nt/disc.cpp
+index a26c53a..82cdfdf 100644
+--- a/kernel/src/nt/disc.cpp
++++ b/kernel/src/nt/disc.cpp
+@@ -165,7 +165,13 @@ void disc_init(const std::string& root) {
+     while (g_dir.size() > 1 && g_dir.back() == '/') g_dir.pop_back();
+     g_dir += ".disc";
+     g_files = g_dir + "/files";
+-    for (char letter = 'E'; letter < 'Y' && !add_drive(std::string(1, letter) + "=" + g_files, true); ++letter) {}
++#ifdef __OHOS__
++    // E: is reserved for the HarmonyOS shared folder.
++    constexpr char first = 'F';
++#else
++    constexpr char first = 'E';
++#endif
++    for (char letter = first; letter < 'Y' && !add_drive(std::string(1, letter) + "=" + g_files, true); ++letter) {}
+ }
+ 
+ std::optional<Disc> disc_info() {

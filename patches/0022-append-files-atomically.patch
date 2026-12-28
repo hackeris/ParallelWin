@@ -1,21 +1,23 @@
 diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
+index 9f30cf5..2c0fb63 100644
 --- a/kernel/src/file.hpp
 +++ b/kernel/src/file.hpp
-@@ -58,6 +58,7 @@
+@@ -60,6 +60,7 @@ struct File : Object {
      bool shared() const override { return wait_on != nullptr || Object::shared(); }
-
+ 
      std::mutex mu;
 +    int append_fd = -1;  // Lazily opened under mu, or fd itself if opened to append only.
      // The current offset is the host descriptor's, which duplicates share, in other processes too.
      u64 pos() const { off_t p = ::lseek(fd, 0, SEEK_CUR); return p < 0 ? 0 : static_cast<u64>(p); }
      void set_pos(u64 p) { ::lseek(fd, static_cast<off_t>(p), SEEK_SET); }
 diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index ba5f681..5457e74 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -28,12 +28,13 @@
+@@ -28,12 +28,13 @@ Section::~Section() {
      if (fd >= 0) ::close(fd);
  }
-
+ 
 -int reopen_file(int fd) {
 +int reopen_file(int fd, bool append) {
      char path[32];
@@ -27,35 +29,37 @@ diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
 +    // A duplicate shares status flags with fd. It cannot serve as an independent append open.
 +    return own >= 0 || append ? own : dup(fd);
  }
-
+ 
  void Section::use_file(int file) {
 diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
+index c8c33c3..3443e99 100644
 --- a/kernel/src/image.hpp
 +++ b/kernel/src/image.hpp
-@@ -89,7 +89,7 @@
+@@ -93,7 +93,7 @@ struct Section : Object {
      std::u16string nt_path;  // for images: \??\C:\... of the file
      void use_file(int file);  // takes it for its own; `image` is set already
  };
 -int reopen_file(int fd);  // an open file of its own for fd's file: what it is marked with ends with it
 +int reopen_file(int fd, bool append = false);  // An independent append open may fail.
-
+ 
  // ---- x64 programs ---------------------------------------------------------------------------
  // Windows brings their translator, xtajit64.dll; docs/architecture.md says what the kernel does for it. In the process of such
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+index e09662a..9a36c5c 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -69,6 +69,7 @@
-             (directory ? rmdir(host_path.c_str()) : unlink(host_path.c_str())) != 0)
-             PN_TRACE("    %s stays: %s", host_path.c_str(), std::strerror(errno));
+@@ -74,6 +74,7 @@ File::~File() {
+                 PN_TRACE("    %s stays: %s", host_path.c_str(), std::strerror(errno));
+         }
      }
 +    if (append_fd >= 0 && append_fd != fd) ::close(append_fd);
      if (fd >= 0 && owns_fd) ::close(fd);
  }
-
-@@ -193,6 +194,10 @@
+ 
+@@ -198,6 +199,10 @@ static bool wants_write(u32 access) {
      return access & (0x2 | 0x4 | 0x40000000 | 0x10000000 | 0x02000000);  // WRITE/APPEND/GENERIC_WRITE/ALL/MAX
  }
-
+ 
 +static bool append_only(u32 access) {
 +    return (access & 6) == 4 && !(access & 0x52000000);
 +}
@@ -63,7 +67,7 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
  static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 iosb, u32 disposition,
                            u32 options, u32 share, u64 ea = 0, u32 ea_len = 0, u32 attributes = 0) {
      std::u16string path;
-@@ -301,7 +306,8 @@
+@@ -316,7 +321,8 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
      if (dir) {
          fd = ::open(rp.host.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
      } else {
@@ -73,10 +77,10 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
          if (fd < 0) fd = ::open(rp.host.c_str(), O_RDONLY | O_CLOEXEC);
      }
      if (fd < 0) return errno_status(errno);
-@@ -401,6 +407,28 @@
+@@ -417,6 +423,28 @@ NTSYS(NtReadFile) {
      return st::SUCCESS;
  }
-
+ 
 +// Called with file.mu held. On a regular write handle, use a separate open file
 +// description so append mode cannot change later positional writes.
 +static ssize_t append_to_file(File& file, const void* buf, size_t len) {
@@ -102,7 +106,7 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
  NTSYS(NtWriteFile) {
      NTSTATUS s;
      auto f = file_of(c.arg(0), s);
-@@ -428,17 +456,14 @@
+@@ -444,17 +472,15 @@ NTSYS(NtWriteFile) {
      } else {
          std::lock_guard lk(f->mu);
          int64_t off = off_ptr ? *gp<int64_t>(off_ptr) : -2;
@@ -121,7 +125,8 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
 +            if (n > 0) f->set_pos(at + n);
          }
 -        n = pwrite(f->fd, gp<void>(buf), len, at);
--        if (n > 0) f->set_pos(at + n);
+-        if (n > 0) f->set_pos(at + n), f->changed = true;
++        if (n > 0) f->changed = true;
      }
      if (n < 0) return errno_status(errno);
      complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, n);

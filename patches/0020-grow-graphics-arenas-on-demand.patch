@@ -1,46 +1,20 @@
---- a/driver/umd/client.hpp
-+++ b/driver/umd/client.hpp
-@@ -55,10 +55,13 @@
-     u32 context = 0;  // whose commands these are
-
- private:
-+    struct Range { u32 arena, offset, size; };
-+
-     bool connect();
-     bool escape(u32 op, u32 a, u32& b, u64& p);
-     void wake();
-     u32 add_arena(gpu::ArenaKind kind, u64 size);
-+    Range grow_pool(gpu::ArenaKind kind, u32 bytes, u32& next_size);
-     void reclaim();
-
-     gpu::Header* header_ = nullptr;
-@@ -66,10 +69,10 @@
-     u32 head_ = 0, pending_ = 0, serial_ = 1;
-     std::vector<u8*> bases_{nullptr};
-
--    struct Range { u32 arena, offset, size; };
-     struct Pool {
-         std::vector<Slice> free[16];  // of 256 bytes, 512, ... up to 4 MB
-         Range bump{};
-+        u32 next_small_arena = 0, next_large_arena = 0;
-         std::vector<Range> big;       // free parts of the arenas for larger ones
-     } pools_[2];
-     struct Used { Slice slice; u32 serial; };
+diff --git a/driver/umd/client.cpp b/driver/umd/client.cpp
+index b82c1f7..fb203ac 100644
 --- a/driver/umd/client.cpp
 +++ b/driver/umd/client.cpp
-@@ -23,7 +23,7 @@
+@@ -23,7 +23,7 @@ struct KmtEscape {  // D3DKMT_ESCAPE
      UINT size, context;
  };
  LONG(WINAPI* g_escape)(const KmtEscape*);
 -constexpr u32 kArena = 64u << 20, kLargest = 4u << 20;
 +constexpr u32 kFirstArena = 4u << 20, kMaxArena = 64u << 20, kLargest = 4u << 20;
  }  // namespace
-
+ 
  bool Client::escape(u32 op, u32 a, u32& b, u64& p) {
-@@ -128,6 +128,17 @@
+@@ -128,6 +128,17 @@ u32 Client::add_arena(gpu::ArenaKind kind, u64 size) {
      return b;
  }
-
+ 
 +Client::Range Client::grow_pool(gpu::ArenaKind kind, u32 bytes, u32& next_size) {
 +    const u32 target = next_size ? next_size : kFirstArena;
 +    const u64 required = u64(bytes) + gpu::kArenaTail;
@@ -55,7 +29,7 @@
  void Client::reclaim() {
      while (used_at_ < used_.size() && done(used_[used_at_].serial)) {
          const Slice& s = used_[used_at_++].slice;
-@@ -174,14 +185,14 @@
+@@ -174,14 +185,14 @@ Slice Client::take(u32 size, gpu::ArenaKind kind) {
                  p.free[__builtin_ctz(part) - 8].push_back({p.bump.arena, p.bump.offset, part, u8(kind)});
                  p.bump.offset += part, p.bump.size -= part;
              }
@@ -73,7 +47,7 @@
      size = (size + 0xFFFF) & ~0xFFFFu;
      for (int pass = 0; pass < 3; ++pass) {
          for (size_t i = 0; i < p.big.size(); ++i) {
-@@ -196,10 +207,9 @@
+@@ -196,10 +207,9 @@ Slice Client::take(u32 size, gpu::ArenaKind kind) {
              reclaim();
              if (used_bytes_ > 256u << 20) wait(used_[used_at_].serial), reclaim();
          } else if (pass == 1) {
@@ -87,3 +61,33 @@
          }
      }
      return {};
+diff --git a/driver/umd/client.hpp b/driver/umd/client.hpp
+index 71de59f..f943ef4 100644
+--- a/driver/umd/client.hpp
++++ b/driver/umd/client.hpp
+@@ -55,10 +55,13 @@ public:
+     u32 context = 0;  // whose commands these are
+ 
+ private:
++    struct Range { u32 arena, offset, size; };
++
+     bool connect();
+     bool escape(u32 op, u32 a, u32& b, u64& p);
+     void wake();
+     u32 add_arena(gpu::ArenaKind kind, u64 size);
++    Range grow_pool(gpu::ArenaKind kind, u32 bytes, u32& next_size);
+     void reclaim();
+ 
+     gpu::Header* header_ = nullptr;
+@@ -66,10 +69,10 @@ private:
+     u32 head_ = 0, pending_ = 0, serial_ = 1;
+     std::vector<u8*> bases_{nullptr};
+ 
+-    struct Range { u32 arena, offset, size; };
+     struct Pool {
+         std::vector<Slice> free[16];  // of 256 bytes, 512, ... up to 4 MB
+         Range bump{};
++        u32 next_small_arena = 0, next_large_arena = 0;
+         std::vector<Range> big;       // free parts of the arenas for larger ones
+     } pools_[2];
+     struct Used { Slice slice; u32 serial; };

@@ -1,3 +1,5 @@
+diff --git a/driver/common/desktop_damage.hpp b/driver/common/desktop_damage.hpp
+index 704da6b..6ecee2a 100644
 --- a/driver/common/desktop_damage.hpp
 +++ b/driver/common/desktop_damage.hpp
 @@ -1,6 +1,7 @@
@@ -8,7 +10,7 @@
  #include <cstdint>
  
  namespace pnt_desktop {
-@@ -39,31 +40,45 @@
+@@ -39,31 +40,45 @@ struct DamageHistory {
  };
  static_assert(sizeof(FrameHeader) + sizeof(DamageHistory) <= 4096);
  

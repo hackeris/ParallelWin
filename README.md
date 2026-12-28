@@ -17,6 +17,10 @@
 
 修改 PocketNT 时，在 `patches/` 维护差异。构建根据 `pocketnt.lock` 重新生成 `out/pocketnt-source`，原生库与命令行工具共用这份源码。签名和未签名 HAP 通过 `scripts/stage-runtime.sh` 复制相同的原生组件和 Windows DLL。
 
+当前基线为 PocketNT `v0.2.5`。升级时同时更新 `pocketnt.lock` 和受影响的补丁。保留鸿蒙的 Native Child Process、`fork` 子进程、NT 调用分发和按需上屏。内核分配光盘盘符时从 F: 开始，E: 留给用户授权的共享目录。平行窗继续使用现有的安装镜像导入流程，暂未加入上游的 `SysWOW64` 增量安装或 32 位图形驱动打包。 [PocketNT v0.2.5](https://github.com/everettjf/PocketNT/releases/tag/v0.2.5)
+
+签名 Release 1000142 在 SLG-W10 上覆盖安装并打开原有简体中文 Windows 11 25H2。通过 D: 和 E: 的替换保存、备份读取及大小写重命名，逐字节核对鸿蒙端读回的新文件和备份。Windows 内挂载测试 ISO 后，可以在 F: 读文件、加载映像和运行程序，弹出后光驱从盘符列表消失。D3D11 在 Maleoon 920 上通过 ARM64 多重采样和 x64 交换链上屏，ARM64 和 x64 OpenGL 均通过 Zink 实例绘制。上游的显存分配顺序保留了鸿蒙 NativeBuffer 作为后备路径。Linux 与 Android 的 Vulkan ICD 启动协议和 OpenGL ES 示例没有接入 HAP。
+
 ## 构建
 
 需要 Linux 构建机、Git、Bash、patch、Python 3、CMake、Ninja、DevEco 命令行工具与 HarmonyOS Native SDK。完整 HAP 还需要 Zig 0.17.0 来编译 PocketNT 的 ARM64 Windows 桌面组件。已使用 DevEco 命令行工具 26.0.0.851 和 Hvigor 6.26.8 构建。
@@ -73,7 +77,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 5. 在启动 Windows 前，可在主界面开启「图形加速」。含 Zink 的构建会在 C、D、E 盘的应用请求系统 OpenGL 时，按 ARM64 或 x64 架构加载随包驱动。共享盘上的应用直接从原目录运行。应用自带的 `opengl32.dll` 优先使用。关掉硬件加速后重新打开 Windows 即可恢复使用镜像里的系统 OpenGL。
 6. 默认同步纯文本，可在「更多设置」→「剪贴板同步设置」关闭。Windows 内复制后会自动写入鸿蒙剪贴板。鸿蒙端读取获授权时，在鸿蒙复制后可直接在 Windows 里按 Ctrl+V 或使用右键粘贴。包声明且签名 Profile 获准使用剪贴板权限时，首次按 Ctrl+V 可直接向鸿蒙申请授权。普通调试包仍可使用 Windows 会话内的剪贴板，也可通过鸿蒙输入法手动输入或粘贴文本。
 
-镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络暂未接入。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/27de6a177896b6d1b7e329af06eb0458803213cc/docs/architecture.md)
+镜像内含 Prism 时可按同样的方式导入和运行 x64 程序。已在 Windows 11 26H2 build 26300.10251 上验证 x64 Notepad++。32 位 x86、宿主音频和 Windows 应用的网络仍待鸿蒙端验收。运行可信程序，因为 Windows 进程与 Hondows 在宿主侧共享应用沙箱的权限。 [PocketNT 的 Prism 实现说明](https://github.com/everettjf/PocketNT/blob/v0.2.5/docs/architecture.md)
 
 测试简体中文桌面时，使用 Windows 11 **ARM64 简体中文**安装镜像。在构建机用 `pntsetup list` 核对所选版本的语言是 `zh-CN`。导入器按镜像的默认语言提取对应的 MUI 资源和字体。导入后分别检查「开始」菜单、资源管理器和 `winver.exe` 的显示语言。更换镜像前，将当前 C 盘需要保留的文件复制到 D 盘或 E 盘。 [微软 Windows 11 Arm64 镜像](https://www.microsoft.com/zh-cn/software-download/windows11arm64)
 
@@ -107,7 +111,7 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 - HarmonyOS 版本在客体内存中将 `ntdll.dll` 和 `win32u.dll` 的 ARM64 NT 调用桩转换为断点指令。异常处理器按已登记的客体指令地址调度原来的 NT 服务。文件里的 Windows DLL 原样保留。
 - Windows CRT 的 `CurrentEL` 探测按 EL0 应答。Win32k 服务在 HarmonyOS 信号处理程序返回后切到独立栈执行，避免 Windows 窗口回调跨过宿主的信号链。回调结束后由宿主信号把 ARM64 寄存器和浮点状态交还给客体。
 - Windows 进程之间用 PocketNT 的会话内 RPC 读取和写入客体内存。目标进程核对请求来源、地址范围和页面保护，随后复制自己的内存。SLG-W10 上已验证 `services.exe` 能启动 RPCSS，客体能注册 `\RPC Control\epmapper`。
-- PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 按 NativeBuffer 序列号记录每个上屏缓冲已包含的桌面帧，并复制此后所有变化区域的并集。新缓冲、分辨率变化、历史不足或合成与复制重叠时复制整帧。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/) [HarmonyOS NativeBuffer](https://developer.huawei.com/consumer/en/doc/doccenter-capabilities/native-buffer-guidelines/)
+- PocketNT 通过 Unix socket 和共享内存交付画面。Hondows 按 NativeBuffer 序列号记录每个上屏缓冲已包含的桌面帧，分别复制此后的变化区域。新缓冲、分辨率变化或历史不足时复制整帧。Win32k 写入期间延后准备缓冲区，复制过程中发生并发写入则放弃该缓冲区。 [HarmonyOS XComponent 原生渲染](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V13/napi-xcomponent-guidelines-V13/) [HarmonyOS NativeBuffer](https://developer.huawei.com/consumer/en/doc/doccenter-capabilities/native-buffer-guidelines/)
 
 构建机的冒烟测试需要 `qemu-system-aarch64`、`cpio` 以及支持 QEMU `virt` 的 4 KiB 页 ARM64 Linux 内核。测试会从原始汇编生成自己的 PE 夹具，无需 Windows 镜像。将 `ARM64_KERNEL` 设为内核文件的路径。可使用 [Debian ARM64 netboot 内核](https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux)。
 

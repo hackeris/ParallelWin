@@ -1,7 +1,8 @@
 diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+index ac12deb..0092934 100644
 --- a/driver/common/opengl_bridge.hpp
 +++ b/driver/common/opengl_bridge.hpp
-@@ -34,7 +34,10 @@
+@@ -34,7 +34,10 @@ enum class Op : uint32_t {
      TexImage2DMultisample, SampleMaski,
      Begin, End, Vertex3f, Normal3f, Color4f, ShadeModel, MatrixMode, LoadIdentity, PushMatrix, PopMatrix,
      Translatef, Rotatef, Projection, Lightfv, Materialfv, GenLists, NewList, EndList, CallList, DeleteLists,
@@ -13,11 +14,10 @@ diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
  };
  
  // Only fixed-size values cross the host socket. Variable-length data goes
-@@ -55,6 +58,32 @@
- 
+@@ -56,6 +59,32 @@ struct Reply {
  // The eight rectangle coordinates use all fixed arguments in a blit request.
  struct BlitMode { uint32_t mask, filter; };
-+
+ 
 +enum class ClientArray : uint32_t { Vertex, Color, Normal, TexCoord, Count };
 +
 +struct ClientStream {
@@ -43,6 +43,7 @@ diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
 +    default: return 0;
 +    }
 +}
- 
++
  struct Escape {
      uint32_t magic;
+     uint32_t reserved;

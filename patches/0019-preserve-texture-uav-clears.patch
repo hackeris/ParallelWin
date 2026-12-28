@@ -1,9 +1,11 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+index 5f0d666..107175b 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -2486,22 +2486,113 @@
+@@ -2658,22 +2658,113 @@ void present(const PresentCmd& c) {
      g_now->read_size.push_back(bytes);
  }
-
+ 
 +// ClearUnorderedAccessViewUint writes the low bits of each channel.
 +u32 uint_clear_format(u32 dxgi, VkClearColorValue& value) {
 +    auto& v = value.uint32;

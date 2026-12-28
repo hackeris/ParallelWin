@@ -1,16 +1,5 @@
-diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
---- a/kernel/src/syscall.hpp
-+++ b/kernel/src/syscall.hpp
-@@ -21,6 +21,8 @@
- // An ARM64 Windows stub rewritten in the guest mapping to BRK, with its original SVC number.
- constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
- int patched_syscall(u64 pc);
-+void register_win32k_leaf_stack(Thread& th);
-+void unregister_win32k_leaf_stack();
- #endif
- 
- struct ExplorerEvent;
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index ae39944..afec8d3 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
 @@ -22,6 +22,7 @@
@@ -21,7 +10,7 @@ diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
  #include <unordered_map>
  #include <deque>
  #include <vector>
-@@ -67,21 +68,164 @@
+@@ -67,21 +68,164 @@ int patched_syscall(u64 pc) {
  }
  #endif
  
@@ -187,7 +176,7 @@ diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
              ++i;
          } while (i != sites.end() && i->first < page + kPage);
          auto* code = gp<char>(page);
-@@ -90,7 +234,13 @@
+@@ -90,7 +234,13 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
              fatal("cannot restore Windows NT stub protection in %s", image_name);
      }
      PN_INFO("[syscall] %s: %zu guest stubs prepared", image_name, sites.size());
@@ -201,10 +190,24 @@ diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
  }
  
  static void bind_ec_stubs(u64 base, size_t index, const char* image_name) {
+diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
+index 2114c78..1fe8e51 100644
+--- a/kernel/src/syscall.hpp
++++ b/kernel/src/syscall.hpp
+@@ -24,6 +24,8 @@ void bind_syscalls(u64 image_base, const char* image_name);
+ // An ARM64 Windows stub rewritten in the guest mapping to BRK, with its original SVC number.
+ constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
+ int patched_syscall(u64 pc);
++void register_win32k_leaf_stack(Thread& th);
++void unregister_win32k_leaf_stack();
+ #endif
+ 
+ struct ExplorerEvent;
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+index 3ead036..7e18421 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -395,6 +395,7 @@
+@@ -414,6 +414,7 @@ static void resume_guest_thread(int, siginfo_t*, void* context) {
  [[noreturn]] static void dispatch_win32k(Win32kCall* call) {
      if (call->trapped) call->dispatched = explorer_trace_time();
      run_nt_service(&call->guest, call->number, &call->sample);
@@ -212,7 +215,7 @@ diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
      t_resume_guest = call;
      if (call->sample) call->resuming = explorer_trace_time();
      raise(guest_resume_signal());
-@@ -1166,6 +1167,7 @@
+@@ -1182,6 +1183,7 @@ u64 next_client_id() {
      munmap(th->altstack, kAltStack);
      for (void* s : th->callout_stacks) munmap(s, kAltStack);
  #ifdef __OHOS__
@@ -221,14 +224,13 @@ diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
      t_dispatch_stacks.clear();
  #endif
 diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
+index 981cb60..01b4318 100644
 --- a/kernel/src/win32k/session.cpp
 +++ b/kernel/src/win32k/session.cpp
-@@ -195,6 +195,25 @@
- void user_lock_for(u32 service) {
-     user_lock();
+@@ -205,6 +205,25 @@ void user_lock_for(u32 service) {
      root()->service = service;
-+}
-+
+ }
+ 
 +bool user_try_lock_for(u32 service) {
 +    if (t_locks) return false;
 +    const u32 me = self_tid();
@@ -246,13 +248,16 @@ diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
 +    }
 +    root()->service = service;
 +    return true;
- }
- 
++}
++
  void user_unlock() { root()->user.unlock(); }
+ 
+ bool user_lock_held() { return root()->user.mine(); }
 diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
+index 0589ed0..b321ad8 100644
 --- a/kernel/src/win32k/session.hpp
 +++ b/kernel/src/win32k/session.hpp
-@@ -94,6 +94,7 @@
+@@ -96,6 +96,7 @@ struct ShmLock {
  
  void user_lock();
  void user_lock_for(u32 service);  // for a system service, which the log names if it holds others up
@@ -262,6 +267,7 @@ diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
  // For callbacks and waits: gives the lock up entirely, and takes it back as deep as it was.
 diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
 new file mode 100644
+index 0000000..76de147
 --- /dev/null
 +++ b/kernel/src/win32k_leaf.S
 @@ -0,0 +1,100 @@

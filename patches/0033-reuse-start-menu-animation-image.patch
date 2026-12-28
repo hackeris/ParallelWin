@@ -1,3 +1,5 @@
+diff --git a/shell/start.cpp b/shell/start.cpp
+index 755d3cd..fe77a55 100644
 --- a/shell/start.cpp
 +++ b/shell/start.cpp
 @@ -8,6 +8,8 @@
@@ -9,7 +11,7 @@
  
  using programs::Program;
  using ui::px;
-@@ -23,6 +25,7 @@
+@@ -23,6 +25,7 @@ static std::vector<Program> g_all;
  static std::vector<std::wstring> g_pins;
  static std::wstring g_typed;
  static int g_scroll, g_height, g_selected = -1, g_step;
@@ -17,7 +19,7 @@
  
  static bool g_caret;  // in the search box, once it was touched or something was typed
  
-@@ -107,10 +110,16 @@
+@@ -107,10 +110,16 @@ static void layout() {
      if (g_selected >= static_cast<int>(g_items.size())) g_selected = -1;
  }
  
@@ -35,7 +37,7 @@
      c.fill({0, 0, s.cx, s.cy}, ui::kPanel);
  
      RECT v = view();
-@@ -168,9 +177,9 @@
+@@ -168,9 +177,9 @@ static void draw() {
      c.symbol(0xE7E8, power_button(), ui::kText, 16);
      c.panel(px(8), ui::kBorder);
  
@@ -47,7 +49,7 @@
  }
  
  // The phone's keyboard comes when a window that was touched has the caret, so the menu has it only while the search box is meant.
-@@ -204,6 +213,7 @@
+@@ -204,6 +213,7 @@ static void hide() {
      g_shown = false;
      g_down = false;
      KillTimer(g_window, kSlide);
@@ -55,7 +57,7 @@
      ShowWindow(g_window, SW_HIDE);
  }
  
-@@ -342,9 +352,19 @@
+@@ -342,9 +352,19 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
          }
          case WM_TIMER:
              if (wp == kSlide) {

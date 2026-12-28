@@ -1,6 +1,8 @@
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+index eb0b2b7..878dfec 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -1460,21 +1460,11 @@
+@@ -1537,21 +1537,11 @@ static std::shared_ptr<Section> app_opengl_section(const File& file, u32 attrs)
          !upcase(file.nt_path).ends_with(u"\\OPENGL32.DLL") || !gpu_available() ||
          upcase(host_to_dos(file.host_path)) != u"C:\\WINDOWS\\SYSTEM32\\OPENGL32.DLL") return {};
  
@@ -25,7 +27,7 @@
  
      ResolvedPath local;
      if (nt_success(resolve_nt_path(executable.substr(0, slash + 1) + u"opengl32.dll", local)) && local.exists)
-@@ -1489,7 +1479,7 @@
+@@ -1566,7 +1556,7 @@ static std::shared_ptr<Section> app_opengl_section(const File& file, u32 attrs)
      if (!nt_success(read_image_info(fd, sec->img)) || !sec->img.runs()) return {};
      sec->host_path = driver;
      sec->nt_path = file.nt_path;

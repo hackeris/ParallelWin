@@ -1,0 +1,38 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+index 6ad6cc5..eb4db41 100644
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -723,16 +723,23 @@ int make_arena(const ArenaRequest& q) {
+         if (fd < 0) log("[gpu] no memory of %llu bytes: %s", static_cast<unsigned long long>(q.size), why);
+     } else {
+         const char* wanted = getenv("POCKETNT_GPU_MEMORY");
+-        static constexpr Way kXclipseOrder[kWays] = {Plain, Exported, DmaBuf, Imported};
+-        static constexpr Way kDefaultOrder[kWays] = {Exported, Plain, DmaBuf, Imported};
+-        const Way* order = g_xclipse ? kXclipseOrder : kDefaultOrder;
+-        for (u32 i = 0; i < kWays && fd < 0; ++i) {
+-            const Way w = order[i];
+-            if (wanted && strcmp(wanted, kWayNames[w])) continue;
+-            fd = share_memory(q, w, a, why);
+-            if (fd >= 0) way = w;
+-            else if (g_probe || g_verbose) log("[gpu] memory, %s: %s", kWayNames[w], why);
+-        }
++        static constexpr Way kPlatformWays[] = {
++            DmaBuf, Imported,
++#ifdef __OHOS__
++            NativeBuffer,
++#endif
++        };
++        const Way second = g_xclipse ? Exported : Plain;
++        const Way first = g_xclipse ? Plain : Exported;
++        const auto try_way = [&](Way candidate) {
++            if (fd >= 0 || (wanted && strcmp(wanted, kWayNames[candidate]))) return;
++            fd = share_memory(q, candidate, a, why);
++            if (fd >= 0) way = candidate;
++            else if (g_probe || g_verbose) log("[gpu] memory, %s: %s", kWayNames[candidate], why);
++        };
++        try_way(first);
++        try_way(second);
++        for (Way candidate : kPlatformWays) try_way(candidate);
+         if (fd >= 0 && (g_probe || g_verbose)) log("[gpu] memory is %s", kWayNames[way]);
+     }
+     if (fd < 0) return -1;

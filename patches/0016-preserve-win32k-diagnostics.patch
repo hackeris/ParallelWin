@@ -1,7 +1,9 @@
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index aba4759..959f1e7 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -87,8 +87,10 @@
+@@ -86,9 +86,11 @@ thread_local bool t_leaf_registration = false;
+ std::atomic<bool> leaf_stubs_ready{false};
  
  bool leaf_enabled() {
 +    // These diagnostics run in the ordinary dispatcher.

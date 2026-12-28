@@ -30,7 +30,7 @@ trap 'if [[ -n "$work" ]]; then python3 -c "import shutil,sys; shutil.rmtree(sys
 git -C "$ref" archive "$revision" LICENSE kernel setup shell driver/common driver/gpu driver/umd scripts/make_rootfs.py |
     tar -x -C "$work"
 for patch_file in patches/*.patch; do
-    patch -s -d "$work" -p1 --batch --forward --fuzz=0 < "$patch_file"
+    patch -s -d "$work" -p1 --batch --forward --fuzz=0 --no-backup-if-mismatch < "$patch_file"
 done
 printf '%s\n' "$stamp" > "$work/.port-inputs"
 python3 - "$work" "$dst" <<'PY'
