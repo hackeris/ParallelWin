@@ -77,24 +77,31 @@ bool verify_registry_queries(FILE* log)
     if (RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, nullptr, REG_OPTION_VOLATILE,
                         KEY_READ | KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
     wchar_t label[] = L"Marker";
+    static constexpr wchar_t image_label[] = L"Marker";
     UNICODE_STRING name{sizeof(label) - sizeof(wchar_t), sizeof(label), label};
+    UNICODE_STRING image_name{sizeof(image_label) - sizeof(wchar_t), sizeof(image_label),
+                              const_cast<wchar_t*>(image_label)};
+    MEMORY_BASIC_INFORMATION image_info{};
+    const bool name_is_in_image = VirtualQuery(image_label, &image_info, sizeof image_info) == sizeof image_info &&
+                                  image_info.Type == MEM_IMAGE;
     const DWORD initial = 23, updated = 41;
     ULONG reply[4]{}, required = 0;
     const auto write = [&](const DWORD& value) {
         return RegSetValueExW(key, label, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
                               sizeof(value)) == ERROR_SUCCESS;
     };
-    const auto read_full = [&](DWORD expected) {
-        return query(key, &name, 2, reply, sizeof(reply), &required) == 0 &&
+    const auto read_full = [&](UNICODE_STRING& query_name, DWORD expected) {
+        return query(key, &query_name, 2, reply, sizeof(reply), &required) == 0 &&
                required == sizeof(reply) && reply[1] == REG_DWORD && reply[2] == 4 && reply[3] == expected;
     };
-    bool ok = write(initial) && read_full(initial) &&
+    bool ok = name_is_in_image && write(initial) && read_full(name, initial) && read_full(image_name, initial) &&
         static_cast<ULONG>(query(key, &name, 2, reply, 0, &required)) == 0xc0000023 &&
         required == sizeof(reply) &&
         static_cast<ULONG>(query(key, &name, 2, reply, 3 * sizeof(ULONG), &required)) == 0x80000005 &&
-        required == sizeof(reply) && write(updated) && read_full(updated);
+        required == sizeof(reply) && write(updated) && read_full(name, updated) && read_full(image_name, updated);
     for (int pass = 0; ok && pass < 3; ++pass) {
-        ok = measure(log, "NT registry query", 30000, [&] { return read_full(updated); });
+        ok = measure(log, "NT registry query", 30000, [&] { return read_full(name, updated); }) &&
+             measure(log, "NT registry image name", 30000, [&] { return read_full(image_name, updated); });
     }
     ok = ok && RegDeleteValueW(key, label) == ERROR_SUCCESS &&
         static_cast<ULONG>(query(key, &name, 2, reply, sizeof(reply), &required)) == 0xc0000034;

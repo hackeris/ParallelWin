@@ -1,0 +1,53 @@
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index 30b8ed6..a08942b 100644
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -10,8 +10,9 @@
+ #include <algorithm>
+ #include <cerrno>
+ #include <charconv>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include "image.hpp"
+ #include "log.hpp"
+@@ -553,9 +554,9 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
+         }
+     }
+     len -= behind;
+     regions_[start] = Region{start + len, start, prot, MEM_COMMIT, prot, type};
+-    allocs_[start] = Alloc{len, type, std::move(section), offset, false, behind};
++    allocs_[start] = Alloc{len, type, std::move(section), offset, false, fd >= 0, behind};
+     if (behind) regions_[start + len] = Region{start + len + behind, start + len, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
+     if (committed && committed < len) {
+         mprotect(reinterpret_cast<void*>(start + committed), len - committed, PROT_NONE);
+         apply(start + committed, start + len, MEM_RESERVE, 0);
+@@ -737,9 +738,12 @@ bool AddressSpace::try_read_guest(u64 addr, void* dest, size_t size) {
+     std::unique_lock lk(mu_, std::try_to_lock);
+     if (!lk.owns_lock()) return false;
+     const Region* region = accessible_region(addr, size, false);
+     if (!region) return false;
+-    if (region->type == MEM_PRIVATE) {
++    static const bool compat = std::getenv("POCKETNT_COMPAT_IMAGE_READS") != nullptr;
++    // The image section can refer to a file even when the view is backed by anonymous pages.
++    const bool anonymous_image = region->type == MEM_IMAGE && !compat && !allocs_.at(region->alloc_base).file_backed;
++    if (region->type == MEM_PRIVATE || anonymous_image) {
+         std::memcpy(dest, gp<const void>(addr), size);
+         return true;
+     }
+     // A backing file can be shortened by another process while we read it.
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+index 1c9c313..99111ab 100644
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -107,8 +107,9 @@ private:
+         std::shared_ptr<Section> section;
+         u64 offset = 0;  // of the view in the section's file
+         // Address space held for something to be put there. Programs cut placeholders up and join them again.
+         bool placeholder = false;
++        bool file_backed = false;
+         u64 behind = 0;  // what map_view was told
+     };
+ 
+     Alloc* placeholder_at(u64 base, u64 size);

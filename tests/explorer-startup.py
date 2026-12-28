@@ -2,6 +2,7 @@
 """Report phases and sampled calls from one Explorer cold start."""
 
 import argparse
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -200,6 +201,25 @@ def print_navigation_services(log, samples):
                   f"{phase.wall/1e6:11.1f} {phase.cpu/1e6:10.1f} {phase.detail}")
 
 
+def frequency_during(intervals, start, end):
+    """Return elapsed nanoseconds with a known frequency and the nanosecond-kHz sum."""
+    index = bisect_right(intervals, (start, float("inf")))
+    khz = intervals[index - 1][1] if index else 0
+    covered = weighted = 0
+    for i in range(index, len(intervals)):
+        timestamp, frequency = intervals[i]
+        if timestamp >= end:
+            break
+        if khz:
+            covered += timestamp - start
+            weighted += (timestamp - start) * khz
+        start, khz = timestamp, frequency
+    if khz:
+        covered += end - start
+        weighted += (end - start) * khz
+    return covered, weighted
+
+
 def print_scheduler_time(log, trace_path, navigation_samples=()):
     checkpoints = re.findall(
         r"\[explorer-usage\] (guest-entry|com-reply|window-create|window-visible) (\d+) (\d+) (\d+) (\d+)", log
@@ -228,11 +248,13 @@ def print_scheduler_time(log, trace_path, navigation_samples=()):
     # ftrace reports switch timestamps in the configured trace clock. A task
     # leaves the CPU either runnable or blocked. A wakeup ends a blocked interval.
     line_event = re.compile(r"\[\s*(\d+)\]\s+(?:\S+\s+)?(\d+)\.(\d+): sched_(switch|wakeup(?:_new)?): (.*)")
+    cpu_frequency = re.compile(r"(\d+)\.(\d+): cpu_frequency: state=(\d+) cpu_id=(\d+)\b")
     clock_sync = re.compile(r"(\d+)\.(\d+): tracing_mark_write: trace_event_clock_sync: parent_ts=(\d+)\.(\d+)")
     real_clock_sync = re.compile(r"(\d+)\.(\d+): tracing_mark_write: trace_event_clock_sync: realtime_ts=(\d+)")
     switch = re.compile(r"\bprev_pid=(\d+).*?\bprev_state=(\S+).*?\bnext_pid=(\d+)")
     wake = re.compile(r"\bpid=(\d+)")
     events = {tid: [] for _, tid, _, _ in stages}
+    frequencies = {}
     low = high = None
 
     def timestamp(seconds, fraction):
@@ -252,6 +274,11 @@ def print_scheduler_time(log, trace_path, navigation_samples=()):
             if real_sync:
                 seconds, fraction, milliseconds = real_sync.groups()
                 real_offset = int(milliseconds) * 1_000_000 - timestamp(seconds, fraction)
+            frequency = cpu_frequency.search(line)
+            if frequency:
+                seconds, fraction, khz, cpu = frequency.groups()
+                frequencies.setdefault(int(cpu), []).append((timestamp(seconds, fraction), int(khz)))
+                continue
             match = line_event.search(line)
             if not match:
                 continue
@@ -266,7 +293,7 @@ def print_scheduler_time(log, trace_path, navigation_samples=()):
                 if prev in events:
                     events[prev].append((stamp, "runnable" if state.startswith("R") else "blocked", None))
                 if following in events:
-                    events[following].append((stamp, "running", cpu))
+                    events[following].append((stamp, "running", int(cpu)))
             else:
                 fields = wake.search(data)
                 if fields and int(fields[1]) in events:
@@ -276,6 +303,8 @@ def print_scheduler_time(log, trace_path, navigation_samples=()):
 
     if low is None:
         raise ValueError("no scheduler events found")
+    for intervals in frequencies.values():
+        intervals.sort()
     if checkpoints:
         clock = sorted(int(real) - int(mono) for _, _, _, real, mono in checkpoints)
         if clock[-1] - clock[0] > 1_000_000:
@@ -302,12 +331,24 @@ def print_scheduler_time(log, trace_path, navigation_samples=()):
             continue
         totals = Counter()
         cpus = Counter()
+        covered = weighted = 0
+
+        def account_running(cpu, start, end):
+            nonlocal covered, weighted
+            if end <= start:
+                return
+            cpus[cpu] += end - start
+            ns, ns_khz = frequency_during(frequencies.get(cpu, ()), start, end)
+            covered += ns
+            weighted += ns_khz
+
         state, cpu, last = "unknown", None, start
         for stamp, new_state, new_cpu in sorted(events[tid], key=lambda event: event[0]):
-            elapsed = max(0, min(stamp, end) - max(last, start))
+            left, right = max(last, start), min(stamp, end)
+            elapsed = max(0, right - left)
             totals[state] += elapsed
             if state == "running":
-                cpus[cpu] += elapsed
+                account_running(cpu, left, right)
             last = stamp
             if stamp >= end:
                 break
@@ -319,11 +360,14 @@ def print_scheduler_time(log, trace_path, navigation_samples=()):
             elapsed = end - max(start, last)
             totals[state] += elapsed
             if state == "running":
-                cpus[cpu] += elapsed
+                account_running(cpu, max(start, last), end)
         times = " ".join(f"{totals[key] / 1e6:8.1f}" for key in ("running", "runnable", "blocked", "unknown"))
         print(f"{label:<25} {tid:7} {times} ms")
         if cpus:
-            print("  Running by CPU " + ", ".join(f"{int(cpu)}={time/1e6:.1f} ms" for cpu, time in cpus.most_common()))
+            print("  Running by CPU " + ", ".join(f"{cpu}={time/1e6:.1f} ms" for cpu, time in cpus.most_common()))
+        if covered:
+            print(f"  Time-weighted CPU frequency {weighted/covered/1e6:.2f} GHz "
+                  f"over {100*covered/totals['running']:.0f}% of running time")
 
 
 def print_report(log, capture, first_frame):

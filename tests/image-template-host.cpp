@@ -96,7 +96,21 @@ int main()
     close(replacement);
     if (pwrite(source, &modified, 1, file_offset) != 1 || !worker(source, false, ranges)) return 10;
     close(source);
+
+    auto& memory = AddressSpace::get();
+    memory.init();
+    const int backing = memfd_create("image-template-truncation", MFD_CLOEXEC);
+    if (backing < 0 || ftruncate(backing, kPage) != 0 || pwrite(backing, &original, 1, 0) != 1) return 13;
+    u64 address = 0;
+    if (!nt_success(memory.map_view(address, kPage, MEM_IMAGE, PAGE_READONLY, backing, 0, false, {}))) return 14;
+    unsigned char read = 0;
+    if (!memory.try_read_guest(address, &read, 1) || read != original) return 15;
+    if (ftruncate(backing, 0) != 0 || memory.try_read_guest(address, &read, 1)) return 16;
+    if (!nt_success(memory.unmap_view(address))) return 17;
+    close(backing);
+
     std::puts("Template reuse, private writes, layout mismatch, and source changes passed");
     if (image_template_code_synchronized()) std::puts("Synchronized executable template code passed");
+    std::puts("Truncated file-backed images remained protected against guest read faults");
     return 0;
 }

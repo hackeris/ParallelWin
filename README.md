@@ -133,7 +133,7 @@ python3 tests/explorer-startup.py "$CAPTURE_DIR/session.log" "$CAPTURE_DIR/timel
   --scheduler-trace "$SCHEDULER_TRACE"
 ```
 
-如调度记录覆盖了「此电脑」导航，可以再加 `--navigation-log "$NAVIGATION_LOG"`，读取 Windows 探针输出的点击和容量条时间。调度报告按实际线程分别统计各区间，阻塞时间可以包含本进程其他线程正在完成的工作。
+如调度记录覆盖了「此电脑」导航，可以再加 `--navigation-log "$NAVIGATION_LOG"`，读取 Windows 探针输出的点击和容量条时间。调度报告按实际线程分别统计各区间，阻塞时间可以包含本进程其他线程正在完成的工作。报告从 `cpu_frequency` 事件计算线程实际运行时的加权频率，并列出有频率记录的 CPU 时间占比。
 
 使用 `scripts/build-android-explorer.sh` 可以根据 `pocketnt.lock` 构建独立的 Android 对照包。用 `POCKETNT_SOURCE`、`ANDROID_HOME`、`ANDROID_NDK_HOME` 和 `ZIG` 指定构建环境。对照包的 `files/explorer-probe-drive-d` 目录存在时映射为 D 盘，便于使用相同盘符复测资源管理器。鸿蒙可以单独启用 `trace.startup-services`，记录超过 5 ms 的服务和初始加载器的调用。对比完整启动耗时用 `trace.startup`，这时可关闭更细的服务记录。
 
@@ -192,6 +192,12 @@ Release 1000199 优先使用已审计的 Win32k 短处理路径，常规直调�
 模板同步组的一次「此电脑」导航中，首次显示容量条用时 0.828–0.836 秒，随后三次用时 0.472–0.550 秒。
 
 1000223 对刚发生变更的 DLL 使用普通加载路径。源文件时间戳已经稳定时才可建立模板，避免同一个文件系统时钟粒度内的两次写入被识别为同一版本。构建机和 Android 的原生模板探针验证了同一文件被等长改写后模板失效。平板开启详细诊断的验收样本中，首窗为 1.72 秒，「此电脑」首次加载为 0.923–0.931 秒。
+
+同一 Windows 镜像的新会话调度对照中，鸿蒙首窗约 1.92 秒，Android 约 0.83 秒。COM 辅助进程主线程、Explorer 加载线程和 Explorer 窗口线程的运行频率加权值，鸿蒙分别为 1.50、1.76、1.42 GHz，Android 分别为 3.24、3.22、3.48 GHz。六个测量区间的线程运行时间均被频率事件覆盖。两台设备的 CPU 不同，耗时还包含各自的内核和映像处理开销。
+
+同一台鸿蒙平板上，`OH_QoS_SetThreadQoS` 在应用主进程和系统创建的原生子进程中都成功设置了 `QOS_USER_INITIATED` 和 `QOS_USER_INTERACTIVE`。同一原生子进程直接 `fork` 后，两项请求都返回 `EPERM`。这与目前由会话 fork 服务启动的 Windows 工作进程中观察到的失败一致。 [HarmonyOS 线程 QoS](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/capi-qos-h)
+
+Release 1000225 允许短读取直接复制匿名映像页中的值名，实际由文件支持的映像视图仍通过宿主接口读取。平板上 `ExplorerHostProbe.exe` 的 DLL 常量区值名查询中位数由每次 2.64 µs 降到 0.51 µs，返回语义通过检查。将 `trace.anonymous-image-reads` 写为 `0` 并重开 Windows 可复测原路径。各三次交替采样的首窗中位数为 1.74 和 1.81 秒，样本区间重叠。
 
 使用 Linux 的 fork 和映射接口可以复测模板命中、写时复制、段范围不匹配和源文件更新。先运行 `scripts/prepare-pocketnt.sh` 生成 PocketNT 源码。
 
