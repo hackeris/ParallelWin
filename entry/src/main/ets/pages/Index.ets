@@ -1259,9 +1259,8 @@ struct Index {
       if (this.desktopToolsOpen) {
         Blank().width('100%').height('100%').onClick(() => this.setDesktopToolsOpen(false));
         Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
-          this.DesktopToolButton(this.touchpadMode ? '关闭触控板模式' : '触控板模式', this.touchpadMode,
-            () => this.toggleTouchpad());
-          this.DesktopToolButton('关闭 Windows', false, () => void this.closeWindows());
+          this.DesktopToolButton('触控板', this.touchpadMode, () => this.toggleTouchpad());
+          this.DesktopToolButton('关闭', false, () => void this.closeWindows());
         }.width(this.toolbarWidth()).padding(4).backgroundColor(PANEL_BACKGROUND).borderRadius(12)
           .position({
             x: this.clampToolPosition(this.toolX() + (TOOL_SIZE - this.toolbarWidth()) / 2, this.drawWidth, this.toolbarWidth()),
