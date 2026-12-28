@@ -6,12 +6,16 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 namespace pn {
 // Link the VM and template code without booting the ARM64 guest runtime.
 bool g_ec = false, g_wow_up = false;
+int g_verbose = 0;
+bool log_details() { return false; }
 void logf(const char*, ...) {}
 [[noreturn]] void fatal(const char*, ...) { std::abort(); }
 void pieces_unmapped(u64) {}
@@ -28,14 +32,24 @@ int main()
     constexpr u32 image_size = 1024 * 1024;
     constexpr u32 file_offset = 33;
     constexpr u32 image_offset = 4096;
+    constexpr u32 code_offset = 2 * kPage;
+    constexpr u32 code_file_offset = 97;
+    constexpr std::array<u32, 2> instructions{0x528008a0, 0xd65f03c0};  // mov w0, #69 followed by ret
     constexpr unsigned char original = 23;
     constexpr unsigned char modified = 97;
-    const std::array ranges{ImageCopyRange{image_offset, file_offset, 1}};
-    const std::array different_plan{ImageCopyRange{image_offset + 2, file_offset, 1}};
+    const std::array ranges{ImageCopyRange{image_offset, file_offset, 1},
+                            ImageCopyRange{code_offset, code_file_offset, sizeof instructions, 1}};
+    auto different_plan = ranges;
+    different_plan.front().target_offset += 2;
+    auto different_protection = ranges;
+    different_protection.back().executable = 0;
 
     const int source = memfd_create("image-template-fixture", MFD_CLOEXEC);
-    if (source < 0 || pwrite(source, &original, 1, file_offset) != 1) return 1;
+    if (source < 0 || pwrite(source, &original, 1, file_offset) != 1 ||
+        pwrite(source, instructions.data(), sizeof instructions, code_file_offset) != sizeof instructions) return 1;
     setenv("POCKETNT_INHERITED_IMAGES", "1", 1);
+    setenv("POCKETNT_SYNC_IMAGE_TEMPLATES", "1", 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     if (!queue_image_template(dup(source), image_size, ranges)) return 2;
     while (image_templates_pending()) load_image_template_chunk();
 
@@ -43,7 +57,8 @@ int main()
         const pid_t pid = fork();
         if (pid < 0) return false;
         if (pid == 0) {
-            u64 address = 0x1000000;
+            AddressSpace::get().init();
+            u64 address = 0;
             if (!nt_success(AddressSpace::get().map_view(address, image_size, MEM_IMAGE, PAGE_READWRITE,
                                                          -1, 0, false, {}))) _exit(3);
             bool moved = false;
@@ -53,13 +68,27 @@ int main()
             if (memory[image_offset] != (expect_hit ? original : 0) || memory[image_offset + 1] != 0) _exit(5);
             memory[image_offset] = modified;
             if (memory[image_offset] != modified) _exit(6);
+#if defined(__aarch64__)
+            if (expect_hit && image_template_code_synchronized()) {
+                u64 code = address + code_offset;
+                u64 bytes = kPage;
+                u32 old;
+                if (!nt_success(AddressSpace::get().protect(code, bytes, PAGE_EXECUTE_READ, old))) _exit(11);
+                const auto call = reinterpret_cast<unsigned(*)()>(code);
+                if (call() != 69) _exit(12);
+            }
+#endif
             _exit(nt_success(AddressSpace::get().unmap_view(address)) ? 0 : 7);
         }
         int status;
-        return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (waitpid(pid, &status, 0) != pid) return false;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
+        std::fprintf(stderr, "Image template worker failed with wait status %#x\n", status);
+        return false;
     };
 
-    if (!worker(source, true, ranges) || !worker(source, true, ranges) || !worker(source, false, different_plan))
+    if (!worker(source, true, ranges) || !worker(source, true, ranges) ||
+        !worker(source, false, different_plan) || !worker(source, false, different_protection))
         return 8;
     const int replacement = memfd_create("image-template-replacement", MFD_CLOEXEC);
     if (replacement < 0 || pwrite(replacement, &modified, 1, file_offset) != 1 ||
@@ -68,5 +97,6 @@ int main()
     if (pwrite(source, &modified, 1, file_offset) != 1 || !worker(source, false, ranges)) return 10;
     close(source);
     std::puts("Template reuse, private writes, layout mismatch, and source changes passed");
+    if (image_template_code_synchronized()) std::puts("Synchronized executable template code passed");
     return 0;
 }

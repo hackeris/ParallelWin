@@ -142,6 +142,8 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
         setenv("POCKETNT_SHARED_IMAGES", "1", 1);
     if (trace_enabled(home, "trace.image-templates"))
         setenv("POCKETNT_INHERITED_IMAGES", "1", 1);
+    if (trace_enabled(home, "trace.image-template-sync"))
+        setenv("POCKETNT_SYNC_IMAGE_TEMPLATES", "1", 1);
     if (trace_enabled(home, "trace.startup")) {
         setenv("POCKETNT_EXPLORER_STARTUP", "1", 1);
         setenv("POCKETNT_LOGTIME", "1", 1);
