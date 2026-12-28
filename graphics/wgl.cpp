@@ -29,8 +29,9 @@ constexpr Extension kOptionalExtensions[] = {
     {kTimerQueries, "GL_ARB_timer_query"},
     {kAdvancedBlend, "GL_KHR_blend_equation_advanced"},
     {kAdvancedBlend, "GL_KHR_blend_equation_advanced_coherent"},
+    {kDualBlend, "GL_ARB_blend_func_extended"},
 };
-constexpr uint32_t kOptionalFeatures = kSamplerObjects | kTimerQueries | kAdvancedBlend;
+constexpr uint32_t kOptionalFeatures = kSamplerObjects | kTimerQueries | kAdvancedBlend | kDualBlend;
 
 struct KmtEscape {
     UINT adapter, device, type, flags;
@@ -369,6 +370,20 @@ GLint location(Op op, GLuint program, const GLchar* name)
 
 GLint APIENTRY get_attrib_location(GLuint program, const GLchar* name) { return location(Op::GetAttribLocation, program, name); }
 GLint APIENTRY get_uniform_location(GLuint program, const GLchar* name) { return location(Op::GetUniformLocation, program, name); }
+GLint APIENTRY get_frag_data_location(GLuint program, const GLchar* name) { return location(Op::GetFragDataLocation, program, name); }
+GLint APIENTRY get_frag_data_index(GLuint program, const GLchar* name) { return location(Op::GetFragDataIndex, program, name); }
+
+void APIENTRY bind_frag_data_location_indexed(GLuint program, GLuint color, GLuint index, const GLchar* name)
+{
+    const auto size = std::strlen(name) + 1;
+    if (size <= kTransferBytes) gl_call(Op::BindFragDataLocationIndexed, {program, color, index}, name, size);
+}
+
+void APIENTRY bind_frag_data_location(GLuint program, GLuint color, const GLchar* name)
+{
+    const auto size = std::strlen(name) + 1;
+    if (size <= kTransferBytes) gl_call(Op::BindFragDataLocation, {program, color}, name, size);
+}
 
 void APIENTRY uniform_1i(GLint location, GLint value)
 {
@@ -449,6 +464,11 @@ void APIENTRY blend_equation(GLenum mode)
         blend_equation_separate(mode, mode);
 }
 void APIENTRY blend_barrier() { gl_call(Op::BlendBarrier); }
+void APIENTRY blend_color(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+{
+    gl_call(Op::BlendColor, {std::bit_cast<uint32_t>(r), std::bit_cast<uint32_t>(g),
+                            std::bit_cast<uint32_t>(b), std::bit_cast<uint32_t>(a)});
+}
 void APIENTRY blend_func_separate(GLenum src_rgb, GLenum dst_rgb, GLenum src_alpha, GLenum dst_alpha)
 {
     gl_call(Op::BlendFuncSeparate, {src_rgb, dst_rgb, src_alpha, dst_alpha});
@@ -1157,6 +1177,17 @@ EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name)
     }
     if ((current.state->features & kAdvancedBlend) && std::strcmp(name, "glBlendBarrierKHR") == 0)
         return reinterpret_cast<PROC>(blend_barrier);
+    if (current.state->features & kDualBlend) {
+        const GlFunction dual_functions[] = {
+            GL_FUNCTION("glBlendColor", blend_color),
+            GL_FUNCTION("glBindFragDataLocation", bind_frag_data_location),
+            GL_FUNCTION("glBindFragDataLocationIndexed", bind_frag_data_location_indexed),
+            GL_FUNCTION("glGetFragDataLocation", get_frag_data_location),
+            GL_FUNCTION("glGetFragDataIndex", get_frag_data_index),
+        };
+        for (const auto& fn : dual_functions)
+            if (std::strcmp(name, fn.name) == 0) return fn.proc;
+    }
 #undef GL_FUNCTION
     return nullptr;
 }
@@ -1461,6 +1492,10 @@ EXPORT void APIENTRY glScissor(GLint x, GLint y, GLsizei width, GLsizei height)
 EXPORT void APIENTRY glPolygonMode(GLenum face, GLenum mode) { gl_call(Op::PolygonMode, {face, mode}); }
 
 EXPORT void APIENTRY glBlendFunc(GLenum src, GLenum dst) { blend_func_separate(src, dst, src, dst); }
+EXPORT void APIENTRY glColorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha)
+{
+    gl_call(Op::ColorMask, {red, green, blue, alpha});
+}
 
 EXPORT void APIENTRY glGenTextures(GLsizei count, GLuint* names) { create_names(Op::GenTextures, count, names); }
 EXPORT void APIENTRY glDeleteTextures(GLsizei count, const GLuint* names) { delete_names(Op::DeleteTextures, count, names); }

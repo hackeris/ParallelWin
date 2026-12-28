@@ -404,7 +404,18 @@ done
 
 使用当前补丁重新运行 `scripts/build-zink.sh`，再构建签名 Release 包。SLG-W10 的 Maleoon 920 缺少校准时间戳扩展，Zink 从 GPU 查询取得已换算为纳秒的时间戳。Release 1000118 在此路径上重复换算同步时间戳，探针检出读数相差约 156 倍。修正后，签名 Release 1000119 的 ARM64 和 x64 探针均通过 Core、兼容上下文的计时验证，x64 采样器绘制与窗口上屏回归也通过。
 
-「检测图形」在 SLG-W10 上报告 `dualSrcBlend 0`、`rasterizationOrderColorAttachmentAccess 0`、`shaderTileImageColorReadAccess 1`。当前 Mesa 将双源混合作为 OpenGL 3.3 的条件，设备拒绝 3.3 Core 上下文后，3.2 Core 的着色器绘制和像素读回通过。 [OpenGL 双源混合规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_blend_func_extended.txt)
+### OpenGL 3.3 和双源混合
+
+「检测图形」在 SLG-W10 上报告 `dualSrcBlend 0` 和 `shaderTileImageColorReadAccess 1`。Zink 在片元着色器中读取当前颜色，结合应用的两个片元输出和混合状态计算目标像素。此路径公开 `GL_ARB_blend_func_extended`，支持一个双源混合的绘制缓冲区。签名 Release 1000127 在 Maleoon 920 上通过了 ARM64 和 x64 的 OpenGL 3.3 Core 前向兼容上下文测试。Zink 返回的版本为 4.0 Core。 [OpenGL 双源混合规范](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_blend_func_extended.txt) · [Vulkan 片元颜色附件读取](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
+
+使用当前 Mesa 补丁重新运行 `scripts/build-zink.sh`，再构建签名 Release 包。开启图形加速，用「导入并启用 OpenGL 加速」导入探针，传入 `msaa` 可额外验证 4× 多采样。探针使用 GLSL 330，核对重叠图元、混合常量、颜色写入掩码、逐样本读取和基于 Alpha 的样本覆盖率。检查窗口上屏和日志中的 `OPENGL_DUAL_SOURCE_OK`。
+
+```bash
+for cpu in aarch64 x86_64; do
+  zig c++ -target "$cpu-windows-gnu" -O2 -std=c++20 tests/opengl-dual-source.cpp \
+    -o "ParallelWin-OpenGL33-$cpu.exe" -lopengl32 -lgdi32 -luser32
+done
+```
 
 ### OpenGL 高级混合
 

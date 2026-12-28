@@ -1,0 +1,19 @@
+diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+--- a/driver/common/opengl_bridge.hpp
++++ b/driver/common/opengl_bridge.hpp
+@@ -13,6 +13,7 @@
+ constexpr uint32_t kSamplerObjects = 0x1;  // Bind reply feature bits.
+ constexpr uint32_t kTimerQueries = 0x2;
+ constexpr uint32_t kAdvancedBlend = 0x4;
++constexpr uint32_t kDualBlend = 0x8;
+ 
+ enum class Op : uint32_t {
+     Create,  // major, minor, core profile, context flags
+@@ -50,6 +51,7 @@
+     GenSamplers, DeleteSamplers, IsSampler, BindSampler, SetSamplerParameter, GetSamplerParameter,
+     GenQueries, DeleteQueries, IsQuery, BeginQuery, EndQuery, QueryCounter, GetQuery, GetQueryObject, GetInteger64v,
+     BlendEquation, BlendBarrier,
++    BlendColor, BindFragDataLocation, BindFragDataLocationIndexed, GetFragDataLocation, GetFragDataIndex, ColorMask,
+ };
+ 
+ enum class QueryValue : uint32_t { Int, UnsignedInt, Int64, UnsignedInt64 };

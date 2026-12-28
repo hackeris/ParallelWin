@@ -32,6 +32,7 @@ struct OpenGL {
     GL_ENTRY(GetFloatv);
     GL_ENTRY(Viewport);
     GL_ENTRY(ClearColor);
+    GL_ENTRY(ColorMask);
     GL_ENTRY(Clear);
     GL_ENTRY(ClearDepth);
     GL_ENTRY(DepthFunc);
@@ -52,6 +53,7 @@ struct OpenGL {
     GL_ENTRY(BlendEquationSeparate);
     GL_ENTRY(BlendFuncSeparate);
     GL_ENTRY(BlendBarrierKHR);
+    GL_ENTRY(BlendColor);
     GL_ENTRY(ActiveTexture);
     GL_ENTRY(GenTextures);
     GL_ENTRY(BindTexture);
@@ -138,6 +140,10 @@ struct OpenGL {
     GL_ENTRY(DisableVertexAttribArray);
     GL_ENTRY(GetAttribLocation);
     GL_ENTRY(GetUniformLocation);
+    GL_ENTRY(BindFragDataLocation);
+    GL_ENTRY(BindFragDataLocationIndexed);
+    GL_ENTRY(GetFragDataLocation);
+    GL_ENTRY(GetFragDataIndex);
     GL_ENTRY(Uniform1i);
     GL_ENTRY(Uniform1fv);
     GL_ENTRY(Uniform2fv);
@@ -248,6 +254,7 @@ struct Context {
     bool sampler_objects = false;
     bool timer_queries = false;
     bool advanced_blend = false;
+    bool dual_blend = false;
     bool restart_supported = false, fixed_restart_supported = false;
     std::array<ArrayState, static_cast<size_t>(ClientArray::Count)> arrays{};
     GLuint client_buffer = 0;
@@ -317,12 +324,14 @@ public:
             if (!bind(context, a[0], a[1])) return {};
             return {1, (context.sampler_objects ? kSamplerObjects : 0) |
                        (context.timer_queries ? kTimerQueries : 0) |
-                       (context.advanced_blend ? kAdvancedBlend : 0), 0};
+                       (context.advanced_blend ? kAdvancedBlend : 0) |
+                       (context.dual_blend ? kDualBlend : 0), 0};
         }
         if (request.op == Op::ShareLists) return {share_lists(context, a[0]), 0, 0};
         if (request.op >= Op::GenSamplers && request.op <= Op::GetSamplerParameter && !context.sampler_objects) return {};
         if (request.op >= Op::GenQueries && request.op <= Op::GetInteger64v && !context.timer_queries) return {};
         if ((request.op == Op::BlendEquation || request.op == Op::BlendBarrier) && !context.advanced_blend) return {};
+        if (request.op >= Op::BlendColor && request.op <= Op::GetFragDataIndex && !context.dual_blend) return {};
         if (!select(context)) return {};
 
         auto* text = static_cast<char*>(transfer_);
@@ -348,6 +357,10 @@ public:
         case Op::ClearColor:
             gl_.ClearColor(std::bit_cast<float>(a[0]), std::bit_cast<float>(a[1]),
                            std::bit_cast<float>(a[2]), std::bit_cast<float>(a[3]));
+            break;
+        case Op::ColorMask:
+            if (!gl_.ColorMask) return {};
+            gl_.ColorMask(a[0] != 0, a[1] != 0, a[2] != 0, a[3] != 0);
             break;
         case Op::Clear: gl_.Clear(a[0]); break;
         case Op::ClearDepth: gl_.ClearDepth(std::bit_cast<double>((uint64_t(a[1]) << 32) | a[0])); break;
@@ -381,6 +394,8 @@ public:
         case Op::BlendEquationSeparate: gl_.BlendEquationSeparate(a[0], a[1]); break;
         case Op::BlendFuncSeparate: gl_.BlendFuncSeparate(a[0], a[1], a[2], a[3]); break;
         case Op::BlendBarrier: gl_.BlendBarrierKHR(); break;
+        case Op::BlendColor: gl_.BlendColor(std::bit_cast<float>(a[0]), std::bit_cast<float>(a[1]),
+                                           std::bit_cast<float>(a[2]), std::bit_cast<float>(a[3])); break;
         case Op::ActiveTexture: gl_.ActiveTexture(a[0]); break;
         case Op::BindTexture: gl_.BindTexture(a[0], a[1]); break;
         case Op::TexParameteri: gl_.TexParameteri(a[0], a[1], a[2]); break;
@@ -542,11 +557,23 @@ public:
         case Op::EnableVertexAttribArray: gl_.EnableVertexAttribArray(a[0]); break;
         case Op::DisableVertexAttribArray: gl_.DisableVertexAttribArray(a[0]); break;
         case Op::GetAttribLocation:
-        case Op::GetUniformLocation: {
+        case Op::GetUniformLocation:
+        case Op::GetFragDataLocation:
+        case Op::GetFragDataIndex: {
             if (!request.input_size || text[request.input_size - 1] != '\0') return {};
-            auto lookup = request.op == Op::GetAttribLocation ? gl_.GetAttribLocation : gl_.GetUniformLocation;
-            return {1, static_cast<uint32_t>(lookup(a[0], text)), 0};
+            switch (request.op) {
+            case Op::GetAttribLocation: return {1, static_cast<uint32_t>(gl_.GetAttribLocation(a[0], text)), 0};
+            case Op::GetUniformLocation: return {1, static_cast<uint32_t>(gl_.GetUniformLocation(a[0], text)), 0};
+            case Op::GetFragDataLocation: return {1, static_cast<uint32_t>(gl_.GetFragDataLocation(a[0], text)), 0};
+            default: return {1, static_cast<uint32_t>(gl_.GetFragDataIndex(a[0], text)), 0};
+            }
         }
+        case Op::BindFragDataLocation:
+        case Op::BindFragDataLocationIndexed:
+            if (!request.input_size || text[request.input_size - 1] != '\0') return {};
+            if (request.op == Op::BindFragDataLocation) gl_.BindFragDataLocation(a[0], a[1], text);
+            else gl_.BindFragDataLocationIndexed(a[0], a[1], a[2], text);
+            break;
         case Op::Uniform1i: gl_.Uniform1i(a[0], a[1]); break;
         case Op::UniformFloats: {
             const auto components = a[1];
@@ -829,7 +856,9 @@ private:
         case GL_CURRENT_COLOR:
         case GL_CURRENT_TEXTURE_COORDS:
         case GL_CURRENT_RASTER_POSITION:
-        case GL_COLOR_CLEAR_VALUE: count = 4; break;
+        case GL_COLOR_CLEAR_VALUE:
+        case GL_BLEND_COLOR:
+        case GL_COLOR_WRITEMASK: count = 4; break;
         case GL_CURRENT_NORMAL: count = 3; break;
         case GL_ALIASED_LINE_WIDTH_RANGE:
         case GL_ALIASED_POINT_SIZE_RANGE:
@@ -840,6 +869,7 @@ private:
         case GL_SAMPLER_BINDING:
         case GL_TIMESTAMP:
         case GL_BLEND_ADVANCED_COHERENT_KHR:
+        case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS:
         case GL_DEPTH_CLEAR_VALUE: break;
         default: return {};
         }
@@ -940,7 +970,8 @@ private:
         uint32_t count = 1;
         switch (name) {
         case GL_VIEWPORT:
-        case GL_SCISSOR_BOX: count = 4; break;
+        case GL_SCISSOR_BOX:
+        case GL_COLOR_WRITEMASK: count = 4; break;
         case GL_POLYGON_MODE: count = 2; break;
         case GL_NUM_EXTENSIONS:
         case GL_MAJOR_VERSION:
@@ -970,6 +1001,7 @@ private:
         case GL_BLEND_EQUATION_RGB:
         case GL_BLEND_EQUATION_ALPHA:
         case GL_BLEND_ADVANCED_COHERENT_KHR:
+        case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS:
         case GL_DRAW_FRAMEBUFFER_BINDING:
         case GL_READ_FRAMEBUFFER_BINDING:
         case GL_RENDERBUFFER_BINDING:
@@ -1129,6 +1161,9 @@ private:
             context.advanced_blend = gl_.BlendEquation && gl_.BlendBarrierKHR &&
                 gl_.has_extension(major, "GL_KHR_blend_equation_advanced") &&
                 gl_.has_extension(major, "GL_KHR_blend_equation_advanced_coherent");
+            context.dual_blend = gl_.BlendColor && gl_.BindFragDataLocation && gl_.BindFragDataLocationIndexed &&
+                gl_.GetFragDataLocation && gl_.GetFragDataIndex &&
+                (major > 3 || (major == 3 && minor >= 3) || gl_.has_extension(major, "GL_ARB_blend_func_extended"));
             if (!context.core) {
                 context.restart_supported = major > 3 || (major == 3 && minor >= 1);
                 const auto* extensions = reinterpret_cast<const char*>(gl_.GetString(GL_EXTENSIONS));
