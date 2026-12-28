@@ -387,6 +387,15 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/d3d11-mips.cpp \
 
 签名 Release 1000093 在 SLG-W10 的 Maleoon 920 上通过 ARM64 和 x64 探针，两种架构在下文的 Vulkan 1.2 兼容档中也通过。RGBA8 和 BGRA8 的无类型资源通过 sRGB 视图生成缩小层级时，黑白棋盘格的 RGB 读回值从上一版的 128 修正为 188。RGBA16 半精度浮点视图中，0 与 2 的平均值为 1。两种架构也通过了 BGRA8 和 BGRA8 sRGB 的 2×、4× MSAA 绘制、解析和读回复测。Vulkan 1.2 兼容档的 x64 硬件交换链上屏后，设备截图中的窗口内容与测试颜色一致。
 
+复测 Direct3D 11 的纹理 UAV 清除时，开启「图形加速」，运行探针并查看 `D3D11_UAV_CLEAR`。复测 x64 时，将编译目标换为 `x86_64-windows-gnu`。传入 `warp` 可使用 Windows 软件驱动做对照。
+
+```bash
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 tests/d3d11-uav-clear.cpp \
+  -o ParallelWin-D3D11-UAV-Clear.exe -ld3d11
+```
+
+签名 Release 1000109 在 SLG-W10 上通过 ARM64 和 x64 的纹理读回。x64 探针在同一设备的 Vulkan 1.2 兼容档也通过。整数清除保留每个通道指定的低位，浮点清除按视图格式编码。纹理底层格式与清除格式不一致，或视图只选中 3D 纹理的部分深度切片时，渲染器顺序复用一张单切片临时图像。探针逐个检查 mip 层、数组切片和 3D 深度切片，在视图外核对初始值。 [Direct3D 整数清除](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-clearunorderedaccessviewuint) · [Direct3D 3D 纹理 UAV](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_tex3d_uav) · [Vulkan 图像拷贝](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdCopyImage.html)
+
 渲染器根据驱动报告的队列和设备能力选择路径。调试时，在应用的 `files/hondows/gpu.experimental` 写入 `2` 可在支持的设备上强制验证 Vulkan 1.2 路径，并关闭宿主查询重置、几何着色器、双源混合、逻辑操作和空描述符。SLG-W10 的 Maleoon 920 已通过这个档位的拷贝、绘制和时间戳测试，以及 Direct3D 11 硬件绘制和像素读回。Maleoon 916 需要在实际设备上验证原生子进程、外部内存、客体像素读回与上屏。 [鸿蒙原生子进程接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/capi-native-child-process-h)
 
 项目使用 [GPL-3.0](LICENSE)。

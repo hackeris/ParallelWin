@@ -1,0 +1,126 @@
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -2486,22 +2486,113 @@
+     g_now->read_size.push_back(bytes);
+ }
+
++// ClearUnorderedAccessViewUint writes the low bits of each channel.
++u32 uint_clear_format(u32 dxgi, VkClearColorValue& value) {
++    auto& v = value.uint32;
++    u32 format = 0, mask = ~0u;
++    switch (multisample_family(dxgi)) {
++    case 1: return 3;   // RGBA32
++    case 5: return 7;   // RGB32
++    case 9: format = 12; mask = 0xffff; break;  // RGBA16
++    case 15: return 17;  // RG32
++    case 23:  // RGB10A2
++        v[3] &= 3;
++        format = 25;
++        mask = 0x3ff;
++        break;
++    case 26:  // R11G11B10
++        v[0] = (v[0] & 0x7ff) | ((v[1] & 0x7ff) << 11) | ((v[2] & 0x3ff) << 22);
++        return 42;  // Pack the channels into R32_UINT.
++    case 27: format = 30; mask = 0xff; break;  // RGBA8
++    case 33: format = 36; mask = 0xffff; break;  // RG16
++    case 39: return 42;  // R32
++    case 48: format = 50; mask = 0xff; break;  // RG8
++    case 53: format = 57; mask = 0xffff; break;  // R16
++    case 65: v[0] = v[3]; [[fallthrough]];  // A8
++    case 60: format = 62; mask = 0xff; break;  // R8
++    case 85:  // B5G6R5
++        v[0] = ((v[0] & 31) << 11) | ((v[1] & 63) << 5) | (v[2] & 31);
++        return 57;
++    case 86:  // B5G5R5A1
++        v[0] = ((v[3] & 1) << 15) | ((v[0] & 31) << 10) | ((v[1] & 31) << 5) | (v[2] & 31);
++        return 57;
++    case 90: case 92:  // BGRA8 and BGRX8
++        v[0] = ((v[3] & 255) << 24) | ((v[0] & 255) << 16) | ((v[1] & 255) << 8) | (v[2] & 255);
++        return 42;
++    case 115:  // B4G4R4A4
++        v[0] = ((v[3] & 15) << 12) | ((v[0] & 15) << 8) | ((v[1] & 15) << 4) | (v[2] & 15);
++        return 57;
++    default: return 0;
++    }
++    for (u32& component : v) component &= mask;
++    return format;
++}
++
++void clear_image_uav(const View& view, const ClearCmd& command) {
++    const Image& image = *view.image;
++    const u32 mip = view.is.mip, first = view.is.first;
++    if (image.deep || image.format.block != 1 || image.is.samples > 1 || mip >= image.is.mips) return;
++    const bool volume = image.is.dimension == 3;
++    const u32 layers = volume ? image.depth(mip) : image.is.layers;
++    if (first >= layers) return;
++    const u32 count = std::min(std::max(1u, view.is.count), layers - first);
++
++    VkClearColorValue value{};
++    u32 format = view.is.format;
++    if (command.flags & 1) {
++        std::memcpy(value.uint32, command.u, sizeof(value.uint32));
++        format = uint_clear_format(format, value);
++    } else {
++        std::memcpy(value.float32, command.f, sizeof(value.float32));
++    }
++    const auto typed_format = format_of(format);
++    if (!typed_format.color || typed_format.bytes != image.format.bytes || typed_format.block != 1) {
++        log("[gpu] cannot clear UAV format %u of image format %u", view.is.format, image.is.format);
++        return;
++    }
++
++    const bool whole_depth = first == 0 && count == layers;
++    if (image.vk() == typed_format.color && (!volume || whole_depth)) {
++        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, volume ? 0 : first, volume ? 1 : count};
++        vkCmdClearColorImage(g_cmd, image.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
++        return;
++    }
++
++    // Clear in the view's encoding and copy the bits into each selected slice.
++    // Vulkan's direct image clear cannot address individual slices of a 3D mip.
++    ImageCmd scratch{};
++    scratch.format = format;
++    scratch.dimension = image.is.dimension;
++    scratch.width = image.width(mip);
++    scratch.height = image.height(mip);
++    scratch.depth = scratch.mips = scratch.layers = scratch.samples = 1;
++    const auto typed = temporary_image(scratch);
++    if (!typed) return;
++
++    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    vkCmdClearColorImage(g_cmd, typed->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
++    barrier();
++    std::vector<VkImageCopy> copies(count);
++    for (u32 i = 0; i < count; ++i) {
++        const u32 slice = first + i;
++        auto& copy = copies[i];
++        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++        copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, volume ? 0 : slice, 1};
++        copy.dstOffset.z = volume ? int32_t(slice) : 0;
++        copy.extent = {scratch.width, scratch.height, 1};
++    }
++    vkCmdCopyImage(g_cmd, typed->image, VK_IMAGE_LAYOUT_GENERAL, image.image, VK_IMAGE_LAYOUT_GENERAL,
++                   count, copies.data());
++}
++
+ void clear_uav(const ClearCmd& c) {
+     View* v = g_views.get(c.view);
+     if (!v) return;
+     outside();
+     g_dirty = true;
++    if (v->image) return clear_image_uav(*v, c);
++
+     Format f = format_of(v->is.format);
+-    if (v->image) {
+-        VkClearColorValue x;
+-        memcpy(&x, c.u, 16);
+-        if ((c.flags & 1) && f.type == 0) {  // the bits of a format with numbers: only for what a uint view would be
+-            for (int i = 0; i < 4; ++i) x.float32[i] = float(c.u[i]) / 255.f;
+-        }
+-        VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, v->is.mip, 1, v->image->is.dimension == 3 ? 0 : v->is.first, v->image->is.dimension == 3 ? 1 : std::max(1u, v->is.count)};
+-        vkCmdClearColorImage(g_cmd, v->image->image, VK_IMAGE_LAYOUT_GENERAL, &x, 1, &r);
+-        return;
+-    }
+     Buffer* b = g_buffers.get(v->is.resource);
+     if (!b) return;
+     bool raw = (v->is.flags & 1) || !f.color;
