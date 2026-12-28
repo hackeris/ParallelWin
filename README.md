@@ -191,6 +191,15 @@ zig c++ -target aarch64-windows-gnu -O2 -s -Wl,--subsystem,windows \
   tests/explorer-cpu.cpp -o ExplorerCpu.exe
 ```
 
+Release 1000201 把已读注册表父键的子键名称存放在连续缓冲区，打开或枚举到某个子键时才为它分配对象。平板上四次新进程样本中，首次打开包含 6714 个子键的 CLSID 中位数从 2.29 ms 降到 1.47 ms，包含 25487 个子键的 Interface 从 7.98 ms 降到 5.77 ms。Android 对照中位数分别为 1.59 ms 和 5.54 ms。两边的子键数量、枚举顺序及忽略大小写的查找均通过回归。
+
+在 Windows 中运行以下探针，每个进程向 C 盘的 `RegistryChildren.txt` 追加一组首开和枚举结果。跨进程重命名和日志回放由 `tests/registry-replay.cpp` 覆盖。关闭映像复用后的三次 Explorer 冷启动分别为 1.83、1.63、1.66 秒，开启复用后的两次分别为 1.97、1.91 秒。同版本首次打开「此电脑」到盘符可见为 0.82–0.83 秒。
+
+```bash
+zig c++ -target aarch64-windows-gnu -O2 -s -Wl,--subsystem,windows \
+  tests/registry-children.cpp -o RegistryChildren.exe -ladvapi32
+```
+
 在同一实验构建中，串行读取和缓存同步的两次冷启动为 1.75 和 2.02 秒，并行读取以及并行读取加缓存同步的样本分别为 1.96 和 1.91 秒。新进程写入 8 MiB 已分配内存的拷贝中位数为鸿蒙 0.43 ms、Android 0.35 ms。换成尚未触及的匿名页后为 4.29 和 1.71 ms。同一 Windows 文件读入新页的中位数为 6.58 和 2.84 ms，读入已分配页为 1.71 和 0.99 ms。
 
 在两台设备的同一 Windows 镜像中运行下列探针，结果写入 C 盘的 `PeIoProbe.txt`。探针以 `shell32.dll` 为输入，重复读取相同的 8 MiB，并核对每次读到的内容。
