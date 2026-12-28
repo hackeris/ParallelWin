@@ -104,6 +104,17 @@ Release 1000092 在 SLG-W10 上验证了 C、D、E 盘的带备份替换保存�
 
 签名 Release 1000128 在同一台平板上复测时，先确认新会话中尚未启动 `explorer.exe`，选中回收站后按 Enter。以平板截图为观察点，约 6 秒后首次出现资源管理器窗口。该次测量覆盖从启动 Explorer 到窗口首次上屏，与下文测量的窗口内「此电脑」导航对应两个操作。
 
+Release 1000153 在 SLG-W10 上复测同一操作，首次上屏出现约 16 秒的慢样本，另一次采样约 5 秒。Android YLE-W09 使用同一 PocketNT v0.2.5 提交和同一简体中文 Windows 11 25H2 ARM64 专业版，首次上屏约 1–2 秒。两台设备的 `explorer.exe` 与 `ntdll.dll` 的 SHA-256 一致，Windows DPI 均为 240，桌面分辨率分别为 2800×1840 和 3000×1920。在 Explorer UI 线程上，一次对应的嵌套窗口创建在鸿蒙用时 821 ms，发起 29284 次系统调用，Android 用时 49 ms，发起 28971 次。两边该段均调用 `NtWaitForSingleObject` 约 2.05 万次。鸿蒙上此服务在处理函数内的中位数为 0.78 µs，完整调用还包括客体进入宿主与返回客体的过程。
+
+可把同一个 ARM64 探针放到两个客体的 C 盘根目录，在「运行」中打开 `C:\ExplorerHostProbe.exe`。探针在 `C:\ExplorerHostProbe.txt` 记录纯计算、NT 查询、零超时事件轮询、Win32k 属性查询和窗口回调，以及 GDI 填充的单次平均耗时。使用同一客体 DPI，并记录鸿蒙会话是否启用了 `trace.latency` 或 `trace.explorer`。这两项会停用 Win32k 直调。
+
+在上述两台真机上运行探针，三轮中位数显示零超时事件轮询在鸿蒙约 35 µs，Android 约 0.95 µs。窗口回调分别约 82 µs 和 1.94 µs。鸿蒙关闭采样并启用现有直调时，属性查询约 0.24 µs，采样时走异常入口约 41 µs。宿主最小异常往返在鸿蒙 NCP 内实测 `BRK` 约 17–18 µs、`UDF` 约 16–17 µs，Android 上两者均约 1.2 µs。这一差距随 Explorer 的大量短调用累积。
+
+```bash
+zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/explorer-host-probe.cpp \
+  -o ExplorerHostProbe.exe -luser32 -lgdi32
+```
+
 开发验收使用应用私有目录中的 `install.log`、`session.log` 和 `graphics.log`。原生图形探针通过 HarmonyOS Create IPC 子进程查询 Vulkan 驱动与外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
 上架验证使用平行窗的包名和发布签名，确认客体代码执行所需的权限和坚盾守护模式下的应用行为。 [华为受限开放权限](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/restricted-permissions/)
