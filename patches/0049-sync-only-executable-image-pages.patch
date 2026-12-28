@@ -1,0 +1,55 @@
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index 1207e27..6288794 100644
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -445,12 +445,19 @@ static void pieces_ready(u64 at, const ImageInfo& img, u64 bytes) {
+     pieces_mapped(start, bytes);
+ }
+ 
++static std::pair<u64, u64> section_pages(u64 at, const ImageInfo& img, const ImageInfo::Sec& sc) {
++    const u64 start = at + align_down(sc.va, kPage);
++    const u64 end = std::min(at + img.size_of_image,
++                            align_up(at + sc.va + std::max(sc.vsize, sc.raw_size), kPage));
++    return {start, end};
++}
++
+ static bool protect_section(u64 at, const ImageInfo& img, const ImageInfo::Sec& sc, u32 prot) {
+-    u64 sb = at + align_down(sc.va, kPage);
+-    u64 ss = align_up(at + sc.va + std::max(sc.vsize, sc.raw_size), kPage) - sb;
++    auto [start, end] = section_pages(at, img, sc);
++    if (start >= end) return true;
++    u64 size = end - start;
+     u32 old;
+-    if (sb + ss > at + img.size_of_image) ss = at + img.size_of_image - sb;
+-    return sb >= at + img.size_of_image || !ss || nt_success(AddressSpace::get().protect(sb, ss, prot, old));
++    return nt_success(AddressSpace::get().protect(start, size, prot, old));
+ }
+ 
+ // ---- images that processes share ----
+@@ -715,6 +722,8 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+     }
+     StartupSpan mapping("map-image", count, file);
+     const ImageInfo& img = sec->img;
++    if (count && (sec->attrs & 0x11000000u) == 0x11000000u)
++        StartupSpan inspection("image-data-view", true, file);
+     // A 32-bit program that looks into a 64-bit file has to get it where its pointers reach.
+     const u64 below = img.wide ? zero_bits : 0;
+     Origin o;
+@@ -762,7 +771,16 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+     settle(gp<u8>(at), img, at);
+     relocate_image.finish();
+     StartupSpan icache("image-instruction-cache", count, file);
+-    __builtin___clear_cache(gp<char>(at), gp<char>(at + align_up(img.size_of_image, kPage) + behind));
++    // Data and resource pages will never be fetched as instructions at load time.
++    for (const auto& sc : img.sections) {
++        if (!runs_code(sc)) continue;
++        const auto [start, end] = section_pages(at, img, sc);
++        if (start < end) __builtin___clear_cache(gp<char>(start), gp<char>(end));
++    }
++    if (behind) {
++        const u64 start = at + align_up(img.size_of_image, kPage);
++        __builtin___clear_cache(gp<char>(start), gp<char>(start + behind));
++    }
+     icache.finish();
+     StartupSpan protect("image-protect", count, file);
+     pieces_ready(at, img, behind);

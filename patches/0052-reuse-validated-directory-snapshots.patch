@@ -1,0 +1,283 @@
+diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
+index 5049b03..2cd4fb6 100644
+--- a/kernel/src/fs.cpp
++++ b/kernel/src/fs.cpp
+@@ -8,6 +8,7 @@
+ #include <time.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <mutex>
+ #include <unordered_map>
+ #include <vector>
+@@ -105,12 +106,15 @@ struct Listing {
+     bool twins = false;    // there are names that differ in case only
+     int watch = -1;
+     std::unordered_map<std::u16string, std::string> names;  // folded, and as they are
++    std::shared_ptr<const DirectoryNames> sorted;
+ 
+     void add(const char* name) {
+         auto [it, fresh] = names.emplace(fold(widen(name)), name);
++        if (fresh) sorted.reset();
+         if (!fresh && it->second != name) twins = true;
+     }
+     bool read(const char* dir) {
++        sorted.reset();
+         names.clear();
+         twins = false;
+         DIR* d = opendir(dir);
+@@ -132,6 +136,7 @@ static void unwatch(Listing& l) {
+     g_watched.erase(l.watch);
+     l.watch = -1;
+     l.settled = false;
++    l.sorted.reset();
+ }
+ 
+ // Brings the listings of watched directories up to date. The host's kernel queues what happened as it happens.
+@@ -156,31 +161,25 @@ static void hear_changes() {
+             } else if (l.twins) {
+                 unwatch(l);
+             } else {
+-                l.names.erase(fold(widen(e->name)));
++                if (l.names.erase(fold(widen(e->name)))) l.sorted.reset();
+             }
+         }
+     }
+ }
+ 
+-// Finds the entry of dir whose name matches comp case-insensitively.
+-static bool find_entry(const std::string& dir, const std::string& comp, std::string& out) {
+-    struct stat sb;
+-    std::string exact = dir + "/" + comp;
+-    if (lstat(exact.c_str(), &sb) == 0) {
+-        out = comp;
+-        return true;
+-    }
+-    const char* path = dir.empty() ? "/" : dir.c_str();
+-    if (stat(path, &sb) != 0) return false;
+-    std::u16string want = fold(widen(comp));
+-    std::lock_guard lk(g_listings_mu);
++// g_listings_mu is held. Both lookup and enumeration use this validation.
++static Listing* directory_listing(const std::string& dir, const char* path, const struct stat& sb) {
+     hear_changes();
+     if (g_listings.size() > 512) {
+         for (auto& [d, l] : g_listings) unwatch(l);
+         g_listings.clear();
+     }
+     Listing& l = g_listings[dir];
+-    if (l.watch >= 0 && (l.dev != sb.st_dev || l.ino != sb.st_ino)) unwatch(l);  // another directory by that name
++    if (l.dev != sb.st_dev || l.ino != sb.st_ino) {  // another directory by that name
++        unwatch(l);
++        l.settled = false;
++        l.sorted.reset();
++    }
+     if (l.watch < 0 && (!l.settled || l.changed.tv_sec != sb.st_mtim.tv_sec || l.changed.tv_nsec != sb.st_mtim.tv_nsec)) {
+         // The watch comes first: what happens while the directory is read is then heard after it.
+         if (l.names.size() >= kLarge && on_disk(path)) {
+@@ -190,7 +189,11 @@ static bool find_entry(const std::string& dir, const std::string& comp, std::str
+             if (l.watch >= 0) {
+                 // One directory has one watch, also when two paths lead there.
+                 std::string& whose = g_watched[l.watch];
+-                if (auto other = g_listings.find(whose); !whose.empty() && whose != dir && other != g_listings.end()) other->second.watch = -1, other->second.settled = false;
++                if (auto other = g_listings.find(whose); !whose.empty() && whose != dir && other != g_listings.end()) {
++                    other->second.watch = -1;
++                    other->second.settled = false;
++                    other->second.sorted.reset();
++                }
+                 whose = dir;
+             }
+         }
+@@ -202,15 +205,63 @@ static bool find_entry(const std::string& dir, const std::string& comp, std::str
+         l.settled = (now.tv_sec - sb.st_mtim.tv_sec) * 1000000000ll + now.tv_nsec - sb.st_mtim.tv_nsec > 50000000;
+         if (!l.read(path)) {
+             unwatch(l);
+-            return false;
++            return nullptr;
+         }
+     }
+-    auto it = l.names.find(want);
+-    if (it == l.names.end()) return false;
++    return &l;
++}
++
++// Finds the entry of dir whose name matches comp case-insensitively.
++static bool find_entry(const std::string& dir, const std::string& comp, std::string& out) {
++    struct stat sb;
++    std::string exact = dir + "/" + comp;
++    if (lstat(exact.c_str(), &sb) == 0) {
++        out = comp;
++        return true;
++    }
++    const char* path = dir.empty() ? "/" : dir.c_str();
++    if (stat(path, &sb) != 0) return false;
++    std::u16string want = fold(widen(comp));
++    std::lock_guard lk(g_listings_mu);
++    const Listing* listing = directory_listing(dir, path, sb);
++    if (!listing) return false;
++    const auto it = listing->names.find(want);
++    if (it == listing->names.end()) return false;
+     out = it->second;
+     return true;
+ }
+ 
++std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string& path) {
++    struct stat sb;
++    const Volume* vol = volume_of(path);
++    if (!vol || vol->letter != u'C' || vol->optical || !on_disk(path.c_str()) ||
++        stat(path.c_str(), &sb) != 0 || access(path.c_str(), R_OK | X_OK) != 0) return {};
++    std::lock_guard lk(g_listings_mu);
++    Listing* listing = directory_listing(path, path.c_str(), sb);
++    if (!listing || listing->twins || listing->names.size() < kLarge) return {};
++    if (listing->sorted) return listing->sorted;
++
++    struct Key {
++        const std::string* name;
++        std::u16string folded;
++        int rank;
++    };
++    std::vector<Key> keys;
++    keys.reserve(listing->names.size());
++    for (const auto& [_, name] : listing->names) {
++        const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
++        keys.push_back({&name, upcase(widen(name)), rank});
++    }
++    std::sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
++        return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
++    });
++    auto names = std::make_shared<DirectoryNames>();
++    names->reserve(keys.size());
++    for (const auto& key : keys) names->push_back({*key.name, narrow(key.folded)});
++    if (listing->settled || listing->watch >= 0) listing->sorted = names;
++    return names;
++}
++
+ static bool device_name(const std::u16string& name, std::u16string& dev) {
+     static const char16_t* devs[] = {u"NUL", u"CON", u"CONIN$", u"CONOUT$", u"CONERR$", u"Nsi", u"MountPointManager", u"PntSound", u"PntAndroid"};
+     for (auto* d : devs) {
+diff --git a/kernel/src/fs.hpp b/kernel/src/fs.hpp
+index bb708a3..a5e106f 100644
+--- a/kernel/src/fs.hpp
++++ b/kernel/src/fs.hpp
+@@ -4,6 +4,7 @@
+ // \??\C:\Windows, \SystemRoot\System32 and \Device\HarddiskVolume1\... all resolve here.
+ // Lookups are case-insensitive, like NTFS, even though the host file system is not.
+ #pragma once
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -14,6 +15,15 @@ namespace pn {
+ void fs_init(const std::string& root);
+ const std::string& fs_root();
+ 
++struct DirectoryName {
++    std::string name;
++    std::string folded_utf8;
++};
++using DirectoryNames = std::vector<DirectoryName>;
++// A sorted snapshot from the local directory-name cache. Callers enumerate
++// the directory themselves if its names cannot be cached without loss.
++std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string& path);
++
+ struct Volume {
+     char16_t letter;
+     u32 number;  // of \Device\HarddiskVolume, and the end of the volume's name
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+index 057d2f5..25a6dd1 100644
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -1232,38 +1232,47 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+     bool first = !f->listed;
+     if (!f->listed || restart) {
+         StartupSpan snapshot("directory-snapshot", trace, detail);
+-        DIR* d = opendir(f->host_path.c_str());
+-        if (!d) return errno_status(errno);
+         const std::u16string mask = mask_ptr ? read_ustr(mask_ptr) : u"";
+         const std::string pattern = directory_pattern(mask);
+         // Patterns ending in .* also match names without a dot.
+         const std::string no_extension = pattern.size() > 2 && pattern.ends_with(".*")
+                                              ? pattern.substr(0, pattern.size() - 2) : "";
+-        struct Entry {
+-            std::string name;
+-            std::u16string folded;
+-            int rank;
++        const auto matches = [&](const std::string& candidate) {
++            return pattern.empty() || fnmatch(pattern.c_str(), candidate.c_str(), 0) == 0 ||
++                (!no_extension.empty() && candidate.find('.') == std::string::npos &&
++                 fnmatch(no_extension.c_str(), candidate.c_str(), 0) == 0);
+         };
+-        std::vector<Entry> matched;
+-        while (dirent* e = readdir(d)) {
+-            std::string name(e->d_name);
+-            std::u16string folded = upcase(widen(name));
+-            if (!pattern.empty()) {
+-                const std::string candidate = narrow(folded);
+-                if (fnmatch(pattern.c_str(), candidate.c_str(), 0) != 0 &&
+-                    (no_extension.empty() || candidate.find('.') != std::string::npos ||
+-                     fnmatch(no_extension.c_str(), candidate.c_str(), 0) != 0)) continue;
++        if (const auto names = cached_directory_names(f->host_path)) {
++            f->entries.clear();
++            for (const auto& entry : *names)
++                if (matches(entry.folded_utf8)) f->entries.push_back(entry.name);
++        } else {
++            DIR* d = opendir(f->host_path.c_str());
++            if (!d) {
++                snapshot.finish(5000000);
++                return errno_status(errno);
++            }
++            struct Entry {
++                std::string name;
++                std::u16string folded;
++                int rank;
++            };
++            std::vector<Entry> matched;
++            while (dirent* e = readdir(d)) {
++                std::string name(e->d_name);
++                std::u16string folded = upcase(widen(name));
++                if (!pattern.empty() && !matches(narrow(folded))) continue;
++                const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
++                matched.push_back({std::move(name), std::move(folded), rank});
+             }
+-            const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
+-            matched.push_back({std::move(name), std::move(folded), rank});
++            closedir(d);
++            std::sort(matched.begin(), matched.end(), [](const Entry& a, const Entry& b) {
++                return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
++            });
++            f->entries.clear();
++            f->entries.reserve(matched.size());
++            for (auto& entry : matched) f->entries.push_back(std::move(entry.name));
+         }
+-        closedir(d);
+-        std::sort(matched.begin(), matched.end(), [](const Entry& a, const Entry& b) {
+-            return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
+-        });
+-        f->entries.clear();
+-        f->entries.reserve(matched.size());
+-        for (auto& entry : matched) f->entries.push_back(std::move(entry.name));
+         f->listed = true;
+         f->next_entry = 0;
+         PN_TRACE("    list %s for '%s'", f->host_path.c_str(), narrow(mask).c_str());
+@@ -1281,6 +1290,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+         if (at - buf + size > len) {
+             if (!count) {
+                 put_iosb(iosb, st::BUFFER_OVERFLOW, 0);
++                entries.finish(5000000);
+                 return st::BUFFER_OVERFLOW;
+             }
+             break;
+@@ -1301,13 +1311,13 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+         ++f->next_entry;
+         if (single) break;
+     }
++    entries.finish(5000000);
+     if (!count) {
+         NTSTATUS e = first ? st::NO_SUCH_FILE : st::NO_MORE_FILES;
+         put_iosb(iosb, e, 0);
+         return e;
+     }
+     put_iosb(iosb, st::SUCCESS, used);
+-    entries.finish(5000000);
+     (void)c;
+     return st::SUCCESS;
+ }

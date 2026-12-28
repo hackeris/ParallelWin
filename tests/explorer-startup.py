@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+from time import monotonic, sleep
 
 
 @dataclass(frozen=True)
@@ -88,14 +89,14 @@ def print_report(log, capture, first_frame):
         (phase for phase in phases if phase.start >= input_start
          and (phase.start <= end or phase.name == "first-client-paint" and phase.pid == pid)
          and (phase.pid in chosen or phase.child in chosen or phase.name == "slow-service"
-              or phase.name.startswith(("image-", "map-image")))),
+              or phase.name.startswith(("image-", "map-image", "directory-")))),
         key=lambda phase: phase.start,
     )
 
     print(f"Explorer pid {pid}. Phase durations overlap where a call invokes a callback.")
     print(f"{'Phase':<25} {'PID':>7} {'After input (ms)':>16} {'Wall (ms)':>11} {'CPU (ms)':>10} {'Off CPU (ms)':>13}")
     for phase in phases:
-        if phase.name.startswith(("image-", "map-image")) or phase.name in {"slow-service", "loader-service"}:
+        if phase.name.startswith(("image-", "map-image", "directory-")) or phase.name in {"slow-service", "loader-service"}:
             continue
         low = (phase.start - input_end) / 1e6
         high = (phase.start - input_start) / 1e6
@@ -115,12 +116,14 @@ def print_report(log, capture, first_frame):
                   f"{(visible[1]-first_paint.end)/1e6:.1f} ms")
 
     for label, kinds in (("First guest loader calls", {"loader-service"}),
-                         ("Slow service bodies", {"slow-service"})):
+                         ("Slow service bodies", {"slow-service"}),
+                         ("Slow directory enumeration phases", {"directory-snapshot", "directory-entries"})):
         relevant = [phase for phase in phases if phase.name in kinds]
         if relevant:
             grouped = {}
             for phase in relevant:
-                key = (phase.pid, phase.detail)
+                detail = f"{phase.name} {phase.detail}" if phase.name.startswith("directory-") else phase.detail
+                key = (phase.pid, detail)
                 count, elapsed, cpu = grouped.get(key, (0, 0, 0))
                 grouped[key] = count + 1, elapsed + phase.wall, cpu + phase.cpu
             print(f"{label} (top 12 by CPU, nested calls overlap)")
@@ -137,16 +140,16 @@ def print_report(log, capture, first_frame):
     )
     for label, belongs in groups.items():
         stages = Counter()
-        mib = 0
+        mib = Counter()
         for phase in phases:
             if belongs(phase) and phase.name.startswith(("image-", "map-image")):
                 stages[phase.name] += phase.wall / 1e6
-                if phase.name == "image-executable-copy":
-                    mib += int(phase.detail) / 2**20
+                if phase.name in {"image-executable-copy", "image-private-code"}:
+                    mib[phase.name] += int(phase.detail) / 2**20
         if stages:
             print(f"{label} image timings (ms, accumulated across threads)")
             for stage, elapsed in stages.most_common():
-                size = f" ({mib:.1f} MiB)" if stage == "image-executable-copy" else ""
+                size = f" ({mib[stage]:.1f} MiB)" if stage in mib else ""
                 print(f"  {stage:<26} {elapsed:8.1f}{size}")
 
     images = [phase for phase in phases if phase.name == "map-image" and phase.pid == pid]
@@ -173,8 +176,6 @@ def print_report(log, capture, first_frame):
 
 
 def capture(args):
-    from PIL import Image
-
     harmony = args.platform == "harmony"
     tool = args.tool or ("hdc" if harmony else "adb")
     target = [tool, "-t" if harmony else "-s", args.device]
@@ -195,25 +196,41 @@ def capture(args):
     if re.search(r"\[process\] started.*\\explorer\.exe as child", before.read_text(), re.I):
         raise ValueError("Explorer is already running. Open a fresh Windows session first.")
 
+    click = f"uitest uiInput click {args.x} {args.y}" if harmony else f"input tap {args.x} {args.y}"
+    enter = "uitest uiInput keyEvent 2054" if harmony else "input keyevent 66"
+    command = f"set -e; {click}; echo BEFORE=$(date +%s%3N); {enter}; echo AFTER=$(date +%s%3N); "
+    timeline = args.output / "timeline"
+    session = args.output / "session.log"
+    if args.guest_only:
+        with timeline.open("w") as out:
+            subprocess.run(shell + [command], stdout=out, check=True)
+        deadline = monotonic() + 30
+        sleep(3)
+        while monotonic() < deadline:
+            get_log(session)
+            log = session.read_text()
+            if "[explorer-phase] window-visible " in log:
+                print_report(log, timeline.read_text(), None)
+                return
+            sleep(1)
+        raise ValueError("Explorer did not report a visible Windows window within 30 seconds")
+
+    from PIL import Image
+
     remote = subprocess.check_output(
         shell + ["mktemp -d /data/local/tmp/parallelwin-explorer.XXXXXXXX"], text=True,
     ).strip()
     if not re.fullmatch(r"/data/local/tmp/parallelwin-explorer\.[A-Za-z0-9]+", remote):
         raise ValueError(f"Could not create the device capture directory ({remote})")
 
-    timeline = args.output / "timeline"
-    session = args.output / "session.log"
     try:
-        click = f"uitest uiInput click {args.x} {args.y}" if harmony else f"input tap {args.x} {args.y}"
-        enter = "uitest uiInput keyEvent 2054" if harmony else "input keyevent 66"
         screenshot = "uitest screenCap -p" if harmony else "screencap -p"
-        command = (
-            f"set -e; {click}; echo BEFORE=$(date +%s%3N); {enter}; echo AFTER=$(date +%s%3N); "
+        screenshots = (
             f"for i in $(seq 1 {args.frames}); do echo START-$i-$(date +%s%3N); "
             f'{screenshot} "{remote}/$i.png" >/dev/null; echo END-$i-$(date +%s%3N); done'
         )
         with timeline.open("w") as out:
-            subprocess.run(shell + [command], stdout=out, check=True)
+            subprocess.run(shell + [command + screenshots], stdout=out, check=True)
         get_log(session)
 
         def shows_window(index):
@@ -259,6 +276,7 @@ def capture_cli(argv):
     parser.add_argument("--package")
     parser.add_argument("--tool")
     parser.add_argument("--frames", default=24, type=int)
+    parser.add_argument("--guest-only", action="store_true", help="record Windows visibility without taking screenshots")
     args = parser.parse_args(argv)
     if args.frames < 2:
         parser.error("at least two screenshots are required")

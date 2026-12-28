@@ -132,7 +132,7 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
         setenv("POCKETNT_WIN32K_DIRECT", "1", 1);
     if (trace_enabled(home, "trace.nt-direct", true))
         setenv("POCKETNT_NT_DIRECT", "1", 1);
-    if (trace_enabled(home, "trace.native-direct"))
+    if (trace_enabled(home, "trace.native-direct", true))
         setenv("POCKETNT_NATIVE_DIRECT", "1", 1);
     if (trace_enabled(home, "trace.breakpoint-traps"))
         setenv("POCKETNT_BREAKPOINT_SYSCALL_TRAP", "1", 1);

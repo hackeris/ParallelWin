@@ -1,0 +1,89 @@
+diff --git a/kernel/src/main.cpp b/kernel/src/main.cpp
+index 7f91eec..26d64b7 100644
+--- a/kernel/src/main.cpp
++++ b/kernel/src/main.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "boot.hpp"
+ #include "console.hpp"
++#include "explorer_startup.hpp"
+ #include "fs.hpp"
+ #include "log.hpp"
+ #include "nls.hpp"
+@@ -113,6 +114,8 @@ int pocketnt_main(int argc, char** argv, bool worker) {
+     } else if (i >= argc && session_socket.empty()) {
+         usage();
+     }
++    const char* program = startup_program(spec.image, spec.cmdline);
++    StartupSpan worker_init("worker-init", program, program ? program : "");
+     if (child || as_system) {
+         char prefix[24];
+         std::snprintf(prefix, sizeof(prefix), "<%d> ", static_cast<int>(getpid()));
+@@ -172,7 +175,9 @@ int pocketnt_main(int argc, char** argv, bool worker) {
+         }
+     }
+ 
++    StartupSpan detect_language("worker-language", program);
+     const Language& language = installed_language();
++    detect_language.finish();
+     g_config.lcid = language.lcid;
+     g_config.acp = acp ? acp : language.acp;
+     g_config.oemcp = acp ? acp : language.oemcp;
+@@ -206,8 +211,11 @@ int pocketnt_main(int argc, char** argv, bool worker) {
+ 
+     // The system account, with the privileges a service starts with (all but a few).
+     if (as_system) set_process_token(system_token_state());
++    StartupSpan host_setup("worker-host-setup", program);
+     AddressSpace::get().init();
+     win32k::session_register();
+     trap_init();  // before any Windows code is mapped
++    host_setup.finish();
++    worker_init.finish();
+     boot(spec);
+ }
+diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
+index d96424f..8fdfdab 100644
+--- a/kernel/src/win32k/dc.cpp
++++ b/kernel/src/win32k/dc.cpp
+@@ -124,7 +124,9 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
+ }
+ 
+ u64 window_dc(Window* w, bool whole, const Rect* clip, u32 dcx) {
++    StartupSpan create_dc("gdi-create-dc", startup_counting());
+     auto d = new_dc(nullptr, false);
++    create_dc.finish(2000000);
+     d->hwnd = w->hwnd;
+     d->whole = whole;
+     d->clip_children = dcx & 0x8 /*DCX_CLIPCHILDREN*/ ? true : (dcx & 0x100000) ? false : (w->style() & WS_CLIPCHILDREN) != 0;
+@@ -133,7 +135,9 @@ u64 window_dc(Window* w, bool whole, const Rect* clip, u32 dcx) {
+         d->paint = offset(*clip, -r.left, -r.top);
+         d->has_paint = true;
+     }
++    StartupSpan clip_dc("gdi-setup-dc", startup_counting());
+     dc_get(d->handle);
++    clip_dc.finish(2000000);
+     return d->handle;
+ }
+ 
+diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
+index eb8458b..02cad25 100644
+--- a/kernel/src/win32k/window.cpp
++++ b/kernel/src/win32k/window.cpp
+@@ -424,12 +424,17 @@ void ensure_surface(Window* t) {
+     cx = std::min(cx, 8192);
+     cy = std::min(cy, 8192);
+     if (t->surf && t->surf_w == cx && t->surf_h == cy) return;
++    const bool trace = startup_counting();
++    StartupSpan reserve("gdi-window-surface-alloc", trace);
+     auto* n = gp<u32>(shm_alloc(u64(cx) * u64(cy) * 4));
++    reserve.finish(2000000);
++    StartupSpan initialize("gdi-window-surface-fill", trace);
+     for (i32 y = 0; y < cy; ++y) {
+         i32 keep = t->surf && y < t->surf_h ? std::min(cx, t->surf_w) : 0;
+         if (keep) std::memcpy(n + size_t(y) * cx, t->surf + size_t(y) * t->surf_w, size_t(keep) * 4);
+         for (i32 x = keep; x < cx; ++x) n[size_t(y) * cx + x] = 0x00FFFFFF;
+     }
++    initialize.finish(2000000);
+     if (t->surf) shm_free(reinterpret_cast<u64>(t->surf));
+     t->surf = n;
+     t->surf_w = cx;

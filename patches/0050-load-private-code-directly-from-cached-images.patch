@@ -1,0 +1,175 @@
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index 6288794..c55772f 100644
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -50,10 +50,11 @@ static T rd(const u8* p) {
+     return v;
+ }
+ 
+-static bool full_pread(int fd, void* dst, size_t len, off_t off) {
++bool read_image_bytes(int fd, void* dst, size_t len, u64 off) {
+     auto* p = static_cast<u8*>(dst);
+     while (len) {
+         ssize_t n = pread(fd, p, len, off);
++        if (n < 0 && errno == EINTR) continue;
+         if (n <= 0) return false;
+         p += n;
+         len -= n;
+@@ -154,7 +155,7 @@ void ec_mark_image(u64 base) {
+ 
+ static bool read_rva(int fd, const ImageInfo& img, u32 rva, void* dst, u32 len) {
+     for (auto& s : img.sections)
+-        if (rva >= s.va && u64{rva} + len <= u64{s.va} + s.raw_size) return full_pread(fd, dst, len, s.raw_off + (rva - s.va));
++        if (rva >= s.va && u64{rva} + len <= u64{s.va} + s.raw_size) return read_image_bytes(fd, dst, len, s.raw_off + (rva - s.va));
+     return false;
+ }
+ 
+@@ -416,11 +417,11 @@ static Arm64Code arm64_code(const u8* image, const ImageInfo& img) {
+ // (oldcpu.hpp), from its last page on.
+ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
+     const ImageInfo& img = sec.img;
+-    if (!full_pread(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
++    if (!read_image_bytes(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
+     for (auto& sc : img.sections) {
+         u32 raw = std::min<u32>(sc.raw_size, sc.vsize ? static_cast<u32>(align_up(sc.vsize, 0x200)) : sc.raw_size);
+         raw = std::min<u32>(raw, img.size_of_image - std::min(sc.va, img.size_of_image));
+-        if (raw && sc.raw_off && !full_pread(sec.fd, image + sc.va, raw, sc.raw_off)) return false;
++        if (raw && sc.raw_off && !read_image_bytes(sec.fd, image + sc.va, raw, sc.raw_off)) return false;
+     }
+     make_changes(image, img.size_of_image, img.changes);
+     if (no_atomics() && img.wide) {
+@@ -609,7 +610,30 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
+     u64 at = base ? base : made_for;
+     struct stat sb;
+     if (fstat(fd, &sb) != 0) return st::INVALID_IMAGE_FORMAT;
+-    const u64 behind = static_cast<u64>(sb.st_size) - kPage - align_up(img.size_of_image, kPage);
++    const u64 aligned = align_up(img.size_of_image, kPage);
++    if (sb.st_size < 0 || static_cast<u64>(sb.st_size) < aligned + kPage) return st::INVALID_IMAGE_FORMAT;
++    const u64 behind = static_cast<u64>(sb.st_size) - kPage - aligned;
++    if (behind % kPage) return st::INVALID_IMAGE_FORMAT;
++#ifdef __OHOS__
++    if (at != made_for || (!base && below && at + img.size_of_image > below)) return st::CONFLICTING_ADDRESSES;
++    std::vector<AddressSpace::ImagePart> code;
++    for (const auto& sc : img.sections) {
++        if (!runs_code(sc)) continue;
++        const auto [start, end] = section_pages(0, img, sc);
++        if (start < end) code.push_back({start, align_up(end, kPage)});
++    }
++    if (behind) code.push_back({aligned, aligned + behind});
++    std::sort(code.begin(), code.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
++    size_t merged = 0;
++    for (const auto part : code) {
++        if (merged && part.offset <= code[merged - 1].end)
++            code[merged - 1].end = std::max(code[merged - 1].end, part.end);
++        else code[merged++] = part;
++    }
++    code.resize(merged);
++    NTSTATUS s = as.map_cached_image(at, img.size_of_image, fd, sec, behind, code);
++    if (!nt_success(s)) return s;
++#else
+     NTSTATUS s = !base && below && at + img.size_of_image > below
+                      ? st::CONFLICTING_ADDRESSES
+                      : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READONLY, fd, 0, false, sec, 0, 0, behind);
+@@ -620,15 +644,9 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
+         s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READONLY, fd, 0, false, sec, below, 0, behind);
+         if (!nt_success(s)) return s;
+     }
+-    // Use private copies if the common address is unavailable on HarmonyOS.
+-#ifdef __OHOS__
+-    if (at != made_for) {
+-        as.unmap_view(at);
+-        return st::CONFLICTING_ADDRESSES;
+-    }
+ #endif
+     pieces_ready(at, img, behind);
+-    // Code first: it stays as it is in the file.
++    // Code first: relocations elsewhere must not change its final protection.
+     bool protected_all = true;
+     for (auto& sc : img.sections)
+         if (runs_code(sc)) protected_all &= protect_section(at, img, sc, section_protection(sc.chars));
+@@ -857,7 +875,7 @@ std::vector<u8> pe_section_bytes(const std::string& host_path, const char* name)
+         for (auto& s : img.sections) {
+             if (std::strncmp(s.name, name, 8) == 0) {
+                 out.resize(std::max(s.vsize, s.raw_size));
+-                full_pread(fd, out.data(), std::min<u32>(s.raw_size, out.size()), s.raw_off);
++                read_image_bytes(fd, out.data(), std::min<u32>(s.raw_size, out.size()), s.raw_off);
+                 break;
+             }
+         }
+diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
+index 3443e99..d97e294 100644
+--- a/kernel/src/image.hpp
++++ b/kernel/src/image.hpp
+@@ -118,6 +118,7 @@ extern bool g_wow_up;  // and is set up: what has no wish for its address goes a
+ bool x86_allowed();
+ constexpr u32 kWowTeb = 0x2000, kWowPeb = 0x1000;  // where the 32-bit ones are from the others
+ extern u64 g_translator, g_translator_end;  // where xtajit64 is
++bool read_image_bytes(int fd, void* dest, size_t size, u64 offset);
+ NTSTATUS read_image_info(int fd, ImageInfo& out);
+ // Processes share the images of installed programs, by copies next to the root. tidy: throw away the outdated ones.
+ void images_init(const std::string& root, bool tidy);
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index 5e5c478..a8a2e60 100644
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -520,6 +520,42 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
+     return st::SUCCESS;
+ }
+ 
++#ifdef __OHOS__
++NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared_ptr<Section> section,
++                                       u64 behind, std::span<const ImagePart> code) {
++    std::lock_guard lk(mu_);
++    u64 at = base;
++    NTSTATUS status = map_view(at, size, MEM_IMAGE, PAGE_READONLY, fd, 0, false, std::move(section), 0, 0, behind);
++    if (!nt_success(status)) return status;
++
++    // The file stays read-only. Copy into the pages that will be executed,
++    // without first mapping those bytes and copying via process_vm_readv.
++    for (const auto& part : code) {
++        const u64 bytes = part.end - part.offset;
++        char length[24]{};
++        const bool trace = startup_trace_enabled();
++        if (trace) std::snprintf(length, sizeof length, "%llu", static_cast<unsigned long long>(bytes));
++        StartupSpan load("image-private-code", trace, length);
++        auto* start = gp<char>(at + part.offset);
++        if (mmap(start, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
++            unmap_view(at);
++            return st::NO_MEMORY;
++        }
++        if (!read_image_bytes(fd, start, bytes, part.offset)) {
++            unmap_view(at);
++            return st::INVALID_IMAGE_FORMAT;
++        }
++        __builtin___clear_cache(start, start + bytes);
++        if (mprotect(start, bytes, PROT_READ) != 0) {
++            unmap_view(at);
++            return st::INVALID_PAGE_PROTECTION;
++        }
++    }
++    base = at;
++    return st::SUCCESS;
++}
++#endif
++
+ void AddressSpace::drop_behind(u64 end, u64 size) {
+     pieces_unmapped(end);
+     munmap(reinterpret_cast<void*>(end), size);
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+index 1fd8fd9..92e05e4 100644
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -62,6 +62,13 @@ public:
+     // and that programs see as reserved memory. It goes with the view.
+     NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
+                       std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
++#ifdef __OHOS__
++    struct ImagePart { u64 offset, end; };
++    // A cached layout can supply file-backed data. Its code is copied into
++    // private pages before publishing the view to the guest.
++    NTSTATUS map_cached_image(u64& base, u64 size, int fd, std::shared_ptr<Section> section,
++                              u64 behind, std::span<const ImagePart> code);
++#endif
+     NTSTATUS unmap_view(u64 base, bool leave_placeholder = false);
+     std::shared_ptr<Section> section_at(u64 addr);
+     std::vector<std::shared_ptr<Section>> sections();  // of all views

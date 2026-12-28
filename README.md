@@ -124,15 +124,23 @@ python3 tests/explorer-startup.py capture "$PLATFORM" "$DEVICE" "$CAPTURE_DIR" \
 
 报告列出产生 Explorer 子进程、加载 DLL、窗口创建和定位、首帧的时序，窗口阶段同时提供线程 CPU 时间和等待或被调度移出的时间。两套分发路径都会计数，执行时间每 67 次调用取样一次。系统调用执行时间包含嵌套回调，计算总启动耗时时应使用外层阶段。
 
+比较 Windows 窗口首次可见的时间时，可以给采集命令加 `--guest-only`，省去连续截屏和对应的 CPU 开销。这个模式记录从 Windows 收到 Enter 到窗口变为可见的时间，实际平板首帧仍用带截屏的模式验证。
+
 使用 `scripts/build-android-explorer.sh` 可以根据 `pocketnt.lock` 构建独立的 Android 对照包。用 `POCKETNT_SOURCE`、`ANDROID_HOME`、`ANDROID_NDK_HOME` 和 `ZIG` 指定构建环境。对照包的 `files/explorer-probe-drive-d` 目录存在时映射为 D 盘，便于使用相同盘符复测资源管理器。鸿蒙可以单独启用 `trace.startup-services`，记录超过 5 ms 的服务和初始加载器的调用。对比完整启动耗时用 `trace.startup`，这时可关闭更细的服务记录。
 
-Release 1000160 的 ARM64 常规 NT 与 Win32k 直接分发通过 `trace.native-direct` 启用。它执行原有的服务处理函数，支持在独立宿主栈进入嵌套窗口回调。一次冷启动记录的 76616 次调用中，72134 次走直接分发。窗口定位回调由早期对照的约 698 ms 降至 270 ms。此开关仍用于调试验证。
+ARM64 常规 NT 与 Win32k 直接分发执行原有的服务处理函数，支持在独立宿主栈进入嵌套窗口回调。Release 1000173 在 SLG-W10 上关闭连续截图和 DLL 缓存，关闭直调的两次样本为 3.19–3.32 秒，开启后为 2.16–2.20 秒。启动期间约 7.67 万次调用中，约 7.22 万次走直接分发。Release 1000174 起默认启用，将 `trace.native-direct` 写为 `0` 后重新打开 Windows，可复测原异常分发路径。
 
 Release 1000161 的同镜像样本按 Enter 进入 Windows 输入队列开始计时。鸿蒙窗口首次可见用时 2.30 秒，Android 安装同版 Windows 并挂载 C、D 盘后测得 0.91 秒。开启鸿蒙 DLL 缓存的另一轮中，Explorer 映射约 398 ms，其中约 357 ms 用来把 157 MiB 代码复制进匿名内存。Android DLL 映射约 5 ms。两台设备的屏幕截图采样周期较长，窗口可见时间取自 Windows 窗口状态。
 
 Release 1000163 将目录搜索模式和文件名大小写转换移到枚举准备阶段，匹配后再排序。在 SLG-W10 的冷启动对照中，COM 辅助进程启动前，12 次超过 5 ms 的目录查询累计从 288 ms 降至 130 ms。系统 DLL 映射等阶段仍会影响完整耗时。
 
 在 SLG-W10 上，Explorer 和 COM 辅助进程的首条 BRK 各耗时约 150–220 ms。独立的宿主 BRK 探针复现了这段等待。Release 1000168 在同一台设备和同一镜像上的两次对照中，使用 BRK 时窗口在 2.33 秒可见，使用 UDF 时在 1.93 秒可见，两个进程的首次异常入口均约 0.2 ms。该版本默认使用 UDF。将 `trace.breakpoint-traps` 写为 `1` 并重新打开 Windows 可切回 BRK 做对照。设备上的 ARM64 线程挂起和恢复、x64 窗口回调、x86 线程与子进程，以及事件和注册表语义测试均通过。
+
+Explorer 和 Shell 的大目录枚举可以复用各自进程内大小写查找所用的目录索引。该路径限定在本地 C 盘，目录身份和变更由宿主文件系统验证，返回条目时仍读取实际文件属性。Release 1000172 有 12 次超过 5 ms 的目录查询，累计 117 ms。1000173 的同条件样本中，这些查询都低于阈值，窗口在 1.65 秒可见。这个样本使用了已有的 DLL 磁盘缓存。340 个文件的真机探针确认重新枚举能反映新增、改名和删除。
+
+启用 `trace.shared-images` 时，鸿蒙从现有布局缓存直接把代码复制到匿名页，映像数据仍可按文件映射。Release 1000170 的缓存命中样本中，Explorer 的映像映射累计 424 ms，Release 1000173 为 239 ms。未启用布局缓存时，加载器只同步可执行段的指令缓存。DLL 布局缓存当前需要显式开启。
+
+Release 1000178 复用会话检测出的 Windows 安装语言，两个新进程各自约 20 ms 的语言目录扫描低于 0.1 ms。以同一简体中文 Windows 11 25H2 和 240 DPI、关闭 DLL 缓存和连续截屏的样本对照，从 Enter 到窗口可见，平板用时 2.19 秒，Android 用时 0.89 秒。Explorer 自身的映像映射累计约 393 和 129 ms，首次窗口创建回调约 234 和 79 ms。
 
 开发验收使用应用私有目录中的 `install.log`、`session.log` 和 `graphics.log`。原生图形探针通过 HarmonyOS Create IPC 子进程查询 Vulkan 驱动与外部内存，并运行 PocketNT 的宿主渲染探针。SLG-W10 在此进程中枚举到 Vulkan 1.3.309 的 Maleoon 920。实验图形通道保留 PocketNT 原有图形协议，通过鸿蒙 NativeBuffer 共享数据。真机已验证 Direct3D 11 硬件和 WARP 的绘制、像素读回和窗口上屏。系统自带的 OpenGL 1.1 测试通过，应用可另外使用 Mesa llvmpipe 测试现代 OpenGL。 [鸿蒙 Vulkan 外部内存接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
 
