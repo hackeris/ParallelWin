@@ -170,6 +170,27 @@ Release 1000197 从同一次宿主地址表读取中获取已占用范围和可�
 
 Release 1000199 优先使用已审计的 Win32k 短处理路径，常规直调只构造分发使用的上下文字段，窗口过程只复制调用方需要的 8 字节结果。同一平板上，属性查询探针的中位数从 0.237 µs 降到 0.119 µs，窗口回调耗时仍约 2.6–2.7 µs。关闭 DLL 缓存和服务诊断后三次冷启动分别为 1.78、1.82、1.97 秒。
 
+签名 Release 1000200 增加了会话内的 DLL 映像复用实验。在应用的会话文件目录将 `trace.image-templates` 写为 `1` 并重开 Windows 即可启用。fork 服务根据实际加载过的 ARM64 系统 DLL 构建只读匿名页模板，整个会话最多保留 128 MiB。子进程按源文件身份和段范围匹配模板，并对自己的映像完成重定位和页保护。关闭该选项需要将文件写为 `0` 并重开会话。
+
+同一镜像上交替开启和关闭实验选项，Explorer 首窗三次分别为 1.61–1.81 秒和 1.88–1.94 秒，Explorer 复用约 35 个 DLL。另一次配对采集中，窗口可见后 13 个会话原生进程的 PSS 合计从 1263 MiB 降到 1052 MiB。两个子进程的 fork 请求耗时增加约 8–13 ms。首次打开「此电脑」的盘符加载约 0.95 秒。ARM64、x64、x86、事件等待和注册表回归通过。该实验选项默认关闭。
+
+使用 Linux 的 fork 和映射接口可以复测模板命中、写时复制、段范围不匹配和源文件更新。先运行 `scripts/prepare-pocketnt.sh` 生成 PocketNT 源码。
+
+```bash
+src=out/pocketnt-source/kernel/src
+g++ -std=c++20 -D__OHOS__ -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread \
+  -I "$src" tests/image-template-host.cpp "$src/image_template.cpp" "$src/vm.cpp" "$src/oldlinux.cpp" \
+  -o out/image-template-host
+out/image-template-host
+```
+
+两台设备运行相同的 ARM64 客体探针。SLG-W10 的 `DIC=0`，YLE-W09 的 `DIC=1`。这一差异对应首次映像映射时显式指令缓存失效的成本。对照中的 Explorer 指令缓存同步累计为鸿蒙约 77 ms、Android 不到 0.1 ms。进入稳定区间后，整数循环约为 20 和 25 ms，64 KiB 依赖读取循环约为 10.6 和 6.3 ms。探针结果写入 C 盘的 `ExplorerCpu.txt`。 [Arm 指令缓存同步](https://developer.arm.com/community/arm-community-blogs/b/architectures-and-processors-blog/posts/caches-self-modifying-code-implementing-clear-cache)
+
+```bash
+zig c++ -target aarch64-windows-gnu -O2 -s -Wl,--subsystem,windows \
+  tests/explorer-cpu.cpp -o ExplorerCpu.exe
+```
+
 在同一实验构建中，串行读取和缓存同步的两次冷启动为 1.75 和 2.02 秒，并行读取以及并行读取加缓存同步的样本分别为 1.96 和 1.91 秒。新进程写入 8 MiB 已分配内存的拷贝中位数为鸿蒙 0.43 ms、Android 0.35 ms。换成尚未触及的匿名页后为 4.29 和 1.71 ms。同一 Windows 文件读入新页的中位数为 6.58 和 2.84 ms，读入已分配页为 1.71 和 0.99 ms。
 
 在两台设备的同一 Windows 镜像中运行下列探针，结果写入 C 盘的 `PeIoProbe.txt`。探针以 `shell32.dll` 为输入，重复读取相同的 8 MiB，并核对每次读到的内容。

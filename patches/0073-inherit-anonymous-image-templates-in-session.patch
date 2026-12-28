@@ -1,0 +1,502 @@
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index 1e53ad4..fa43aaa 100644
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -1,6 +1,7 @@
+ #include "image.hpp"
+ #include "explorer_startup.hpp"
++#include "image_template.hpp"
+ 
+ #include "fs.hpp"
+ 
+ #include <dirent.h>
+@@ -412,16 +413,42 @@ static Arm64Code arm64_code(const u8* image, const ImageInfo& img) {
+     }
+     return out;
+ }
+ 
++static u32 raw_image_size(const ImageInfo& img, const ImageInfo::Sec& section) {
++    const u32 aligned = section.vsize ? static_cast<u32>(align_up(section.vsize, 0x200)) : section.raw_size;
++    return std::min({section.raw_size, aligned, img.size_of_image - std::min(section.va, img.size_of_image)});
++}
++
++#ifdef __OHOS__
++static std::string template_install_dir;
++
++static std::vector<ImageCopyRange> image_template_plan(const Section& sec, u32 bytes) {
++    const auto& img = sec.img;
++    constexpr u16 kDll = 0x2000;
++    if (template_install_dir.empty() || g_ec || g_wow || no_atomics() ||
++        img.machine != IMAGE_FILE_MACHINE_ARM64 || !(img.characteristics & kDll) ||
++        bytes < kImageTemplateMinBytes || bytes > kImageTemplateMaxBytes ||
++        img.sections.size() >= kImageTemplateMaxRanges || !sec.host_path.starts_with(template_install_dir)) return {};
++    std::vector<ImageCopyRange> ranges;
++    ranges.reserve(img.sections.size() + 1);
++    const u32 headers = std::min<u32>(img.size_of_headers, img.file_size);
++    if (headers) ranges.push_back({0, 0, headers});
++    for (const auto& section : img.sections) {
++        const u32 raw = raw_image_size(img, section);
++        if (raw && section.raw_off) ranges.push_back({section.va, section.raw_off, raw});
++    }
++    return ranges;
++}
++#endif
++
+ // The image as it is in memory, into writable zeros, but for the address it is at. `pieces` is what has to follow it
+ // (oldcpu.hpp), from its last page on.
+ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
+     const ImageInfo& img = sec.img;
+     if (!read_image_bytes(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
+     for (auto& sc : img.sections) {
+-        u32 raw = std::min<u32>(sc.raw_size, sc.vsize ? static_cast<u32>(align_up(sc.vsize, 0x200)) : sc.raw_size);
+-        raw = std::min<u32>(raw, img.size_of_image - std::min(sc.va, img.size_of_image));
++        const u32 raw = raw_image_size(img, sc);
+         if (!raw || !sc.raw_off) continue;
+         u8* start = image + sc.va;
+ #ifdef __OHOS__
+         // Fault in the destination pages of large sections before the file read.
+@@ -731,8 +758,9 @@ void tidy_shared_images() {
+ }  // namespace
+ 
+ void images_init(const std::string& root, bool tidy) {
+ #ifdef __OHOS__
++    if (image_templates_enabled()) template_install_dir = root + "/Windows/System32/";
+     const char* enabled = std::getenv("POCKETNT_SHARED_IMAGES");
+     if (!enabled || *enabled != '1') return;
+ #endif
+     if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
+@@ -788,17 +816,36 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+         s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
+         if (!nt_success(s)) return s;
+     }
+     StartupSpan layout("image-layout", count, file);
+-    if (apart) {
++    bool inherited = false;
++#ifdef __OHOS__
++    const u32 template_bytes = align_up(img.size_of_image, kPage);
++    const auto plan = image_template_plan(*sec, template_bytes);
++    if (!plan.empty()) {
++        StartupSpan lookup("image-template-lookup", count, file);
++        s = use_image_template(sec->fd, at, template_bytes, plan, inherited);
++        if (!nt_success(s)) {
++            as.unmap_view(at);
++            return s;
++        }
++    }
++#endif
++    if (inherited) {
++        StartupSpan hit("image-inherited-view", count, file);
++        make_changes(gp<u8>(at), img.size_of_image, img.changes);
++    } else if (apart) {
+         std::memcpy(gp<void>(at), apart.get(), img.size_of_image);
+         if (behind) std::memcpy(gp<u8>(at) + align_up(img.size_of_image, kPage), pieces.data(), pieces.size() * 4);
+         apart.reset();
+     } else if (!lay_out(*sec, gp<u8>(at), pieces)) {
+         as.unmap_view(at);
+         return st::INVALID_IMAGE_FORMAT;
+     }
+     layout.finish();
++#ifdef __OHOS__
++    if (!inherited && !plan.empty()) offer_image_template(sec->fd, template_bytes, plan);
++#endif
+     StartupSpan relocate_image("image-relocate", count, file);
+     settle(gp<u8>(at), img, at);
+     relocate_image.finish();
+     StartupSpan icache("image-instruction-cache", count, file);
+diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
+new file mode 100644
+index 0000000..c4dd58a
+--- /dev/null
++++ b/kernel/src/image_template.cpp
+@@ -0,0 +1,147 @@
++#include "image_template.hpp"
++
++#ifdef __OHOS__
++
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cstdlib>
++#include <deque>
++#include <mutex>
++#include <vector>
++
++#include "image.hpp"
++#include "vm.hpp"
++
++namespace pn {
++
++namespace {
++
++struct FileStamp {
++    dev_t device;
++    ino_t inode;
++    off_t size;
++    time_t ctime_seconds;
++    long ctime_nanos;
++    bool operator==(const FileStamp&) const = default;
++};
++
++bool file_stamp(int fd, FileStamp& stamp) {
++    struct stat info{};
++    if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size < 0) return false;
++    stamp = {info.st_dev, info.st_ino, info.st_size, info.st_ctim.tv_sec, info.st_ctim.tv_nsec};
++    return true;
++}
++
++struct ImageTemplate {
++    FileStamp stamp;
++    u32 bytes;
++    u8* reservation;
++    std::vector<ImageCopyRange> ranges;
++    int fd = -1;
++    size_t range = 0;
++    u32 copied = 0;
++
++    ImageTemplate(FileStamp file, u32 size, u8* memory, std::span<const ImageCopyRange> plan, int source)
++        : stamp(file), bytes(size), reservation(memory), ranges(plan.begin(), plan.end()), fd(source) {}
++    ImageTemplate(const ImageTemplate&) = delete;
++    ~ImageTemplate() {
++        if (fd >= 0) close(fd);
++        munmap(reservation, bytes + 2 * kPage);
++    }
++    u8* image() const { return reservation + kPage; }
++    bool matches(FileStamp file, u32 size, std::span<const ImageCopyRange> plan) const {
++        return stamp == file && bytes == size && std::equal(ranges.begin(), ranges.end(), plan.begin(), plan.end());
++    }
++};
++
++std::deque<std::unique_ptr<ImageTemplate>> pending;
++std::vector<std::unique_ptr<ImageTemplate>> ready;
++// Only the fork server adds images. A worker consumes its own inherited views.
++std::mutex use_mu;
++size_t reserved;
++
++}  // namespace
++
++bool image_templates_enabled() {
++    static const bool enabled = [] {
++        const char* flag = std::getenv("POCKETNT_INHERITED_IMAGES");
++        return flag && *flag == '1';
++    }();
++    return enabled;
++}
++
++bool queue_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges) {
++    constexpr size_t kBudget = 128 << 20;
++    if (!image_templates_enabled() || bytes < kImageTemplateMinBytes || bytes > kImageTemplateMaxBytes ||
++        bytes % kPage || ranges.empty() || ranges.size() > kImageTemplateMaxRanges ||
++        reserved + bytes > kBudget || pending.size() >= 8) return false;
++    FileStamp stamp;
++    if (!file_stamp(fd, stamp)) return false;
++    for (const auto& range : ranges) {
++        if (!range.length || u64(range.target_offset) + range.length > bytes ||
++            u64(range.file_offset) + range.length > u64(stamp.size)) return false;
++    }
++    const auto matches = [&](const auto& entry) { return entry->matches(stamp, bytes, ranges); };
++    if (std::any_of(ready.begin(), ready.end(), matches) || std::any_of(pending.begin(), pending.end(), matches)) return false;
++
++    // Guard pages keep the writable load area a distinct VMA for mremap in a worker.
++    void* memory = mmap(nullptr, bytes + 2 * kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (memory == MAP_FAILED) return false;
++    auto* reservation = static_cast<u8*>(memory);
++    if (mprotect(reservation + kPage, bytes, PROT_READ | PROT_WRITE) != 0) {
++        munmap(reservation, bytes + 2 * kPage);
++        return false;
++    }
++    pending.push_back(std::make_unique<ImageTemplate>(stamp, bytes, reservation, ranges, fd));
++    reserved += bytes;
++    return true;
++}
++
++bool image_templates_pending() { return !pending.empty(); }
++
++void load_image_template_chunk() {
++    constexpr u32 kChunk = 256 << 10;
++    auto& job = *pending.front();
++    const auto& range = job.ranges[job.range];
++    const u32 length = std::min(kChunk, range.length - job.copied);
++    if (read_image_bytes(job.fd, job.image() + range.target_offset + job.copied, length,
++                         u64(range.file_offset) + job.copied)) {
++        job.copied += length;
++        if (job.copied < range.length) return;
++        job.copied = 0;
++        if (++job.range < job.ranges.size()) return;
++        FileStamp after;
++        if (file_stamp(job.fd, after) && after == job.stamp && mprotect(job.image(), job.bytes, PROT_READ) == 0) {
++            close(job.fd);
++            job.fd = -1;
++            ready.push_back(std::move(pending.front()));
++            pending.pop_front();
++            return;
++        }
++    }
++    reserved -= job.bytes;
++    pending.pop_front();
++}
++
++void discard_pending_image_templates() { pending.clear(); }
++
++NTSTATUS use_image_template(int fd, u64 at, u32 bytes, std::span<const ImageCopyRange> ranges, bool& moved) {
++    moved = false;
++    std::lock_guard lock(use_mu);
++    if (ready.empty()) return st::SUCCESS;
++    FileStamp stamp;
++    if (!file_stamp(fd, stamp)) return st::SUCCESS;
++    const auto entry = std::find_if(ready.begin(), ready.end(),
++                                    [&](const auto& image) { return image->matches(stamp, bytes, ranges); });
++    if (entry == ready.end()) return st::SUCCESS;
++    NTSTATUS status = AddressSpace::get().replace_image_layout(at, bytes, (*entry)->image(), moved);
++    ready.erase(entry);
++    return status;
++}
++
++}  // namespace pn
++
++#endif
+diff --git a/kernel/src/image_template.hpp b/kernel/src/image_template.hpp
+new file mode 100644
+index 0000000..2a8cbef
+--- /dev/null
++++ b/kernel/src/image_template.hpp
+@@ -0,0 +1,33 @@
++#pragma once
++
++#ifdef __OHOS__
++
++#include <span>
++
++#include "nt.hpp"
++
++namespace pn {
++
++struct ImageCopyRange {
++    u32 target_offset;
++    u32 file_offset;
++    u32 length;
++    bool operator==(const ImageCopyRange&) const = default;
++};
++
++constexpr size_t kImageTemplateMaxRanges = 96;
++constexpr u32 kImageTemplateMinBytes = 512 << 10;
++constexpr u32 kImageTemplateMaxBytes = 24 << 20;
++
++bool image_templates_enabled();
++void offer_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges);
++bool queue_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges);
++bool image_templates_pending();
++void load_image_template_chunk();
++void discard_pending_image_templates();
++
++NTSTATUS use_image_template(int fd, u64 at, u32 bytes, std::span<const ImageCopyRange> ranges, bool& moved);
++
++}  // namespace pn
++
++#endif
+diff --git a/kernel/src/spawn.cpp b/kernel/src/spawn.cpp
+index a64cffd..03bf71e 100644
+--- a/kernel/src/spawn.cpp
++++ b/kernel/src/spawn.cpp
+@@ -7,14 +7,16 @@
+ #include <sys/socket.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
++#include <array>
+ #include <cerrno>
+ #include <cstring>
+ #include <mutex>
+ #include <thread>
+ 
+ #include "console.hpp"
++#include "image_template.hpp"
+ #include "log.hpp"
+ #include "oldlinux.hpp"
+ #include "vm.hpp"
+ #include "win32k/session.hpp"
+@@ -185,9 +187,9 @@ bool decode_spec(const std::string& data, BootSpec& s) {
+ }
+ 
+ constexpr int kMaxFds = 160;  // fewer than win32k::kSessionFd
+ 
+-bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fds) {
++bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fds, int flags) {
+     msghdr m{};
+     iovec io{const_cast<void*>(data), len};
+     m.msg_iov = &io;
+     m.msg_iovlen = 1;
+@@ -201,9 +203,9 @@ bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fd
+         c->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+         std::memcpy(CMSG_DATA(c), fds.data(), sizeof(int) * fds.size());
+     }
+     ssize_t n;
+-    do n = sendmsg(sock, &m, MSG_NOSIGNAL);
++    do n = sendmsg(sock, &m, MSG_NOSIGNAL | flags);
+     while (n < 0 && errno == EINTR);
+     return n == static_cast<ssize_t>(len);
+ }
+ 
+@@ -304,17 +306,28 @@ std::string vulkan_program() {
+ #endif
+ 
+ // What comes with a request, before the child's own descriptors.
+ struct Request {
+-    enum : u32 { Child, Gpu, Vulkan, Program } what = Child;
++    enum : u32 { Child, Gpu, Vulkan, Program, ImageTemplate } what = Child;
+     u32 alive = 0;   // the session's liveness descriptor comes too
+     int32_t sid = 0;  // the session (of the host) the one who asks is in
+ #ifdef __OHOS__
+     u32 theme = 0;
+ #endif
+ };
+ 
+ #ifdef __OHOS__
++static bool receive_image_template(const char* data, size_t size, int fd) {
++    if (size < sizeof(u32) || (size - sizeof(u32)) % sizeof(ImageCopyRange)) return false;
++    const size_t count = (size - sizeof(u32)) / sizeof(ImageCopyRange);
++    if (!count || count > kImageTemplateMaxRanges) return false;
++    u32 bytes;
++    std::array<ImageCopyRange, kImageTemplateMaxRanges> ranges;
++    std::memcpy(&bytes, data, sizeof bytes);
++    std::memcpy(ranges.data(), data + sizeof bytes, count * sizeof(ImageCopyRange));
++    return queue_image_template(fd, bytes, {ranges.data(), count});
++}
++
+ // In a cold worker, restore only the descriptors belonging to the NT session.
+ constexpr int kSharedFds[] = {win32k::kSessionFd, win32k::kFrameFd, win32k::kSoundFd, win32k::kTimeFd};
+ constexpr size_t kRequestFds = 2 + std::size(kSharedFds);
+ 
+@@ -338,8 +351,17 @@ static void restore_session_fds(const Request& request, const std::vector<int>&
+     prctl(PR_SET_NAME, "zygote");
+     for (int sig : {SIGINT, SIGQUIT, SIGHUP, SIGTSTP}) signal(sig, SIG_IGN);  // for the Windows processes
+     signal(SIGCHLD, SIG_IGN);  // children are reaped automatically
+     for (;;) {
++#ifdef __OHOS__
++        if (image_templates_pending()) {
++            pollfd incoming{sock, POLLIN, 0};
++            if (poll(&incoming, 1, 0) == 0) {
++                load_image_template_chunk();
++                continue;
++            }
++        }
++#endif
+         std::string buf(64 << 10, '\0');
+         std::vector<int> fds;
+         ssize_t n = recv_fds(sock, buf.data(), buf.size(), fds);
+         if (n == 0) _exit(0);
+@@ -347,13 +369,24 @@ static void restore_session_fds(const Request& request, const std::vector<int>&
+             for (int fd : fds) ::close(fd);
+             _exit(1);
+         }
+         Request r;
+-        if (static_cast<size_t>(n) < sizeof r || fds.size() < 2u) {
++        if (static_cast<size_t>(n) < sizeof r) {
+             for (int fd : fds) ::close(fd);
+             continue;
+         }
+         std::memcpy(&r, buf.data(), sizeof r);
++#ifdef __OHOS__
++        if (r.what == Request::ImageTemplate) {
++            if (fds.size() != 1 || !receive_image_template(buf.data() + sizeof r, n - sizeof r, fds.front()))
++                for (int fd : fds) ::close(fd);
++            continue;
++        }
++#endif
++        if (fds.size() < 2u) {
++            for (int fd : fds) ::close(fd);
++            continue;
++        }
+ #ifdef __OHOS__
+         const size_t first = kRequestFds + bool(r.alive);
+         if (fds.size() < first + 3 || fds.size() > kMaxFds || buf[n - 1] != '\0' ||
+             (r.what != Request::Child && r.what != Request::Program)) {
+@@ -382,8 +415,9 @@ static void restore_session_fds(const Request& request, const std::vector<int>&
+             signal(SIGTSTP, SIG_DFL);
+             if (r.sid != sid) setsid();  // a service's: not the terminal's
+ #ifdef __OHOS__
+             if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent) _exit(127);
++            discard_pending_image_templates();
+             restore_session_fds(r, fds);
+             std::vector<int> own(fds.begin() + first, fds.end());
+ #else
+             std::vector<int> own(fds.begin() + 2 + (r.alive ? 1 : 0), fds.end());
+@@ -433,8 +467,19 @@ bool write_full(int fd, const void* p, size_t n) {
+ }
+ 
+ }  // namespace
+ 
++#ifdef __OHOS__
++void offer_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges) {
++    Request request{};
++    request.what = Request::ImageTemplate;
++    std::string packet(reinterpret_cast<const char*>(&request), sizeof request);
++    packet.append(reinterpret_cast<const char*>(&bytes), sizeof bytes);
++    packet.append(reinterpret_cast<const char*>(ranges.data()), ranges.size_bytes());
++    send_fds(win32k::kZygoteFd, packet.data(), packet.size(), {fd}, MSG_DONTWAIT);
++}
++#endif
++
+ static void find_self() {
+     char buf[4096];
+     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+     if (n > 0) g_self.assign(buf, static_cast<size_t>(n));
+diff --git a/kernel/src/spawn.hpp b/kernel/src/spawn.hpp
+index e9b5c00..bb194be 100644
+--- a/kernel/src/spawn.hpp
++++ b/kernel/src/spawn.hpp
+@@ -60,9 +60,9 @@ struct BootSpec {
+ 
+ std::string encode_handle(const SpecHandle& h);
+ bool decode_handle(const std::string& data, size_t& at, SpecHandle& h);
+ // Data and descriptors over a Unix socket.
+-bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fds);
++bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fds, int flags = 0);
+ ssize_t recv_fds(int sock, void* data, size_t len, std::vector<int>& fds);
+ std::string encode_spec(const BootSpec& s);
+ bool decode_spec(const std::string& data, BootSpec& s);
+ 
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index 5bf3bdb..30b8ed6 100644
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -564,8 +564,24 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
+     return st::SUCCESS;
+ }
+ 
+ #ifdef __OHOS__
++NTSTATUS AddressSpace::replace_image_layout(u64 at, u64 len, void* source, bool& moved) {
++    std::lock_guard lk(mu_);
++    const auto view = allocs_.find(at);
++    if (view == allocs_.end() || view->second.type != MEM_IMAGE || view->second.behind ||
++        view->second.size != len) return st::CONFLICTING_ADDRESSES;
++
++    if (mprotect(source, len, PROT_READ | PROT_WRITE) != 0) return st::SUCCESS;
++    void* target = reinterpret_cast<void*>(at);
++    moved = mremap(source, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, target) == target;
++    if (moved) return st::SUCCESS;
++    if (startup_trace_enabled()) logf("[image-template] mremap failed: %d", errno);
++    // A failed MREMAP_FIXED can already have unmapped its destination.
++    return mmap(target, len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == target
++               ? st::SUCCESS : st::NO_MEMORY;
++}
++
+ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared_ptr<Section> section,
+                                        u64 behind, std::span<const ImagePart> code) {
+     std::lock_guard lk(mu_);
+     u64 at = base;
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+index 59caa48..1c9c313 100644
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -64,8 +64,9 @@ public:
+     // and that programs see as reserved memory. It goes with the view.
+     NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
+                       std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
+ #ifdef __OHOS__
++    NTSTATUS replace_image_layout(u64 at, u64 len, void* source, bool& moved);
+     struct ImagePart { u64 offset, end; };
+     // A cached layout can supply file-backed data. Its code is copied into
+     // private pages before publishing the view to the guest.
+     NTSTATUS map_cached_image(u64& base, u64 size, int fd, std::shared_ptr<Section> section,

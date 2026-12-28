@@ -209,16 +209,21 @@ def print_report(log, capture, first_frame):
     for label, belongs in groups.items():
         stages = Counter()
         mib = Counter()
+        inherited = 0
         for phase in phases:
             if belongs(phase) and phase.name.startswith(("image-", "map-image")):
                 stages[phase.name] += phase.wall / 1e6
+                if phase.name == "image-inherited-view":
+                    inherited += 1
                 if phase.name in {"image-executable-copy", "image-private-code"}:
                     mib[phase.name] += int(phase.detail) / 2**20
         if stages:
             print(f"{label} image timings (ms, accumulated across threads)")
             for stage, elapsed in stages.most_common():
-                size = f" ({mib[stage]:.1f} MiB)" if stage in mib else ""
-                print(f"  {stage:<26} {elapsed:8.1f}{size}")
+                detail = f" ({mib[stage]:.1f} MiB)" if stage in mib else ""
+                if stage == "image-inherited-view":
+                    detail = f" ({inherited} images)"
+                print(f"  {stage:<26} {elapsed:8.1f}{detail}")
 
     images = [phase for phase in phases if phase.name == "map-image" and phase.pid == pid]
     if images:
