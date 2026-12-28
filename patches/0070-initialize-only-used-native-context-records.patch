@@ -1,0 +1,38 @@
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+index a8094ee..98addd2 100644
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -1059,12 +1059,19 @@ static bool run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample, b
+ #ifdef __OHOS__
+ void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
+     // The frame offsets match win32k_leaf.S. Volatile scratch registers used by the
+     // veneer are unspecified at this verified native export boundary.
+-    Win32kCall call{};
++    Win32kCall call;
++    call.sample = nullptr;
+     auto& uc = call.guest;
+     auto& regs = uc.uc_mcontext.regs;
++    uc.uc_flags = 0;
++    uc.uc_link = nullptr;
++    uc.uc_stack = {};
++    uc.uc_sigmask = {};
++    uc.uc_mcontext.fault_address = 0;
+     std::memcpy(regs, frame, 9 * sizeof(u64));
++    std::fill_n(regs + 9, 9, 0);
+     std::memcpy(regs + 19, frame + 80, 11 * sizeof(u64));
+     regs[18] = frame[10];
+     regs[30] = frame[11];
+     uc.uc_mcontext.sp = frame[12];
+@@ -1075,8 +1082,12 @@ void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
+     fpsimd->head.size = sizeof(*fpsimd);
+     fpsimd->fpcr = frame[14];
+     fpsimd->fpsr = frame[15];
+     std::memcpy(fpsimd->vregs, frame + 16, sizeof(fpsimd->vregs));
++    // There are no further records in a synthetic context. The current signal
++    // mask is captured below only when a replaced context needs resumption.
++    static_assert(sizeof(uc.uc_mcontext.__reserved) >= sizeof(fpsimd_context) + sizeof(_aarch64_ctx));
++    *reinterpret_cast<_aarch64_ctx*>(fpsimd + 1) = {};
+ 
+     bool changed;
+     {
+         NativeServiceStack stack;

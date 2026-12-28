@@ -98,6 +98,23 @@ def print_window_work(phases, pid, end):
                 elapsed = sum(phase.wall for phase in matches) / 1e6
                 print(f"{len(matches)} recorded {visibility} window surface fills took {elapsed:.1f} ms.")
 
+def print_loading_stage(phases, pid, label, end):
+    resume = next((phase for phase in phases if phase.name == "parent-resume" and phase.child == pid), None)
+    if resume is None or end <= resume.start:
+        return
+    intervals = sorted(
+        (max(resume.start, phase.start), min(end, phase.end))
+        for phase in phases
+        if phase.name == "map-image" and phase.pid == pid and phase.start < end and phase.end > resume.start
+    )
+    covered = 0
+    previous_end = resume.start
+    for start, stop in intervals:
+        covered += max(0, stop - max(start, previous_end))
+        previous_end = max(stop, previous_end)
+    elapsed = (end - resume.start) / 1e6
+    print(f"{label}: {elapsed:.1f} ms elapsed, image mappings active during {covered/1e6:.1f} ms.")
+
 
 def print_report(log, capture, first_frame):
     phases = read_phases(log)
@@ -149,6 +166,9 @@ def print_report(log, capture, first_frame):
     prep = next((phase for phase in phases if phase.name == "child-prepare" and phase.pid == pid), None)
     if prep and prep.end < cabinet.start:
         print(f"Guest loader and shell before the top-level window: {(cabinet.start-prep.end)/1e6:.1f} ms")
+    if activation and launch:
+        print_loading_stage(phases, activation.child, "COM helper resume to Explorer creation request", launch.start)
+    print_loading_stage(phases, pid, "Explorer resume to window creation", cabinet.start)
     if visible:
         first_paint = next((phase for phase in phases if phase.name == "first-client-paint"), None)
         if first_paint:

@@ -1,0 +1,34 @@
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+index 38b7f33..6f2a6b0 100644
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -156,12 +156,12 @@ DirectNt classify_direct_service(u32 number) {
+     if (std::strcmp(name, "NtWaitForSingleObject") == 0) return DirectNt::Poll;
+     if (std::strcmp(name, "NtQueryKey") == 0) return DirectNt::QueryKey;
+     if (std::strcmp(name, "NtQueryValueKey") == 0) return DirectNt::QueryValue;
+     if (native_dispatch_enabled() && std::strcmp(name, "NtCallbackReturn") == 0) return DirectNt::CallbackReturn;
+-    if (native_service(name)) return DirectNt::Native;
+     if (std::strcmp(name, "NtUserGetProp") == 0 || std::strcmp(name, "NtUserGetAncestor") == 0 ||
+         std::strcmp(name, "NtGdiSelectBitmap") == 0 || std::strcmp(name, "NtGdiSelectFont") == 0 ||
+         std::strcmp(name, "NtGdiGetDCObject") == 0) return DirectNt::Win32kLeaf;
++    if (native_service(name)) return DirectNt::Native;
+     return DirectNt::None;
+ }
+ 
+ DirectService find_direct_service(u64 fallback) {
+@@ -279,9 +279,14 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+         if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
+             PN_INFO("[nt] direct ARM64 registry queries active");
+         return 1;
+     }
+-    if (!th->win32 || !win32k::user_try_lock_for(number)) return 0;
++    if (!th->win32) return 0;
++    if (!win32k::user_try_lock_for(number)) {
++        if (!native_dispatch_enabled()) return 0;
++        dispatch_native_service(number, args, fallback + 4);
++        return 1;
++    }
+     // The audited handlers use only these arguments and never replace the context.
+     ucontext_t uc;
+     uc.uc_mcontext.regs[0] = args[0];
+     uc.uc_mcontext.regs[1] = args[1];
