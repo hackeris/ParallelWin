@@ -1,0 +1,38 @@
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index c55772f..658dccc 100644
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -802,11 +802,28 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+     icache.finish();
+     StartupSpan protect("image-protect", count, file);
+     pieces_ready(at, img, behind);
+-    // Page protections: headers read-only, then each section.
+-    u64 hb = at, hs = align_up(img.size_of_headers, kPage);
+-    u32 old;
+-    as.protect(hb, hs, PAGE_READONLY, old);
+-    for (auto& sc : img.sections) protect_section(at, img, sc, section_protection(sc.chars));
++    // The new anonymous view is private to this loader. Apply identical
++    // protections for adjacent PE ranges together to reduce host VM updates.
++    u64 start = at, end = at + align_up(img.size_of_headers, kPage);
++    u32 prot = PAGE_READONLY;
++    const auto apply_protection = [&] {
++        if (start == end) return;
++        u64 b = start, n = end - start;
++        u32 old;
++        as.protect(b, n, prot, old);
++    };
++    for (const auto& sc : img.sections) {
++        const auto [section_start, section_end] = section_pages(at, img, sc);
++        if (section_start >= section_end) continue;
++        const u32 next = section_protection(sc.chars);
++        if (end != section_start || prot != next) {
++            apply_protection();
++            start = section_start;
++            prot = next;
++        }
++        end = section_end;
++    }
++    apply_protection();
+     base = at;
+     if (g_ec) ec_mark_image(at);
+     return st::SUCCESS;

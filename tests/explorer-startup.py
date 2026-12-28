@@ -59,6 +59,21 @@ def frame_window(capture, first_frame):
     return frame.get(("START", first_frame - 1), input_window(capture)[1]), frame["END", first_frame]
 
 
+def service_cpu_without_recorded_children(phases):
+    cpu = {phase: phase.cpu for phase in phases}
+    stack = []
+    for phase in sorted(phases, key=lambda p: (p.pid, p.tid, p.start, -p.end)):
+        while stack:
+            parent = stack[-1]
+            if (parent.pid, parent.tid) == (phase.pid, phase.tid) and phase.end <= parent.end:
+                break
+            stack.pop()
+        if stack:
+            cpu[stack[-1]] -= phase.cpu
+        stack.append(phase)
+    return {phase: max(0, ns) for phase, ns in cpu.items()}
+
+
 def print_report(log, capture, first_frame):
     phases = read_phases(log)
     cabinet = next((phase for phase in phases if phase.name == "create-window"), None)
@@ -118,18 +133,24 @@ def print_report(log, capture, first_frame):
     for label, kinds in (("First guest loader calls", {"loader-service"}),
                          ("Slow service bodies", {"slow-service"}),
                          ("Slow directory enumeration phases", {"directory-snapshot", "directory-entries"})):
-        relevant = [phase for phase in phases if phase.name in kinds]
+        relevant = [phase for phase in phases if phase.name in kinds and phase.end <= end]
         if relevant:
+            slow = kinds == {"slow-service"}
+            own_cpu = service_cpu_without_recorded_children(relevant) if slow else {}
             grouped = {}
             for phase in relevant:
                 detail = f"{phase.name} {phase.detail}" if phase.name.startswith("directory-") else phase.detail
                 key = (phase.pid, detail)
-                count, elapsed, cpu = grouped.get(key, (0, 0, 0))
-                grouped[key] = count + 1, elapsed + phase.wall, cpu + phase.cpu
-            print(f"{label} (top 12 by CPU, nested calls overlap)")
-            print(f"{'PID':>7} {'Service':<30} {'Calls':>8} {'Wall (ms)':>11} {'CPU (ms)':>11}")
-            for (owner, name), (count, elapsed, cpu) in sorted(grouped.items(), key=lambda item: -item[1][2])[:12]:
-                print(f"{owner:7} {name:<30} {count:8} {elapsed/1e6:11.1f} {cpu/1e6:11.1f}")
+                count, elapsed, cpu, own = grouped.get(key, (0, 0, 0, 0))
+                grouped[key] = count + 1, elapsed + phase.wall, cpu + phase.cpu, own + own_cpu.get(phase, phase.cpu)
+            print(f"{label} (top 12 by CPU)")
+            columns = f"{'PID':>7} {'Service':<30} {'Calls':>8} {'Wall (ms)':>11} {'CPU (ms)':>11}"
+            print(f"{columns} {'CPU excl. (ms)':>15}" if slow else columns)
+            for (owner, name), (count, elapsed, cpu, own) in sorted(grouped.items(), key=lambda item: -item[1][3])[:12]:
+                row = f"{owner:7} {name:<30} {count:8} {elapsed/1e6:11.1f} {cpu/1e6:11.1f}"
+                print(f"{row} {own/1e6:15.1f}" if slow else row)
+            if slow:
+                print("CPU excl. subtracts recorded nested service calls on the same thread.")
 
     groups = {"Explorer": lambda phase: phase.pid == pid}
     if activation:
