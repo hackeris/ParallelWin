@@ -1,0 +1,69 @@
+diff --git a/kernel/src/explorer_startup.hpp b/kernel/src/explorer_startup.hpp
+--- a/kernel/src/explorer_startup.hpp
++++ b/kernel/src/explorer_startup.hpp
+@@ -65,6 +65,7 @@
+              static_cast<int>(detail_.size()), detail_.empty() ? "" : detail_.data());
+         real_ = 0;
+     }
++    u64 start_time() const { return real_; }
+     void child(int pid) { child_ = pid; }
+ private:
+     const char* phase_;
+diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -197,6 +197,7 @@
+     u64 wp = 0, lp = 0, result = 0;
+     u64 callback = 0, data = 0;
+     u64 text = 0;  // what lp points to, where nobody waits: it goes with the message
++    u64 startup_enqueue = 0;  // realtime timestamp of a traced synchronous send
+     u32 from = 0;  // sender's thread
+     bool done = false, orphan = false, replied = false;
+ };
+diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
+--- a/kernel/src/win32k/message.cpp
++++ b/kernel/src/win32k/message.cpp
+@@ -320,7 +320,13 @@
+         case Sent::Notify:
+         case Sent::Callback:
+             if (w) {
++                char detail[80]{};
++                if (s->startup_enqueue)
++                    std::snprintf(detail, sizeof detail, "enqueue=%llu message=0x%04x",
++                                  static_cast<unsigned long long>(s->startup_enqueue), s->msg);
++                StartupSpan dispatch("message-dispatch", s->startup_enqueue != 0, detail);
+                 u64 r = call_proc(c, w, s->msg, s->wp, s->lp);
++                dispatch.finish();
+                 s = q.handling[depth];  // ReplyMessage puts another one here
+                 s->result = r;
+             }
+@@ -453,6 +459,13 @@
+     s->wp = wp;
+     s->lp = foreign ? m.lp : lp;
+     s->from = me;
++    const bool measure = startup_services_enabled() &&
++                         (startup_counting() || startup_program(process().image_path, process().command_line));
++    char detail[80]{};
++    if (measure)
++        std::snprintf(detail, sizeof detail, "message=0x%04x guest_tid=%u", msg, receiver);
++    StartupSpan delivery("message-send", measure, detail);
++    s->startup_enqueue = delivery.start_time();
+     to->sent.push_back(s);
+     to->notify(QS_SENDMESSAGE);
+     u64 end = timeout_ms ? now_ms() + timeout_ms : ~0ull;
+@@ -465,6 +478,7 @@
+             s->orphan = true;
+             // The receiver may still read the data: leave it to it.
+             m.shm = 0;
++            delivery.finish(1000000);
+             return 0;
+         }
+         u32 seen = q.ev.seq.load();
+@@ -479,6 +493,7 @@
+ #endif
+         user_relock(depth);
+     }
++    delivery.finish(1000000);
+     u64 r = s->result;
+     shm_delete(s);
+     if (foreign) m.finish(r, false);

@@ -75,7 +75,7 @@ def cpu_without_recorded_children(phases):
     return {phase: max(0, ns) for phase, ns in cpu.items()}
 
 
-def print_window_work(phases, pid, end):
+def print_window_work(phases, pid, input_start, end):
     callbacks = [phase for phase in phases if phase.name == "window-procedure" and phase.pid == pid]
     work = [phase for phase in phases if phase.pid == pid and phase.end <= end
             and phase.name in {"window-procedure", "slow-service"}]
@@ -98,6 +98,54 @@ def print_window_work(phases, pid, end):
             if matches:
                 elapsed = sum(phase.wall for phase in matches) / 1e6
                 print(f"{len(matches)} recorded {visibility} window surface fills took {elapsed:.1f} ms.")
+
+    visible = next((phase for phase in phases if phase.pid == pid and phase.name == "window-visible"), None)
+    if not visible:
+        return
+    waits = [
+        phase for phase in phases
+        if phase.pid == pid and phase.tid == visible.tid and phase.end <= end
+        and (phase.name == "message-queue-sleep" or (
+            phase.name == "slow-service" and phase.detail == "NtUserMsgWaitForMultipleObjectsEx"
+        ))
+    ]
+    if waits:
+        print(f"Message waits on the first window thread (TID {visible.tid})")
+        for phase in waits:
+            print(f"  {(phase.start-input_start)/1e6:7.1f} ms after input  {phase.wall/1e6:7.1f} ms wall  "
+                  f"{phase.cpu/1e6:7.1f} ms CPU  {phase.name} {phase.detail}")
+
+
+def print_message_deliveries(phases, input_start, end):
+    deliveries = {}
+    for phase in phases:
+        if phase.name == "message-dispatch":
+            mark = re.search(r"\benqueue=(\d+)\b", phase.detail)
+            if mark:
+                deliveries[int(mark[1])] = phase
+    sends = [phase for phase in phases if phase.name == "message-send" and phase.end <= end]
+    if not sends:
+        return
+    services = [phase for phase in phases if phase.name == "slow-service"]
+    print("Cross-thread synchronous window messages (top 12 by sender wait)")
+    for send in sorted(sends, key=lambda phase: -phase.wall)[:12]:
+        line = (f"  {(send.start-input_start)/1e6:7.1f} ms after input  {send.detail}  "
+                f"sender {send.pid}/{send.tid}  elapsed {send.wall/1e6:.1f} ms")
+        target = deliveries.get(send.start)
+        if not target:
+            print(line)
+            continue
+        queue = (target.start - send.start) / 1e6
+        print(line + f"  receiver {target.pid}/{target.tid}  queue {queue:.1f} ms  "
+              f"dispatch {target.wall/1e6:.1f} ms ({target.cpu/1e6:.1f} ms CPU)")
+        waits = [
+            phase for phase in services if (phase.pid, phase.tid) == (target.pid, target.tid)
+            and target.start <= phase.start and phase.end <= min(target.end, send.end)
+            and phase.wall - phase.cpu >= 1_000_000
+        ]
+        for phase in sorted(waits, key=lambda phase: phase.cpu - phase.wall)[:3]:
+            print(f"    Receiver {phase.detail}  {(phase.wall-phase.cpu)/1e6:.1f} ms off CPU")
+
 
 def print_loading_stage(phases, pid, label, end):
     resume = next((phase for phase in phases if phase.name == "parent-resume" and phase.child == pid), None)
@@ -399,7 +447,7 @@ def print_report(log, capture, first_frame):
     phases = sorted(
         (phase for phase in phases if phase.start >= input_start
          and (phase.start <= end or phase.name == "first-client-paint" and phase.pid == pid)
-         and (phase.pid in chosen or phase.child in chosen or phase.name == "slow-service"
+         and (phase.pid in chosen or phase.child in chosen or phase.name in {"slow-service", "message-dispatch"}
               or phase.name.startswith(("image-", "map-image", "directory-")))),
         key=lambda phase: phase.start,
     )
@@ -407,7 +455,9 @@ def print_report(log, capture, first_frame):
     print(f"Explorer pid {pid}. Phase durations overlap where a call invokes a callback.")
     print(f"{'Phase':<25} {'PID':>7} {'After input (ms)':>16} {'Wall (ms)':>11} {'CPU (ms)':>10} {'Off CPU (ms)':>13}")
     for phase in phases:
-        if phase.name.startswith(("image-", "map-image", "directory-")) or phase.name in {"slow-service", "loader-service"}:
+        if phase.name.startswith(("image-", "map-image", "directory-")) or phase.name in {
+            "slow-service", "loader-service", "message-queue-sleep", "message-send", "message-dispatch",
+        }:
             continue
         low = (phase.start - input_end) / 1e6
         high = (phase.start - input_start) / 1e6
@@ -452,7 +502,8 @@ def print_report(log, capture, first_frame):
             if slow:
                 print("CPU excl. subtracts recorded nested service calls on the same thread.")
 
-    print_window_work(phases, pid, end)
+    print_window_work(phases, pid, input_start, end)
+    print_message_deliveries(phases, input_start, end)
 
     groups = {"Explorer": lambda phase: phase.pid == pid}
     if activation:

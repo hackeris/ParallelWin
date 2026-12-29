@@ -1,0 +1,35 @@
+diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
+--- a/kernel/src/win32k/message.cpp
++++ b/kernel/src/win32k/message.cpp
+@@ -1034,7 +1034,12 @@
+     if (n > 63) return 0xFFFFFFFF;
+     const u64* hs = c.arg(1) ? gp<u64>(c.arg(1)) : nullptr;
+     u64 end = ms == 0xFFFFFFFF ? ~0ull : now_ms() + ms;
+-    ObjectWakeup listen(&q.ev.seq);
++    // A pure message wait is notified by its queue. Kernel objects are only
++    // relevant when the caller waits for handles or permits an alert.
++    static const bool broadcast = std::getenv("POCKETNT_WAKE_ALL_MESSAGE_WAITS") != nullptr;
++    std::optional<ObjectWakeup> listen;
++    if (broadcast || (ms && (n || (flags & 2 /*MWMO_ALERTABLE*/)))) listen.emplace(&q.ev.seq);
++    const bool measure = startup_services_enabled() && startup_counting();
+     for (;;) {
+         u32 seen = q.ev.seq.load();
+         receive_sent(c, q);
+@@ -1053,7 +1058,16 @@
+         u64 wait = std::min<u64>(end - t, 1000);
+         if (mask & QS_TIMER) wait = timer_wait(q, wait, (flags & 4) ? 0 : q.timers_seen);
+         u32 depth = user_unlock_all();
+-        if (wait) q.ev.wait(seen, wait);
++        if (wait && measure) {
++            char detail[96];
++            std::snprintf(detail, sizeof detail, "handles=%u timeout=%u sleep=%llu mask=%x flags=%x",
++                          n, ms, static_cast<unsigned long long>(wait), mask, flags);
++            StartupSpan sleep("message-queue-sleep", true, detail);
++            q.ev.wait(seen, wait);
++            sleep.finish(1000000);
++        } else if (wait) {
++            q.ev.wait(seen, wait);
++        }
+         user_relock(depth);
+     }
+ }

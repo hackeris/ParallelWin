@@ -138,6 +138,8 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
         setenv("POCKETNT_READDIR_COMPAT", "1", 1);
     if (!trace_enabled(home, "trace.anonymous-image-reads", true))
         setenv("POCKETNT_COMPAT_IMAGE_READS", "1", 1);
+    if (trace_enabled(home, "trace.message-wakeups"))
+        setenv("POCKETNT_WAKE_ALL_MESSAGE_WAITS", "1", 1);
     if (trace_enabled(home, "trace.breakpoint-traps"))
         setenv("POCKETNT_BREAKPOINT_SYSCALL_TRAP", "1", 1);
     if (trace_enabled(home, "trace.shared-images"))
