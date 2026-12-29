@@ -1,0 +1,49 @@
+diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
+--- a/kernel/src/nt/process.cpp
++++ b/kernel/src/nt/process.cpp
+@@ -462,12 +462,41 @@
+         case 0x12: return put_fixed<u32>(buf, len, ret, 0);  // ThreadBreakOnTermination
+         case 0x16: return put_fixed<u32>(buf, len, ret, 2);  // ThreadIoPriority: normal
+         case 0x18: return put_fixed<u32>(buf, len, ret, 5);  // ThreadPagePriority: normal
+-        case 0x1A: {  // ThreadTebInformation {to, offset:32, bytes:32}: a piece of the thread's TEB, or of the 32-bit one behind it
++        case 0x1A:    // ThreadTebInformation
++        case 0x3A: {  // ThreadTebInformationAtomic
++            // THREAD_TEB_INFORMATION {destination, offset:32, bytes:32}. The
++            // WOW64 TEB follows the native one in the same allocation.
+             if (len != 16) return st::INFO_LENGTH_MISMATCH;
++            const bool atomic = cls == 0x3A;
++            if (atomic && c.arg(0) != kCurrentThread) {
++                constexpr u32 context_rights = 0x8 | 0x10;  // THREAD_GET_CONTEXT | THREAD_SET_CONTEXT
++                HandleEntry entry;
++                if (!handles().entry(c.arg(0), entry) || entry.obj != th) return st::INVALID_HANDLE;
++                if ((entry.access & context_rights) != context_rights) return st::ACCESS_DENIED;
++            }
++            if (th->remote) return st::INVALID_PARAMETER;
++            if (!th->teb) return st::THREAD_IS_TERMINATING;
+             const u64 to = *gp<u64>(buf), at = *gp<u32>(buf + 8), n = *gp<u32>(buf + 12);
+-            if (th->remote || at + n > (g_wow ? 0x3000 : 0x2000)) return st::INVALID_PARAMETER;
+-            if (!AddressSpace::get().writable(to, n) || !AddressSpace::get().readable(th->teb + at, n)) return st::ACCESS_VIOLATION;
+-            std::memcpy(gp<void>(to), gp<void>(th->teb + at), n);
++            if (at + n > (g_wow ? 0x3000 : 0x2000)) return st::INVALID_PARAMETER;
++            if (atomic && (!n || n > 8 || (n & (n - 1)) || (at & (n - 1)))) return st::INVALID_PARAMETER;
++            const u64 from = th->teb + at;
++            if (!AddressSpace::get().writable(to, n) || !AddressSpace::get().readable(from, n)) return st::ACCESS_VIOLATION;
++            if (atomic) {
++                // Load a single aligned value while the target is running.
++                // The caller's result buffer need not share that alignment.
++                const auto copy = [to](const auto* source) {
++                    const auto value = __atomic_load_n(source, __ATOMIC_RELAXED);
++                    std::memcpy(gp<void>(to), &value, sizeof(value));
++                };
++                switch (n) {
++                    case 1: copy(gp<u8>(from)); break;
++                    case 2: copy(gp<u16>(from)); break;
++                    case 4: copy(gp<u32>(from)); break;
++                    case 8: copy(gp<u64>(from)); break;
++                }
++            } else {
++                std::memmove(gp<void>(to), gp<void>(from), n);
++            }
+             if (ret) *ret = 16;
+             return st::SUCCESS;
+         }
