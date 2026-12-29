@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Assemble a Release HAP with developer-provided signing material.
+# Assemble a Release HAP or APP with developer-provided signing material.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 project=$PWD
 version_code=${1:-}
+package_type=${2:-hap}
 signing_profile=${SIGNING_PROFILE:-}
-if [[ ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
-    echo '用法：scripts/build-signed-release.sh <versionCode>' >&2
+if [[ ! "$version_code" =~ ^[1-9][0-9]*$ || ! "$package_type" =~ ^(hap|app)$ ]]; then
+    echo '用法：scripts/build-signed-release.sh <versionCode> [hap|app]' >&2
     exit 2
 fi
 if [[ ! -f "$signing_profile" ]]; then
@@ -24,7 +25,7 @@ scripts/build-shell.sh
 
 # The staged build profile contains signing credentials. Keep the project private.
 umask 077
-mkdir -p .temp out/hap
+mkdir -p .temp "out/$package_type"
 stage=$(mktemp -d "$project/.temp/signed-release.XXXXXXXX")
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$stage"' EXIT
 cp -R AppScope hvigor "$stage/"
@@ -78,16 +79,41 @@ data["app"]["products"][0]["signingConfig"] = config["name"]
 save(build_profile, data)
 PY
 
+task=assembleHap
+scope=module
+if [[ "$package_type" == app ]]; then
+    task=assembleApp
+    scope=project
+fi
 (
     cd "$stage"
     ohpm install --all
-    hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon
+    hvigorw "$task" --mode "$scope" -p product=default -p buildMode=release --no-daemon
 )
 hap="$stage/entry/build/default/outputs/default/entry-default-signed.hap"
+package=$hap
+if [[ "$package_type" == app ]]; then
+    apps=("$stage"/build/outputs/default/*-default-signed.app)
+    if [[ ${#apps[@]} -ne 1 || ! -f "${apps[0]}" ]]; then
+        echo '未找到唯一的签名 APP 包。' >&2
+        exit 1
+    fi
+    package=${apps[0]}
+    hap="$stage/entry-default.hap"
+    python3 - "$package" "$hap" <<'PY'
+import shutil
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as package, package.open("entry-default.hap") as entry:
+    with open(sys.argv[2], "wb") as hap:
+        shutil.copyfileobj(entry, hap)
+PY
+fi
 python3 "$project/scripts/verify-build.py" "$hap"
-java -jar "$signing_tool" verify-app -inFile "$hap" \
+java -jar "$signing_tool" verify-app -inFile "$package" \
     -outCertChain "$stage/cert-chain.cer" -outProfile "$stage/provision.p7b"
-python3 - "$hap" "$stage/AppScope/app.json5" <<'PY'
+python3 - "$hap" "$stage/AppScope/app.json5" "$package" <<'PY'
 import json
 import sys
 import zipfile
@@ -97,11 +123,18 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
 with open(sys.argv[2], encoding="utf-8") as manifest:
     expected = json.load(manifest)["app"]
 app = module["app"]
-if (app["bundleName"] != expected["bundleName"] or app["versionCode"] != expected["versionCode"] or
+if (any(app[key] != expected[key] for key in ("bundleName", "versionCode", "versionName")) or
         app["debug"] or app["buildMode"] != "release"):
     raise SystemExit("Unexpected package identity or build mode")
+if sys.argv[3] != sys.argv[1]:
+    with zipfile.ZipFile(sys.argv[3]) as package:
+        summary = json.loads(package.read("pack.info"))["summary"]["app"]
+    if (summary["bundleName"] != expected["bundleName"] or
+            summary["version"]["code"] != expected["versionCode"] or
+            summary["version"]["name"] != expected["versionName"]):
+        raise SystemExit("Unexpected APP bundle or version in pack.info")
 print("Bundle, version and Release mode verified")
 PY
-artifact="$project/out/hap/ParallelWin-release-signed.hap"
-install -m 0644 "$hap" "$artifact"
+artifact="$project/out/$package_type/ParallelWin-release-signed.$package_type"
+install -m 0644 "$package" "$artifact"
 printf '%s\n' "$artifact"

@@ -66,6 +66,16 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 
 签名 Profile 的 ACL 已获准使用 `ohos.permission.READ_PASTEBOARD` 时，构建可设置 `CLIPBOARD_READ_PERMISSION=1`，随包声明该权限。第一次在前台 Windows 会话中按 Ctrl+V 读取鸿蒙复制的新文本时，应用调用系统授权弹窗。平板用户选择「始终允许」后，后续可直接在 Windows 里粘贴。 [鸿蒙受限权限](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/restricted-permissions/)
 
+## 构建发布 APP 包
+
+将 `SIGNING_PROFILE` 指向包含 `app.hackeris.parallelwin` 发布 Profile、发布证书及密钥库的本地签名配置。`VERSION_CODE` 使用大于已发布版本的整数，版本名称取自 `AppScope/app.json5`。发布包需包含 Zink 时，将 `ZINK_LIBS` 指向已构建的 Zink 库及许可证目录。
+
+```bash
+SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSION_CODE:?}" app
+```
+
+产物为 `out/app/ParallelWin-release-signed.app`。脚本通过 Hvigor 组装签名 APP，并验证 APP 签名及其中 HAP 的版本、Release 模式和运行时组件。
+
 ## 功能入口
 
 在支持的鸿蒙设备上完成应用签名和安装后，使用自己有权使用的 **Windows 11 ARM64** 安装介质。仓库和 HAP 不分发微软的 Windows 文件。
