@@ -29,6 +29,21 @@ out/probes/child-stubs-host
 
 预期输出 `CHILD_STUBS_OK`。跨页分段、乱序和重叠写入应与单次完整写入一致。缺字节、内容被覆盖、页面不可执行或已释放时应跳过该入口，并保留保护页标志。
 
+## 跨进程会话锁
+
+在 Linux 构建机上运行 [session-lock-host](../tests/session-lock-host.cpp)。测试链接内核的共享锁实现，仅在测试进程里让打开线程状态文件的操作返回 `ENOENT`，模拟鸿蒙沙箱中看不到其他进程的情况。
+
+```bash
+scripts/prepare-pocketnt.sh
+kernel=out/pocketnt-source/kernel/src
+mkdir -p out/probes
+c++ -std=c++20 -O2 -D__OHOS__ -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=open -pthread -I"$kernel" \
+  tests/session-lock-host.cpp "$kernel/win32k/session.cpp" -o out/probes/session-lock-host
+out/probes/session-lock-host
+```
+
+主线程和工作线程各有存活、退出两个用例，四项均应输出 `OK`。持锁线程存活时，等待方跨过两次超时仍须等到递归锁完全释放。持锁线程退出后，等待方应能接管锁，即使该线程所在的进程还在运行。
+
 ## 真机回归
 
 用[签名 Release HAP](build.md#调试签名-release-hap)执行下列用例。记录设备型号、系统版本、应用构建、Windows 镜像和应用架构，以便复现问题。
