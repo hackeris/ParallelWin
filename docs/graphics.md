@@ -60,7 +60,7 @@ python3 tests/check-composition.py winrt winrt.png
 
 ```bash
 for cpu in aarch64 x86_64 x86; do
-  for probe in d3d11-mips d3d11-uav-clear d3d11-depth-stencil d3d11-dual-source d3d11-snorm; do
+  for probe in d3d11-mips d3d11-uav-clear d3d11-depth-stencil d3d11-dual-source d3d11-snorm d3d11-border; do
     zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 "tests/$probe.cpp" \
       -o "out/probes/$probe-$cpu.exe" -ld3d11
   done
@@ -74,8 +74,12 @@ done
 
 Direct3D 探针覆盖 mipmap、UAV 清除、深度和模板复制、双源混合。OpenGL 探针覆盖上下文共享、采样器对象、GPU 计时、双源混合、高级混合和实例化。支持的模式及成功标记见 [各探针源码](../tests)。需要在更紧的 Vulkan 特性集上复测时，在应用私有 `files/hondows/gpu.experimental` 写入 `2` 并重开 Windows，可在支持的设备上强制使用 Vulkan 1.2 兼容路径。
 
+- `d3d11-border` 分别使用默认硬件和 `warp`，两种模式均应输出 `D3D11_BORDER_OK`。它检查自定义边框色、线性过滤、带偏移和梯度的采样、通道聚集及运行时切换采样器。
 - `d3d11-snorm` 默认使用硬件，传入 `warp` 进行软件对照。两种方式均应输出 `D3D11_SNORM_OK`。探针在一维、二维和三维纹理上检查指定 mip 和切片的有符号颜色读写、饱和混合、遮挡查询和重叠图元。另用 `hardware-msaa`、`warp-msaa` 核对各采样点和解析结果。
+- `opengl-samplers` 分别使用默认参数、`core33`、`compat`，检查边框内外的像素、过滤前的颜色范围限制、运行时换色与删除采样器。3.3 核心上下文还检查纹理的红蓝通道交换。
 - `opengl-dual-source` 和 `opengl-advanced-blend` 都需单独传入 `msaa` 复测多重采样。`opengl-advanced-blend` 另传入 `compat` 检查兼容上下文。
+
+当设备缺少 Vulkan 自定义边框色扩展且采样器配额充足时，驱动用相同的纹理和采样参数分别读取透明黑边框与不透明白边框。两次结果的差值给出边框在插值中的权重。只有使用自定义边框的着色器才需要额外采样。这个方法适用于常规过滤，深度比较、最小值和最大值过滤不满足线性关系。Direct3D 路径目前仅对浮点采样结果启用此兼容处理。
 
 部分 GPU 可以采样 `R8G8B8A8_SNORM`，但无法将它用作颜色附件。此时驱动保留原始四字节布局，直接写入时由着色器编码颜色。没有有序附件读取能力时，驱动对支持的图元列表逐图元混合，其余混合使用临时浮点附件并在每次绘制后转回有符号字节。同次绘制中多个图元覆盖同一像素时，临时附件可能保留额外精度。测试带透明叠层的应用时应与 WARP 对照。
 

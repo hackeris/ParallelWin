@@ -52,8 +52,10 @@ GLuint program()
         "void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0,"
         " gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }";
     const char* fragment = "#version 150\n"
-        "uniform sampler2D point_source, linear_source; out vec4 color;"
-        "void main() { vec2 uv = vec2(0.375, 0.5); color = gl_FragCoord.x < 32.0 ? "
+        "uniform sampler2D point_source, linear_source; uniform int edges; out vec4 color;"
+        "void main() { float x = gl_FragCoord.x; vec2 uv = vec2(0.375, 0.5);"
+        "if (edges != 0) uv.x = x < 12.0 ? -0.75 : x < 32.0 ? 0.375 : x < 44.0 ? -0.75 : x < 52.0 ? 0.0 : 1.0;"
+        "color = gl_FragCoord.x < 32.0 ? "
         "texture(point_source, uv) : texture(linear_source, uv); }";
     const GLuint result = create_program();
     for (const GLenum stage : {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}) {
@@ -200,6 +202,40 @@ int main(int argc, char** argv)
     glViewport(0, 0, 64, 64);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     if (!pixel(16, {255, 0, 0, 255}) || !pixel(48, {191, 0, 64, 255})) return fail("independent filter sampling");
+    // Sampling covers exterior texels, interior texels and both filter edges.
+    // A sampler parameter round-trip alone cannot verify the rendered border.
+    const GLint edges = locate(shader, "edges");
+    const GLfloat green[]{.25f, .75f, .5f, 1};
+    const GLfloat pink[]{1, .5f, .75f, 1};
+    for (GLuint name : names) set_i(name, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    set_fv(names[0], GL_TEXTURE_BORDER_COLOR, green);
+    set_fv(names[1], GL_TEXTURE_BORDER_COLOR, pink);
+    uniform(edges, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    bool correct = pixel(8, {64, 191, 128, 255});
+    correct &= pixel(16, {255, 0, 0, 255});
+    correct &= pixel(40, {255, 128, 191, 255});
+    correct &= pixel(48, {255, 64, 96, 255});
+    correct &= pixel(56, {128, 64, 223, 255});
+    if (!correct) return fail("custom texture border sampling");
+    set_fv(names[1], GL_TEXTURE_BORDER_COLOR, green);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (!pixel(40, {64, 191, 128, 255}) || !pixel(48, {159, 96, 64, 255})) return fail("replace sampler border");
+    if (minor >= 3) {
+        const GLint swap[]{GL_BLUE, GL_ONE, GL_RED, GL_ALPHA};
+        glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swap);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        if (!pixel(8, {128, 255, 64, 255}) || !pixel(48, {64, 255, 159, 255}))
+            return fail("swizzle applies to the border before filtering");
+        const GLint normal[]{GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA};
+        glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, normal);
+    }
+    const GLfloat outside[]{-1, 2, .5f, 1};
+    set_fv(names[1], GL_TEXTURE_BORDER_COLOR, outside);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (!pixel(48, {128, 128, 64, 255}) || !pixel(56, {0, 128, 191, 255}))
+        return fail("clamp normalized border before filtering");
+    uniform(edges, 0);
     erase(1, &names[1]);
     glGetIntegerv(GL_SAMPLER_BINDING, &active_sampler);
     glDrawArrays(GL_TRIANGLES, 0, 3);
