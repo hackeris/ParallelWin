@@ -199,6 +199,8 @@ Release 1000199 优先使用已审计的 Win32k 短处理路径，常规直调�
 
 Release 1000225 允许短读取直接复制匿名映像页中的值名，实际由文件支持的映像视图仍通过宿主接口读取。平板上 `ExplorerHostProbe.exe` 的 DLL 常量区值名查询中位数由每次 2.64 µs 降到 0.51 µs，返回语义通过检查。将 `trace.anonymous-image-reads` 写为 `0` 并重开 Windows 可复测原路径。各三次交替采样的首窗中位数为 1.74 和 1.81 秒，样本区间重叠。
 
+1000229 在同一实验包中保留相同的桌面启动流程，分别以 fork 和系统托管方式创建点击后的 COM 辅助进程及 Explorer。托管进程的 Windows 线程成功设置了 `QOS_USER_INITIATED`。同一镜像关闭图形加速的一组调度对照中，首窗分别为 1.79 和 3.45 秒。父进程从发起创建到获知客体就绪，COM 辅助进程分别用时 53 和 654 ms，Explorer 分别用时 62 和 527 ms。托管组中窗口线程的运行频率为 1.31 GHz，fork 组为 1.59 GHz。正式构建继续使用 fork。
+
 使用 Linux 的 fork 和映射接口可以复测模板命中、写时复制、段范围不匹配和源文件更新。先运行 `scripts/prepare-pocketnt.sh` 生成 PocketNT 源码。
 
 ```bash
