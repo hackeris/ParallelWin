@@ -2,6 +2,7 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#include <SDL3/SDL_opengl.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -71,9 +72,11 @@ int main(int argc, char **argv)
     if (!window || !(renderer = SDL_CreateRenderer(window, driver))) goto done;
     printf("SDL_RENDERER %s\n", SDL_GetRendererName(renderer));
     if (!strcmp(driver, "opengl")) {
-        const char *(*get_string)(unsigned int) = (const char *(*)(unsigned int))SDL_GL_GetProcAddress("glGetString");
-        const char *renderer_name = get_string ? get_string(0x1f01 /* GL_RENDERER */) : NULL;
-        if (renderer_name) printf("SDL_RENDERER GL_RENDERER %s\n", renderer_name);
+        // GLAPIENTRY keeps the Win32 stack balanced across OpenGL calls.
+        typedef const GLubyte *(GLAPIENTRYP GetStringProc)(GLenum);
+        GetStringProc get_string = (GetStringProc)SDL_GL_GetProcAddress("glGetString");
+        const GLubyte *renderer_name = get_string ? get_string(GL_RENDERER) : NULL;
+        if (renderer_name) printf("SDL_RENDERER GL_RENDERER %s\n", (const char *)renderer_name);
     }
 
     step = "stream RGBA";
