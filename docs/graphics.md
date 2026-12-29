@@ -30,6 +30,30 @@ done
 for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe hardware || echo FAILED %a %i)
 ```
 
+## 窗口合成
+
+用以下探针区分纹理提交、窗口合成和裁剪问题。三个架构分别编译，测试时保持桌面原始分辨率，确保窗口无遮挡。
+
+```bash
+mkdir -p out/probes
+for cpu in aarch64 x86_64 x86; do
+  zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/dcomposition.cpp \
+    -o "out/probes/dcomposition-$cpu.exe" -ld3d11 -ldcomp -lole32 -luuid -luser32 -lgdi32
+  zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/winrt-composition.cpp \
+    -o "out/probes/winrt-composition-$cpu.exe" -lole32 -luuid -luser32 -lgdi32
+done
+```
+
+- `dcomposition` 默认使用 WARP，加 `--hardware` 使用 D3D11 硬件设备。两种方式分别再加 `--large` 复测跨纹理更新。遮挡层移除后，四个象限应分别显示青、橙、蓝、红色，中心有一个跨越四个象限的白色矩形。
+- `winrt-composition` 使用 Windows.UI.Composition 创建桌面目标。黑色窗口内应显示裁剪过的青色矩形，四边留白宽度不同。
+
+探针输出 `frame ready` 后截取整屏，保留原始像素。两个程序均应以 0 退出。开发机安装 Pillow 后可执行以下检查。若截图带有窗口偏移，用 `--origin X Y` 指定探针窗口左上角。
+
+```bash
+python3 tests/check-composition.py dcomposition warp.png hardware.png warp-large.png hardware-large.png
+python3 tests/check-composition.py winrt winrt.png
+```
+
 ## 扩展和 GPU 兼容性
 
 ```bash

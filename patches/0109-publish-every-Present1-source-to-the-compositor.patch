@@ -1,0 +1,100 @@
+diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
+--- a/driver/common/protocol.hpp
++++ b/driver/common/protocol.hpp
+@@ -18,6 +18,9 @@
+ constexpr u32 kRingSize = 16u << 20;   // a power of two; the ring follows the header's page
+ constexpr u32 kHeader = 4096;
+ constexpr u32 kGpuAdapter = 0x40000080;  // the kernel's handle of the adapter
++// DXGIDDICB_PRESENT private data for a multi-source Present1. The tag
++// is followed by the allocation handles in DXGI surface order.
++constexpr u32 kPresentSources = 0x31434e50;  // PNC1
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kArenaTail = 65536;        // the end of an arena stays free: constants are bound 64 KB at a time
+ constexpr u32 kPerFormatSamples = 1;
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -1130,30 +1130,60 @@
+     UINT interval;
+ };
+ 
+-HRESULT WINAPI present(PresentArgs* a) {
+-    Device& d = dev(a->device);
+-    auto& r = *static_cast<Resource*>(a->from.p);
+-    if (!r.surface)
+-        if (HRESULT e = make_surface(d, r, nullptr); e < 0) return e;
++struct Surface1 { Handle resource; UINT sub; };
++
++// Present1 reports only the last allocation to DXGI. The compositor may
++// read every atlas in the array, so publish all of them in one submission
++// and wait once before notifying the runtime.
++HRESULT present_surfaces(Device& d, const Surface1* sources, UINT count, Handle to, void* context) {
++    if (!sources || !count || count >= UINT(-1) / sizeof(UINT)) return E_INVALIDARG;
++    std::vector<UINT> allocations;
++    if (count > 1) {
++        allocations.reserve(size_t(count) + 1);
++        allocations.push_back(kPresentSources);
++    }
++    for (UINT i = 0; i < count; ++i) {
++        auto* r = static_cast<Resource*>(sources[i].resource.p);
++        if (!r || !r->mips || sources[i].sub / r->mips >= r->layers) return E_INVALIDARG;
++        if (!r->surface)
++            if (HRESULT e = make_surface(d, *r, nullptr); e < 0) return e;
++    }
+     {
+         Use u(d);
+-        auto& k = u.add<PresentCmd>(Op::Present);
+-        k.image = r.id, k.layer = a->from_sub / r.mips, k.to = r.surface->memory.place(), k.pitch = r.surface->pitch, k.width = r.width, k.height = r.height;
+-        u.c.push();
++        for (UINT i = 0; i < count; ++i) {
++            const auto& r = *static_cast<Resource*>(sources[i].resource.p);
++            auto& k = u.add<PresentCmd>(Op::Present);
++            k.image = r.id;
++            k.layer = sources[i].sub / r.mips;
++            k.to = r.surface->memory.place();
++            k.pitch = r.surface->pitch;
++            k.width = r.width;
++            k.height = r.height;
++            u.c.push();
++            if (count > 1) allocations.push_back(r.surface->allocation);
++        }
+         if (!u.c.wait(u.c.serial())) return HRESULT(0x887A0005);
+     }
++    const auto& r = *static_cast<Resource*>(sources[count - 1].resource.p);
+     PresentCallbackArgs p;
+     memset(&p, 0, sizeof p);
+     p.from = r.surface->allocation;
+-    if (a->to.p) {
+-        auto* t = static_cast<Resource*>(a->to.p);
++    if (to.p) {
++        auto* t = static_cast<Resource*>(to.p);
+         p.to = t->surface ? t->surface->allocation : 0;
+     }
+-    p.dxgi = a->context;
++    p.dxgi = context;
+     p.context = d.present;
++    if (!allocations.empty()) {
++        p.size = UINT(allocations.size() * sizeof(UINT));
++        p.data = allocations.data();
++    }
+     return reinterpret_cast<HRESULT (WINAPI*)(HANDLE, PresentCallbackArgs*)>(d.dxgi[0])(d.runtime.p, &p);
+ }
+-struct Surface1 { Handle resource; UINT sub; };
++HRESULT WINAPI present(PresentArgs* a) {
++    const Surface1 source{a->from, a->from_sub};
++    return present_surfaces(dev(a->device), &source, 1, a->to, a->context);
++}
+ struct Present1Args {  // DXGI_DDI_ARG_PRESENT1
+     Handle device;
+     const Surface1* from;
+@@ -1164,9 +1194,7 @@
+     UINT flags, interval;
+ };
+ HRESULT WINAPI present1(Present1Args* a) {
+-    const Surface1& last = a->from[a->count - 1];
+-    PresentArgs p{a->device, last.resource, last.sub, a->to, a->to_sub, a->context, a->flags, a->interval};
+-    return present(&p);
++    return present_surfaces(dev(a->device), a->from, a->count, a->to, a->context);
+ }
+ struct GammaCaps { BOOL scale; float max, min; UINT points; float at[1025]; };
+ struct GammaArgs { Handle device; GammaCaps* caps; };

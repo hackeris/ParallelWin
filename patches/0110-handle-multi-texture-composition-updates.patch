@@ -1,0 +1,417 @@
+diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
+--- a/kernel/src/thread.hpp
++++ b/kernel/src/thread.hpp
+@@ -20,6 +20,10 @@
+ #include "object.hpp"
+ 
+ namespace pn {
++namespace win32k {
++namespace dxgk { struct Object; }
++struct CompositionToken;
++}
+ 
+ struct Process : Object {
+     Process() : Object(ObjType::Process) {}
+@@ -98,6 +102,8 @@
+     std::shared_ptr<Process> remote;  // the initial thread of a child process
+     bool remote_started = false;
+     std::shared_ptr<Semaphore> frame_slot;  // DXGI's, that this thread took last: its next present gives it back
++    std::weak_ptr<win32k::dxgk::Object> composition_texture;
++    std::shared_ptr<win32k::CompositionToken> composition_token;
+     std::weak_ptr<Semaphore> chain_slot;    // DXGI's for a swap chain that this thread is making (NtCreateCompositionSurfaceHandle)
+ };
+ 
+diff --git a/kernel/src/win32k/dcomp.hpp b/kernel/src/win32k/dcomp.hpp
+--- a/kernel/src/win32k/dcomp.hpp
++++ b/kernel/src/win32k/dcomp.hpp
+@@ -5,7 +5,10 @@
+ 
+ #include "../nt.hpp"
+ 
++namespace pn { struct Thread; }
+ namespace pn::win32k {
++namespace dxgk { struct Object; }
++struct Rect;
+ 
+ // A picture a composition surface shows.
+ struct Frame {
+@@ -22,8 +25,8 @@
+ bool show_frame(u64 surface, std::shared_ptr<Frame> f);
+ void frame_shown(u64 surface);  // the swap chain of this surface may draw the next one
+ std::shared_ptr<Frame> shown_frame(u64 surface);  // the last one, or null
+-// The texture that the surfaces of a DirectComposition device live in was drawn on: the surface
+-// is the one the last composition token of this process was made for.
+-void show_texture(std::shared_ptr<Frame> f);
++// Present the shared textures named by this thread's composition token.
++void show_textures(Thread* thread, const std::vector<std::shared_ptr<dxgk::Object>>& sources);
++void update_texture(std::shared_ptr<Frame>& f, const dxgk::Object& src, const std::vector<Rect>& dirty);
+ 
+ }  // namespace pn::win32k
+diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
+--- a/kernel/src/win32k/dxgk.cpp
++++ b/kernel/src/win32k/dxgk.cpp
+@@ -627,7 +627,20 @@
+ }
+ 
+ // D3DKMT_CONFIGURESHAREDRESOURCE {hDevice, hResource, IsDxgi, hProcess, AllowAccess}
+-NTSYS(NtGdiDdDDIConfigureSharedResource) { return st::SUCCESS; }
++NTSYS(NtGdiDdDDIConfigureSharedResource) {
++    const u64 p = c.arg(0);
++    if (!p || !c.th) return st::INVALID_PARAMETER;
++    if (!AddressSpace::get().readable(p, 25)) return st::ACCESS_VIOLATION;
++    if (!*gp<u8>(p + 8)) return st::SUCCESS;  // IsDwm
++    // WARP has no private Present1 data. DXGI shares each atlas with
++    // DWM just before creating its composition surface on this thread.
++    c.th->composition_texture.reset();
++    if (!*gp<u8>(p + 24)) return st::SUCCESS;  // AllowAccess
++    auto r = find(*gp<u32>(p + 4), Object::Resource);
++    if (!r) return st::INVALID_HANDLE;
++    if (r->whole.size() == 1) c.th->composition_texture = r->whole[0];
++    return st::SUCCESS;
++}
+ 
+ namespace {
+ using Entry = std::shared_ptr<Object>;
+@@ -751,25 +764,77 @@
+     }
+ }
+ 
++static void copy_pixels(Frame& dst, const Object& src, bool rgba, const std::vector<u32>& made, const std::vector<Rect>& dirty) {
++    const auto width = dst.width, height = dst.height;
++    const auto& a = src.what;
++    for (Rect rect : dirty) {
++        rect = intersect(rect, {0, 0, width, height});
++        if (rect.left >= rect.right) continue;
++        for (i32 y = rect.top; y < rect.bottom; ++y) {
++            const u32* in = made.empty() ? gp<u32>(src.memory + u64(y) * a.pitch) : made.data() + size_t(y) * width;
++            u32* out = dst.pixels.data() + size_t(y) * width;
++            if (!rgba) std::copy(in + rect.left, in + rect.right, out + rect.left);
++            else for (i32 x = rect.left; x < rect.right; ++x)
++                out[x] = (in[x] & 0xFF00FF00) | (in[x] >> 16 & 0xFF) | (in[x] & 0xFF) << 16;
++        }
++    }
++}
++
++// The caller holds the surface lock. The allocation can be overwritten or
++// unmapped as soon as Present returns. Snapshot just the dirty rectangles,
++// retaining the last complete frame for a concurrent redraw.
++void update_texture(std::shared_ptr<Frame>& f, const Object& src, const std::vector<Rect>& dirty) {
++    const auto& a = src.what;
++    const bool rgba = a.format >= 27 && a.format <= 29;
++    const bool bgra = (a.format >= 87 && a.format <= 88) || (a.format >= 90 && a.format <= 93);
++    const bool convert = a.format == 10 || a.format == 23 || a.format == 24 || a.format == 85;
++    if (!rgba && !bgra && !convert) return;
++    const u32 bytes = a.format == 10 ? 8 : a.format == 85 ? 2 : 4;
++    if (!src.memory || !a.width || !a.height || a.width > 16384 || a.height > 16384 || a.pitch < a.width * bytes) return;
++    const u64 extent = u64(a.height - 1) * a.pitch + a.width * bytes;
++    if (extent > src.size || !AddressSpace::get().readable(src.memory, extent)) return;
++    const auto width = i32(a.width), height = i32(a.height);
++    if (!f || f->width != width || f->height != height || f->pixels.empty()) {
++        f = std::make_shared<Frame>();
++        f->width = width;
++        f->height = height;
++        f->pixels.resize(size_t(width) * height);
++    } else if (!f.unique()) {
++        f = std::make_shared<Frame>(*f);
++    }
++    std::vector<u32> made;
++    if (convert) to_8_bits(a, src.memory, made);
++    copy_pixels(*f, src, rgba, made, dirty);
++}
++
+ // A present to DirectComposition. The token at 0x168 {model, ...} says how: 2 is a frame of a swap
+ // chain {fence value@0x178, surface handle@0x180}, 7 the end of drawing on the surfaces' texture.
+ static NTSTATUS present_composed(Thread* th, u64 p, u32 flags, const std::shared_ptr<Object>& src, bool rgba, const std::vector<u32>& made) {
+     u32 model = *gp<u32>(p + 0x168);
+     auto& a = src->what;
+-    auto f = new_frame(model == 2 ? size_t(a.width) * a.height : 0);
+-    f->width = static_cast<i32>(a.width);
+-    f->height = static_cast<i32>(a.height);
+     if (model == 7) {
+-        f->source = src;
+-        f->live = gp<u8>(src->memory);
+-        f->pitch = a.pitch;
+-        show_texture(f);
++        // D3DKMT_PRESENT carries the driver's private data. Only the
++        // final allocation is part of the standard present callback.
++        std::vector<std::shared_ptr<Object>> sources;
++        const u32 bytes = *gp<u32>(p + 0x5C0);
++        const u64 data = *gp<u64>(p + 0x5C8);
++        if (bytes >= 12 && bytes % 4 == 0 && bytes <= (1u << 22) && !(data & 3) &&
++            AddressSpace::get().readable(data, bytes) && *gp<u32>(data) == ::gpu::kPresentSources) {
++            const u32* handles = gp<u32>(data);
++            for (u32 i = 1; i < bytes / 4; ++i) sources.push_back(find(handles[i], Object::Allocation));
++            if (sources.back() != src) sources.clear();
++        }
++        if (sources.empty()) sources.push_back(src);
++        show_textures(th, sources);
+         return st::SUCCESS;
+     }
+     if (model != 2) {
+         PN_INFO("[dxgk] present flags %x with token model %u is not supported", flags, model);
+         return st::NOT_SUPPORTED;
+     }
++    auto f = new_frame(size_t(a.width) * a.height);
++    f->width = static_cast<i32>(a.width);
++    f->height = static_cast<i32>(a.height);
+     // The program may have drawn only some rectangles {count@0x494, up to 16 of them}; the rest stays as it was.
+     std::vector<Rect> parts{{0, 0, f->width, f->height}};
+     if (u32 n = *gp<u32>(p + 0x494); n && n <= 16) {
+@@ -779,16 +844,7 @@
+             parts.assign(gp<Rect>(p + 0x498), gp<Rect>(p + 0x498) + n);
+         }
+     }
+-    for (Rect r : parts) {
+-        r = intersect(r, {0, 0, f->width, f->height});
+-        for (i32 y = r.top; y < r.bottom; ++y) {
+-            const u32* in = made.empty() ? gp<u32>(src->memory + u64(y) * a.pitch) : made.data() + size_t(y) * a.width;
+-            u32* out = f->pixels.data() + size_t(y) * a.width;
+-            if (!rgba) std::copy(in + r.left, in + std::max(r.left, r.right), out + r.left);
+-            else
+-                for (i32 x = r.left; x < r.right; ++x) out[x] = (in[x] & 0xFF00FF00) | (in[x] >> 16 & 0xFF) | (in[x] & 0xFF) << 16;
+-        }
+-    }
++    copy_pixels(*f, *src, rgba, made, parts);
+     f->opaque = a.format == 88;
+     if (!show_frame(*gp<u64>(p + 0x180), f)) return st::INVALID_HANDLE;
+     frame_done(p, th);
+@@ -831,10 +887,11 @@
+             PN_INFO("[dxgk] a frame is not ready after 500 ms");
+     }
+     std::vector<u32> made;
+-    if (other_bits) to_8_bits(a, src->memory, made);
+     // A flip without a window and without a token is of a program that has the whole screen for itself.
+     const bool whole = (flags & 4) && !*gp<u64>(p + 8) && !*gp<u32>(p + 0x168);
+-    if (!(flags & 1) && !*gp<u64>(p + 8) && !whole) return present_composed(c.th, p, flags, src, rgba, made);  // not Blt
++    const bool composed = !(flags & 1) && !*gp<u64>(p + 8) && !whole;
++    if (other_bits && !(composed && *gp<u32>(p + 0x168) == 7)) to_8_bits(a, src->memory, made);
++    if (composed) return present_composed(c.th, p, flags, src, rgba, made);
+     UserGuard lock;
+     Window* w = whole ? whole_screen_window() : window(*gp<u64>(p + 8));
+     if (!w && whole) return frame_done(p, nullptr), st::SUCCESS;  // minimized: nobody sees it
+diff --git a/kernel/src/win32k/dcomp.cpp b/kernel/src/win32k/dcomp.cpp
+--- a/kernel/src/win32k/dcomp.cpp
++++ b/kernel/src/win32k/dcomp.cpp
+@@ -2,6 +2,7 @@
+ // dcomp.dll describes a tree of visuals. No DWM draws that tree here. The process that made it
+ // does, into an overlay of its window that the session host puts on top of the window's surface.
+ #include "dcomp.hpp"
++#include "dxgk.hpp"
+ 
+ #include <linux/memfd.h>
+ #include <sys/mman.h>
+@@ -77,6 +78,7 @@
+     Surface() : pn::Object(pn::ObjType::Other) { kind = kKind; }
+     std::mutex mu;
+     std::shared_ptr<Frame> frame;
++    std::weak_ptr<dxgk::Object> texture;
+     std::shared_ptr<Semaphore> slot;  // of the swap chain, see frame_shown
+     void set(std::shared_ptr<Frame> f) {
+         std::lock_guard lk(mu);
+@@ -185,7 +187,6 @@
+ 
+ std::mutex g_mu;  // guards the list, never held with another lock taken inside
+ std::vector<std::weak_ptr<Channel>> g_channels;
+-std::weak_ptr<Surface> g_token_surface;
+ std::condition_variable g_wake;
+ bool g_ticking = false, g_moving = false;
+ 
+@@ -273,7 +274,10 @@
+                 r->input = object_as<InputSink>(*gp<u64>(at + 8));
+                 break;
+             }
+-            case 23: std::erase(r->children, get(p[2])); break;
++            case 23:
++                if (p[2]) std::erase(r->children, get(p[2]));
++                else r->children.clear();
++                break;
+             default: PN_TRACE("[dcomp] command %u of %u (type %u) is not used", op, id, r->type);
+             }
+         }
+@@ -344,6 +348,7 @@
+         if (!(left > -float(cv.w) && left < float(f.width) && top > -float(cv.h) && top < float(f.height))) return;
+         i32 dx = i32(std::lround(left)), dy = i32(std::lround(top));
+         x0 = std::max(x0, -dx), x1 = std::min(x1, f.width - dx), y0 = std::max(y0, -dy), y1 = std::min(y1, f.height - dy);
++        if (x0 >= x1 || y0 >= y1) return;
+         for (i32 y = y0; y < y1; ++y) {
+             const u32* s = f.row(y + dy);
+             u32* d = cv.px + size_t(y) * cv.w;
+@@ -508,18 +513,45 @@
+         picture(cv, *f, all, all, m, clip, opacity);
+         return;
+     }
+-    // A drawn surface: a rectangle and the part of a texture that covers it (0 to 1).
++    // A virtual surface describes batches of quads in a shared section.
++    // Each batch has its own texture and a byte offset into the quad array.
+     auto l = r.lists.find(drawn::Textures);
+-    if (l == r.lists.end() || l->second.empty() || !l->second[0]) return;
+-    auto s = as<Surface>(l->second[0]->object);
+-    auto f = s ? s->get() : nullptr;
++    if (l == r.lists.end() || l->second.empty()) return;
+     u32 n = 0;
+     const u8* p = r.bytes(drawn::Section, drawn::Offset, drawn::Size, n);
+-    if (!f || !p || n < 0x134) return;
+-    Box to, uv;
+-    std::memcpy(&to, p + 0xCC, 16);
+-    std::memcpy(&uv, p + 0x124, 16);
+-    picture(cv, *f, {uv.l * f->width, uv.t * f->height, uv.r * f->width, uv.b * f->height}, to, m, clip, opacity);
++    constexpr u32 header = 0x3c, batch = 0x90, quad = 0x94;
++    if (!p || n < header) return;
++    auto read = [](const u8* a) { u32 v; std::memcpy(&v, a, sizeof v); return v; };
++    u32 batches = read(p), quad_bytes = read(p + 12), batch_bytes = read(p + 16);
++    if (batch_bytes > n - header || quad_bytes > n - header - batch_bytes ||
++        batch_bytes % batch || batches != batch_bytes / batch || quad_bytes % quad) return;
++    const u8* quads = p + header + batch_bytes;
++    u32 remaining = quad_bytes / quad;
++    for (u32 i = 0; i < batches; ++i) {
++        const u8* group = p + header + i * batch;
++        const u32 at = read(group + 16), count = read(group + 20), index = read(group + 40);
++        if (at > quad_bytes || at % quad || count > (quad_bytes - at) / quad || count > remaining) return;
++        remaining -= count;
++        if (index >= l->second.size() || !l->second[index]) continue;
++        auto s = as<Surface>(l->second[index]->object);
++        auto f = s ? s->get() : nullptr;
++        if (!f) continue;
++        for (u32 j = 0; j < count; ++j) {
++            const u8* data = quads + at + j * quad;
++            Box to, uv;
++            Matrix map;
++            std::memcpy(&to, data, sizeof to);
++            std::memcpy(&map, data + 0x40, sizeof map);
++            std::memcpy(&uv, data + 0x58, sizeof uv);
++            // A partial update may reuse the same UV bounds for multiple
++            // clipped quads. The texture matrix gives the actual subrectangle.
++            Box local = moved(to, map);
++            Box from = within(local, uv);
++            if (!(from.l < from.r && from.t < from.b)) continue;
++            picture(cv, *f, {from.l * f->width, from.t * f->height, from.r * f->width, from.b * f->height},
++                    to, m, clip, opacity);
++        }
++    }
+ }
+ 
+ void visual(Canvas& cv, const Resource& v, const Matrix& parent, Box clip, float opacity, int depth, Extent parent_size) {
+@@ -552,7 +584,14 @@
+         clip = within(clip, moved(b, m));
+     } else if (auto r = v.ref(vis::Clip); r && r->type == kRectangleClip) {
+         auto n = [&](u32 k, float d) { return r->number(k, d, cv.now, &cv.moves); };
+-        clip = within(clip, moved({n(5, -1e6f), n(6, -1e6f), n(7, 1e6f), n(8, 1e6f)}, m));
++        const auto insets = r->buffers.find(17);
++        if (insets != r->buffers.end() && insets->second.size() == sizeof(Box)) {
++            Box b;
++            std::memcpy(&b, insets->second.data(), sizeof b);
++            clip = within(clip, moved({n(5, b.l), n(6, b.t), size.x - n(7, b.r), size.y - n(8, b.b)}, m));
++        } else {
++            clip = within(clip, moved({n(5, -1e6f), n(6, -1e6f), n(7, 1e6f), n(8, 1e6f)}, m));
++        }
+     }
+     if (auto e = v.ref(vis::Effect); e && e->type == kEffectGroup) opacity *= e->number(1, 1, cv.now, &cv.moves);
+     if (!(clip.l < clip.r && clip.t < clip.b) || !std::isfinite(opacity)) return;
+@@ -680,14 +719,7 @@
+     auto s = object_as<Surface>(surface);
+     if (!s) return false;
+     s->set(std::move(f));
+-    std::shared_ptr<Surface> drawn;
+-    {
+-        std::lock_guard lk(g_mu);
+-        drawn = g_token_surface.lock();
+-    }
+-    // A texture of surfaces is read where the program draws on it, which it does not while this runs.
+-    if (auto t = drawn ? drawn->get() : nullptr; t && t->live) redraw();
+-    else redraw_soon();
++    redraw_soon();
+     return true;
+ }
+ // A program may wait until its swap chain takes another frame (IDXGISwapChain2::GetFrameLatencyWaitableObject): for a semaphore,
+@@ -698,14 +730,33 @@
+     std::lock_guard lk(wait_mutex());
+     s->slot->add(1, nullptr);
+ }
+-void show_texture(std::shared_ptr<Frame> f) {
+-    std::shared_ptr<Surface> s;
+-    {
+-        std::lock_guard lk(g_mu);
+-        s = g_token_surface.lock();
+-    }
+-    if (!s) return;
+-    s->set(std::move(f));
++// Each model 7 Present ends a batch of updates to one or more atlases.
++// A token belongs to the presenting thread, even if a second device does
++// its own BeginDraw/EndDraw on another thread at the same time.
++struct CompositionToken {
++    struct Update {
++        std::shared_ptr<Surface> surface;
++        std::vector<Rect> dirty;
++    };
++    std::vector<Update> updates;
++};
++
++void show_textures(Thread* thread, const std::vector<std::shared_ptr<dxgk::Object>>& sources) {
++    if (!thread) return;
++    auto token = std::exchange(thread->composition_token, {});
++    if (!token || sources.empty()) return;
++    auto& changes = token->updates;
++    if (sources.size() != 1 && sources.size() != changes.size()) return;
++    for (size_t i = 0; i < changes.size(); ++i) {
++        auto& surface = *changes[i].surface;
++        // Present1 identifies the last allocation. Our driver also names
++        // the others. For WARP use the DWM resources shared by DXGI.
++        auto src = i + 1 == changes.size() ? sources.back() :
++                   sources.size() == changes.size() ? sources[i] : surface.texture.lock();
++        if (!src) continue;
++        std::lock_guard lk(surface.mu);
++        update_texture(surface.frame, *src, changes[i].dirty);
++    }
+     redraw();
+ }
+ 
+@@ -715,21 +766,41 @@
+ NTSYS(NtCreateCompositionSurfaceHandle) {
+     if (!c.arg(2)) return st::INVALID_PARAMETER;
+     auto s = std::make_shared<Surface>();
+-    if (c.th) s->slot = std::exchange(c.th->chain_slot, {}).lock();
++    if (c.th) {
++        s->slot = std::exchange(c.th->chain_slot, {}).lock();
++        s->texture = std::exchange(c.th->composition_texture, {});
++    }
+     put_word(c.arg(2), handles().insert(s, c.arg32(1)));
+     return st::SUCCESS;
+ }
+ NTSYS(NtBindCompositionSurface) { return object_as<Surface>(c.arg(0)) ? st::SUCCESS : st::INVALID_HANDLE; }
+ NTSYS(NtUnBindCompositionSurface) { return object_as<Surface>(c.arg(0)) ? st::SUCCESS : st::INVALID_HANDLE; }
+ 
+-// NtTokenManagerCreateCompositionTokenHandle({surface, 0, width, height, ...}*, 1, count, ...): what is drawn
+-// next goes to that surface. dcomp.dll never asks for the token itself.
++// NtTokenManagerCreateCompositionTokenHandle({HANDLE surface, RECT dirty}*, rects, surfaces, ...)
+ NTSYS(NtTokenManagerCreateCompositionTokenHandle) {
+-    if (!c.arg(0)) return st::INVALID_PARAMETER;
+-    auto s = object_as<Surface>(get_word(c.arg(0)));
+-    if (!s) return st::INVALID_HANDLE;
+-    std::lock_guard lk(g_mu);
+-    g_token_surface = s;
++    if (!c.th) return st::INVALID_PARAMETER;
++    c.th->composition_token.reset();
++    const u64 data = c.arg(0);
++    const u32 count = c.arg32(1), surfaces = c.arg32(2);
++    if (!data || !count || !surfaces || surfaces > count || count > (1u << 20)) return st::INVALID_PARAMETER;
++    if (!AddressSpace::get().readable(data, u64(count) * 24)) return st::ACCESS_VIOLATION;
++    auto token = std::make_shared<CompositionToken>();
++    std::unordered_map<u64, size_t> indices;
++    for (u32 i = 0; i < count; ++i) {
++        const u64 at = data + u64(i) * 24;
++        u64 h;
++        Rect rect;
++        std::memcpy(&h, gp<void>(at), sizeof h);
++        std::memcpy(&rect, gp<void>(at + 8), sizeof rect);
++        auto [it, created] = indices.try_emplace(h, token->updates.size());
++        if (created) {
++            auto surface = object_as<Surface>(h);
++            if (!surface) return st::INVALID_HANDLE;
++            token->updates.push_back({std::move(surface), {}});
++        }
++        token->updates[it->second].dirty.push_back(rect);
++    }
++    c.th->composition_token = std::move(token);
+     return st::SUCCESS;
+ }
+ 
