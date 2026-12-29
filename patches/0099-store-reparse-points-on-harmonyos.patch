@@ -1,0 +1,382 @@
+--- a/kernel/src/fs.hpp
++++ b/kernel/src/fs.hpp
+@@ -55,25 +55,40 @@
+     bool parent_exists = false;
+     std::u16string device;  // set for devices such as \Device\Null, CONOUT$
+     bool disk = false;      // \\.\PhysicalDrive0: what C: is on
+-    bool link = false;      // the last component is a link that a program has made; exists and the metadata are its target's
++    bool link = false;      // the last component names a link, not a followed guest reparse point
+ };
+ 
+ // If out.exists, info receives the metadata of the resolved host file.
+ // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
+ // If the final component matched a different spelling, optionally return the
+-// path using the requested spelling and the already resolved parent.
++// path using the requested spelling and the already resolved parent. Set open_link
++// for operations on the final entry itself, e.g. rename, unlink or a metadata query.
+ NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info = nullptr,
+-                         std::string* requested_leaf = nullptr);
+-// Links that Windows' programs make, junctions and symbolic links, are symbolic links of the host's, so that it follows them.
++                         std::string* requested_leaf = nullptr, bool open_link = false);
++// On HarmonyOS, Windows links are guest reparse points. On hosts with native links,
++// junctions and symbolic links are symbolic links of the host's, so that it follows them.
+ // Those of the host's own are not shown as links. What tells them apart is the way the target is written: "//x" is a junction
+ // to /x, "///x" a symbolic link to it, "./x" a relative one; one to a directory ends with a slash.
+ struct Link {
+     u32 tag = 0;  // IO_REPARSE_TAG_*
+     bool relative = false, directory = false;
+     std::string target;  // of the host's
++    std::u16string substitute;  // an NT path for a link stored as a guest reparse point
+ };
+ constexpr u32 kJunction = 0xA0000003, kSymbolicLink = 0xA000000C;
+ bool read_link(const std::string& host, Link& out);  // false: not one of these
++#ifdef __OHOS__
++constexpr char kReparseAttribute[] = "user.nt.reparse";
++constexpr int kReparseMax = 16 * 1024;
++NTSTATUS write_reparse(const std::string& host, const struct stat& sb, const std::vector<u8>& data);
++bool guest_link(const std::string& host, const struct stat& sb, Link& out, std::vector<u8>* raw = nullptr);
++#endif
++inline bool disk_link(const std::string& host, const struct stat& sb, Link& out) {
++#ifdef __OHOS__
++    if (!S_ISLNK(sb.st_mode)) return guest_link(host, sb, out);
++#endif
++    return S_ISLNK(sb.st_mode) && read_link(host, out);
++}
+ bool make_link(const std::string& host, const Link& link);  // in the place of what is there; an errno if it cannot be made
+ std::string follow_links(std::string host);  // the path without any of these links in it
+ 
+--- a/kernel/src/fs.cpp
++++ b/kernel/src/fs.cpp
+@@ -372,7 +372,8 @@
+     return false;
+ }
+ 
+-NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct stat* info, std::string* requested_leaf) {
++static NTSTATUS resolve_once(const std::u16string& nt_in, ResolvedPath& out, struct stat* info,
++                             std::string* requested_leaf, bool open_link, std::u16string& redirect_path) {
+     out = {};
+     if (requested_leaf) requested_leaf->clear();
+     std::u16string p = nt_in;
+@@ -506,6 +507,16 @@
+             }
+             std::string real;
+             if (!have_parent || !find_entry(dir, parent, name, real)) {
++#ifdef __OHOS__
++                // A directory reparse point is empty on the host. Resolve the remaining
++                // components in its target, including a leaf that is being created.
++                Link parent_link;
++                if (have_parent && k && S_ISDIR(parent.st_mode) && guest_link(dir, parent, parent_link)) {
++                    redirect_path = std::move(parent_link.substitute);
++                    for (; k < comps.size(); ++k) redirect_path += u"\\" + comps[k];
++                    return st::REPARSE;
++                }
++#endif
+                 out.host = std::move(cur);
+                 out.parent_exists = k + 1 == comps.size();
+                 return out.parent_exists ? st::SUCCESS : st::OBJECT_PATH_NOT_FOUND;
+@@ -518,7 +529,11 @@
+         }
+     }
+     Link link;
+-    out.link = found && S_ISLNK(sb.st_mode) && read_link(cur, link);
++    out.link = found && disk_link(cur, sb, link);
++    if (!open_link && out.link && !link.substitute.empty()) {
++        redirect_path = std::move(link.substitute);
++        return st::REPARSE;
++    }
+     out.exists = (found && !S_ISLNK(sb.st_mode)) || stat(cur.c_str(), &sb) == 0;
+     auto redirect = [&](const std::string& ours) {
+         struct stat replacement;
+@@ -551,6 +566,18 @@
+         out.exists = false;
+     out.host = std::move(cur);
+     return st::SUCCESS;
++}
++
++NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info,
++                         std::string* requested_leaf, bool open_link) {
++    std::u16string next;
++    NTSTATUS status = resolve_once(nt, out, info, requested_leaf, open_link, next);
++    for (unsigned hops = 0; status == st::REPARSE; ++hops) {
++        if (hops >= 63 || next.size() > 32767) return 0xC0000280;  // STATUS_REPARSE_POINT_NOT_RESOLVED
++        const std::u16string target = std::move(next);
++        status = resolve_once(target, out, info, requested_leaf, open_link, next);
++    }
++    return status;
+ }
+ 
+ bool read_link(const std::string& host, Link& out) {
+--- /dev/null
++++ b/kernel/src/reparse.cpp
+@@ -0,0 +1,99 @@
++// In the HarmonyOS app sandbox, symlink() can fail with EACCES.
++// Keep the Windows reparse buffer on the empty file or directory. It moves with the
++// inode. Targets are always NT paths and go back through the guest path resolver.
++#include "fs.hpp"
++
++#ifdef __OHOS__
++#include <cerrno>
++#include <cstring>
++#include <sys/xattr.h>
++
++#include "file.hpp"
++
++namespace pn {
++namespace {
++
++struct ReparseHeader {
++    u32 tag;
++    u16 length, reserved;
++    u16 offset, size, display_offset, display_size;
++};
++static_assert(sizeof(ReparseHeader) == 16);
++
++bool private_path(const std::string& host) {
++    const auto& root = fs_root();
++    return !root.empty() && host.size() > root.size() && host.starts_with(root) && host[root.size()] == '/';
++}
++
++// Accept aliases of the same Windows volume, including the target form used by junctions.
++bool private_target(std::u16string& to) {
++    if (to.starts_with(u"\\??\\")) to.erase(0, 4);
++    if (to.size() >= 3 && (to[0] == u'C' || to[0] == u'c') && to[1] == u':' && to[2] == u'\\') return true;
++    const auto& volume = volumes().front();
++    for (const auto& prefix : {volume.device(), volume.name()}) {
++        if (to.size() <= prefix.size() || to[prefix.size()] != u'\\' ||
++            upcase(to.substr(0, prefix.size())) != upcase(prefix)) continue;
++        to.replace(0, prefix.size(), volume.drive());
++        return true;
++    }
++    return false;
++}
++
++NTSTATUS decode_link(const std::string& host, const struct stat& sb, const std::vector<u8>& data, Link& link) {
++    constexpr NTSTATUS invalid = 0xC0000278;  // STATUS_IO_REPARSE_DATA_INVALID
++    if (!private_path(host)) return st::ACCESS_DENIED;
++    if (data.size() < sizeof(ReparseHeader) || data.size() > kReparseMax) return invalid;
++    ReparseHeader h;
++    std::memcpy(&h, data.data(), sizeof h);
++    if (h.tag != kJunction && h.tag != kSymbolicLink) return st::INVALID_DEVICE_REQUEST;
++    const size_t text = h.tag == kJunction ? 16 : 20;
++    if (data.size() != 8u + h.length || text + h.offset + h.size > data.size() ||
++        text + h.display_offset + h.display_size > data.size() || !h.size ||
++        ((h.offset | h.size | h.display_offset | h.display_size) & 1)) return invalid;
++    if (h.tag == kJunction && !S_ISDIR(sb.st_mode)) return st::NOT_A_DIRECTORY;
++    if (!S_ISDIR(sb.st_mode) && (!S_ISREG(sb.st_mode) || sb.st_size)) return invalid;
++    u32 flags = 0;
++    if (h.tag == kSymbolicLink) std::memcpy(&flags, data.data() + sizeof h, sizeof flags);
++    if (flags & ~1u) return invalid;
++    std::u16string to(h.size / 2, 0);
++    std::memcpy(to.data(), data.data() + text + h.offset, h.size);
++    if (to.find(u'\0') != to.npos) return invalid;
++    for (auto& ch : to)
++        if (ch == u'/') ch = u'\\';
++    if (flags & 1) {
++        if (to.starts_with(u"\\\\") || to.find(u':') != to.npos) return invalid;
++        const auto parent = host_to_dos(host.substr(0, host.rfind('/')));
++        to = to.front() == u'\\' ? parent.substr(0, 2) + to : parent + u"\\" + to;
++    }
++    if (!private_target(to)) return st::ACCESS_DENIED;
++    link.tag = h.tag;
++    link.directory = S_ISDIR(sb.st_mode);
++    link.relative = flags & 1;
++    link.substitute = dos_to_nt(to);
++    return st::SUCCESS;
++}
++
++}  // namespace
++
++NTSTATUS write_reparse(const std::string& host, const struct stat& sb, const std::vector<u8>& data) {
++    Link link;
++    const NTSTATUS status = decode_link(host, sb, data, link);
++    if (!nt_success(status)) return status;
++    Link previous;
++    if (guest_link(host, sb, previous) && link.tag != previous.tag) return 0xC0000277;  // STATUS_IO_REPARSE_TAG_MISMATCH
++    return lsetxattr(host.c_str(), kReparseAttribute, data.data(), data.size(), 0) == 0 ? st::SUCCESS : errno_status(errno);
++}
++
++bool guest_link(const std::string& host, const struct stat& sb, Link& out, std::vector<u8>* raw) {
++    if ((!S_ISDIR(sb.st_mode) && !(S_ISREG(sb.st_mode) && sb.st_size == 0)) || !private_path(host)) return false;
++    const auto n = lgetxattr(host.c_str(), kReparseAttribute, nullptr, 0);
++    if (n < static_cast<ssize_t>(sizeof(ReparseHeader)) || n > kReparseMax) return false;
++    std::vector<u8> data(static_cast<size_t>(n));
++    if (lgetxattr(host.c_str(), kReparseAttribute, data.data(), data.size()) != n ||
++        !nt_success(decode_link(host, sb, data, out))) return false;
++    if (raw) *raw = std::move(data);
++    return true;
++}
++
++}  // namespace pn
++#endif
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -72,7 +72,7 @@
+         ke::Guard guard;
+         if (path_names_open_file(*this)) {
+             journal(host_path, kDeleted);
+-            if ((directory && !link ? rmdir(host_path.c_str()) : unlink(host_path.c_str())) != 0)
++            if (::remove(host_path.c_str()) != 0)
+                 PN_TRACE("    %s stays: %s", host_path.c_str(), std::strerror(errno));
+         }
+     }
+@@ -130,7 +130,7 @@
+ constexpr u32 kKeptAttributes = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x2000;  // read-only, hidden, system, archive, temporary, not indexed
+ 
+ static u32 attributes_of(const struct stat& sb, const std::string& path, int fd = -1) {
+-    if (Link link; S_ISLNK(sb.st_mode) && read_link(path, link)) return FILE_ATTRIBUTE_REPARSE_POINT | (link.directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE);
++    if (Link link; disk_link(path, sb, link)) return FILE_ATTRIBUTE_REPARSE_POINT | (link.directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE);
+     const u32 type = S_ISDIR(sb.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : 0;
+     u32 a = 0;
+     const ssize_t length = fd >= 0 ? fgetxattr(fd, kAttributes, &a, sizeof a)
+@@ -151,7 +151,7 @@
+ 
+ static u32 tag_of(const struct stat& sb, const std::string& path) {
+     Link link;
+-    return S_ISLNK(sb.st_mode) && read_link(path, link) ? link.tag : 0;
++    return disk_link(path, sb, link) ? link.tag : 0;
+ }
+ 
+ static bool set_attributes(const std::string& path, u32 a) {
+@@ -246,7 +246,7 @@
+     }
+     ResolvedPath rp;
+     struct stat sb;
+-    s = resolve_nt_path(path, rp, &sb);
++    s = resolve_nt_path(path, rp, &sb, nullptr, (options & FILE_OPEN_REPARSE_POINT) || disposition == FILE_CREATE);
+     if (!nt_success(s)) {
+         PN_TRACE("    open %s: 0x%x", narrow(path).c_str(), s);
+         return s;
+@@ -310,7 +310,7 @@
+     if (!rp.parent_exists) return st::OBJECT_PATH_NOT_FOUND;
+ 
+     Link link;
+-    const bool as_link = rp.link && (options & FILE_OPEN_REPARSE_POINT) && lstat(rp.host.c_str(), &sb) == 0 && read_link(rp.host, link);
++    const bool as_link = rp.link && (options & FILE_OPEN_REPARSE_POINT) && lstat(rp.host.c_str(), &sb) == 0 && disk_link(rp.host, sb, link);
+     bool exists = rp.exists || as_link;
+     const bool to_dir = as_link ? link.directory : exists && S_ISDIR(sb.st_mode);
+     u32 info = FILE_OPENED;
+@@ -1004,7 +1004,7 @@
+             }
+             ResolvedPath rp;
+             std::string requested_leaf;
+-            s = resolve_nt_path(name, rp, nullptr, link ? nullptr : &requested_leaf);
++            s = resolve_nt_path(name, rp, nullptr, link ? nullptr : &requested_leaf, true);
+             if (!nt_success(s)) return s;
+             if (!path_names_open_file(*f)) return st::FILE_RENAMED;
+             const bool case_only = rp.host == f->host_path && !requested_leaf.empty();
+@@ -1056,7 +1056,7 @@
+     if (!nt_success(s)) return s;
+     ResolvedPath rp;
+     struct stat sb;
+-    s = resolve_nt_path(path, rp, &sb);
++    s = resolve_nt_path(path, rp, &sb, nullptr, true);
+     PN_TRACE("    attributes of %s", narrow(path).c_str());
+     if (!nt_success(s)) return s;
+     if (!rp.device.empty()) return st::OBJECT_NAME_NOT_FOUND;
+@@ -1089,7 +1089,7 @@
+     NTSTATUS s = object_path(c.arg(0), path);
+     if (!nt_success(s)) return s;
+     ResolvedPath rp;
+-    s = resolve_nt_path(path, rp);
++    s = resolve_nt_path(path, rp, nullptr, nullptr, true);
+     PN_TRACE("    class %u of %s", cls, narrow(path).c_str());
+     if (!nt_success(s)) return s;
+     if (!rp.device.empty() || (!rp.exists && !rp.link)) return st::OBJECT_NAME_NOT_FOUND;
+@@ -1244,7 +1244,8 @@
+     *gp<u32>(at + 0x38) = bi.FileAttributes;
+     *gp<u32>(at + 0x3C) = nb;
+     // Where other files have the size of their extended attributes a link has its tag.
+-    if (const u32 tag = tag_of(sb, path); tag && cls != 1) *gp<u32>(at + (cls == 60 || cls == 63 ? 0x44 : 0x40)) = tag;
++    if (cls != 1 && (bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
++        *gp<u32>(at + (cls == 60 || cls == 63 ? 0x44 : 0x40)) = tag_of(sb, path);
+     u32 name_off = 0x40;
+     switch (cls) {
+         case 2: name_off = 0x44; break;
+@@ -1396,7 +1397,7 @@
+     NTSTATUS s = object_path(c.arg(0), path);
+     if (!nt_success(s)) return s;
+     ResolvedPath rp;
+-    s = resolve_nt_path(path, rp);
++    s = resolve_nt_path(path, rp, nullptr, nullptr, true);
+     if (!nt_success(s)) return s;
+     ke::Guard guard;
+     if (!rp.exists && !rp.link) return st::OBJECT_NAME_NOT_FOUND;
+@@ -1560,6 +1561,22 @@
+     const u64 in = c.arg(6);
+     const u32 len = c.arg32(7);
+     if (len < 16) return 0xC0000278;  // STATUS_IO_REPARSE_DATA_INVALID
++#ifdef __OHOS__
++    if (len > kReparseMax) return 0xC0000278;
++    std::vector<u8> data(len);
++    if (AddressSpace::get().copy_guest(in, data.data(), len, false) != len) return st::ACCESS_VIOLATION;
++    {
++        ke::Guard guard;
++        struct stat sb{};
++        if (!path_names_open_file(f) || fstat(f.fd, &sb) != 0) return st::FILE_RENAMED;
++        if (f.directory) {
++            std::error_code ec;
++            if (!std::filesystem::is_empty(f.host_path, ec)) return ec ? errno_status(ec.value()) : st::DIRECTORY_NOT_EMPTY;
++        }
++        const NTSTATUS status = write_reparse(f.host_path, sb, data);
++        if (!nt_success(status)) return status;
++    }
++#else
+     Link link;
+     link.tag = *gp<u32>(in);
+     if (link.tag != kJunction && link.tag != kSymbolicLink) return st::INVALID_DEVICE_REQUEST;
+@@ -1587,6 +1604,7 @@
+             link.target = std::filesystem::path(rp.host).lexically_relative(parent).string();
+     }
+     if (!make_link(f.host_path, link)) return errno == EPERM || errno == EOPNOTSUPP ? st::INVALID_DEVICE_REQUEST : errno_status(errno);
++#endif
+     f.link = true;
+     become(f, O_PATH | O_NOFOLLOW);
+     complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, 0);
+@@ -1595,6 +1613,20 @@
+ 
+ static NTSTATUS get_link(Call& c, File& f) {
+     Link link;
++#ifdef __OHOS__
++    struct stat sb{};
++    std::vector<u8> data;
++    if (f.link && fstat(f.fd, &sb) == 0 && guest_link(f.host_path, sb, link, &data)) {
++        if (!path_names_open_file(f)) return st::FILE_RENAMED;
++        const u32 room = c.arg32(9);
++        if (room < 8) return st::BUFFER_TOO_SMALL;
++        const auto bytes = std::min<size_t>(room, data.size());
++        if (AddressSpace::get().copy_guest(c.arg(8), data.data(), bytes, true) != bytes) return st::ACCESS_VIOLATION;
++        const NTSTATUS status = room >= data.size() ? st::SUCCESS : st::BUFFER_OVERFLOW;
++        complete_io(c, c.arg(1), c.arg(4), status, bytes);
++        return status;
++    }
++#endif
+     if (!f.link || !read_link(f.host_path, link)) return st::NOT_A_REPARSE_POINT;
+     std::u16string shown = link.relative ? widen(link.target) : host_to_dos(link.target);
+     for (char16_t& x : shown)
+@@ -1628,6 +1660,26 @@
+ // FSCTL_DELETE_REPARSE_POINT: an empty directory or file again.
+ static NTSTATUS delete_link(Call& c, File& f) {
+     Link link;
++#ifdef __OHOS__
++    struct stat sb{};
++    if (f.link && fstat(f.fd, &sb) == 0 && guest_link(f.host_path, sb, link)) {
++        struct { u32 tag; u16 size, reserved; } header;
++        if (c.arg32(7) < sizeof header) return 0xC0000278;  // STATUS_IO_REPARSE_DATA_INVALID
++        if (AddressSpace::get().copy_guest(c.arg(6), &header, sizeof header, false) != sizeof header)
++            return st::ACCESS_VIOLATION;
++        if (header.size) return 0xC0000278;
++        if (header.tag != link.tag) return 0xC0000277;  // STATUS_IO_REPARSE_TAG_MISMATCH
++        {
++            ke::Guard guard;
++            if (!path_names_open_file(f)) return st::FILE_RENAMED;
++            if (lremovexattr(f.host_path.c_str(), kReparseAttribute) != 0) return errno_status(errno);
++            become(f, f.directory ? O_RDONLY | O_DIRECTORY : O_RDWR);
++            f.link = false;
++        }
++        complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, 0);
++        return st::SUCCESS;
++    }
++#endif
+     if (!f.link || !read_link(f.host_path, link)) return st::NOT_A_REPARSE_POINT;
+     if (c.arg32(7) < 8 || *gp<u32>(c.arg(6)) != link.tag) return 0xC0000277;  // STATUS_IO_REPARSE_TAG_MISMATCH
+     if (::unlink(f.host_path.c_str()) != 0) return errno_status(errno);

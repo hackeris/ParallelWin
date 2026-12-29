@@ -44,20 +44,21 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-unaligned.cpp -o out/probes/X64
 zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o out/probes/X86.exe -luser32
 ```
 
-`MessageWait.exe` 结果写到 C 盘的 `MessageWaitProbe.txt`，覆盖零超时、线程消息、事件唤醒和自动重置事件消费。x64 探针检查线程创建和正常退出。x86 探针检查架构信息、窗口回调及启动另一个 x86 进程，父进程退出码为 0，内部测试子进程刻意以 `0x49` 退出。
-
 在 Windows 命令行运行 [X64Unaligned.exe](../tests/x64-unaligned.cpp)，检查 8 字节读写在对齐、跨 16 字节边界、跨页和重新对齐时的结果。每组运行两轮，所有行应显示 `result=ok`，退出码为 0。同一设备上比较第二轮的单次读写耗时（纳秒），第一轮可能包含翻译和异常处理开销。
+
+`MessageWait.exe` 结果写到 C 盘的 `MessageWaitProbe.txt`，覆盖零超时、线程消息、事件唤醒和自动重置事件消费。x64 探针检查线程创建和正常退出。x86 探针检查架构信息、窗口回调及启动另一个 x86 进程，父进程退出码为 0，内部测试子进程刻意以 `0x49` 退出。
 
 ### 文件保存、替换和刷盘
 
 ```bash
-for probe in file-save file-replacement file-append file-flush; do
+for probe in file-save file-replacement file-append file-flush file-reparse; do
   zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode \
     "tests/$probe.cpp" -o "out/probes/$probe.exe"
 done
 ```
 
 - [file-save](../tests/file-save.cpp) 接收一个尚不存在的目录路径。检查 `FILE_SAVE_OK`，核对 `Report.bak` 和 `report.txt` 分别保存替换前后的内容。
+- [file-reparse](../tests/file-reparse.cpp) 接收 C 盘上一个尚不存在的目录路径。检查文件和目录符号链接、目录联接、目标替换、循环链接、并发创建和跨盘限制。通过时输出 `FILE_REPARSE_OK` 并移除测试目录。
 - [file-replacement](../tests/file-replacement.cpp) 接收 E 盘下一个尚不存在的目录路径。按日志提示在鸿蒙侧创建 `close.txt`、`rename.txt`，内容均为 `new host document` 加一个 LF 换行，再创建 `host.ready`。检查关闭旧文件句柄或按旧句柄改名时，鸿蒙新写入的文件得到保留。
 - [file-append](../tests/file-append.cpp) 接收一个尚不存在的文件路径，检查 `FILE_APPEND_OK`，确认四个进程并发追加的数据完整。
 - [file-flush](../tests/file-flush.cpp) 接收一个尚不存在的文件路径，验证 Win32 与 NT 刷新接口及参数检查，检查 `FILE_FLUSH_OK`。路径使用 `.db` 后缀时，可验证 SQLite WAL 提交、检查点与重开读回。
