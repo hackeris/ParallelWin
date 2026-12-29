@@ -101,6 +101,8 @@ for cpu in aarch64 x86_64 x86; do
     zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 "tests/$probe.cpp" \
       -o "$dir/$probe.exe" -luser32 -lgdi32
   done
+  zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/dwrite-gdi.cpp \
+    -o "$dir/dwrite-gdi.exe" -ldwrite -lgdi32 -luuid
   zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 -DBUILD_COMPONENT -shared \
     tests/manifest-files.cpp -o "$dir/ProbeComponent.dll"
   cp "$dir/ProbeComponent.dll" "$dir/OtherComponent.dll"
@@ -114,6 +116,7 @@ done
 | 程序 | C 盘根目录下的报告 | 成功条件 |
 | --- | --- | --- |
 | `edit-font.exe` | `EditFontProbe.txt` | `EDIT_FONT_OK`，字符宽度结构前后的标记未变，只读编辑框能设置字体和显示路径 |
+| `dwrite-gdi.exe` | 输出到控制台 | 12 项均为 `OK` 并返回 0。核对从 GDI 创建的 DirectWrite 字体、字体文件属性和集合内的字体索引。简体中文镜像上同时检查微软雅黑 UI 的非零字体索引 |
 | `guard-page.exe` | `GuardPageProbe.txt` | `GUARD_PAGE_OK`，两次读取只收到一次 `0x80000001`，异常标志为零 |
 | `manifest-files.exe` | `ManifestFilesProbe.txt` | `MANIFEST_FILES_OK`，仅清单中声明的同目录 DLL 能在受限搜索中加载 |
 | `manifest-load-from.exe` | 输出到控制台 | `MANIFEST_LOAD_FROM_OK`，清单中的环境变量目录和绝对路径都生效，x86 在会话日志中对应 SysWOW64 |
