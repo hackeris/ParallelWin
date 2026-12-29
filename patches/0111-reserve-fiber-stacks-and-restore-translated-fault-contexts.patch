@@ -1,0 +1,48 @@
+diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
+--- a/kernel/src/nt/process.cpp
++++ b/kernel/src/nt/process.cpp
+@@ -358,7 +358,32 @@
+     return st::SUCCESS;
+ }
+ 
++// ProcessThreadStackAllocation. RtlCreateUserStack first reserves a distinct
++// range, then commits the top and guard pages with NtAllocateVirtualMemory.
++static NTSTATUS reserve_user_stack(u64 target, u64 info, u32 size) {
++    if (!is_self_process(target)) return remote_process(target) ? st::NOT_SUPPORTED : st::INVALID_HANDLE;
++    // PROCESS_STACK_ALLOCATION_INFORMATION[_EX]. The extended form has a
++    // 16-byte NUMA prefix. This guest exposes a single memory node.
++    const bool narrow = g_wow && (size == 12 || size == 28);
++    const u32 word = narrow ? 4 : 8;
++    if (size != 3 * word && size != 16 + 3 * word) return st::INFO_LENGTH_MISMATCH;
++    auto& as = AddressSpace::get();
++    if (!as.readable(info, size)) return st::ACCESS_VIOLATION;
++    const u64 data = info + size - 3 * word, result = data + 2 * word;
++    if (!as.writable(result, word)) return st::ACCESS_VIOLATION;
++    u64 reserve = 0, base = 0;
++    VmPlacement where;
++    std::memcpy(&reserve, gp<void>(data), word);
++    std::memcpy(&where.zero_bits, gp<void>(data + word), word);
++    if (!reserve || reserve > as.limit()) return st::INVALID_PARAMETER;
++    if (narrow) where.highest = 0xffffffff;
++    NTSTATUS status = as.allocate(base, reserve, MEM_RESERVE, PAGE_READWRITE, where);
++    if (nt_success(status)) std::memcpy(gp<void>(result), &base, word);
++    return status;
++}
++
+ NTSYS(NtSetInformationProcess) {
++    if (c.arg32(1) == 0x29) return reserve_user_stack(c.arg(0), c.arg(2), c.arg32(3));
+     if (c.arg32(1) == 0x23 && is_self_process(c.arg(0))) return replace_tls(c.arg(2), c.arg32(3));
+     // ProcessPriorityClass {Foreground u8, PriorityClass u8} and ProcessPriorityClassEx {valid u16: 2 the class,
+     // PriorityClass u8, Foreground u8}
+@@ -571,6 +596,11 @@
+     Context ctx;
+     std::memcpy(&ctx, gp<void>(c.arg(1)), sizeof(ctx));
+     bool first_chance = c.flag(2);
++    // Prism can re-raise a translated fault with the application PC, SP
++    // and registers but no selection mask. Dispatch from that context:
++    // ntdll skips application handlers on the emulator's private stack.
++    if (first_chance && g_ec && !ctx.ContextFlags && ctx.Pc && ctx.Sp && !ec_native(ctx.Pc))
++        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT_X64;
+     if (g_ec && rec.ExceptionCode == 0x40000038) rec.ExceptionCode = 0x80000003;  // STATUS_EMULATION_BREAKPOINT
+     if (!first_chance) {
+         const u64 pc = static_cast<u64>(rec.ExceptionAddress);
