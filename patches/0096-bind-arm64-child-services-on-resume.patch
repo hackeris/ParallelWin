@@ -1,0 +1,152 @@
+diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
+--- a/kernel/src/boot.cpp
++++ b/kernel/src/boot.cpp
+@@ -638,7 +638,7 @@
+     g_ntdll.KiUserEmulationDispatcher = pe_export(nb, "KiUserEmulationDispatcher");
+     g_ntdll.LdrSystemDllInitBlock = pe_export(nb, "LdrSystemDllInitBlock");
+     if (!g_ntdll.LdrInitializeThunk || !g_ntdll.RtlUserThreadStart) fatal("ntdll.dll lacks its entry points");
+-    bind_syscalls(nb, "ntdll.dll");
++    bind_syscalls(nb, "ntdll.dll", spec.child);
+     if (g_wow) {
+         auto other = open_image_section(u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll", s);
+         if (!other || !nt_success(s = map_image(other, g_ntdll32))) fatal("cannot map the 32-bit ntdll.dll (0x%x)", s);
+@@ -903,6 +903,9 @@
+         child_report_ready(p, pp, th->tid);
+         StartupSpan resume("child-wait-resume", program != nullptr, program ? program : "");
+         child_wait_resume();
++#ifdef __OHOS__
++        finish_child_syscalls();
++#endif
+     }
+     run_initial_thread(th.get(), ctx);
+ }
+diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+--- a/kernel/src/ke.cpp
++++ b/kernel/src/ke.cpp
+@@ -879,6 +879,7 @@
+             if (!write) a.bytes.resize(size);
+             a.a[0] = as.copy_guest(q.a[0], write ? q.bytes.data() : a.bytes.data(), size, write);
+             if (!write) a.bytes.resize(a.a[0]);
++            else if (a.a[0]) note_child_stubs(q.a[0], q.bytes.data(), a.a[0]);
+             a.status = a.a[0] == size ? st::SUCCESS : st::PARTIAL_COPY;
+             break;
+         }
+diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
+--- a/kernel/src/syscall.hpp
++++ b/kernel/src/syscall.hpp
+@@ -20,12 +20,15 @@
+ };
+ 
+ // Binds every Nt* export of a loaded image that is a system call stub.
+-void bind_syscalls(u64 image_base, const char* image_name);
++void bind_syscalls(u64 image_base, const char* image_name, bool child = false);
+ #ifdef __OHOS__
+ // An ARM64 Windows stub rewritten in the guest mapping to a fault instruction, with its original SVC number.
+ constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
+ int patched_syscall(u64 pc);
+ int syscall_trap_signal();
++// ARM64 child initialization, between mapping ntdll and entering the initial thread.
++void note_child_stubs(u64 address, const char* bytes, size_t size);
++void finish_child_syscalls();
+ void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
+ void register_win32k_leaf_stack(Thread& th);
+ void unregister_win32k_leaf_stack();
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -21,6 +21,7 @@
+ #include <utility>
+ #include <ctime>
+ #include <memory>
++#include <mutex>
+ #include <new>
+ #ifdef __OHOS__
+ #include <fcntl.h>
+@@ -72,6 +73,12 @@
+ // Separate tables for ntdll, win32u and the WOW64 Win32k thunks. Signal
+ // handlers can read a table after its guest instructions have been replaced.
+ std::atomic<const BoundStubs*> g_patched[3];
++
++// A launcher can inspect the original ntdll entries and move some of them
++// while its child is suspended. Resolve the service numbers from the image
++// up front, but wait until resume to install the host dispatch instructions.
++std::mutex child_stubs_mu;
++Stubs child_exports, child_copies;
+ #endif
+ }  // namespace
+ 
+@@ -399,6 +406,42 @@
+     if (!direct.empty()) leaf_stubs_ready.store(true, std::memory_order_release);
+ }
+ 
++// The session RPC thread receives each successful write in page-sized pieces.
++// Only remember complete ARM64 service entries, never arbitrary executable data.
++void note_child_stubs(u64 address, const char* bytes, size_t size) {
++    if (size < 8 || g_patched[0].load(std::memory_order_acquire)) return;
++    std::lock_guard lk(child_stubs_mu);
++    if (child_exports.empty()) return;
++    for (size_t i = align_up(address, 4) - address; i + 8 <= size; i += 4) {
++        u32 pair[2];
++        std::memcpy(pair, bytes + i, sizeof pair);
++        if ((pair[0] & 0xFFE0001F) != 0xD4000001 || pair[1] != 0xD65F03C0) continue;  // SVC, RET
++        const u32 number = (pair[0] >> 5) & 0xFFFF;
++        if (g_table[number].name) child_copies.emplace_back(address + i, number);
++    }
++}
++
++void finish_child_syscalls() {
++    std::lock_guard lk(child_stubs_mu);
++    if (child_exports.empty()) return;
++    auto& vm = AddressSpace::get();
++    auto unchanged = [&](const Stub& site) {
++        return vm.readable(site.first, 4) && *gp<u32>(site.first) == (0xD4000001 | (site.second << 5));
++    };
++    // Keep the launcher's replacements intact. A copy can have been changed,
++    // decommitted or freed before the first thread was allowed to run.
++    std::erase_if(child_exports, [&](const Stub& site) { return !unchanged(site); });
++    for (const auto& site : child_copies) {
++        MemInfo info{};
++        if (vm.query(site.first, info) && info.State == MEM_COMMIT && info.Type == MEM_PRIVATE &&
++            (info.Protect & 0xF0) && unchanged(site) && vm.readable(site.first + 4, 4) &&
++            *gp<u32>(site.first + 4) == 0xD65F03C0)
++            child_exports.push_back(site);
++    }
++    child_copies.clear();
++    publish_stubs(0, std::move(child_exports), "ntdll.dll");
++}
++
+ void bind_wow64win_syscalls(u64 base, const ImageInfo& image) {
+     constexpr size_t wow64win = 2;
+     if (image.machine != IMAGE_FILE_MACHINE_ARM64 || g_patched[wow64win].load(std::memory_order_acquire)) return;
+@@ -442,7 +485,7 @@
+ 
+ #endif
+ 
+-static void bind_arm64_view(u64 base, const char* image_name, [[maybe_unused]] bool patch) {
++static void bind_arm64_view(u64 base, const char* image_name, [[maybe_unused]] bool patch, [[maybe_unused]] bool defer = false) {
+ #ifdef __OHOS__
+     Stubs sites;
+ #endif
+@@ -477,18 +520,19 @@
+     });
+ #ifdef __OHOS__
+     if (!total) fatal("no ARM64 NT service stubs in %s", image_name);
+-    if (patch) publish_stubs(std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1, std::move(sites), image_name);
++    if (defer) child_exports = std::move(sites);  // before the session RPC thread starts
++    else if (patch) publish_stubs(std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1, std::move(sites), image_name);
+ #endif
+     PN_INFO("[syscall] %s: %d services, %d implemented", image_name, total, bound);
+ }
+ 
+-void bind_syscalls(u64 base, const char* image_name) {
++void bind_syscalls(u64 base, const char* image_name, bool child) {
+ #ifdef __OHOS__
+     const size_t index = std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1;
+     if (g_patched[index].load(std::memory_order_acquire)) return;
+ #endif
+     if (!g_ec) {
+-        bind_arm64_view(base, image_name, true);
++        bind_arm64_view(base, image_name, true, child && !g_wow);
+         return;
+     }
+     // Resolve names and service numbers from the native view. The x64

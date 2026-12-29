@@ -45,6 +45,37 @@ zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o out/probes/X86.exe -l
 
 `MessageWait.exe` 结果写到 C 盘的 `MessageWaitProbe.txt`，覆盖零超时、线程消息、事件唤醒和自动重置事件消费。x64 探针检查线程创建和正常退出。x86 探针检查架构信息、窗口回调及启动另一个 x86 进程，父进程退出码为 0，内部测试子进程刻意以 `0x49` 退出。
 
+### 安装向导和子进程
+
+在相同的 Windows 版本、显示缩放和共享盘下复测。用独立的测试系统，记录安装包版本与架构。安装器、解压出的子程序和最终应用可能使用不同架构。
+
+- 从共享盘打开简体中文 ARM64 版 `Firefox Setup 162.0.2.exe`。选「标准」，点击两次「下一步」。核对确认页的目标路径，点击「安装」直至完成。打开 Firefox，确认能在新标签页加载网页。检查会话日志中 32 位 `setup.exe` 的退出码，外层解压程序单独返回 0 不能证明安装成功。
+- 从共享盘打开微软的 `OfficeSetup.exe`。分别核对启动准备页、`OfficeClickToRun.exe` 从自身目录加载清单声明的运行库、进入下载以及最终安装结果。准备窗口关闭时检查后续进程和安装日志，用户及服务的日志通常分别位于 `%TEMP%` 和 `C:\Windows\Temp`。记录网络错误和安装器错误码。
+
+以下探针覆盖字体查询、异常记录和清单声明的 DLL 搜索。将各架构的目录分别放入共享盘，保持 DLL 和 EXE 在同一目录。按架构逐个运行并保存报告，每次运行会覆盖同名报告。
+
+```bash
+for cpu in aarch64 x86_64 x86; do
+  dir="out/probes/$cpu"
+  mkdir -p "$dir"
+  for probe in edit-font guard-page; do
+    zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 "tests/$probe.cpp" \
+      -o "$dir/$probe.exe" -luser32 -lgdi32
+  done
+  zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 -DBUILD_COMPONENT -shared \
+    tests/manifest-files.cpp -o "$dir/ProbeComponent.dll"
+  cp "$dir/ProbeComponent.dll" "$dir/OtherComponent.dll"
+  zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/manifest-files.cpp \
+    tests/manifest-files.rc -o "$dir/manifest-files.exe"
+done
+```
+
+| 程序 | C 盘根目录下的报告 | 成功条件 |
+| --- | --- | --- |
+| `edit-font.exe` | `EditFontProbe.txt` | `EDIT_FONT_OK`，字符宽度结构前后的标记未变，只读编辑框能设置字体和显示路径 |
+| `guard-page.exe` | `GuardPageProbe.txt` | `GUARD_PAGE_OK`，两次读取只收到一次 `0x80000001`，异常标志为零 |
+| `manifest-files.exe` | `ManifestFilesProbe.txt` | `MANIFEST_FILES_OK`，仅清单中声明的同目录 DLL 能在受限搜索中加载 |
+
 ### 文件保存、替换和刷盘
 
 ```bash

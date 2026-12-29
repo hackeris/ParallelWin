@@ -1,0 +1,16 @@
+diff --git a/kernel/src/win32k/misc.cpp b/kernel/src/win32k/misc.cpp
+--- a/kernel/src/win32k/misc.cpp
++++ b/kernel/src/win32k/misc.cpp
+@@ -311,9 +311,10 @@
+ NTSYS(NtGdiGetNearestColor) { return c.arg32(1) & 0xFFFFFF; }
+ 
+ 
+-// NtGdiGetCharWidthInfo(hdc, CHWIDTHINFO*)
++// CHWIDTHINFO is three LONGs (lMinA, lMinC, lMinD), including under WOW64.
++// USER32's Edit control keeps the result on the stack in ECSetFont.
+ NTSYS(NtGdiGetCharWidthInfo) {
+-    if (c.arg(1)) std::memset(gp<void>(c.arg(1)), 0, 16);
++    if (c.arg(1)) std::memset(gp<void>(c.arg(1)), 0, 3 * sizeof(i32));
+     return 1;
+ }
+ 
