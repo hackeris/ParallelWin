@@ -111,7 +111,7 @@ bool probe_vulkan(FILE* log)
     return count != 0;
 }
 
-void probe_renderer(FILE* log)
+bool probe_renderer(FILE* log)
 {
     void* library = dlopen("libhondows_renderer.so", RTLD_NOW | RTLD_LOCAL);
     auto probe = library ? reinterpret_cast<int(*)()>(dlsym(library, "HondowsRendererProbe")) : nullptr;
@@ -124,9 +124,10 @@ void probe_renderer(FILE* log)
         if (dup2(fileno(log), STDOUT_FILENO) >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0) {
             const int result = probe();
             std::fprintf(log, "PocketNT renderer status: %d\n", result);
+            return result == 0;
         }
     }
-    // The upstream probe retains its Vulkan objects until this diagnostic process exits.
+    return false;
 }
 
 int handle_renderer(const OHIPCParcel* input, OHIPCParcel* output, GraphicsRequest request)
@@ -196,10 +197,12 @@ int handle_probe(uint32_t code, const OHIPCParcel* input, OHIPCParcel* output, v
         close(fd);
         return 1909003;
     }
-    if (probe_vulkan(log)) probe_renderer(log);
-    probe_desktop_gl(log);
+    // Keep the driver's allocations and shader compilation away from the UI process.
+    GraphicsSupport support = SoftwareOnly;
+    if (probe_vulkan(log) && probe_renderer(log))
+        support = probe_zink(log) ? Direct3DAndZink : Direct3D;
     std::fclose(log);
-    return 0;
+    return OH_IPCParcel_WriteInt32(output, support);
 }
 }
 

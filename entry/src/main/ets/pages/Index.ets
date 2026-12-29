@@ -7,8 +7,8 @@ import nt from 'libhondows.so';
 import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync } from '../desktop/DesktopClipboard';
 import { DesktopIme } from '../desktop/DesktopIme';
 import { DesktopInput } from '../desktop/DesktopInput';
-import { graphicsEnabled, hasBundledOpenGL, hasWow64, installGraphicsDrivers, installGuestComponent,
-  saveGraphicsSetting } from '../windows/GuestComponents';
+import { GraphicsMode, graphicsPreference, hasBundledOpenGL, hasWow64, installGraphicsDrivers, installGuestComponent,
+  resolveGraphics, saveGraphicsSetting } from '../windows/GuestComponents';
 import { ImageDownloadState, WINDOWS_ESD_BYTES, WINDOWS_ESD_LABEL, WindowsDownload } from '../windows/WindowsDownload';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importFile, setSharedFolder,
   sharedName, sharedUri, supportsSharedFolder } from '../windows/WindowsFiles';
@@ -156,7 +156,7 @@ struct Index {
       this.updateX86Repair(this.importRoot);
       this.refreshOldSystems();
       void this.refreshInstalledEdition();
-      this.hardwareGraphics = graphicsEnabled(this.home);
+      this.hardwareGraphics = graphicsPreference(this.home) !== GraphicsMode.Off;
       this.zinkAvailable = hasBundledOpenGL(this.context());
       this.exchange = this.home + '/exchange';
       if (!this.exists(this.exchange)) {
@@ -597,21 +597,34 @@ struct Index {
         await installGuestComponent(context, syswow64, 'pntshell.exe');
         await installGuestComponent(context, syswow64, 'pntsxs32.dll', 'pntsxs.dll');
       }
-      const hardware = graphicsEnabled(this.home);
-      const openGL = hardware && await this.zinkAvailable;
-      if (hardware) {
+      const preference = graphicsPreference(this.home);
+      const graphics = await resolveGraphics(this.home, preference, preference !== GraphicsMode.Off && await this.zinkAvailable);
+      this.hardwareGraphics = graphics.mode !== GraphicsMode.Off;
+      if (this.hardwareGraphics) {
         try {
-          await installGraphicsDrivers(context, system32, syswow64, this.home, openGL);
+          await installGraphicsDrivers(context, system32, syswow64, this.home, graphics.openGL);
         } catch (error) {
-          this.finishStartupFailure('无法启动图形加速');
-          return;
+          if (preference !== GraphicsMode.Automatic) {
+            this.finishStartupFailure('无法启动图形加速');
+            return;
+          }
+          graphics.mode = GraphicsMode.Off;
+          graphics.openGL = false;
+          this.hardwareGraphics = false;
         }
       }
       const downloaded = await this.downloadFolder;
       const shared = await authorizedFolder(this.shareUri).catch(() => '');
       this.shareNeedsAuthorization = this.shareUri !== '' && shared === '';
       const dpi = Math.round(this.getUIContext().vp2px(96) / 24) * 24;
-      const error = nt.start(this.home, systemDateTime.getTimezoneSync(), downloaded, shared, dpi, openGL);
+      const timezone = systemDateTime.getTimezoneSync();
+      let error = nt.start(this.home, timezone, downloaded, shared, dpi, graphics.openGL, graphics.mode);
+      if (error && preference === GraphicsMode.Automatic && this.hardwareGraphics) {
+        // A failed launch has no session. Retry without passing a renderer socket.
+        console.warn('Windows graphics startup: ' + error);
+        this.hardwareGraphics = false;
+        error = nt.start(this.home, timezone, downloaded, shared, dpi, false, GraphicsMode.Off);
+      }
       if (error) {
         console.error('Windows start: ' + error);
         this.finishStartupFailure('Windows 未能启动，请重试');

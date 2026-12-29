@@ -2,4 +2,4 @@
 
 #include <cstdio>
 
-void probe_desktop_gl(FILE* log);
+bool probe_zink(FILE* log);

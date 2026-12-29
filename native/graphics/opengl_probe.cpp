@@ -31,10 +31,9 @@ struct Surface {
         egl.terminate(display);
     }
 
-    const char* open(bool surfaceless, FILE* log)
+    const char* open(FILE* log)
     {
-        display = surfaceless ? egl.get_platform_display(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr)
-                              : egl.get_display(EGL_DEFAULT_DISPLAY);
+        display = egl.get_platform_display(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
         if (display == EGL_NO_DISPLAY || !egl.initialize(display, nullptr, nullptr)) return "eglInitialize";
         if (!egl.bind_api(EGL_OPENGL_API)) return "eglBindAPI(EGL_OPENGL_API)";
         const EGLint config_attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
@@ -53,7 +52,7 @@ struct Surface {
             if (minor == 3)
                 std::fprintf(log, "OpenGL 3.3 Core: eglCreateContext failed (EGL 0x%x)\n", egl.get_error());
         }
-        if (context == EGL_NO_CONTEXT && surfaceless) {
+        if (context == EGL_NO_CONTEXT) {
             egl.get_error();
             const EGLint defaults[] = {EGL_NONE};
             context = egl.create_context(display, config, EGL_NO_CONTEXT, defaults);
@@ -68,34 +67,33 @@ struct Surface {
     }
 };
 
-template<typename T> T entry(const Egl& egl, void* gl, const char* name)
+template<typename T> T entry(const Egl& egl, const char* name)
 {
-    if (const auto address = egl.get_proc(name)) return reinterpret_cast<T>(address);
-    return gl ? reinterpret_cast<T>(dlsym(gl, name)) : nullptr;
+    return reinterpret_cast<T>(egl.get_proc(name));
 }
 
-bool draw_triangle(FILE* log, const Egl& egl, void* library, int shader_version)
+bool draw_triangle(FILE* log, const Egl& egl, int shader_version)
 {
     const bool core = shader_version >= 150;
-    const auto create_shader = entry<PFNGLCREATESHADERPROC>(egl, library, "glCreateShader");
-    const auto shader_source = entry<PFNGLSHADERSOURCEPROC>(egl, library, "glShaderSource");
-    const auto compile = entry<PFNGLCOMPILESHADERPROC>(egl, library, "glCompileShader");
-    const auto shader_status = entry<PFNGLGETSHADERIVPROC>(egl, library, "glGetShaderiv");
-    const auto create_program = entry<PFNGLCREATEPROGRAMPROC>(egl, library, "glCreateProgram");
-    const auto attach = entry<PFNGLATTACHSHADERPROC>(egl, library, "glAttachShader");
-    const auto link = entry<PFNGLLINKPROGRAMPROC>(egl, library, "glLinkProgram");
-    const auto program_status = entry<PFNGLGETPROGRAMIVPROC>(egl, library, "glGetProgramiv");
-    const auto use = entry<PFNGLUSEPROGRAMPROC>(egl, library, "glUseProgram");
-    const auto gen_vao = entry<PFNGLGENVERTEXARRAYSPROC>(egl, library, "glGenVertexArrays");
-    const auto bind_vao = entry<PFNGLBINDVERTEXARRAYPROC>(egl, library, "glBindVertexArray");
-    const auto locate_attribute = entry<PFNGLGETATTRIBLOCATIONPROC>(egl, library, "glGetAttribLocation");
-    const auto enable_attribute = entry<PFNGLENABLEVERTEXATTRIBARRAYPROC>(egl, library, "glEnableVertexAttribArray");
-    const auto vertex_attribute = entry<PFNGLVERTEXATTRIBPOINTERPROC>(egl, library, "glVertexAttribPointer");
-    const auto gen_buffers = entry<PFNGLGENBUFFERSPROC>(egl, library, "glGenBuffers");
-    const auto bind_buffer = entry<PFNGLBINDBUFFERPROC>(egl, library, "glBindBuffer");
-    const auto buffer_data = entry<PFNGLBUFFERDATAPROC>(egl, library, "glBufferData");
-    const auto viewport = entry<PFNGLVIEWPORTPROC>(egl, library, "glViewport");
-    const auto draw = entry<PFNGLDRAWARRAYSPROC>(egl, library, "glDrawArrays");
+    const auto create_shader = entry<PFNGLCREATESHADERPROC>(egl, "glCreateShader");
+    const auto shader_source = entry<PFNGLSHADERSOURCEPROC>(egl, "glShaderSource");
+    const auto compile = entry<PFNGLCOMPILESHADERPROC>(egl, "glCompileShader");
+    const auto shader_status = entry<PFNGLGETSHADERIVPROC>(egl, "glGetShaderiv");
+    const auto create_program = entry<PFNGLCREATEPROGRAMPROC>(egl, "glCreateProgram");
+    const auto attach = entry<PFNGLATTACHSHADERPROC>(egl, "glAttachShader");
+    const auto link = entry<PFNGLLINKPROGRAMPROC>(egl, "glLinkProgram");
+    const auto program_status = entry<PFNGLGETPROGRAMIVPROC>(egl, "glGetProgramiv");
+    const auto use = entry<PFNGLUSEPROGRAMPROC>(egl, "glUseProgram");
+    const auto gen_vao = entry<PFNGLGENVERTEXARRAYSPROC>(egl, "glGenVertexArrays");
+    const auto bind_vao = entry<PFNGLBINDVERTEXARRAYPROC>(egl, "glBindVertexArray");
+    const auto locate_attribute = entry<PFNGLGETATTRIBLOCATIONPROC>(egl, "glGetAttribLocation");
+    const auto enable_attribute = entry<PFNGLENABLEVERTEXATTRIBARRAYPROC>(egl, "glEnableVertexAttribArray");
+    const auto vertex_attribute = entry<PFNGLVERTEXATTRIBPOINTERPROC>(egl, "glVertexAttribPointer");
+    const auto gen_buffers = entry<PFNGLGENBUFFERSPROC>(egl, "glGenBuffers");
+    const auto bind_buffer = entry<PFNGLBINDBUFFERPROC>(egl, "glBindBuffer");
+    const auto buffer_data = entry<PFNGLBUFFERDATAPROC>(egl, "glBufferData");
+    const auto viewport = entry<PFNGLVIEWPORTPROC>(egl, "glViewport");
+    const auto draw = entry<PFNGLDRAWARRAYSPROC>(egl, "glDrawArrays");
     if (!create_shader || !shader_source || !compile || !shader_status || !create_program ||
         !attach || !link || !program_status || !use || !viewport || !draw || !locate_attribute ||
         !enable_attribute || !vertex_attribute || !gen_buffers || !bind_buffer || !buffer_data ||
@@ -146,24 +144,24 @@ bool draw_triangle(FILE* log, const Egl& egl, void* library, int shader_version)
     return true;
 }
 
-bool verify_pixels(FILE* log, const Egl& egl, void* library, bool zink, int shader_version)
+bool verify_pixels(FILE* log, const Egl& egl, int shader_version)
 {
-    const auto get_string = entry<PFNGLGETSTRINGPROC>(egl, library, "glGetString");
-    const auto clear_color = entry<PFNGLCLEARCOLORPROC>(egl, library, "glClearColor");
-    const auto clear = entry<PFNGLCLEARPROC>(egl, library, "glClear");
-    const auto read_pixels = entry<PFNGLREADPIXELSPROC>(egl, library, "glReadPixels");
-    const auto get_error = entry<PFNGLGETERRORPROC>(egl, library, "glGetError");
+    const auto get_string = entry<PFNGLGETSTRINGPROC>(egl, "glGetString");
+    const auto clear_color = entry<PFNGLCLEARCOLORPROC>(egl, "glClearColor");
+    const auto clear = entry<PFNGLCLEARPROC>(egl, "glClear");
+    const auto read_pixels = entry<PFNGLREADPIXELSPROC>(egl, "glReadPixels");
+    const auto get_error = entry<PFNGLGETERRORPROC>(egl, "glGetError");
     if (!get_string || !clear_color || !clear || !read_pixels || !get_error) return false;
 
     const auto* renderer = reinterpret_cast<const char*>(get_string(GL_RENDERER));
     const auto* version = reinterpret_cast<const char*>(get_string(GL_VERSION));
     if (!renderer || !version) return false;
     std::fprintf(log, "Desktop OpenGL %s | %s\n", version, renderer);
-    if (zink && (!std::strstr(renderer, "zink") || std::strstr(renderer, "llvmpipe") ||
-                 std::strstr(renderer, "lavapipe") || std::strstr(renderer, "softpipe"))) return false;
+    if (!std::strstr(renderer, "zink") || std::strstr(renderer, "llvmpipe") ||
+        std::strstr(renderer, "lavapipe") || std::strstr(renderer, "softpipe")) return false;
     clear_color(1, 0, 0, 1);
     clear(GL_COLOR_BUFFER_BIT);
-    if (!draw_triangle(log, egl, library, shader_version)) return false;
+    if (!draw_triangle(log, egl, shader_version)) return false;
 
     std::array<uint8_t, 4> inside{}, outside{};
     read_pixels(3, 3, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, inside.data());
@@ -172,40 +170,21 @@ bool verify_pixels(FILE* log, const Egl& egl, void* library, bool zink, int shad
     return get_error() == GL_NO_ERROR && inside == green && outside == red;
 }
 
-void probe_egl(FILE* log, const Egl& egl, bool zink)
-{
-    const char* label = zink ? "Zink" : "System desktop OpenGL";
-    if (!egl.usable(zink)) {
-        std::fprintf(log, "%s: incomplete EGL library\n", label);
-        return;
-    }
-    if (!zink) {
-        const auto query = reinterpret_cast<EGLBoolean (*)()>(egl.get_proc("OH_Graphics_QueryGL"));
-        std::fprintf(log, "OH_Graphics_QueryGL: %s\n", query ? (query() ? "yes" : "no") : "unavailable");
-    }
-    Surface gl{egl};
-    if (const auto* error = gl.open(zink, log)) {
-        std::fprintf(log, "%s: %s failed (EGL 0x%x)\n", label, error, egl.get_error());
-        return;
-    }
-    std::fprintf(log, "%s: testing GLSL %d\n", label, gl.shader_version);
-    void* library = zink ? nullptr : dlopen("libGLv4.so", RTLD_LOCAL | RTLD_NOW);
-    const bool matches = verify_pixels(log, egl, library, zink, gl.shader_version);
-    if (library) dlclose(library);
-    std::fprintf(log, "%s pbuffer readback: %s\n", label, matches ? "passed" : "failed");
-}
 }
 
-void probe_desktop_gl(FILE* log)
+bool probe_zink(FILE* log)
 {
-    std::fputc('\n', log);
-    if (auto* system = dlopen("libEGL.so", RTLD_LOCAL | RTLD_NOW)) {
-        probe_egl(log, Egl(system), false);
-        dlclose(system);
+    setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
+    void* library = dlopen("libEGL_hondows.so", RTLD_LOCAL | RTLD_NOW);
+    if (!library) return false;
+    const Egl egl{library};
+    if (!egl.usable(true)) return false;
+    Surface gl{egl};
+    if (const auto* error = gl.open(log)) {
+        std::fprintf(log, "Zink: %s failed (EGL 0x%x)\n", error, egl.get_error());
+        return false;
     }
-    if (auto* zink = dlopen("libEGL_hondows.so", RTLD_LOCAL | RTLD_NOW)) {
-        setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
-        probe_egl(log, Egl(zink), true);
-        // Mesa retains process-local EGL state until this diagnostic process exits.
-    }
+    const bool matches = verify_pixels(log, egl, gl.shader_version);
+    std::fprintf(log, "Zink pbuffer readback: %s\n", matches ? "passed" : "failed");
+    return matches;
 }

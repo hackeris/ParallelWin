@@ -2,7 +2,9 @@
 
 Direct3D 11 通过 PocketNT 的 `pntd3d.dll` 将图形命令送往鸿蒙 Vulkan 渲染进程。OpenGL 加速使用 Windows 侧 WGL 桥接 DLL 和宿主 Mesa Zink，Zink 将 OpenGL 调用转换为 Vulkan。桌面合成与图形 API 的兼容性分别验证。 [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html)
 
-使用[包含 Zink 的签名 Release HAP](build.md#构建-zink)，在首页开启「图形加速」并打开 Windows。测试程序同目录有自带的 `opengl32.dll` 时会优先加载它。复测随包驱动应使用未放置第三方 DLL 的测试目录，并从会话日志确认实际渲染器。
+使用[包含 Zink 的签名 Release HAP](build.md#构建-zink)。没有手动设置时，平行窗在本次应用进程首次打开 Windows 前，通过独立子进程验证 Vulkan 绘制、缓冲区共享和像素读回。验证通过后开启 Direct3D 加速。随包的 Zink 还需要通过 OpenGL 绘制和读回测试。检测失败或超时后使用兼容渲染，手动设置优先。
+
+测试程序同目录有自带的 `opengl32.dll` 时会优先加载它。复测随包驱动应使用未放置第三方 DLL 的测试目录，并从会话日志确认实际渲染器。
 
 ## 基础绘制和上屏
 
@@ -18,8 +20,8 @@ done
 
 | 参数 | 验证范围 |
 | --- | --- |
-| `hardware`、`hardware-window`、`hardware-msaa` | Direct3D 11 硬件绘制、交换链、设备支持的多重采样 |
-| `warp`、`warp-window` | Direct3D 11 软件对照 |
+| `hardware`、`hardware-window`、`hardware-msaa` | Direct3D 11 硬件绘制、交换链、多重采样和有符号颜色解析 |
+| `warp`、`warp-window`、`warp-msaa` | Direct3D 11 软件对照 |
 | `opengl-hardware`、`opengl-textured` | Zink 上的着色器、纹理上传、索引绘制和窗口像素 |
 | `opengl-present`、`opengl-framebuffer` | 交换缓冲、窗口缩放、离屏绘制、多重采样及读回 |
 | `opengl-fixed-function`、`opengl-context-flags` | 兼容上下文固定管线、客户端数组，以及 Core 上下文标志 |
@@ -57,8 +59,8 @@ python3 tests/check-composition.py winrt winrt.png
 ## 扩展和 GPU 兼容性
 
 ```bash
-for cpu in aarch64 x86_64; do
-  for probe in d3d11-mips d3d11-uav-clear d3d11-depth-stencil d3d11-dual-source; do
+for cpu in aarch64 x86_64 x86; do
+  for probe in d3d11-mips d3d11-uav-clear d3d11-depth-stencil d3d11-dual-source d3d11-snorm; do
     zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 "tests/$probe.cpp" \
       -o "out/probes/$probe-$cpu.exe" -ld3d11
   done
@@ -72,7 +74,12 @@ done
 
 Direct3D 探针覆盖 mipmap、UAV 清除、深度和模板复制、双源混合。OpenGL 探针覆盖上下文共享、采样器对象、GPU 计时、双源混合、高级混合和实例化。支持的模式及成功标记见 [各探针源码](../tests)。需要在更紧的 Vulkan 特性集上复测时，在应用私有 `files/hondows/gpu.experimental` 写入 `2` 并重开 Windows，可在支持的设备上强制使用 Vulkan 1.2 兼容路径。
 
-Maleoon 920 已验证 Direct3D 11 和 Zink 的绘制、像素读回与上屏。Vulkan 扩展、采样数和颜色附件格式取决于驱动。Maleoon 916 仍需真机验证宿主设备能力、外部内存、像素读回和窗口上屏。
+- `d3d11-snorm` 默认使用硬件，传入 `warp` 进行软件对照。两种方式均应输出 `D3D11_SNORM_OK`。探针在一维、二维和三维纹理上检查指定 mip 和切片的有符号颜色读写、饱和混合、遮挡查询和重叠图元。另用 `hardware-msaa`、`warp-msaa` 核对各采样点和解析结果。
+- `opengl-dual-source` 和 `opengl-advanced-blend` 都需单独传入 `msaa` 复测多重采样。`opengl-advanced-blend` 另传入 `compat` 检查兼容上下文。
+
+部分 GPU 可以采样 `R8G8B8A8_SNORM`，但无法将它用作颜色附件。此时驱动保留原始四字节布局，直接写入时由着色器编码颜色。没有有序附件读取能力时，驱动对支持的图元列表逐图元混合，其余混合使用临时浮点附件并在每次绘制后转回有符号字节。同次绘制中多个图元覆盖同一像素时，临时附件可能保留额外精度。测试带透明叠层的应用时应与 WARP 对照。
+
+Maleoon 916 和 920 已验证 Direct3D 11 和 Zink 的基础绘制、像素读回与窗口上屏。Vulkan 扩展、采样数和颜色附件格式取决于驱动。
 
 有 3D 渲染进程问题时可运行[图形通道探针](../tests/graphics-transport.cpp)，验证 Vulkan 拷贝、设备时间戳以及上传和读回缓冲区。
 
@@ -87,13 +94,26 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 \
 
 默认检查多轮拷贝和像素内容。传入 `growth` 额外检查缓冲扩容、复用和纹理重建，传入 `hold` 可保留渲染进程用于内存采样。
 
+## 浏览器与 ANGLE
+
+在安装了 ARM64 浏览器的 Windows 中测试，使用浏览器随附的同一套 `libEGL.dll` 和 `libGLESv2.dll`。将它们所在目录的绝对路径作为唯一参数传给以下探针。
+
+```bash
+mkdir -p out/probes
+zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode \
+  tests/angle-formats.cpp -o out/probes/AngleFormats.exe -ld3d11
+```
+
+核对 DXGI 27 至 32 的采样数、ANGLE 渲染器名称和 `ANGLE_RGBA8_OK`。再用浏览器打开 [browser-graphics.html](../tests/browser-graphics.html)，确认 Canvas、WebGL 和 WebGL 2 的像素检查均通过。页面在 90 帧检查结束后，单独统计 120 个动画回调间隔，显示 `BROWSER_GRAPHICS_OK`。回调频率只反映浏览器调度。检查 Edge 实际启用的加速项时，以 `edge://gpu` 中的各项状态为准。
+
 ## SDL 3 应用级回归
 
 将 `SDL3_SDK` 设为解压后的 SDL 3.2.30 Windows SDK。各架构使用同架构的 `SDL3.dll`，与探针放在同一目录。 [SDL 官方发行包](https://github.com/libsdl-org/SDL/releases/tag/release-3.2.30)
 
 ```bash
-for cpu in aarch64 x86_64; do
-  lib=arm64
+for cpu in aarch64 x86_64 x86; do
+  lib=x86
+  if [[ "$cpu" == aarch64 ]]; then lib=arm64; fi
   if [[ "$cpu" == x86_64 ]]; then lib=x64; fi
   dest="out/probes/sdl3-$cpu"
   mkdir -p "$dest"

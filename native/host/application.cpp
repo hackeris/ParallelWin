@@ -21,7 +21,10 @@
 namespace {
 std::atomic<int32_t> session_pid{0};
 std::atomic<int32_t> install_pid{0};
-std::atomic_bool probe_running{false};
+// A capability result belongs to this app process, so an OS or app update
+// always tests its own drivers. A stalled child must not hold the session open.
+constexpr int32_t kUnprobed = -2, kProbing = -1;
+std::atomic<int32_t> graphics_support{kUnprobed};
 std::atomic<int> probe_output{-1};
 napi_deferred clipboard_pending = nullptr;
 std::chrono::steady_clock::time_point clipboard_deadline;
@@ -43,16 +46,6 @@ bool running(std::atomic<int32_t>& slot)
     if (kill(pid, 0) == 0 || errno != ESRCH) return true;
     slot.compare_exchange_strong(pid, 0);
     return false;
-}
-
-char experimental_graphics_mode(const std::string& home)
-{
-    const int fd = open((home + "/gpu.experimental").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return '0';
-    char value = 0;
-    const auto bytes = read(fd, &value, sizeof(value));
-    close(fd);
-    return bytes == 1 && (value == '1' || value == '2') ? value : '0';
 }
 
 napi_value string_value(napi_env env, const std::string& value)
@@ -106,7 +99,7 @@ napi_value install(napi_env env, napi_callback_info info)
     auto edition = text_value(env, argv[2]);
     if (home.empty() || edition.find_first_not_of("0123456789") != std::string::npos)
         return string_value(env, "请输入 Windows 镜像中的 ARM64 版本索引");
-    if (running(install_pid) || running(session_pid) || probe_running) return string_value(env, "已有任务正在运行");
+    if (running(install_pid) || running(session_pid)) return string_value(env, "已有任务正在运行");
     if (edition.empty()) edition = "auto";
     bool add_x86 = false;
     bool reinstall = false;
@@ -126,15 +119,15 @@ napi_value inspect_image(napi_env env, napi_callback_info info)
     if (argc != 2 || napi_get_value_int32(env, args[0], &fd) != napi_ok || fd < 0)
         return string_value(env, "无法打开安装镜像");
     const auto home = text_value(env, args[1]);
-    if (home.empty() || running(install_pid) || running(session_pid) || probe_running)
+    if (home.empty() || running(install_pid) || running(session_pid))
         return string_value(env, "暂时无法读取安装镜像");
     return string_value(env, start_child("libhondows_child.so:HondowsInspectImage", home, fd, install_pid));
 }
 
 napi_value start(napi_env env, napi_callback_info info)
 {
-    size_t argc = 6;
-    napi_value argv[6]{};
+    size_t argc = 7;
+    napi_value argv[7]{};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     const auto home = argc > 0 ? text_value(env, argv[0]) : "";
     const auto zone = argc > 1 ? text_value(env, argv[1]) : "";
@@ -146,14 +139,15 @@ napi_value start(napi_env env, napi_callback_info info)
     if (argc > 5) napi_get_value_bool(env, argv[5], &opengl);
     if (home.empty()) return string_value(env, "应用目录不可用");
     if (running(session_pid)) return string_value(env, "");
-    if (running(install_pid) || probe_running) return string_value(env, "已有任务正在运行");
+    if (running(install_pid)) return string_value(env, "已有任务正在运行");
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto socket = "hondows." + std::to_string(getpid()) + "." + std::to_string(tick);
     int graphics[2]{-1, -1};
-    const auto graphics_mode = experimental_graphics_mode(home);
-    if (graphics_mode != '0' &&
+    int32_t graphics_mode = 0;
+    if (argc > 6) napi_get_value_int32(env, argv[6], &graphics_mode);
+    if ((graphics_mode == 1 || graphics_mode == 2) &&
         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, graphics) != 0) {
-        return string_value(env, "无法建立实验图形通道");
+        return string_value(env, "无法建立图形加速通道");
     }
     const auto error = start_child("libhondows_child.so:HondowsSession",
                                    home + '\n' + socket + '\n' + zone + '\n' + download + '\n' + shared + '\n' +
@@ -161,7 +155,7 @@ napi_value start(napi_env env, napi_callback_info info)
                                    graphics[1], session_pid);
     if (graphics[1] >= 0) {
         close(graphics[1]);
-        if (error.empty()) std::thread(serve_graphics_launcher, graphics[0], graphics_mode == '2').detach();
+        if (error.empty()) std::thread(serve_graphics_launcher, graphics[0], graphics_mode == 2).detach();
         else close(graphics[0]);
     }
     if (error.empty()) display::begin(socket, home);
@@ -191,7 +185,6 @@ napi_value poll(napi_env env, napi_callback_info)
     int state = 0;
     if (running(install_pid)) state = 3;
     else if (running(session_pid)) state = display::poll_session();
-    else if (probe_running) state = 4;
     else display::end();
     finish_clipboard(env, state);
     napi_value result = nullptr;
@@ -288,6 +281,7 @@ napi_value root(napi_env env, napi_callback_info info)
 void finish_probe(int result, OHIPCRemoteProxy* remote)
 {
     const int fd = probe_output.exchange(-1);
+    int32_t support = SoftwareOnly;
     if (remote && result == NCP_NO_ERROR) {
         auto* request = OH_IPCParcel_Create();
         auto* reply = OH_IPCParcel_Create();
@@ -295,6 +289,7 @@ void finish_probe(int result, OHIPCRemoteProxy* remote)
             result = -1;
         } else {
             result = OH_IPCRemoteProxy_SendRequest(remote, RunProbe, request, reply, nullptr);
+            if (result == 0) result = OH_IPCParcel_ReadInt32(reply, &support);
         }
         if (reply) OH_IPCParcel_Destroy(reply);
         if (request) {
@@ -306,7 +301,10 @@ void finish_probe(int result, OHIPCRemoteProxy* remote)
     if (remote) OH_IPCRemoteProxy_Destroy(remote);
     if (result != 0) dprintf(fd, "Vulkan probe IPC: %d\n", result);
     close(fd);
-    probe_running = false;
+    if (result != 0 || (support != Direct3D && support != Direct3DAndZink)) support = SoftwareOnly;
+    // A late IPC response must not undo the timeout for a subsequent session.
+    int32_t pending = kProbing;
+    graphics_support.compare_exchange_strong(pending, support);
 }
 
 void graphics_started(int result, OHIPCRemoteProxy* remote)
@@ -316,20 +314,27 @@ void graphics_started(int result, OHIPCRemoteProxy* remote)
 
 napi_value probe_graphics(napi_env env, napi_callback_info info)
 {
-    const auto home = single_text(env, info);
-    if (home.empty()) return string_value(env, "应用目录不可用");
-    if (running(session_pid) || running(install_pid) || probe_running.exchange(true))
-        return string_value(env, "已有任务正在运行");
-    const int fd = open((home + "/graphics.log").c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        probe_running = false;
-        return string_value(env, "无法写入图形日志");
+    static const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    int32_t expected = kUnprobed;
+    if (graphics_support.compare_exchange_strong(expected, kProbing)) {
+        const auto home = single_text(env, info);
+        const int fd = home.empty() ? -1 : open((home + "/graphics.log").c_str(),
+                                               O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            graphics_support = SoftwareOnly;
+        } else {
+            probe_output = fd;
+            const int result = OH_Ability_CreateNativeChildProcess("libhondows_child.so", graphics_started);
+            if (result != NCP_NO_ERROR) finish_probe(result, nullptr);
+        }
     }
-    probe_output = fd;
-    const int result = OH_Ability_CreateNativeChildProcess("libhondows_child.so", graphics_started);
-    if (result == NCP_NO_ERROR) return string_value(env, "");
-    finish_probe(result, nullptr);
-    return string_value(env, "启动图形检测失败，错误码 " + std::to_string(result));
+    if (std::chrono::steady_clock::now() >= deadline) {
+        int32_t pending = kProbing;
+        graphics_support.compare_exchange_strong(pending, SoftwareOnly);
+    }
+    napi_value result = nullptr;
+    napi_create_int32(env, graphics_support.load(), &result);
+    return result;
 }
 
 napi_value launch(napi_env env, napi_callback_info info)

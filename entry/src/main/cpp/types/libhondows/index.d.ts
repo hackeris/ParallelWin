@@ -1,8 +1,11 @@
 export const install: (fd: number, home: string, edition: string, addX86?: boolean, reinstall?: boolean) => string;
 export const inspectImage: (fd: number, home: string) => string;
 export const root: (home: string) => string;
-export const probeGraphics: (home: string) => string;
-export const start: (home: string, timezone: string, downloads: string, shared: string, dpi?: number, openGL?: boolean) => string;
+// The first call starts a native child. Results are pending (-1), software (0),
+// Direct3D (1), or Direct3D with a verified Zink context (2).
+export const probeGraphics: (home: string) => number;
+export const start: (home: string, timezone: string, downloads: string, shared: string, dpi: number, openGL: boolean,
+  graphicsMode: number) => string;
 export const stop: () => void;
 export const poll: () => number;
 export const desktopReady: () => boolean;

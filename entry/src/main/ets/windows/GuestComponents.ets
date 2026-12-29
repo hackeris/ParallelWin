@@ -1,19 +1,47 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import nt from 'libhondows.so';
 
 const GRAPHICS_SETTINGS: string = '/gpu.experimental';
+
+export enum GraphicsMode {
+  Automatic = -1,
+  Off = 0,
+  On = 1,
+  Compatible = 2
+}
+
+export interface GraphicsOptions {
+  mode: GraphicsMode;
+  openGL: boolean;
+}
 
 export function hasBundledOpenGL(context: common.Context): Promise<boolean> {
   return context.resourceManager.getRawFileContent('zink-licenses/Mesa.rst').then(() => true).catch(() => false);
 }
 
-export function graphicsEnabled(home: string): boolean {
+export function graphicsPreference(home: string): GraphicsMode {
   try {
     const setting = fs.readTextSync(home + GRAPHICS_SETTINGS, { length: 1 });
-    return setting === '1' || setting === '2';
+    if (setting === '0') return GraphicsMode.Off;
+    if (setting === '1') return GraphicsMode.On;
+    if (setting === '2') return GraphicsMode.Compatible;
   } catch (error) {
-    return false;
+    // No saved preference on a new installation.
   }
+  return GraphicsMode.Automatic;
+}
+
+export async function resolveGraphics(home: string, preference: GraphicsMode, bundledGL: boolean): Promise<GraphicsOptions> {
+  if (preference !== GraphicsMode.Automatic) {
+    return { mode: preference, openGL: preference !== GraphicsMode.Off && bundledGL };
+  }
+  let support = nt.probeGraphics(home);
+  while (support < 0) {
+    await new Promise<void>((resolve: () => void) => setTimeout(resolve, 50));
+    support = nt.probeGraphics(home);
+  }
+  return { mode: support > 0 ? GraphicsMode.On : GraphicsMode.Off, openGL: bundledGL && support === 2 };
 }
 
 async function replaceFile(path: string, content: ArrayBuffer | string): Promise<void> {
