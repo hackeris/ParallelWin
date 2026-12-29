@@ -84,6 +84,8 @@ webview2.exe
 
 ### 安装向导和子进程
 
+从共享盘运行微软的 [VS Code ARM64 用户安装程序](https://code.visualstudio.com/Download)。确认 x86 引导程序和解包后的向导都能加载系统的 `comctl32.dll`，按正常流程安装。在桌面启动编辑器，打开测试文件、修改、保存、关闭后重新打开。用集成终端读回文件，确认磁盘内容一致。
+
 在相同的 Windows 版本、显示缩放和共享盘下复测。用独立的测试系统，记录安装包版本与架构。安装器、解压出的子程序和最终应用可能使用不同架构。
 
 - 从共享盘打开简体中文 ARM64 版 `Firefox Setup 162.0.2.exe`。选「标准」，点击两次「下一步」。核对确认页的目标路径，点击「安装」直至完成。打开 Firefox，确认能在新标签页加载网页。检查会话日志中 32 位 `setup.exe` 的退出码，外层解压程序单独返回 0 不能证明安装成功。
@@ -104,6 +106,8 @@ for cpu in aarch64 x86_64 x86; do
   cp "$dir/ProbeComponent.dll" "$dir/OtherComponent.dll"
   zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/manifest-files.cpp \
     tests/manifest-files.rc -o "$dir/manifest-files.exe"
+  zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/manifest-load-from.cpp \
+    tests/manifest-load-from.rc -o "$dir/manifest-load-from.exe"
 done
 ```
 
@@ -112,6 +116,7 @@ done
 | `edit-font.exe` | `EditFontProbe.txt` | `EDIT_FONT_OK`，字符宽度结构前后的标记未变，只读编辑框能设置字体和显示路径 |
 | `guard-page.exe` | `GuardPageProbe.txt` | `GUARD_PAGE_OK`，两次读取只收到一次 `0x80000001`，异常标志为零 |
 | `manifest-files.exe` | `ManifestFilesProbe.txt` | `MANIFEST_FILES_OK`，仅清单中声明的同目录 DLL 能在受限搜索中加载 |
+| `manifest-load-from.exe` | 输出到控制台 | `MANIFEST_LOAD_FROM_OK`，清单中的环境变量目录和绝对路径都生效，x86 在会话日志中对应 SysWOW64 |
 
 ### 文件保存、替换和刷盘
 
