@@ -1,8 +1,8 @@
 diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
-index f9258bd..63f1495 100644
+index 8094e9f..97b2d21 100644
 --- a/kernel/src/thread.hpp
 +++ b/kernel/src/thread.hpp
-@@ -165,6 +165,7 @@ void raise_exception(ucontext_t* uc, const ExceptionRecord& rec);
+@@ -167,6 +167,7 @@ void raise_exception(ucontext_t* uc, const ExceptionRecord& rec);
  // of PEB->KernelCallbackTable with a copy of `in`, and this returns when that calls
  // NtCallbackReturn, with its output copied to `out`. Callbacks nest.
  NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8>* out = nullptr);
@@ -11,10 +11,10 @@ index f9258bd..63f1495 100644
  // Runs a guest function from a system call, on the caller's stack below its frame, and
  // returns its x0. Up to 8 arguments.
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index fb611d6..3057489 100644
+index 962d460..e94cabf 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -674,6 +674,8 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+@@ -721,6 +721,8 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
  struct Thread::Callout {
      sigjmp_buf back;
      std::vector<u8> out;
@@ -23,8 +23,8 @@ index fb611d6..3057489 100644
      NTSTATUS status = 0;
  };
  
-@@ -687,7 +689,7 @@ static void set_signal_stack(void* p) {
-     if (sigaltstack(&ss, nullptr) != 0) fatal("sigaltstack: %s", strerror(errno));
+@@ -758,7 +760,7 @@ static void set_signal_stack(void* p) {
+     if (set_signal_stack_old(ss) != 0) fatal("sigaltstack: %s", strerror(errno));
  }
  
 -NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8>* out) {
@@ -32,7 +32,7 @@ index fb611d6..3057489 100644
      Thread* th = c.th;
      if (!th || !g_ntdll.KiUserCallbackDispatcher) return st::NOT_SUPPORTED;
      size_t depth = th->callouts.size();
-@@ -709,6 +711,8 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
+@@ -780,6 +782,8 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
      *gp<u32>(sp + 12) = api;
  
      Thread::Callout co;
@@ -41,7 +41,7 @@ index fb611d6..3057489 100644
      th->callouts.push_back(&co);
      u32 locked = win32k::user_unlock_all();  // user code runs without the user lock
      ucontext_t* call = th->in_call.exchange(nullptr);  // it is in its program for as long
-@@ -740,6 +744,15 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
+@@ -811,6 +815,15 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
      return co.status;
  }
  
@@ -57,7 +57,7 @@ index fb611d6..3057489 100644
  // The return address of a guest_call: hands x0 back through NtCallbackReturn.
  static u64 guest_return_stub() {
      static u64 stub = [] {
-@@ -850,7 +863,10 @@ static Thread::Callout* save_callback_result(Thread* th, u64 p, u32 n, NTSTATUS
+@@ -921,7 +934,10 @@ static Thread::Callout* save_callback_result(Thread* th, u64 p, u32 n, NTSTATUS
      if (!th || th->callouts.empty()) return nullptr;
      Thread::Callout* co = th->callouts.back();
      co->status = status;
@@ -70,7 +70,7 @@ index fb611d6..3057489 100644
  }
  
 diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
-index fb3f02d..4626ee9 100644
+index 02350cc..9a4b849 100644
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
 @@ -292,20 +292,18 @@ u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u

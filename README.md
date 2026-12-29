@@ -25,3 +25,5 @@
 ## 许可证
 
 [GPL-3.0](LICENSE)
+
+安装包附有 PocketNT 的许可证和名称、图标附加条款。 [PocketNT 附加条款](https://github.com/everettjf/PocketNT/blob/v0.2.10/ADDITIONAL-TERMS.md)

@@ -1,11 +1,11 @@
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 7670f9f..25e49c1 100644
+index 48b4513..6a39d5b 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -15,6 +15,12 @@
- #include <cstdlib>
- #include <chrono>
+@@ -17,6 +17,12 @@
  #include <cstring>
+ #include <exception>
+ #include <utility>
 +#include <ctime>
 +#include <new>
 +#ifdef __OHOS__
@@ -15,7 +15,7 @@ index 7670f9f..25e49c1 100644
  #include <string>
  #include <unordered_map>
  #include <deque>
-@@ -246,6 +252,111 @@ static void count_call(u32 ssn, u64 ns) {
+@@ -248,6 +254,111 @@ static void count_call(u32 ssn, u64 ns) {
      logf("[count] %.0f calls a second:%s", calls / s, line.c_str());
  }
  
@@ -127,7 +127,7 @@ index 7670f9f..25e49c1 100644
  // The entry and return can be separated by other threads or nested callbacks.
  // Keep arguments out of this stream. A return value is not always an NTSTATUS.
  enum class NtTrace { Off, Errors, All };
-@@ -269,6 +380,9 @@ void dispatch_syscall(u32 ssn, Call& c) {
+@@ -271,6 +382,9 @@ void dispatch_syscall(u32 ssn, Call& c) {
          if (mode == NtTrace::All)
              logf("[nt1] %d %llu %llu %04x %s enter", getpid(), tid, id, ssn, syscall_name(ssn));
      }

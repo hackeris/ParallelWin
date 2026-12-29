@@ -97,4 +97,4 @@ scripts/prepare-pocketnt.sh
 
 脚本将固定提交导出到 `out/pocketnt-source` 并逐个应用补丁，要求补丁精确匹配上下文。原生库、命令行入口和客体组件共用这份源码。[验收指南](validation.md)列出了变更后的复测范围。
 
-维护应用内下载时，在 [WindowsDownload.ets](../entry/src/main/ets/windows/WindowsDownload.ets) 同步更新镜像名称、微软下载地址、文件大小和 SHA-256，并验证下载、校验、版本选择和安装。 [PocketNT 镜像来源说明](https://github.com/everettjf/PocketNT/blob/v0.2.8/docs/windows-image.md)
+维护应用内下载时，在 [WindowsDownload.ets](../entry/src/main/ets/windows/WindowsDownload.ets) 同步更新镜像名称、微软下载地址、文件大小和 SHA-256，并验证下载、校验、版本选择和安装。 [PocketNT 镜像来源说明](https://github.com/everettjf/PocketNT/blob/v0.2.10/docs/windows-image.md)

@@ -1,5 +1,5 @@
 diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
-index d79ac94..1d2b60b 100644
+index 43e2c0c..8735c9e 100644
 --- a/kernel/src/file.hpp
 +++ b/kernel/src/file.hpp
 @@ -76,7 +76,6 @@ struct File : Object {
@@ -11,10 +11,10 @@ index d79ac94..1d2b60b 100644
      bool synchronous() const { return options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT); }
  };
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index 6a5e051..90ef16f 100644
+index ec119bc..b4099c5 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -1197,22 +1197,18 @@ NTSYS(NtQueryVolumeInformationFile) {
+@@ -1198,22 +1198,18 @@ NTSYS(NtQueryVolumeInformationFile) {
  
  // ---- directories --------------------------------------------------------------------------
  
@@ -47,14 +47,11 @@ index 6a5e051..90ef16f 100644
  }
  
  static u32 dir_entry_size(u32 cls, u32 name_bytes) {
-@@ -1272,20 +1268,41 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1273,24 +1269,45 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
      std::lock_guard lk(f->mu);
      bool first = !f->listed;
      if (!f->listed || restart) {
 -        f->entries.clear();
-         DIR* d = opendir(f->host_path.c_str());
-         if (!d) return errno_status(errno);
--        while (dirent* e = readdir(d)) f->entries.emplace_back(e->d_name);
 +        const std::u16string mask = mask_ptr ? read_ustr(mask_ptr) : u"";
 +        const std::string pattern = directory_pattern(mask);
 +        // Patterns ending in .* also match names without a dot.
@@ -66,19 +63,27 @@ index 6a5e051..90ef16f 100644
 +            int rank;
 +        };
 +        std::vector<Entry> matched;
-+        while (dirent* e = readdir(d)) {
-+            std::string name(e->d_name);
++        const auto collect = [&](std::string name) {
 +            std::u16string folded = upcase(widen(name));
 +            if (!pattern.empty()) {
 +                const std::string candidate = narrow(folded);
 +                if (fnmatch(pattern.c_str(), candidate.c_str(), 0) != 0 &&
 +                    (no_extension.empty() || candidate.find('.') != std::string::npos ||
-+                     fnmatch(no_extension.c_str(), candidate.c_str(), 0) != 0)) continue;
++                     fnmatch(no_extension.c_str(), candidate.c_str(), 0) != 0)) return;
 +            }
 +            const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
 +            matched.push_back({std::move(name), std::move(folded), rank});
-+        }
-         closedir(d);
++        };
+         if (f->pipe_dir) {
+-            for (auto& p : pipe_list()) f->entries.push_back(narrow(p.first));
++            for (const auto& pipe : pipe_list()) collect(narrow(pipe.first));
+         } else {
+             DIR* d = opendir(f->host_path.c_str());
+             if (!d) return errno_status(errno);
+-            while (dirent* e = readdir(d)) f->entries.emplace_back(e->d_name);
++            while (dirent* e = readdir(d)) collect(e->d_name);
+             closedir(d);
+         }
 -        std::sort(f->entries.begin(), f->entries.end(), [](const std::string& a, const std::string& b) {
 -            auto rank = [](const std::string& n) { return n == "." ? 0 : n == ".." ? 1 : 2; };  // programs count on these coming first
 -            if (rank(a) != rank(b)) return rank(a) < rank(b);
@@ -97,7 +102,7 @@ index 6a5e051..90ef16f 100644
      }
      u64 at = buf, prev = 0;
      u32 used = 0;
-@@ -1293,10 +1310,6 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1298,10 +1315,6 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
      while (f->next_entry < f->entries.size()) {
          const std::string& name = f->entries[f->next_entry];
          std::u16string w = widen(name);
@@ -108,15 +113,19 @@ index 6a5e051..90ef16f 100644
          u32 size = dir_entry_size(cls, static_cast<u32>(w.size() * 2));
          u32 aligned = static_cast<u32>(align_up(size, 8));
          if (at - buf + size > len) {
-@@ -1307,12 +1320,16 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1312,13 +1325,19 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
              break;
          }
          struct stat sb {};
--        const std::string entry = f->host_path + "/" + name;
--        if (lstat(entry.c_str(), &sb) == 0 && S_ISLNK(sb.st_mode)) {
+-        const std::string entry = f->pipe_dir ? std::string() : f->host_path + "/" + name;
+-        if (f->pipe_dir) sb.st_mode = S_IFREG | 0600, sb.st_nlink = 1, sb.st_size = 1;
+-        else if (lstat(entry.c_str(), &sb) == 0 && S_ISLNK(sb.st_mode)) {
 -            if (tag_of(sb, entry)) sb.st_size = 0;
 -            else stat(entry.c_str(), &sb);
 +        if (cls == 12) {
++            write_dir_entry(cls, at, sb, {}, w);
++        } else if (f->pipe_dir) {
++            sb.st_mode = S_IFREG | 0600, sb.st_nlink = 1, sb.st_size = 1;
 +            write_dir_entry(cls, at, sb, {}, w);
 +        } else {
 +            const std::string entry = f->host_path + "/" + name;

@@ -1,16 +1,8 @@
 diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index cfe4c81..676bcbe 100644
+index e7c81de..6094cdc 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -28,6 +28,7 @@
- 
- #include <algorithm>
- #include <atomic>
-+#include <bit>
- #include <cerrno>
- #include <condition_variable>
- #include <cstdarg>
-@@ -1008,6 +1009,15 @@ struct CacheRanges {
+@@ -1122,6 +1122,15 @@ struct CacheRanges {
      }
  };
  
@@ -26,7 +18,7 @@ index cfe4c81..676bcbe 100644
  struct Submission {
      CacheRanges before, after;
      VkCommandPool pool = {};
-@@ -1019,6 +1029,7 @@ struct Submission {
+@@ -1133,6 +1142,7 @@ struct Submission {
      std::vector<Finished> queries;
      std::vector<Place> read_at;
      std::vector<u64> read_size;
@@ -34,7 +26,7 @@ index cfe4c81..676bcbe 100644
      u32 serial = 0;
  };
  std::mutex g_mu;
-@@ -1060,6 +1071,7 @@ void completion_thread() {
+@@ -1174,6 +1184,7 @@ void completion_thread() {
          if (r != VK_SUCCESS) die("the GPU has stopped", r);
          s->after.sync();
          for (size_t i = 0; i < s->read_at.size(); ++i) sync_range(s->read_at[i], s->read_size[i], false);
@@ -42,7 +34,7 @@ index cfe4c81..676bcbe 100644
          for (auto& q : s->queries) finish_query(q);
          std::atomic_thread_fence(std::memory_order_seq_cst);
          g_header->completed = s->serial;
-@@ -1110,6 +1122,7 @@ void start_submission() {
+@@ -1224,6 +1235,7 @@ void start_submission() {
          s->queries.clear();
          s->read_at.clear();
          s->read_size.clear();
@@ -50,7 +42,7 @@ index cfe4c81..676bcbe 100644
          vkResetFences(g_dev, 1, &s->fence);
          vkResetCommandPool(g_dev, s->pool, 0);
          for (auto p : s->pools) vkResetDescriptorPool(g_dev, p, 0);
-@@ -2456,12 +2469,89 @@ VkBufferImageCopy region(const TransferCmd& c, const Image& im) {
+@@ -2583,12 +2595,89 @@ VkBufferImageCopy region(const TransferCmd& c, const Image& im) {
      r.bufferOffset = c.at.offset;
      r.bufferRowLength = c.row_pitch / im.format.bytes * block;
      r.bufferImageHeight = c.slice_pitch && c.row_pitch ? c.slice_pitch / c.row_pitch * block : 0;
@@ -141,7 +133,7 @@ index cfe4c81..676bcbe 100644
  void upload_decoded(const TransferCmd& k, const Image& im) {
      static constexpr u32 kTexel[8] = {0, 4, 4, 4, 1, 2, 8, 4};
      u32 which = im.format.decode, texel = kTexel[which], block = im.format.bytes, bw = (k.w + 3) / 4, bh = (k.h + 3) / 4, row = bw * 4 * texel;
-@@ -3036,6 +3126,11 @@ void run(const Command* c) {
+@@ -3163,6 +3252,11 @@ void run(const Command* c) {
              else log("[gpu] reading back format %u is not implemented", im->is.format);
              break;
          }
@@ -153,7 +145,7 @@ index cfe4c81..676bcbe 100644
          auto r = region(k, *im);
          if (g_arenas[k.at.arena].sync_cache && k.w && k.h && k.d) {
              // A subrectangle may start part way into a row. Stop at the last block copied.
-@@ -3049,12 +3144,9 @@ void run(const Command* c) {
+@@ -3176,12 +3270,9 @@ void run(const Command* c) {
          u64 bytes = u64(k.slice_pitch ? k.slice_pitch : k.row_pitch) * k.d;
          sync_range(k.at, bytes, true);
          VkBuffer b = g_arenas[k.at.arena].buffer;

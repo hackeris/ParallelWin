@@ -17,10 +17,10 @@ index 0000000..5a00e10
 +#define PN_CALL_FPSR 8
 +#define PN_CALL_VREGS 16
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 755cf00..93d2d90 100644
+index 758240b..0c92cd3 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -247,12 +247,13 @@ void unregister_win32k_leaf_stack() {
+@@ -249,12 +249,13 @@ void unregister_win32k_leaf_stack() {
  }
  
  extern "C" __attribute__((visibility("hidden")))
@@ -35,7 +35,7 @@ index 755cf00..93d2d90 100644
      StartupSyscall startup(number, true);
      if (nt == DirectNt::CallbackReturn) {
          if (th->callouts.empty()) return 0;
-@@ -261,7 +262,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -263,7 +264,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
      }
      if (nt == DirectNt::Native) {
          if ((number & 0x1000) && !th->win32) return 0;
@@ -44,7 +44,7 @@ index 755cf00..93d2d90 100644
          return 1;
      }
      if (nt == DirectNt::Poll) {
-@@ -283,14 +284,11 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -285,14 +286,11 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
      if (!th->win32) return 0;
      if (!win32k::user_try_lock_for(number)) {
          if (!native_dispatch_enabled()) return 0;
@@ -75,10 +75,10 @@ index 2b769e3..8cd4406 100644
  class NativeServiceStack {
  public:
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 77eb8bb..30663f2 100644
+index 1978f44..8a3131b 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -30,6 +30,9 @@
+@@ -31,6 +31,9 @@
  #include "nt/power.hpp"
  #include "ke.hpp"
  #include "log.hpp"
@@ -86,9 +86,9 @@ index 77eb8bb..30663f2 100644
 +#include "native_call_frame.h"
 +#endif
  #include "oldcpu.hpp"
+ #include "oldlinux.hpp"
  #include "unaligned.hpp"
- #include "syscall.hpp"
-@@ -450,6 +453,15 @@ struct Win32kCall {
+@@ -496,6 +499,15 @@ struct Win32kCall {
      ExplorerEvent* sample;
      u64 trapped, dispatched, resuming;
  };
@@ -104,7 +104,7 @@ index 77eb8bb..30663f2 100644
  static thread_local std::vector<Win32kCall*> t_dispatch_stacks;
  static thread_local const Win32kCall* t_resume_guest = nullptr;
  
-@@ -1147,32 +1159,16 @@ static bool run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample, b
+@@ -1218,32 +1230,16 @@ static bool run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample, b
  }
  
  #ifdef __OHOS__
@@ -139,7 +139,7 @@ index 77eb8bb..30663f2 100644
      // There are no further records in a synthetic context. The current signal
      // mask is captured below only when a replaced context needs resumption.
      static_assert(sizeof(uc.uc_mcontext.__reserved) >= sizeof(fpsimd_context) + sizeof(_aarch64_ctx));
-@@ -1183,14 +1179,13 @@ void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
+@@ -1254,14 +1250,13 @@ void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
          NativeServiceStack stack;
          changed = run_nt_service(&uc, number, nullptr, true);
      }

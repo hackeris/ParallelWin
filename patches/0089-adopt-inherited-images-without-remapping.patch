@@ -1,67 +1,66 @@
-diff --git a/kernel/src/image_template.hpp b/kernel/src/image_template.hpp
---- a/kernel/src/image_template.hpp
-+++ b/kernel/src/image_template.hpp
-@@ -2,6 +2,7 @@
- 
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index facb90c..5ce15d2 100644
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -876,19 +876,32 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
+     const u64 behind = align_up(pieces.size() * 4, kPage);
+     u64 at = base ? base : img.image_base;
+     StartupSpan reserve("image-reserve", startup_services_enabled(), file);
+-    NTSTATUS s = !base && below && at + img.size_of_image > below
+-                     ? st::CONFLICTING_ADDRESSES
+-                     : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, 0, 0, behind);
+-    if (!nt_success(s)) {
+-        if (base) return s;  // caller asked for a fixed address
+-        if (!img.reloc_rva && !(img.dll_characteristics & 0x40)) return st::CONFLICTING_ADDRESSES;
+-        at = 0;
+-        s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
+-        if (!nt_success(s)) return s;
++    bool inherited = false;
++    NTSTATUS s;
++#ifdef __OHOS__
++    const u32 template_bytes = align_up(img.size_of_image, kPage);
++    const auto plan = image_template_plan(*sec, template_bytes);
++    if (inplace_image_templates_enabled() && !base && !below && !plan.empty() &&
++        (img.dll_characteristics & 0x40) && img.reloc_rva && img.reloc_size) {
++        StartupSpan lookup("image-template-adopt", count, file);
++        inherited = adopt_image_template(sec, template_bytes, plan, at);
++        if (inherited) StartupSpan adopted("image-template-in-place", count, file);
++    }
++#endif
++    if (!inherited) {
++        s = !base && below && at + img.size_of_image > below
++                         ? st::CONFLICTING_ADDRESSES
++                         : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, 0, 0, behind);
++        if (!nt_success(s)) {
++            if (base) return s;  // caller asked for a fixed address
++            if (!img.reloc_rva && !(img.dll_characteristics & 0x40)) return st::CONFLICTING_ADDRESSES;
++            at = 0;
++            s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
++            if (!nt_success(s)) return s;
++        }
+     }
+     reserve.finish();
+     StartupSpan layout("image-layout", count, file);
+-    bool inherited = false;
  #ifdef __OHOS__
- 
-+#include <memory>
- #include <span>
- 
- #include "nt.hpp"
-@@ -20,7 +21,12 @@
- constexpr u32 kImageTemplateMinBytes = 512 << 10;
- constexpr u32 kImageTemplateMaxBytes = 24 << 20;
- 
-+struct Section;
- bool image_templates_enabled();
-+bool inplace_image_templates_enabled();
-+// Publish a verified inherited mapping as a guest image without moving its pages.
-+bool adopt_image_template(const std::shared_ptr<Section>& section, u32 bytes,
-+                          std::span<const ImageCopyRange> ranges, u64& base);
- bool image_template_code_synchronized();
- void offer_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges);
- bool queue_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges);
-diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
---- a/kernel/src/vm.hpp
-+++ b/kernel/src/vm.hpp
-@@ -65,6 +65,7 @@
-     NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
-                       std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
- #ifdef __OHOS__
-+    bool adopt_image_layout(u64 at, u64 size, std::shared_ptr<Section> section);
-     NTSTATUS replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code);
-     struct ImagePart { u64 offset, end; };
-     // A cached layout can supply file-backed data. Its code is copied into
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
---- a/kernel/src/vm.cpp
-+++ b/kernel/src/vm.cpp
-@@ -568,6 +568,21 @@
- }
- 
- #ifdef __OHOS__
-+bool AddressSpace::adopt_image_layout(u64 at, u64 size, std::shared_ptr<Section> section) {
-+    std::lock_guard lk(mu_);
-+    const u64 high = std::min(limit_ - kAllocationGranularity, kHighestUserAddress + 1);
-+    if (!at || (at & (kAllocationGranularity - 1)) || !size || at >= high || size > high - at)
-+        return false;
-+    // Keep the usual preferred base when it is available in the guest.
-+    if (range_free(section->img.image_base, size) || !range_free(at, size)) return false;
-+
-+    // The caller owns this anonymous mapping inherited from the fork server.
-+    if (mprotect(gp<void>(at), size, PROT_READ | PROT_WRITE) != 0) return false;
-+    regions_[at] = Region{at + size, at, PAGE_READWRITE, MEM_COMMIT, PAGE_READWRITE, MEM_IMAGE};
-+    allocs_[at] = Alloc{size, MEM_IMAGE, std::move(section)};
-+    return true;
-+}
-+
- NTSTATUS AddressSpace::replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code) {
-     std::lock_guard lk(mu_);
-     auto view = allocs_.upper_bound(at);
+     std::optional<std::bitset<kImageTemplateMaxBytes / kPage>> written_pages;
+     const auto writing = [&](u32 offset, u32 size) {
+@@ -900,9 +913,7 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
+         }
+         for (u64 page = offset / kPage; page <= last; ++page) written_pages->set(page);
+     };
+-    const u32 template_bytes = align_up(img.size_of_image, kPage);
+-    const auto plan = image_template_plan(*sec, template_bytes);
+-    if (!plan.empty()) {
++    if (!inherited && !plan.empty()) {
+         StartupSpan lookup("image-template-lookup", count, file);
+         s = use_image_template(sec->fd, at, template_bytes, plan, inherited);
+         if (!nt_success(s)) {
 diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
+index 6ecdea4..5441e13 100644
 --- a/kernel/src/image_template.cpp
 +++ b/kernel/src/image_template.cpp
-@@ -58,13 +58,19 @@
+@@ -58,13 +58,19 @@ struct ImageTemplate {
      int fd = -1;
      size_t range = 0;
      u32 copied = 0;
@@ -82,7 +81,7 @@ diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
      }
      u8* image() const { return reservation + kPage; }
      bool matches(FileStamp file, u32 size, std::span<const ImageCopyRange> plan) const {
-@@ -88,6 +94,11 @@
+@@ -88,6 +94,11 @@ bool image_templates_enabled() {
      return enabled;
  }
  
@@ -94,7 +93,7 @@ diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
  bool image_template_code_synchronized() {
  #ifdef __aarch64__
      static const bool enabled = [] {
-@@ -117,12 +128,22 @@
+@@ -117,12 +128,22 @@ bool queue_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ran
      const auto matches = [&](const auto& entry) { return entry->matches(stamp, bytes, ranges); };
      if (std::any_of(ready.begin(), ready.end(), matches) || std::any_of(pending.begin(), pending.end(), matches)) return false;
  
@@ -121,7 +120,7 @@ diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
          return false;
      }
      pending.push_back(std::make_unique<ImageTemplate>(stamp, bytes, reservation, ranges, fd));
-@@ -160,22 +181,40 @@
+@@ -160,22 +181,40 @@ void load_image_template_chunk() {
  
  void discard_pending_image_templates() { pending.clear(); }
  
@@ -175,60 +174,66 @@ diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
  }
  
  }  // namespace pn
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
---- a/kernel/src/image.cpp
-+++ b/kernel/src/image.cpp
-@@ -842,19 +842,32 @@
-     const u64 behind = align_up(pieces.size() * 4, kPage);
-     u64 at = base ? base : img.image_base;
-     StartupSpan reserve("image-reserve", startup_services_enabled(), file);
--    NTSTATUS s = !base && below && at + img.size_of_image > below
--                     ? st::CONFLICTING_ADDRESSES
--                     : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, 0, 0, behind);
--    if (!nt_success(s)) {
--        if (base) return s;  // caller asked for a fixed address
--        if (!img.reloc_rva && !(img.dll_characteristics & 0x40)) return st::CONFLICTING_ADDRESSES;
--        at = 0;
--        s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
--        if (!nt_success(s)) return s;
-+    bool inherited = false;
-+    NTSTATUS s;
-+#ifdef __OHOS__
-+    const u32 template_bytes = align_up(img.size_of_image, kPage);
-+    const auto plan = image_template_plan(*sec, template_bytes);
-+    if (inplace_image_templates_enabled() && !base && !below && !plan.empty() &&
-+        (img.dll_characteristics & 0x40) && img.reloc_rva && img.reloc_size) {
-+        StartupSpan lookup("image-template-adopt", count, file);
-+        inherited = adopt_image_template(sec, template_bytes, plan, at);
-+        if (inherited) StartupSpan adopted("image-template-in-place", count, file);
-+    }
-+#endif
-+    if (!inherited) {
-+        s = !base && below && at + img.size_of_image > below
-+                         ? st::CONFLICTING_ADDRESSES
-+                         : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, 0, 0, behind);
-+        if (!nt_success(s)) {
-+            if (base) return s;  // caller asked for a fixed address
-+            if (!img.reloc_rva && !(img.dll_characteristics & 0x40)) return st::CONFLICTING_ADDRESSES;
-+            at = 0;
-+            s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
-+            if (!nt_success(s)) return s;
-+        }
-     }
-     reserve.finish();
-     StartupSpan layout("image-layout", count, file);
--    bool inherited = false;
+diff --git a/kernel/src/image_template.hpp b/kernel/src/image_template.hpp
+index 3937798..73d570b 100644
+--- a/kernel/src/image_template.hpp
++++ b/kernel/src/image_template.hpp
+@@ -2,6 +2,7 @@
+ 
  #ifdef __OHOS__
-     std::optional<std::bitset<kImageTemplateMaxBytes / kPage>> written_pages;
-     const auto writing = [&](u32 offset, u32 size) {
-@@ -866,9 +879,7 @@
-         }
-         for (u64 page = offset / kPage; page <= last; ++page) written_pages->set(page);
-     };
--    const u32 template_bytes = align_up(img.size_of_image, kPage);
--    const auto plan = image_template_plan(*sec, template_bytes);
--    if (!plan.empty()) {
-+    if (!inherited && !plan.empty()) {
-         StartupSpan lookup("image-template-lookup", count, file);
-         s = use_image_template(sec->fd, at, template_bytes, plan, inherited);
-         if (!nt_success(s)) {
+ 
++#include <memory>
+ #include <span>
+ 
+ #include "nt.hpp"
+@@ -20,7 +21,12 @@ constexpr size_t kImageTemplateMaxRanges = 96;
+ constexpr u32 kImageTemplateMinBytes = 512 << 10;
+ constexpr u32 kImageTemplateMaxBytes = 24 << 20;
+ 
++struct Section;
+ bool image_templates_enabled();
++bool inplace_image_templates_enabled();
++// Publish a verified inherited mapping as a guest image without moving its pages.
++bool adopt_image_template(const std::shared_ptr<Section>& section, u32 bytes,
++                          std::span<const ImageCopyRange> ranges, u64& base);
+ bool image_template_code_synchronized();
+ void offer_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges);
+ bool queue_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges);
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index 426c65a..a21c52b 100644
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -658,6 +658,21 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
+ }
+ 
+ #ifdef __OHOS__
++bool AddressSpace::adopt_image_layout(u64 at, u64 size, std::shared_ptr<Section> section) {
++    std::lock_guard lk(mu_);
++    const u64 high = std::min(limit_ - kAllocationGranularity, kHighestUserAddress + 1);
++    if (!at || (at & (kAllocationGranularity - 1)) || !size || at >= high || size > high - at)
++        return false;
++    // Keep the usual preferred base when it is available in the guest.
++    if (range_free(section->img.image_base, size) || !range_free(at, size)) return false;
++
++    // The caller owns this anonymous mapping inherited from the fork server.
++    if (mprotect(gp<void>(at), size, PROT_READ | PROT_WRITE) != 0) return false;
++    regions_[at] = Region{at + size, at, PAGE_READWRITE, MEM_COMMIT, PAGE_READWRITE, MEM_IMAGE};
++    allocs_[at] = Alloc{size, MEM_IMAGE, std::move(section)};
++    return true;
++}
++
+ NTSTATUS AddressSpace::replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code) {
+     std::lock_guard lk(mu_);
+     auto view = allocs_.upper_bound(at);
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+index 6ba6216..cf04a44 100644
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -67,6 +67,7 @@ public:
+     NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
+                       std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
+ #ifdef __OHOS__
++    bool adopt_image_layout(u64 at, u64 size, std::shared_ptr<Section> section);
+     NTSTATUS replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code);
+     struct ImagePart { u64 offset, end; };
+     // A cached layout can supply file-backed data. Its code is copied into

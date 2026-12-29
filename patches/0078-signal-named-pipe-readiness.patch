@@ -1,5 +1,5 @@
 diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
-index 0dbd763..46d9707 100644
+index a071f31..8010507 100644
 --- a/kernel/src/nt/pipe.cpp
 +++ b/kernel/src/nt/pipe.cpp
 @@ -26,6 +26,7 @@
@@ -10,7 +10,7 @@ index 0dbd763..46d9707 100644
  #include "../log.hpp"
  #include "../syscall.hpp"
  #include "../thread.hpp"
-@@ -120,8 +121,14 @@ int listener(const std::string& address, bool messages) {
+@@ -162,8 +163,14 @@ int listener(const std::string& address, bool messages) {
      for (int i = 0; i < 200; ++i) {
          int s = bound_socket((messages ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_NONBLOCK, address + "+");
          if (s >= 0) {
@@ -27,9 +27,9 @@ index 0dbd763..46d9707 100644
          }
          if (errno != EADDRINUSE) return -1;
          ::usleep(500);
-@@ -289,26 +296,8 @@ NTSTATUS finish_now(Call& c, const std::shared_ptr<File>& f, NTSTATUS s, u64 inf
- 
- }  // namespace
+@@ -423,26 +430,8 @@ std::vector<std::pair<std::u16string, u32>> pipe_list() {
+     return found;
+ }
  
 -NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::shared_ptr<File>& out) {
 -    if (name.empty()) {  // the file system root, which CreatePipe creates its pipe relative to
@@ -56,7 +56,7 @@ index 0dbd763..46d9707 100644
      bool any = false;
      u32 missing = 0;
      for (u32 i = 0; i < kMaxInstances && missing < 4; ++i) {
-@@ -330,16 +319,48 @@ NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::sha
+@@ -464,16 +453,48 @@ NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::sha
          if (address_taken(address)) any = true, missing = 0;
          else ++missing;
      }
@@ -135,7 +135,7 @@ index 6e5fd31..00dbd5f 100644
  
  u64 shm_alloc(u64 size) {
 diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
-index d9ba310..60fe8aa 100644
+index 272c8a5..3356ff0 100644
 --- a/kernel/src/win32k/session.hpp
 +++ b/kernel/src/win32k/session.hpp
 @@ -126,6 +126,7 @@ struct ShmEvent {

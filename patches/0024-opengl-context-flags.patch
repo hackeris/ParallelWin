@@ -1,13 +1,14 @@
 diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+index 2a537bc..c987447 100644
 --- a/driver/common/opengl_bridge.hpp
 +++ b/driver/common/opengl_bridge.hpp
-@@ -8,9 +8,12 @@
+@@ -8,9 +8,12 @@ namespace pntgl {
  constexpr uint32_t kMagic = 0x4C474E50;  // PNGL
  constexpr uint32_t kTransferBytes = 64u << 20;
  constexpr uint32_t kMaxSide = 4096;
 +constexpr uint32_t kContextDebug = 0x1;
 +constexpr uint32_t kContextForwardCompatible = 0x2;
-
+ 
  enum class Op : uint32_t {
 -    Create, Bind, Destroy,
 +    Create,  // major, minor, core profile, context flags

@@ -169,17 +169,10 @@ index 5671550..c716322 100644
      char16_t letter;
      u32 number;  // of \Device\HarddiskVolume, and the end of the volume's name
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index 6f8efb6..eb58f1a 100644
+index 9f73aeb..c123054 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -1273,38 +1273,47 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
-     bool first = !f->listed;
-     if (!f->listed || restart) {
-         StartupSpan snapshot("directory-snapshot", trace, detail);
--        DIR* d = opendir(f->host_path.c_str());
--        if (!d) return errno_status(errno);
-         const std::u16string mask = mask_ptr ? read_ustr(mask_ptr) : u"";
-         const std::string pattern = directory_pattern(mask);
+@@ -1279,37 +1279,55 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
          // Patterns ending in .* also match names without a dot.
          const std::string no_extension = pattern.size() > 2 && pattern.ends_with(".*")
                                               ? pattern.substr(0, pattern.size() - 2) : "";
@@ -187,26 +180,45 @@ index 6f8efb6..eb58f1a 100644
 -            std::string name;
 -            std::u16string folded;
 -            int rank;
-+        const auto matches = [&](const std::string& candidate) {
-+            return pattern.empty() || fnmatch(pattern.c_str(), candidate.c_str(), 0) == 0 ||
-+                (!no_extension.empty() && candidate.find('.') == std::string::npos &&
-+                 fnmatch(no_extension.c_str(), candidate.c_str(), 0) == 0);
-         };
+-        };
 -        std::vector<Entry> matched;
--        while (dirent* e = readdir(d)) {
--            std::string name(e->d_name);
+-        const auto collect = [&](std::string name) {
 -            std::u16string folded = upcase(widen(name));
 -            if (!pattern.empty()) {
 -                const std::string candidate = narrow(folded);
 -                if (fnmatch(pattern.c_str(), candidate.c_str(), 0) != 0 &&
 -                    (no_extension.empty() || candidate.find('.') != std::string::npos ||
--                     fnmatch(no_extension.c_str(), candidate.c_str(), 0) != 0)) continue;
-+        if (const auto names = cached_directory_names(f->host_path)) {
+-                     fnmatch(no_extension.c_str(), candidate.c_str(), 0) != 0)) return;
+-            }
+-            const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
+-            matched.push_back({std::move(name), std::move(folded), rank});
++        const auto matches = [&](const std::string& candidate) {
++            return pattern.empty() || fnmatch(pattern.c_str(), candidate.c_str(), 0) == 0 ||
++                (!no_extension.empty() && candidate.find('.') == std::string::npos &&
++                 fnmatch(no_extension.c_str(), candidate.c_str(), 0) == 0);
+         };
+         if (f->pipe_dir) {
+-            for (const auto& pipe : pipe_list()) collect(narrow(pipe.first));
++            struct PipeName { std::u16string name, folded; };
++            std::vector<PipeName> pipes;
++            for (const auto& pipe : pipe_list()) {
++                auto folded = upcase(pipe.first);
++                if (matches(narrow(folded))) pipes.push_back({pipe.first, std::move(folded)});
++            }
++            std::sort(pipes.begin(), pipes.end(), [](const PipeName& a, const PipeName& b) {
++                return a.folded < b.folded;
++            });
++            f->entries.clear();
++            f->entries.reserve(pipes.size());
++            for (const auto& pipe : pipes) f->entries.push_back(narrow(pipe.name));
++        } else if (const auto names = cached_directory_names(f->host_path)) {
 +            f->entries.clear();
 +            for (const auto& entry : *names)
 +                if (matches(entry.folded_utf8)) f->entries.push_back(entry.name);
-+        } else {
-+            DIR* d = opendir(f->host_path.c_str());
+         } else {
+             DIR* d = opendir(f->host_path.c_str());
+-            if (!d) return errno_status(errno);
+-            while (dirent* e = readdir(d)) collect(e->d_name);
 +            if (!d) {
 +                snapshot.finish(5000000);
 +                return errno_status(errno);
@@ -223,10 +235,8 @@ index 6f8efb6..eb58f1a 100644
 +                if (!pattern.empty() && !matches(narrow(folded))) continue;
 +                const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
 +                matched.push_back({std::move(name), std::move(folded), rank});
-             }
--            const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
--            matched.push_back({std::move(name), std::move(folded), rank});
-+            closedir(d);
++            }
+             closedir(d);
 +            std::sort(matched.begin(), matched.end(), [](const Entry& a, const Entry& b) {
 +                return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
 +            });
@@ -234,7 +244,6 @@ index 6f8efb6..eb58f1a 100644
 +            f->entries.reserve(matched.size());
 +            for (auto& entry : matched) f->entries.push_back(std::move(entry.name));
          }
--        closedir(d);
 -        std::sort(matched.begin(), matched.end(), [](const Entry& a, const Entry& b) {
 -            return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
 -        });
@@ -244,7 +253,7 @@ index 6f8efb6..eb58f1a 100644
          f->listed = true;
          f->next_entry = 0;
          PN_TRACE("    list %s for '%s'", f->host_path.c_str(), narrow(mask).c_str());
-@@ -1322,6 +1331,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1327,6 +1345,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
          if (at - buf + size > len) {
              if (!count) {
                  put_iosb(iosb, st::BUFFER_OVERFLOW, 0);
@@ -252,7 +261,7 @@ index 6f8efb6..eb58f1a 100644
                  return st::BUFFER_OVERFLOW;
              }
              break;
-@@ -1345,13 +1355,13 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1353,13 +1372,13 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
          ++f->next_entry;
          if (single) break;
      }

@@ -74,10 +74,10 @@ index 0000000..704da6b
 +
 +}  // namespace pnt_desktop
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
-index 21975a7..ce1686b 100644
+index c81ab20..70c814b 100644
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
-@@ -51,6 +51,9 @@
+@@ -52,6 +52,9 @@
  #include <mutex>
  #include <thread>
  
@@ -87,7 +87,7 @@ index 21975a7..ce1686b 100644
  #include "../../../driver/common/sound.hpp"
  #include "../boot.hpp"
  #include "../fs.hpp"
-@@ -72,7 +75,14 @@ namespace {
+@@ -73,7 +76,14 @@ namespace {
  struct FrameHeader {
      u32 magic, width, height, stride;
      std::atomic<u64> frames;
@@ -102,17 +102,17 @@ index 21975a7..ce1686b 100644
  
  u8* g_frame = nullptr;  // the screen's
  i32 g_w = 0, g_h = 0;
-@@ -755,6 +765,9 @@ i64 now_us() {
-             }
-             g_to = {reinterpret_cast<u32*>(g_frame + kFrameHeader), g_w, g_h, 0};
-             if (!dirty.empty()) {
+@@ -887,6 +897,9 @@ i64 now_us() {
+                     if (dirty.left <= work.left + 1) dirty.left = 0;
+                     if (dirty.right >= work.right - 1) dirty.right = g_w;
+                 }
 +#ifdef __OHOS__
 +                __atomic_fetch_add(&h->damage.epoch, 1, __ATOMIC_ACQ_REL);
 +#endif
                  if (drawn) drawn->before(g_to.pixels, g_w, g_h, 0, dirty);
                  compose(dirty);
                  if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
-@@ -763,10 +776,25 @@ i64 now_us() {
+@@ -895,10 +908,25 @@ i64 now_us() {
          for (auto& c : all)
              for (auto& l : own[c.get()]) say(*c, l);
          if (!dirty.empty()) {
@@ -138,7 +138,7 @@ index 21975a7..ce1686b 100644
              // Not to one that does not know the frame's size yet.
              for (auto& c : all)
                  if (c->known && !c->view && !c->fresh) say(*c, numbers('d', {dirty.left, dirty.top, dirty.width(), dirty.height()}));
-@@ -1190,6 +1218,10 @@ void host_main(int liveness, int liveness_write, int w, int h, const std::string
+@@ -1322,6 +1350,10 @@ void host_main(int liveness, int liveness_write, int w, int h, const std::string
      fh->width = static_cast<u32>(w);
      fh->height = static_cast<u32>(h);
      fh->stride = static_cast<u32>(w * 4);

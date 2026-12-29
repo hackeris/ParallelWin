@@ -1,10 +1,10 @@
 diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
-index ec11a31..837fa87 100644
+index c60c47c..ee15f5f 100644
 --- a/kernel/src/boot.cpp
 +++ b/kernel/src/boot.cpp
-@@ -584,7 +584,8 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
- 
- [[noreturn]] void boot(const BootSpec& spec) {
+@@ -588,7 +588,8 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
+     const bool time_startup = g_verbose >= 1 && log_details();
+     const auto startup_began = time_startup ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
      const bool trace_startup = startup_explorer(spec.image);
 -    StartupSpan preparation("child-prepare", trace_startup);
 +    const char* program = startup_program(spec.image, spec.cmdline);
@@ -12,7 +12,7 @@ index ec11a31..837fa87 100644
      auto& as = AddressSpace::get();
      auto& proc = process();
      proc.pid = static_cast<u64>(getpid()) * 8;
-@@ -890,6 +891,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
+@@ -898,6 +899,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
      ke::start();
      if (spec.child) {
          child_report_ready(p, pp, th->tid);
@@ -52,19 +52,19 @@ index c8d48df..3518864 100644
      timespec time{};
      return clock_gettime(clock, &time) ? 0 : u64(time.tv_sec) * 1000000000 + time.tv_nsec;
 diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 5e90fde..9968f55 100644
+index 1d4fdc0..5322691 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -712,7 +712,7 @@ void images_init(const std::string& root, bool tidy) {
+@@ -741,7 +741,7 @@ void images_init(const std::string& root, bool tidy) {
  
- NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
+ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
      std::string_view file;
 -    const bool count = startup_counting();
 +    const bool count = startup_trace_enabled();
      if (count) {
          file = sec->host_path;
          file.remove_prefix(file.find_last_of('/') + 1);
-@@ -722,10 +722,15 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+@@ -751,10 +751,15 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
      // A 32-bit program that looks into a 64-bit file has to get it where its pointers reach.
      const u64 below = img.wide ? zero_bits : 0;
      Origin o;
@@ -84,7 +84,7 @@ index 5e90fde..9968f55 100644
      }
      auto& as = AddressSpace::get();
      // How much follows the image is known once it is laid out, so that is done apart first where something does.
-@@ -747,6 +752,7 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+@@ -776,6 +781,7 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
          s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
          if (!nt_success(s)) return s;
      }
@@ -92,7 +92,7 @@ index 5e90fde..9968f55 100644
      if (apart) {
          std::memcpy(gp<void>(at), apart.get(), img.size_of_image);
          if (behind) std::memcpy(gp<u8>(at) + align_up(img.size_of_image, kPage), pieces.data(), pieces.size() * 4);
-@@ -755,8 +761,14 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+@@ -784,8 +790,14 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
          as.unmap_view(at);
          return st::INVALID_IMAGE_FORMAT;
      }
@@ -108,7 +108,7 @@ index 5e90fde..9968f55 100644
      // Page protections: headers read-only, then each section.
      u64 hb = at, hs = align_up(img.size_of_headers, kPage);
 diff --git a/kernel/src/nt/spawn.cpp b/kernel/src/nt/spawn.cpp
-index 3e1f22b..9f2bb2c 100644
+index 3df903d..c7f2a69 100644
 --- a/kernel/src/nt/spawn.cpp
 +++ b/kernel/src/nt/spawn.cpp
 @@ -121,7 +121,8 @@ std::shared_ptr<Process> remote_process(u64 handle) {

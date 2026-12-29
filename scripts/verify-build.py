@@ -30,6 +30,10 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
                 raise SystemExit(f"HAP is missing the Zink dependency notice: {notice}")
     if not any(path.endswith("modules.abc") for path in hap.namelist()):
         raise SystemExit("HAP is missing compiled ArkTS code")
+    for notice in ("LICENSE", "ADDITIONAL-TERMS.md"):
+        path = f"resources/rawfile/pocketnt-licenses/{notice}"
+        if hap.read(path) != (project / "out/pocketnt-source" / notice).read_bytes():
+            raise SystemExit(f"HAP contains an unexpected PocketNT license notice: {notice}")
     guest_components = {
         f"resources/rawfile/{name}": project / "out/guest" / name
         for name in ("pntshell.exe", "pntd3d.dll", "pntd3d64.dll", "pntd3d32.dll",
