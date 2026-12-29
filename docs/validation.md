@@ -42,7 +42,12 @@ zig c++ -target aarch64-windows-gnu -O2 -Wl,--subsystem,windows \
 zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o out/probes/X64.exe
 zig c++ -target x86_64-windows-gnu -O2 tests/x64-unaligned.cpp -o out/probes/X64Unaligned.exe
 zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o out/probes/X86.exe -luser32
+for arch in aarch64 x86_64 x86; do
+  zig c++ -target "$arch"-windows-gnu -O2 tests/user32-init.cpp -o "out/probes/User32Init-$arch.exe"
+done
 ```
+
+依次运行三个 [User32Init](../tests/user32-init.cpp) 探针。普通进程应能动态加载 USER32 和 OLE32，初始化 COM，在新线程创建并销毁隐藏窗口，收到窗口回调后输出 `USER32_INIT_OK`。受保护进程的启动还需要用系统服务单独验证，分别检查 DLL 初始化、服务状态和实际客户端调用。
 
 在 Windows 命令行运行 [X64Unaligned.exe](../tests/x64-unaligned.cpp)，检查 8 字节读写在对齐、跨 16 字节边界、跨页和重新对齐时的结果。每组运行两轮，所有行应显示 `result=ok`，退出码为 0。同一设备上比较第二轮的单次读写耗时（纳秒），第一轮可能包含翻译和异常处理开销。
 
