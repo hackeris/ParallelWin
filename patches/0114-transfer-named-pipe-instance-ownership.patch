@@ -1,0 +1,166 @@
+diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
+--- a/kernel/src/file.hpp
++++ b/kernel/src/file.hpp
+@@ -106,8 +106,9 @@
+ // Named pipes (nt/pipe.cpp). `name` is what follows \Device\NamedPipe\.
+ NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::shared_ptr<File>& out);
+ bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& s);
+-std::string pipe_encode(const File& f, int& channel);  // for a child that inherits it; what to send in place of the descriptor, or -1
+-void pipe_decode(File& f, const std::string& s);
++// Named server ends use a transfer channel in place of the file descriptor.
++bool pipe_encode(const File& f, std::string& data, int& channel);
++bool pipe_decode(File& f, const std::string& data);
+ std::u16string pipe_name(const File& f);  // from the backslash on, which is all that an anonymous one has
+ 
+ }  // namespace pn
+diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+--- a/kernel/src/ke.cpp
++++ b/kernel/src/ke.cpp
+@@ -597,7 +597,7 @@
+             h.nt_path = f->nt_path;
+             if (f->dev == Device::Pipe) {
+                 int channel;
+-                h.host_path = pipe_encode(*f, channel);
++                if (!pipe_encode(*f, h.host_path, channel)) return false;
+                 const bool ok = send_fd(channel >= 0 ? channel : f->fd);
+                 if (channel >= 0) ::close(channel);
+                 return ok;
+@@ -673,7 +673,10 @@
+             f->options = h.options;
+             if (f->dev == Device::Afd) afd_decode(*f, h.host_path), f->host_path.clear();
+             if (f->dev == Device::ConDrv) f->con = h.con, condrv_decode(*f, h.host_path), f->host_path.clear();
+-            if (f->dev == Device::Pipe) pipe_decode(*f, h.host_path), f->host_path.clear();
++            if (f->dev == Device::Pipe) {
++                if (!pipe_decode(*f, h.host_path)) return nullptr;
++                f->host_path.clear();
++            }
+             return f;
+         }
+         case 1: {
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -5,6 +5,7 @@
+ // which go away with the process that holds them. The n-th instance of a pipe has two:
+ //   pocketnt-pipe.<session>.<hash of the name>.<n>    taken as long as the instance exists
+ //   the same with "+" at the end                      listened on while a client may connect
++// Every copy of a named server handle holds the first address, including after its creator closes it.
+ // While an end listens, its descriptor is the listening socket. A process that gets it then, by inheritance or by DuplicateHandle, gets a
+ // channel to the one that it comes from: whoever takes the client sends the others its socket over that.
+ // A pipe whose type is "message" uses SOCK_SEQPACKET, which keeps messages apart.
+@@ -28,6 +29,7 @@
+ #include "../file.hpp"
+ #include "../explorer_startup.hpp"
+ #include "../log.hpp"
++#include "../spawn.hpp"
+ #include "../syscall.hpp"
+ #include "../thread.hpp"
+ #include "../win32k/session.hpp"
+@@ -604,52 +606,80 @@
+     return std::u16string(all.substr(root.size() - 1));
+ }
+ 
+-std::string pipe_encode(const File& f, int& channel) {
++struct PipeLimits {
++    u32 max_instances, in_quota, out_quota;
++};
++
++bool pipe_encode(const File& f, std::string& data, int& channel) {
+     channel = -1;
+-    if (!f.sock) return "";
++    data.clear();
++    if (!f.sock) return true;
+     char head[3] = {'p', static_cast<char>('0' + f.messages), static_cast<char>('0' + f.read_messages)};
+-    // A server's end: which instance it is, and whether a client is there.
+     std::string server = "-";
+     if (f.pipe) {
+-        std::lock_guard lk(f.pipe->mu);
+-        server = std::string(1, static_cast<char>('0' + static_cast<int>(f.pipe->state))) + f.pipe->address;
+-        int sv[2];
+-        if (f.pipe->state == PipeState::Listening && ::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0) {
+-            send_fd(sv[0], f.fd);
+-            f.pipe->peers.push_back(sv[0]);
++        auto& pipe = *f.pipe;
++        std::lock_guard lk(pipe.mu);
++        server = std::string(1, static_cast<char>('0' + static_cast<int>(pipe.state))) + pipe.address;
++        if (!pipe.address.empty()) {
++            // Keep the instance reserved across the handoff. A listening socket alone would
++            // let a second server claim this slot as soon as the creator closes its handle.
++            int sv[2];
++            if (::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0) return false;
++            const PipeLimits limits{pipe.max_instances, pipe.in_quota, pipe.out_quota};
++            if (!send_fds(sv[0], &limits, sizeof limits, {f.fd, pipe.marker})) {
++                ::close(sv[0]);
++                ::close(sv[1]);
++                return false;
++            }
++            if (pipe.state == PipeState::Listening)
++                pipe.peers.push_back(sv[0]);
++            else
++                ::close(sv[0]);
+             channel = sv[1];
+         }
+     }
+-    return std::string(head, 3) + server + '\n' + narrow(f.nt_path) + '\n' + f.rest;
+-}
+-
+-void pipe_decode(File& f, const std::string& s) {
+-    if (s.size() < 3 || s[0] != 'p') return;  // a descriptor of the host's
++    data = std::string(head, 3) + server + '\n' + narrow(f.nt_path) + '\n' + f.rest;
++    return true;
++}
++
++bool pipe_decode(File& f, const std::string& s) {
++    if (s.size() < 3 || s[0] != 'p') return true;  // a descriptor of the host's
+     size_t end = s.find('\n', 3);
+     const bool server = end != std::string::npos && s[3] != '-';
+     if (server) {
+         f.pipe = std::make_shared<PipeInstance>();
+-        f.pipe->state = static_cast<PipeState>(s[3] - '0');
+-        f.pipe->address = s.substr(4, end - 4);
+-        f.pipe->messages = s[1] == '1';
+-        // Whoever made it keeps the name taken for as long as they have it. After that, "+" does while it listens.
+-        if (f.pipe->state == PipeState::Listening) {
+-            if (int l = receive_fd(f.fd); l >= 0) {
+-                f.pipe->peers.push_back(fcntl(f.fd, F_DUPFD_CLOEXEC, 3));
+-                ::dup3(l, f.fd, O_CLOEXEC);
+-                ::close(l);
+-            }
++        auto& pipe = *f.pipe;
++        pipe.state = static_cast<PipeState>(s[3] - '0');
++        pipe.address = s.substr(4, end - 4);
++        pipe.messages = s[1] == '1';
++        if (!pipe.address.empty()) {
++            std::vector<int> fds;
++            PipeLimits limits{};
++            if (recv_fds(f.fd, &limits, sizeof limits, fds) != sizeof limits || fds.size() != 2) {
++                for (int fd : fds) ::close(fd);
++                return false;
++            }
++            if (pipe.state == PipeState::Listening)
++                pipe.peers.push_back(f.fd);
++            else
++                ::close(f.fd);
++            f.fd = fds[0];
++            pipe.marker = fds[1];
++            pipe.max_instances = limits.max_instances;
++            pipe.in_quota = limits.in_quota;
++            pipe.out_quota = limits.out_quota;
+         }
+     }
+     attach_endpoint(f, f.fd);
+     f.messages = s[1] == '1';
+     f.read_messages = s[2] == '1';
+-    if (end == std::string::npos) return;
++    if (end == std::string::npos) return true;
+     const size_t name = end + 1;
+     end = s.find('\n', name);
+-    if (end == std::string::npos) return;
+-    f.nt_path = widen(s.substr(name, end - name));  // some ask for the name of a pipe that they were given
++    if (end == std::string::npos) return true;
++    f.nt_path = widen(s.substr(name, end - name));
+     f.rest = s.substr(end + 1);
++    return true;
+ }
+ 
+ bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& s) {
