@@ -51,7 +51,7 @@ zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o out/probes/X86.exe -l
 ### 文件保存、替换和刷盘
 
 ```bash
-for probe in file-save file-replacement file-append file-flush file-reparse; do
+for probe in file-save file-replacement file-append file-flush file-reparse file-hardlink; do
   zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode \
     "tests/$probe.cpp" -o "out/probes/$probe.exe"
 done
@@ -59,6 +59,7 @@ done
 
 - [file-save](../tests/file-save.cpp) 接收一个尚不存在的目录路径。检查 `FILE_SAVE_OK`，核对 `Report.bak` 和 `report.txt` 分别保存替换前后的内容。
 - [file-reparse](../tests/file-reparse.cpp) 接收 C 盘上一个尚不存在的目录路径。检查文件和目录符号链接、目录联接、目标替换、循环链接、并发创建和跨盘限制。通过时输出 `FILE_REPARSE_OK` 并移除测试目录。
+- [file-hardlink](../tests/file-hardlink.cpp) 接收 C 盘上一个尚不存在的目录路径。检查两个名称指向同一文件、读写互通、改名和删除后的链接数，以及删除暂存名称后从安装目录启动程序。通过时输出 `FILE_HARDLINK_OK`。
 - [file-replacement](../tests/file-replacement.cpp) 接收 E 盘下一个尚不存在的目录路径。按日志提示在鸿蒙侧创建 `close.txt`、`rename.txt`，内容均为 `new host document` 加一个 LF 换行，再创建 `host.ready`。检查关闭旧文件句柄或按旧句柄改名时，鸿蒙新写入的文件得到保留。
 - [file-append](../tests/file-append.cpp) 接收一个尚不存在的文件路径，检查 `FILE_APPEND_OK`，确认四个进程并发追加的数据完整。
 - [file-flush](../tests/file-flush.cpp) 接收一个尚不存在的文件路径，验证 Win32 与 NT 刷新接口及参数检查，检查 `FILE_FLUSH_OK`。路径使用 `.db` 后缀时，可验证 SQLite WAL 提交、检查点与重开读回。

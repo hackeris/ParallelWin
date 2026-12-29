@@ -12,7 +12,8 @@ file(GLOB kernel_sources CONFIGURE_DEPENDS
     "${POCKETNT_SOURCE}/kernel/src/*.S"
     "${POCKETNT_SOURCE}/kernel/src/nt/*.cpp"
     "${POCKETNT_SOURCE}/kernel/src/win32k/*.cpp")
-add_library(nt_kernel OBJECT ${kernel_sources})
+add_library(nt_kernel OBJECT ${kernel_sources} filesystem/hard_links.cpp)
+target_include_directories(nt_kernel PRIVATE filesystem)
 target_compile_options(nt_kernel PRIVATE
     -ffixed-x18 -fno-sanitize=shadow-call-stack -fno-rtti
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
