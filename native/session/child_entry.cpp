@@ -142,10 +142,11 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
         setenv("POCKETNT_BREAKPOINT_SYSCALL_TRAP", "1", 1);
     if (trace_enabled(home, "trace.shared-images"))
         setenv("POCKETNT_SHARED_IMAGES", "1", 1);
-    if (trace_enabled(home, "trace.image-templates"))
+    if (trace_enabled(home, "trace.image-templates", true)) {
         setenv("POCKETNT_INHERITED_IMAGES", "1", 1);
-    if (trace_enabled(home, "trace.image-template-sync"))
-        setenv("POCKETNT_SYNC_IMAGE_TEMPLATES", "1", 1);
+        if (trace_enabled(home, "trace.image-template-sync", true))
+            setenv("POCKETNT_SYNC_IMAGE_TEMPLATES", "1", 1);
+    }
     if (trace_enabled(home, "trace.startup")) {
         setenv("POCKETNT_EXPLORER_STARTUP", "1", 1);
         setenv("POCKETNT_LOGTIME", "1", 1);

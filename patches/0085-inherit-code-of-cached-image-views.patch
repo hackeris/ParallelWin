@@ -1,0 +1,169 @@
+diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
+index 5be8871..6ecdea4 100644
+--- a/kernel/src/image_template.cpp
++++ b/kernel/src/image_template.cpp
+@@ -160,18 +160,22 @@ void load_image_template_chunk() {
+ 
+ void discard_pending_image_templates() { pending.clear(); }
+ 
+-NTSTATUS use_image_template(int fd, u64 at, u32 bytes, std::span<const ImageCopyRange> ranges, bool& moved) {
++NTSTATUS use_image_template(int fd, u64 at, u32 bytes, std::span<const ImageCopyRange> ranges,
++                            bool& moved, bool cached_code) {
+     moved = false;
+-    std::lock_guard lock(use_mu);
+-    if (ready.empty()) return st::SUCCESS;
+-    FileStamp stamp;
+-    if (!file_stamp(fd, stamp)) return st::SUCCESS;
+-    const auto entry = std::find_if(ready.begin(), ready.end(),
+-                                    [&](const auto& image) { return image->matches(stamp, bytes, ranges); });
+-    if (entry == ready.end()) return st::SUCCESS;
+-    NTSTATUS status = AddressSpace::get().replace_image_layout(at, bytes, (*entry)->image(), moved);
+-    ready.erase(entry);
+-    return status;
++    std::unique_ptr<ImageTemplate> image;
++    {
++        std::lock_guard lock(use_mu);
++        if (ready.empty()) return st::SUCCESS;
++        FileStamp stamp;
++        if (!file_stamp(fd, stamp)) return st::SUCCESS;
++        const auto entry = std::find_if(ready.begin(), ready.end(),
++                                        [&](const auto& candidate) { return candidate->matches(stamp, bytes, ranges); });
++        if (entry == ready.end()) return st::SUCCESS;
++        image = std::move(*entry);
++        ready.erase(entry);
++    }
++    return AddressSpace::get().replace_image_layout(at, bytes, image->image(), moved, cached_code);
+ }
+ 
+ }  // namespace pn
+diff --git a/kernel/src/image_template.hpp b/kernel/src/image_template.hpp
+index 10ee046..3937798 100644
+--- a/kernel/src/image_template.hpp
++++ b/kernel/src/image_template.hpp
+@@ -28,7 +28,8 @@ bool image_templates_pending();
+ void load_image_template_chunk();
+ void discard_pending_image_templates();
+ 
+-NTSTATUS use_image_template(int fd, u64 at, u32 bytes, std::span<const ImageCopyRange> ranges, bool& moved);
++NTSTATUS use_image_template(int fd, u64 at, u32 bytes, std::span<const ImageCopyRange> ranges,
++                            bool& moved, bool cached_code = false);
+ 
+ }  // namespace pn
+ 
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+index a08942b..875c569 100644
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -13,8 +13,10 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <optional>
+ 
+ #include "image.hpp"
++#include "image_template.hpp"
+ #include "log.hpp"
+ #include "oldcpu.hpp"
+ #include "oldlinux.hpp"
+@@ -566,11 +568,16 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
+ }
+ 
+ #ifdef __OHOS__
+-NTSTATUS AddressSpace::replace_image_layout(u64 at, u64 len, void* source, bool& moved) {
++NTSTATUS AddressSpace::replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code) {
+     std::lock_guard lk(mu_);
+-    const auto view = allocs_.find(at);
+-    if (view == allocs_.end() || view->second.type != MEM_IMAGE || view->second.behind ||
+-        view->second.size != len) return st::CONFLICTING_ADDRESSES;
++    auto view = allocs_.upper_bound(at);
++    if (view == allocs_.begin()) return st::CONFLICTING_ADDRESSES;
++    --view;
++    const auto& alloc = view->second;
++    const u64 offset = at - view->first;
++    if (alloc.type != MEM_IMAGE || alloc.file_backed != cached_code || offset > alloc.size ||
++        len > alloc.size - offset || (!cached_code && (offset || alloc.behind || alloc.size != len)))
++        return st::CONFLICTING_ADDRESSES;
+ 
+     if (mprotect(source, len, PROT_READ | PROT_WRITE) != 0) return st::SUCCESS;
+     void* target = reinterpret_cast<void*>(at);
+@@ -589,33 +596,52 @@ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared
+     NTSTATUS status = map_view(at, size, MEM_IMAGE, PAGE_READONLY, fd, 0, false, std::move(section), 0, 0, behind);
+     if (!nt_success(status)) return status;
+ 
+-    const u64 layout_size = align_up(size, kPage) + behind;
+-    void* source = mmap(nullptr, layout_size, PROT_READ, MAP_PRIVATE, fd, 0);
+-    // The layout remains read-only. The pages that run have their own anonymous backing.
++    const u64 image_size = align_up(size, kPage);
++    const u64 layout_size = image_size + behind;
++    std::optional<void*> source;
++    const bool templates = image_templates_enabled();
++    const bool trace = startup_trace_enabled();
++    // Data stays backed by the relative layout file. Its relocated code can use
++    // a copy-on-write anonymous range inherited from the session's fork server.
+     for (const auto& part : code) {
+         const u64 bytes = part.end - part.offset;
+         char length[24]{};
+-        const bool trace = startup_trace_enabled();
+         if (trace) std::snprintf(length, sizeof length, "%llu", static_cast<unsigned long long>(bytes));
+-        StartupSpan load("image-private-code", trace, length);
+         auto* start = gp<char>(at + part.offset);
+-        if (mmap(start, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+-            status = st::NO_MEMORY;
+-            break;
++        const bool eligible = templates && part.end <= image_size && part.offset <= UINT32_MAX &&
++                              bytes >= kImageTemplateMinBytes && bytes <= kImageTemplateMaxBytes;
++        const ImageCopyRange range{0, static_cast<u32>(part.offset), static_cast<u32>(bytes), 1};
++        bool moved = false;
++        if (eligible) {
++            StartupSpan lookup("image-shared-code-lookup", trace);
++            status = use_image_template(fd, at + part.offset, range.length, {&range, 1}, moved, true);
++            if (!nt_success(status)) break;
+         }
+-        if (source != MAP_FAILED) {
+-            std::memcpy(start, static_cast<const char*>(source) + part.offset, bytes);
+-        } else if (!read_image_bytes(fd, start, bytes, part.offset)) {
+-            status = st::INVALID_IMAGE_FORMAT;
+-            break;
++        if (moved) {
++            StartupSpan use("image-shared-code-inherited", trace, length);
++            if (!image_template_code_synchronized()) __builtin___clear_cache(start, start + bytes);
++        } else {
++            StartupSpan load("image-private-code", trace, length);
++            if (mmap(start, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
++                status = st::NO_MEMORY;
++                break;
++            }
++            if (!source) source = mmap(nullptr, layout_size, PROT_READ, MAP_PRIVATE, fd, 0);
++            if (*source != MAP_FAILED) {
++                std::memcpy(start, static_cast<const char*>(*source) + part.offset, bytes);
++            } else if (!read_image_bytes(fd, start, bytes, part.offset)) {
++                status = st::INVALID_IMAGE_FORMAT;
++                break;
++            }
++            __builtin___clear_cache(start, start + bytes);
++            if (eligible) offer_image_template(fd, range.length, {&range, 1});
+         }
+-        __builtin___clear_cache(start, start + bytes);
+         if (mprotect(start, bytes, PROT_READ) != 0) {
+             status = st::INVALID_PAGE_PROTECTION;
+             break;
+         }
+     }
+-    if (source != MAP_FAILED) munmap(source, layout_size);
++    if (source && *source != MAP_FAILED) munmap(*source, layout_size);
+     if (nt_success(status)) base = at;
+     else unmap_view(at);
+     return status;
+diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
+index 99111ab..3efd668 100644
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -65,7 +65,7 @@ public:
+     NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
+                       std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
+ #ifdef __OHOS__
+-    NTSTATUS replace_image_layout(u64 at, u64 len, void* source, bool& moved);
++    NTSTATUS replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code);
+     struct ImagePart { u64 offset, end; };
+     // A cached layout can supply file-backed data. Its code is copied into
+     // private pages before publishing the view to the guest.

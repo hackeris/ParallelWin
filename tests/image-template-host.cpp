@@ -24,6 +24,8 @@ bool read_image_bytes(int fd, void* dest, size_t len, u64 offset)
 {
     return pread(fd, dest, len, offset) == static_cast<ssize_t>(len);
 }
+int code_template_offers = 0;
+void offer_image_template(int, u32, std::span<const ImageCopyRange>) { ++code_template_offers; }
 } // namespace pn
 
 int main()
@@ -109,8 +111,51 @@ int main()
     if (!nt_success(memory.unmap_view(address))) return 17;
     close(backing);
 
+    constexpr u32 cached_code_offset = 64 * 1024;
+    constexpr u32 cached_code_size = 512 * 1024;
+    const int layout = memfd_create("image-template-cached-layout", MFD_CLOEXEC);
+    if (layout < 0 || ftruncate(layout, image_size) != 0 || pwrite(layout, &original, 1, 0) != 1 ||
+        pwrite(layout, instructions.data(), sizeof instructions, cached_code_offset) != sizeof instructions) return 18;
+    const std::array code_plan{ImageCopyRange{0, cached_code_offset, cached_code_size, 1}};
+    const std::array code_parts{AddressSpace::ImagePart{cached_code_offset, cached_code_offset + cached_code_size}};
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (!queue_image_template(dup(layout), cached_code_size, code_plan)) return 19;
+    while (image_templates_pending()) load_image_template_chunk();
+
+    const auto cached_worker = [&](bool expect_hit, unsigned char expected) {
+        const pid_t pid = fork();
+        if (pid < 0) return false;
+        if (pid == 0) {
+            u64 mapped = 0;
+            if (!nt_success(memory.map_cached_image(mapped, image_size, layout, {}, 0, code_parts))) _exit(20);
+            const auto* data = reinterpret_cast<const unsigned char*>(mapped);
+            if (data[0] != expected || code_template_offers != (expect_hit ? 0 : 1)) _exit(21);
+            u64 code = mapped + cached_code_offset, code_bytes = cached_code_size;
+            u32 old;
+            if (!nt_success(memory.protect(code, code_bytes, PAGE_EXECUTE_READ, old))) _exit(22);
+#if defined(__aarch64__)
+            if (reinterpret_cast<unsigned(*)()>(code)() != 69) _exit(23);
+#endif
+            u64 header = mapped, header_bytes = kPage;
+            if (!nt_success(memory.protect(header, header_bytes, PAGE_WRITECOPY, old))) _exit(24);
+            *reinterpret_cast<unsigned char*>(header) = 0;
+            unsigned char stored = 0;
+            if (pread(layout, &stored, 1, 0) != 1 || stored != expected) _exit(25);
+            _exit(nt_success(memory.unmap_view(mapped)) ? 0 : 26);
+        }
+        int status;
+        if (waitpid(pid, &status, 0) != pid) return false;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
+        std::fprintf(stderr, "Cached image worker failed with wait status %#x\n", status);
+        return false;
+    };
+    if (!cached_worker(true, original) || !cached_worker(true, original)) return 27;
+    if (pwrite(layout, &modified, 1, 0) != 1 || !cached_worker(false, modified)) return 28;
+    close(layout);
+
     std::puts("Template reuse, private writes, layout mismatch, and source changes passed");
     if (image_template_code_synchronized()) std::puts("Synchronized executable template code passed");
     std::puts("Truncated file-backed images remained protected against guest read faults");
+    std::puts("Cached layouts reused executable ranges while preserving private data and source invalidation");
     return 0;
 }

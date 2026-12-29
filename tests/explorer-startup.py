@@ -472,7 +472,8 @@ def print_report(log, capture, first_frame):
                 stage_cpu[phase.name] += phase.cpu / 1e6
                 if phase.name in {"image-inherited-view", "image-inherited-synced-code"}:
                     inherited[phase.name] += 1
-                if (phase.name in {"image-executable-copy", "image-private-code", "image-prefault", "image-source-read"}
+                if (phase.name in {"image-executable-copy", "image-private-code", "image-prefault",
+                                  "image-source-read", "image-shared-code-inherited"}
                         and phase.detail.isdecimal()):
                     mib[phase.name] += int(phase.detail) / 2**20
         if stages:
