@@ -1,0 +1,53 @@
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+index 3ebe785..8d18be1 100644
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -467,7 +467,11 @@ static std::vector<ImageCopyRange> image_template_plan(const Section& sec, u32 b
+ // (oldcpu.hpp), from its last page on.
+ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
+     const ImageInfo& img = sec.img;
+-    if (!read_image_bytes(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
++    const bool measure = startup_services_enabled();
++    {
++        StartupSpan headers("image-header-read", measure);
++        if (!read_image_bytes(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
++    }
+     for (auto& sc : img.sections) {
+         const u32 raw = raw_image_size(img, sc);
+         if (!raw || !sc.raw_off) continue;
+@@ -479,10 +483,18 @@ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
+         constexpr u32 kLargeSection = 64 * 1024;
+         if (raw >= kLargeSection) {
+             const auto address = reinterpret_cast<uintptr_t>(start);
+-            for (auto page = align_up(address, kPage); page < address + raw; page += kPage)
++            const auto first_page = align_up(address, kPage);
++            char bytes[24]{};
++            if (measure) std::snprintf(bytes, sizeof bytes, "%llu",
++                                       static_cast<unsigned long long>(align_up(address + raw, kPage) - first_page));
++            StartupSpan prefault("image-prefault", measure, bytes);
++            for (auto page = first_page; page < address + raw; page += kPage)
+                 *reinterpret_cast<volatile u8*>(page) = 0;
+         }
+ #endif
++        char bytes[24]{};
++        if (measure) std::snprintf(bytes, sizeof bytes, "%u", raw);
++        StartupSpan read("image-source-read", measure, bytes);
+         if (!read_image_bytes(sec.fd, start, raw, sc.raw_off)) return false;
+     }
+     make_changes(image, img.size_of_image, img.changes);
+@@ -829,6 +841,7 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+     }
+     const u64 behind = align_up(pieces.size() * 4, kPage);
+     u64 at = base ? base : img.image_base;
++    StartupSpan reserve("image-reserve", startup_services_enabled(), file);
+     NTSTATUS s = !base && below && at + img.size_of_image > below
+                      ? st::CONFLICTING_ADDRESSES
+                      : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, 0, 0, behind);
+@@ -839,6 +852,7 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+         s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
+         if (!nt_success(s)) return s;
+     }
++    reserve.finish();
+     StartupSpan layout("image-layout", count, file);
+     bool inherited = false;
+ #ifdef __OHOS__

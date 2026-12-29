@@ -58,6 +58,28 @@ extract_sections("0075-profile-explorer-rpc-and-cpu-usage.patch", "android-usage
                  {"explorer_startup.hpp", "nt/alpc.cpp", "win32k/window.cpp"})
 extract_sections("0080-profile-workstation-service-startup.patch", "android-workstation.patch",
                  {"explorer_startup.hpp", "nt/pipe.cpp", "win32k/host.cpp"})
+path = stage / "kernel/src/image.cpp"
+source = path.read_text()
+for old, new in (
+    ("    if (!full_pread(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;",
+     """    const bool measure = startup_services_enabled();
+    {
+        StartupSpan headers("image-header-read", measure);
+        if (!full_pread(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
+    }"""),
+    ("        if (raw && sc.raw_off && !full_pread(sec.fd, image + sc.va, raw, sc.raw_off)) return false;",
+     """        if (raw && sc.raw_off) {
+            char bytes[24]{};
+            if (measure) std::snprintf(bytes, sizeof bytes, "%u", raw);
+            StartupSpan read("image-source-read", measure, bytes);
+            if (!full_pread(sec.fd, image + sc.va, raw, sc.raw_off)) return false;
+        }"""),
+):
+    if source.count(old) != 1:
+        raise SystemExit("Update the Android image IO probe for the new PocketNT loader")
+    source = source.replace(old, new)
+path.write_text(source)
+
 path = stage / "kernel/src/nt/pipe.cpp"
 source = path.read_text()
 include = '#include "../file.hpp"'
