@@ -1,0 +1,27 @@
+diff --git a/setup/main.cpp b/setup/main.cpp
+--- a/setup/main.cpp
++++ b/setup/main.cpp
+@@ -55,6 +55,9 @@
+     // Installers ask the Windows Update Agent whether Windows waits for a restart. It ends the program if these are missing.
+     "Windows/UUS/uusp.json", "Windows/UUS/arm64/UusBrain.dll", "Windows/UUS/arm64/wuapicore.dll", "Windows/UUS/arm64/wupscore.dll",
+     "Windows/UUS/arm64/wutrust.dll", "Windows/UUS/arm64/en-US/wuapicore.dll.mui", "Windows/UUS/arm64/{lang}/wuapicore.dll.mui",
++    // The service in System32 forwards to the matching UUS package, including during svchost startup.
++    "Windows/UUS/arm64/WaaSMedicSvcImpl.dll", "Windows/UUS/arm64/WaaSMedicCapsule.dll", "Windows/UUS/arm64/WaaSMedicAgent.exe",
++    "Windows/UUS/arm64/en-US/WaaSMedicSvcImpl.dll.mui", "Windows/UUS/arm64/{lang}/WaaSMedicSvcImpl.dll.mui",
+     "ProgramData/Microsoft/Windows/Start Menu"};
+ const char* const kEmpty[] = {
+     "Users/user/AppData/Local/Temp", "Users/user/AppData/Roaming", "Users/user/Desktop", "Users/user/Documents",
+diff --git a/scripts/make_rootfs.py b/scripts/make_rootfs.py
+--- a/scripts/make_rootfs.py
++++ b/scripts/make_rootfs.py
+@@ -62,7 +62,9 @@
+ assembly/GAC_MSIL assembly/GAC_Arm64 assembly/GAC_64 System32/WindowsPowerShell System32/wbem Media System32/spool/drivers/color
+ Microsoft.NET/Framework64 Microsoft.NET/assembly/GAC_64 System32/CatRoot System32/catroot2
+ UUS/uusp.json UUS/arm64/UusBrain.dll UUS/arm64/wuapicore.dll UUS/arm64/wupscore.dll UUS/arm64/wutrust.dll
+-UUS/arm64/en-US/wuapicore.dll.mui UUS/arm64/{lang}/wuapicore.dll.mui""".split()
++UUS/arm64/en-US/wuapicore.dll.mui UUS/arm64/{lang}/wuapicore.dll.mui
++UUS/arm64/WaaSMedicSvcImpl.dll UUS/arm64/WaaSMedicCapsule.dll UUS/arm64/WaaSMedicAgent.exe
++UUS/arm64/en-US/WaaSMedicSvcImpl.dll.mui UUS/arm64/{lang}/WaaSMedicSvcImpl.dll.mui""".split()
+ 
+ EDGE = "Program Files (x86)/Microsoft/Edge"
+ MENU = "ProgramData/Microsoft/Windows/Start Menu"
