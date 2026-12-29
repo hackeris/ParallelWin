@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace {
 template<class T> T entry(const char* name)
@@ -28,7 +29,7 @@ constexpr Color background{.125f, .25f, .375f, .625f};
 constexpr Color outputs[2] = {{.25f, .5f, .125f, .25f}, {.375f, .125f, .5f, .375f}};
 constexpr Color weights[2] = {{.5f, .25f, .75f, .5f}, {.25f, .75f, .5f, .25f}};
 
-GLuint make_program()
+GLuint make_program(bool use_primitive_id = false)
 {
     const auto create_shader = entry<PFNGLCREATESHADERPROC>("glCreateShader");
     const auto shader_source = entry<PFNGLSHADERSOURCEPROC>("glShaderSource");
@@ -52,16 +53,17 @@ GLuint make_program()
     const char* vertex = R"(#version 330 core
 flat out int primitive;
 void main() {
-    primitive = gl_VertexID / 3;
+    primitive = gl_VertexID / 3 + gl_InstanceID;
     int c = gl_VertexID % 3;
     gl_Position = vec4(c == 1 ? 3 : -1, c == 2 ? 3 : -1, 0, 1);
 })";
-    const char* fragment = R"(#version 330 core
-flat in int primitive;
+    std::string source = "#version 330 core\n";
+    source += use_primitive_id ? "#define PRIMITIVE gl_PrimitiveID\n" : "#define PRIMITIVE primitive\n";
+    source += R"(flat in int primitive;
 out vec4 color;
 out vec4 weight;
 void main() {
-    if (primitive == 0) {
+    if (PRIMITIVE == 0) {
         color.rgb = vec3(.25, .5, .125);
         weight = vec4(.5, .25, .75, .5);
         color.a = .25;
@@ -71,6 +73,7 @@ void main() {
     color = vec4(.375, .125, .5, .375);
     weight.rgb = vec3(.25, .75, .5);
 })";
+    const char* fragment = source.c_str();
     const GLuint program = create_program();
     for (const GLenum stage : {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}) {
         const GLuint shader = create_shader(stage);
@@ -283,6 +286,47 @@ int main(int argc, char** argv)
     blend(GL_ONE, GL_SRC1_COLOR, GL_ONE, GL_ONE_MINUS_SRC1_ALPHA);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     if (!check_pixel("same draw", reference())) return fail("dual source with overlap");
+    const auto arrays = entry<PFNGLDRAWARRAYSINSTANCEDPROC>("glDrawArraysInstanced");
+    const auto elements = entry<PFNGLDRAWELEMENTSINSTANCEDPROC>("glDrawElementsInstanced");
+    const auto gen_buffers = entry<PFNGLGENBUFFERSPROC>("glGenBuffers");
+    const auto bind_buffer = entry<PFNGLBINDBUFFERPROC>("glBindBuffer");
+    const auto buffer_data = entry<PFNGLBUFFERDATAPROC>("glBufferData");
+    if (!arrays || !elements || !gen_buffers || !bind_buffer || !buffer_data) return fail("resolve instanced drawing");
+    glClear(GL_COLOR_BUFFER_BIT);
+    arrays(GL_TRIANGLES, 0, 3, 2);
+    if (!check_pixel("two instances", reference())) return fail("preserve instance ID");
+    GLuint ibo = 0;
+    gen_buffers(1, &ibo);
+    bind_buffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    // A sentinel before the first index catches draws that silently lose the byte offset.
+    const GLushort indices[]{7, 0, 1, 2, 3, 4, 5};
+    buffer_data(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    const auto start = reinterpret_cast<const void*>(sizeof(GLushort));
+    glClear(GL_COLOR_BUFFER_BIT);
+    elements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, start, 2);
+    if (!check_pixel("indexed instances", reference())) return fail("indexed instance overlap");
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, start);
+    if (!check_pixel("indexed draw", reference())) return fail("indexed primitive overlap");
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (!check_pixel("triangle strip", reference())) return fail("strip order");
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_SHORT, start);
+    if (!check_pixel("indexed triangle strip", reference())) return fail("indexed strip order");
+    const GLushort fan[]{0, 1, 2, 4};
+    buffer_data(GL_ELEMENT_ARRAY_BUFFER, sizeof(fan), fan, GL_STATIC_DRAW);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLE_FAN, 4, GL_UNSIGNED_SHORT, nullptr);
+    if (!check_pixel("indexed triangle fan", reference())) return fail("indexed fan order");
+    bind_buffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    const GLuint primitive_program = make_program(true);
+    if (!primitive_program) return fail("compile primitive ID shader");
+    use(primitive_program);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    if (!check_pixel("fragment primitive ID", reference())) return fail("preserve primitive ID");
+    use(program);
     blend(GL_CONSTANT_COLOR, GL_SRC1_COLOR, GL_SRC1_ALPHA, GL_CONSTANT_ALPHA);
     for (const Color constant : {Color{.25f, .5f, .75f, 1.f}, Color{.75f, .5f, .25f, .5f}}) {
         glClear(GL_COLOR_BUFFER_BIT);

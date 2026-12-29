@@ -149,7 +149,258 @@
 +		driShareLists;
 --- a/src/gallium/drivers/zink/zink_compiler.c
 +++ b/src/gallium/drivers/zink/zink_compiler.c
-@@ -5462,5 +5462,6 @@
+@@ -36,6 +36,7 @@
+ #include "nir_xfb_info.h"
+ #include "nir/nir_draw_helpers.h"
+ #include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_lower_blend.h"
+ #include "compiler/nir/nir_serialize.h"
+ #include "compiler/nir/nir_builtin_builder.h"
+ 
+@@ -107,6 +108,8 @@
+    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN, line_stipple_pattern);
+    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_VIEWPORT_SCALE, viewport_scale);
+    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_LINE_WIDTH, line_width);
++   PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_BLEND_CONSTANTS, blend_constants);
++   PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_ORDERED_IDS, ordered_ids);
+ 
+    pushconst = nir_variable_create(nir, nir_var_mem_push_const,
+                                    glsl_struct_type(fields, ZINK_GFX_PUSHCONST_MAX, "struct", false),
+@@ -153,6 +156,30 @@
+                                      nir_metadata_dominance, NULL);
+ }
+ 
++
++/* Vulkan indexes the actual instance attributes using firstInstance. For a
++ * split draw the GLSL base remains the original first instance. The fragment
++ * shader likewise sees the primitive number from the unsplit list. */
++static bool
++lower_ordered_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   bool vertex = b->shader->info.stage == MESA_SHADER_VERTEX;
++   if (vertex) {
++      if (intr->intrinsic != nir_intrinsic_load_base_instance)
++         return false;
++   } else if (intr->intrinsic != nir_intrinsic_load_primitive_id) {
++      if (intr->intrinsic != nir_intrinsic_load_deref)
++         return false;
++      nir_variable *var = nir_intrinsic_get_var(intr, 0);
++      if (!var || var->data.mode != nir_var_shader_in || var->data.location != VARYING_SLOT_PRIMITIVE_ID)
++         return false;
++   }
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *ids = nir_load_push_constant_zink(b, 2, 32, nir_imm_int(b, ZINK_GFX_PUSHCONST_ORDERED_IDS));
++   nir_def_rewrite_uses(&intr->def, nir_channel(b, ids, vertex ? 0 : 1));
++   return true;
++}
+ 
+ static bool
+ lower_drawid_instr(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+@@ -1603,10 +1630,16 @@
+  * - load it as an image
+  * - overwrite the previous load
+  */
++struct fbfetch_lowering {
++   nir_variable *image;
++   bool ms;
++};
++
+ static bool
+ lower_fbfetch_instr(nir_builder *b, nir_instr *instr, void *data)
+ {
+-   bool ms = data != NULL;
++   struct fbfetch_lowering *lowering = data;
++   bool ms = lowering->ms;
+    if (instr->type != nir_instr_type_intrinsic)
+       return false;
+    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+@@ -1616,20 +1649,19 @@
+    if (!var->data.fb_fetch_output)
+       return false;
+    b->cursor = nir_after_instr(instr);
+-   nir_variable *fbfetch = nir_variable_clone(var, b->shader);
+-   /* If Dim is SubpassData, ... Image Format must be Unknown
+-    * - SPIRV OpTypeImage specification
+-    */
+-   fbfetch->data.image.format = 0;
+-   fbfetch->data.index = 0; /* fix this if more than 1 fbfetch target is supported */
+-   fbfetch->data.mode = nir_var_uniform;
+-   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
+-   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
+-   fbfetch->data.sample = ms;
+-   enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
+-   fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
+-   nir_shader_add_variable(b->shader, fbfetch);
+-   nir_def *deref = &nir_build_deref_var(b, fbfetch)->def;
++   if (!lowering->image) {
++      nir_variable *fbfetch = nir_variable_clone(var, b->shader);
++      fbfetch->data.image.format = 0; /* The attachment determines the format. */
++      fbfetch->data.index = 0;
++      fbfetch->data.mode = nir_var_uniform;
++      fbfetch->data.binding = ZINK_FBFETCH_BINDING;
++      fbfetch->data.sample = ms;
++      enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
++      fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
++      nir_shader_add_variable(b->shader, fbfetch);
++      lowering->image = fbfetch;
++   }
++   nir_def *deref = &nir_build_deref_var(b, lowering->image)->def;
+    nir_def *sample = ms ? nir_load_sample_id(b) : nir_undef(b, 1, 32);
+    nir_def *load = nir_image_deref_load(b, 4, 32, deref, nir_imm_vec4(b, 0, 0, 0, 1), sample, nir_imm_int(b, 0));
+    nir_def_rewrite_uses(&intr->def, load);
+@@ -1648,7 +1680,8 @@
+    assert(*fbfetch);
+    if (!*fbfetch)
+       return false;
+-   return nir_shader_instructions_pass(shader, lower_fbfetch_instr, nir_metadata_dominance, (void*)ms);
++   struct fbfetch_lowering lowering = { .ms = ms };
++   return nir_shader_instructions_pass(shader, lower_fbfetch_instr, nir_metadata_dominance, &lowering);
+ }
+ 
+ /*
+@@ -3882,6 +3915,19 @@
+ compile_module(struct zink_screen *screen, struct zink_shader *zs, nir_shader *nir, bool can_shobj, struct zink_program *pg)
+ {
+    struct zink_shader_info *sinfo = &zs->sinfo;
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && !screen->info.feats.features.dualSrcBlend) {
++      bool dropped = false;
++      nir_foreach_shader_out_variable(var, nir) {
++         if (var->data.index == 1) {
++            var->data.mode = nir_var_shader_temp;
++            dropped = true;
++         }
++      }
++      if (dropped) {
++         nir_fixup_deref_modes(nir);
++         NIR_PASS_V(nir, nir_remove_dead_variables, nir_var_shader_temp, NULL);
++      }
++   }
+    prune_io(nir);
+ 
+    NIR_PASS_V(nir, nir_convert_from_ssa, true, false);
+@@ -3928,6 +3974,95 @@
+    return true;
+ }
+ 
++static void
++lower_dual_blend_output(nir_shader *nir, const struct zink_dual_blend_key *key)
++{
++   nir_variable *outputs[2][4] = {0};
++   unsigned components[2][4] = {0};
++   bool writes_primary = false;
++   nir_foreach_shader_out_variable(var, nir) {
++      if (var->data.location != FRAG_RESULT_DATA0 && var->data.location != FRAG_RESULT_COLOR)
++         continue;
++      unsigned index = var->data.index;
++      unsigned first = var->data.location_frac;
++      unsigned count = glsl_get_vector_elements(glsl_without_array(var->type));
++      if (index > 1 || first + count > 4)
++         continue;
++      outputs[index][first] = var;
++      components[index][first] = count;
++      writes_primary |= index == 0;
++   }
++   if (!writes_primary)
++      return;
++
++   NIR_PASS_V(nir, nir_lower_returns);
++   nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
++   nir_def *colors[2];
++   for (unsigned i = 0; i < 2; i++) {
++      nir_def *channels[4];
++      for (unsigned c = 0; c < 4; ++c)
++         channels[c] = nir_undef(&b, 1, 32);
++      for (unsigned c = 0; c < 4; ++c) {
++         nir_variable *var = outputs[i][c];
++         if (!var)
++            continue;
++         var->data.mode = nir_var_shader_temp;
++         nir_deref_instr *deref = nir_build_deref_var(&b, var);
++         while (glsl_type_is_array(deref->type))
++            deref = nir_build_deref_array_imm(&b, deref, 0);
++         nir_def *source = nir_load_deref(&b, deref);
++         source = nir_f2f32(&b, source);
++         for (unsigned j = 0; j < components[i][c]; ++j)
++            channels[c + j] = nir_channel(&b, source, j);
++      }
++      colors[i] = nir_vec4(&b, channels[0], channels[1], channels[2], channels[3]);
++   }
++   nir_fixup_deref_modes(nir);
++
++   bool ms = key->samples > 1;
++   nir_def *sample = ms ? nir_load_sample_id(&b) : nir_undef(&b, 1, 32);
++   if (ms && key->alpha_to_coverage) {
++      nir_def *alpha = nir_fsat(&b, nir_channel(&b, colors[0], 3));
++      nir_def *count = nir_f2u32(&b, nir_fround_even(&b, nir_fmul_imm(&b, alpha, key->samples)));
++      nir_def *coverage = nir_bcsel(&b, nir_ult(&b, sample, count), nir_imm_int(&b, -1), nir_imm_int(&b, 0));
++      nir_variable *original = nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK);
++      if (original) {
++         original->data.mode = nir_var_shader_temp;
++         nir_fixup_deref_modes(nir);
++         coverage = nir_iand(&b, coverage, nir_load_var(&b, original));
++      }
++      nir_variable *mask = nir_variable_create(nir, nir_var_shader_out, glsl_int_type(), "dual_blend_coverage");
++      mask->data.location = FRAG_RESULT_SAMPLE_MASK;
++      nir_store_var(&b, mask, coverage, 1);
++      nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
++   }
++   if (ms && key->alpha_to_one)
++      for (unsigned i = 0; i < 2; ++i)
++         colors[i] = nir_vector_insert_imm(&b, colors[i], nir_imm_float(&b, 1.0f), 3);
++
++   enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
++   nir_variable *attachment = nir_variable_create(nir, nir_var_uniform,
++                                                  glsl_image_type(dim, false, GLSL_TYPE_FLOAT), "dual_blend_attachment");
++   attachment->data.fb_fetch_output = true;
++   attachment->data.binding = ZINK_FBFETCH_BINDING;
++   attachment->data.sample = ms;
++   nir_def *dest = nir_image_deref_load(&b, 4, 32, &nir_build_deref_var(&b, attachment)->def,
++                                      nir_imm_vec4(&b, 0, 0, 0, 0), sample, nir_imm_int(&b, 0));
++   nir_def *constant = nir_load_push_constant_zink(&b, 4, 32, nir_imm_int(&b, ZINK_GFX_PUSHCONST_BLEND_CONSTANTS));
++   const nir_lower_blend_rt rt = {
++      .rgb = {key->rt.rgb_func, key->rt.rgb_src_factor, key->rt.rgb_dst_factor},
++      .alpha = {key->rt.alpha_func, key->rt.alpha_src_factor, key->rt.alpha_dst_factor},
++      .colormask = key->rt.colormask,
++   };
++   nir_def *color = nir_build_blend_color(&b, &rt, key->format, colors[0], colors[1], dest, constant);
++   nir_variable *out = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "dual_blend_color");
++   out->data.location = FRAG_RESULT_DATA0;
++   nir_store_var(&b, out, color, 0xf);
++   nir->info.fs.uses_fbfetch_output = true;
++   nir->info.fs.uses_sample_shading |= ms;
++   nir_metadata_preserve(nir_shader_get_entrypoint(nir), nir_metadata_none);
++}
++
+ struct zink_shader_object
+ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shader *zs,
+                     nir_shader *nir, const struct zink_shader_key *key, const void *extra_data, struct zink_program *pg)
+@@ -3937,6 +4072,10 @@
+ 
+    NIR_PASS_V(nir, add_derefs);
+    NIR_PASS_V(nir, nir_lower_fragcolor, nir->info.fs.color_is_dual_source ? 1 : 8);
++   if (key && ((nir->info.stage == MESA_SHADER_VERTEX && zink_vs_key_base(key)->ordered_base) ||
++               (nir->info.stage == MESA_SHADER_FRAGMENT && zink_fs_key_base(key)->ordered_primitive)))
++      nir_shader_intrinsics_pass(nir, lower_ordered_id, nir_metadata_dominance, NULL);
++
+    if (key) {
+       if (key->inline_uniforms) {
+          NIR_PASS_V(nir, nir_inline_uniforms,
+@@ -4102,6 +4241,12 @@
+          need_optimize = true;
+       }
+    }
++   if (key && !screen->optimal_keys && nir->info.stage == MESA_SHADER_FRAGMENT &&
++       (screen->info.have_EXT_shader_tile_image || zs->fs.dual_input) &&
++       !screen->info.feats.features.dualSrcBlend && zink_fs_key(key)->dual_blend.rt.blend_enable) {
++      lower_dual_blend_output(nir, &zink_fs_key(key)->dual_blend);
++      need_optimize = true;
++   }
+    if (screen->driconf.inline_uniforms) {
+       NIR_PASS_V(nir, nir_lower_io_to_scalar, nir_var_mem_global | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_shared, NULL, NULL);
+       NIR_PASS_V(nir, rewrite_bo_access, screen);
+@@ -5461,7 +5606,8 @@
+ 
  /* for a given mode, generate variables */
  static void
 -rework_io_vars(nir_shader *nir, nir_variable_mode mode, struct zink_shader *zs)
@@ -157,9 +408,12 @@
 +               bool arm_proprietary)
  {
     assert(mode == nir_var_shader_out || mode == nir_var_shader_in);
-@@ -5531,4 +5532,19 @@
+    assert(util_bitcount(mode) == 1);
+@@ -5529,6 +5675,21 @@
+          };
+          create_io_var(nir, &ris);
           inputs_read &= ~BITFIELD64_BIT(slot);
-       }
++      }
 +      /* Maleoon can read the wrong components when a vertex attribute is
 +       * split into several variables at the same Vulkan location. */
 +      if (arm_proprietary) {
@@ -174,10 +428,11 @@
 +            create_io_var(nir, &ris);
 +            inputs_read &= ~BITFIELD64_BIT(slot);
 +         }
-+      }
+       }
        /* the rest of the inputs can be generated normally */
        loop_io_var_mask(nir, mode, false, false, inputs_read);
-@@ -5597,4 +5613,10 @@
+@@ -5596,6 +5757,12 @@
+          ris.type = nir_type_float32;
           break;
        default:
 +         /* Match the full vec4 used by the compatibility vertex shader.
@@ -188,7 +443,9 @@
 +         }
           break;
        }
-@@ -6216,6 +6238,7 @@
+       if (!max_components)
+@@ -6215,8 +6382,9 @@
+    NIR_PASS_V(nir, nir_opt_vectorize, NULL, NULL);
     NIR_PASS_V(nir, trivial_revectorize);
     if (nir->info.io_lowered) {
 -      rework_io_vars(nir, nir_var_shader_in, zs);
@@ -198,6 +455,21 @@
 +      rework_io_vars(nir, nir_var_shader_out, zs, arm_proprietary);
        nir_sort_variables_by_location(nir, nir_var_shader_in);
        nir_sort_variables_by_location(nir, nir_var_shader_out);
+    }
+@@ -6383,6 +6551,13 @@
+       update_so_info(zs, nir, nir->info.outputs_written, have_psiz);
+    zink_shader_serialize_blob(nir, &zs->blob);
+    memcpy(&zs->info, &nir->info, sizeof(nir->info));
++   /* The blend key adds the subpass load after deserialization. Keep it
++    * out of the original NIR, but retain the descriptor and render-pass
++    * requirements when the background job refreshes the shader info. */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && zs->fs.dual_input) {
++      zs->info.fs.uses_fbfetch_output = true;
++      zs->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
++   }
+ }
+ 
+ char *
 --- a/src/gallium/drivers/zink/zink_query.c
 +++ b/src/gallium/drivers/zink/zink_query.c
 @@ -1494,31 +1494,31 @@
@@ -269,26 +541,144 @@
                features=True),
 --- a/src/gallium/drivers/zink/zink_screen.c
 +++ b/src/gallium/drivers/zink/zink_screen.c
-@@ -807,7 +807,8 @@
+@@ -807,7 +807,13 @@
  #else
     caps->fbfetch = 1;
  #endif
 -   caps->fbfetch_coherent = screen->info.have_EXT_rasterization_order_attachment_access;
++   /* Without hardware ordering, draw_ordered inserts a by-region barrier
++    * between primitives. Multisample inputs require per-sample shading. */
 +   caps->fbfetch_coherent = screen->info.have_EXT_rasterization_order_attachment_access ||
-+                            screen->info.have_EXT_shader_tile_image;
++                            screen->info.have_EXT_shader_tile_image ||
++                            (caps->fbfetch && screen->info.feats.features.sampleRateShading &&
++                             screen->info.props.limits.maxPerStageDescriptorInputAttachments &&
++                             screen->info.props.limits.maxDescriptorSetInputAttachments);
  
     caps->memobj =
        screen->instance_info->have_KHR_external_memory_capabilities &&
+@@ -915,7 +921,8 @@
+ 
+    caps->max_dual_source_render_targets =
+       screen->info.feats.features.dualSrcBlend ?
+-      screen->info.props.limits.maxFragmentDualSrcAttachments : 0;
++      screen->info.props.limits.maxFragmentDualSrcAttachments :
++      (caps->fbfetch_coherent ? 1 : 0);
+ 
+    caps->max_render_targets = screen->info.props.limits.maxColorAttachments;
+ 
+@@ -3152,6 +3159,9 @@
+    }
+    if (zink_debug & ZINK_DEBUG_OPTIMAL_KEYS)
+       screen->optimal_keys = true;
++   /* Programmable dual-source blending specializes the shader on the blend state and attachment format. */
++   if (!screen->info.feats.features.dualSrcBlend)
++      screen->optimal_keys = false;
+    if (!screen->optimal_keys)
+       screen->info.have_EXT_graphics_pipeline_library = false;
+ 
+@@ -3272,6 +3282,53 @@
+    return "v2024-08-08-00";
+ }
+ 
++#ifdef __OHOS__
++/* Some OHOS drivers expose dualSrcBlend only to instances labelled "mesa
++ * zink", but ignore source 1 when blending. Check the same physical device
++ * without the engine profile before selecting the native path. A separate
++ * instance preserves the profile's working features (e.g. instance divisors).
++ */
++static void
++check_dual_source(struct zink_screen *screen)
++{
++   if (!screen->info.feats.features.dualSrcBlend || screen->vk_version < VK_API_VERSION_1_1)
++      return;
++   PFN_vkGetInstanceProcAddr get = screen->vk_GetInstanceProcAddr;
++   PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(VK_NULL_HANDLE, "vkCreateInstance");
++   VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = screen->vk_version };
++   VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
++   VkInstance instance = VK_NULL_HANDLE;
++   if (!create || create(&ci, NULL, &instance) != VK_SUCCESS)
++      return;
++
++   PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices)get(instance, "vkEnumeratePhysicalDevices");
++   PFN_vkGetPhysicalDeviceProperties2 properties = (PFN_vkGetPhysicalDeviceProperties2)get(instance, "vkGetPhysicalDeviceProperties2");
++   PFN_vkGetPhysicalDeviceFeatures features = (PFN_vkGetPhysicalDeviceFeatures)get(instance, "vkGetPhysicalDeviceFeatures");
++   PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)get(instance, "vkDestroyInstance");
++   char uuid[VK_UUID_SIZE];
++   zink_get_device_uuid(&screen->base, uuid);
++   uint32_t count = 0;
++   if (enumerate && features && properties && enumerate(instance, &count, NULL) == VK_SUCCESS && count) {
++      VkPhysicalDevice *devices = calloc(count, sizeof(*devices));
++      if (devices && enumerate(instance, &count, devices) == VK_SUCCESS) {
++         for (uint32_t i = 0; i < count; i++) {
++            VkPhysicalDeviceIDProperties id = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
++            VkPhysicalDeviceProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id };
++            properties(devices[i], &props);
++            if (memcmp(uuid, id.deviceUUID, VK_UUID_SIZE))
++               continue;
++            VkPhysicalDeviceFeatures base;
++            features(devices[i], &base);
++            screen->info.feats.features.dualSrcBlend &= base.dualSrcBlend;
++            break;
++         }
++      }
++      free(devices);
++   }
++   destroy(instance, NULL);
++}
++#endif
++
+ static struct zink_screen *
+ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev_major, int64_t dev_minor, uint64_t adapter_luid)
+ {
+@@ -3391,6 +3448,9 @@
+       goto fail;
+    }
+ 
++#ifdef __OHOS__
++   check_dual_source(screen);
++#endif
+    screen->info.feats.features.geometryShader = false;
+ 
+    if (zink_set_driver_strings(screen)) {
 --- a/src/gallium/drivers/zink/zink_types.h
 +++ b/src/gallium/drivers/zink/zink_types.h
-@@ -840,6 +840,7 @@
+@@ -365,6 +365,9 @@
+    uint8_t enables;
+ 
+    bool dual_src_blend;
++   struct pipe_rt_blend_state dual_blend;
++   bool dual_alpha_to_coverage;
++   bool dual_alpha_to_one;
+ };
+ 
+ struct zink_depth_stencil_alpha_hw_state {
+@@ -840,6 +843,8 @@
            */
           uint32_t legacy_shadow_mask;
           nir_variable *fbfetch; //for fs output
 +         bool tile_fbfetch;
++         bool dual_input;
        } fs;
     };
  };
+@@ -957,6 +962,8 @@
+    uint32_t line_stipple_pattern;
+    float viewport_scale[2];
+    float line_width;
++   float blend_constants[4];
++   unsigned ordered_ids[2];
+ };
+ 
+ /* The order of the enums MUST match the order of the zink_gfx_push_constant
+@@ -971,6 +978,8 @@
+    ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN,
+    ZINK_GFX_PUSHCONST_VIEWPORT_SCALE,
+    ZINK_GFX_PUSHCONST_LINE_WIDTH,
++   ZINK_GFX_PUSHCONST_BLEND_CONSTANTS,
++   ZINK_GFX_PUSHCONST_ORDERED_IDS,
+    ZINK_GFX_PUSHCONST_MAX
+ };
+ 
 --- a/src/gallium/drivers/zink/zink_context.c
 +++ b/src/gallium/drivers/zink/zink_context.c
 @@ -2689,6 +2689,17 @@
@@ -309,7 +699,17 @@
     const bool had_fbfetch = ctx->di.fbfetch.imageLayout == VK_IMAGE_LAYOUT_GENERAL;
     if (!ctx->gfx_stages[MESA_SHADER_FRAGMENT] ||
         !ctx->gfx_stages[MESA_SHADER_FRAGMENT]->info.fs.uses_fbfetch_output) {
-@@ -4166,6 +4177,9 @@
+@@ -3145,7 +3156,8 @@
+     * - dynamic rendering doesn't have input attachments
+     */
+    if (!zink_screen(ctx->base.screen)->info.have_KHR_dynamic_rendering ||
+-       (ctx->fbfetch_outputs && !zink_screen(ctx->base.screen)->info.have_KHR_dynamic_rendering_local_read))
++       (ctx->fbfetch_outputs && (!zink_screen(ctx->base.screen)->info.have_KHR_dynamic_rendering_local_read ||
++                                 !zink_screen(ctx->base.screen)->info.have_EXT_rasterization_order_attachment_access)))
+       clear_buffers = zink_begin_render_pass(ctx);
+    else
+       clear_buffers = begin_rendering(ctx, true);
+@@ -4166,6 +4178,9 @@
     if (!ctx->framebuffer || !ctx->framebuffer->state.num_attachments)
        return;
  
@@ -319,7 +719,16 @@
     /* if this is a fb barrier, flush all pending clears */
     if (ctx->rp_clears_enabled && dst == VK_ACCESS_INPUT_ATTACHMENT_READ_BIT)
        zink_batch_rp(ctx);
-@@ -5248,7 +5262,7 @@
+@@ -4207,7 +4222,7 @@
+          ctx->bs->cmdbuf,
+          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+-         0,
++         ctx->fbfetch_outputs ? VK_DEPENDENCY_BY_REGION_BIT : 0,
+          1, &bmb,
+          0, NULL,
+          0, NULL
+@@ -5248,7 +5263,7 @@
     struct zink_shader *zs = state;
     info->zsbuf_write_fs |= zs->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) | BITFIELD64_BIT(FRAG_RESULT_STENCIL));
     /* TODO: if >1 fbfetch attachment is ever supported */
@@ -328,70 +737,6 @@
  }
  
  void
---- a/src/gallium/drivers/zink/zink_compiler.c
-+++ b/src/gallium/drivers/zink/zink_compiler.c
-@@ -1603,10 +1603,16 @@
-  * - load it as an image
-  * - overwrite the previous load
-  */
-+struct fbfetch_lowering {
-+   nir_variable *image;
-+   bool ms;
-+};
-+
- static bool
- lower_fbfetch_instr(nir_builder *b, nir_instr *instr, void *data)
- {
--   bool ms = data != NULL;
-+   struct fbfetch_lowering *lowering = data;
-+   bool ms = lowering->ms;
-    if (instr->type != nir_instr_type_intrinsic)
-       return false;
-    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-@@ -1616,20 +1622,19 @@
-    if (!var->data.fb_fetch_output)
-       return false;
-    b->cursor = nir_after_instr(instr);
--   nir_variable *fbfetch = nir_variable_clone(var, b->shader);
--   /* If Dim is SubpassData, ... Image Format must be Unknown
--    * - SPIRV OpTypeImage specification
--    */
--   fbfetch->data.image.format = 0;
--   fbfetch->data.index = 0; /* fix this if more than 1 fbfetch target is supported */
--   fbfetch->data.mode = nir_var_uniform;
--   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
--   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
--   fbfetch->data.sample = ms;
--   enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
--   fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
--   nir_shader_add_variable(b->shader, fbfetch);
--   nir_def *deref = &nir_build_deref_var(b, fbfetch)->def;
-+   if (!lowering->image) {
-+      nir_variable *fbfetch = nir_variable_clone(var, b->shader);
-+      fbfetch->data.image.format = 0; /* The attachment determines the format. */
-+      fbfetch->data.index = 0;
-+      fbfetch->data.mode = nir_var_uniform;
-+      fbfetch->data.binding = ZINK_FBFETCH_BINDING;
-+      fbfetch->data.sample = ms;
-+      enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
-+      fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
-+      nir_shader_add_variable(b->shader, fbfetch);
-+      lowering->image = fbfetch;
-+   }
-+   nir_def *deref = &nir_build_deref_var(b, lowering->image)->def;
-    nir_def *sample = ms ? nir_load_sample_id(b) : nir_undef(b, 1, 32);
-    nir_def *load = nir_image_deref_load(b, 4, 32, deref, nir_imm_vec4(b, 0, 0, 0, 1), sample, nir_imm_int(b, 0));
-    nir_def_rewrite_uses(&intr->def, load);
-@@ -1648,7 +1653,8 @@
-    assert(*fbfetch);
-    if (!*fbfetch)
-       return false;
--   return nir_shader_instructions_pass(shader, lower_fbfetch_instr, nir_metadata_dominance, (void*)ms);
-+   struct fbfetch_lowering lowering = { .ms = ms };
-+   return nir_shader_instructions_pass(shader, lower_fbfetch_instr, nir_metadata_dominance, &lowering);
- }
- 
- /*
 --- a/src/gallium/drivers/zink/zink_program.c
 +++ b/src/gallium/drivers/zink/zink_program.c
 @@ -2006,16 +2006,17 @@
@@ -415,12 +760,15 @@
        }
        zink_set_zs_needs_shader_swizzle_key(ctx, MESA_SHADER_FRAGMENT, false);
        if (shadow_mask != ctx->gfx_stages[MESA_SHADER_FRAGMENT]->fs.legacy_shadow_mask &&
-@@ -2316,12 +2317,16 @@
+@@ -2316,12 +2317,24 @@
     else
        nir = (struct nir_shader *)shader->ir.nir;
  
 -   if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output)
-+   bool fbfetch = nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output;
++   /* Descriptor layouts are fixed before the blend state is known. */
++   bool dual_input = nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.color_is_dual_source &&
++                     !screen->info.feats.features.dualSrcBlend && !screen->info.have_EXT_shader_tile_image;
++   bool fbfetch = dual_input || (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output);
 +   bool tile_fbfetch = fbfetch && screen->info.have_EXT_shader_tile_image;
 +   if (fbfetch && !tile_fbfetch)
        zink_descriptor_util_init_fbfetch(zink_context(pctx));
@@ -430,6 +778,11 @@
     struct zink_shader *zs = zink_shader_create(zink_screen(pctx->screen), nir);
 +   if (tile_fbfetch)
 +      zs->fs.tile_fbfetch = true;
++   if (dual_input) {
++      zs->fs.dual_input = true;
++      zs->info.fs.uses_fbfetch_output = true;
++      zs->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
++   }
     if (zink_debug & ZINK_DEBUG_NOBGC)
        gfx_shader_init_job(zs, screen, 0);
     else
@@ -556,177 +909,9 @@
 +                               nir_def *dst, nir_def *constant);
 +
  #endif
---- a/src/gallium/drivers/zink/zink_compiler.c
-+++ b/src/gallium/drivers/zink/zink_compiler.c
-@@ -36,6 +36,7 @@
- #include "nir_xfb_info.h"
- #include "nir/nir_draw_helpers.h"
- #include "compiler/nir/nir_builder.h"
-+#include "compiler/nir/nir_lower_blend.h"
- #include "compiler/nir/nir_serialize.h"
- #include "compiler/nir/nir_builtin_builder.h"
- 
-@@ -107,6 +108,7 @@
-    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN, line_stipple_pattern);
-    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_VIEWPORT_SCALE, viewport_scale);
-    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_LINE_WIDTH, line_width);
-+   PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_BLEND_CONSTANTS, blend_constants);
- 
-    pushconst = nir_variable_create(nir, nir_var_mem_push_const,
-                                    glsl_struct_type(fields, ZINK_GFX_PUSHCONST_MAX, "struct", false),
-@@ -3888,6 +3890,20 @@
- compile_module(struct zink_screen *screen, struct zink_shader *zs, nir_shader *nir, bool can_shobj, struct zink_program *pg)
- {
-    struct zink_shader_info *sinfo = &zs->sinfo;
-+   if (nir->info.stage == MESA_SHADER_FRAGMENT && screen->info.have_EXT_shader_tile_image &&
-+       !screen->info.feats.features.dualSrcBlend) {
-+      bool dropped = false;
-+      nir_foreach_shader_out_variable(var, nir) {
-+         if (var->data.index == 1) {
-+            var->data.mode = nir_var_shader_temp;
-+            dropped = true;
-+         }
-+      }
-+      if (dropped) {
-+         nir_fixup_deref_modes(nir);
-+         NIR_PASS_V(nir, nir_remove_dead_variables, nir_var_shader_temp, NULL);
-+      }
-+   }
-    prune_io(nir);
- 
-    NIR_PASS_V(nir, nir_convert_from_ssa, true, false);
-@@ -3934,6 +3950,93 @@
-    return true;
- }
- 
-+static void
-+lower_tile_dual_blend(nir_shader *nir, const struct zink_dual_blend_key *key)
-+{
-+   nir_variable *outputs[2][4] = {0};
-+   unsigned components[2][4] = {0};
-+   bool writes_primary = false;
-+   nir_foreach_shader_out_variable(var, nir) {
-+      if (var->data.location != FRAG_RESULT_DATA0 && var->data.location != FRAG_RESULT_COLOR)
-+         continue;
-+      unsigned index = var->data.index;
-+      unsigned first = var->data.location_frac;
-+      unsigned count = glsl_get_vector_elements(glsl_without_array(var->type));
-+      if (index > 1 || first + count > 4)
-+         continue;
-+      outputs[index][first] = var;
-+      components[index][first] = count;
-+      writes_primary |= index == 0;
-+   }
-+   if (!writes_primary)
-+      return;
-+
-+   NIR_PASS_V(nir, nir_lower_returns);
-+   nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
-+   nir_def *colors[2];
-+   for (unsigned i = 0; i < 2; i++) {
-+      nir_def *channels[4];
-+      for (unsigned c = 0; c < 4; ++c)
-+         channels[c] = nir_undef(&b, 1, 32);
-+      for (unsigned c = 0; c < 4; ++c) {
-+         nir_variable *var = outputs[i][c];
-+         if (!var)
-+            continue;
-+         var->data.mode = nir_var_shader_temp;
-+         nir_deref_instr *deref = nir_build_deref_var(&b, var);
-+         while (glsl_type_is_array(deref->type))
-+            deref = nir_build_deref_array_imm(&b, deref, 0);
-+         nir_def *source = nir_load_deref(&b, deref);
-+         source = nir_f2f32(&b, source);
-+         for (unsigned j = 0; j < components[i][c]; ++j)
-+            channels[c + j] = nir_channel(&b, source, j);
-+      }
-+      colors[i] = nir_vec4(&b, channels[0], channels[1], channels[2], channels[3]);
-+   }
-+   nir_fixup_deref_modes(nir);
-+
-+   bool ms = key->samples > 1;
-+   nir_def *sample = ms ? nir_load_sample_id(&b) : nir_undef(&b, 1, 32);
-+   if (ms && key->alpha_to_coverage) {
-+      nir_def *alpha = nir_fsat(&b, nir_channel(&b, colors[0], 3));
-+      nir_def *count = nir_f2u32(&b, nir_fround_even(&b, nir_fmul_imm(&b, alpha, key->samples)));
-+      nir_def *coverage = nir_bcsel(&b, nir_ult(&b, sample, count), nir_imm_int(&b, -1), nir_imm_int(&b, 0));
-+      nir_variable *original = nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK);
-+      if (original) {
-+         original->data.mode = nir_var_shader_temp;
-+         nir_fixup_deref_modes(nir);
-+         coverage = nir_iand(&b, coverage, nir_load_var(&b, original));
-+      }
-+      nir_variable *mask = nir_variable_create(nir, nir_var_shader_out, glsl_int_type(), "dual_blend_coverage");
-+      mask->data.location = FRAG_RESULT_SAMPLE_MASK;
-+      nir_store_var(&b, mask, coverage, 1);
-+      nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
-+   }
-+   if (ms && key->alpha_to_one)
-+      for (unsigned i = 0; i < 2; ++i)
-+         colors[i] = nir_vector_insert_imm(&b, colors[i], nir_imm_float(&b, 1.0f), 3);
-+
-+   enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
-+   nir_variable *attachment = nir_variable_create(nir, nir_var_uniform,
-+                                                  glsl_image_type(dim, false, GLSL_TYPE_FLOAT), "dual_blend_attachment");
-+   attachment->data.fb_fetch_output = true;
-+   nir_def *dest = nir_image_deref_load(&b, 4, 32, &nir_build_deref_var(&b, attachment)->def,
-+                                      nir_imm_vec4(&b, 0, 0, 0, 0), sample, nir_imm_int(&b, 0));
-+   nir_def *constant = nir_load_push_constant_zink(&b, 4, 32, nir_imm_int(&b, ZINK_GFX_PUSHCONST_BLEND_CONSTANTS));
-+   const nir_lower_blend_rt rt = {
-+      .rgb = {key->rt.rgb_func, key->rt.rgb_src_factor, key->rt.rgb_dst_factor},
-+      .alpha = {key->rt.alpha_func, key->rt.alpha_src_factor, key->rt.alpha_dst_factor},
-+      .colormask = key->rt.colormask,
-+   };
-+   nir_def *color = nir_build_blend_color(&b, &rt, key->format, colors[0], colors[1], dest, constant);
-+   nir_variable *out = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "dual_blend_color");
-+   out->data.location = FRAG_RESULT_DATA0;
-+   nir_store_var(&b, out, color, 0xf);
-+   nir->info.fs.uses_fbfetch_output = true;
-+   nir->info.fs.uses_sample_shading |= ms;
-+   nir_metadata_preserve(nir_shader_get_entrypoint(nir), nir_metadata_none);
-+}
-+
- struct zink_shader_object
- zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shader *zs,
-                     nir_shader *nir, const struct zink_shader_key *key, const void *extra_data, struct zink_program *pg)
-@@ -4108,6 +4211,12 @@
-          need_optimize = true;
-       }
-    }
-+   if (key && !screen->optimal_keys && nir->info.stage == MESA_SHADER_FRAGMENT &&
-+       screen->info.have_EXT_shader_tile_image && !screen->info.feats.features.dualSrcBlend &&
-+       zink_fs_key(key)->dual_blend.rt.blend_enable) {
-+      lower_tile_dual_blend(nir, &zink_fs_key(key)->dual_blend);
-+      need_optimize = true;
-+   }
-    if (screen->driconf.inline_uniforms) {
-       NIR_PASS_V(nir, nir_lower_io_to_scalar, nir_var_mem_global | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_shared, NULL, NULL);
-       NIR_PASS_V(nir, rewrite_bo_access, screen);
---- a/src/gallium/drivers/zink/zink_screen.c
-+++ b/src/gallium/drivers/zink/zink_screen.c
-@@ -916,7 +916,8 @@
- 
-    caps->max_dual_source_render_targets =
-       screen->info.feats.features.dualSrcBlend ?
--      screen->info.props.limits.maxFragmentDualSrcAttachments : 0;
-+      screen->info.props.limits.maxFragmentDualSrcAttachments :
-+      (screen->info.have_EXT_shader_tile_image ? 1 : 0);
- 
-    caps->max_render_targets = screen->info.props.limits.maxColorAttachments;
- 
-@@ -3153,6 +3154,9 @@
-    }
-    if (zink_debug & ZINK_DEBUG_OPTIMAL_KEYS)
-       screen->optimal_keys = true;
-+   /* Programmable dual-source blending specializes the shader on the blend state and attachment format. */
-+   if (screen->info.have_EXT_shader_tile_image && !screen->info.feats.features.dualSrcBlend)
-+      screen->optimal_keys = false;
-    if (!screen->optimal_keys)
-       screen->info.have_EXT_graphics_pipeline_library = false;
- 
 --- a/src/gallium/drivers/zink/zink_shader_keys.h
 +++ b/src/gallium/drivers/zink/zink_shader_keys.h
-@@ -27,6 +27,7 @@
+@@ -27,13 +27,15 @@
  # define ZINK_SHADER_KEYS_H
  
  #include "compiler/shader_info.h"
@@ -734,10 +919,25 @@
  
  struct zink_vs_key_base {
     bool last_vertex_stage : 1;
-@@ -90,6 +91,15 @@
-    uint8_t coord_replace_bits;
+    bool clip_halfz : 1;
+    bool push_drawid : 1;
+    bool robust_access : 1;
+-   uint8_t pad : 4;
++   bool ordered_base : 1;
++   uint8_t pad : 3;
  };
  
+ struct zink_vs_key {
+@@ -86,8 +88,18 @@
+    bool force_persample_interp : 1;
+    bool fbfetch_ms : 1;
+    bool shadow_needs_shader_swizzle : 1; //append zink_zs_swizzle_key after the key data
+-   uint8_t pad : 2;
++   bool ordered_primitive : 1;
++   uint8_t pad : 1;
+    uint8_t coord_replace_bits;
++};
++
 +struct zink_dual_blend_key {
 +   struct pipe_rt_blend_state rt;
 +   enum pipe_format format;
@@ -745,12 +945,10 @@
 +   bool alpha_to_coverage;
 +   bool alpha_to_one;
 +   uint8_t pad;
-+};
-+
+ };
+ 
  struct zink_fs_key {
-    struct zink_fs_key_base base;
-    /* non-optimal bits after this point */
-@@ -98,6 +108,7 @@
+@@ -98,6 +110,7 @@
     bool lower_point_smooth : 1;
     bool robust_access : 1;
     uint16_t pad2 : 12;
@@ -766,7 +964,7 @@
     cso->num_rts = blend_state->max_rt + 1;
 +   cso->dual_src_blend = util_blend_state_is_dual(blend_state, 0);
 +   const struct zink_screen *screen = zink_screen(pctx->screen);
-+   if (screen->info.have_EXT_shader_tile_image && !screen->info.feats.features.dualSrcBlend &&
++   if (!screen->info.feats.features.dualSrcBlend &&
 +       cso->dual_src_blend && !blend_state->logicop_enable && blend_state->rt[0].blend_enable) {
 +      cso->dual_blend = blend_state->rt[0];
 +      cso->dual_alpha_to_coverage = cso->alpha_to_coverage;
@@ -795,41 +993,121 @@
     return cso;
  }
  
---- a/src/gallium/drivers/zink/zink_types.h
-+++ b/src/gallium/drivers/zink/zink_types.h
-@@ -365,6 +365,9 @@
-    uint8_t enables;
- 
-    bool dual_src_blend;
-+   struct pipe_rt_blend_state dual_blend;
-+   bool dual_alpha_to_coverage;
-+   bool dual_alpha_to_one;
- };
- 
- struct zink_depth_stencil_alpha_hw_state {
-@@ -958,6 +961,7 @@
-    uint32_t line_stipple_pattern;
-    float viewport_scale[2];
-    float line_width;
-+   float blend_constants[4];
- };
- 
- /* The order of the enums MUST match the order of the zink_gfx_push_constant
-@@ -972,6 +976,7 @@
-    ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN,
-    ZINK_GFX_PUSHCONST_VIEWPORT_SCALE,
-    ZINK_GFX_PUSHCONST_LINE_WIDTH,
-+   ZINK_GFX_PUSHCONST_BLEND_CONSTANTS,
-    ZINK_GFX_PUSHCONST_MAX
- };
- 
 --- a/src/gallium/drivers/zink/zink_draw.cpp
 +++ b/src/gallium/drivers/zink/zink_draw.cpp
-@@ -263,6 +263,20 @@
+@@ -16,6 +16,8 @@
+ #include "util/u_debug.h"
+ #include "util/u_helpers.h"
+ #include "util/u_inlines.h"
++#include "indices/u_primconvert.h"
++#include "util/u_draw.h"
+ #include "util/u_prim.h"
+ #include "util/u_prim_restart.h"
+ 
+@@ -163,6 +165,98 @@
+                       &draw_id);
+ }
+ 
++/* Framebuffer fetch needs a subpass dependency between overlapping
++ * primitives on devices without tile reads or rasterization order access.
++ * Leave ordinary draws (including a dual-output shader with blending off)
++ * on the original fast path. */
++static bool
++needs_ordered_fetch(struct zink_context *ctx)
++{
++   if (!ctx->fbfetch_outputs || zink_screen(ctx->base.screen)->info.have_EXT_rasterization_order_attachment_access)
++      return false;
++   const struct zink_shader *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
++   const struct zink_blend_state *blend = ctx->gfx_pipeline_state.blend_state;
++   return fs && (!fs->fs.dual_input || (blend && blend->dual_blend.blend_enable));
++}
++
++static unsigned
++ordered_step(unsigned mode)
++{
++   switch (mode) {
++   case MESA_PRIM_POINTS: return 1;
++   case MESA_PRIM_LINES: return 2;
++   case MESA_PRIM_TRIANGLES: return 3;
++   default: return 0;
++   }
++}
++
++static struct primconvert_context *
++ordered_converter(struct zink_context *ctx)
++{
++   struct primconvert_config config = {};
++   config.primtypes_mask = BITFIELD_BIT(MESA_PRIM_POINTS) | BITFIELD_BIT(MESA_PRIM_LINES) |
++                           BITFIELD_BIT(MESA_PRIM_TRIANGLES);
++   return util_primconvert_create_config(&ctx->base, &config);
++}
++
++/* Gallium's converter preserves the provoking vertex, strip winding, index
++ * bias and restart boundaries. Convert before binding the pipeline: the
++ * resulting list has a different topology and can change the current batch. */
++static bool
++convert_ordered_draw(struct zink_context *ctx, const struct pipe_draw_info *info,
++                     unsigned draw_id, const struct pipe_draw_indirect_info *indirect,
++                     const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
++{
++   if (indirect) {
++      if (!indirect->buffer)
++         return false;
++      util_draw_indirect(&ctx->base, info, draw_id, indirect);
++      return true;
++   }
++   if (ordered_step(info->mode) && !info->primitive_restart)
++      return false;
++   if (info->mode >= MESA_PRIM_LINES_ADJACENCY)
++      return false;
++
++   struct primconvert_context *pc = ordered_converter(ctx);
++   if (pc) {
++      util_primconvert_save_rasterizer_state(pc, &ctx->rast_state->base);
++      util_primconvert_draw_vbo(pc, info, draw_id, NULL, draws, num_draws);
++      util_primconvert_destroy(pc);
++   }
++   return true;
++}
++
++static void
++draw_ordered(struct zink_context *ctx, const struct pipe_draw_info *dinfo,
++             const struct pipe_draw_start_count_bias *draws, unsigned num_draws,
++             unsigned draw_id, bool needs_drawid, bool user_indices, unsigned step)
++{
++   VkCommandBuffer cmdbuf = ctx->bs->cmdbuf;
++   const bool push_ids = zink_get_last_vertex_key(ctx)->ordered_base ||
++                         zink_get_fs_base_key(ctx)->ordered_primitive;
++   for (unsigned i = 0; i < num_draws; ++i) {
++      if (needs_drawid)
++         update_drawid(ctx, draw_id);
++      const unsigned start = user_indices ? 0 : draws[i].start;
++      for (unsigned inst = 0; inst < dinfo->instance_count; ++inst) {
++         for (unsigned j = 0; j < draws[i].count / step; ++j) {
++            ctx->base.texture_barrier(&ctx->base, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
++            if (push_ids) {
++               const unsigned ids[2] = {dinfo->start_instance, j};
++               VKCTX(CmdPushConstants)(cmdbuf, ctx->curr_program->base.layout, VK_SHADER_STAGE_ALL_GRAPHICS,
++                                      offsetof(struct zink_gfx_push_constant, ordered_ids), sizeof(ids), ids);
++            }
++            if (dinfo->index_size)
++               VKCTX(CmdDrawIndexed)(cmdbuf, step, 1, start + step * j, draws[i].index_bias, dinfo->start_instance + inst);
++            else
++               VKCTX(CmdDraw)(cmdbuf, step, 1, start + step * j, dinfo->start_instance + inst);
++         }
++      }
++      draw_id += dinfo->increment_draw_id;
++   }
++}
++
+ ALWAYS_INLINE static void
+ draw_indexed_need_index_buffer_unref(struct zink_context *ctx,
+              const struct pipe_draw_info *dinfo,
+@@ -263,6 +357,20 @@
  {
     VkPipeline prev_pipeline = ctx->gfx_pipeline_state.pipeline;
     const struct zink_screen *screen = zink_screen(ctx->base.screen);
-+   if (screen->info.have_EXT_shader_tile_image && !screen->info.feats.features.dualSrcBlend) {
++   if (!screen->info.feats.features.dualSrcBlend) {
 +      const struct zink_blend_state *blend = ctx->gfx_pipeline_state.blend_state;
 +      const struct pipe_surface *color = ctx->fb_state.cbufs[0];
 +      struct zink_dual_blend_key key = {};
@@ -846,7 +1124,42 @@
     bool shaders_changed = ctx->gfx_dirty || ctx->dirty_gfx_stages;
     if (screen->optimal_keys && !ctx->is_generated_gs_bound)
        zink_gfx_program_update_optimal(ctx);
-@@ -723,6 +737,11 @@
+@@ -350,6 +458,26 @@
+ 
+    struct zink_context *ctx = zink_context(pctx);
+    struct zink_screen *screen = zink_screen(pctx->screen);
++   const bool ordered = needs_ordered_fetch(ctx);
++   if (ordered && !DRAW_STATE && convert_ordered_draw(ctx, dinfo, drawid_offset, dindirect, draws, num_draws))
++      return;
++   const unsigned step = ordered && !dindirect && !dinfo->primitive_restart &&
++                         !ctx->gfx_stages[MESA_SHADER_GEOMETRY] && !ctx->gfx_stages[MESA_SHADER_TESS_EVAL] ?
++                         ordered_step(dinfo->mode) : 0;
++   bool base = false, primitive = false;
++   if (step) {
++      const auto &vs = ctx->gfx_stages[MESA_SHADER_VERTEX]->info;
++      base = dinfo->instance_count > 1 &&
++             (BITSET_TEST(vs.system_values_read, SYSTEM_VALUE_INSTANCE_ID) ||
++              BITSET_TEST(vs.system_values_read, SYSTEM_VALUE_BASE_INSTANCE));
++      const auto &fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT]->info;
++      primitive = (fs.inputs_read & VARYING_BIT_PRIMITIVE_ID) ||
++                  BITSET_TEST(fs.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
++   }
++   if (zink_get_last_vertex_key(ctx)->ordered_base != base)
++      zink_set_last_vertex_key(ctx)->ordered_base = base;
++   if (zink_get_fs_base_key(ctx)->ordered_primitive != primitive)
++      zink_set_fs_base_key(ctx)->ordered_primitive = primitive;
+    struct zink_rasterizer_state *rast_state = ctx->rast_state;
+    struct zink_depth_stencil_alpha_state *dsa_state = ctx->dsa_state;
+    struct zink_batch_state *bs = ctx->bs;
+@@ -469,6 +597,7 @@
+       drawid_broken = (drawid_offset != 0 ||
+                       (!HAS_MULTIDRAW && num_draws > 1) ||
+                       (HAS_MULTIDRAW && num_draws > 1 && !dinfo->increment_draw_id));
++   drawid_broken |= step && reads_drawid && num_draws > 1;
+    if (drawid_broken != zink_get_last_vertex_key(ctx)->push_drawid)
+       zink_set_last_vertex_key(ctx)->push_drawid = drawid_broken;
+ 
+@@ -723,6 +852,11 @@
     if (BATCH_CHANGED || ctx->blend_color_changed) {
        VKCTX(CmdSetBlendConstants)(bs->cmdbuf, ctx->blend_constants);
     }
@@ -858,6 +1171,53 @@
     ctx->blend_state_changed = false;
     ctx->blend_color_changed = false;
  
+@@ -863,6 +997,10 @@
+    }
+ 
+    bool needs_drawid = reads_drawid && zink_get_last_vertex_key(ctx)->push_drawid;
++   /* Shader-generated geometry cannot be split at input primitive boundaries.
++    * Preserve ordering between draws even when within-draw order is unavailable. */
++   if (ordered && !step)
++      ctx->base.texture_barrier(&ctx->base, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
+    work_count += num_draws;
+    if (index_size > 0) {
+       if (dindirect && dindirect->buffer) {
+@@ -880,7 +1018,9 @@
+          } else
+             VKCTX(CmdDrawIndexedIndirect)(bs->cmdbuf, indirect->obj->buffer, dindirect->offset, dindirect->draw_count, dindirect->stride);
+       } else {
+-         if (need_index_buffer_unref)
++         if (step)
++            draw_ordered(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid, need_index_buffer_unref, step);
++         else if (need_index_buffer_unref)
+             draw_indexed_need_index_buffer_unref(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
+          else
+             draw_indexed<HAS_MULTIDRAW>(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
+@@ -914,6 +1054,8 @@
+                                            dindirect->draw_count, dindirect->stride);
+          } else
+             VKCTX(CmdDrawIndirect)(bs->cmdbuf, indirect->obj->buffer, dindirect->offset, dindirect->draw_count, dindirect->stride);
++      } else if (step) {
++         draw_ordered(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid, false, step);
+       } else {
+          draw<HAS_MULTIDRAW>(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
+       }
+@@ -1016,6 +1158,15 @@
+    dinfo.instance_count = 1;
+    dinfo.index.resource = vstate->input.indexbuf;
+    struct zink_context *ctx = zink_context(pctx);
++   if (needs_ordered_fetch(ctx) && !ordered_step(info.mode) && info.mode < MESA_PRIM_LINES_ADJACENCY) {
++      struct primconvert_context *pc = ordered_converter(ctx);
++      if (pc) {
++         util_primconvert_save_rasterizer_state(pc, &ctx->rast_state->base);
++         util_primconvert_draw_vertex_state(pc, vstate, partial_velem_mask, info, draws, num_draws);
++         util_primconvert_destroy(pc);
++         return;
++      }
++   }
+    struct zink_resource *res = zink_resource(vstate->input.vbuffer.buffer.resource);
+    zink_screen(ctx->base.screen)->buffer_barrier(ctx, res, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+                                 VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
 --- a/src/compiler/nir/nir_lower_blend.c
 +++ b/src/compiler/nir/nir_lower_blend.c
 @@ -378,12 +378,9 @@
@@ -924,3 +1284,14 @@
     }
  
     /* Apply a colormask if necessary */
+--- a/src/gallium/drivers/zink/zink_render_pass.c
++++ b/src/gallium/drivers/zink/zink_render_pass.c
+@@ -179,7 +179,7 @@
+    if (!screen->info.have_KHR_synchronization2)
+       dep_pipeline = MAX2(dep_pipeline, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+ 
+-   VkDependencyFlags flag = screen->info.have_KHR_synchronization2 ? VK_DEPENDENCY_BY_REGION_BIT : 0;
++   VkDependencyFlags flag = input_count || screen->info.have_KHR_synchronization2 ? VK_DEPENDENCY_BY_REGION_BIT : 0;
+    VkSubpassDependency2 deps[] = {
+       {VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, VK_SUBPASS_EXTERNAL, 0, dep_pipeline, dep_pipeline, 0, dep_access, flag, 0},
+       {VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, VK_SUBPASS_EXTERNAL, dep_pipeline, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, dep_access, 0, flag, 0}
