@@ -1,0 +1,14 @@
+diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -190,7 +190,9 @@
+         std::atomic_thread_fence(std::memory_order_release);
+         std::memcpy(gp<void>(at), &v, bytes);
+     }
+-    if (g_ec) unaligned_again(m.pc);
++    // WOW64 uses the same ordered ARM64 accesses and already reserves space
++    // for the translator's fast path. Reuse the EC handling on repeated faults.
++    if (g_ec || g_wow) unaligned_again(m.pc);
+     m.pc += 4;
+     return true;
+ }
