@@ -67,8 +67,18 @@ for arch in aarch64 x86_64 x86; do
     tests/thread-init.cpp -o "out/probes/ThreadInit-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -DTHREAD_INIT_DLL -shared \
     tests/thread-init.cpp -o "out/probes/ThreadInit-$arch.dll"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
+    tests/session-processes.cpp -o "out/probes/SessionProcesses-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
+    tests/mutant-lifetime.cpp -o "out/probes/MutantLifetime-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
+    tests/cim-process.cpp -o "out/probes/CimProcess-$arch.exe"
 done
 ```
+
+分别在三个架构上运行 [SessionProcesses](../tests/session-processes.cpp) 和 [CimProcess](../tests/cim-process.cpp)。前者检查父子进程通过 Toolhelp 枚举彼此的线程、读取创建时间，验证持锁线程及子进程退出时的互斥量废弃通知，并确认退出的线程和进程从快照中消失，成功时输出 `SESSION_PROCESSES_OK`。后者通过 WMI 的 `Win32_Process` 按当前进程号查询，确认返回的唯一一行具有正确的进程号和程序名，成功时输出 `CIM_OK`。
+
+[MutantLifetime](../tests/mutant-lifetime.cpp) 测试无名互斥量。持锁线程退出后，等待方应收到一次 `WAIT_ABANDONED`，再次取得同一个锁时应返回 `WAIT_OBJECT_0`。探针分别检查单个对象等待、多选一等待和等待全部对象，成功时输出 `MUTANT_LIFETIME_OK`。
 
 运行 [PipeInherit](../tests/pipe-inherit.cpp) 时，父进程会在子进程继承管道后关闭原句柄。检查 `listening`、`connected` 和 `disconnected` 三行均为 `status=0`。子进程应能保留原实例的配额、创建第二个实例，并在重连后通过两个实例分别收发消息。子进程退出后父进程应能重新独占该名称。
 

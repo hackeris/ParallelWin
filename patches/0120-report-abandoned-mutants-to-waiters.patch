@@ -1,0 +1,152 @@
+diff --git a/kernel/src/object.hpp b/kernel/src/object.hpp
+--- a/kernel/src/object.hpp
++++ b/kernel/src/object.hpp
+@@ -105,6 +105,7 @@
+     bool abandoned = false;
+     u64 owner_now() const;
+     u32 depth() const;
++    bool was_abandoned() const;
+     bool drop(u64 tid, i32* before);  // false if the thread does not have it
+     bool waitable() const override { return true; }
+     bool signaled(Thread* t) const override;
+diff --git a/kernel/src/object.cpp b/kernel/src/object.cpp
+--- a/kernel/src/object.cpp
++++ b/kernel/src/object.cpp
+@@ -181,6 +181,7 @@
+ 
+ u64 Mutant::owner_now() const { return cell ? cell->owner : owner; }
+ u32 Mutant::depth() const { return cell ? cell->recursion : recursion; }
++bool Mutant::was_abandoned() const { return cell ? cell->abandoned : abandoned; }
+ 
+ bool Mutant::signaled(Thread* t) const {
+     u64 o = owner_now();
+@@ -190,9 +191,11 @@
+ void Mutant::consume(Thread* t) {
+     u64 tid = t ? t->tid : 0;
+     if (cell) {
++        cell->abandoned = false;
+         cell->owner = tid;
+         cell->recursion++;
+     } else {
++        abandoned = false;
+         owner = tid;
+         ++recursion;
+     }
+diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+--- a/kernel/src/ke.cpp
++++ b/kernel/src/ke.cpp
+@@ -192,8 +192,7 @@
+ void unlock() { state().lock.unlock(); }
+ u64 my_slot_bit() { return g_slot < 0 ? 0 : 1ull << g_slot; }
+ 
+-void wake_holders(u64 slots) {
+-    slots &= ~my_slot_bit();
++static void notify_slots(u64 slots) {
+     State& s = state();
+     while (slots) {
+         int i = __builtin_ctzll(slots);
+@@ -202,6 +201,8 @@
+         futex(&s.slots[i].seq, FUTEX_WAKE, 0x7FFFFFFF);
+     }
+ }
++
++void wake_holders(u64 slots) { notify_slots(slots & ~my_slot_bit()); }
+ 
+ void changed(Cell* c) { wake_holders(c->holders); }
+ 
+@@ -266,6 +267,7 @@
+             c = new_cell(o->type);
+             c->owner = m->owner;
+             c->recursion = m->recursion;
++            c->abandoned = m->abandoned;
+             break;
+         }
+         case ObjType::Job: {
+@@ -396,7 +398,9 @@
+             c->abandoned = true;
+             wake |= c->holders;
+         }
+-    if (wake) wake_holders(wake);
++    // No local signal_changed() accompanies thread exit. Include waiters
++    // in this process as well as processes sharing an inherited handle.
++    if (wake) notify_slots(wake);
+ }
+ 
+ // ---- names --------------------------------------------------------------------------------
+diff --git a/kernel/src/nt/sync.cpp b/kernel/src/nt/sync.cpp
+--- a/kernel/src/nt/sync.cpp
++++ b/kernel/src/nt/sync.cpp
+@@ -148,6 +148,9 @@
+     if (path.empty()) {
+         if (open_only) return st::OBJECT_PATH_SYNTAX_BAD;
+         obj = make();
++        // The owner may exit while another thread waits on an unnamed
++        // mutex too. Track it in the same lifetime list as a named one.
++        if (type == ObjType::Mutant) ke::share(obj);
+     } else {
+         std::lock_guard lk(wait_mutex());
+         ke::Guard g;
+@@ -276,6 +279,33 @@
+                                 [] { return std::shared_ptr<Mutant>(); }, true);
+ }
+ 
++NTSYS(NtQueryMutant) {
++    struct Basic {
++        i32 count;
++        u8 owned, abandoned;
++        u16 pad;
++    };
++    const u32 kind = c.arg32(1);
++    if (kind > 1) return st::INVALID_INFO_CLASS;
++    const u32 size = kind == 0 ? sizeof(Basic) : sizeof(ClientId);
++    if (c.arg32(3) < size) return st::INFO_LENGTH_MISMATCH;
++    auto& as = AddressSpace::get();
++    if (!as.writable(c.arg(2), size) || (c.arg(4) && !as.writable(c.arg(4), sizeof(u32))))
++        return st::ACCESS_VIOLATION;
++    NTSTATUS s;
++    auto m = ref_as<Mutant>(c.arg(0), ObjType::Mutant, s);
++    if (!m) return s;
++    std::lock_guard lk(wait_mutex());
++    ke::Guard g;
++    const u64 owner = m->owner_now();
++    if (kind == 0)
++        *gp<Basic>(c.arg(2)) = {1 - static_cast<i32>(m->depth()), owner == c.th->tid, m->was_abandoned(), 0};
++    else
++        *gp<ClientId>(c.arg(2)) = {owner ? ke::process_of_thread(owner) : 0, owner};
++    if (c.arg(4)) *gp<u32>(c.arg(4)) = size;
++    return st::SUCCESS;
++}
++
+ NTSYS(NtReleaseMutant) {
+     NTSTATUS s;
+     auto m = ref_as<Mutant>(c.arg(0), ObjType::Mutant, s);
+@@ -373,18 +403,25 @@
+         std::optional<ke::Guard> g;
+         if (shared) g.emplace();  // looking and taking are one step for every process
+         auto ready = [&](Object* o) { return !o->waitable() || o->signaled(me); };
++        // Read abandonment and acquire under the same locks. WaitAll must
++        // leave every object alone until the whole set is ready.
++        auto take = [&](Object* o) {
++            const bool abandoned = o->type == ObjType::Mutant && static_cast<Mutant*>(o)->was_abandoned();
++            o->consume(me);
++            return abandoned ? st::ABANDONED : st::SUCCESS;
++        };
+         if (all) {
+             bool ok = true;
+             for (auto& o : objs) ok = ok && ready(o.get());
+             if (ok) {
+-                for (auto& o : objs) o->consume(me);
+-                return st::SUCCESS;
++                NTSTATUS status = st::SUCCESS;
++                for (auto& o : objs) status |= take(o.get());
++                return status;
+             }
+         } else {
+             for (size_t i = 0; i < objs.size(); ++i) {
+                 if (ready(objs[i].get())) {
+-                    objs[i]->consume(me);
+-                    return static_cast<NTSTATUS>(i);
++                    return take(objs[i].get()) + static_cast<NTSTATUS>(i);
+                 }
+             }
+         }
