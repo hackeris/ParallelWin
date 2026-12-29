@@ -30,18 +30,21 @@ constexpr Color second[] = {{0.5f, 0.25f, 0.75f, 0.5f}, {0.25f, 0.75f, 0.5f, 0.2
 
 constexpr char shaders[] = R"(
 struct Vertex { float4 position : SV_Position; nointerpolation float second : TEXCOORD0; };
-Vertex vs(uint id : SV_VertexID) {
+Vertex vs(uint id : SV_VertexID, uint instance : SV_InstanceID) {
     Vertex v;
-    v.second = id >= 3 ? 1 : 0;
+    v.second = id >= 3 ? 1 : instance * 2;
     if (id >= 3) id -= 3;
     v.position = float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
     return v;
 }
 struct Outputs { float4 color : SV_Target0; float4 weight : SV_Target1; };
-Outputs ps(Vertex v) {
+Outputs ps(Vertex v, uint primitive : SV_PrimitiveID) {
     Outputs p;
     p.color = v.second == 0 ? float4(.25, .5, .125, .25) : float4(.375, .125, .5, .375);
     p.weight = v.second == 0 ? float4(.5, .25, .75, .5) : float4(.25, .75, .5, .25);
+    // Vertex and primitive IDs advance together for the list. The
+    // instanced draw starts at primitive zero again for each instance.
+    if (v.second + primitive != 0 && v.second + primitive != 2) p.color = float4(1,0,1,1);
     return p;
 }
 )";
@@ -126,6 +129,14 @@ bool probe(ID3D11Device* device, ID3D11DeviceContext* context, DXGI_FORMAT forma
     const D3D11_VIEWPORT viewport{0, 0, side, side, 0, 1};
     context->RSSetViewports(1, &viewport);
     context->OMSetRenderTargets(1, &target.ptr, nullptr);
+    const unsigned short indices[] = {0, 1, 2, 3, 4, 5};
+    D3D11_BUFFER_DESC index_desc{};
+    index_desc.ByteWidth = sizeof(indices);
+    index_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA data{indices};
+    Com<ID3D11Buffer> index;
+    if (!check(device->CreateBuffer(&index_desc, &data, &index.ptr), "create index buffer")) return false;
+    context->IASetIndexBuffer(index.ptr, DXGI_FORMAT_R16_UINT, 0);
     constexpr D3D11_RENDER_TARGET_BLEND_DESC cases[] = {
         {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_OP_ADD,
          D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC1_ALPHA, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL},
@@ -142,28 +153,35 @@ bool probe(ID3D11Device* device, ID3D11DeviceContext* context, DXGI_FORMAT forma
         Com<ID3D11BlendState> blend;
         if (!check(device->CreateBlendState(&blend_desc, &blend.ptr), "create blend state")) return false;
         for (const auto& constant : constants) {
-            context->ClearRenderTargetView(target.ptr, clear.data());
-            context->OMSetBlendState(blend.ptr, constant.data(), ~0u);
-            context->Draw(6, 0);
-            context->CopyResource(staging.ptr, color.ptr);
-            D3D11_MAPPED_SUBRESOURCE map{};
-            if (!check(context->Map(staging.ptr, 0, D3D11_MAP_READ, 0, &map), "map color")) return false;
-            const auto want = expected(cases[test], constant, srgb);
-            for (UINT y = 0; y < side; ++y) {
-                const auto* row = static_cast<const unsigned char*>(map.pData) + y * map.RowPitch;
-                for (UINT x = 0; x < side; ++x) {
-                    std::array<int, 4> pixel{row[4 * x], row[4 * x + 1], row[4 * x + 2], row[4 * x + 3]};
-                    if (bgra) std::swap(pixel[0], pixel[2]);
-                    for (UINT channel = 0; channel < 4; ++channel) {
-                        if (std::abs(pixel[channel] - want[channel]) <= 2) continue;
-                        std::printf("D3D11_DUAL_SOURCE_FAIL format=%u blend=%u x=%u y=%u rgba=%d,%d,%d,%d expected=%d,%d,%d,%d\n",
-                                    unsigned(format), test, x, y, pixel[0], pixel[1], pixel[2], pixel[3], want[0], want[1], want[2], want[3]);
-                        context->Unmap(staging.ptr, 0);
-                        return false;
+            for (UINT draw = 0; draw < 4; ++draw) {
+                context->ClearRenderTargetView(target.ptr, clear.data());
+                context->OMSetBlendState(blend.ptr, constant.data(), ~0u);
+                switch (draw) {
+                case 0: context->Draw(6, 0); break;
+                case 1: context->DrawIndexed(6, 0, 0); break;
+                case 2: context->DrawInstanced(3, 2, 0, 0); break;
+                case 3: context->DrawIndexedInstanced(3, 2, 0, 0, 0); break;
+                }
+                context->CopyResource(staging.ptr, color.ptr);
+                D3D11_MAPPED_SUBRESOURCE map{};
+                if (!check(context->Map(staging.ptr, 0, D3D11_MAP_READ, 0, &map), "map color")) return false;
+                const auto want = expected(cases[test], constant, srgb);
+                for (UINT y = 0; y < side; ++y) {
+                    const auto* row = static_cast<const unsigned char*>(map.pData) + y * map.RowPitch;
+                    for (UINT x = 0; x < side; ++x) {
+                        std::array<int, 4> pixel{row[4 * x], row[4 * x + 1], row[4 * x + 2], row[4 * x + 3]};
+                        if (bgra) std::swap(pixel[0], pixel[2]);
+                        for (UINT channel = 0; channel < 4; ++channel) {
+                            if (std::abs(pixel[channel] - want[channel]) <= 2) continue;
+                            std::printf("D3D11_DUAL_SOURCE_FAIL format=%u blend=%u draw=%u x=%u y=%u rgba=%d,%d,%d,%d expected=%d,%d,%d,%d\n",
+                                        unsigned(format), test, draw, x, y, pixel[0], pixel[1], pixel[2], pixel[3], want[0], want[1], want[2], want[3]);
+                            context->Unmap(staging.ptr, 0);
+                            return false;
+                        }
                     }
                 }
+                context->Unmap(staging.ptr, 0);
             }
-            context->Unmap(staging.ptr, 0);
         }
     }
     std::printf("D3D11_DUAL_SOURCE format=%u overlapping primitives, blend factors and masks passed\n", unsigned(format));

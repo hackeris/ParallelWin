@@ -1,0 +1,474 @@
+diff --git a/driver/gpu/spirv.hpp b/driver/gpu/spirv.hpp
+--- a/driver/gpu/spirv.hpp
++++ b/driver/gpu/spirv.hpp
+@@ -42,11 +42,12 @@
+     UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7,
+     PushConstant = 9, StorageBuffer = 12, TileImageEXT = 4172
+ };
++constexpr u32 kInputAttachment = 40, kDimSubpassData = 6;
+ constexpr u32 kTileImageColorReadAccessEXT = 4166, kDimTileImageDataEXT = 4173;
+ enum Decoration : u32 {
+     Block = 2, ArrayStride = 6, BuiltIn = 11, NoPerspective = 13, Flat = 14, Patch = 15, Centroid = 16, Sample = 17, NonWritable = 24,
+     NonReadable = 25, Stream = 29, Location = 30, Component = 31, Index = 32, Binding = 33, DescriptorSet = 34, Offset = 35, XfbBuffer = 36,
+-    XfbStride = 37, Coherent = 23, NoContraction = 42,
++    XfbStride = 37, Coherent = 23, NoContraction = 42, InputAttachmentIndex = 43,
+ };
+ enum BuiltInValue : u32 {
+     BPosition = 0, BPointSize = 1, BClipDistance = 3, BCullDistance = 4, BPrimitiveId = 7, BInvocationId = 8, BLayer = 9, BViewportIndex = 10,
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -11,7 +11,7 @@
+ using u32 = uint32_t;
+ 
+ enum class Stage : u8 { Pixel = 0, Vertex = 1, Geometry = 2, Hull = 3, Domain = 4, Compute = 5 };
+-enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter };
++enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment };
+ // As the bytecode numbers them (D3D10_SB_RESOURCE_DIMENSION).
+ enum Dim : u8 { Unknown, Buffer, Tex1D, Tex2D, Tex2DMS, Tex3D, Cube, Tex1DArray, Tex2DArray, Tex2DMSArray, CubeArray };
+ 
+@@ -24,7 +24,7 @@
+ constexpr u32 kMostParts = 32;
+ 
+ // Where a slot is in its stage's descriptor set.
+-constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224;
++constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288;
+ 
+ struct Slot {
+     Kind kind;
+@@ -41,6 +41,7 @@
+ 
+ struct TileBlend {
+     u8 src, dst, op, src_alpha, dst_alpha, op_alpha;
++    bool subpass = false;
+     bool enabled() const { return src != 0; }
+     bool operator==(const TileBlend&) const = default;
+ };
+@@ -52,6 +53,7 @@
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
++    bool list_offsets = false;  // keep SV_VertexID and SV_InstanceID relative to the original draw
+     TileBlend tile_blend{};     // pixel shader: blend both outputs with the current UNORM color attachment
+     u8 patch = 0;               // hull shader: control points that come in
+     u32 pass = 0;               // hull shader: the registers that come in, for one that only passes its control points on
+@@ -62,7 +64,7 @@
+     bool operator==(const Key& o) const {
+         if (texels != o.texels) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
+-        if (tile_blend != o.tile_blend) return false;
++        if (list_offsets != o.list_offsets || tile_blend != o.tile_blend) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i]) return false;
+         for (int i = 0; i < 8; ++i) if (out[i] != o.out[i]) return false;
+         return true;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -125,6 +125,7 @@
+         u32 link = 0;         // its Input or Output variable
+         u32 link_type = 0;    // F, I or U
+         u32 mode = 0;         // interpolation
++        bool varying = false; // the register may also contain system values
+         struct System { u32 name, mask; };
+         std::vector<System> system;
+     };
+@@ -526,7 +527,25 @@
+         }
+         return v;
+     }
++    u32 blend_push_ = 0, subpass_image_ = 0;
++    u32 blend_argument(u32 i) {
++        if (!blend_push_) {
++            const u32 block = m_.own_type(OpTypeStruct, {m_.f32(4), m_.uint(), m_.uint(), m_.uint()});
++            m_.decorate(block, Block);
++            m_.decorate_member(block, 0, Offset, {0});
++            m_.decorate_member(block, 1, Offset, {16});
++            m_.decorate_member(block, 2, Offset, {20});
++            m_.decorate_member(block, 3, Offset, {24});
++            blend_push_ = m_.global(PushConstant, block);
++        }
++        const u32 type = i ? m_.uint() : m_.f32(4);
++        const u32 address = m_.op(OpAccessChain, m_.pointer(PushConstant, type), {blend_push_, m_.cu(i)});
++        return m_.op(OpLoad, type, {address});
++    }
++
+     u32 builtin_uint(u32 b) {
++        if (b == BPrimitiveId && stage_ == Stage::Pixel && key_.tile_blend.subpass)
++            return blend_argument(1);  // pre-split primitive number, per instance
+         u32 v = builtin(b, Input, m_.sint(), true);
+         if (b == BPrimitiveId && stage_ == Stage::Pixel) m_.cap(2);  // Geometry
+         return m_.op(OpBitcast, m_.uint(), {m_.op(OpLoad, m_.sint(), {v})});
+@@ -544,7 +563,10 @@
+         if (r.var || r.link) return r;
+         T t = stage_ == Stage::Vertex && i < 32 ? T(key_.in[i] == 1 ? U : key_.in[i] == 2 ? I : F) : F;
+         r.link_type = t;
+-        if (r.system.empty() || arrayed_input()) {
++        // DXBC may pack a varying and SV_PrimitiveID into different
++        // lanes of one register. Load the varying before overwriting
++        // only those components that come from system values.
++        if (r.system.empty() || arrayed_input() || r.varying) {
+             u32 ty = type(t, 4);
+             if (arrayed_input()) ty = m_.array(ty, std::max(vertices_, 1u));
+             r.link = m_.global(Input, ty);
+@@ -656,7 +678,12 @@
+                     m_.cap(4427);  // DrawParameters
+                     u32 a = m_.op(OpLoad, m_.sint(), {builtin(vertex ? BVertexIndex : BInstanceIndex, Input, m_.sint())});
+                     u32 b = m_.op(OpLoad, m_.sint(), {builtin(vertex ? BBaseVertex : BBaseInstance, Input, m_.sint())});
+-                    one(m_.op(OpISub, m_.sint(), {a, b}));
++                    u32 id = m_.op(OpISub, m_.sint(), {a, b});
++                    if (key_.list_offsets) {
++                        const u32 offset = m_.op(OpBitcast, m_.sint(), {blend_argument(vertex ? 2 : 3)});
++                        id = m_.op(OpIAdd, m_.sint(), {id, offset});
++                    }
++                    one(id);
+                     break;
+                 }
+                 case N_PRIMITIVE_ID: one(builtin_uint(BPrimitiveId)); break;
+@@ -713,12 +740,25 @@
+         const u32 vec = m_.f32(4);
+         const u32 zero = m_.null(vec);
+         const u32 one = m_.splat(m_.cf(1), vec, 4);
+-        m_.cap(kTileImageColorReadAccessEXT);
+-        m_.ext("SPV_EXT_shader_tile_image");
+-        const u32 image = m_.type(OpTypeImage, {m_.f32(), kDimTileImageDataEXT, 0, 0, 0, 2, 0});
+-        const u32 tile = m_.global(TileImageEXT, image);
+-        m_.decorate(tile, Location, {0});
+-        const u32 dest = m_.op(OpColorAttachmentReadEXT, vec, {m_.op(OpLoad, image, {tile})});
++        u32 dest;
++        if (key_.tile_blend.subpass) {
++            m_.cap(kInputAttachment);
++            const u32 image = m_.type(OpTypeImage, {m_.f32(), kDimSubpassData, 0, 0, 0, 2, 0});
++            if (!subpass_image_) {
++                subpass_image_ = m_.global(UniformConstant, image);
++                m_.decorate(subpass_image_, InputAttachmentIndex, {0});
++                slot(Kind::InputAttachment, Tex2D, 0, kAttachment, subpass_image_);
++            }
++            const u32 tile = m_.op(OpLoad, image, {subpass_image_});
++            dest = m_.op(OpImageRead, vec, {tile, m_.null(m_.sint(2))});
++        } else {
++            m_.cap(kTileImageColorReadAccessEXT);
++            m_.ext("SPV_EXT_shader_tile_image");
++            const u32 image = m_.type(OpTypeImage, {m_.f32(), kDimTileImageDataEXT, 0, 0, 0, 2, 0});
++            const u32 tile = m_.global(TileImageEXT, image);
++            m_.decorate(tile, Location, {0});
++            dest = m_.op(OpColorAttachmentReadEXT, vec, {m_.op(OpLoad, image, {tile})});
++        }
+         const auto second_output = out_.find(1);
+         const u32 weight = second_output == out_.end() ? zero : m_.op(OpLoad, vec, {second_output->second.var});
+ 
+@@ -727,14 +767,7 @@
+         const u32 second = clamp(weight);
+         u32 blend_constant = 0;
+         const auto constant = [&] {
+-            if (!blend_constant) {
+-                const u32 block = m_.own_type(OpTypeStruct, {vec});
+-                m_.decorate(block, Block);
+-                m_.decorate_member(block, 0, Offset, {0});
+-                const u32 push = m_.global(PushConstant, block);
+-                const u32 value = m_.op(OpAccessChain, m_.pointer(PushConstant, vec), {push, m_.cu(0)});
+-                blend_constant = clamp(m_.op(OpLoad, vec, {value}));
+-            }
++            if (!blend_constant) blend_constant = clamp(blend_argument(0));
+             return blend_constant;
+         };
+         const auto alpha = [&](u32 v) { return m_.op(OpVectorShuffle, vec, {v, v, 3, 3, 3, 3}); };
+@@ -1183,7 +1216,8 @@
+             u32 i = o.dims == 2 ? o.idx[1].imm : o.idx[0].imm;
+             if (i >= 32) fail("an input register over 31");
+             Reg& r = in_[i];
+-            if (op == DCL_INPUT_PS || op == DCL_INPUT_PS_SIV || op == DCL_INPUT_PS_SGV) r.mode = token >> 11 & 0xF;
++            if (op == DCL_INPUT_PS) r.varying = true;
++            if (op == DCL_INPUT_PS || (!r.varying && (op == DCL_INPUT_PS_SIV || op == DCL_INPUT_PS_SGV))) r.mode = token >> 11 & 0xF;
+             if (op != DCL_INPUT && op != DCL_INPUT_PS) {
+                 u32 name = code_[at_] & 0xFFFF;
+                 if (!arrayed_input()) r.system.push_back({name, o.mask});
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -210,7 +210,10 @@
+ VkImageUsageFlags image_usage(u32 bind, bool depth) {
+     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+     if (bind & 0x8) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+-    if (bind & 0x20) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++    if (bind & 0x20) {
++        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++        if (g_old && !g_can.dualSrcBlend) usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
++    }
+     if (depth && (bind & 0x40)) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+     if (bind & 0x80) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+     return usage;
+@@ -1282,7 +1285,7 @@
+             constexpr u32 n = 1024;
+             VkDescriptorPoolSize z[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, n * 4}, {VK_DESCRIPTOR_TYPE_SAMPLER, n * 4}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n * 6},
+                                         {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, n}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n * 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n},
+-                                        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, n}};
++                                        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, n}, {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, n}};
+             VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, n, u32(std::size(z)), z};
+             VkDescriptorPool p;
+             VK(vkCreateDescriptorPool(g_dev, &pi, nullptr, &p));
+@@ -1315,6 +1318,7 @@
+ VkDescriptorType descriptor_type(dxbc::Kind k) {
+     using dxbc::Kind;
+     switch (k) {
++    case Kind::InputAttachment: return VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+     case Kind::Constants: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+     case Kind::Sampler: return VK_DESCRIPTOR_TYPE_SAMPLER;
+     case Kind::Texture: return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+@@ -1471,6 +1475,11 @@
+ std::unordered_map<Bytes, VkPipelineLayout, BytesHash> g_pipeline_layouts;
+ VkDescriptorSetLayout g_empty_set;
+ 
++// Push constants shared by the two stages. The fragment shader reads
++// the blend constant and primitive ID. The vertex shader reads the two
++// base offsets when a list is submitted one primitive at a time.
++constexpr VkShaderStageFlags kBlendStages = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_VERTEX_BIT;
++
+ VkPipelineLayout pipeline_layout(const VkDescriptorSetLayout* sets, u32 n, bool tile_blend = false) {
+     Bytes k;
+     k.b.assign(reinterpret_cast<const u8*>(sets), reinterpret_cast<const u8*>(sets + n));
+@@ -1478,7 +1487,7 @@
+     auto& l = g_pipeline_layouts[k];
+     if (!l) {
+         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, n, sets};
+-        const VkPushConstantRange blend_factor{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float)};
++        const VkPushConstantRange blend_factor{kBlendStages, 0, 4 * sizeof(float) + 3 * sizeof(u32)};
+         if (tile_blend) {
+             li.pushConstantRangeCount = 1;
+             li.pPushConstantRanges = &blend_factor;
+@@ -1492,6 +1501,7 @@
+ // same: the pipelines are made for one that loads everything.
+ struct PassKey {
+     VkFormat color[8], deep;
++    u32 input;           // read color 0 from the same subpass
+     u32 samples, clears;  // clears: a bit for each colour, 0x100 depth, 0x200 stencil
+ };
+ struct PassHash {
+@@ -1524,6 +1534,16 @@
+     s.pColorAttachments = color;
+     s.pDepthStencilAttachment = k.deep ? &deep : nullptr;
+     VkRenderPassCreateInfo i{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, n, a, 1, &s, 0, nullptr};
++    // Read the previous primitive's result in the fragment shader. An
++    // explicit by-region barrier in this subpass orders each such read.
++    VkSubpassDependency self{0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT};
++    if (k.input) {
++        s.inputAttachmentCount = 1;
++        s.pInputAttachments = color;
++        i.dependencyCount = 1;
++        i.pDependencies = &self;
++    }
+     VK(vkCreateRenderPass(g_dev, &i, nullptr, &it->second));
+     return it->second;
+ }
+@@ -1546,7 +1566,7 @@
+ struct Pipeline {
+     VkPipeline pipeline = {};
+     VkPipelineLayout layout = {};
+-    bool tile_blend = false;
++    bool tile_blend = false, input = false;
+ };
+ struct KeyHash {
+     size_t operator()(const PipelineKey& k) const { return hash(&k, sizeof k); }
+@@ -1611,6 +1631,7 @@
+         n = std::max(n, set_of(i) + 1);
+     }
+     p.tile_blend = k.stage[0] && k.stage[0]->key.tile_blend.enabled();
++    p.input = p.tile_blend && k.stage[0]->key.tile_blend.subpass;
+     p.layout = pipeline_layout(sets, n, p.tile_blend);
+     std::vector<VkPipelineShaderStageCreateInfo> stages;
+     for (u32 i = 0; i < 5; ++i)
+@@ -1711,6 +1732,7 @@
+     if (g_old) {
+         PassKey pass{};
+         memcpy(pass.color, k.color, sizeof pass.color);
++        pass.input = p.input;
+         pass.deep = k.depth;
+         pass.samples = k.samples;
+         gi.pNext = nullptr;
+@@ -1771,7 +1793,7 @@
+ 
+ // What the command buffer has. Everything is set again when `g_fresh` says so.
+ struct Recorded {
+-    bool rendering = false;
++    bool rendering = false, input = false;
+     bool fresh = true;       // nothing is set in this command buffer
+     bool state = true;       // some dynamic state changed
+     bool vertices = true;
+@@ -1817,7 +1839,8 @@
+     return x;
+ }
+ 
+-void render_to(const std::shared_ptr<View>* color, u32 n, const std::shared_ptr<View>& depth, VkExtent2D none) {
++void render_to(const std::shared_ptr<View>* color, u32 n, const std::shared_ptr<View>& depth, VkExtent2D none, bool input = false) {
++    g_rec.input = input;
+     before_use();
+     VkRenderingAttachmentInfo a[8], d{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, s;
+     u32 w = ~0u, h = ~0u, layers = ~0u;
+@@ -1852,6 +1875,7 @@
+     });
+     if (g_old) {
+         PassKey k{};
++        k.input = input;
+         k.samples = 1;
+         VkImageView views[9];
+         VkClearValue clears[9];
+@@ -1909,7 +1933,7 @@
+ 
+ VkSampleCountFlagBits samples_of(u32 n) { return VkSampleCountFlagBits(n ? n : 1); }
+ 
+-bool begin_rendering() {
++bool begin_rendering(bool input) {
+     auto& t = g_ctx->targets;
+     if (g_rec.rendering) return true;
+     std::shared_ptr<View> c[8], d = t.depth ? g_views[t.depth] : nullptr;
+@@ -1927,7 +1951,7 @@
+     }
+     VkExtent2D none{1, 1};
+     if (g_ctx->viewports.count) none = {u32(std::max(1.f, g_ctx->viewports.v[0][0] + g_ctx->viewports.v[0][2])), u32(std::max(1.f, g_ctx->viewports.v[0][1] + g_ctx->viewports.v[0][3]))};
+-    render_to(c, n, d, none);
++    render_to(c, n, d, none, input);
+     return true;
+ }
+ 
+@@ -1971,6 +1995,7 @@
+     VkImageViewUsageCreateInfo u{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+     u.usage = c.kind == ViewKind::Texture ? VK_IMAGE_USAGE_SAMPLED_BIT : c.kind == ViewKind::Target ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+             : c.kind == ViewKind::Depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
++    if (c.kind == ViewKind::Target && g_old && !g_can.dualSrcBlend) u.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+     i.pNext = &u;
+     VkImageView v;
+     if (VkResult r = vkCreateImageView(g_dev, &i, nullptr, &v)) {
+@@ -2131,13 +2156,19 @@
+                     d.pBufferInfo = &bi.back();
+                 };
+                 View* view = nullptr;
+-                if (x.binding >= dxbc::kUavs) {
++                if (x.kind == dxbc::Kind::InputAttachment) {
++                    view = g_views.get(g_ctx->targets.target[0]);
++                } else if (x.binding >= dxbc::kUavs) {
+                     u32 i = x.slot;
+                     if (i >= uav_start && i < uav_start + uav_count) view = g_views.get(uavs[i - uav_start]);
+                 } else if (x.binding >= dxbc::kResources) {
+                     view = g_views.get(s.textures[x.slot]);
+                 }
+                 switch (x.kind) {
++                case dxbc::Kind::InputAttachment:
++                    ii.push_back({{}, view->view, VK_IMAGE_LAYOUT_GENERAL});
++                    d.pImageInfo = &ii.back();
++                    break;
+                 case dxbc::Kind::Constants:
+                     bi.push_back({buffers[cb] ? buffers[cb] : g_nothing[0].buffer, 0, buffers[cb] ? 65536 : VK_WHOLE_SIZE});
+                     ++cb;
+@@ -2246,8 +2277,11 @@
+     return false;
+ }
+ 
++// The legacy render pass can use an input attachment, but only where
++// we can establish raster order by separating the primitives of a draw.
++bool g_split_lists = false;
+ const BlendTarget* tile_blend(const Context& x) {
+-    if (!g_tile_blend) return nullptr;
++    if (!g_tile_blend && !g_split_lists) return nullptr;
+     const auto* blend = g_blends.get(x.blend);
+     const auto* target = g_views.get(x.targets.target[0]);
+     if (!blend || !blend->is.target[0].enable || !uses_second_source(blend->is.target[0]) ||
+@@ -2328,7 +2362,8 @@
+     if (k.blend[0].enable && g_can.dualSrcBlend) key[0].dual_source = uses_second_source(k.blend[0]);
+     if (sh[0]) {
+         if (const auto* b = tile_blend(x)) {
+-            key[0].tile_blend = {u8(b->src), u8(b->dst), u8(b->op), u8(b->src_alpha), u8(b->dst_alpha), u8(b->op_alpha)};
++            key[0].tile_blend = {u8(b->src), u8(b->dst), u8(b->op), u8(b->src_alpha), u8(b->dst_alpha), u8(b->op_alpha), g_split_lists};
++            key[1].list_offsets = g_split_lists;
+             k.blend[0].enable = 0;
+         }
+     }
+@@ -2488,10 +2523,11 @@
+     if (!g_ctx || !prepare_pipeline()) return false;
+     auto& x = *g_ctx;
+     // Moving buffers and textures into place may need work outside of rendering: there is none now.
++    if (g_rec.rendering && g_rec.input != g_pipe->input) end_rendering();
+     start_queries();
+-    begin_rendering();
++    begin_rendering(g_pipe->input);
+     if (g_pipe->tile_blend && (g_rec.state || g_rec.layout != g_pipe->layout))
+-        vkCmdPushConstants(g_cmd, g_pipe->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(x.factor), x.factor);
++        vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 0, sizeof(x.factor), x.factor);
+     if (g_rec.pipeline != g_pipe->pipeline) {
+         vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe->pipeline);
+         g_rec.pipeline = g_pipe->pipeline;
+@@ -2587,8 +2623,12 @@
+ 
+ // Everything around a draw, whose commands f gives.
+ template <typename F>
+-void draw(F f, u32 first = 0, u32 count = 0) {
++void draw(F f, u32 first = 0, u32 count = 0, bool list = false) {
+     if (!g_ctx) return;
++    if (g_split_lists != list) {
++        g_split_lists = list;
++        g_rec.pipeline_dirty = true;
++    }
+     bool stepped = step_instances(first, count);
+     g_passes = two_passes() ? 2 : 1;
+     for (u32 i = 0; i < g_passes; ++i) {
+@@ -2604,6 +2644,34 @@
+         std::fill_n(g_stepped, 33, Stepped{});
+         g_rec.vertices = true;
+     }
++}
++
++// A single primitive cannot cover a sample twice. A list may overlap
++// itself, so a whole-draw destination pass followed by a source pass would
++// blend against the wrong color. Keep the subpass and pipeline bound.
++void draw_direct(const DrawCmd& k, bool indexed) {
++    if (!g_ctx) return;
++    const u32 topology = g_ctx->topology;
++    const u32 step = topology == 1 ? 1 : topology == 2 ? 2 : topology == 4 ? 3 : 0;
++    const bool list = step && g_old && !g_can.dualSrcBlend && !g_tile_blend && !g_ctx->stage[2].shader;
++    auto issue = [&](u32 n, u32 instances, u32 start, u32 instance) {
++        if (indexed) vkCmdDrawIndexed(g_cmd, n, instances, start, k.base, instance);
++        else vkCmdDraw(g_cmd, n, instances, start, instance);
++    };
++    draw([&] {
++        if (!g_pipe->input) return issue(k.count, k.instances, k.start, k.first_instance);
++        const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
++                                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT};
++        for (u32 i = 0; i < k.instances; ++i) {
++            for (u32 p = 0; p < k.count / step; ++p) {
++                vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                                     VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, nullptr, 0, nullptr);
++                const u32 ids[]{p, indexed ? 0 : p * step, i};
++                vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 16, sizeof ids, ids);
++                issue(step, 1, k.start + p * step, k.first_instance + i);
++            }
++        }
++    }, k.first_instance, k.instances, list);
+ }
+ 
+ bool before_dispatch() {
+@@ -3499,7 +3567,10 @@
+     case Op::Targets: {
+         auto& k = as<TargetsCmd>(c);
+         bool same = !memcmp(k.target, x.targets.target, sizeof k.target) && k.depth == x.targets.depth;
+-        if (!same) end_rendering();
++        if (!same) {
++            end_rendering();
++            if (g_old && !g_can.dualSrcBlend) x.stage[0].dirty = true;
++        }
+         if (k.uav_count || x.targets.uav_count) {
+             end_rendering();
+             g_dirty = true;
+@@ -3604,12 +3675,12 @@
+ 
+     case Op::Draw: {
+         auto& k = as<DrawCmd>(c);
+-        draw([&] { vkCmdDraw(g_cmd, k.count, k.instances, k.start, k.first_instance); }, k.first_instance, k.instances);
++        draw_direct(k, false);
+         break;
+     }
+     case Op::DrawIndexed: {
+         auto& k = as<DrawCmd>(c);
+-        if (x.index) draw([&] { vkCmdDrawIndexed(g_cmd, k.count, k.instances, k.start, k.base, k.first_instance); }, k.first_instance, k.instances);
++        if (x.index) draw_direct(k, true);
+         break;
+     }
+     case Op::DrawIndirect: {
