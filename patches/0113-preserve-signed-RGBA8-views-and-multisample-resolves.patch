@@ -1,0 +1,622 @@
+diff --git a/driver/gpu/spirv.hpp b/driver/gpu/spirv.hpp
+--- a/driver/gpu/spirv.hpp
++++ b/driver/gpu/spirv.hpp
+@@ -57,7 +57,8 @@
+ };
+ enum Glsl : u32 {
+     Trunc = 3, RoundEven = 2, FAbs = 4, Floor = 8, Ceil = 9, Fract = 10, Sin = 13, Cos = 14, Exp2 = 29, Log2 = 30, Sqrt = 31,
+-    InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41, SMax = 42, Fma = 50, PackHalf2x16 = 58, UnpackHalf2x16 = 62, FindILsb = 73,
++    InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41, SMax = 42, Fma = 50, PackSnorm4x8 = 54, PackUnorm4x8 = 55,
++    PackHalf2x16 = 58, UnpackHalf2x16 = 62, UnpackSnorm4x8 = 63, UnpackUnorm4x8 = 64, FindILsb = 73,
+     FindSMsb = 74, FindUMsb = 75, InterpolateAtCentroid = 76, InterpolateAtSample = 77, InterpolateAtOffset = 78, NMin = 79, NMax = 80,
+     NClamp = 81,
+ };
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -54,7 +54,8 @@
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
+     bool list_offsets = false;  // keep SV_VertexID and SV_InstanceID relative to the original draw
+-    TileBlend tile_blend{};     // pixel shader: blend both outputs with the current UNORM color attachment
++    u32 snorm8 = 0;            // color outputs packed as signed RGBA bytes into UNORM attachments
++    TileBlend tile_blend{};     // pixel shader: blend against the current color attachment
+     u8 patch = 0;               // hull shader: control points that come in
+     u32 pass = 0;               // hull shader: the registers that come in, for one that only passes its control points on
+     std::map<u32, Texels> texels;  // by SRV slot, where it is not the usual
+@@ -64,7 +65,7 @@
+     bool operator==(const Key& o) const {
+         if (texels != o.texels) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
+-        if (list_offsets != o.list_offsets || tile_blend != o.tile_blend) return false;
++        if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i]) return false;
+         for (int i = 0; i < 8; ++i) if (out[i] != o.out[i]) return false;
+         return true;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -613,7 +613,8 @@
+             info_.outputs |= 1u << (i & 31);
+         }
+         if (stage_ == Stage::Hull) return r;
+-        bool direct = !tile_output && r.system.empty() && t == F && !index_out_ && key_.so.empty();
++        const bool packed = stage_ == Stage::Pixel && i < 8 && (key_.snorm8 & (1u << i));
++        bool direct = !packed && !tile_output && r.system.empty() && t == F && !index_out_ && key_.so.empty();
+         if (direct) {
+             r.var = r.link;
+             r.storage = Output;
+@@ -762,7 +763,11 @@
+         const auto second_output = out_.find(1);
+         const u32 weight = second_output == out_.end() ? zero : m_.op(OpLoad, vec, {second_output->second.var});
+ 
+-        const auto clamp = [&](u32 v) { return m_.glsl(NClamp, vec, {v, zero, one}); };
++        const bool signed_target = key_.snorm8 & 1;
++        if (signed_target)
++            dest = m_.glsl(UnpackSnorm4x8, vec, {m_.glsl(PackUnorm4x8, m_.uint(), {dest})});
++        const u32 low = signed_target ? m_.splat(m_.cf(-1.f), vec, 4) : zero;
++        const auto clamp = [&](u32 v) { return m_.glsl(NClamp, vec, {v, low, one}); };
+         source = clamp(source);
+         const u32 second = clamp(weight);
+         u32 blend_constant = 0;
+@@ -833,7 +838,9 @@
+                 return value = m_.op(OpLoad, m_.f32(4), {from});
+             };
+             if (r.link && (r.link != r.var || out_array_)) {
+-                const u32 value = i == 0 && key_.tile_blend.enabled() ? blend_with_tile(whole()) : whole();
++                u32 value = i == 0 && key_.tile_blend.enabled() ? blend_with_tile(whole()) : whole();
++                if (stage_ == Stage::Pixel && i < 8 && (key_.snorm8 & (1u << i)))
++                    value = m_.glsl(UnpackUnorm4x8, m_.f32(4), {m_.glsl(PackSnorm4x8, m_.uint(), {value})});
+                 m_.put(OpStore, {r.link, as(value, F, T(r.link_type), 4)});
+             }
+             for (auto& s : r.system) {
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -55,6 +55,7 @@
+ #include "bptc.hpp"
+ #include "dxbc.hpp"
+ #include "formats.hpp"
++#include "snorm8.hpp"
+ 
+ using namespace gpu;
+ 
+@@ -218,8 +219,16 @@
+     return usage;
+ }
+ 
++bool g_signed_target = false;
++
+ #ifdef __OHOS__
+ void init_multisample_caps(bool tell) {
++    // DXGI requires the same sample-count mask for the entire RGBA8
++    // family. The signed view needs both renderable and sampleable images.
++    const u8 fp = g_header->formats[10], raw = g_header->formats[28], signed8 = g_header->formats[31];
++    g_signed_target = !(signed8 & Target) && (signed8 & Sampled) &&
++                      (raw & Sampled) && (raw & Target) && (fp & Target) && (fp & Blendable) && (fp & Sampled);
++    if (g_signed_target) g_header->formats[31] |= Target | Blendable;
+     u8 family_counts[kDxgiFormats];
+     std::fill(std::begin(family_counts), std::end(family_counts), kSampleCounts);
+     auto query = [](const Format& format, bool depth, bool sampled) -> u8 {
+@@ -234,7 +243,7 @@
+     };
+     for (u32 i = 1; i < kDxgiFormats; ++i) {
+         const u8 features = g_header->formats[i];
+-        const Format format = format_of(i);
++        const Format format = format_of(g_signed_target && i == 31 ? 10 : i);
+         if (format.block > 1 || !(format.color || format.depth)) continue;
+         const bool color = (features & Target) && i != 40 && i != 55;  // typed depth-only formats
+         const bool depth = features & Depth;
+@@ -255,6 +264,8 @@
+             counts &= query(format, true, false);
+             load &= query(format, true, true);
+         }
++        if (g_signed_target && i == 31)
++            counts &= g_can.sampleRateShading ? load & query(format_of(28), false, true) : 0;
+         family_counts[family] &= counts;
+         const bool plane = i == 21 || i == 22 || i == 46 || i == 47;
+         const bool depth_only = i == 20 || i == 40 || i == 45 || i == 55;
+@@ -1004,6 +1015,9 @@
+     VkFormat format = VK_FORMAT_UNDEFINED;
+     u32 width = 0, height = 0, samples = 1, type = 0;
+     std::shared_ptr<Image> image;
++    bool signed8 = false;
++    std::shared_ptr<Image> snorm;
++    VkImageView snorm_view = {};
+     std::vector<std::pair<u32, VkImageView>> other;  // the same as other dimensions
+ };
+ struct Variant {
+@@ -1546,7 +1560,7 @@
+     Variant* stage[5];
+     u32 layout, topology;
+     BlendTarget blend[8];
+-    u32 coverage, sample_mask, samples;
++    u32 coverage, sample_mask, samples, snorm_work;
+     VkFormat color[8], depth, stencil;
+     u32 fill, clip, bias, streams;
+     Baked baked;
+@@ -1554,6 +1568,7 @@
+ struct Pipeline {
+     VkPipeline pipeline = {};
+     VkPipelineLayout layout = {};
++    u32 snorm_work = 0;
+     bool tile_blend = false, input = false;
+ };
+ struct KeyHash {
+@@ -1618,6 +1633,7 @@
+         set = v->set;
+         n = std::max(n, set_of(i) + 1);
+     }
++    p.snorm_work = k.snorm_work;
+     p.tile_blend = k.stage[0] && k.stage[0]->key.tile_blend.enabled();
+     p.input = p.tile_blend && k.stage[0]->key.tile_blend.subpass;
+     p.layout = pipeline_layout(sets, n, p.tile_blend);
+@@ -1781,6 +1797,7 @@
+ 
+ // What the command buffer has. Everything is set again when `g_fresh` says so.
+ struct Recorded {
++    u32 snorm_work = 0;
+     bool rendering = false, input = false;
+     bool fresh = true;       // nothing is set in this command buffer
+     bool state = true;       // some dynamic state changed
+@@ -1807,35 +1824,46 @@
+ std::shared_ptr<QuerySlot> g_counting[kPools];
+ bool g_restart = false;  // the queries that are open have to begin again
+ 
++void sync_snorm(View& v, bool store);
++std::vector<std::shared_ptr<View>> g_snorm_targets;
++
+ void end_rendering() {
+     if (!g_rec.rendering) return;
+     if (g_old) vkCmdEndRenderPass(g_cmd);
+     else vkCmdEndRendering(g_cmd);
+     g_rec.rendering = false;
+     g_dirty = true;
+-}
+-
+-VkClearValue clear_value(const ClearCmd& c, const View& v) {
++    for (auto& view : g_snorm_targets) sync_snorm(*view, true);
++    g_snorm_targets.clear();
++}
++
++VkClearValue clear_value(const ClearCmd& c, const View& v, bool working = false) {
+     VkClearValue x{};
+     if (v.is.kind == ViewKind::Depth) {
+         x.depthStencil = {c.f[0], c.u[1]};
+     } else if (v.type) {  // integers get the number itself
+         for (int i = 0; i < 4; ++i) v.type == 1 ? x.color.uint32[i] = c.f[i] > 0 ? u32(c.f[i]) : 0 : x.color.int32[i] = int32_t(c.f[i]);
++    } else if (v.signed8) {
++        for (u32 i = 0; i < 4; ++i) {
++            const int q = int(std::nearbyint(std::clamp(std::isnan(c.f[i]) ? 0.f : c.f[i], -1.f, 1.f) * 127.f));
++            x.color.float32[i] = working ? float(q) / 127.f : float(u8(q)) / 255.f;
++        }
+     } else {
+         memcpy(x.color.float32, c.f, 16);
+     }
+     return x;
+ }
+ 
+-void render_to(const std::shared_ptr<View>* color, u32 n, const std::shared_ptr<View>& depth, VkExtent2D none, bool input = false) {
++void render_to(const std::shared_ptr<View>* color, u32 n, const std::shared_ptr<View>& depth, VkExtent2D none, bool input = false, u32 snorm_work = 0) {
++    g_rec.snorm_work = snorm_work;
+     g_rec.input = input;
+     before_use();
+     VkRenderingAttachmentInfo a[8], d{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, s;
+     u32 w = ~0u, h = ~0u, layers = ~0u;
+-    auto attach = [&](VkRenderingAttachmentInfo& i, const std::shared_ptr<View>& v, u32 aspect) {
++    auto attach = [&](VkRenderingAttachmentInfo& i, const std::shared_ptr<View>& v, u32 aspect, bool working = false) {
+         i = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+         if (!v || !v->view) return;
+-        i.imageView = v->view;
++        i.imageView = working ? v->snorm_view : v->view;
+         i.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+         i.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+         i.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+@@ -1843,10 +1871,16 @@
+         for (auto& c : g_clears)
+             if (c.view == v && (!aspect || (c.is.flags & aspect))) {
+                 i.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+-                i.clearValue = clear_value(c.is, *v);
++                i.clearValue = clear_value(c.is, *v, working);
+             }
+     };
+-    for (u32 i = 0; i < n; ++i) attach(a[i], color[i], 0);
++    for (u32 i = 0; i < n; ++i) {
++        const bool working = snorm_work & (1u << i);
++        attach(a[i], color[i], 0, working);
++        if (!a[i].imageView || !working) continue;
++        if (a[i].loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) sync_snorm(*color[i], false);
++        g_snorm_targets.push_back(color[i]);
++    }
+     VkRenderingInfo r{VK_STRUCTURE_TYPE_RENDERING_INFO};
+     if (depth) {
+         attach(d, depth, 1);
+@@ -1870,7 +1904,7 @@
+         u32 m = 0;
+         for (u32 i = 0; i < n; ++i) {
+             if (!a[i].imageView) continue;
+-            k.color[i] = color[i]->format;
++            k.color[i] = (snorm_work & (1u << i)) ? VK_FORMAT_R16G16B16A16_SFLOAT : color[i]->format;
+             k.samples = color[i]->samples;
+             k.clears |= u32(a[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) << i;
+             views[m] = a[i].imageView, clears[m++] = a[i].clearValue;
+@@ -1921,7 +1955,7 @@
+ 
+ VkSampleCountFlagBits samples_of(u32 n) { return VkSampleCountFlagBits(n ? n : 1); }
+ 
+-bool begin_rendering(bool input) {
++bool begin_rendering(bool input, u32 snorm_work) {
+     auto& t = g_ctx->targets;
+     if (g_rec.rendering) return true;
+     std::shared_ptr<View> c[8], d = t.depth ? g_views[t.depth] : nullptr;
+@@ -1939,7 +1973,7 @@
+     }
+     VkExtent2D none{1, 1};
+     if (g_ctx->viewports.count) none = {u32(std::max(1.f, g_ctx->viewports.v[0][0] + g_ctx->viewports.v[0][2])), u32(std::max(1.f, g_ctx->viewports.v[0][1] + g_ctx->viewports.v[0][3]))};
+-    render_to(c, n, d, none, input);
++    render_to(c, n, d, none, input, snorm_work);
+     return true;
+ }
+ 
+@@ -2001,6 +2035,33 @@
+     return v.other.back().second;
+ }
+ 
++std::shared_ptr<Image> allocate_image(const ImageCmd& c);
++
++// Only blending without ordered framebuffer reads needs this attachment.
++// Its contents are rounded back to SNORM at the end of each D3D draw.
++bool ensure_snorm_attachment(View& v) {
++    if (v.snorm_view) return true;
++    if (!v.snorm) {
++        ImageCmd work{};
++        work.format = 10; // R16G16B16A16_FLOAT
++        work.dimension = 2;
++        work.width = v.width;
++        work.height = v.height;
++        work.layers = std::max(1u, v.is.count);
++        work.samples = v.samples;
++        work.mips = 1;
++        work.bind = 0x28;
++        v.snorm = allocate_image(work);
++        if (!v.snorm) return false;
++    }
++    auto attachment = v.is;
++    attachment.format = v.snorm->is.format;
++    attachment.mip = attachment.first = 0;
++    if (v.image->is.dimension == 1) attachment.dimension = v.is.count > 1 ? dxbc::Tex2DArray : dxbc::Tex2D;
++    v.snorm_view = make_view(attachment, *v.snorm, attachment.dimension, nullptr);
++    return v.snorm_view != VK_NULL_HANDLE;
++}
++
+ void create_view(const ViewCmd& c) {
+     auto v = std::make_shared<View>();
+     v->is = c;
+@@ -2018,10 +2079,13 @@
+         auto im = g_images[c.resource];
+         if (!im) return;
+         v->image = im;
+-        v->view = make_view(c, *im, c.dimension, &v->format);
+         v->width = im->width(c.mip);
+         v->height = im->height(c.mip);
+         v->samples = std::max(1u, im->is.samples);
++        v->signed8 = g_signed_target && c.kind == ViewKind::Target && c.format == 31;
++        auto attachment = c;
++        if (v->signed8) attachment.format = 28;
++        v->view = make_view(attachment, *im, c.dimension, &v->format);
+     }
+     g_views[c.id] = v;
+ }
+@@ -2271,8 +2335,8 @@
+     if (!g_tile_blend && !g_split_lists) return nullptr;
+     const auto* blend = g_blends.get(x.blend);
+     const auto* target = g_views.get(x.targets.target[0]);
+-    if (!blend || !blend->is.target[0].enable || !uses_second_source(blend->is.target[0]) ||
+-        !target || !target->view || target->samples != 1 ||
++    if (!blend || !blend->is.target[0].enable || !target || !target->view || target->samples != 1 ||
++        (!target->signed8 && !uses_second_source(blend->is.target[0])) ||
+         !(g_header->formats[target->is.format] & Blendable)) return nullptr;
+     switch (target->format) {
+     case VK_FORMAT_R8G8B8A8_UNORM:
+@@ -2332,6 +2396,7 @@
+     auto* blend = g_blends.get(x.blend);
+     auto* raster = g_rasters.get(x.raster);
+     u32 samples = 0;
++    u32 signed_mask = 0;
+     dxbc::Key key[5];
+     for (u32 i = 0; i < 8; ++i) {
+         k.blend[i] = {0, 2, 1, 1, 2, 1, 1, 0xF};
+@@ -2340,6 +2405,7 @@
+             k.blend[i].mask = 0;
+             continue;
+         }
++        if (v->signed8) signed_mask |= 1u << i;
+         k.color[i] = v->format;
+         samples = v->samples;
+         key[0].out[i] = v->type;
+@@ -2350,8 +2416,25 @@
+     if (sh[0]) {
+         if (const auto* b = tile_blend(x)) {
+             key[0].tile_blend = {u8(b->src), u8(b->dst), u8(b->op), u8(b->src_alpha), u8(b->dst_alpha), u8(b->op_alpha), g_split_lists};
++            key[0].dual_source = false;
+             key[1].list_offsets = g_split_lists;
+             k.blend[0].enable = 0;
++        }
++    }
++    // Encode directly into the byte-compatible attachment whenever the pixel
++    // shader owns the final value. This also keeps masked channels and pixels
++    // outside the viewport bit-exact, including both representations of -1.
++    if (signed_mask) {
++        for (u32 i = 0; i < 8; ++i) {
++            if (!(signed_mask & (1u << i))) continue;
++            auto* v = g_views.get(x.targets.target[i]);
++            if (k.blend[i].enable) {
++                if (!ensure_snorm_attachment(*v)) return false;
++                k.snorm_work |= 1u << i;
++                k.color[i] = VK_FORMAT_R16G16B16A16_SFLOAT;
++            } else {
++                key[0].snorm8 |= 1u << i;
++            }
+         }
+     }
+     if (g_passes == 2) {
+@@ -2510,9 +2593,10 @@
+     if (!g_ctx || !prepare_pipeline()) return false;
+     auto& x = *g_ctx;
+     // Moving buffers and textures into place may need work outside of rendering: there is none now.
+-    if (g_rec.rendering && g_rec.input != g_pipe->input) end_rendering();
++    if (g_rec.rendering && (g_rec.input != g_pipe->input || g_rec.snorm_work != g_pipe->snorm_work))
++        end_rendering();
+     start_queries();
+-    begin_rendering(g_pipe->input);
++    begin_rendering(g_pipe->input, g_pipe->snorm_work);
+     if (g_pipe->tile_blend && (g_rec.state || g_rec.layout != g_pipe->layout))
+         vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 0, sizeof(x.factor), x.factor);
+     if (g_rec.pipeline != g_pipe->pipeline) {
+@@ -2561,6 +2645,10 @@
+         end_rendering();  // the next draw may go on where this one stopped
+         g_dirty = true;
+     }
++    // A subsequent blend must see a saturated, quantized destination. When
++    // primitives overlap inside one draw without ordered reads, fixed-function
++    // blending can still retain additional precision between those primitives.
++    if (!g_snorm_targets.empty() && !g_first_pass) end_rendering();
+ }
+ 
+ // Memory of our own, such as for texels on their way to an image. Lives until the submission is done.
+@@ -2844,7 +2932,9 @@
+ std::shared_ptr<Image> allocate_image(const ImageCmd& c) {
+     auto im = std::make_shared<Image>();
+     im->is = c;
+-    im->format = format_of(c.format);
++    const bool signed_view = g_signed_target && (c.format == 31 || c.format == 27) &&
++                             ((c.bind & 0x20) || c.samples > 1);
++    im->format = format_of(signed_view ? 28 : c.format);
+     im->deep = (c.bind & 0x40) && im->format.depth;  // D3D11_BIND_DEPTH_STENCIL
+     if (!im->vk()) im->deep = im->format.depth != VK_FORMAT_UNDEFINED;
+     if (!im->vk()) {
+@@ -2862,6 +2952,7 @@
+     i.arrayLayers = c.dimension == 3 ? 1 : c.layers;
+     i.samples = samples_of(c.samples);
+     i.usage = image_usage(c.bind, im->deep);
++    if (signed_view) i.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+     VkImageCompressionControlEXT plain{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, nullptr, VK_IMAGE_COMPRESSION_DISABLED_EXT};
+     if (g_uncompressed) {
+         if (g_compression_control) i.pNext = &plain;
+@@ -2927,6 +3018,192 @@
+     return image ? image->image : VK_NULL_HANDLE;
+ }
+ 
++// A Vulkan device can support R8G8B8A8_SNORM as a sampled format without
++// supporting it as a color attachment. Keep the resource in the original
++// four-byte format so staging, UAVs, SRVs and typeless copies all agree.
++// Fixed-function blends use a temporary attachment only when needed.
++using hondows::graphics::SnormPass;
++
++struct SnormPipeline {
++    VkDescriptorSetLayout set = {};
++    VkPipelineLayout layout = {};
++    VkRenderPass pass = {};
++    VkPipeline pipeline = {};
++};
++
++const SnormPipeline& snorm_pipeline(SnormPass op, u32 samples) {
++    static std::unordered_map<u32, SnormPipeline> cache;
++    auto& p = cache[u32(op) * 128 + samples];
++    if (p.pipeline) return p;
++
++    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
++    const VkDescriptorSetLayoutCreateInfo desc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &binding};
++    VK(vkCreateDescriptorSetLayout(g_dev, &desc, nullptr, &p.set));
++    p.layout = pipeline_layout(&p.set, 1);
++    PassKey key{};
++    key.color[0] = op == SnormPass::Load ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
++    key.samples = op == SnormPass::Resolve ? 1 : samples;
++    p.pass = render_pass(key);
++    auto module = [](const std::vector<u32>& spirv) {
++        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spirv.size() * 4, spirv.data()};
++        VkShaderModule result;
++        VK(vkCreateShaderModule(g_dev, &info, nullptr, &result));
++        return result;
++    };
++    const VkPipelineShaderStageCreateInfo stages[] = {
++        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,
++         module(hondows::graphics::snorm_vertex()), "main", nullptr},
++        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
++         module(hondows::graphics::snorm_fragment(op, samples)), "main", nullptr},
++    };
++    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
++    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
++    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
++    vp.viewportCount = vp.scissorCount = 1;
++    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
++    rs.lineWidth = 1.f;
++    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
++    ms.rasterizationSamples = samples_of(key.samples);
++    ms.sampleShadingEnable = key.samples > 1;
++    ms.minSampleShading = 1.f;
++    VkPipelineColorBlendAttachmentState color{};
++    color.colorWriteMask = 0xf;
++    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
++    blend.attachmentCount = 1;
++    blend.pAttachments = &color;
++    const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
++    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dynamic};
++    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
++    gi.stageCount = 2;
++    gi.pStages = stages;
++    gi.pVertexInputState = &vi;
++    gi.pInputAssemblyState = &ia;
++    gi.pViewportState = &vp;
++    gi.pRasterizationState = &rs;
++    gi.pMultisampleState = &ms;
++    gi.pColorBlendState = &blend;
++    gi.pDynamicState = &dy;
++    gi.layout = p.layout;
++    gi.renderPass = p.pass;
++    VK(vkCreateGraphicsPipelines(g_dev, g_cache, 1, &gi, nullptr, &p.pipeline));
++    for (const auto& stage : stages) vkDestroyShaderModule(g_dev, stage.module, nullptr);
++    return p;
++}
++
++void snorm_transfer(SnormPass op, Image& raw, u32 mip, u32 layer, Image& work, u32 slice) {
++    const auto& p = snorm_pipeline(op, op == SnormPass::Resolve ? raw.is.samples : work.is.samples);
++    auto view = [](Image& image, u32 mip, u32 layer, u32 format, ViewKind kind) {
++        ViewCmd c{};
++        c.kind = kind;
++        c.format = format;
++        c.mip = mip;
++        c.first = layer;
++        c.mips = c.count = 1;
++        return make_view(c, image, image.is.samples > 1 ? dxbc::Tex2DMS : dxbc::Tex2D, nullptr);
++    };
++    const bool store = op == SnormPass::Store;
++    const auto bytes = view(raw, mip, layer, 28, store ? ViewKind::Target : ViewKind::Texture);
++    const auto pixels = view(work, 0, slice, op == SnormPass::Resolve ? 28 : 10, store ? ViewKind::Texture : ViewKind::Target);
++    if (!bytes || !pixels) {
++        if (bytes) vkDestroyImageView(g_dev, bytes, nullptr);
++        if (pixels) vkDestroyImageView(g_dev, pixels, nullptr);
++        return;
++    }
++    const VkImageView target = store ? bytes : pixels;
++    const VkExtent2D size{raw.width(mip), raw.height(mip)};
++    const VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, p.pass, 1, &target,
++                                     size.width, size.height, 1};
++    VkFramebuffer fb;
++    VK(vkCreateFramebuffer(g_dev, &fi, nullptr, &fb));
++    later([fb, bytes, pixels] {
++        vkDestroyFramebuffer(g_dev, fb, nullptr);
++        vkDestroyImageView(g_dev, pixels, nullptr);
++        vkDestroyImageView(g_dev, bytes, nullptr);
++    });
++    const VkDescriptorSet set = take_set(p.set);
++    const VkDescriptorImageInfo src{VK_NULL_HANDLE, store ? pixels : bytes, VK_IMAGE_LAYOUT_GENERAL};
++    const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
++                                     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &src};
++    vkUpdateDescriptorSets(g_dev, 1, &write, 0, nullptr);
++    const VkRect2D area{{0, 0}, size};
++    const VkViewport viewport{0, 0, float(size.width), float(size.height), 0, 1};
++    const VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, p.pass, fb, area, 0, nullptr};
++    // Conversion triangles must not contribute to application queries.
++    const bool active = std::any_of(std::begin(g_counting), std::end(g_counting), [](auto& s) { return bool(s); });
++    if (active) split_queries();
++    barrier();
++    vkCmdBeginRenderPass(g_cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
++    vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
++    vkCmdBindDescriptorSets(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &set, 0, nullptr);
++    vkCmdSetViewport(g_cmd, 0, 1, &viewport);
++    vkCmdSetScissor(g_cmd, 0, 1, &area);
++    vkCmdDraw(g_cmd, 3, 1, 0, 0);
++    vkCmdEndRenderPass(g_cmd);
++    barrier();
++    touch_all();
++    if (active && op == SnormPass::Load) start_queries();
++}
++
++void sync_snorm(View& v, bool store) {
++    auto& image = *v.image;
++    const SnormPass op = store ? SnormPass::Store : SnormPass::Load;
++    if (image.is.dimension == 2) {
++        for (u32 i = 0; i < v.snorm->is.layers; ++i)
++            snorm_transfer(op, image, v.is.mip, v.is.first + i, *v.snorm, i);
++        return;
++    }
++    // The conversion shader samples a 2D image. A 1D array layer or a
++    // depth slice cannot be bound as that view on all Vulkan devices.
++    ImageCmd plane = v.snorm->is;
++    plane.format = 28;
++    plane.layers = 1;
++    auto bytes = allocate_image(plane);
++    if (!bytes) return;
++    const auto buffer = scratch(u64(v.width) * v.height * 4,
++                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT).first;
++    VkBufferImageCopy flat{};
++    flat.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    flat.imageExtent = {v.width, v.height, 1};
++    for (u32 i = 0; i < v.snorm->is.layers; ++i) {
++        VkBufferImageCopy part = flat;
++        part.imageSubresource.mipLevel = v.is.mip;
++        if (image.is.dimension == 3) part.imageOffset.z = int(v.is.first + i);
++        else part.imageSubresource.baseArrayLayer = v.is.first + i;
++        if (store) snorm_transfer(op, *bytes, 0, 0, *v.snorm, i);
++        barrier();
++        vkCmdCopyImageToBuffer(g_cmd, store ? bytes->image : image.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, store ? &flat : &part);
++        barrier();
++        vkCmdCopyBufferToImage(g_cmd, buffer, store ? image.image : bytes->image, VK_IMAGE_LAYOUT_GENERAL, 1, store ? &part : &flat);
++        if (!store) snorm_transfer(op, *bytes, 0, 0, *v.snorm, i);
++    }
++    barrier();
++    later([bytes] {
++        vkDestroyImage(g_dev, bytes->image, nullptr);
++        give_memory(bytes->memory);
++    });
++}
++
++void resolve_snorm(Image& from, Image& to, const CopyImageCmd& k, VkExtent3D extent) {
++    ImageCmd image{};
++    image.format = 28;
++    image.dimension = 2;
++    image.width = extent.width;
++    image.height = extent.height;
++    image.mips = image.layers = image.samples = 1;
++    image.bind = 0x20;
++    auto scratch = allocate_image(image);
++    if (!scratch) return;
++    snorm_transfer(SnormPass::Resolve, from, k.from_mip, k.from_layer, *scratch, 0);
++    const VkImageCopy copy{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, k.to_mip, k.to_layer, 1}, {}, extent};
++    vkCmdCopyImage(g_cmd, scratch->image, VK_IMAGE_LAYOUT_GENERAL, to.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
++    later([scratch] {
++        vkDestroyImage(g_dev, scratch->image, nullptr);
++        give_memory(scratch->memory);
++    });
++    g_dirty = true;
++}
++
+ void resolve_image(const CopyImageCmd& k) {
+     Image *to = g_images.get(k.to), *from = g_images.get(k.from);
+     if (!to || !from || to->deep || from->deep) return;
+@@ -2939,6 +3216,7 @@
+     const VkImageSubresourceLayers source{VK_IMAGE_ASPECT_COLOR_BIT, k.from_mip, k.from_layer, 1};
+     const VkImageSubresourceLayers destination{VK_IMAGE_ASPECT_COLOR_BIT, k.to_mip, k.to_layer, 1};
+     const VkImageSubresourceLayers temporary{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    if (g_signed_target && format == 31) return resolve_snorm(*from, *to, k, extent);
+     const bool cast_source = from->vk() != vk, cast_destination = to->vk() != vk;
+     // Vulkan resolves use identical image formats, while DXGI can specify a typed resolve of a typeless image.
+     const VkImage src = cast_source ? temporary_color_image(format, extent.width, extent.height, from->is.samples) : from->image;
+@@ -3307,9 +3585,15 @@
+         u32 id = as<ObjectCmd>(c).id;
+         flush_clears();
+         if (auto v = g_views[id]) {
++            if (v->signed8) end_rendering();
+             g_views[id] = nullptr;
+             later([v] {
+                 if (v->view) vkDestroyImageView(g_dev, v->view, nullptr);
++                if (v->snorm_view) vkDestroyImageView(g_dev, v->snorm_view, nullptr);
++                if (v->snorm) {
++                    vkDestroyImage(g_dev, v->snorm->image, nullptr);
++                    give_memory(v->snorm->memory);
++                }
+                 for (VkBufferView x : v->texels) vkDestroyBufferView(g_dev, x, nullptr);
+                 for (auto& [d, o] : v->other) vkDestroyImageView(g_dev, o, nullptr);
+             });

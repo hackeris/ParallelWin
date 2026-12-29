@@ -54,6 +54,7 @@ add_library(hondows_renderer SHARED
     ${POCKETNT_SOURCE}/driver/gpu/bptc.cpp
     ${POCKETNT_SOURCE}/driver/gpu/dxbc.cpp
     ${POCKETNT_SOURCE}/driver/gpu/server.cpp)
+target_include_directories(hondows_renderer PRIVATE graphics "${POCKETNT_SOURCE}/driver/gpu")
 set_source_files_properties(${POCKETNT_SOURCE}/driver/gpu/server.cpp PROPERTIES COMPILE_DEFINITIONS main=pocketnt_gpu_main)
 set_target_properties(hondows_renderer PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_link_options(hondows_renderer PRIVATE -Wl,--exclude-libs,ALL)

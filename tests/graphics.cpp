@@ -70,16 +70,18 @@ bool check_d3d(HRESULT result, const char* operation)
 }
 
 bool draw_msaa(ID3D11Device* device, ID3D11DeviceContext* context, UINT count, DXGI_FORMAT format,
-               ID3D11VertexShader* vertex, ID3D11PixelShader* pixel)
+               ID3D11VertexShader* vertex, ID3D11PixelShader* pixel, ID3D11PixelShader* read_sample = nullptr)
 {
-    const bool bgra = format != DXGI_FORMAT_R8G8B8A8_UNORM;
+    const bool typeless = read_sample != nullptr;
+    const bool snorm = format == DXGI_FORMAT_R8G8B8A8_SNORM;
+    const bool bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     const bool srgb = format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = 16;
     desc.Height = 16;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = bgra ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    desc.Format = snorm && !typeless ? format : bgra ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS;
     desc.SampleDesc.Count = count;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     Com<ID3D11Texture2D> color;
@@ -109,11 +111,19 @@ bool draw_msaa(ID3D11Device* device, ID3D11DeviceContext* context, UINT count, D
     Com<ID3D11Texture2D> readback;
     if (!check_d3d(device->CreateTexture2D(&desc, nullptr, &readback.ptr), "CreateTexture2D (readback)")) return false;
 
-    const float red[] = {1, 0, 0, 1};
+    const float red[] = {snorm ? -1.f : 1.f, 0, 0, 1};
     context->ClearRenderTargetView(target.ptr, red);
+    if (snorm && typeless) context->Flush();  // Reopen the attachment with existing sample data.
     context->ClearDepthStencilView(depth_view.ptr, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    Com<ID3D11BlendState> blend;
+    if (snorm && typeless) {
+        D3D11_BLEND_DESC desc{};
+        desc.RenderTarget[0] = {TRUE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
+                               D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+        if (!check_d3d(device->CreateBlendState(&desc, &blend.ptr), "CreateBlendState (signed MSAA)")) return false;
+    }
     context->OMSetRenderTargets(1, &target.ptr, depth_view.ptr);
-    context->OMSetBlendState(nullptr, nullptr, 1);  // Draw to sample zero only.
+    context->OMSetBlendState(blend.ptr, nullptr, 1);  // Draw to sample zero only.
     const D3D11_VIEWPORT viewport = {0, 0, 16, 16, 0, 1};
     context->RSSetViewports(1, &viewport);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -121,12 +131,69 @@ bool draw_msaa(ID3D11Device* device, ID3D11DeviceContext* context, UINT count, D
     context->PSSetShader(pixel, nullptr, 0);
     context->Draw(3, 0);
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    context->ResolveSubresource(resolved.ptr, 0, color.ptr, 0, format);
+    context->OMSetBlendState(nullptr, nullptr, ~0u);
+    if (snorm && typeless) {
+        // Sample 0 contains the shader output. The other samples must still
+        // decode to the negative red clear value through a signed SRV.
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+        srv_desc.Format = format;
+        srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+        Com<ID3D11ShaderResourceView> srv;
+        if (!check_d3d(device->CreateShaderResourceView(color.ptr, &srv_desc, &srv.ptr), "CreateShaderResourceView (signed MSAA)")) return false;
+        D3D11_TEXTURE2D_DESC probe = desc;
+        probe.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        probe.BindFlags = D3D11_BIND_RENDER_TARGET;
+        probe.CPUAccessFlags = 0;
+        probe.Usage = D3D11_USAGE_DEFAULT;
+        Com<ID3D11Texture2D> output, staging;
+        Com<ID3D11RenderTargetView> view;
+        if (!check_d3d(device->CreateTexture2D(&probe, nullptr, &output.ptr), "signed sample target") ||
+            !check_d3d(device->CreateRenderTargetView(output.ptr, nullptr, &view.ptr), "signed sample RTV")) return false;
+        probe.Usage = D3D11_USAGE_STAGING;
+        probe.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        probe.BindFlags = 0;
+        if (!check_d3d(device->CreateTexture2D(&probe, nullptr, &staging.ptr), "signed sample staging")) return false;
+        context->OMSetRenderTargets(1, &view.ptr, nullptr);
+        context->OMSetBlendState(nullptr, nullptr, ~0u);
+        context->PSSetShader(read_sample, nullptr, 0);
+        context->PSSetShaderResources(0, 1, &srv.ptr);
+        context->Draw(3, 0);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        ID3D11ShaderResourceView* none = nullptr;
+        context->PSSetShaderResources(0, 1, &none);
+        context->CopyResource(staging.ptr, output.ptr);
+        D3D11_MAPPED_SUBRESOURCE read{};
+        if (!check_d3d(context->Map(staging.ptr, 0, D3D11_MAP_READ, 0, &read), "Map (signed sample)")) return false;
+        const auto* b = static_cast<const unsigned char*>(read.pData) + 8 * read.RowPitch + 8 * 4;
+        const bool ok = std::abs(b[0] - 255) <= 1 && std::abs(b[1] - 128) <= 2 && b[2] == 255 && b[3] == 255;
+        std::printf("D3D11 SNORM %ux sample load %s, RGBA %u %u %u %u\n", count, ok ? "passed" : "failed", b[0], b[1], b[2], b[3]);
+        context->Unmap(staging.ptr, 0);
+        if (!ok) return false;
+    }
+    Com<ID3D11Texture2D> copy;
+    if (snorm && typeless) {
+        D3D11_TEXTURE2D_DESC typed{};
+        color.ptr->GetDesc(&typed);
+        typed.Format = format;
+        if (!check_d3d(device->CreateTexture2D(&typed, nullptr, &copy.ptr), "CreateTexture2D (signed copy)")) return false;
+        context->CopyResource(copy.ptr, color.ptr);
+    }
+    context->ResolveSubresource(resolved.ptr, 0, copy.ptr ? copy.ptr : color.ptr, 0, format);
     context->CopyResource(readback.ptr, resolved.ptr);
 
     D3D11_MAPPED_SUBRESOURCE pixels{};
     if (!check_d3d(context->Map(readback.ptr, 0, D3D11_MAP_READ, 0, &pixels), "Map (MSAA readback)")) return false;
     const auto* bytes = static_cast<const unsigned char*>(pixels.pData) + 8 * pixels.RowPitch + 8 * 4;
+    if (snorm) {
+        const auto* value = reinterpret_cast<const signed char*>(bytes);
+        const bool matches = std::abs(value[0] - std::lround(-127.0 * (1 - 1.0 / count))) <= 1 &&
+                             std::abs(value[1] - std::lround(127.0 / count)) <= 1 &&
+                             std::abs(value[2] - std::lround(-63.5 / count)) <= 1 && value[3] == 127;
+        std::printf("D3D11 SNORM %ux MSAA draw and resolve %s, RGBA %d %d %d %d\n",
+                    count, matches ? "passed" : "failed", value[0], value[1], value[2], value[3]);
+        context->Unmap(readback.ptr, 0);
+        return matches;
+    }
     const unsigned r = bytes[bgra ? 2 : 0], g = bytes[1], b = bytes[bgra ? 0 : 2], a = bytes[3];
     const auto encode = [srgb](double linear) {
         return std::lround(255 * (srgb ? 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055 : linear));
@@ -141,12 +208,12 @@ bool draw_msaa(ID3D11Device* device, ID3D11DeviceContext* context, UINT count, D
     return matches;
 }
 
-int direct3d_msaa()
+int direct3d_msaa(D3D_DRIVER_TYPE driver)
 {
     Com<ID3D11Device> device;
     Com<ID3D11DeviceContext> context;
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-    if (!check_d3d(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
+    if (!check_d3d(D3D11CreateDevice(nullptr, driver, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
                                     &device.ptr, nullptr, &context.ptr), "D3D11CreateDevice (MSAA)")) return 31;
 
     const auto library = LoadLibraryW(L"d3dcompiler_47.dll");
@@ -159,7 +226,13 @@ int direct3d_msaa()
         float4 vs(uint id : SV_VertexID) : SV_Position {
             return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0.5, 1);
         }
-        float4 ps() : SV_Target { return float4(0, 1, 0, 1); }
+        float4 ps() : SV_Target { return float4(0, 1, -0.5, 1); }
+        Texture2DMS<float4> tex : register(t0);
+        float4 read_sample() : SV_Target {
+            float4 first = tex.Load(int2(8, 8), 0);
+            float4 second = tex.Load(int2(8, 8), 1);
+            return float4(first.g, -first.b, -second.r, second.a);
+        }
     )";
     Com<ID3DBlob> vs, ps;
     if (!check_d3d(compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs.ptr, nullptr), "D3DCompile (vertex)") ||
@@ -169,10 +242,19 @@ int direct3d_msaa()
     if (!check_d3d(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex.ptr), "CreateVertexShader") ||
         !check_d3d(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel.ptr), "CreatePixelShader")) return 34;
 
+    Com<ID3DBlob> load;
+    Com<ID3D11PixelShader> read_sample;
+    if (!check_d3d(compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "read_sample", "ps_5_0", 0, 0, &load.ptr, nullptr),
+                   "D3DCompile (signed sample)") ||
+        !check_d3d(device->CreatePixelShader(load->GetBufferPointer(), load->GetBufferSize(), nullptr, &read_sample.ptr),
+                   "CreatePixelShader (signed sample)")) return 41;
+
+    UINT support = 0;
+    if (!check_d3d(device->CheckFormatSupport(DXGI_FORMAT_R8G8B8A8_SNORM, &support), "CheckFormatSupport (signed)")) return 38;
     bool drew = false;
     struct ColorFormat { DXGI_FORMAT format; const char* name; };
     const ColorFormat formats[] = {{DXGI_FORMAT_R8G8B8A8_UNORM, "RGBA8"}, {DXGI_FORMAT_B8G8R8A8_UNORM, "BGRA8"},
-                                   {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, "BGRA8 sRGB"}};
+                                   {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, "BGRA8 sRGB"}, {DXGI_FORMAT_R8G8B8A8_SNORM, "RGBA8 SNORM"}};
     for (const auto [format, name] : formats) {
         for (const UINT count : {2u, 4u, 8u}) {
             UINT color_levels = 0, depth_levels = 0;
@@ -181,6 +263,8 @@ int direct3d_msaa()
             std::printf("D3D11 %ux MSAA quality levels, %s %u, D24S8 %u\n", count, name, color_levels, depth_levels);
             if (!color_levels || !depth_levels) continue;
             if (!draw_msaa(device.ptr, context.ptr, count, format, vertex.ptr, pixel.ptr)) return 36;
+            if (format == DXGI_FORMAT_R8G8B8A8_SNORM && (support & D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD) &&
+                !draw_msaa(device.ptr, context.ptr, count, format, vertex.ptr, pixel.ptr, read_sample.ptr)) return 40;
             drew = true;
         }
     }
@@ -940,7 +1024,8 @@ int main(int argc, char** argv)
 {
     if (argc == 1 || std::strcmp(argv[1], "warp") == 0) return direct3d(D3D_DRIVER_TYPE_WARP);
     if (std::strcmp(argv[1], "hardware") == 0) return direct3d(D3D_DRIVER_TYPE_HARDWARE);
-    if (std::strcmp(argv[1], "hardware-msaa") == 0) return direct3d_msaa();
+    if (std::strcmp(argv[1], "hardware-msaa") == 0) return direct3d_msaa(D3D_DRIVER_TYPE_HARDWARE);
+    if (std::strcmp(argv[1], "warp-msaa") == 0) return direct3d_msaa(D3D_DRIVER_TYPE_WARP);
     if (std::strcmp(argv[1], "warp-window") == 0) return direct3d_window(D3D_DRIVER_TYPE_WARP);
     if (std::strcmp(argv[1], "hardware-window") == 0) return direct3d_window(D3D_DRIVER_TYPE_HARDWARE);
     if (std::strcmp(argv[1], "opengl") == 0) return opengl(GlProbe::Legacy);
