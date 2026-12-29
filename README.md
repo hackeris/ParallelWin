@@ -64,7 +64,7 @@ SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSIO
 
 产物为 `out/hap/ParallelWin-release-signed.hap`。安装后在系统桌面显示为「平行窗」。签名配置和密钥由开发者保管，构建使用私有暂存目录。
 
-签名 Profile 的 ACL 已获准使用 `ohos.permission.READ_PASTEBOARD` 时，构建可设置 `CLIPBOARD_READ_PERMISSION=1`，随包声明该权限。第一次在前台 Windows 会话中按 Ctrl+V 读取鸿蒙复制的新文本时，应用调用系统授权弹窗。平板用户选择「始终允许」后，后续可直接在 Windows 里粘贴。 [鸿蒙受限权限](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/restricted-permissions/)
+模块清单声明 `ohos.permission.READ_PASTEBOARD`，签名 Profile 的 ACL 应包含该权限。第一次在前台 Windows 会话中按 Ctrl+V 读取鸿蒙复制的新文本时，应用调用系统授权弹窗。平板用户选择「始终允许」后，后续可直接在 Windows 里粘贴。 [鸿蒙受限权限](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/restricted-permissions/)
 
 ## 构建发布 APP 包
 

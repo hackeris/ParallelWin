@@ -127,6 +127,9 @@ if (any(app[key] != expected[key] for key in ("bundleName", "versionCode", "vers
         app["debug"] or app["buildMode"] != "release"):
     raise SystemExit("Unexpected package identity or build mode")
 if sys.argv[3] != sys.argv[1]:
+    permissions = {permission["name"] for permission in module["module"]["requestPermissions"]}
+    if "ohos.permission.READ_PASTEBOARD" not in permissions:
+        raise SystemExit("APP is missing the clipboard read permission declared for distribution")
     with zipfile.ZipFile(sys.argv[3]) as package:
         summary = json.loads(package.read("pack.info"))["summary"]["app"]
     if (summary["bundleName"] != expected["bundleName"] or
