@@ -68,6 +68,20 @@ done
 
 `MessageWait.exe` 结果写到 C 盘的 `MessageWaitProbe.txt`，覆盖零超时、线程消息、事件唤醒和自动重置事件消费。x64 探针检查线程创建和正常退出。x86 探针检查架构信息、窗口回调及启动另一个 x86 进程，父进程退出码为 0，内部测试子进程刻意以 `0x49` 退出。
 
+### Edge 和 WebView2
+
+使用包含 Edge 的 Windows 11 ARM64 镜像安装。在「运行」中输入 `msedge`，打开 HTTPS 网页和本地 HTML，检查脚本、画布、输入和刷新。关闭后重新启动 Windows，复测桌面快捷方式。安装器应当允许导入不含浏览器的精简镜像。
+
+[WebView2 探针](../tests/webview2.cpp) 使用微软 [WebView2 SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2) 的公开接口。将 `WEBVIEW2_SDK` 指向解包后的 SDK 根目录，使用带有 Windows SDK 的 ARM64 目标开发者命令提示符编译。将生成的 EXE 和同架构的加载器放在一起。
+
+```bat
+cl /std:c++17 /EHsc /utf-8 /O2 /I"%WEBVIEW2_SDK%\build\native\include" tests\webview2.cpp user32.lib ole32.lib uuid.lib
+copy "%WEBVIEW2_SDK%\build\native\arm64\WebView2Loader.dll" .
+webview2.exe
+```
+
+加载器应能自动找到运行时，窗口显示 `WV_JS_OK` 与中文。检查脚本返回 `"WV_JS_OK:42"`、输出 `WEBVIEW_OK` 且退出码为零。关闭 Windows 后重启并重复测试，确认链接仍能解析。
+
 ### 安装向导和子进程
 
 在相同的 Windows 版本、显示缩放和共享盘下复测。用独立的测试系统，记录安装包版本与架构。安装器、解压出的子程序和最终应用可能使用不同架构。

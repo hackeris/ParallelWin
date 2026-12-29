@@ -197,7 +197,7 @@ extern "C" __attribute__((visibility("default"))) void HondowsInstall(NativeChil
     }
     std::vector<std::string> command = {"pntsetup", add_x86 ? "add" : "install", "-", edition, staged};
     if (add_x86) command.insert(command.end(), {"x86", root});
-    else command.push_back("--record-edition");
+    else command.insert(command.end(), {"--edge", "--record-edition"});
     auto argv = arguments(command);
     const int status = pntsetup_main(static_cast<int>(command.size()), argv.data());
     fflush(stdout);
