@@ -1,0 +1,73 @@
+--- a/kernel/src/unaligned.cpp
++++ b/kernel/src/unaligned.cpp
+@@ -42,11 +42,15 @@
+ u32 jump(u64 from, u64 to) { return 0x14000000 | (u32(i64(to - from) / 4) & 0x3FFFFFF); }
+ u64 target(u64 at, u32 w) { return at + u64(i64(i32(w << 6) >> 6) * 4); }
+ 
+-// The translator's code need not be writable at the moment.
+-void put_word(u64 at, u32 w) {
++void put_word(u64 at, [[maybe_unused]] u32 expected, u32 w) {
++#ifdef __OHOS__
++    // The guest address space owns the writable translator code pages.
++    AddressSpace::get().try_patch_private_code(at, expected, w);
++#else
+     static const int fd = ::open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+     if (fd < 0 || pwrite(fd, &w, 4, static_cast<off_t>(at)) != 4) return;
+     __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
++#endif
+ }
+ 
+ bool in_pool(u64 at) {
+@@ -125,7 +129,7 @@
+         code[3] = w;
+         __builtin___clear_cache(gp<char>(at), gp<char>(at + kDetour));
+     }
+-    put_word(pc, jump(pc, at));
++    put_word(pc, w, jump(pc, at));
+ }
+ 
+ bool has_detour(u64 pc) {
+@@ -141,7 +145,8 @@
+     const bool done = pc >= at + (is_load(w) ? 4 : 8);
+     if (done) std::atomic_thread_fence(std::memory_order_seq_cst);  // the barrier may still be ahead
+     pc = done ? site + 4 : site;
+-    if (fault && !done && word_at(site) == jump(site, at)) put_word(site, w);
++    const u32 branch = jump(site, at);
++    if (fault && !done && word_at(site) == branch) put_word(site, branch, w);
+ }
+ 
+ }  // namespace pn
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -913,6 +913,21 @@
+     return true;
+ }
+ 
++bool AddressSpace::try_patch_private_code(u64 addr, u32 old_word, u32 new_word) {
++    if (addr % alignof(u32)) return false;
++    std::unique_lock lk(mu_, std::try_to_lock);
++    if (!lk.owns_lock()) return false;
++    const Region* region = accessible_region(addr, sizeof(u32), true);
++    if (!region || region->type != MEM_PRIVATE || region->prot != PAGE_EXECUTE_READWRITE ||
++        clean_.contains(align_down(addr, kPage))) return false;
++    auto* instruction = gp<u32>(addr);
++    if (!__atomic_compare_exchange_n(instruction, &old_word, new_word, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++        return false;
++    auto* start = gp<char>(addr);
++    __builtin___clear_cache(start, start + sizeof(u32));
++    return true;
++}
++
+ size_t AddressSpace::copy_guest(u64 addr, void* host, size_t size, bool write) {
+     if (!size || !(write ? writable(addr, size) : readable(addr, size))) return 0;
+     iovec storage{host, size};
+--- a/kernel/src/vm.hpp
++++ b/kernel/src/vm.hpp
+@@ -96,6 +96,7 @@
+     bool try_read_guest(u64 addr, void* dest, size_t size);
+     struct PrivateWrite { u64 addr; const void* data; size_t size; };
+     bool try_write_private(std::span<const PrivateWrite> writes);
++    bool try_patch_private_code(u64 addr, u32 old_word, u32 new_word);
+     // Copy between host storage and this process's committed guest pages.
+     size_t copy_guest(u64 addr, void* host, size_t size, bool write);
+ #endif

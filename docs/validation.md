@@ -40,10 +40,13 @@ mkdir -p out/probes
 zig c++ -target aarch64-windows-gnu -O2 -Wl,--subsystem,windows \
   tests/message-wait.cpp -o out/probes/MessageWait.exe -luser32
 zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o out/probes/X64.exe
+zig c++ -target x86_64-windows-gnu -O2 tests/x64-unaligned.cpp -o out/probes/X64Unaligned.exe
 zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o out/probes/X86.exe -luser32
 ```
 
 `MessageWait.exe` 结果写到 C 盘的 `MessageWaitProbe.txt`，覆盖零超时、线程消息、事件唤醒和自动重置事件消费。x64 探针检查线程创建和正常退出。x86 探针检查架构信息、窗口回调及启动另一个 x86 进程，父进程退出码为 0，内部测试子进程刻意以 `0x49` 退出。
+
+在 Windows 命令行运行 [X64Unaligned.exe](../tests/x64-unaligned.cpp)，检查 8 字节读写在对齐、跨 16 字节边界、跨页和重新对齐时的结果。每组运行两轮，所有行应显示 `result=ok`，退出码为 0。同一设备上比较第二轮的单次读写耗时（纳秒），第一轮可能包含翻译和异常处理开销。
 
 ### 文件保存、替换和刷盘
 
