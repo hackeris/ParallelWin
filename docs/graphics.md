@@ -24,6 +24,12 @@ done
 | `opengl-present`、`opengl-framebuffer` | 交换缓冲、窗口缩放、离屏绘制、多重采样及读回 |
 | `opengl-fixed-function`、`opengl-context-flags` | 兼容上下文固定管线、客户端数组，以及 Core 上下文标志 |
 
+检查渲染子进程的启动和共享内存传递时，在探针目录打开 Windows 命令提示符，反复创建新进程。每次都应输出 `D3D11 render and readback passed`，并以 0 退出。单个进程内重复绘制只会复用已有的通道。
+
+```cmd
+for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe hardware || echo FAILED %a %i)
+```
+
 ## 扩展和 GPU 兼容性
 
 ```bash

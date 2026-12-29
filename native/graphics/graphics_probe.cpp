@@ -1,7 +1,6 @@
 #include "graphics_launcher.hpp"
 #include "opengl_probe.hpp"
 #include "opengl_renderer.hpp"
-#include "protocol.hpp"
 
 #include <IPCKit/ipc_cparcel.h>
 #include <IPCKit/ipc_cremote_object.h>
@@ -138,7 +137,7 @@ int handle_renderer(const OHIPCParcel* input, OHIPCParcel* output, GraphicsReque
     for (int& fd : fds) {
         int received = -1;
         if (OH_IPCParcel_ReadFileDescriptor(input, &received) == 0 && received >= 0) {
-            fd = fcntl(received, F_DUPFD_CLOEXEC, gpu::kRingFd + 1);
+            fd = fcntl(received, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
             close(received);
         }
         if (fd < 0) break;
@@ -157,28 +156,24 @@ void run_renderer(const std::array<int, 3>& fds, GraphicsRequest request)
 {
     pollfd client{request == RunRendererInfo ? fds[1] : fds[0], 0, 0};
     if (poll(&client, 1, 0) != 0) return;
+    if (dup2(fds[2], STDERR_FILENO) < 0 || dup2(fds[2], STDOUT_FILENO) < 0) return;
+    close(fds[2]);
     if (request == RunRendererInfo) {
-        if (dup2(fds[2], STDERR_FILENO) < 0 || dup2(fds[2], STDOUT_FILENO) < 0) return;
         void* library = dlopen("libhondows_renderer.so", RTLD_NOW | RTLD_LOCAL);
         auto info = library ? reinterpret_cast<int(*)(int)>(dlsym(library, "HondowsRendererInfo")) : nullptr;
         _exit(info ? info(fds[1]) : 1);
     }
-    const auto target = request == RunOpenGL ? std::array{STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}
-                                           : std::array{gpu::kSocketFd, gpu::kRingFd, STDERR_FILENO};
-    for (size_t i = 0; i < fds.size(); ++i) {
-        if (dup2(fds[i], target[i]) < 0) return;
-        close(fds[i]);
-    }
-    if (request == RunOpenGL) _exit(run_opengl_renderer(STDIN_FILENO, STDOUT_FILENO));
-    if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return;
+    // The native child already runs IPC threads. Replacing their descriptors with
+    // dup2 can let a later close in the runtime disconnect the renderer.
+    if (request == RunOpenGL) _exit(run_opengl_renderer(fds[0], fds[1]));
     if (request == RunCompatibleRenderer) {
         setenv("POCKETNT_GPU_API_1_2", "1", 1);
         setenv("POCKETNT_GPU_LACKS", "host-query-reset,geometry,dual-src,logic-op,null,demote", 1);
         setenv("POCKETNT_GPU_LOG", "1", 1);
     }
     void* library = dlopen("libhondows_renderer.so", RTLD_NOW | RTLD_LOCAL);
-    auto run = library ? reinterpret_cast<int(*)()>(dlsym(library, "HondowsRendererRun")) : nullptr;
-    if (run) _exit(run());
+    auto run = library ? reinterpret_cast<int(*)(int, int)>(dlsym(library, "HondowsRendererRun")) : nullptr;
+    if (run) _exit(run(fds[0], fds[1]));
     const char* error = dlerror();
     dprintf(STDERR_FILENO, "[gpu] renderer entry: %s\n", error ? error : "unavailable");
 }
