@@ -1,9 +1,9 @@
 diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
-index 8fdfdab..7cd2b08 100644
+index 7c39d25..caa2704 100644
 --- a/kernel/src/win32k/dc.cpp
 +++ b/kernel/src/win32k/dc.cpp
-@@ -78,6 +78,23 @@ static void set_origin(Dc& d) {
-     d.org_y = d.base_y + (d.user ? v[1] - w[1] : 0) + static_cast<i32>(std::lround(d.world[5]));
+@@ -99,6 +99,23 @@ static void set_origin(Dc& d) {
+     }
  }
  
 +void Bitmap::attach_window_pixels() {
@@ -26,8 +26,8 @@ index 8fdfdab..7cd2b08 100644
  std::shared_ptr<Dc> dc_get(u64 hdc) {
      auto d = gdi_get_as<Dc>(hdc, GDI_DC);
      if (!d) return nullptr;
-@@ -95,13 +112,17 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
-             base.push_back(Rect{0, 0, screen()->width, screen()->height});
+@@ -117,13 +134,17 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
+             d->wide = screen()->width;
          } else if (w) {
              Window* t = w->top();
 -            ensure_surface(t);
@@ -48,8 +48,8 @@ index 8fdfdab..7cd2b08 100644
              }
              d->top_x = t->rect().left;
              d->top_y = t->rect().top;
-@@ -110,7 +131,7 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
-             d->base_y = r.top - d->top_y;
+@@ -133,7 +154,7 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
+             d->wide = r.width();
              if (!t->own_picture)
                  base = intersect_with(shifted(visible_region(w, d->whole, d->clip_children, d->clip_siblings), -d->top_x, -d->top_y),
 -                                      Rect{0, 0, t->surf_w, t->surf_h});
@@ -58,7 +58,7 @@ index 8fdfdab..7cd2b08 100644
      } else if (d->surface) {
          base.push_back(Rect{0, 0, d->surface->width, d->surface->height});
 diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
-index 5909232..e962495 100644
+index 648fc03..b6d10f4 100644
 --- a/kernel/src/win32k/gdi.hpp
 +++ b/kernel/src/win32k/gdi.hpp
 @@ -43,6 +43,7 @@ struct Bitmap : GdiObject {
@@ -83,10 +83,10 @@ index 5909232..e962495 100644
          if (dib_bits && !shadow) return gp<u32>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride);
          return bits() + size_t(y) * width;
 diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
-index 04fcd5f..fb3dd59 100644
+index 7ed9a6d..c77df35 100644
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
-@@ -420,10 +420,12 @@ MinMaxInfo min_max_info(Call& c, Window* w) {
+@@ -423,10 +423,12 @@ MinMaxInfo min_max_info(Call& c, Window* w) {
  
  // ---- surfaces and z-order -----------------------------------------------------------------
  
@@ -103,7 +103,7 @@ index 04fcd5f..fb3dd59 100644
      const bool trace = startup_counting();
      char detail[96]{};
 diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
-index 1cdca42..4687bf5 100644
+index 47cf4de..57c60c5 100644
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
 @@ -10,6 +10,7 @@
@@ -114,7 +114,7 @@ index 1cdca42..4687bf5 100644
  
  // ---- atoms (atom.cpp) ---------------------------------------------------------------------
  
-@@ -165,7 +166,8 @@ void each_descendant(Window* w, F&& f) {
+@@ -190,6 +191,7 @@ void each_descendant(Window* w, F&& f) {
      }
  }
  Window* window_from_point(i32 x, i32 y, bool all = false);
@@ -122,4 +122,3 @@ index 1cdca42..4687bf5 100644
  void ensure_surface(Window* top);
  void set_window_text(Window* w, const std::u16string& s);
  
- // ---- messages (message.cpp) ---------------------------------------------------------------

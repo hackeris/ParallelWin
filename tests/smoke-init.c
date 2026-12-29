@@ -30,15 +30,31 @@ static void stop(pid_t process)
     }
 }
 
+static void print_session_log(void)
+{
+    const int log = open(log_path, O_RDONLY | O_CLOEXEC);
+    if (log < 0) return;
+    char text[16384];
+    ssize_t size;
+    while ((size = read(log, text, sizeof(text))) > 0)
+        fwrite(text, 1, (size_t)size, stdout);
+    close(log);
+}
+
 static pid_t start(int session)
 {
     pid_t pid = fork();
     if (pid != 0) return pid;
-    if (session)
+    if (session) {
+#ifndef HONDOWS_REAL_WINVER
+        // Verify that forked workers can join a session at a non-default address.
+        setenv("POCKETNT_SESSION_AT", "d0000000", 1);
+#endif
         execl("/pocketnt", "pocketnt", "--root", "/guest", verbosity,
               "--log", log_path, "--session", "hondows.smoke", NULL);
-    else
+    } else {
         execl("/pocketnt", "pocketnt", "--root", "/guest", "-vv", "smoke.exe", NULL);
+    }
     _exit(127);
 }
 
@@ -153,13 +169,7 @@ int main(void)
     const pid_t session = start(1);
     const int success = session > 0 && launch_from_display();
     stop(session);
-    const int log = open(log_path, O_RDONLY | O_CLOEXEC);
-    if (log >= 0) {
-        char text[16384];
-        const ssize_t n = read(log, text, sizeof(text));
-        close(log);
-        if (n > 0) (void)write(STDOUT_FILENO, text, n);
-    }
+    print_session_log();
     puts(success ? "HONDOWS REAL WINVER PASSED" : "HONDOWS REAL WINVER WINDOW MISSING");
 #else
     pid_t direct = start(0);
@@ -168,11 +178,14 @@ int main(void)
         WEXITSTATUS(status) == 42) {
         puts("ARM64 PE entry and NT system call passed");
         const pid_t session = start(1);
-        if (session > 0 && launch_from_display() && worker_exited())
-            puts("HONDOWS SMOKE PASSED");
-        else
-            puts("display memory handoff or fork-only NT worker failed");
+        const int success = session > 0 && launch_from_display() && worker_exited();
         stop(session);
+        if (success) {
+            puts("HONDOWS SMOKE PASSED");
+        } else {
+            puts("display memory handoff or fork-only NT worker failed");
+            print_session_log();
+        }
     } else {
         printf("PE exit status was %d\n", status);
     }

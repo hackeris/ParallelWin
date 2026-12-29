@@ -2,8 +2,7 @@ diff --git a/kernel/src/main.cpp b/kernel/src/main.cpp
 index 26d64b7..850a992 100644
 --- a/kernel/src/main.cpp
 +++ b/kernel/src/main.cpp
-@@ -211,11 +211,11 @@ int pocketnt_main(int argc, char** argv, bool worker) {
- 
+@@ -212,9 +212,9 @@ int pocketnt_main(int argc, char** argv, bool worker) {
      // The system account, with the privileges a service starts with (all but a few).
      if (as_system) set_process_token(system_token_state());
      StartupSpan host_setup("worker-host-setup", program);
@@ -15,13 +14,11 @@ index 26d64b7..850a992 100644
      host_setup.finish();
      worker_init.finish();
      boot(spec);
- }
 diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
-index 073caff..d91875d 100644
+index a9d0493..f9258bd 100644
 --- a/kernel/src/thread.hpp
 +++ b/kernel/src/thread.hpp
-@@ -123,9 +123,9 @@ struct Call {
- void context_from_uc(const ucontext_t* uc, Context& c);
+@@ -130,7 +130,7 @@ void context_from_uc(const ucontext_t* uc, Context& c);
  void context_to_uc(const Context& c, ucontext_t* uc);
  
  // Installs signal handlers and the seccomp filter. Call before mapping any Windows code.
@@ -30,13 +27,11 @@ index 073caff..d91875d 100644
  void trap_report_init();  // SIGUSR2 makes a thread log where it is
  // Per-thread setup: alternate signal stack and host x18 area.
  void trap_thread_init(Thread* th);
- 
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 4e516fe..a8094ee 100644
+index 63f2b14..11aa524 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -1118,20 +1118,8 @@ static void on_stop(int, siginfo_t*, void* ucv) {
- }
+@@ -1194,18 +1194,6 @@ static void on_stop(int, siginfo_t*, void* ucv) {
  
  // ---- seccomp ------------------------------------------------------------------------------
  
@@ -55,9 +50,7 @@ index 4e516fe..a8094ee 100644
  #ifndef __OHOS__
  static void install_seccomp() {
      // Split ranges so each lies within one 4 GiB window; BPF compares 32 bits at a time.
-     std::vector<std::pair<u64, u64>> parts;
-@@ -1182,13 +1170,13 @@ void trap_report_init() {
-     };
+@@ -1258,11 +1246,11 @@ void trap_report_init() {
      sigaction(SIGUSR2, &sa, nullptr);
  }
  
@@ -71,13 +64,11 @@ index 4e516fe..a8094ee 100644
  #ifndef __OHOS__
      sa.sa_sigaction = on_sigsys;
      sigaction(SIGSYS, &sa, nullptr);
- #endif
 diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index e0b2c1e..5bf3bdb 100644
+index c8b8502..730360b 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -8,8 +8,9 @@
- #include <unistd.h>
+@@ -9,6 +9,7 @@
  
  #include <algorithm>
  #include <cerrno>
@@ -85,9 +76,7 @@ index e0b2c1e..5bf3bdb 100644
  #include <cstdio>
  #include <cstring>
  
- #include "image.hpp"
-@@ -48,9 +49,9 @@ int host_prot(u32 p) {
-     }
+@@ -49,7 +50,7 @@ int host_prot(u32 p) {
      return PROT_NONE;
  }
  
@@ -96,9 +85,7 @@ index e0b2c1e..5bf3bdb 100644
      // Phones often give user space 39 bits (512 GB); desktops and boards give 47 or 48.
      // The stack is in the upper half of it, whether or not the last page is free.
      const u64 stack = reinterpret_cast<u64>(__builtin_frame_address(0));
-     for (int bits = 47; bits >= 36; --bits) {
-@@ -61,21 +62,36 @@ void AddressSpace::init() {
-             munmap(p, kPage);
+@@ -62,19 +63,34 @@ void AddressSpace::init() {
              break;
          }
      }
@@ -138,13 +125,11 @@ index e0b2c1e..5bf3bdb 100644
      }
      std::fclose(f);
      std::sort(host_.begin(), host_.end());
- }
 diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index 0127159..59caa48 100644
+index d66cef1..cc0e64f 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -41,9 +41,10 @@ struct VmPlacement {
- class AddressSpace {
+@@ -44,7 +44,8 @@ class AddressSpace {
  public:
      static AddressSpace& get();
  
@@ -154,15 +139,12 @@ index 0127159..59caa48 100644
      u64 limit() const { return limit_; }                  // first address user mode cannot use
      // What programs are told: Windows' own number. Phones often have 39 bits of address space, which some
      // programs take for a mistake; that nothing can be had above limit() looks like memory in use.
-     static constexpr u64 kHighestUserAddress = 0x7FFFFFFEFFFF;
-@@ -118,9 +119,9 @@ private:
-     u64 find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top_down);
-     bool range_free(u64 base, u64 size) const;
-     void split_at(u64 addr);
+@@ -134,7 +135,7 @@ private:
      void apply(u64 start, u64 end, u32 state, u32 prot);
+     u64 discard_range(u64 start, u64 end);
+     bool undo_reset_range(u64 start, u64 end);
 -    void reload_host_ranges();
 +    void reload_host_ranges(std::vector<std::pair<u64, u64>>* executable = nullptr);
      void avoid(u64 base, u64 size);
      void release_search_hints(u64 base);
      auto host_after(u64 base) const;
-     const Region* accessible_region(u64 addr, size_t size, bool write) const;

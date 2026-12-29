@@ -42,10 +42,10 @@ index 7f91eec..26d64b7 100644
      boot(spec);
  }
 diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
-index d96424f..8fdfdab 100644
+index e71ddad..7c39d25 100644
 --- a/kernel/src/win32k/dc.cpp
 +++ b/kernel/src/win32k/dc.cpp
-@@ -124,7 +124,9 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
+@@ -147,7 +147,9 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
  }
  
  u64 window_dc(Window* w, bool whole, const Rect* clip, u32 dcx) {
@@ -54,8 +54,8 @@ index d96424f..8fdfdab 100644
 +    create_dc.finish(2000000);
      d->hwnd = w->hwnd;
      d->whole = whole;
-     d->clip_children = dcx & 0x8 /*DCX_CLIPCHILDREN*/ ? true : (dcx & 0x100000) ? false : (w->style() & WS_CLIPCHILDREN) != 0;
-@@ -133,7 +135,9 @@ u64 window_dc(Window* w, bool whole, const Rect* clip, u32 dcx) {
+     if (mirrored(w) && !(dcx & 0x40000000 /*DCX_NOMIRROR*/)) set_layout(*d, 1);
+@@ -157,7 +159,9 @@ u64 window_dc(Window* w, bool whole, const Rect* clip, u32 dcx) {
          d->paint = offset(*clip, -r.left, -r.top);
          d->has_paint = true;
      }
@@ -66,10 +66,10 @@ index d96424f..8fdfdab 100644
  }
  
 diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
-index eb8458b..02cad25 100644
+index 25ff6a4..c5a8540 100644
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
-@@ -424,12 +424,17 @@ void ensure_surface(Window* t) {
+@@ -427,12 +427,17 @@ void ensure_surface(Window* t) {
      cx = std::min(cx, 8192);
      cy = std::min(cy, 8192);
      if (t->surf && t->surf_w == cx && t->surf_h == cy) return;

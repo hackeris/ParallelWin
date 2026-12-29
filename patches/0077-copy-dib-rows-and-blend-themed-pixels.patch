@@ -2,8 +2,7 @@ diff --git a/kernel/src/win32k/dib.cpp b/kernel/src/win32k/dib.cpp
 index 6d95dc0..02ec88c 100644
 --- a/kernel/src/win32k/dib.cpp
 +++ b/kernel/src/win32k/dib.cpp
-@@ -91,12 +91,19 @@ u32 to_channel(u32 v, u32 mask) {
-     int low = __builtin_ctz(mask), bits = 32 - __builtin_clz(mask) - low;
+@@ -92,10 +92,17 @@ u32 to_channel(u32 v, u32 mask) {
      return (bits >= 8 ? v << (bits - 8) : v >> (8 - bits)) << low & mask;
  }
  
@@ -22,9 +21,7 @@ index 6d95dc0..02ec88c 100644
      for (i32 x = 0; x < w; ++x) {
          switch (bpp) {
          case 1: out[x] = color(r[x >> 3] >> (7 - (x & 7)) & 1); break;
-         case 4: out[x] = color(x & 1 ? r[x >> 1] & 15 : r[x >> 1] >> 4); break;
-@@ -109,9 +116,9 @@ void read_row(const u8* r, i32 w, u32 bpp, const std::vector<u32>& pal, const u3
-         case 24: out[x] = r[3 * x] | r[3 * x + 1] << 8 | r[3 * x + 2] << 16; break;
+@@ -110,7 +117,7 @@ void read_row(const u8* r, i32 w, u32 bpp, const std::vector<u32>& pal, const u3
          case 32: {
              u32 v;
              std::memcpy(&v, r + 4 * x, 4);
@@ -33,9 +30,7 @@ index 6d95dc0..02ec88c 100644
              break;
          }
          default: out[x] = 0;
-         }
-@@ -133,8 +140,12 @@ u32 nearest(const std::vector<u32>& pal, u32 px) {
-     return best;
+@@ -134,6 +141,10 @@ u32 nearest(const std::vector<u32>& pal, u32 px) {
  }
  
  void write_row(u8* r, i32 w, u32 bpp, const std::vector<u32>& pal, const u32* masks, const u32* in) {
@@ -46,9 +41,7 @@ index 6d95dc0..02ec88c 100644
      u32 last = 0, index = pal.empty() ? 0 : nearest(pal, 0);
      auto find = [&](u32 px) {
          px &= 0xFFFFFF;
-         if (px != last) {
-@@ -142,9 +153,8 @@ void write_row(u8* r, i32 w, u32 bpp, const std::vector<u32>& pal, const u32* ma
-             index = nearest(pal, px);
+@@ -143,7 +154,6 @@ void write_row(u8* r, i32 w, u32 bpp, const std::vector<u32>& pal, const u32* ma
          }
          return index;
      };
@@ -56,9 +49,7 @@ index 6d95dc0..02ec88c 100644
      for (i32 x = 0; x < w; ++x) {
          u32 v = in[x];
          switch (bpp) {
-         case 1: {
-@@ -165,9 +175,9 @@ void write_row(u8* r, i32 w, u32 bpp, const std::vector<u32>& pal, const u32* ma
-             r[3 * x + 1] = static_cast<u8>(v >> 8);
+@@ -166,7 +176,7 @@ void write_row(u8* r, i32 w, u32 bpp, const std::vector<u32>& pal, const u32* ma
              r[3 * x + 2] = static_cast<u8>(v >> 16);
              break;
          case 32:
@@ -67,9 +58,7 @@ index 6d95dc0..02ec88c 100644
              std::memcpy(r + 4 * x, &v, 4);
              break;
          }
-     }
-@@ -483,8 +493,18 @@ NTSYS(NtGdiGetDIBitsInternal) {
-     }
+@@ -484,6 +494,16 @@ NTSYS(NtGdiGetDIBitsInternal) {
      *gp<u32>(info + 20) = d.stride * u32(d.height);
      u32 start = c.arg32(2), scans = c.arg32(3), n = 0;
      if (!bits) return static_cast<u64>(b->height);
@@ -86,13 +75,11 @@ index 6d95dc0..02ec88c 100644
      std::vector<u32> line(static_cast<size_t>(std::max(d.width, b->width)), 0);
      for (; n < scans && start + n < static_cast<u32>(b->height); ++n) {
          i32 y = d.bottom_up ? b->height - 1 - i32(start + n) : i32(start + n);
-         std::memcpy(line.data(), b->row(y), size_t(b->width) * 4);
 diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
-index dc5c9de..b771b9f 100644
+index 23bfe33..46b8e77 100644
 --- a/kernel/src/win32k/draw.cpp
 +++ b/kernel/src/win32k/draw.cpp
-@@ -383,13 +383,15 @@ static std::shared_ptr<Bitmap> shrink(Bitmap& from, const Rect& part, i32 cx, i3
-     return out;
+@@ -392,11 +392,13 @@ static std::shared_ptr<Bitmap> shrink(Bitmap& from, const Rect& part, i32 cx, i3
  }
  
  void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cxs, i32 cys, u32 rop,
@@ -108,10 +95,8 @@ index dc5c9de..b771b9f 100644
      // Negative extents mirror.
      bool mx = (cx < 0) != (cxs < 0), my = (cy < 0) != (cys < 0);
      if (cx < 0) { x += cx; cx = -cx; }
-     if (cy < 0) { y += cy; cy = -cy; }
-@@ -398,14 +400,14 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
-     if (src && (!cxs || !cys)) return;
-     Rect to{dst.org_x + x, dst.org_y + y, dst.org_x + x + cx, dst.org_y + y + cy};
+@@ -409,12 +411,12 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
+     if (src && dst.mirrored() != src->mirrored() && !(dst.dir & 8 /*LAYOUT_BITMAPORIENTATIONPRESERVED*/)) mx = !mx;
      Bitmap* sb = src ? src->surface.get() : nullptr;
      // Monochrome sources map 0 to the destination's text colour and 1 to its background.
 -    u32 fg = to_pixel(*gp<u32>(dst.user + dca::crForeground) & 0xFFFFFF);
@@ -125,20 +110,16 @@ index dc5c9de..b771b9f 100644
      const auto private_pixels = [](const Bitmap& b) {
          return b.private_dib || (!b.external && !b.deferred_window && (!b.dib_bits || b.shadow));
      };
-     const bool row_blend = row_op && op && sb && (private_pixels(db) || private_pixels(*sb));
-@@ -415,9 +417,9 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
-         const Rect part{src->org_x + xs, src->org_y + ys, src->org_x + xs + cxs, src->org_y + ys + cys};
-         if (part.left >= 0 && part.top >= 0 && part.right <= sb->width && part.bottom <= sb->height) {
-             Dc small;
+@@ -427,7 +429,7 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
+             small.dir = dst.dir;
+             small.wide = cx;
              small.surface = shrink(*sb, part, cx, cy);
 -            return blit(dst, x, y, cx, cy, &small, 0, 0, cx, cy, rop);
 +            return blit(dst, x, y, cx, cy, &small, 0, 0, cx, cy, rop, nullptr, nullptr, clip);
          }
      }
      // A copy within one bitmap may overlap: read from a copy of the source.
-     std::vector<u32> copy;
-@@ -429,10 +431,11 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
-                 if (sx0 + i >= 0 && sx0 + i < sb->width && sy0 + j >= 0 && sy0 + j < sb->height)
+@@ -441,8 +443,9 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
                      copy[size_t(j) * cxs + i] = sb->row(sy0 + j)[sx0 + i];
      }
      Rect done;
@@ -149,13 +130,11 @@ index dc5c9de..b771b9f 100644
          if (r.empty()) continue;
          done = unite(done, r);
          for (i32 py = r.top; py < r.bottom; ++py) {
-             u32* row = db.row(py);
 diff --git a/kernel/src/win32k/draw.hpp b/kernel/src/win32k/draw.hpp
-index 6040132..33b8b34 100644
+index 7ba536e..c1d9818 100644
 --- a/kernel/src/win32k/draw.hpp
 +++ b/kernel/src/win32k/draw.hpp
-@@ -71,13 +71,13 @@ void touched(Dc& d, const Rect& r);
- void fill(Dc& d, const Rect& r, u32 pixel, u32 rop = 0xF00021 /*PATCOPY*/);
+@@ -85,11 +85,11 @@ void fill(Dc& d, const Rect& r, u32 pixel, u32 rop = 0xF00021 /*PATCOPY*/);
  void fill_brush(Dc& d, const Rect& r, u64 hbrush, u32 rop = 0xF00021);
  void draw_line(Dc& d, i32 x0, i32 y0, i32 x1, i32 y1, u32 pixel);
  // Copies or combines a source rectangle (null: none), stretching. op: a pixel function of
@@ -169,13 +148,11 @@ index 6040132..33b8b34 100644
  // Puts `from` of a program's finished frame at `to`, stretched as needed. rgba: red comes first.
  void put_frame(Dc& dst, const Rect& to, Bitmap& frame, const Rect& from, bool rgba);
  // The pixels of a DIB: BITMAPINFO (or BITMAPCOREINFO) and bits, all of them or some rows.
- std::shared_ptr<Bitmap> dib_decode(u64 info, u64 bits, u32 usage, i32 rows = -1);
 diff --git a/kernel/src/win32k/theme.cpp b/kernel/src/win32k/theme.cpp
-index d38f744..00fa795 100644
+index a85269b..c85f8f9 100644
 --- a/kernel/src/win32k/theme.cpp
 +++ b/kernel/src/win32k/theme.cpp
-@@ -6,8 +6,9 @@
- #include <functional>
+@@ -7,6 +7,7 @@
  
  #include "../log.hpp"
  #include "../syscall.hpp"
@@ -183,9 +160,7 @@ index d38f744..00fa795 100644
  #include "draw.hpp"
  #include "internal.hpp"
  #include "window.hpp"
- 
-@@ -111,29 +112,19 @@ struct NineGrid {
-     u32 key;
+@@ -112,18 +113,6 @@ struct NineGrid {
  };
  static_assert(sizeof(NineGrid) == 56);
  
@@ -201,12 +176,18 @@ index d38f744..00fa795 100644
 -    return out;
 -}
 -
+ // For a window laid out from the right: the clip comes with its sides swapped, and the picture is drawn as in a mirror.
+ void mirror(Dc& from, NineGrid& n) {
+     if (n.clip.left > n.clip.right) std::swap(n.clip.left, n.clip.right);
+@@ -143,14 +132,16 @@ void mirror(Dc& from, NineGrid& n) {
+ }
+ 
  void draw_nine(Dc& d, Dc& from, const Rect& to, const NineGrid& n) {
 -    std::vector<Rect> clips = d.clips;
--    Rect limit = offset(n.clip, d.org_x, d.org_y);
+-    Rect limit = on_surface(d, n.clip);
 -    for (Rect& r : d.clips) r = intersect(r, limit);
 -    std::erase_if(d.clips, [](const Rect& r) { return r.empty(); });
-+    const Rect limit = offset(n.clip, d.org_x, d.org_y);
++    const Rect limit = on_surface(d, n.clip);
 +    if (std::none_of(d.clips.begin(), d.clips.end(), [&](const Rect& r) { return !intersect(r, limit).empty(); })) return;
  
      u32 key = to_pixel(n.key & 0xFFFFFF);
@@ -220,9 +201,7 @@ index d38f744..00fa795 100644
  
      // Where each of the three columns and rows starts; margins shrink together when they do not fit.
      auto split = [](i32 lo, i32 hi, i32 a, i32 b, i32 (&at)[4], bool shrink) {
-         if (shrink && a + b > hi - lo) {
-@@ -147,24 +138,22 @@ void draw_nine(Dc& d, Dc& from, const Rect& to, const NineGrid& n) {
-     split(n.src.left, n.src.right, n.left, n.right, sx, false);
+@@ -166,22 +157,20 @@ void draw_nine(Dc& d, Dc& from, const Rect& to, const NineGrid& n) {
      split(n.src.top, n.src.bottom, n.top, n.bottom, sy, false);
      split(to.left, to.right, n.left, n.right, tx, true);
      split(to.top, to.bottom, n.top, n.bottom, ty, true);
@@ -258,4 +237,3 @@ index d38f744..00fa795 100644
  }
  }  // namespace
  
- // NtGdiDrawStream(hdc, size, stream): what uxtheme draws with. After a signature and a zero come

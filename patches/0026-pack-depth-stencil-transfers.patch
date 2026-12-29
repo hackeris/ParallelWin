@@ -1,8 +1,8 @@
 diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index c013a52..5ed3e69 100644
+index cfe4c81..676bcbe 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -27,6 +27,7 @@
+@@ -28,6 +28,7 @@
  
  #include <algorithm>
  #include <atomic>
@@ -10,10 +10,10 @@ index c013a52..5ed3e69 100644
  #include <cerrno>
  #include <condition_variable>
  #include <cstdarg>
-@@ -964,6 +965,15 @@ struct Finished {  // a query whose results are due with a submission
-     Place to;
-     Slots slots;
+@@ -1008,6 +1009,15 @@ struct CacheRanges {
+     }
  };
+ 
 +struct DepthStencilTransfer {
 +    TransferCmd command;
 +    u8* planes;
@@ -24,9 +24,9 @@ index c013a52..5ed3e69 100644
 +void repack_depth_stencil(const DepthStencilTransfer& t);
 +
  struct Submission {
+     CacheRanges before, after;
      VkCommandPool pool = {};
-     VkCommandBuffer cmd = {};
-@@ -974,6 +984,7 @@ struct Submission {
+@@ -1019,6 +1029,7 @@ struct Submission {
      std::vector<Finished> queries;
      std::vector<Place> read_at;
      std::vector<u64> read_size;
@@ -34,15 +34,15 @@ index c013a52..5ed3e69 100644
      u32 serial = 0;
  };
  std::mutex g_mu;
-@@ -1014,6 +1025,7 @@ void completion_thread() {
-         VkResult r = vkWaitForFences(g_dev, 1, &s->fence, VK_TRUE, ~0ull);
+@@ -1060,6 +1071,7 @@ void completion_thread() {
          if (r != VK_SUCCESS) die("the GPU has stopped", r);
+         s->after.sync();
          for (size_t i = 0; i < s->read_at.size(); ++i) sync_range(s->read_at[i], s->read_size[i], false);
 +        for (const auto& t : s->depth_stencil_reads) repack_depth_stencil<false>(t);
          for (auto& q : s->queries) finish_query(q);
          std::atomic_thread_fence(std::memory_order_seq_cst);
          g_header->completed = s->serial;
-@@ -1051,6 +1063,7 @@ void start_submission() {
+@@ -1110,6 +1122,7 @@ void start_submission() {
          s->queries.clear();
          s->read_at.clear();
          s->read_size.clear();
@@ -50,7 +50,7 @@ index c013a52..5ed3e69 100644
          vkResetFences(g_dev, 1, &s->fence);
          vkResetCommandPool(g_dev, s->pool, 0);
          for (auto p : s->pools) vkResetDescriptorPool(g_dev, p, 0);
-@@ -2391,12 +2404,89 @@ VkBufferImageCopy region(const TransferCmd& c, const Image& im) {
+@@ -2456,12 +2469,89 @@ VkBufferImageCopy region(const TransferCmd& c, const Image& im) {
      r.bufferOffset = c.at.offset;
      r.bufferRowLength = c.row_pitch / im.format.bytes * block;
      r.bufferImageHeight = c.slice_pitch && c.row_pitch ? c.slice_pitch / c.row_pitch * block : 0;
@@ -141,7 +141,7 @@ index c013a52..5ed3e69 100644
  void upload_decoded(const TransferCmd& k, const Image& im) {
      static constexpr u32 kTexel[8] = {0, 4, 4, 4, 1, 2, 8, 4};
      u32 which = im.format.decode, texel = kTexel[which], block = im.format.bytes, bw = (k.w + 3) / 4, bh = (k.h + 3) / 4, row = bw * 4 * texel;
-@@ -2970,16 +3060,18 @@ void run(const Command* c) {
+@@ -3036,6 +3126,11 @@ void run(const Command* c) {
              else log("[gpu] reading back format %u is not implemented", im->is.format);
              break;
          }
@@ -151,6 +151,9 @@ index c013a52..5ed3e69 100644
 +            break;
 +        }
          auto r = region(k, *im);
+         if (g_arenas[k.at.arena].sync_cache && k.w && k.h && k.d) {
+             // A subrectangle may start part way into a row. Stop at the last block copied.
+@@ -3049,12 +3144,9 @@ void run(const Command* c) {
          u64 bytes = u64(k.slice_pitch ? k.slice_pitch : k.row_pitch) * k.d;
          sync_range(k.at, bytes, true);
          VkBuffer b = g_arenas[k.at.arena].buffer;
@@ -166,7 +169,7 @@ index c013a52..5ed3e69 100644
              g_now->read_size.push_back(bytes);
          }
 diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
-index 7e3686b..5e6addc 100644
+index 29e7d3f..2581daa 100644
 --- a/driver/umd/main.cpp
 +++ b/driver/umd/main.cpp
 @@ -26,6 +26,9 @@ FormatInfo format_info(u32 f) {
@@ -179,15 +182,15 @@ index 7e3686b..5e6addc 100644
  u32 max_u(u32 a, u32 b) { return a > b ? a : b; }
  u32 min_u(u32 a, u32 b) { return a < b ? a : b; }
  
-@@ -45,6 +48,7 @@ struct Resource {
+@@ -44,6 +47,7 @@ struct Resource {
      Slice written;    // how many bytes stream output has put in this buffer
      Slice memory;     // a buffer's, a staging or dynamic texture's
      u32 busy;         // the last submission that uses a staging resource
 +    u32 depth_readback;  // the last submission that packs depth and stencil into staging memory
      u32 mapped;       // which part of a dynamic texture
      Surface* surface;
- 
-@@ -427,7 +431,12 @@ void copy_part(Use& u, Resource& to, u32 to_sub, u32 x, u32 y, u32 z, Resource&
+     UINT opened;      // the kernel's handle, of a texture that another device has made
+@@ -501,7 +505,12 @@ void copy_part(Use& u, Resource& to, u32 to_sub, u32 x, u32 y, u32 z, Resource&
          u32 at = offset(to, to_sub, x, y, z, q);
          transfer(u, Op::ImageReadback, from, from_sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, to.memory.place(at), q.row, q.slice);
          to.busy = u.c.serial();

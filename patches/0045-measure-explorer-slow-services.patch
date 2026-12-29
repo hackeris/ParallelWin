@@ -42,10 +42,10 @@ index 3518864..da4606f 100644
  struct StartupCounters {
      struct Entry {
 diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 70e12cc..1207e27 100644
+index 9968f55..db19bfd 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -706,6 +706,7 @@ void images_init(const std::string& root, bool tidy) {
+@@ -711,6 +711,7 @@ void images_init(const std::string& root, bool tidy) {
  }
  
  NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
@@ -54,7 +54,7 @@ index 70e12cc..1207e27 100644
      const bool count = startup_trace_enabled();
      if (count) {
 diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
-index bee8ea2..4ad4765 100644
+index 3bd9eff..f6b81ea 100644
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
 @@ -3,6 +3,8 @@
@@ -65,8 +65,8 @@ index bee8ea2..4ad4765 100644
 +
  #include "roots.hpp"
  
- #include <fcntl.h>
-@@ -1188,6 +1190,7 @@ bool reg_is_users(const RegNode& n) {
+ #include <asm/hwcap.h>
+@@ -1371,6 +1373,7 @@ bool reg_is_users(const RegNode& n) {
  }
  
  void registry_init(const std::string& root, const std::u16string& user_sid) {
@@ -75,10 +75,10 @@ index bee8ea2..4ad4765 100644
      std::lock_guard lk(registry_mutex());
      g_root = make_node(u"REGISTRY", false);
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 715ad5a..b7b3147 100644
+index 046c7a7..33e6950 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -706,7 +706,13 @@ void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample,
+@@ -733,7 +733,13 @@ void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample,
              for (int i = 0; i < 4; ++i) args[i] = c.x(i);
              began = std::chrono::steady_clock::now();
          }
@@ -93,7 +93,7 @@ index 715ad5a..b7b3147 100644
          if (slow) {
              auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index e613a5d..f8b8861 100644
+index e110502..db54947 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
 @@ -1,4 +1,5 @@
@@ -119,7 +119,7 @@ index e613a5d..f8b8861 100644
  #include "console.hpp"
  #include "image.hpp"
  #include "spawn.hpp"
-@@ -441,10 +445,45 @@ static void schedule_win32k(ucontext_t* uc, u32 number) {
+@@ -498,10 +502,45 @@ static void schedule_win32k(ucontext_t* uc, u32 number) {
  }
  #endif
  
@@ -162,10 +162,10 @@ index e613a5d..f8b8861 100644
 +             now.usage.ru_majflt - before.usage.ru_majflt);
 +        startup_guest_usage.reset();
 +    }
-     if (Stand* s = t_stand; s && (sig == SIGSEGV || sig == SIGBUS)) {
-         s->sig = sig, s->code = si->si_code, s->addr = reinterpret_cast<u64>(si->si_addr);
-         siglongjmp(s->back, 1);
-@@ -1239,6 +1278,13 @@ u64 next_client_id() {
+     const StackGrowth grown = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? grow_stack(reinterpret_cast<u64>(si->si_addr)) : StackGrowth::None;
+     if (grown == StackGrowth::Done || (grown == StackGrowth::Overflow && host_pc(pc))) return;
+     if (const u64 at = reinterpret_cast<u64>(si->si_addr); sig == SIGSEGV && si->si_code == SEGV_ACCERR && AddressSpace::get().clean(at) && fault_esr(uc) >> 6 & 1) {
+@@ -1314,6 +1353,13 @@ u64 next_client_id() {
          regs[18] = th->teb;
          regs[31] = sp;
          regs[32] = g_ntdll.LdrInitializeThunk;

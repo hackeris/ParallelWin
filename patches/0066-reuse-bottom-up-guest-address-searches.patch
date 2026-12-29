@@ -1,9 +1,8 @@
 diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index 2a90762..e0b2c1e 100644
+index 9b1107b..c8b8502 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -67,8 +67,9 @@ void AddressSpace::init() {
- }
+@@ -68,6 +68,7 @@ void AddressSpace::init() {
  
  void AddressSpace::reload_host_ranges() {
      host_.clear();
@@ -11,9 +10,7 @@ index 2a90762..e0b2c1e 100644
      FILE* f = std::fopen("/proc/self/maps", "re");
      if (!f) return;
      char line[512];
-     while (std::fgets(line, sizeof(line), f)) {
-@@ -99,8 +100,18 @@ bool AddressSpace::range_free(u64 base, u64 size) const {
-     }
+@@ -100,6 +101,16 @@ bool AddressSpace::range_free(u64 base, u64 size) const {
      return it == regions_.end() || it->first >= base + size;
  }
  
@@ -30,12 +27,18 @@ index 2a90762..e0b2c1e 100644
  u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top_down) {
      if (align < kAllocationGranularity) align = kAllocationGranularity;
      lowest = std::max(align_up(lowest, align), kAllocationGranularity);
-     // Finds the start of an occupied range intersecting [cand, cand+size).
-@@ -123,8 +134,13 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
+@@ -123,13 +134,12 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
          return true;
      };
      if (!top_down) {
-         u64 cand = lowest;
+-        // What is there for less than this has no room for this either.
+-        const u64 whole = align_up(size, kAllocationGranularity);
+-        u64 from = kAllocationGranularity;
+-        for (auto& k : known_)
+-            if (k.size && k.size <= whole) from = std::max(from, k.from);
+-        const bool all = lowest <= from;  // whether the search says something about everything below
+-        u64 cand = std::max(lowest, from);
++        u64 cand = lowest;
 +        SearchHint* hint = nullptr;
 +        if (lowest == kAllocationGranularity && align == kAllocationGranularity) {
 +            hint = &search_hints_[size / kPage % search_hints_.size()];
@@ -44,83 +47,104 @@ index 2a90762..e0b2c1e 100644
          for (int attempts = 0; attempts < 100000; ++attempts) {
              cand = align_up(cand, align);
              const u64 end = cand + size;
-             if (end > limit || end < cand) return 0;
-@@ -136,9 +152,12 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
-             if (it != regions_.begin()) next = std::max(next, std::prev(it)->second.end);
-             auto host = std::lower_bound(host_.begin(), host_.end(), end,
+@@ -144,11 +154,7 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
                                           [](const auto& range, u64 address) { return range.first < address; });
              if (host != host_.begin()) next = std::max(next, std::prev(host)->second);
--            if (next == cand) return cand;
-+            if (next == cand) {
+             if (next == cand) {
+-                if (all && align == kAllocationGranularity) {
+-                    auto k = std::find_if(known_.begin(), known_.end(), [&](const Known& e) { return e.size == whole; });
+-                    if (k == known_.end()) k = known_.begin() + static_cast<ptrdiff_t>(next_known_++ % known_.size());
+-                    *k = {whole, cand};
+-                }
 +                if (hint) *hint = {size, cand};
-+                return cand;
-+            }
+                 return cand;
+             }
              cand = next;
-         }
-         return 0;
-     }
-@@ -365,8 +384,9 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
-         }
+@@ -168,12 +174,6 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
+     return 0;
+ }
+ 
+-void AddressSpace::freed(u64 start) {
+-    auto it = regions_.upper_bound(start);
+-    const u64 hole = it == regions_.begin() ? 0 : std::prev(it)->second.end;
+-    for (auto& k : known_) k.from = std::min(k.from, hole);
+-}
+-
+ void AddressSpace::split_at(u64 addr) {
+     auto it = regions_.upper_bound(addr);
+     if (it == regions_.begin()) return;
+@@ -267,7 +267,6 @@ AddressSpace::Alloc* AddressSpace::placeholder_at(u64 base, u64 size) {
+ void AddressSpace::to_placeholder(u64 start, u64 size) {
+     mmap(reinterpret_cast<void*>(start), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+     regions_.erase(regions_.lower_bound(start), regions_.lower_bound(start + size));
+-    freed(start);
+     regions_[start] = Region{start + size, start, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
+     allocs_[start] = Alloc{size, MEM_PRIVATE, nullptr, 0, true};
+ }
+@@ -456,7 +455,7 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
          munmap(reinterpret_cast<void*>(ab), alloc.size);
          size = alloc.size;
          regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + alloc.size));
+-        freed(ab);
 +        release_search_hints(ab);
          ec_mark(ab, alloc.size, false);
          allocs_.erase(ab);
          return st::SUCCESS;
-     }
-@@ -572,8 +592,9 @@ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared
- void AddressSpace::drop_behind(u64 end, u64 size) {
+@@ -684,7 +683,7 @@ void AddressSpace::drop_behind(u64 end, u64 size) {
      pieces_unmapped(end);
      munmap(reinterpret_cast<void*>(end), size);
      regions_.erase(regions_.lower_bound(end), regions_.lower_bound(end + size));
+-    freed(end);
 +    release_search_hints(end);
  }
  
  NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
-     std::lock_guard lk(mu_);
-@@ -587,8 +608,9 @@ NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
-     if (a->second.behind) drop_behind(ab + a->second.size, a->second.behind);
+@@ -700,7 +699,7 @@ NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
      if (leave_placeholder) return to_placeholder(ab, a->second.size), st::SUCCESS;
      munmap(reinterpret_cast<void*>(ab), a->second.size);
      regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + a->second.size));
+-    freed(ab);
 +    release_search_hints(ab);
      ec_mark(ab, a->second.size, false);
      allocs_.erase(a);
      return st::SUCCESS;
- }
 diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index 92e05e4..0127159 100644
+index 8c11e04..d66cef1 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -3,8 +3,9 @@
- // Windows and the kernel share one Linux address space. Every range Windows code can see
- // was reserved through this class, which keeps the Windows bookkeeping (allocation base,
- // state, protection, type) and applies it to the host mapping.
- #pragma once
-+#include <array>
- #include <map>
- #include <span>
- #include <memory>
- #include <mutex>
-@@ -119,16 +120,20 @@ private:
+@@ -129,7 +129,6 @@ private:
+ 
+     u64 find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top_down);
+     bool range_free(u64 base, u64 size) const;
+-    void freed(u64 start);  // after something in regions_ went
      void split_at(u64 addr);
+     bool make_private(u64 start, u64 end);
      void apply(u64 start, u64 end, u32 state, u32 prot);
+@@ -137,6 +136,7 @@ private:
+     bool undo_reset_range(u64 start, u64 end);
      void reload_host_ranges();
      void avoid(u64 base, u64 size);
 +    void release_search_hints(u64 base);
      auto host_after(u64 base) const;
      const Region* accessible_region(u64 addr, size_t size, bool write) const;
  
-     std::recursive_mutex mu_;
+@@ -144,15 +144,12 @@ private:
      u64 limit_ = 1ull << 39;
      std::map<u64, Region> regions_;  // key: start
      std::map<u64, Alloc> allocs_;    // key: allocation base
-     std::vector<std::pair<u64, u64>> host_;  // non-overlapping host mappings, ordered by address
+-    std::vector<std::pair<u64, u64>> host_;  // host mappings, refreshed on conflicts
+-    // Where to begin to look for so much room: there is none below. A program can have many thousands of regions.
+-    struct Known {
+-        u64 size = 0, from = 0;
+-    };
+-    std::array<Known, 16> known_;
++    std::vector<std::pair<u64, u64>> host_;  // non-overlapping host mappings, ordered by address
 +    // A lower bound on the first usable address for each recently requested size.
 +    struct SearchHint { u64 size = 0, address = 0; };
 +    std::array<SearchHint, 64> search_hints_{};
+     std::set<u64> clean_;  // addresses of pages
+     std::atomic<size_t> cleans_{0};
+-    size_t next_known_ = 0;
  };
  
- int host_prot(u32 win_prot);
- bool valid_protection(u32 prot);
+ // A fiber's stack is committed as it is used: there are guard pages below what is, and when the running thread comes to them, Windows

@@ -1,5 +1,5 @@
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 66dd3e5..175bf57 100755
+index c42517f..782498f 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
 @@ -97,12 +97,28 @@ bool leaf_enabled(size_t index) {
@@ -52,22 +52,22 @@ index 66dd3e5..175bf57 100755
      if (nt == DirectNt::Poll) {
          if (!try_poll(*th, args[0], args[1], args[2], args[0])) return 0;
          startup.complete();
-@@ -594,8 +616,8 @@ void trace_explorer_bridge(ExplorerEvent* event, u64 trapped, u64 dispatched, u6
+@@ -611,8 +633,8 @@ static NtTrace nt_trace_mode() {
+     return NtTrace::Off;
  }
- #endif
  
 -void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample) {
 -    StartupSyscall startup(ssn, false);
 +void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample, bool direct) {
 +    StartupSyscall startup(ssn, direct);
      const Slot& s = g_table[ssn & 0xFFFF];
- #ifdef __OHOS__
-     ExplorerCall trace(ssn, s.name, c);
+     static const NtTrace mode = nt_trace_mode();
+     const bool trace_nt = mode != NtTrace::Off && !(ssn & 0x1000) && log_details();
 diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
-index b4a73c2..3f0b2f7 100755
+index 5e49fb9..960ae91 100644
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -27,6 +27,7 @@ int patched_syscall(u64 pc);
+@@ -28,6 +28,7 @@ int patched_syscall(u64 pc);
  void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
  void register_win32k_leaf_stack(Thread& th);
  void unregister_win32k_leaf_stack();
@@ -75,7 +75,7 @@ index b4a73c2..3f0b2f7 100755
  #endif
  
  struct ExplorerEvent;
-@@ -61,7 +62,7 @@ private:
+@@ -62,7 +63,7 @@ private:
  
  void trace_explorer_bridge(ExplorerEvent* event, u64 trapped, u64 dispatched, u64 resuming);
  #endif
@@ -83,21 +83,21 @@ index b4a73c2..3f0b2f7 100755
 +void dispatch_syscall(u32 ssn, Call& c, ExplorerEvent** sample = nullptr, bool direct = false);
  void log_recent_syscalls(u32 count);  // the last ones, kept at -v and above
  const char* syscall_name(u32 ssn);
- 
+ u32 syscall_number(std::string_view name);  // of ntdll.dll
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index e046b2f..2a7b634 100755
+index ba0eb40..55a6fa6 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -377,7 +377,7 @@ struct Stand {
- };
- static thread_local Stand* t_stand = nullptr;
+@@ -434,7 +434,7 @@ StackGrowth grow_stack(u64 addr) {
+     return StackGrowth::None;
+ }
  
 -static void run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample = nullptr);
 +static bool run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample = nullptr, bool direct = false);
  
  #ifdef __OHOS__
  // Win32k may call into guest Windows code and wait for NtCallbackReturn.
-@@ -980,25 +980,64 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
+@@ -1050,25 +1050,67 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
      ke::thread_ended(th->tid);
  }
  
@@ -120,15 +120,20 @@ index e046b2f..2a7b634 100755
          // Whoever suspends it takes in_call for a sign that it will look here.
          th->in_call.store(nullptr);
 -        if (th->control.load()) obey(th, uc);
+-        tell_translator(uc);
 +        if (th->control.load()) {
 +            obey(th, uc);
++            changed = true;
++        }
++        if (!th->wrote_code.empty()) {
++            tell_translator(uc);
 +            changed = true;
 +        }
          to_emulator(uc);
      }
 +    return changed;
- }
- 
++}
++
 +#ifdef __OHOS__
 +void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
 +    // The frame offsets match win32k_leaf.S. Volatile scratch registers used by the
@@ -160,14 +165,13 @@ index e046b2f..2a7b634 100755
 +    t_resume_guest = &call;
 +    raise(guest_resume_signal());
 +    fatal("cannot resume the replaced native NT context");
-+}
+ }
 +#endif
-+
+ 
  #ifndef __OHOS__
  static void on_sigsys(int, siginfo_t* si, void* ucv) {
-     ENTER_HOST();
 diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
-index 0ea6d74..4ea5fe7 100755
+index 0ea6d74..4ea5fe7 100644
 --- a/kernel/src/win32k_leaf.S
 +++ b/kernel/src/win32k_leaf.S
 @@ -28,7 +28,7 @@ pn_win32k_leaf_entry:

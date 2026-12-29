@@ -1,9 +1,8 @@
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index a8094ee..98addd2 100644
+index 11aa524..fb611d6 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -1059,12 +1059,19 @@ static bool run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample, b
- #ifdef __OHOS__
+@@ -1134,10 +1134,17 @@ static bool run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample, b
  void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
      // The frame offsets match win32k_leaf.S. Volatile scratch registers used by the
      // veneer are unspecified at this verified native export boundary.
@@ -22,9 +21,7 @@ index a8094ee..98addd2 100644
      std::memcpy(regs + 19, frame + 80, 11 * sizeof(u64));
      regs[18] = frame[10];
      regs[30] = frame[11];
-     uc.uc_mcontext.sp = frame[12];
-@@ -1075,8 +1082,12 @@ void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
-     fpsimd->head.size = sizeof(*fpsimd);
+@@ -1150,6 +1157,10 @@ void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
      fpsimd->fpcr = frame[14];
      fpsimd->fpsr = frame[15];
      std::memcpy(fpsimd->vregs, frame + 16, sizeof(fpsimd->vregs));
@@ -35,4 +32,3 @@ index a8094ee..98addd2 100644
  
      bool changed;
      {
-         NativeServiceStack stack;

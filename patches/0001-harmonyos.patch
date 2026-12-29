@@ -90,12 +90,12 @@ index 0000000..3eff04a
 +
 +} // namespace pntgl
 diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
-index 46ca8d7..d0c8979 100644
+index b02ca26..aa2a8f9 100644
 --- a/driver/common/protocol.hpp
 +++ b/driver/common/protocol.hpp
-@@ -19,6 +19,14 @@ constexpr u32 kRingSize = 16u << 20;   // a power of two; the ring follows the h
- constexpr u32 kHeader = 4096;
+@@ -20,6 +20,14 @@ constexpr u32 kHeader = 4096;
  constexpr u32 kGpuAdapter = 0x40000080;  // the kernel's handle of the adapter
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
  constexpr u32 kArenaTail = 65536;        // the end of an arena stays free: constants are bound 64 KB at a time
 +constexpr u32 kPerFormatSamples = 1;
 +constexpr u32 kDxgiFormats = 192;
@@ -108,8 +108,8 @@ index 46ca8d7..d0c8979 100644
  
  struct Header {
      volatile u32 head;       // bytes written, ever
-@@ -30,8 +38,11 @@ struct Header {
-     volatile u32 ready;
+@@ -32,8 +40,11 @@ struct Header {
+     volatile u32 submitted;  // the last submission that was given to the GPU
      u32 max_samples;         // bits: 2, 4, 8
      u64 timestamp_frequency;
 -    u8 formats[192];         // Features of each DXGI format
@@ -156,10 +156,10 @@ index 05b5b0b..d79469c 100644
 +
  }  // namespace gpu
 diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index 3f4cd64..7f50e0d 100644
+index 10e77fe..fa1dfb4 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -10,6 +10,7 @@
+@@ -11,6 +11,7 @@
  #include <fcntl.h>
  #include <linux/futex.h>
  #include <pthread.h>
@@ -167,7 +167,7 @@ index 3f4cd64..7f50e0d 100644
  #include <sys/ioctl.h>
  #include <sys/mman.h>
  #include <sys/prctl.h>
-@@ -18,6 +19,11 @@
+@@ -19,6 +20,11 @@
  #include <sys/syscall.h>
  #include <unistd.h>
  #include <vulkan/vulkan.h>
@@ -179,7 +179,7 @@ index 3f4cd64..7f50e0d 100644
  
  #include <algorithm>
  #include <atomic>
-@@ -58,6 +64,7 @@ void log(const char* f, ...) {
+@@ -59,6 +65,7 @@ void log(const char* f, ...) {
      (void)!write(2, s, size_t(n));
  }
  bool g_verbose = false, g_probe = false;
@@ -187,7 +187,7 @@ index 3f4cd64..7f50e0d 100644
  
  Header* g_header;
  u8* g_ring;
-@@ -68,7 +75,7 @@ void wake(volatile u32* at) { syscall(SYS_futex, at, FUTEX_WAKE, INT32_MAX, null
+@@ -69,7 +76,7 @@ void wake(volatile u32* at) { syscall(SYS_futex, at, FUTEX_WAKE, INT32_MAX, null
      if (g_probe) {
          printf("no: %s (%d)\n", why, code);
          fflush(stdout);
@@ -196,7 +196,7 @@ index 3f4cd64..7f50e0d 100644
      }
      log("[gpu] %s (%d)", why, code);
      if (g_header) {
-@@ -95,6 +102,9 @@ VkPhysicalDeviceMemoryProperties g_memory;
+@@ -96,6 +103,9 @@ VkPhysicalDeviceMemoryProperties g_memory;
  bool g_custom_border = false, g_stream_queries = false;
  VkPhysicalDeviceProperties g_props;
  PFN_vkGetMemoryFdKHR p_fd;
@@ -206,7 +206,7 @@ index 3f4cd64..7f50e0d 100644
  PFN_vkCmdBindTransformFeedbackBuffersEXT p_bind_xfb;
  PFN_vkCmdBeginTransformFeedbackEXT p_begin_xfb;
  PFN_vkCmdEndTransformFeedbackEXT p_end_xfb;
-@@ -104,6 +114,9 @@ bool g_divisor = false, g_null = false;
+@@ -105,6 +115,9 @@ bool g_divisor = false, g_null = false;
  // rendering, the state in the pipelines, and things with nothing in them where a descriptor would be null.
  bool g_old = false;
  bool g_dma_buf = false;
@@ -216,7 +216,7 @@ index 3f4cd64..7f50e0d 100644
  PFN_vkGetMemoryFdPropertiesKHR p_fd_types;
  VkPhysicalDeviceFeatures g_can;
  
-@@ -174,9 +187,85 @@ u32 memory_type(u32 bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoi
+@@ -175,9 +188,85 @@ u32 memory_type(u32 bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoi
      return t;
  }
  
@@ -303,14 +303,18 @@ index 3f4cd64..7f50e0d 100644
      VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
      ic.pApplicationInfo = &app;
      VK(vkCreateInstance(&ic, nullptr, &g_instance));
-@@ -196,10 +285,22 @@ void init_device() {
+@@ -197,7 +286,8 @@ void init_device() {
      }
      if (lacks("align")) g_props.limits.minTexelBufferOffsetAlignment = std::max<VkDeviceSize>(g_props.limits.minTexelBufferOffsetAlignment, 64);
      if (g_props.apiVersion < VK_API_VERSION_1_1) die("Vulkan is older than 1.1", int(g_props.apiVersion));
 -    const bool new_api = g_props.apiVersion >= VK_API_VERSION_1_3;
 +    const auto api = std::min(g_props.apiVersion, app.apiVersion);
 +    const bool new_api = api >= VK_API_VERSION_1_3;
-     g_old = !new_api || getenv("POCKETNT_GPU_OLD");
+     // Arm's own list of faults (SDEN-3735689) and what others found: up to r47, vkCmdBindVertexBuffers2 gives the strides to the wrong
+     // buffers, so that nothing is drawn where it should be (#148, #67); state set while drawing goes wrong up to r44 and, on GPUs such
+     // as the G57, again up to r50 (#182); and so does rendering without a render pass, up to r51.
+@@ -205,6 +295,17 @@ void init_device() {
+     g_old = !new_api || old_mali || getenv("POCKETNT_GPU_OLD");
      g_xclipse = g_props.vendorID == 0x144Du || strstr(g_props.deviceName, "Xclipse") != nullptr;
      if (g_xclipse && (g_probe || g_verbose)) log("[gpu] xclipse fast path: plain memory, persistent pipeline cache");
 +    u32 family_count = 0;
@@ -327,7 +331,7 @@ index 3f4cd64..7f50e0d 100644
      vkGetPhysicalDeviceMemoryProperties(g_physical, &g_memory);
      if (g_verbose)
          for (u32 i = 0; i < g_memory.memoryTypeCount; ++i)
-@@ -219,6 +320,9 @@ void init_device() {
+@@ -224,6 +325,9 @@ void init_device() {
          return false;
      };
      if (want("VK_KHR_external_memory_fd")) g_dma_buf = want("VK_EXT_external_memory_dma_buf");
@@ -337,7 +341,7 @@ index 3f4cd64..7f50e0d 100644
      if (g_verbose) log("[gpu] %s, %u vertex bindings", g_props.deviceName, g_props.limits.maxVertexInputBindings);
      VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
      VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
-@@ -231,10 +335,11 @@ void init_device() {
+@@ -236,10 +340,11 @@ void init_device() {
      if (!new_api) {  // what the newer versions took in
          f.pNext = &demote;
          tail = &draw.pNext;
@@ -352,7 +356,7 @@ index 3f4cd64..7f50e0d 100644
          want("VK_KHR_sampler_mirror_clamp_to_edge");
          want("VK_EXT_shader_viewport_index_layer");
          dxbc::write_older();
-@@ -270,16 +375,20 @@ void init_device() {
+@@ -275,16 +380,20 @@ void init_device() {
      g_divisor = divisor.vertexAttributeInstanceRateDivisor && !lacks("divisor");
      g_null = robust.nullDescriptor && !lacks("null");
      if (!v13.dynamicRendering) g_old = true;
@@ -374,7 +378,7 @@ index 3f4cd64..7f50e0d 100644
      q.queueCount = 1;
      q.pQueuePriorities = &priority;
      VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f};
-@@ -288,17 +397,28 @@ void init_device() {
+@@ -293,17 +402,28 @@ void init_device() {
      dc.enabledExtensionCount = u32(use.size());
      dc.ppEnabledExtensionNames = use.data();
      VK(vkCreateDevice(g_physical, &dc, nullptr, &g_dev));
@@ -405,7 +409,7 @@ index 3f4cd64..7f50e0d 100644
      proc(p_fd_types, "vkGetMemoryFdPropertiesKHR");
  
      auto missing = [](std::initializer_list<VkFormat> formats, VkFormatFeatureFlags need) {
-@@ -336,9 +456,13 @@ void init_device() {
+@@ -341,9 +461,13 @@ void init_device() {
          g_header->formats[i] = r;
          if (x.block > 1 && !(r & Sampled)) log("[gpu] block format %u is missing", i);
      }
@@ -420,17 +424,18 @@ index 3f4cd64..7f50e0d 100644
  }
  
  // ---- memory ----
-@@ -349,6 +473,9 @@ struct Arena {
-     u8* map;
+@@ -355,6 +479,10 @@ struct Arena {
      u64 size;
      bool cached;
+     bool sync_cache;  // exported memory that needs explicit CPU cache maintenance
++
 +#ifdef __OHOS__
 +    OH_NativeBuffer* native_buffer;
 +#endif
  };
  std::mutex g_arena_mu;
  Arena g_arenas[1024];
-@@ -403,11 +530,79 @@ enum Way : u32 {
+@@ -409,11 +537,79 @@ enum Way : u32 {
      Plain,     // the same, but the buffer is not told: Xclipse has only memory out of the processor's reach for one that is
      DmaBuf,    // exported as what Linux' drivers share among themselves
      Imported,  // the other way round: Linux' memory, given to the driver
@@ -511,7 +516,7 @@ index 3f4cd64..7f50e0d 100644
      const auto handle = way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
      a = {};
      a.size = q.size;
-@@ -423,6 +618,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
+@@ -429,6 +625,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
          return -1;
      };
      if (way >= DmaBuf && !g_dma_buf) return fail("no VK_EXT_external_memory_dma_buf");
@@ -519,7 +524,7 @@ index 3f4cd64..7f50e0d 100644
      if (way == Imported && !p_fd_types) return fail("no vkGetMemoryFdPropertiesKHR");
  
      VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VkExternalMemoryHandleTypeFlags(handle)};
-@@ -735,7 +931,7 @@ struct QuerySlot {
+@@ -744,7 +941,7 @@ struct QuerySlot {
      PoolKind pool;
      VkQueryPool in;
      u32 at;
@@ -528,7 +533,7 @@ index 3f4cd64..7f50e0d 100644
          {
              std::lock_guard lk(g_slot_mu);
              auto& f = g_free_slots[p];
-@@ -745,7 +941,8 @@ struct QuerySlot {
+@@ -754,7 +951,8 @@ struct QuerySlot {
              in = f.back().in, at = f.back().at;
              f.pop_back();
          }
@@ -538,7 +543,7 @@ index 3f4cd64..7f50e0d 100644
      }
      ~QuerySlot() {
          std::lock_guard lk(g_slot_mu);
-@@ -834,6 +1031,7 @@ void start_submission() {
+@@ -892,6 +1090,7 @@ void start_submission() {
      if (!s) {
          s = new Submission;
          VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -546,7 +551,7 @@ index 3f4cd64..7f50e0d 100644
          VK(vkCreateCommandPool(g_dev, &pi, nullptr, &s->pool));
          VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
          VK(vkAllocateCommandBuffers(g_dev, &ai, &s->cmd));
-@@ -1834,6 +2032,12 @@ bool prepare_pipeline() {
+@@ -1893,6 +2092,12 @@ bool prepare_pipeline() {
      if (sh[2] && sh[2]->stage != dxbc::Stage::Geometry) sh[2] = nullptr;
      bool tess = sh[3] && sh[4] && x.topology >= 33;
      if (!tess) sh[3] = sh[4] = nullptr;
@@ -559,7 +564,7 @@ index 3f4cd64..7f50e0d 100644
      auto* blend = g_blends.get(x.blend);
      auto* raster = g_rasters.get(x.raster);
      u32 samples = 0;
-@@ -1994,9 +2198,9 @@ void start_queries() {
+@@ -2056,9 +2261,9 @@ void start_queries() {
          auto& s = g_counting[q.pool()];
          if (!s) {
              if (!g_counts[q.pool()]) continue;
@@ -571,7 +576,7 @@ index 3f4cd64..7f50e0d 100644
          }
          q.slots.push_back(s);
      }
-@@ -2234,8 +2438,7 @@ void create_image(const ImageCmd& c) {
+@@ -2298,8 +2503,7 @@ void create_image(const ImageCmd& c) {
          return;
      }
      VkImageCreateInfo i{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -581,7 +586,7 @@ index 3f4cd64..7f50e0d 100644
      if (c.misc & 4) i.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;  // D3D11_RESOURCE_MISC_TEXTURECUBE
      if (c.dimension == 3 && (c.bind & 0x20)) i.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
      i.imageType = c.dimension == 1 ? VK_IMAGE_TYPE_1D : c.dimension == 3 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-@@ -2244,11 +2447,7 @@ void create_image(const ImageCmd& c) {
+@@ -2308,11 +2512,7 @@ void create_image(const ImageCmd& c) {
      i.mipLevels = c.mips;
      i.arrayLayers = c.dimension == 3 ? 1 : c.layers;
      i.samples = samples_of(c.samples);
@@ -594,7 +599,7 @@ index 3f4cd64..7f50e0d 100644
      VkImageCompressionControlEXT plain{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, nullptr, VK_IMAGE_COMPRESSION_DISABLED_EXT};
      if (g_uncompressed) {
          if (g_compression_control) i.pNext = &plain;
-@@ -2287,6 +2486,57 @@ void create_image(const ImageCmd& c) {
+@@ -2351,6 +2551,57 @@ void create_image(const ImageCmd& c) {
      g_images[c.id] = im;
  }
  
@@ -652,7 +657,7 @@ index 3f4cd64..7f50e0d 100644
  void generate_mips(const View& v) {
      if (!v.image) return;
      outside();
-@@ -2608,16 +2858,7 @@ void run(const Command* c) {
+@@ -2684,16 +2935,7 @@ void run(const Command* c) {
          g_dirty = true;
          break;
      }
@@ -670,7 +675,7 @@ index 3f4cd64..7f50e0d 100644
      case Op::GenerateMips:
          if (View* v = g_views.get(as<ObjectCmd>(c).id)) generate_mips(*v);
          break;
-@@ -2846,8 +3087,11 @@ void run(const Command* c) {
+@@ -2928,8 +3170,11 @@ void run(const Command* c) {
          auto& k = as<QueryCmd>(c);
          Finished f{QueryType(k.type), k.result, {}};
          if (f.type == QueryType::Timestamp) {
@@ -684,16 +689,16 @@ index 3f4cd64..7f50e0d 100644
          } else {
              flush_clears();
              end_rendering();
-@@ -2901,7 +3145,7 @@ void run(const Command* c) {
+@@ -3279,7 +3524,7 @@ static DeviceInfo query_device_info() {
  
  // Fills a picture with a colour and reads it back through memory that another process could share: this takes the
- // device, a queue, rendering, and the export of memory, all of which every program needs.
+ // device, a queue, rendering, and the export of memory, all of which every program needs. Then draws as programs do.
 -[[noreturn]] void probe() {
 +void probe() {
      constexpr u32 kSide = 64, kColor = 0xFF8040C0;  // A, B, G, R
      static Header own;  // nobody else looks at it
      g_header = &own;
-@@ -2940,6 +3184,7 @@ void run(const Command* c) {
+@@ -3318,6 +3563,7 @@ static DeviceInfo query_device_info() {
      VK(vkCreateImageView(g_dev, &vc, nullptr, &view));
  
      VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -701,15 +706,28 @@ index 3f4cd64..7f50e0d 100644
      VkCommandPool pool;
      VK(vkCreateCommandPool(g_dev, &pc, nullptr, &pool));
      VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-@@ -3024,7 +3269,6 @@ void run(const Command* c) {
+@@ -3410,16 +3656,19 @@ static DeviceInfo query_device_info() {
      }
+     begin();
+     if (!draws_right()) {
++#ifdef __OHOS__
++        die("nothing is drawn right");
++#else
+         if (g_old) die("nothing is drawn right");
+         // Once more without the newer ways to draw. The app has Windows' programs do the same when it reads this.
+         setenv("POCKETNT_GPU_OLD", "1", 1);
+         execl("/proc/self/exe", "pntgpu", "--probe", nullptr);
+         die("cannot try again", errno);
++#endif
+     }
+     if (getenv("POCKETNT_GPU_OLD")) printf("[gpu] draws the older way\n");
      printf("ok\n");
      fflush(stdout);
 -    _exit(0);
  }
  
  }  // namespace
-@@ -3034,7 +3278,12 @@ int main(int argc, char** argv) {
+@@ -3429,7 +3678,12 @@ int main(int argc, char** argv) {
      g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
      if (argc > 1 && !strcmp(argv[1], "--probe")) {
          g_probe = true;
@@ -721,22 +739,13 @@ index 3f4cd64..7f50e0d 100644
 +            return 1;
 +        }
      }
-     signal(SIGPIPE, SIG_IGN);
-     void* m = mmap(nullptr, kHeader + kRingSize, PROT_READ | PROT_WRITE, MAP_SHARED, 1, 0);
-@@ -3046,7 +3295,7 @@ int main(int argc, char** argv) {
-     VkDescriptorSetLayoutCreateInfo el{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-     VK(vkCreateDescriptorSetLayout(g_dev, &el, nullptr, &g_empty_set));
-     for (int kind = 0; kind < kPools; ++kind) {
--        if (kind == StreamPool && !g_stream_queries) continue;
-+        if ((kind == StreamPool && !g_stream_queries) || (kind == TimestampPool && !g_timestamp_bits)) continue;
-         g_counts[kind] = true;
-         add_query_pool(PoolKind(kind));
-     }
+     if (argc > 1 && !strcmp(argv[1], "--info")) {
+         DeviceInfo info = query_device_info();
 diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
-index 8b95a8d..7e3686b 100644
+index 118a5ea..29e7d3f 100644
 --- a/driver/umd/main.cpp
 +++ b/driver/umd/main.cpp
-@@ -943,12 +943,24 @@ void WINAPI set_predicate(Handle h, Handle o, BOOL value) {
+@@ -1024,12 +1024,24 @@ void WINAPI set_predicate(Handle h, Handle o, BOOL value) {
  
  // ---- what there is ----
  
@@ -765,7 +774,7 @@ index 8b95a8d..7e3686b 100644
      if (x & Blendable) r |= 4;
      if (x & Vertex) r |= 0x100;
      if (x & Storage) r |= 0x200;
-@@ -956,11 +968,8 @@ void WINAPI format_support(Handle h, UINT f, UINT* caps) {
+@@ -1037,11 +1049,8 @@ void WINAPI format_support(Handle h, UINT f, UINT* caps) {
      *caps = r ? r : 0x80000000;
  }
  void WINAPI sample_quality(Handle h, UINT f, UINT count, UINT* levels) {
@@ -777,31 +786,60 @@ index 8b95a8d..7e3686b 100644
 +    const auto samples = multisample_caps(dev(h).client->header(), f);
 +    *levels = count == 1 || (count <= 8 && !(count & (count - 1)) && (samples.target & count));
  }
- void WINAPI counter_info(Handle, UINT* info) { info[0] = info[1] = 0, *reinterpret_cast<u8*>(info + 2) = 0; }
- void WINAPI check_counter(Handle h, UINT, void*, UINT*, char*, UINT*, char*, UINT*, char*, UINT*) { dev(h).error(HRESULT(0x887B0002)); }
+ void WINAPI sample_quality2(Handle h, UINT f, UINT count, UINT flags, UINT* levels) {
+     if (flags) *levels = 0;  // of tiled resources, which there are none of
 diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
-index 36c21d5..8640d9a 100644
+index 3355869..5c06489 100644
 --- a/kernel/src/fs.cpp
 +++ b/kernel/src/fs.cpp
-@@ -311,6 +311,13 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
-         bool last = k + 1 == comps.size();
-         if (find_entry(dir == "/" ? "" : cur, name, real)) {
-             cur = cur + "/" + real;
+@@ -321,13 +321,18 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct
+     struct stat local;
+     struct stat& sb = info ? *info : local;
+     out.parent_exists = true;
+-    bool found = lstat(cur.c_str(), &sb) == 0;
++    // Walk every component on shared drives so a host link cannot leave the mapped directory.
++    bool check_components = false;
 +#ifdef __OHOS__
-+            if (volume->removable) {
-+                struct stat entry{};
-+                if (lstat(cur.c_str(), &entry) != 0 || (!S_ISREG(entry.st_mode) && !S_ISDIR(entry.st_mode)))
-+                    return st::ACCESS_DENIED;
-+            }
++    check_components = volume->removable;
 +#endif
-         } else {
-             if (!last) {
-                 out.parent_exists = false;
++    bool found = !check_components && lstat(cur.c_str(), &sb) == 0;
+     if (!found && !comps.empty()) {
+         // Often only the leaf is missing or has different case. If the parent
+         // matches, use its metadata for the directory listing straight away.
+         std::string dir = cur.substr(0, cur.rfind('/'));
+         struct stat parent;
+-        bool have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
++        bool have_parent = !check_components && stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
+         if (!have_parent) cur = volume->host;
+         for (size_t k = have_parent ? comps.size() - 1 : 0; k < comps.size(); ++k) {
+             std::string name = narrow(comps[k]);
+@@ -335,7 +340,10 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct
+                 dir = cur == "/" ? "" : cur;
+                 cur = dir + "/" + name;
+                 found = lstat(cur.c_str(), &sb) == 0;
+-                if (found) continue;
++                if (found) {
++                    if (check_components && !S_ISREG(sb.st_mode) && !S_ISDIR(sb.st_mode)) return st::ACCESS_DENIED;
++                    continue;
++                }
+                 have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
+             }
+             std::string real;
+@@ -346,7 +354,8 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct
+             }
+             cur = dir + "/" + real;
+             have_parent = false;
+-            if (k + 1 == comps.size()) found = lstat(cur.c_str(), &sb) == 0;
++            if (check_components || k + 1 == comps.size()) found = lstat(cur.c_str(), &sb) == 0;
++            if (check_components && (!found || (!S_ISREG(sb.st_mode) && !S_ISDIR(sb.st_mode)))) return st::ACCESS_DENIED;
+         }
+     }
+     Link link;
 diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 58c6289..ba5f681 100644
+index f83ad1f..9f7f0ca 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -66,8 +66,13 @@ u64 g_translator = 0, g_translator_end = 0;
+@@ -67,8 +67,13 @@ u64 g_translator = 0, g_translator_end = 0;
  bool x64_allowed() {
      static const bool yes = [] {
          const char* v = std::getenv("POCKETNT_X64");  // 0: do without
@@ -817,7 +855,7 @@ index 58c6289..ba5f681 100644
      }();
      return yes;
  }
-@@ -114,6 +119,25 @@ static u64 chpe_of(u64 base) {
+@@ -118,6 +123,25 @@ static u64 chpe_of(u64 base) {
      const u64 m = *gp<u64>(base + cfg + 0xC8);
      return m >= base && m + 0x60 <= base + size ? m : 0;
  }
@@ -843,7 +881,7 @@ index 58c6289..ba5f681 100644
  void ec_mark_image(u64 base) {
      const u64 m = chpe_of(base);
      if (!m) return;
-@@ -419,12 +443,12 @@ static void pieces_ready(u64 at, const ImageInfo& img, u64 bytes) {
+@@ -424,12 +448,12 @@ static void pieces_ready(u64 at, const ImageInfo& img, u64 bytes) {
      pieces_mapped(start, bytes);
  }
  
@@ -858,7 +896,7 @@ index 58c6289..ba5f681 100644
  }
  
  // ---- images that processes share ----
-@@ -543,7 +567,13 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
+@@ -548,7 +572,13 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
  }
  
  int shared_image(const Section& sec, Origin& o) {
@@ -873,7 +911,7 @@ index 58c6289..ba5f681 100644
      bool installed = false;
      for (auto& d : g_installed) installed |= sec.host_path.compare(0, d.size(), d) == 0;
      if (!installed || !origin_of(sec.fd, sec.host_path, o)) return -1;
-@@ -580,10 +610,18 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
+@@ -585,10 +615,18 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
          s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READONLY, fd, 0, false, sec, below, 0, behind);
          if (!nt_success(s)) return s;
      }
@@ -893,7 +931,7 @@ index 58c6289..ba5f681 100644
      if (at != made_for) {
          u64 b = at, n = img.size_of_headers;
          u32 old;
-@@ -604,7 +642,11 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
+@@ -609,7 +647,11 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
          as.protect(b, n, PAGE_READONLY, old);
      }
      for (auto& sc : img.sections)
@@ -906,7 +944,7 @@ index 58c6289..ba5f681 100644
      if (g_ec) ec_mark_image(at);
      base = at;
      return st::SUCCESS;
-@@ -648,6 +690,10 @@ void tidy_shared_images() {
+@@ -653,6 +695,10 @@ void tidy_shared_images() {
  }  // namespace
  
  void images_init(const std::string& root, bool tidy) {
@@ -917,7 +955,7 @@ index 58c6289..ba5f681 100644
      if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
      g_images = root + (old_cpu() ? ".images-old-cpu" : ".images");
      if (mkdir(g_images.c_str(), 0700) != 0 && errno != EEXIST) return g_images.clear();
-@@ -664,7 +710,7 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+@@ -669,7 +715,7 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
      if (int fd = shared_image(*sec, o); fd >= 0) {
          NTSTATUS s = map_shared_image(sec, fd, o.base, base, below);
          ::close(fd);
@@ -927,10 +965,10 @@ index 58c6289..ba5f681 100644
      auto& as = AddressSpace::get();
      // How much follows the image is known once it is laid out, so that is done apart first where something does.
 diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
-index 2a3ee30..c8c33c3 100644
+index 61021e2..720d5e1 100644
 --- a/kernel/src/image.hpp
 +++ b/kernel/src/image.hpp
-@@ -102,6 +102,9 @@ int reopen_file(int fd);  // an open file of its own for fd's file: what it is m
+@@ -103,6 +103,9 @@ int reopen_file(int fd);  // an open file of its own for fd's file: what it is m
  constexpr u32 kPebEcCodeBitMap = 0x368, kPebChpeV2ProcessInfo = 0x338, kTebChpeV2CpuAreaInfo = 0x1788;
  extern bool g_ec;                                // this is one
  bool x64_allowed();                              // the translator is there
@@ -941,7 +979,7 @@ index 2a3ee30..c8c33c3 100644
  void ec_mark_image(u64 base);
  bool ec_native(u64 at);
 diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
-index 06629bd..03cc4c1 100644
+index e5d397d..fcc482d 100644
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
 @@ -16,6 +16,7 @@
@@ -952,7 +990,7 @@ index 06629bd..03cc4c1 100644
  #include <thread>
  #include <unordered_map>
  
-@@ -722,6 +723,9 @@ std::string pack(const Message& m) {
+@@ -731,6 +732,9 @@ std::string pack(const Message& m) {
      u32 n = static_cast<u32>(m.objects.size());
      raw(&n, 4);
      for (auto& h : m.objects) s += encode_handle(h);
@@ -962,7 +1000,7 @@ index 06629bd..03cc4c1 100644
      u32 len = static_cast<u32>(s.size() - 4);
      std::memcpy(s.data(), &len, 4);
      return s;
-@@ -741,6 +745,9 @@ bool unpack(const std::string& s, Message& m) {
+@@ -750,6 +754,9 @@ bool unpack(const std::string& s, Message& m) {
          if (!decode_handle(s, at, h)) return false;
          m.objects.push_back(std::move(h));
      }
@@ -972,7 +1010,7 @@ index 06629bd..03cc4c1 100644
      return true;
  }
  
-@@ -850,6 +857,22 @@ void answer(Message& q, Message& a) {
+@@ -859,6 +866,22 @@ void answer(Message& q, Message& a) {
              pthread_sigmask(SIG_SETMASK, &mine, nullptr);
              break;
          }
@@ -995,7 +1033,7 @@ index 06629bd..03cc4c1 100644
          default: a.status = st::NOT_IMPLEMENTED; break;
      }
  }
-@@ -872,7 +895,15 @@ void listen_loop(int listener) {
+@@ -881,7 +904,15 @@ void listen_loop(int listener) {
          socklen_t n = sizeof who;
          Message q, a;
          if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) == 0 && who.uid == getuid() && receive_message(fd, q)) {
@@ -1013,10 +1051,10 @@ index 06629bd..03cc4c1 100644
          }
          close_all(q.fds);
 diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
-index c66647c..79f04ce 100644
+index 17673f7..6a32312 100644
 --- a/kernel/src/ke.hpp
 +++ b/kernel/src/ke.hpp
-@@ -176,6 +176,9 @@ struct Message {
+@@ -177,6 +177,9 @@ struct Message {
      u64 a[6] = {};
      std::vector<SpecHandle> objects;
      std::vector<int> fds;
@@ -1045,7 +1083,7 @@ index 820ef2c..a4fce23 100644
      std::string root;
      int i = 1;
 diff --git a/kernel/src/nt.hpp b/kernel/src/nt.hpp
-index 558e3fb..2fb35e9 100644
+index 92c32ba..be36f8e 100644
 --- a/kernel/src/nt.hpp
 +++ b/kernel/src/nt.hpp
 @@ -72,6 +72,7 @@ constexpr NTSTATUS OBJECT_NAME_NOT_FOUND = 0xC0000034;
@@ -1077,7 +1115,7 @@ index f19c622..50eb9bc 100644
  #include <netdb.h>
  #include <netinet/in.h>
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index d7a678d..1741ba1 100644
+index 5a102f0..e50b469 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
 @@ -13,6 +13,7 @@
@@ -1096,7 +1134,7 @@ index d7a678d..1741ba1 100644
  #include "../syscall.hpp"
  #include "../vm.hpp"
  #include "../win32k/session.hpp"
-@@ -1320,6 +1322,48 @@ NTSYS(NtSetEaFile) { return 0xC00000BB; }
+@@ -1510,6 +1512,48 @@ NTSYS(NtSetEaFile) { return 0xC00000BB; }
  
  // ---- sections -----------------------------------------------------------------------------
  
@@ -1145,7 +1183,7 @@ index d7a678d..1741ba1 100644
  static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u64 size_ptr, u32 prot,
                                 u32 alloc_attrs, u64 file_handle) {
      std::shared_ptr<Section> sec;
-@@ -1328,23 +1372,29 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
+@@ -1518,23 +1562,29 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
          auto f = file_of(file_handle, s);
          if (!f) return s;
          if (!disc_fill(f->host_path)) return 0xC0000006 /* STATUS_IN_PAGE_ERROR */;
@@ -1188,7 +1226,7 @@ index d7a678d..1741ba1 100644
          sec->size = sec->img.size_of_image;
          // Event Viewer asks the service manager whether the log's service runs, and does not start it.
          std::u16string up = upcase(sec->nt_path);
-@@ -1361,11 +1411,18 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
+@@ -1551,11 +1601,18 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
              if (!f) return s;
              if (!disc_fill(f->host_path)) return 0xC0000006 /* STATUS_IN_PAGE_ERROR */;
              struct stat sb;
@@ -1211,7 +1249,7 @@ index d7a678d..1741ba1 100644
              sec->host_path = f->host_path;
              sec->nt_path = f->nt_path;
          } else {
-@@ -1447,11 +1504,13 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
+@@ -1640,11 +1697,13 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
          *gp<u64>(base_ptr) = base;
          if (size_ptr) *gp<u64>(size_ptr) = sec->img.size_of_image;
          PN_INFO("[image] %s at %llx", narrow(sec->nt_path).c_str(), (unsigned long long)base);
@@ -1228,7 +1266,7 @@ index d7a678d..1741ba1 100644
              const auto is = [&](std::u16string_view n) { return up.size() >= n.size() && up.compare(up.size() - n.size(), n.size(), n) == 0; };
              if (is(u"\\SYSTEM32\\WIN32U.DLL")) win32k::bind(base);
              if (g_wow && is(u"\\WOW64WIN.DLL")) {  // it makes the calls itself; their numbers are in the 64-bit win32u.dll
-@@ -1481,6 +1540,10 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
+@@ -1674,6 +1733,10 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
      *gp<u64>(base_ptr) = base;
      if (size_ptr) *gp<u64>(size_ptr) = align_up(size, kPage);
      if (offset_ptr) *gp<u64>(offset_ptr) = aligned_off;
@@ -1253,7 +1291,7 @@ index 55db2a6..0d73b12 100644
  #include <linux/errqueue.h>
  #include <netinet/in.h>
 diff --git a/kernel/src/nt/nsi.cpp b/kernel/src/nt/nsi.cpp
-index fcb6976..65e7f5d 100644
+index 332ac5f..d5bc522 100644
 --- a/kernel/src/nt/nsi.cpp
 +++ b/kernel/src/nt/nsi.cpp
 @@ -1,3 +1,5 @@
@@ -1263,10 +1301,10 @@ index fcb6976..65e7f5d 100644
  
  #include "alpc.hpp"
 diff --git a/kernel/src/nt/spawn.cpp b/kernel/src/nt/spawn.cpp
-index a82ff91..a0873cf 100644
+index 6648f67..77db5c9 100644
 --- a/kernel/src/nt/spawn.cpp
 +++ b/kernel/src/nt/spawn.cpp
-@@ -438,8 +438,11 @@ NTSYS(NtCreateUserProcess) {
+@@ -445,8 +445,11 @@ NTSYS(NtCreateUserProcess) {
              if (!ke::in_job(proc->cell, o->cell->job)) ke::join(proc->cell, o->cell->job);
      }
  
@@ -1281,7 +1319,7 @@ index a82ff91..a0873cf 100644
          *gp<u64>(client_id) = proc->pid;
          *gp<u64>(client_id + 8) = th->tid;
 diff --git a/kernel/src/nt/vm.cpp b/kernel/src/nt/vm.cpp
-index c7b4e82..b607e51 100644
+index 9e619c8..78c1d29 100644
 --- a/kernel/src/nt/vm.cpp
 +++ b/kernel/src/nt/vm.cpp
 @@ -1,6 +1,7 @@
@@ -1292,7 +1330,7 @@ index c7b4e82..b607e51 100644
  #include <cerrno>
  #include <cstring>
  #include "../image.hpp"
-@@ -314,8 +315,40 @@ NTSYS(NtResetWriteWatch) { return st::SUCCESS; }
+@@ -325,8 +326,40 @@ NTSYS(NtResetWriteWatch) { return st::SUCCESS; }
  NTSYS(NtLockVirtualMemory) { return st::SUCCESS; }
  NTSYS(NtUnlockVirtualMemory) { return st::SUCCESS; }
  
@@ -1334,7 +1372,7 @@ index c7b4e82..b607e51 100644
      iovec l{gp<void>(local), n}, r{reinterpret_cast<void*>(remote), n};
      ssize_t k = write ? process_vm_writev(p.host_pid, &l, 1, &r, 1, 0) : process_vm_readv(p.host_pid, &l, 1, &r, 1, 0);
      if (done_out) *gp<u64>(done_out) = k > 0 ? static_cast<u64>(k) : 0;
-@@ -324,10 +357,18 @@ static NTSTATUS remote_copy(Process& p, u64 remote, u64 local, u64 n, u64 done_o
+@@ -335,10 +368,18 @@ static NTSTATUS remote_copy(Process& p, u64 remote, u64 local, u64 n, u64 done_o
          return st::ACCESS_DENIED;
      }
      return static_cast<u64>(k) == n ? st::SUCCESS : st::PARTIAL_COPY;
@@ -1354,7 +1392,7 @@ index c7b4e82..b607e51 100644
      if (!is_self(c.arg(0))) return st::NOT_SUPPORTED;
      u64 n = c.arg(3);
      if (!AddressSpace::get().readable(c.arg(1), n)) return st::PARTIAL_COPY;
-@@ -338,6 +379,11 @@ NTSYS(NtReadVirtualMemory) {
+@@ -349,6 +390,11 @@ NTSYS(NtReadVirtualMemory) {
  
  NTSYS(NtWriteVirtualMemory) {
      if (auto rp = remote_process(c.arg(0))) {
@@ -1393,7 +1431,7 @@ index 2d3b33c..7aacb1e 100644
          errno = ENOSYS;
          return -1;
 diff --git a/kernel/src/spawn.cpp b/kernel/src/spawn.cpp
-index 8f0de9c..a64cffd 100644
+index e135e71..e69f8bc 100644
 --- a/kernel/src/spawn.cpp
 +++ b/kernel/src/spawn.cpp
 @@ -1,6 +1,7 @@
@@ -1415,7 +1453,7 @@ index 8f0de9c..a64cffd 100644
  namespace pn {
  
  // ---- BootSpec encoding: little-endian fields, length-prefixed strings ----
-@@ -232,12 +237,18 @@ namespace {
+@@ -234,12 +239,18 @@ namespace {
  std::vector<std::string> g_child_args;  // argv for a child kernel
  std::string g_self;                    // this kernel's executable
  int g_ctl = -1;                        // in a child: the control socket to the parent
@@ -1435,7 +1473,7 @@ index 8f0de9c..a64cffd 100644
      close_from(n, win32k::kSessionFd, win32k::kSessionFdEnd);
      for (int sig : {SIGINT, SIGQUIT, SIGCHLD, SIGPIPE, SIGTTOU, SIGTTIN}) signal(sig, SIG_DFL);
      sigset_t none;
-@@ -246,12 +257,17 @@ int g_ctl = -1;                        // in a child: the control socket to the
+@@ -248,12 +259,17 @@ int g_ctl = -1;                        // in a child: the control socket to the
      std::vector<char*> argv;
      for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
      argv.push_back(nullptr);
@@ -1453,7 +1491,7 @@ index 8f0de9c..a64cffd 100644
  std::string gpu_program() {
      std::string dir = g_self.substr(0, g_self.rfind('/') + 1);
      for (const char* name : {"pntgpu", "libpntgpu.so"})
-@@ -285,14 +301,37 @@ std::string vulkan_program() {
+@@ -304,14 +320,37 @@ std::string vulkan_program() {
  [[noreturn]] void exec_vulkan(std::vector<int>& fds) {
      exec_daemon(fds, vulkan_program(), "pntvk");
  }
@@ -1461,8 +1499,8 @@ index 8f0de9c..a64cffd 100644
  
  // What comes with a request, before the child's own descriptors.
  struct Request {
--    enum : u32 { Child, Gpu, Vulkan } what = Child;
-+    enum : u32 { Child, Gpu, Vulkan, Program } what = Child;
+-    enum : u32 { Child, Gpu, Vulkan, GpuInfo } what = Child;
++    enum : u32 { Child, Gpu, Vulkan, GpuInfo, Program } what = Child;
      u32 alive = 0;   // the session's liveness descriptor comes too
      int32_t sid = 0;  // the session (of the host) the one who asks is in
 +#ifdef __OHOS__
@@ -1492,7 +1530,7 @@ index 8f0de9c..a64cffd 100644
  // One for the whole session: phones let an app have few processes. It ends when nobody is left who could ask.
  [[noreturn]] void zygote_main(int sock) {
      const int32_t sid = getsid(0);
-@@ -303,19 +342,50 @@ struct Request {
+@@ -322,19 +361,50 @@ struct Request {
          std::string buf(64 << 10, '\0');
          std::vector<int> fds;
          ssize_t n = recv_fds(sock, buf.data(), buf.size(), fds);
@@ -1543,8 +1581,8 @@ index 8f0de9c..a64cffd 100644
 +#else
              std::vector<int> own(fds.begin() + 2 + (r.alive ? 1 : 0), fds.end());
              if (r.what == Request::Gpu) exec_gpu(own);
-             if (r.what == Request::Vulkan) exec_vulkan(own);
-@@ -324,6 +394,7 @@ struct Request {
+             if (r.what == Request::GpuInfo) exec_gpu_info(own);
+@@ -344,6 +414,7 @@ struct Request {
              for (int& fd : own) fd = fcntl(fd, F_DUPFD_CLOEXEC, 300);
              dup2(ask, win32k::kZygoteFd);
              if (r.alive) dup2(alive, win32k::kLivenessFd);
@@ -1552,7 +1590,7 @@ index 8f0de9c..a64cffd 100644
              std::vector<std::string> args;
              for (size_t at = sizeof r; at < static_cast<size_t>(n);) {
                  args.emplace_back(buf.c_str() + at);
-@@ -370,13 +441,34 @@ static void find_self() {
+@@ -390,13 +461,34 @@ static void find_self() {
  }
  
  void zygote_start() {
@@ -1588,7 +1626,7 @@ index 8f0de9c..a64cffd 100644
          // The request socket; and what the session's processes share, but for what tells that one is alive.
          dup2(sv[1], 3);
          ::close(win32k::kLivenessFd);
-@@ -385,9 +477,14 @@ void zygote_start() {
+@@ -405,9 +497,14 @@ void zygote_start() {
          for (int k = 0; k < 3; ++k) dup2(null, k);
          ::close(null);
          zygote_main(3);
@@ -1603,7 +1641,7 @@ index 8f0de9c..a64cffd 100644
      ::close(sv[0]);
  }
  
-@@ -399,21 +496,44 @@ void spawn_init(const std::vector<std::string>& kernel_args) {
+@@ -419,21 +516,44 @@ void spawn_init(const std::vector<std::string>& kernel_args) {
  }
  
  bool gpu_available() {
@@ -1613,16 +1651,16 @@ index 8f0de9c..a64cffd 100644
      static const bool yes = !gpu_program().empty();
      return yes;
 +#endif
-+}
-+
+ }
+ 
+-static int request(decltype(Request::what) what, const std::vector<int>& fds) {
 +#ifdef __OHOS__
 +bool set_gpu_launcher(int fd) {
 +    g_gpu_launcher = fd >= 0 && dup2(fd, win32k::kGpuLauncherFd) >= 0;
 +    return g_gpu_launcher;
- }
++}
 +#endif
- 
--static int request(decltype(Request::what) what, const std::vector<int>& fds) {
++
 +static int request(decltype(Request::what) what, const std::vector<int>& fds,
 +                   const std::vector<std::string>& args, bool service = false) {
 +#ifdef __OHOS__
@@ -1651,12 +1689,13 @@ index 8f0de9c..a64cffd 100644
      if (r.alive) all.push_back(win32k::kLivenessFd);
      all.insert(all.end(), fds.begin(), fds.end());
      const bool sent = send_fds(win32k::kZygoteFd, data.data(), data.size(), all);
-@@ -427,10 +547,54 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
+@@ -447,11 +567,63 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
      ::close(sv[0]);
      return n == sizeof(pid) ? pid : -1;
  }
 -int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds); }
 -int spawn_gpu(const std::vector<int>& fds) { return request(Request::Gpu, fds); }
+-int spawn_gpu_info(const std::vector<int>& fds) { return request(Request::GpuInfo, fds); }
 -bool vulkan_available() { return !vulkan_program().empty(); }
 -int spawn_vulkan(const std::vector<int>& fds) { return request(Request::Vulkan, fds); }
 +int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds, g_child_args); }
@@ -1707,14 +1746,23 @@ index 8f0de9c..a64cffd 100644
 +    return request(Request::Vulkan, fds, g_child_args);
 +#endif
 +}
++
++int spawn_gpu_info(const std::vector<int>& fds) {
++#ifdef __OHOS__
++    (void)fds;
++    return -1;
++#else
++    return request(Request::GpuInfo, fds, g_child_args);
++#endif
++}
  
  // ---- in a child ----
  
 diff --git a/kernel/src/spawn.hpp b/kernel/src/spawn.hpp
-index 1a10aa0..e9b5c00 100644
+index dda7c6a..e3b5054 100644
 --- a/kernel/src/spawn.hpp
 +++ b/kernel/src/spawn.hpp
-@@ -69,6 +69,9 @@ bool decode_spec(const std::string& data, BootSpec& s);
+@@ -70,6 +70,9 @@ bool decode_spec(const std::string& data, BootSpec& s);
  // Starts the zygote, which starts the session's processes: once, by the one that makes the session, before the
  // seccomp filter and before any thread.
  void zygote_start();
@@ -1724,7 +1772,7 @@ index 1a10aa0..e9b5c00 100644
  // kernel_args are the options every child kernel gets (root, log, verbosity...).
  void spawn_init(const std::vector<std::string>& kernel_args);
  
-@@ -77,7 +80,10 @@ void spawn_init(const std::vector<std::string>& kernel_args);
+@@ -78,7 +81,10 @@ void spawn_init(const std::vector<std::string>& kernel_args);
  int spawn_child(const std::vector<int>& fds);
  // Starts the process with the Vulkan driver, with these as its descriptors 0, 1 and 2.
  bool gpu_available();
@@ -1733,10 +1781,10 @@ index 1a10aa0..e9b5c00 100644
 +bool set_gpu_launcher(int fd);
 +#endif
 +int spawn_gpu(const std::vector<int>& fds, bool opengl = false);
- // Starts the Vulkan ICD daemon (pntvk) for Windows Vulkan programs.
- bool vulkan_available();
- int spawn_vulkan(const std::vector<int>& fds);
-@@ -98,6 +104,9 @@ enum class RpcOp : u32 {
+ // Runs pntgpu --info, which asks the Vulkan driver what the phone's GPU is and writes it to
+ // descriptor 1 before ending. `fds` are its descriptors 0, 1 and 2.
+ int spawn_gpu_info(const std::vector<int>& fds);
+@@ -102,6 +108,9 @@ enum class RpcOp : u32 {
      GiveHandle,  // an object: puts it in its table
      ConsoleReference,  // its console, for a process that attaches to it
      ConsoleControl,    // (event): runs its console control handlers
@@ -1747,7 +1795,7 @@ index 1a10aa0..e9b5c00 100644
  
  // Descriptor numbers in a child: 0-2 the terminal, then these, then the inherited ones.
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 9c8e2de..6ddeb0b 100644
+index 62ef0fa..7670f9f 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
 @@ -39,27 +39,97 @@ std::unordered_map<std::string, Handler>& registry() {
@@ -1895,14 +1943,14 @@ index 9c8e2de..6ddeb0b 100644
 +#endif
 +}
 +
- const char* syscall_name(u32 ssn) { return ssn < 0x10000 && g_table[ssn].name ? g_table[ssn].name : "?"; }
- 
- // ---- the last services called, for a report of what went wrong ----
+ u32 syscall_number(std::string_view name) {
+     for (u32 n = 0; n < 0x10000; ++n)
+         if (g_table[n].name && name == g_table[n].name) return n;
 diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
-index a18290f..3a42ee0 100644
+index 908eb69..94697ed 100644
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -20,6 +20,11 @@ struct SyscallRegistration {
+@@ -21,6 +21,11 @@ struct SyscallRegistration {
  
  // Binds every Nt* export of a loaded image that is a system call stub.
  void bind_syscalls(u64 image_base, const char* image_name);
@@ -1942,7 +1990,7 @@ index baecde6..899e0f1 100644
  
  const char* zone_of(const std::string& place) {
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 25611d3..972b19f 100644
+index 49f90ef..5d39021 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
 @@ -1,5 +1,7 @@
@@ -1953,9 +2001,9 @@ index 25611d3..972b19f 100644
  #include <linux/audit.h>
  #include <linux/filter.h>
  #include <linux/seccomp.h>
-@@ -375,6 +377,60 @@ struct Stand {
- };
- static thread_local Stand* t_stand = nullptr;
+@@ -432,6 +434,60 @@ StackGrowth grow_stack(u64 addr) {
+     return StackGrowth::None;
+ }
  
 +static void run_nt_service(ucontext_t* uc, u32 number);
 +
@@ -2014,7 +2062,7 @@ index 25611d3..972b19f 100644
  static void on_fault(int sig, siginfo_t* si, void* ucv) {
      ENTER_HOST();
      auto* uc = static_cast<ucontext_t*>(ucv);
-@@ -383,6 +439,17 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+@@ -449,6 +505,17 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
          s->sig = sig, s->code = si->si_code, s->addr = reinterpret_cast<u64>(si->si_addr);
          siglongjmp(s->back, 1);
      }
@@ -2031,8 +2079,19 @@ index 25611d3..972b19f 100644
 +#endif
      if (host_pc(pc) || !g_ntdll.KiUserExceptionDispatcher) dump_and_die(strsignal(sig), si, uc);
      leave_piece(uc);
-     pc = uc->uc_mcontext.pc;
-@@ -558,17 +625,26 @@ static u64 guest_return_stub() {
+     leave_detour(uc, true);
+@@ -616,6 +683,10 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
+ // The return address of a guest_call: hands x0 back through NtCallbackReturn.
+ static u64 guest_return_stub() {
+     static u64 stub = [] {
++#ifdef __OHOS__
++        u64 svc = pe_export(g_ntdll.base, "NtCallbackReturn");
++        if (!svc) fatal("ntdll has no NtCallbackReturn");
++#endif
+         u64 base = 0, size = kPage;
+         auto& as = AddressSpace::get();
+         if (!nt_success(as.allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
+@@ -625,16 +696,25 @@ static u64 guest_return_stub() {
          p[1] = 0x910003E0;  // mov x0, sp
          p[2] = 0xD2800101;  // mov x1, #8
          p[3] = 0xD2800002;  // mov x2, #0
@@ -2043,8 +2102,7 @@ index 25611d3..972b19f 100644
 +        p[5] = 0xD61F0200;  // br x16
 +        std::memcpy(p + 10, &svc, sizeof svc);
 +#else
-         while ((*gp<u32>(svc) & 0xFFE0001F) != 0xD4000001) svc += 4;  // in an x64 program the stub makes a frame first
-         p[4] = *gp<u32>(svc);  // svc #NtCallbackReturn
+         p[4] = 0xD4000001 | syscall_number("NtCallbackReturn") << 5;  // svc. Not read from ntdll: programs put hooks there
          p[5] = 0xD4200000;  // brk #0
 +#endif
          // An x64 function returns to p[7], with its result in rax. The translator only goes back to what follows a call.
@@ -2061,7 +2119,7 @@ index 25611d3..972b19f 100644
          return base;
      }();
      return stub;
-@@ -623,6 +699,12 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
+@@ -689,6 +769,12 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
      return r;
  }
  
@@ -2074,7 +2132,7 @@ index 25611d3..972b19f 100644
  NTSYS(NtCallbackReturn) {
      Thread* th = c.th;
      if (!th || th->callouts.empty()) return st::NO_CALLBACK_ACTIVE;
-@@ -631,7 +713,18 @@ NTSYS(NtCallbackReturn) {
+@@ -697,7 +783,18 @@ NTSYS(NtCallbackReturn) {
      u32 n = c.arg32(1);
      co->status = static_cast<NTSTATUS>(c.arg32(2));
      if (p && n && AddressSpace::get().readable(p, n)) co->out.assign(gp<u8>(p), gp<u8>(p) + n);
@@ -2093,7 +2151,7 @@ index 25611d3..972b19f 100644
  }
  
  extern "C" char __executable_start;
-@@ -855,15 +948,16 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
+@@ -921,15 +1018,16 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
      ke::thread_ended(th->tid);
  }
  
@@ -2117,7 +2175,7 @@ index 25611d3..972b19f 100644
      if (stopped()) park();
      if (Thread* th = t_self) {
          // Whoever suspends it takes in_call for a sign that it will look here.
-@@ -873,6 +967,17 @@ static void on_sigsys(int, siginfo_t* si, void* ucv) {
+@@ -940,6 +1038,17 @@ static void on_sigsys(int, siginfo_t* si, void* ucv) {
      }
  }
  
@@ -2135,7 +2193,7 @@ index 25611d3..972b19f 100644
  static void on_stop(int, siginfo_t*, void* ucv) {
      ENTER_HOST();
      auto* uc = static_cast<ucontext_t*>(ucv);
-@@ -886,7 +991,7 @@ static void on_stop(int, siginfo_t*, void* ucv) {
+@@ -954,7 +1063,7 @@ static void on_stop(int, siginfo_t*, void* ucv) {
  
  // ---- seccomp ------------------------------------------------------------------------------
  
@@ -2144,7 +2202,7 @@ index 25611d3..972b19f 100644
      FILE* f = std::fopen("/proc/self/maps", "re");
      if (!f) fatal("cannot read /proc/self/maps");
      char line[512];
-@@ -896,7 +1001,10 @@ static void install_seccomp() {
+@@ -964,7 +1073,10 @@ static void install_seccomp() {
          if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[2] == 'x') g_host_text.emplace_back(a, b);
      }
      std::fclose(f);
@@ -2155,7 +2213,7 @@ index 25611d3..972b19f 100644
      // Split ranges so each lies within one 4 GiB window; BPF compares 32 bits at a time.
      std::vector<std::pair<u64, u64>> parts;
      for (auto [a, b] : g_host_text) {
-@@ -932,6 +1040,7 @@ static void install_seccomp() {
+@@ -1000,6 +1112,7 @@ static void install_seccomp() {
      if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fp) != 0) fatal("seccomp filter rejected: %s", strerror(errno));
      PN_INFO("[trap] seccomp active: %zu host code ranges pass, every other svc traps", g_host_text.size());
  }
@@ -2163,7 +2221,7 @@ index 25611d3..972b19f 100644
  
  // Without the handler the question where a thread is would end its process.
  void trap_report_init() {
-@@ -950,8 +1059,11 @@ void trap_init() {
+@@ -1018,8 +1131,11 @@ void trap_init() {
      struct sigaction sa{};
      sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
      sigemptyset(&sa.sa_mask);
@@ -2175,7 +2233,7 @@ index 25611d3..972b19f 100644
      trap_report_init();
      sa.sa_sigaction = on_stop;
      sa.sa_flags |= SA_RESTART;
-@@ -959,7 +1071,14 @@ void trap_init() {
+@@ -1027,7 +1143,14 @@ void trap_init() {
      sa.sa_flags &= ~SA_RESTART;
      sa.sa_sigaction = on_fault;
      for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) sigaction(s, &sa, nullptr);
@@ -2190,7 +2248,7 @@ index 25611d3..972b19f 100644
  }
  
  void trap_thread_init(Thread* th) {
-@@ -1053,6 +1172,10 @@ u64 next_client_id() {
+@@ -1121,6 +1244,10 @@ u64 next_client_id() {
      sigaltstack(&ss, nullptr);
      munmap(th->altstack, kAltStack);
      for (void* s : th->callout_stacks) munmap(s, kAltStack);
@@ -2202,11 +2260,11 @@ index 25611d3..972b19f 100644
      if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
      if (g_ec) {  // what the translator had for it, its stack too
 diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index 49d6baa..99699dd 100644
+index e512e5a..940262c 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -604,6 +604,17 @@ bool AddressSpace::writable(u64 addr, u64 len) {
-     return true;
+@@ -735,6 +735,17 @@ std::vector<u64> AddressSpace::open_clean(u64 addr, u64 len) {
+     return pages;
  }
  
 +#ifdef __OHOS__
@@ -2224,13 +2282,13 @@ index 49d6baa..99699dd 100644
      std::lock_guard lk(mu_);
      u64 page = align_down(addr, kPage);
 diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index 7628b2d..a51bea8 100644
+index 03b5782..aabc2af 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -68,6 +68,10 @@ public:
-     // True when [addr, addr+len) is committed and accessible for the access.
-     bool readable(u64 addr, u64 len);
-     bool writable(u64 addr, u64 len);
+@@ -79,6 +79,10 @@ public:
+     bool clean(u64 addr);
+     // The kernel is about to write there itself. The pages that were clean and no longer are.
+     std::vector<u64> open_clean(u64 addr, u64 len);
 +#ifdef __OHOS__
 +    // Copy between host storage and this process's committed guest pages.
 +    size_t copy_guest(u64 addr, void* host, size_t size, bool write);
@@ -2239,7 +2297,7 @@ index 7628b2d..a51bea8 100644
      // Clears PAGE_GUARD from the page containing addr. Returns false when it had none.
      bool clear_guard(u64 addr);
 diff --git a/kernel/src/win32k/caret.cpp b/kernel/src/win32k/caret.cpp
-index 95ce9d9..b8156f8 100644
+index 831b884..e2fc86c 100644
 --- a/kernel/src/win32k/caret.cpp
 +++ b/kernel/src/win32k/caret.cpp
 @@ -38,6 +38,12 @@ bool caret_position(Rect& r, Rect* in) {
@@ -2305,10 +2363,10 @@ index db55b12..bb9bb25 100644
      clip().owner = 0;
      auto* i = shm_new<ClipItem>();
 diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
-index ddd2437..9ee9dba 100644
+index 7957330..fe4c2c0 100644
 --- a/kernel/src/win32k/dxgk.cpp
 +++ b/kernel/src/win32k/dxgk.cpp
-@@ -29,6 +29,9 @@
+@@ -32,6 +32,9 @@
  #include "internal.hpp"
  #include "win32k.hpp"
  #include "window.hpp"
@@ -2318,7 +2376,7 @@ index ddd2437..9ee9dba 100644
  
  namespace pn::win32k {
  
-@@ -46,12 +49,16 @@ constexpr u32 kLuidLow = 0x9A5E, kGpuLuidLow = 0x9A5F, kLuidHigh = 0;
+@@ -49,12 +52,16 @@ constexpr u32 kLuidLow = 0x9A5E, kGpuLuidLow = 0x9A5F, kLuidHigh = 0;
  // The one that shows has the display: the software adapter where it is alone.
  constexpr u32 kAdapterInfo[2][5] = {{kGpu, kGpuLuidLow, kLuidHigh, 1, 0}, {kAdapter, kLuidLow, kLuidHigh, 0, 0}}, kAlone[5] = {kAdapter, kLuidLow, kLuidHigh, 1, 0};
  
@@ -2336,18 +2394,18 @@ index ddd2437..9ee9dba 100644
      }();
      return yes;
  }
-@@ -182,7 +189,7 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
+@@ -230,7 +237,7 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
      case 1:  // UMDRIVERNAME {version, name[260]}
          if (size < 0x20C) return st::BUFFER_TOO_SMALL;
          if (gpu && *gp<u32>(data) > 2) return 0xC000000F;  // for Direct3D 10 and 11 only. STATUS_NO_SUCH_FILE
 -        put(data + 4, gpu ? u"C:\\Windows\\System32\\pntd3d.dll" : u"C:\\Windows\\System32\\d3d10warp.dll");
 +        put(data + 4, gpu ? gpu_driver() : u"C:\\Windows\\System32\\d3d10warp.dll");
          return st::SUCCESS;
-     case 3:  // GETSEGMENTSIZE {dedicated video, dedicated system, shared}
+     case 3: {  // GETSEGMENTSIZE {dedicated video, dedicated system, shared}
          if (size < 0x18) return st::BUFFER_TOO_SMALL;
-@@ -784,6 +791,9 @@ NTSYS(NtGdiDdDDIEscape) {
-         return st::SUCCESS;
-     }
+@@ -959,6 +966,9 @@ NTSYS(NtGdiDdDDIEscape) {
+     // WARP, about to use an allocation {what, hAllocation} that it has opened and not made.
+     if ((code == 0 || code == 0xD) && size == 8) return find(gp<u32>(data)[1], Object::Allocation) ? st::SUCCESS : st::INVALID_PARAMETER;
      if (code == 4) return st::SUCCESS;
 +#ifdef __OHOS__
 +    if (code == pntgl::kMagic) return opengl_escape(data, size);
@@ -2356,10 +2414,10 @@ index ddd2437..9ee9dba 100644
          return gpu_escape(*gp<::gpu::Escape>(data));
      if (*gp<u32>(p) == kGpu && vulkan_available() && code == ::pntvk::Escape::kMagic && size >= sizeof(::pntvk::Escape))
 diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
-index e87b44b..21975a7 100644
+index 59796b5..4116fa7 100644
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
-@@ -57,6 +57,7 @@
+@@ -58,6 +58,7 @@
  #include "../ke.hpp"
  #include "../log.hpp"
  #include "../oldlinux.hpp"
@@ -2367,7 +2425,7 @@ index e87b44b..21975a7 100644
  #include "../nls.hpp"
  #include "../nt/power.hpp"
  #include "draw.hpp"
-@@ -141,6 +142,12 @@ struct Client {
+@@ -142,6 +143,12 @@ struct Client {
      i32 seen_x = -1, seen_y = -1;  // the pointer, as last told: where it is and which buttons are down
      u32 seen_buttons = ~0u;
      Rect clip;             // where the mouse can go, as last told
@@ -2380,7 +2438,7 @@ index e87b44b..21975a7 100644
      ~Client() {
          if (frame) munmap(frame, kFrameHeader + size_t(frame_w) * frame_h * 4);
          if (memory >= 0) ::close(memory);
-@@ -375,18 +382,22 @@ struct Outside {
+@@ -470,18 +477,22 @@ struct Outside {
          bool minimized;
          sstring title;
      };
@@ -2403,7 +2461,7 @@ index e87b44b..21975a7 100644
          i32 n = 0;
          std::map<u64, Known> now;
          for (Window* w = desktop()->first_child(); w; w = w->next()) {
-@@ -423,7 +434,28 @@ struct Outside {
+@@ -518,7 +529,28 @@ struct Outside {
  
  // What each connection is told of its own part.
  void look_at(Client& c, std::vector<std::string>& out) {
@@ -2432,7 +2490,7 @@ index e87b44b..21975a7 100644
      if (c.view) {
          Window* w = window(c.view);
          if (!w || !w->visible()) {
-@@ -788,7 +820,7 @@ i64 now_us() {
+@@ -887,7 +919,7 @@ i64 now_us() {
              display().services = 2;
              lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
          } else if (display().services == 2) {
@@ -2441,7 +2499,7 @@ index e87b44b..21975a7 100644
                  ke::reap_dead();
                  if (display().accounts.exchange(0) != kAccountsMaking) display().accounts = kAccountsReady;
                  else lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
-@@ -809,7 +841,7 @@ i64 now_us() {
+@@ -908,7 +940,7 @@ i64 now_us() {
              display().workstation = 2;
              run_program("r\t--no-console\t--system\tsc.exe\tstart\tLanmanWorkstation", true);
          }
@@ -2450,7 +2508,7 @@ index e87b44b..21975a7 100644
              logon = -1;
              display().accounts = kAccountsReady;
          }
-@@ -818,7 +850,7 @@ i64 now_us() {
+@@ -917,7 +949,7 @@ i64 now_us() {
              setenv("POCKETNT_THEME_LOADER", "1", 1);
              loader = run_program("r\t--no-console\trundll32.exe\tUXInit.dll,ThemesOnEarlyCreateSession", true);
              unsetenv("POCKETNT_THEME_LOADER");
@@ -2459,7 +2517,7 @@ index e87b44b..21975a7 100644
              display().theme = 3;
          }
          // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
-@@ -839,6 +871,9 @@ pid_t run_program(const std::string& line, bool service) {
+@@ -938,6 +970,9 @@ pid_t run_program(const std::string& line, bool service) {
          at = next;
      }
      if (args.size() == g_args.size() + 1) return -1;
@@ -2469,7 +2527,7 @@ index e87b44b..21975a7 100644
      std::vector<char*> argv;
      for (auto& a : args) argv.push_back(a.data());
      argv.push_back(nullptr);
-@@ -853,10 +888,65 @@ pid_t run_program(const std::string& line, bool service) {
+@@ -952,10 +987,65 @@ pid_t run_program(const std::string& line, bool service) {
      }
      execv("/proc/self/exe", argv.data());
      _exit(127);
@@ -2535,7 +2593,7 @@ index e87b44b..21975a7 100644
      if (line[0] == 'r') {
          int edge = 0;
          if (std::sscanf(line.c_str(), "r\tpntshell.exe\tedge\t%d", &edge) == 1) g_edge = edge;
-@@ -992,6 +1082,12 @@ void serve(std::shared_ptr<Client> c) {
+@@ -1091,6 +1181,12 @@ void serve(std::shared_ptr<Client> c) {
                  take_line(line, c.get());
                  line.clear();
              } else {
@@ -2549,10 +2607,10 @@ index e87b44b..21975a7 100644
              }
          }
 diff --git a/kernel/src/win32k/input.cpp b/kernel/src/win32k/input.cpp
-index 9d30eee..c6ae64e 100644
+index e3eb10a..b9f73a1 100644
 --- a/kernel/src/win32k/input.cpp
 +++ b/kernel/src/win32k/input.cpp
-@@ -405,18 +405,19 @@ void check_leave(i32 x, i32 y, Window* now) {
+@@ -363,18 +363,19 @@ void check_leave(i32 x, i32 y, Window* now) {
      in.over = h;
  }
  
@@ -2578,7 +2636,7 @@ index 9d30eee..c6ae64e 100644
      Window* over = window_from_point(in.x, in.y);
      Window* cap = window(in.capture);
      Window* w = cap ? cap : over;
-@@ -426,7 +427,10 @@ void pointer(i32 x, i32 y, u32 buttons, const i32* moved = nullptr) {
+@@ -384,7 +385,10 @@ void pointer(i32 x, i32 y, u32 buttons, const i32* moved = nullptr) {
          in.touch_y = in.y;
          in.touch = 2;
      }
@@ -2590,7 +2648,7 @@ index 9d30eee..c6ae64e 100644
      in.last_input = now_ms();
      Queue& q = queue_of(w->tid);
      if (q.hover_due) q.hover_due = now_ms() + q.hover_time;
-@@ -442,6 +446,10 @@ void pointer(i32 x, i32 y, u32 buttons, const i32* moved = nullptr) {
+@@ -400,6 +404,10 @@ void pointer(i32 x, i32 y, u32 buttons, const i32* moved = nullptr) {
          q.input.push_back(Msg{w->hwnd, msg, mouse_keys(), 0, static_cast<u32>(now_ms()), in.x, in.y, true});
          q.notify(msg == 0x200 ? 0x2 : 0x4);
      };
@@ -2601,7 +2659,7 @@ index 9d30eee..c6ae64e 100644
      static const struct { u32 bit, down; } kButtons[] = {{1, 0x201}, {2, 0x204}, {4, 0x207}};
      bool any = false;
      for (auto& b : kButtons) {
-@@ -460,7 +468,7 @@ void pointer(i32 x, i32 y, u32 buttons, const i32* moved = nullptr) {
+@@ -418,7 +426,7 @@ void pointer(i32 x, i32 y, u32 buttons, const i32* moved = nullptr) {
          }
          if (!quiet) send((buttons & b.bit) ? b.down : b.down + 1);
      }
@@ -2610,7 +2668,7 @@ index 9d30eee..c6ae64e 100644
  }
  
  void wheel(i32 delta, bool sideways = false) {
-@@ -476,6 +484,38 @@ void wheel(i32 delta, bool sideways = false) {
+@@ -434,6 +442,38 @@ void wheel(i32 delta, bool sideways = false) {
  
  }  // namespace
  
@@ -2649,7 +2707,7 @@ index 9d30eee..c6ae64e 100644
  void input_line(const std::string& line) {
      if (line.size() < 2) return;
      const char* a = line.c_str() + 2;
-@@ -496,6 +536,39 @@ void input_line(const std::string& line) {
+@@ -454,6 +494,39 @@ void input_line(const std::string& line) {
          for (char16_t ch : s) character(ch == u'\n' ? u'\r' : ch);
          break;
      }
@@ -2689,7 +2747,7 @@ index 9d30eee..c6ae64e 100644
      case 'w': {
          int d = 0;
          if (std::sscanf(a, "%d", &d) == 1) wheel(d);
-@@ -517,17 +590,7 @@ void input_line(const std::string& line) {
+@@ -475,17 +548,7 @@ void input_line(const std::string& line) {
          clipboard_set_image(line);
          break;
      case 'p': {
@@ -2865,10 +2923,10 @@ index 0000000..26c3876
 +NTSTATUS opengl_escape(u64 packet, u32 size);
 +}
 diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
-index ca9d7f8..981cb60 100644
+index b006efd..8888757 100644
 --- a/kernel/src/win32k/session.cpp
 +++ b/kernel/src/win32k/session.cpp
-@@ -325,8 +325,8 @@ u64& session_slot(int i) { return root()->slots[i]; }
+@@ -327,8 +327,8 @@ u64& session_slot(int i) { return root()->slots[i]; }
  
  bool session_has(Slot i) { return root()->slots[i] != 0; }
  
@@ -2879,7 +2937,7 @@ index ca9d7f8..981cb60 100644
      if (kill(p, 0) != 0) return errno != ESRCH;
      char path[48], buf[256];
      snprintf(path, sizeof path, "/proc/%d/stat", p);
-@@ -340,6 +340,8 @@ bool process_alive(u32 pid) {
+@@ -342,6 +342,8 @@ bool process_alive(u32 pid) {
      return !e || (e[2] != 'Z' && e[2] != 'X');  // a zombie is gone
  }
  
@@ -2888,9 +2946,9 @@ index ca9d7f8..981cb60 100644
  u64 now_ms() {
      timespec ts;
      clock_gettime(CLOCK_MONOTONIC, &ts);
-@@ -406,7 +408,9 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
-     r->magic = kMagic;
-     setenv("POCKETNT_SESSION", "1", 1);
+@@ -449,7 +451,9 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
+     snprintf(at, sizeof at, "%llx", static_cast<unsigned long long>(g_session_base));
+     setenv("POCKETNT_SESSION", at, 1);
      display_init(w, h);
 +#ifndef __OHOS__
      zygote_start();
@@ -2899,7 +2957,7 @@ index ca9d7f8..981cb60 100644
      // The write end stays open in every process of the session; the host reads end of file
      // when the last is gone.
 diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
-index f9f841a..0589ed0 100644
+index 2feaaab..e6d8210 100644
 --- a/kernel/src/win32k/session.hpp
 +++ b/kernel/src/win32k/session.hpp
 @@ -10,6 +10,8 @@
@@ -2923,7 +2981,7 @@ index f9f841a..0589ed0 100644
  // After AddressSpace::init: records the mapping, so Windows code sees it as memory.
  void session_register();
  
-@@ -141,6 +147,7 @@ T& shared_state(Slot i) {
+@@ -142,6 +148,7 @@ T& shared_state(Slot i) {
  
  bool session_has(Slot i);  // whether the slot's state exists yet
  bool process_alive(u32 pid);  // a Windows process id of the session
@@ -2932,7 +2990,7 @@ index f9f841a..0589ed0 100644
  u64 session_id();   // random, the same in all its processes
  
 diff --git a/kernel/src/win32k/view.cpp b/kernel/src/win32k/view.cpp
-index c525050..cfd1e7d 100644
+index b2c6ec6..e28cb67 100644
 --- a/kernel/src/win32k/view.cpp
 +++ b/kernel/src/win32k/view.cpp
 @@ -56,6 +56,9 @@ void resize_screen(i32 w, i32 h) {
@@ -2946,10 +3004,10 @@ index c525050..cfd1e7d 100644
      d.dirty = Rect{0, 0, w, h};
      if (!session_has(SLOT_SHARED) || !session_has(SLOT_WINDOWS) || !session_has(SLOT_QUEUES)) return;
 diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
-index 868a2ae..0b2e5cc 100644
+index e762db0..ca85570 100644
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
-@@ -514,6 +514,13 @@ NTSYS(NtUserCreateWindowEx) {
+@@ -517,6 +517,13 @@ NTSYS(NtUserCreateWindowEx) {
      register_system_classes(c);
      // The versioned name, from the activation context, is the one that counts.
      WndClass* k = find_class(vname.atom || !vname.text.empty() ? vname : cname, hinst);
@@ -2964,10 +3022,10 @@ index 868a2ae..0b2e5cc 100644
          PN_INFO("[win32k] CreateWindowEx: no class '%s' '%s' (atom %x)", narrow(cname.text).c_str(),
                  narrow(vname.text).c_str(), cname.atom);
 diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
-index 4b82832..1bf9ecb 100644
+index cdc25eb..d7c900f 100644
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
-@@ -482,6 +482,8 @@ Display& display();
+@@ -516,6 +516,8 @@ Display& display();
  // Draws the caret; r: the part of the frame being composed.
  void draw_caret(u32* pixels, i32 width, i32 height, const Rect& r);
  bool caret_position(Rect& r, Rect* in = nullptr);  // in: the window that has it
@@ -2976,7 +3034,7 @@ index 4b82832..1bf9ecb 100644
  // The caret of a program that draws its own (drawncaret.cpp), found in what a picture's changes look like.
  class DrawnCaret {
  public:
-@@ -499,8 +501,13 @@ private:
+@@ -533,8 +535,13 @@ private:
  u32 clipboard_sequence();
  std::string clipboard_image();
  void clipboard_set_image(const std::string& line);
@@ -2992,10 +3050,10 @@ index 4b82832..1bf9ecb 100644
  void cursors_gone(u32 pid);
  void menus_gone(u32 pid);
 diff --git a/setup/main.cpp b/setup/main.cpp
-index c541a66..ea9cbd5 100644
+index 0a80dd2..8121836 100644
 --- a/setup/main.cpp
 +++ b/setup/main.cpp
-@@ -273,6 +273,16 @@ int thread_count() {
+@@ -280,6 +280,16 @@ int thread_count() {
  }
  
  const Wim::Edition& edition(const Wim& wim, const char* index) {
@@ -3012,7 +3070,7 @@ index c541a66..ea9cbd5 100644
      for (auto& e : wim.editions())
          if (e.index == std::atoi(index)) {
              if (e.architecture != 12) fail("This edition is not for ARM64. PocketNT needs Windows 11 for Arm.");
-@@ -446,7 +456,7 @@ int run(int argc, char** argv) {
+@@ -453,7 +463,7 @@ int run(int argc, char** argv) {
  }  // namespace
  }  // namespace setup
  
@@ -3022,10 +3080,10 @@ index c541a66..ea9cbd5 100644
          return setup::run(argc, argv);
      } catch (const setup::Error& e) {
 diff --git a/shell/ui.cpp b/shell/ui.cpp
-index bfca65d..63352c5 100644
+index a8f7b75..42a0042 100644
 --- a/shell/ui.cpp
 +++ b/shell/ui.cpp
-@@ -68,30 +68,32 @@ HFONT symbols(int size) { return cached(size, false, true); }
+@@ -80,30 +80,32 @@ HFONT symbols(int size) { return cached(size, false, true); }
  
  const wchar_t *word(Word w) {
      // Where Windows has the string, and what to say if it does not.
@@ -3078,7 +3136,7 @@ index bfca65d..63352c5 100644
          wchar_t text[200];
          HMODULE m = LoadLibraryExW(from.file, nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
          int n = m ? LoadStringW(m, from.id, text, 200) : 0;
-@@ -203,4 +205,4 @@ void end_session(bool restart) {
+@@ -215,4 +217,4 @@ void end_session(bool restart) {
      if (t) CloseHandle(t);
  }
  

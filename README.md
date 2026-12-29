@@ -17,7 +17,7 @@
 
 修改 PocketNT 时，在 `patches/` 维护差异。构建根据 `pocketnt.lock` 重新生成 `out/pocketnt-source`，原生库与命令行工具共用这份源码。签名和未签名 HAP 通过 `scripts/stage-runtime.sh` 复制相同的原生组件和 Windows DLL。
 
-当前基线为 PocketNT `v0.2.5`。升级时同时更新 `pocketnt.lock` 和受影响的补丁。鸿蒙宿主使用 Native Child Process、`fork` 子进程、NT 调用分发和按需上屏。内核分配光盘盘符时从 F: 开始，E: 留给用户授权的共享目录。 [PocketNT v0.2.5](https://github.com/everettjf/PocketNT/releases/tag/v0.2.5)
+当前基线为 PocketNT `v0.2.8`。升级时同时更新 `pocketnt.lock` 和受影响的补丁。鸿蒙宿主使用 Native Child Process、`fork` 子进程、NT 调用分发和按需上屏。内核分配光盘盘符时从 F: 开始，E: 留给用户授权的共享目录。 [PocketNT v0.2.8](https://github.com/everettjf/PocketNT/releases/tag/v0.2.8)
 
 签名 Release 1000142 在 SLG-W10 上覆盖安装并打开原有简体中文 Windows 11 25H2。通过 D: 和 E: 的替换保存、备份读取及大小写重命名，逐字节核对鸿蒙端读回的新文件和备份。Windows 内挂载测试 ISO 后，可以在 F: 读文件、加载映像和运行程序，弹出后光驱从盘符列表消失。D3D11 在 Maleoon 920 上通过 ARM64 多重采样和 x64 交换链上屏，ARM64 和 x64 OpenGL 均通过 Zink 实例绘制。上游的显存分配顺序保留了鸿蒙 NativeBuffer 作为后备路径。Linux 与 Android 的 Vulkan ICD 启动协议和 OpenGL ES 示例没有接入 HAP。
 
@@ -395,6 +395,8 @@ python3 tests/smoke.py --kernel "${ARM64_KERNEL:?}"
 对已有的英文 ARM64 精简 Windows 根目录，将 `WINDOWS_ROOT` 设为该目录并追加 `--windows-root "$WINDOWS_ROOT"`。这一档从同一个会话入口启动原版 `winver.exe`，并检查窗口协议报告的「About Windows」标题。用 PocketNT 的 `scripts/make_rootfs.py --small --lang en-US` 可以从自备介质生成该根目录。两档测试在构建机运行，真机验收另外检查签名安装、文件选择器导入和触控上屏。
 
 ### 桌面与图形真机回归
+
+PocketNT v0.2.8 的签名 Release 1000251 在 SLG-W10 上覆盖安装并打开已有的简体中文 Windows 11。验证了全屏桌面、资源管理器「此电脑」的 C: 和 D:、D: 写入和刷盘读回、ARM64 消息等待、x64 线程和 x86 父子进程，以及 Maleoon 920 上的 D3D11 mipmap 像素读回和 Zink OpenGL 纹理绘制。构建机的 ARM64 冒烟测试还验证了 `fork` 出来的客体进程能加入映射到非默认地址的会话。
 
 签名 Release 1000143 在 SLG-W10 上卸载旧 HAP 后全新安装，并重新导入来自微软简体中文 Windows 11 25H2 ARM64（26200.6584）的 WIM。用 32 位 Notepad++ 8.9.9 的 NSIS 安装器完成安装，从 D: 打开 UTF-8 文档，通过鸿蒙拼音输入「测试」并保存，从鸿蒙读回文件核对。Maleoon 920 上的 x86 Direct3D 11 硬件交换链、Zink OpenGL 4.0 绘制和像素读回也通过。 [Notepad++ 8.9.9 发布页](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9)
 

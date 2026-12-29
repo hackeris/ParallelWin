@@ -1,10 +1,18 @@
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+index 23f739b..2a70b92 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -501,18 +501,58 @@
+@@ -555,21 +555,58 @@ static NTSTATUS scattered(Call& c, bool write) {
  NTSYS(NtReadFileScatter) { return scattered(c, false); }
  NTSYS(NtWriteFileGather) { return scattered(c, true); }
-
+ 
+-NTSYS(NtFlushBuffersFile) {
+-    NTSTATUS s;
+-    auto f = file_of(c.arg(0), s);
+-    if (!f) return s;
+-    if (f->dev == Device::Disk) {
+-        PN_TRACE("    flush of %s", f->host_path.c_str());
+-        fsync(f->fd);
 +constexpr u32 FLUSH_FLAGS_FILE_DATA_ONLY = 1;
 +constexpr u32 FLUSH_FLAGS_NO_SYNC = 2;
 +constexpr u32 FLUSH_FLAGS_FILE_DATA_SYNC_ONLY = 4;
@@ -16,7 +24,9 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
 +        case EROFS: return 0xC00000A2;  // STATUS_MEDIA_WRITE_PROTECTED
 +        case EDQUOT: return 0xC0000044;  // STATUS_QUOTA_EXCEEDED
 +        default: return errno_status(error);
-+    }
+     }
+-    put_iosb(c.arg(1), st::SUCCESS, 0);
+-    return st::SUCCESS;
 +}
 +
 +static NTSTATUS flush_file(u64 handle, u32 flags, u64 iosb) {
@@ -48,16 +58,10 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
 +    return status;
 +}
 +
- NTSYS(NtFlushBuffersFile) {
--    NTSTATUS s;
--    auto f = file_of(c.arg(0), s);
--    if (!f) return s;
--    if (f->dev == Device::Disk) fsync(f->fd);
--    put_iosb(c.arg(1), st::SUCCESS, 0);
--    return st::SUCCESS;
++NTSYS(NtFlushBuffersFile) {
 +    return flush_file(c.arg(0), 0, c.arg(1));
  }
-
+ 
  NTSYS(NtFlushBuffersFileEx) {
 -    put_iosb(c.arg(4), st::SUCCESS, 0);
 -    return st::SUCCESS;
@@ -66,5 +70,5 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
 +         flags != FLUSH_FLAGS_FILE_DATA_SYNC_ONLY) || c.arg(2) || c.arg32(3)) return st::INVALID_PARAMETER;
 +    return flush_file(c.arg(0), flags, c.arg(4));
  }
-
+ 
  NTSYS(NtCancelIoFile) {

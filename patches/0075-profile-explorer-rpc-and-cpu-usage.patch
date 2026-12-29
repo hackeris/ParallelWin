@@ -2,8 +2,7 @@ diff --git a/kernel/src/explorer_startup.hpp b/kernel/src/explorer_startup.hpp
 index da4606f..caeb368 100644
 --- a/kernel/src/explorer_startup.hpp
 +++ b/kernel/src/explorer_startup.hpp
-@@ -5,8 +5,9 @@
- #include <cstdlib>
+@@ -6,6 +6,7 @@
  #include <ctime>
  #include <optional>
  #include <string_view>
@@ -11,9 +10,7 @@ index da4606f..caeb368 100644
  #include <unistd.h>
  
  #include "log.hpp"
- #include "nt.hpp"
-@@ -76,8 +77,25 @@ inline bool startup_services_enabled() {
- }
+@@ -77,6 +78,23 @@ inline bool startup_services_enabled() {
  
  inline thread_local std::optional<StartupSpan> startup_initial_loader;
  
@@ -37,13 +34,11 @@ index da4606f..caeb368 100644
  constexpr u32 kStartupServices = 0x2000;
  struct StartupCounters {
      struct Entry {
-         std::atomic<u64> calls{}, samples{}, elapsed{};
 diff --git a/kernel/src/nt/alpc.cpp b/kernel/src/nt/alpc.cpp
-index 70aaaa8..db05b5f 100644
+index fd3ba17..6bd0385 100644
 --- a/kernel/src/nt/alpc.cpp
 +++ b/kernel/src/nt/alpc.cpp
-@@ -21,8 +21,9 @@
- #include <cstring>
+@@ -22,6 +22,7 @@
  #include <thread>
  
  #include "../boot.hpp"
@@ -51,9 +46,7 @@ index 70aaaa8..db05b5f 100644
  #include "../image.hpp"
  #include "../log.hpp"
  #include "../vm.hpp"
- #include "token.hpp"
-@@ -954,9 +955,15 @@ NTSTATUS connect(Call& c, u64 out, const std::u16string& name, u64 port_attrs, u
-     }
+@@ -948,7 +949,13 @@ NTSTATUS connect(Call& c, u64 out, const std::u16string& name, u64 port_attrs, u
      std::shared_ptr<Object> obj;
      Port* p;
      u32 id;
@@ -68,9 +61,7 @@ index 70aaaa8..db05b5f 100644
      {
          std::lock_guard lk(wait_mutex());
          Guard g;
-         Cell* cell = ke::find_name(name);
-@@ -1216,8 +1223,17 @@ NTSYS(NtAlpcSendWaitReceivePort) {
- 
+@@ -1211,6 +1218,15 @@ NTSYS(NtAlpcSendWaitReceivePort) {
      u64 room = len_ptr ? *gp<u64>(len_ptr) : 0xFFFF;
      Incoming in;
      NTSTATUS result = st::SUCCESS;
@@ -86,9 +77,7 @@ index 70aaaa8..db05b5f 100644
      s = wait_until(c, c.arg(7), flags & ALPC_MSGFLG_WAIT_ALERTABLE, [&] {
          AlpcMessage* m = nullptr;
          if (wait_id) {
-             auto it = alpc().messages.find(wait_id);
-@@ -1255,8 +1271,10 @@ NTSYS(NtAlpcSendWaitReceivePort) {
-         trace("receives from", p, m->id, m->type, m->data.size());
+@@ -1250,6 +1266,8 @@ NTSYS(NtAlpcSendWaitReceivePort) {
          take(m, in);
          return true;
      });
@@ -97,13 +86,11 @@ index 70aaaa8..db05b5f 100644
      if (s != st::SUCCESS) {
          if (wait_id && s != st::USER_APC) {  // gave up: the answer will be dropped
              std::lock_guard lk(wait_mutex());
-             Guard g;
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 63e2d30..ab8025c 100644
+index 3057489..77eb8bb 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -1297,8 +1297,9 @@ u64 next_client_id() {
-             if (const char* program = startup_program(process().image_path, process().command_line)) {
+@@ -1373,6 +1373,7 @@ u64 next_client_id() {
                  startup_guest_usage.emplace();
                  startup_guest_entry.emplace("guest-entry-to-first-signal", true, program);
                  startup_initial_loader.emplace("guest-initial-loader", true, program);
@@ -111,13 +98,11 @@ index 63e2d30..ab8025c 100644
              }
          }
          pn_enter(regs);
-     }
 diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
-index fb3dd59..418dd99 100644
+index c77df35..e0c4378 100644
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
-@@ -541,8 +541,9 @@ NTSYS(NtUserCreateWindowEx) {
-         set_last_error(c, 1407);  // ERROR_CANNOT_FIND_WND_CLASS: user32 then loads the class's DLL
+@@ -545,6 +545,7 @@ NTSYS(NtUserCreateWindowEx) {
          return 0;
      }
      const bool explorer_window = startup_explorer(process().image_path) && str(k->name) == u"CabinetWClass";
@@ -125,9 +110,7 @@ index fb3dd59..418dd99 100644
      StartupSpan creation("create-window", explorer_window);
      Window* parent = nullptr;
      Window* owner = nullptr;
-     if (hparent == static_cast<u64>(-3)) {  // HWND_MESSAGE: a message-only window
-@@ -990,8 +991,9 @@ bool set_window_pos(Call& c, Window* w, u64 hafter, i32 x, i32 y, i32 cx, i32 cy
-     if (flags & 0x40 /*SWP_SHOWWINDOW*/) w->style() |= WS_VISIBLE;
+@@ -999,6 +1000,7 @@ bool set_window_pos(Call& c, Window* w, u64 hafter, i32 x, i32 y, i32 cx, i32 cy
      if (flags & 0x80 /*SWP_HIDEWINDOW*/) w->style() &= ~WS_VISIBLE;
      if (!shown && w->visible() && startup_explorer(process().image_path) &&
          w->cls && str(w->cls->name) == u"CabinetWClass") {
@@ -135,4 +118,3 @@ index fb3dd59..418dd99 100644
          StartupSpan visible("window-visible", true);
          visible.finish();
          startup_count_report(syscall_name);
-     }

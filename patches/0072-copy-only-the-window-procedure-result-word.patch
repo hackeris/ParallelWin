@@ -1,9 +1,8 @@
 diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
-index d91875d..3677182 100644
+index f9258bd..63f1495 100644
 --- a/kernel/src/thread.hpp
 +++ b/kernel/src/thread.hpp
-@@ -158,8 +158,9 @@ void raise_exception(ucontext_t* uc, const ExceptionRecord& rec);
- // Calls user mode from a system call: ntdll!KiUserCallbackDispatcher runs the entry `api`
+@@ -165,6 +165,7 @@ void raise_exception(ucontext_t* uc, const ExceptionRecord& rec);
  // of PEB->KernelCallbackTable with a copy of `in`, and this returns when that calls
  // NtCallbackReturn, with its output copied to `out`. Callbacks nest.
  NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8>* out = nullptr);
@@ -11,13 +10,11 @@ index d91875d..3677182 100644
  
  // Runs a guest function from a system call, on the caller's stack below its frame, and
  // returns its x0. Up to 8 arguments.
- u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args);
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 0c444c4..9df37d0 100644
+index fb611d6..3057489 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -604,8 +604,10 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
- 
+@@ -674,6 +674,8 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
  struct Thread::Callout {
      sigjmp_buf back;
      std::vector<u8> out;
@@ -26,9 +23,7 @@ index 0c444c4..9df37d0 100644
      NTSTATUS status = 0;
  };
  
- constexpr size_t kAltStack = 512 * 1024;
-@@ -617,9 +619,9 @@ static void set_signal_stack(void* p) {
-     ss.ss_flags = SS_AUTODISARM;
+@@ -687,7 +689,7 @@ static void set_signal_stack(void* p) {
      if (sigaltstack(&ss, nullptr) != 0) fatal("sigaltstack: %s", strerror(errno));
  }
  
@@ -37,9 +32,7 @@ index 0c444c4..9df37d0 100644
      Thread* th = c.th;
      if (!th || !g_ntdll.KiUserCallbackDispatcher) return st::NOT_SUPPORTED;
      size_t depth = th->callouts.size();
-     if (depth >= 64) return st::STACK_OVERFLOW;
-@@ -639,8 +641,10 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
-     *gp<u32>(sp + 8) = len;
+@@ -709,6 +711,8 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
      *gp<u32>(sp + 12) = api;
  
      Thread::Callout co;
@@ -48,9 +41,7 @@ index 0c444c4..9df37d0 100644
      th->callouts.push_back(&co);
      u32 locked = win32k::user_unlock_all();  // user code runs without the user lock
      ucontext_t* call = th->in_call.exchange(nullptr);  // it is in its program for as long
- #ifdef __OHOS__
-@@ -670,8 +674,17 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
-     if (out) *out = std::move(co.out);
+@@ -740,6 +744,15 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
      return co.status;
  }
  
@@ -66,9 +57,7 @@ index 0c444c4..9df37d0 100644
  // The return address of a guest_call: hands x0 back through NtCallbackReturn.
  static u64 guest_return_stub() {
      static u64 stub = [] {
-         u64 svc = pe_export(g_ntdll.base, "NtCallbackReturn");
-@@ -779,9 +792,12 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
- static Thread::Callout* save_callback_result(Thread* th, u64 p, u32 n, NTSTATUS status) {
+@@ -850,7 +863,10 @@ static Thread::Callout* save_callback_result(Thread* th, u64 p, u32 n, NTSTATUS
      if (!th || th->callouts.empty()) return nullptr;
      Thread::Callout* co = th->callouts.back();
      co->status = status;
@@ -80,13 +69,11 @@ index 0c444c4..9df37d0 100644
      return co;
  }
  
- #ifdef __OHOS__
 diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
-index 642660b..9ab75fb 100644
+index fb3f02d..4626ee9 100644
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
-@@ -290,22 +290,20 @@ u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u
-     u64 cinfo = c.th->teb + ci::Teb;
+@@ -292,20 +292,18 @@ u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u
      u64 saved_h = *gp<u64>(cinfo + ci::CallbackWnd), saved_p = *gp<u64>(cinfo + ci::CallbackWnd + 8);
      *gp<u64>(cinfo + ci::CallbackWnd) = w->hwnd;
      *gp<u64>(cinfo + ci::CallbackWnd + 8) = w->pwnd;
@@ -110,4 +97,3 @@ index 642660b..9ab75fb 100644
  }
  
  void receive_sent(Call& c, Queue& q) {
-     q.looked = now_ms();

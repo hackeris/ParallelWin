@@ -591,7 +591,12 @@ struct Index {
       const system32 = root + '/Windows/System32';
       const syswow64 = hasWow64(root) ? root + '/Windows/SysWOW64' : '';
       await installGuestComponent(context, system32, 'pntshell.exe');
-      if (syswow64) await installGuestComponent(context, syswow64, 'pntshell.exe');
+      await installGuestComponent(context, system32, 'pntsxs.dll');
+      await installGuestComponent(context, system32, 'pntsxs64.dll');
+      if (syswow64) {
+        await installGuestComponent(context, syswow64, 'pntshell.exe');
+        await installGuestComponent(context, syswow64, 'pntsxs32.dll', 'pntsxs.dll');
+      }
       const hardware = graphicsEnabled(this.home);
       const openGL = hardware && await this.zinkAvailable;
       if (hardware) {

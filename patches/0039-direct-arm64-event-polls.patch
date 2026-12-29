@@ -1,5 +1,5 @@
 diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
-index 03cc4c1..9f54473 100755
+index fcc482d..b060701 100644
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
 @@ -180,6 +180,7 @@ void end_members(Job* job, u32 status, i32 but) {
@@ -11,7 +11,7 @@ index 03cc4c1..9f54473 100755
  u64 my_slot_bit() { return g_slot < 0 ? 0 : 1ull << g_slot; }
  
 diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
-index 79f04ce..08123c4 100755
+index 6a32312..8a6ac2b 100644
 --- a/kernel/src/ke.hpp
 +++ b/kernel/src/ke.hpp
 @@ -83,9 +83,11 @@ struct Cell {
@@ -27,7 +27,7 @@ index 79f04ce..08123c4 100755
      Guard(const Guard&) = delete;
      bool on;
 diff --git a/kernel/src/object.cpp b/kernel/src/object.cpp
-index 9317b61..03421d9 100755
+index 9317b61..03421d9 100644
 --- a/kernel/src/object.cpp
 +++ b/kernel/src/object.cpp
 @@ -5,6 +5,7 @@
@@ -69,7 +69,7 @@ index 9317b61..03421d9 100755
      std::lock_guard lk(mu_);
      return std::any_of(entries_.begin(), entries_.end(), [&](auto& e) { return e.obj.get() == obj; });
 diff --git a/kernel/src/object.hpp b/kernel/src/object.hpp
-index ef5c859..10450e1 100755
+index ef5c859..10450e1 100644
 --- a/kernel/src/object.hpp
 +++ b/kernel/src/object.hpp
 @@ -131,6 +131,9 @@ public:
@@ -83,7 +83,7 @@ index ef5c859..10450e1 100755
      bool holds(const Object* obj);
  
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index f8c82d5..a08439f 100755
+index fee9c04..2dd5633 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
 @@ -86,18 +86,37 @@ thread_local LeafSlot* t_leaf_slot = nullptr;
@@ -173,10 +173,10 @@ index f8c82d5..a08439f 100755
      g_patched[index].store(new Stubs(std::move(sites)), std::memory_order_release);
      if (!direct.empty()) leaf_stubs_ready.store(true, std::memory_order_release);
 diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index dccce31..e046b2f 100755
+index 8f9db8c..ba0eb40 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -1168,6 +1168,9 @@ u64 next_client_id() {
+@@ -1240,6 +1240,9 @@ u64 next_client_id() {
  [[noreturn]] void run_initial_thread(Thread* th, const Context& ctx) {
      t_self = th;
      trap_thread_init(th);
@@ -187,10 +187,10 @@ index dccce31..e046b2f 100755
      // later resumes at RtlUserThreadStart.
      u64 sp = align_down(ctx.Sp - sizeof(Context), 16);
 diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index a406caa..1409e9b 100755
+index d6b484f..d153dbc 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -604,6 +604,19 @@ bool AddressSpace::writable(u64 addr, u64 len) {
+@@ -735,6 +735,19 @@ std::vector<u64> AddressSpace::open_clean(u64 addr, u64 len) {
  }
  
  #ifdef __OHOS__
@@ -211,12 +211,12 @@ index a406caa..1409e9b 100755
      if (!size || !(write ? writable(addr, size) : readable(addr, size))) return 0;
      iovec storage{host, size};
 diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index 1a918cc..ca24647 100755
+index c3241a7..74ebe0a 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -69,6 +69,8 @@ public:
-     bool readable(u64 addr, u64 len);
-     bool writable(u64 addr, u64 len);
+@@ -80,6 +80,8 @@ public:
+     // The kernel is about to write there itself. The pages that were clean and no longer are.
+     std::vector<u64> open_clean(u64 addr, u64 len);
  #ifdef __OHOS__
 +    // Read a poll deadline without waiting for the address space lock.
 +    bool try_read_private_word(u64 addr, u64& value);
@@ -224,10 +224,10 @@ index 1a918cc..ca24647 100755
      size_t copy_guest(u64 addr, void* host, size_t size, bool write);
  #endif
 diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
-index 01b4318..b69f35b 100755
+index c568154..6e5fd31 100644
 --- a/kernel/src/win32k/session.cpp
 +++ b/kernel/src/win32k/session.cpp
-@@ -205,18 +205,23 @@ void user_lock_for(u32 service) {
+@@ -207,18 +207,23 @@ void user_lock_for(u32 service) {
      root()->service = service;
  }
  
@@ -257,10 +257,10 @@ index 01b4318..b69f35b 100755
          return false;
      }
 diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
-index b321ad8..c53a8cc 100755
+index fc741f4..866b31c 100644
 --- a/kernel/src/win32k/session.hpp
 +++ b/kernel/src/win32k/session.hpp
-@@ -88,6 +88,7 @@ struct ShmLock {
+@@ -89,6 +89,7 @@ struct ShmLock {
      std::atomic<u32> word{0};
      u32 depth = 0;
      void lock();
@@ -269,10 +269,10 @@ index b321ad8..c53a8cc 100755
      bool mine() const;
  };
 diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
-index 76de147..2abd782 100755
+index 76de147..2abd782 100644
 --- a/kernel/src/win32k_leaf.S
 +++ b/kernel/src/win32k_leaf.S
-@@ -56,9 +56,9 @@ pn_win32k_leaf_entry:
+@@ -56,8 +56,8 @@ pn_win32k_leaf_entry:
      stp     q28, q29, [sp, #576]
      stp     q30, q31, [sp, #608]
      mov     x18, x11
@@ -283,4 +283,3 @@ index 76de147..2abd782 100755
      bl      pn_win32k_try_leaf
      mov     x16, x0
  
-     ldp     q0, q1, [sp, #128]

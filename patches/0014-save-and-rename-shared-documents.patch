@@ -1,43 +1,44 @@
 diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
-index 8640d9a..5049b03 100644
+index 5c06489..bbc119e 100644
 --- a/kernel/src/fs.cpp
 +++ b/kernel/src/fs.cpp
-@@ -222,8 +222,9 @@ static bool device_name(const std::u16string& name, std::u16string& dev) {
+@@ -215,8 +215,9 @@ static bool device_name(const std::u16string& name, std::u16string& dev) {
      return false;
  }
  
--NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
-+NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, std::string* requested_leaf) {
+-NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct stat* info) {
++NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct stat* info, std::string* requested_leaf) {
      out = {};
 +    if (requested_leaf) requested_leaf->clear();
      std::u16string p = nt_in;
      for (auto& c : p)
          if (c == u'/') c = u'\\';
-@@ -310,6 +311,7 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
-         std::string dir = cur.empty() ? "/" : cur;
-         bool last = k + 1 == comps.size();
-         if (find_entry(dir == "/" ? "" : cur, name, real)) {
-+            if (requested_leaf && last && name != real) *requested_leaf = cur + "/" + name;
-             cur = cur + "/" + real;
- #ifdef __OHOS__
-             if (volume->removable) {
+@@ -352,6 +353,7 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct
+                 out.parent_exists = k + 1 == comps.size();
+                 return out.parent_exists ? st::SUCCESS : st::OBJECT_PATH_NOT_FOUND;
+             }
++            if (requested_leaf && k + 1 == comps.size() && name != real) *requested_leaf = dir + "/" + name;
+             cur = dir + "/" + real;
+             have_parent = false;
+             if (check_components || k + 1 == comps.size()) found = lstat(cur.c_str(), &sb) == 0;
 diff --git a/kernel/src/fs.hpp b/kernel/src/fs.hpp
-index c06aa13..bb708a3 100644
+index d823e4c..5671550 100644
 --- a/kernel/src/fs.hpp
 +++ b/kernel/src/fs.hpp
-@@ -44,7 +44,9 @@ struct ResolvedPath {
- };
+@@ -48,7 +48,10 @@ struct ResolvedPath {
  
+ // If out.exists, info receives the metadata of the resolved host file.
  // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
--NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out);
+-NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info = nullptr);
 +// If the final component matched a different spelling, optionally return the
 +// path using the requested spelling and the already resolved parent.
-+NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, std::string* requested_leaf = nullptr);
- // "C:\\Windows\\System32\\x.dll" form of a host path, empty if outside any drive.
- std::u16string host_to_dos(const std::string& host);
- // \??\C:\... form of a DOS path.
++NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info = nullptr,
++                         std::string* requested_leaf = nullptr);
+ // Links that Windows' programs make, junctions and symbolic links, are symbolic links of the host's, so that it follows them.
+ // Those of the host's own are not shown as links. What tells them apart is the way the target is written: "//x" is a junction
+ // to /x, "///x" a symbolic link to it, "./x" a relative one; one to a directory ends with a slash.
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index ff2f70a..e09662a 100644
+index a48430e..d83e561 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
 @@ -13,6 +13,7 @@
@@ -67,12 +68,13 @@ index ff2f70a..e09662a 100644
  File::~File() {
      if (sock) afd_closed(*this);
      if (directory && state && !whole) notify_cancel(*this, 0, nullptr, true);
-@@ -110,10 +113,12 @@ static std::string base_name(const std::string& p) {
+@@ -123,11 +126,13 @@ static std::string base_name(const std::string& p) {
  constexpr char kAttributes[] = "user.nt.attributes";
  constexpr u32 kKeptAttributes = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x2000;  // read-only, hidden, system, archive, temporary, not indexed
  
 -static u32 attributes_of(const struct stat& sb, const std::string& path) {
 +static u32 attributes_of(const struct stat& sb, const std::string& path, int fd = -1) {
+     if (Link link; S_ISLNK(sb.st_mode) && read_link(path, link)) return FILE_ATTRIBUTE_REPARSE_POINT | (link.directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE);
      const u32 type = S_ISDIR(sb.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : 0;
      u32 a = 0;
 -    if (getxattr(path.c_str(), kAttributes, &a, sizeof a) == sizeof a) a |= type;
@@ -82,7 +84,7 @@ index ff2f70a..e09662a 100644
      else {
          a = type ? type : FILE_ATTRIBUTE_ARCHIVE;
          std::string name = base_name(path);
-@@ -132,6 +137,21 @@ static bool set_attributes(const std::string& path, u32 a) {
+@@ -151,6 +156,21 @@ static bool set_attributes(const std::string& path, u32 a) {
      return setxattr(path.c_str(), kAttributes, &a, sizeof a, 0) == 0;
  }
  
@@ -104,32 +106,17 @@ index ff2f70a..e09662a 100644
  struct BasicInfo {
      u64 CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
      u32 FileAttributes, pad;
-@@ -589,6 +609,24 @@ static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written)
-             written = 0x60 + w;
+@@ -629,7 +649,8 @@ static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written)
              return s;
          }
-+        case 22: {  // FileStreamInformation
+         case 22: {  // FileStreamInformation {next, name's bytes, size, allocated, name}: a file has the one without a name, a directory none
+-            if (!have || S_ISDIR(sb.st_mode) || f->link) return written = 0, st::SUCCESS;
 +            if (!have || f->dev != Device::Disk) return st::INVALID_INFO_CLASS;
-+            if (S_ISDIR(sb.st_mode)) return st::SUCCESS;
-+            if (!S_ISREG(sb.st_mode)) return st::INVALID_INFO_CLASS;
-+            constexpr char16_t stream[] = u"::$DATA";
-+            constexpr u32 name_bytes = sizeof(stream) - sizeof(char16_t);
-+            constexpr u32 header_bytes = 24;
-+            if (len < header_bytes) return st::BUFFER_TOO_SMALL;
-+            if (len < header_bytes + name_bytes) return st::BUFFER_OVERFLOW;
-+            if (!AddressSpace::get().writable(buf, header_bytes + name_bytes)) return st::ACCESS_VIOLATION;
-+            *gp<u32>(buf) = 0;  // only the default data stream
-+            *gp<u32>(buf + 4) = name_bytes;
-+            *gp<u64>(buf + 8) = sb.st_size;
-+            *gp<u64>(buf + 16) = align_up(sb.st_size, 4096);
-+            std::memcpy(gp<void>(buf + header_bytes), stream, name_bytes);
-+            written = header_bytes + name_bytes;
-+            return st::SUCCESS;
-+        }
-         case 34: {  // FileNetworkOpenInformation
-             if (!need(0x38)) return st::INFO_LENGTH_MISMATCH;
-             std::memset(gp<void>(buf), 0, 0x38);
-@@ -674,6 +712,61 @@ NTSYS(NtQueryInformationFile) {
++            if (S_ISDIR(sb.st_mode) || f->link) return written = 0, st::SUCCESS;
+             constexpr char16_t name[] = u"::$DATA";
+             constexpr u32 bytes = sizeof name - 2;
+             if (len < 24) return st::INFO_LENGTH_MISMATCH;
+@@ -728,6 +749,61 @@ NTSYS(NtQueryInformationFile) {
      return s;
  }
  
@@ -191,7 +178,7 @@ index ff2f70a..e09662a 100644
  // A second name for a file. Android does not let apps have hard links, so there it becomes a copy.
  static NTSTATUS another_name(const std::string& from, const std::string& to) {
      struct stat sb;
-@@ -726,11 +819,7 @@ NTSYS(NtSetInformationFile) {
+@@ -780,11 +856,7 @@ NTSYS(NtSetInformationFile) {
              };
              set(t[0], b.LastAccessTime);
              set(t[1], b.LastWriteTime);
@@ -204,21 +191,21 @@ index ff2f70a..e09662a 100644
              if (t[0].tv_nsec != UTIME_OMIT || t[1].tv_nsec != UTIME_OMIT) futimens(f->fd, t);
              break;
          }
-@@ -812,20 +901,40 @@ NTSYS(NtSetInformationFile) {
+@@ -866,20 +938,40 @@ NTSYS(NtSetInformationFile) {
                  name = dir.nt_path + u"\\" + name;
              }
              ResolvedPath rp;
 -            s = resolve_nt_path(name, rp);
 +            std::string requested_leaf;
-+            s = resolve_nt_path(name, rp, link ? nullptr : &requested_leaf);
++            s = resolve_nt_path(name, rp, nullptr, link ? nullptr : &requested_leaf);
              if (!nt_success(s)) return s;
              if (!path_names_open_file(*f)) return st::FILE_RENAMED;
--            if (rp.exists && !replace) return st::OBJECT_NAME_COLLISION;
--            if (rp.exists && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
+-            if ((rp.exists || rp.link) && !replace) return st::OBJECT_NAME_COLLISION;
+-            if (rp.exists && !rp.link && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
 +            const bool case_only = rp.host == f->host_path && !requested_leaf.empty();
 +            const auto alias = !link && rp.exists ? case_alias(*f, rp.host) : CaseAlias::None;
-+            if (rp.exists && !replace && !case_only && alias == CaseAlias::None) return st::OBJECT_NAME_COLLISION;
-+            if (rp.exists && rp.host != f->host_path && alias == CaseAlias::None) {
++            if ((rp.exists || rp.link) && !replace && !case_only && alias == CaseAlias::None) return st::OBJECT_NAME_COLLISION;
++            if (rp.exists && !rp.link && rp.host != f->host_path && alias == CaseAlias::None) {
 +                struct stat target{};
 +                if (stat(rp.host.c_str(), &target) == 0) {
 +                    const bool ignore_readonly = ex && (flags & 0x40 /* FILE_RENAME_IGNORE_READONLY_ATTRIBUTE */);

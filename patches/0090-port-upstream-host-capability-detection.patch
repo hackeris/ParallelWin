@@ -1,0 +1,75 @@
+diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
+index 837fa87..a4f1e1f 100644
+--- a/kernel/src/boot.cpp
++++ b/kernel/src/boot.cpp
+@@ -160,7 +160,9 @@ static void setup_kusd() {
+     feature(66, has2 & HWCAP2_I8MM);
+     feature(67, (has & (HWCAP_FPHP | HWCAP_ASIMDHP)) == (HWCAP_FPHP | HWCAP_ASIMDHP));
+     feature(68, has2 & HWCAP2_BF16);
++#ifdef HWCAP2_EBF16
+     feature(69, has2 & HWCAP2_EBF16);
++#endif
+     *reinterpret_cast<u32*>(k + kusd::SuiteMask) = 0x110;  // single user terminal server
+     *reinterpret_cast<u32*>(k + kusd::ActiveConsoleId) = 1;
+     // Spin-wait backoff divides by this; Windows measures it at boot.
+diff --git a/kernel/src/hardware.cpp b/kernel/src/hardware.cpp
+index 6cd3403..e0ee67c 100644
+--- a/kernel/src/hardware.cpp
++++ b/kernel/src/hardware.cpp
+@@ -4,7 +4,9 @@
+ #include <fcntl.h>
+ #include <sys/auxv.h>
+ #include <sys/statvfs.h>
++#ifdef __ANDROID__
+ #include <sys/system_properties.h>
++#endif
+ #include <unistd.h>
+ 
+ #include <algorithm>
+@@ -41,10 +43,14 @@ std::string read_file(const char* path) {
+     return out;
+ }
+ 
+-std::string property(const char* name) {
++std::string property([[maybe_unused]] const char* name) {
++#ifdef __ANDROID__
+     char value[PROP_VALUE_MAX] = {};
+     __system_property_get(name, value);
+     return value;
++#else
++    return {};
++#endif
+ }
+ 
+ std::string first_property(std::initializer_list<const char*> names) {
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+index a5a1726..f8fd0d8 100644
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -1658,7 +1658,7 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
+     set_sz(ensure(*classes, u"mailto", false), u"URL Protocol", u"");
+     // Edge's own setup, which does this, has not run. With it, "msedge" starts it from Win+R and from scripts.
+     const std::u16string edge_at = u"C:\\Program Files (x86)\\Microsoft\\Edge\\Application";
+-    std::vector<std::u16string> apps = split(u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths");
++    const auto apps = split(u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths");
+     if (RegNode* paths = nullptr; nt_success(walk(apps, apps.size(), false, paths)) && !reg_child(*paths, u"msedge.exe") && program_there(u"\"" + edge_at + u"\\msedge.exe\"")) {
+         RegNode& n = ensure(*paths, u"msedge.exe", false);
+         set_sz(n, u"", edge_at + u"\\msedge.exe");
+diff --git a/kernel/src/sxs.cpp b/kernel/src/sxs.cpp
+index 4fe8fc0..f277693 100644
+--- a/kernel/src/sxs.cpp
++++ b/kernel/src/sxs.cpp
+@@ -182,8 +182,11 @@ void add_shared_dlls(std::vector<Private>& out, u64 base) {
+         }
+     }
+     closedir(dir);
+-    for (auto& [dll, where] : newest)
+-        if (std::none_of(out.begin(), out.end(), [&](const Private& p) { return hash_x65599(p.dll) == hash_x65599(dll); })) out.push_back({dll, where.directory});
++    for (const auto& [dll, where] : newest) {
++        const u32 hash = hash_x65599(dll);
++        if (std::none_of(out.begin(), out.end(), [hash](const Private& p) { return hash_x65599(p.dll) == hash; }))
++            out.push_back({dll, where.directory});
++    }
+     PN_TRACE("    %zu DLLs in shared assemblies", newest.size());
+ }
+ 

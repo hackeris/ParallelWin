@@ -1,8 +1,8 @@
 diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
-index 4d70c73..035e61b 100644
+index a64782f..f9b403e 100644
 --- a/kernel/src/fs.cpp
 +++ b/kernel/src/fs.cpp
-@@ -1,17 +1,25 @@
+@@ -1,16 +1,24 @@
  #include "fs.hpp"
 +#include "explorer_startup.hpp"
  #include "image.hpp"
@@ -27,9 +27,7 @@ index 4d70c73..035e61b 100644
  #include <vector>
  
  namespace pn {
- 
-@@ -86,14 +94,113 @@ static std::u16string fold(std::u16string s) {
-         if (c >= u'a' && c <= u'z') c -= 32;
+@@ -87,12 +95,111 @@ static std::u16string fold(std::u16string s) {
      return s;
  }
  
@@ -141,9 +139,7 @@ index 4d70c73..035e61b 100644
  // The names in a directory, for as long as its modification time stands. Most lookups are for
  // files that are not there, and System32 has thousands that are.
  //
- // An installer changes a directory with every file it adds or takes away. So a large one is watched, and only
-@@ -104,25 +211,24 @@ struct Listing {
-     ino_t ino = 0;
+@@ -105,23 +212,22 @@ struct Listing {
      bool settled = false;  // read long enough after the last change to have it all
      bool twins = false;    // there are names that differ in case only
      int watch = -1;
@@ -175,9 +171,7 @@ index 4d70c73..035e61b 100644
      }
  };
  static std::mutex g_listings_mu;
- static std::unordered_map<std::string, Listing> g_listings;
-@@ -160,9 +266,9 @@ static void hear_changes() {
-                 l.add(e->name);
+@@ -161,7 +267,7 @@ static void hear_changes() {
              } else if (l.twins) {
                  unwatch(l);
              } else {
@@ -186,9 +180,7 @@ index 4d70c73..035e61b 100644
              }
          }
      }
- }
-@@ -202,9 +308,10 @@ static Listing* directory_listing(const std::string& dir, const char* path, cons
-         l.dev = sb.st_dev;
+@@ -203,7 +309,8 @@ static Listing* directory_listing(const std::string& dir, const char* path, cons
          l.ino = sb.st_ino;
          l.changed = sb.st_mtim;
          l.settled = (now.tv_sec - sb.st_mtim.tv_sec) * 1000000000ll + now.tv_nsec - sb.st_mtim.tv_nsec > 50000000;
@@ -198,12 +190,10 @@ index 4d70c73..035e61b 100644
              unwatch(l);
              return nullptr;
          }
-     }
-@@ -220,15 +327,14 @@ static bool find_entry(const std::string& dir, const std::string& comp, std::str
-         return true;
-     }
+@@ -214,13 +321,12 @@ static Listing* directory_listing(const std::string& dir, const char* path, cons
+ // Finds the entry of dir whose name matches comp case-insensitively.
+ static bool find_entry(const std::string& dir, const struct stat& sb, const std::string& comp, std::string& out) {
      const char* path = dir.empty() ? "/" : dir.c_str();
-     if (stat(path, &sb) != 0) return false;
 -    std::u16string want = fold(widen(comp));
      std::lock_guard lk(g_listings_mu);
      const Listing* listing = directory_listing(dir, path, sb);
@@ -216,9 +206,7 @@ index 4d70c73..035e61b 100644
      return true;
  }
  
- std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string& path) {
-@@ -247,9 +353,9 @@ std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string&
-         int rank;
+@@ -241,7 +347,7 @@ std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string&
      };
      std::vector<Key> keys;
      keys.reserve(listing->names.size());
@@ -227,71 +215,19 @@ index 4d70c73..035e61b 100644
          const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
          keys.push_back({&name, upcase(widen(name)), rank});
      }
-     std::sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
-@@ -272,9 +378,10 @@ static bool device_name(const std::u16string& name, std::u16string& dev) {
-     }
-     return false;
- }
- 
--NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, std::string* requested_leaf) {
-+NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, std::string* requested_leaf,
-+                         struct stat* attributes) {
-     out = {};
-     if (requested_leaf) requested_leaf->clear();
-     std::u16string p = nt_in;
-     for (auto& c : p)
-@@ -401,25 +508,30 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, std::st
-     // who loads it gets ours (driver/audio).
-     // An x64 program gets the x64 ones of our libraries.
-     if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"SysWOW64") && ieq(comps[2], u"MMDevAPI.dll")) {
-         const std::string ours = cur.substr(0, cur.rfind('/') + 1) + "pntaudio.dll";
--        if (stat(ours.c_str(), &sb) == 0) {
-+        struct stat ours_stat;
-+        if (stat(ours.c_str(), &ours_stat) == 0) {
-+            sb = ours_stat;
-             cur = ours;
-             exists = true;
-         }
-     }
-     if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"System32")) {
-         const bool audio = ieq(comps[2], u"MMDevAPI.dll") || (g_ec && ieq(comps[2], u"pntaudio.dll"));
-         if (audio || (g_ec && ieq(comps[2], u"pntd3d.dll"))) {
-             std::string ours = cur.substr(0, cur.rfind('/') + 1) + (audio ? "pntaudio" : "pntd3d") + (g_ec ? "64.dll" : ".dll");
--            if (stat(ours.c_str(), &sb) == 0) {
-+            struct stat ours_stat;
-+            if (stat(ours.c_str(), &ours_stat) == 0) {
-+                sb = ours_stat;
-                 cur = std::move(ours);
-                 exists = true;
-             }
-         }
-     }
-     out.host = cur;
-     out.exists = exists || stat(cur.c_str(), &sb) == 0;
-+    if (attributes && out.exists) *attributes = sb;
-     return st::SUCCESS;
- }
- 
- std::u16string host_to_dos(const std::string& host) {
 diff --git a/kernel/src/fs.hpp b/kernel/src/fs.hpp
-index a5e106f..74996b3 100644
+index c716322..175a8ed 100644
 --- a/kernel/src/fs.hpp
 +++ b/kernel/src/fs.hpp
-@@ -3,10 +3,12 @@
- // Drive C: is the Windows root directory; drive Z: is the host's "/"; more may be given with --drive. NT paths such as
+@@ -4,6 +4,7 @@
  // \??\C:\Windows, \SystemRoot\System32 and \Device\HarddiskVolume1\... all resolve here.
  // Lookups are case-insensitive, like NTFS, even though the host file system is not.
  #pragma once
 +#include <functional>
  #include <memory>
  #include <string>
-+#include <sys/stat.h>
- #include <vector>
- 
- #include "nt.hpp"
- 
-@@ -22,8 +24,9 @@ struct DirectoryName {
- using DirectoryNames = std::vector<DirectoryName>;
+ #include <sys/stat.h>
+@@ -24,6 +25,7 @@ using DirectoryNames = std::vector<DirectoryName>;
  // A sorted snapshot from the local directory-name cache. Callers enumerate
  // the directory themselves if its names cannot be cached without loss.
  std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string& path);
@@ -299,44 +235,11 @@ index a5e106f..74996b3 100644
  
  struct Volume {
      char16_t letter;
-     u32 number;  // of \Device\HarddiskVolume, and the end of the volume's name
-@@ -55,9 +58,11 @@ struct ResolvedPath {
- 
- // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
- // If the final component matched a different spelling, optionally return the
- // path using the requested spelling and the already resolved parent.
--NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, std::string* requested_leaf = nullptr);
-+// On an existing filesystem path, attributes can receive the stat used to resolve it.
-+NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, std::string* requested_leaf = nullptr,
-+                         struct stat* attributes = nullptr);
- // "C:\\Windows\\System32\\x.dll" form of a host path, empty if outside any drive.
- std::u16string host_to_dos(const std::string& host);
- // \??\C:\... form of a DOS path.
- inline std::u16string dos_to_nt(const std::u16string& dos) { return u"\\??\\" + dos; }
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index 25a6dd1..5e4fcc2 100644
+index eb58f1a..56a368e 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -1019,14 +1019,14 @@ static NTSTATUS query_attributes(u64 attrs, bool full, u64 out) {
-     std::u16string path;
-     NTSTATUS s = object_path(attrs, path);
-     if (!nt_success(s)) return s;
-     ResolvedPath rp;
--    s = resolve_nt_path(path, rp);
-+    struct stat sb;
-+    s = resolve_nt_path(path, rp, nullptr, &sb);
-     PN_TRACE("    attributes of %s", narrow(path).c_str());
-     if (!nt_success(s)) return s;
-     if (!rp.device.empty()) return st::OBJECT_NAME_NOT_FOUND;
--    struct stat sb;
--    if (!rp.exists || stat(rp.host.c_str(), &sb) != 0) return st::OBJECT_NAME_NOT_FOUND;
-+    if (!rp.exists) return st::OBJECT_NAME_NOT_FOUND;
-     BasicInfo bi = basic_of(sb, rp.host);
-     if (!full) {
-         std::memcpy(gp<void>(out), &bi, sizeof(bi));
-     } else {
-@@ -1246,27 +1246,25 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
-             f->entries.clear();
+@@ -1288,25 +1288,23 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
              for (const auto& entry : *names)
                  if (matches(entry.folded_utf8)) f->entries.push_back(entry.name);
          } else {
@@ -369,4 +272,3 @@ index 25a6dd1..5e4fcc2 100644
              std::sort(matched.begin(), matched.end(), [](const Entry& a, const Entry& b) {
                  return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
              });
-             f->entries.clear();

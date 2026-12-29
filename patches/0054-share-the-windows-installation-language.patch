@@ -1,5 +1,5 @@
 diff --git a/kernel/src/nls.cpp b/kernel/src/nls.cpp
-index 4ed3f20..10cae11 100644
+index af1bdf4..4740740 100644
 --- a/kernel/src/nls.cpp
 +++ b/kernel/src/nls.cpp
 @@ -1,5 +1,6 @@
@@ -48,15 +48,15 @@ index 4ed3f20..10cae11 100644
      }();
      return *found;
 diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
-index c53a8cc..cd0db39 100644
+index 866b31c..d9ba310 100644
 --- a/kernel/src/win32k/session.hpp
 +++ b/kernel/src/win32k/session.hpp
-@@ -133,7 +133,7 @@ enum Slot {
+@@ -134,7 +134,7 @@ enum Slot {
      SLOT_SHARED, SLOT_USER_ATOMS, SLOT_GLOBAL_ATOMS, SLOT_CLASSES, SLOT_WINDOWS, SLOT_QUEUES, SLOT_MENUS,
      SLOT_CURSORS, SLOT_INPUT, SLOT_CARET, SLOT_ACCELS, SLOT_SCROLL, SLOT_CLIPBOARD, SLOT_DISPLAY, SLOT_HOOKS, SLOT_MSGMAPS,
-     SLOT_KE, SLOT_ALPC, SLOT_REGISTRY, SLOT_LOGONS, SLOT_SESSION_DIBS, SLOT_API_HOOK, SLOT_PROC_HANDLES,
--    SLOT_WNF, SLOT_WINDOW_HOOKS,
-+    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_LANGUAGE,
+     SLOT_SOCKETS, SLOT_KE, SLOT_ALPC, SLOT_REGISTRY, SLOT_LOGONS, SLOT_SESSION_DIBS, SLOT_API_HOOK, SLOT_PROC_HANDLES,
+-    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO,
++    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_LANGUAGE,
      SLOT_COUNT = 32,
  };
  u64& session_slot(int i);

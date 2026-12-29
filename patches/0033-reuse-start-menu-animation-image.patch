@@ -1,17 +1,17 @@
 diff --git a/shell/start.cpp b/shell/start.cpp
-index 755d3cd..fe77a55 100644
+index fb4a182..9fa7282 100644
 --- a/shell/start.cpp
 +++ b/shell/start.cpp
-@@ -8,6 +8,8 @@
- #include <windowsx.h>
+@@ -10,6 +10,8 @@
  
  #include <algorithm>
+ #include <cwctype>
 +#include <memory>
 +#include <utility>
  
  using programs::Program;
  using ui::px;
-@@ -23,6 +25,7 @@ static std::vector<Program> g_all;
+@@ -27,6 +29,7 @@ static std::vector<Program> g_all;
  static std::vector<std::wstring> g_pins;
  static std::wstring g_typed;
  static int g_scroll, g_height, g_selected = -1, g_step;
@@ -19,7 +19,7 @@ index 755d3cd..fe77a55 100644
  
  static bool g_caret;  // in the search box, once it was touched or something was typed
  
-@@ -107,10 +110,16 @@ static void layout() {
+@@ -118,10 +121,16 @@ static void layout() {
      if (g_selected >= static_cast<int>(g_items.size())) g_selected = -1;
  }
  
@@ -37,19 +37,20 @@ index 755d3cd..fe77a55 100644
      c.fill({0, 0, s.cx, s.cy}, ui::kPanel);
  
      RECT v = view();
-@@ -168,9 +177,9 @@ static void draw() {
+@@ -179,10 +188,10 @@ static void draw() {
      c.symbol(0xE7E8, power_button(), ui::kText, 16);
      c.panel(px(8), ui::kBorder);
  
 -    RECT work = ui::work_area();
 -    c.show(g_window, work.left + px(12), work.bottom - px(12) - s.cy + g_step * px(8), 255 - g_step * 50);
 +    place(c);
-     SetCaretPos(std::min<int>(text.left + typed.cx, text.right), box.top + px(9));
+     const int at = std::min<int>(text.left + typed.cx, text.right);
+     SetCaretPos(Canvas::from_right ? s.cx - 1 - at : at, box.top + px(9));
 +    if (g_step) g_slide = std::move(image);
  }
  
  // The phone's keyboard comes when a window that was touched has the caret, so the menu has it only while the search box is meant.
-@@ -204,6 +213,7 @@ static void hide() {
+@@ -216,6 +225,7 @@ static void hide() {
      g_shown = false;
      g_down = false;
      KillTimer(g_window, kSlide);
@@ -57,7 +58,7 @@ index 755d3cd..fe77a55 100644
      ShowWindow(g_window, SW_HIDE);
  }
  
-@@ -342,9 +352,19 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+@@ -355,9 +365,19 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
          }
          case WM_TIMER:
              if (wp == kSlide) {

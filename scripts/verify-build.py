@@ -32,7 +32,8 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         raise SystemExit("HAP is missing compiled ArkTS code")
     guest_components = {
         f"resources/rawfile/{name}": project / "out/guest" / name
-        for name in ("pntshell.exe", "pntd3d.dll", "pntd3d64.dll", "pntd3d32.dll")
+        for name in ("pntshell.exe", "pntd3d.dll", "pntd3d64.dll", "pntd3d32.dll",
+                     "pntsxs.dll", "pntsxs64.dll", "pntsxs32.dll")
     }
     guest_components.update({
         "resources/rawfile/opengl-arm64.dll": project / "out/guest/wgl/opengl32.dll",
@@ -42,7 +43,7 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
     for path, component in guest_components.items():
         if hap.read(path) != component.read_bytes():
             raise SystemExit(f"HAP contains an unexpected guest component: {path}")
-    for name in ("pntd3d32.dll", "opengl-x86.dll"):
+    for name in ("pntd3d32.dll", "pntsxs32.dll", "opengl-x86.dll"):
         data = hap.read(f"resources/rawfile/{name}")
         offset, = struct.unpack_from("<I", data, 0x3C)
         if data[:2] != b"MZ" or data[offset:offset + 6] != b"PE\0\0\x4c\x01":
@@ -61,7 +62,7 @@ for tool in ("pocketnt", "pntsetup"):
 for library, symbols in (
     ("libhondows_child.so", ("HondowsSession", "HondowsInstall", "HondowsInspectImage",
                             "NativeChildProcess_OnConnect", "NativeChildProcess_MainProc")),
-    ("libhondows_renderer.so", ("HondowsRendererProbe", "HondowsRendererRun")),
+    ("libhondows_renderer.so", ("HondowsRendererProbe", "HondowsRendererRun", "HondowsRendererInfo")),
 ):
     exports = subprocess.check_output([readelf, "--dyn-syms", "--wide", project / "out/native" / library], text=True)
     for symbol in symbols:

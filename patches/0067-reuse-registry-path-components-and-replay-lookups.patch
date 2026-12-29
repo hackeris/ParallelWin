@@ -1,9 +1,8 @@
 diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
-index 20d0c60..a541da7 100644
+index afad75f..e0c61eb 100644
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -218,9 +218,9 @@ void insert_kid(RegNode& parent, std::shared_ptr<RegNode> kid) {
-     auto it = std::lower_bound(parent.kids.begin(), parent.kids.end(), std::u16string_view(kid->name), name_less);
+@@ -223,7 +223,7 @@ void insert_kid(RegNode& parent, std::shared_ptr<RegNode> kid) {
      parent.kids.insert(it, std::move(kid));
  }
  
@@ -12,9 +11,7 @@ index 20d0c60..a541da7 100644
      auto n = std::make_shared<RegNode>();
      n->name = name;
      n->loaded = true;
-     n->is_volatile = is_volatile;
-@@ -244,20 +244,16 @@ std::shared_ptr<RegNode> mount_hive(RegNode& parent, const std::u16string& name,
-     insert_kid(parent, n);
+@@ -249,18 +249,14 @@ std::shared_ptr<RegNode> mount_hive(RegNode& parent, const std::u16string& name,
      return n;
  }
  
@@ -40,9 +37,7 @@ index 20d0c60..a541da7 100644
      return parts;
  }
  
- // ---- journal ---------------------------------------------------------------------------------
-@@ -339,8 +335,10 @@ void replay() {
-         s.assign(reinterpret_cast<const char16_t*>(&buf[at]), n / 2);
+@@ -363,6 +359,8 @@ u64 apply_records(u64 from, u64 to, size_t& applied) {
          at += n;
          return true;
      };
@@ -51,12 +46,10 @@ index 20d0c60..a541da7 100644
      for (;;) {
          u32 op, type, size;
          std::u16string path, name;
-         if (!get32(op) || !get32(type) || !getstr(path) || !getstr(name) || !get32(size) || at + size > buf.size())
-@@ -351,8 +349,12 @@ void replay() {
-         g_seen = from + at;
-         bool is_volatile = op & kVolatile;
-         if (is_volatile && record < start) continue;
-         op &= ~kVolatile;
+@@ -384,6 +382,10 @@ u64 apply_records(u64 from, u64 to, size_t& applied) {
+                 continue;
+             }
+         }
 +        if (op != kSetValue && op != kDeleteValue) {
 +            value_path.clear();
 +            value_key.reset();
@@ -64,9 +57,7 @@ index 20d0c60..a541da7 100644
          std::shared_ptr<RegNode> n;
          bool created;
          switch (op) {
-             case kCreateKey:
-@@ -361,12 +363,26 @@ void replay() {
-             case kDeleteKey:
+@@ -394,10 +396,24 @@ u64 apply_records(u64 from, u64 to, size_t& applied) {
                  if (nt_success(reg_open(path, true, n))) reg_delete(*n);
                  break;
              case kSetValue:
@@ -94,9 +85,7 @@ index 20d0c60..a541da7 100644
                  break;
              case kRenameKey:
                  if (nt_success(reg_open(path, true, n))) reg_rename(*n, name);
-                 break;
-@@ -900,19 +916,19 @@ std::u16string reg_path(const RegNode& n) {
-     }
+@@ -1072,9 +1088,9 @@ std::u16string reg_path(const RegNode& n) {
      return s;
  }
  
@@ -108,7 +97,7 @@ index 20d0c60..a541da7 100644
          RegNode* cur = &n;
          for (auto& part : split(name)) {
              cur = reg_child(*cur, part);
-             if (!cur) return nullptr;
+@@ -1082,7 +1098,7 @@ RegNode* reg_child(RegNode& n, const std::u16string& name) {
          }
          return cur;
      }
@@ -117,9 +106,7 @@ index 20d0c60..a541da7 100644
      if (it != n.kids.end() && same_name((*it)->name, name)) return it->get();
      return nullptr;
  }
- 
-@@ -926,11 +942,11 @@ static std::shared_ptr<RegNode> shared_of(RegNode* n) {
- }
+@@ -1098,9 +1114,9 @@ static std::shared_ptr<RegNode> shared_of(RegNode* n) {
  
  // Whether parts[at..], a path below SOFTWARE\WOW6432Node, is one that 32-bit programs share with the others: the list is
  // Microsoft's, "Registry Keys Affected by WOW64".
@@ -132,9 +119,7 @@ index 20d0c60..a541da7 100644
          for (const char16_t* p : {u"COM3", u"Cryptography\\Calais\\Current", u"Cryptography\\Calais\\Readers", u"Cryptography\\Services",
                                    u"CTF\\SystemShared", u"CTF\\TIP", u"DFS", u"Driver Signing", u"EnterpriseCertificates", u"EventSystem",
                                    u"MSMQ", u"Non-Driver Signing", u"Notepad\\DefaultFonts", u"OLE", u"RAS", u"RPC",
-                                   u"Shared Tools\\MSInfo", u"SystemCertificates", u"TermServLicensing", u"Transaction Server",
-@@ -945,28 +961,31 @@ static bool shared_with_wow(const std::vector<std::u16string>& parts, size_t at,
-                                   u"Windows NT\\CurrentVersion\\Gre_Initialize", u"Windows NT\\CurrentVersion\\ICM",
+@@ -1117,8 +1133,11 @@ static bool shared_with_wow(const std::vector<std::u16string>& parts, size_t at,
                                    u"Windows NT\\CurrentVersion\\Image File Execution Options", u"Windows NT\\CurrentVersion\\LanguagePack",
                                    u"Windows NT\\CurrentVersion\\NetworkCards", u"Windows NT\\CurrentVersion\\Perflib",
                                    u"Windows NT\\CurrentVersion\\Ports", u"Windows NT\\CurrentVersion\\Print",
@@ -148,7 +133,7 @@ index 20d0c60..a541da7 100644
          k.push_back({u"POLICIES"});
          k.push_back({u"REGISTEREDAPPLICATIONS"});
          return k;
-     }();
+@@ -1126,17 +1145,17 @@ static bool shared_with_wow(const std::vector<std::u16string>& parts, size_t at,
      for (auto& k : keys) {
          if (k.size() > count - at) continue;
          size_t i = 0;
@@ -169,9 +154,7 @@ index 20d0c60..a541da7 100644
      RegNode* cur = g_root.get();
      for (size_t i = 1; i < count; ++i) {
          RegNode* next = reg_child(*cur, parts[i]);
-         if (!next) return 0xC0000034;
-@@ -976,9 +995,9 @@ static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, boo
-             auto target = split(next->link);
+@@ -1148,7 +1167,7 @@ static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, boo
              NTSTATUS s = walk(target, target.size(), false, next, depth + 1);
              if (!nt_success(s)) return s;
          }
@@ -180,9 +163,7 @@ index 20d0c60..a541da7 100644
              shared_with_wow(parts, 4, parts.size()))
              continue;  // stays at SOFTWARE
          cur = next;
-     }
-@@ -1155,9 +1174,10 @@ void copy_missing(const std::filesystem::path& from, const std::filesystem::path
- // profile each time a program loaded the profile, and left it registered as the person's. Programs have kept their settings
+@@ -1339,7 +1358,8 @@ void copy_missing(const std::filesystem::path& from, const std::filesystem::path
  // there since, and Windows the keys it encrypts passwords with: they go to the person's folder, and that is registered again.
  void leave_temporary_profile(const std::string& root) {
      RegNode* n = nullptr;
@@ -192,13 +173,11 @@ index 20d0c60..a541da7 100644
      if (!nt_success(walk(parts, parts.size(), false, n))) return;
      const RegValue* v = reg_value(*n, u"ProfileImagePath");
      std::u16string path;
-     for (size_t i = 0; v && i + 1 < v->data.size() && (v->data[i] | v->data[i + 1]); i += 2)
 diff --git a/kernel/src/registry.hpp b/kernel/src/registry.hpp
-index c8d0f3b..ee4438d 100644
+index 4194531..6e674d9 100644
 --- a/kernel/src/registry.hpp
 +++ b/kernel/src/registry.hpp
-@@ -69,9 +69,9 @@ u32 installed_build();
- void reg_load(RegNode& n);
+@@ -71,7 +71,7 @@ void reg_load(RegNode& n);
  std::u16string reg_path(const RegNode& n);  // \REGISTRY\...
  // Whether lsass.exe has made its policy and accounts, which it does the first time it runs. Locked.
  bool security_database_exists();
@@ -207,4 +186,3 @@ index c8d0f3b..ee4438d 100644
  
  // Resolves a full path. Links are followed except for the final component when open_link.
  NTSTATUS reg_open(const std::u16string& path, bool open_link, std::shared_ptr<RegNode>& out);
- // Creates the final component if missing. created tells which happened.

@@ -1,5 +1,5 @@
 diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
-index 25e4598..fd6a94f 100644
+index 86fa925..7f28c82 100644
 --- a/kernel/src/win32k/draw.cpp
 +++ b/kernel/src/win32k/draw.cpp
 @@ -194,7 +194,7 @@ std::shared_ptr<FontInstance> dc_font(Dc& d, float scale) {
@@ -11,7 +11,7 @@ index 25e4598..fd6a94f 100644
          return w;
      }
      for (size_t i = 0; i < n; ++i) {
-@@ -627,7 +627,7 @@ NTSYS(NtGdiGetTextExtentExW) {
+@@ -639,7 +639,7 @@ NTSYS(NtGdiGetTextExtentExW) {
      i32 w = 0, fit = 0;
      i32 extra = static_cast<i32>(*gp<u32>(d->user + dca::lTextExtra));
      for (u32 i = 0; i < n; ++i) {
@@ -21,7 +21,7 @@ index 25e4598..fd6a94f 100644
          if (w <= max) fit = static_cast<i32>(i + 1);
      }
 diff --git a/kernel/src/win32k/font.cpp b/kernel/src/win32k/font.cpp
-index a481c81..20d364b 100644
+index 5d9d935..b865110 100644
 --- a/kernel/src/win32k/font.cpp
 +++ b/kernel/src/win32k/font.cpp
 @@ -380,9 +380,13 @@ void rasterize(const std::vector<Edge>& edges, i32 w, i32 h, std::vector<u8>& ou
@@ -48,40 +48,40 @@ index a481c81..20d364b 100644
      // To bitmap space: x right from `left`, y down from `top`.
      auto tx = [&](float x) { return x * scale - left; };
      auto ty = [&](float y) { return top - y * scale; };
-@@ -514,13 +519,19 @@ u16 FontInstance::glyph_id(u32 cp) const {
-     return fg && fg < kLinkedGlyph ? static_cast<u16>(kLinkedGlyph + fg) : 0;
+@@ -568,13 +573,20 @@ u16 FontInstance::glyph_id(u32 cp, bool any) const {
+     return known[key] = id;
  }
  
 -const Glyph& FontInstance::glyph_by_id(u16 id) {
 +i32 FontInstance::advance_by_id(u16 id) const {
-+    return is_linked(id) ? glyph_advance(*fallback, id - kLinkedGlyph, fb_scale, bold_synth)
-+                         : glyph_advance(*file, id, scale, bold_synth);
++    const LinkedGlyph other = is_linked(id) ? linked_glyph(id) : LinkedGlyph{nullptr, 0};
++    return other.file ? glyph_advance(*other.file, other.glyph, static_cast<float>(em) / other.file->units_per_em, bold_synth)
++                      : glyph_advance(*file, id, scale, bold_synth);
 +}
 +
 +const Glyph& FontInstance::glyph_by_id(u16 id, bool bitmap) {
      auto it = cache.find(id);
 -    if (it != cache.end()) return it->second;
--    bool linked = is_linked(id);
--    Glyph gl = linked ? render(*fallback, id - kLinkedGlyph, fb_scale, bold_synth, italic)
--                      : render(*file, id, scale, bold_synth, italic && !file->italic);
--    return cache.emplace(id, std::move(gl)).first->second;
 +    if (it != cache.end() && (!bitmap || !it->second.width || !it->second.alpha.empty()))
 +        return it->second;
-+    const bool linked = is_linked(id);
-+    Glyph gl = linked ? render(*fallback, id - kLinkedGlyph, fb_scale, bold_synth, italic, bitmap)
+     const LinkedGlyph other = is_linked(id) ? linked_glyph(id) : LinkedGlyph{nullptr, 0};
+-    Glyph gl = other.file ? render(*other.file, other.glyph, static_cast<float>(em) / other.file->units_per_em, bold_synth, italic)
+-                      : render(*file, id, scale, bold_synth, italic && !file->italic);
+-    return cache.emplace(id, std::move(gl)).first->second;
++    Glyph gl = other.file ? render(*other.file, other.glyph, static_cast<float>(em) / other.file->units_per_em, bold_synth, italic, bitmap)
 +                      : render(*file, id, scale, bold_synth, italic && !file->italic, bitmap);
 +    return cache.insert_or_assign(id, std::move(gl)).first->second;
  }
  
  constexpr size_t kOwnFonts = 1024;  // that a program may add: the list has room for them, and never moves
 diff --git a/kernel/src/win32k/font.hpp b/kernel/src/win32k/font.hpp
-index 32cc244..d211aa3 100644
+index 4b3775a..c85fcc4 100644
 --- a/kernel/src/win32k/font.hpp
 +++ b/kernel/src/win32k/font.hpp
-@@ -96,9 +96,11 @@ struct FontInstance {
- 
-     u16 glyph_id(u32 codepoint) const;      // 0 when neither font has it
-     bool is_linked(u16 id) const { return fallback && id >= kLinkedGlyph && id >= file->num_glyphs; }
+@@ -103,9 +103,11 @@ struct FontInstance {
+     // has look for another one themselves.
+     u16 glyph_id(u32 codepoint, bool any = true) const;
+     bool is_linked(u16 id) const { return id >= kLinkedGlyph && id >= file->num_glyphs && linked_glyph(id).file; }
 -    const Glyph& glyph_by_id(u16 id);
 +    // Metrics queries can populate the glyph bounds without creating an alpha bitmap.
 +    const Glyph& glyph_by_id(u16 id, bool bitmap = true);
@@ -93,7 +93,7 @@ index 32cc244..d211aa3 100644
  
  // The instance for a LOGFONT (height as LOGFONT.lfHeight: negative = em height, positive =
 diff --git a/kernel/src/win32k/fontsvc.cpp b/kernel/src/win32k/fontsvc.cpp
-index f77f3a2..3030ee8 100644
+index 830a639..216b4ef 100644
 --- a/kernel/src/win32k/fontsvc.cpp
 +++ b/kernel/src/win32k/fontsvc.cpp
 @@ -96,7 +96,7 @@ NTSYS(NtGdiGetCharWidthW) {
@@ -115,7 +115,7 @@ index f77f3a2..3030ee8 100644
          // The bitmap has a pixel of margin on each side.
          i32 a = g.width ? g.left + 1 : 0, b = g.width ? std::max(1, g.width - 2) : g.advance;
          i32 v[3] = {a, b, g.advance - a - b};
-@@ -383,8 +384,8 @@ NTSYS(NtGdiGetGlyphOutline) {
+@@ -384,8 +385,8 @@ NTSYS(NtGdiGetGlyphOutline) {
      if (!f) return 0xFFFFFFFF;
      u32 ch = c.arg32(1), fmt = c.arg32(2);
      const u16 glyph = fmt & 0x80 ? static_cast<u16>(ch) : f->glyph_id(ch);

@@ -1,9 +1,8 @@
 diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index fbfc7bf..38b7f33 100644
+index 803bb5d..1c7793d 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -17,8 +17,9 @@
- #include <cstdlib>
+@@ -18,6 +18,7 @@
  #include <chrono>
  #include <cstring>
  #include <ctime>
@@ -11,9 +10,7 @@ index fbfc7bf..38b7f33 100644
  #include <new>
  #ifdef __OHOS__
  #include <fcntl.h>
- #include <sys/mman.h>
-@@ -51,11 +52,25 @@ std::deque<std::string> g_names;  // owns the names of unimplemented services (n
- 
+@@ -52,9 +53,23 @@ std::deque<std::string> g_names;  // owns the names of unimplemented services (n
  #ifdef __OHOS__
  using Stub = std::pair<u64, u32>;
  using Stubs = std::vector<Stub>;
@@ -38,9 +35,7 @@ index fbfc7bf..38b7f33 100644
  #endif
  }  // namespace
  
- #ifdef __OHOS__
-@@ -74,10 +89,10 @@ static u32 syscall_trap_instruction() {
- int patched_syscall(u64 pc) {
+@@ -75,8 +90,8 @@ int patched_syscall(u64 pc) {
      for (const auto& table : g_patched) {
          const auto* sites = table.load(std::memory_order_acquire);
          if (!sites) continue;
@@ -51,9 +46,7 @@ index fbfc7bf..38b7f33 100644
              return static_cast<int>(it->second);
      }
      return -1;
- }
-@@ -111,10 +126,8 @@ bool leaf_enabled(size_t index) {
-     static const bool win32k = std::getenv("POCKETNT_WIN32K_DIRECT");
+@@ -112,8 +127,6 @@ bool leaf_enabled(size_t index) {
      return (index == 0 ? nt : index == 1 && win32k) && !measured && !g_ec && !g_wow && g_verbose < 2;
  }
  
@@ -62,9 +55,7 @@ index fbfc7bf..38b7f33 100644
  bool native_dispatch_enabled() {
      static const bool enabled = std::getenv("POCKETNT_NATIVE_DIRECT");
      return enabled;
- }
-@@ -136,24 +149,32 @@ bool native_service(const char* name) {
-     };
+@@ -137,22 +150,30 @@ bool native_service(const char* name) {
      return std::find(std::begin(names), std::end(names), service) != std::end(names);
  }
  
@@ -103,9 +94,7 @@ index fbfc7bf..38b7f33 100644
  }
  
  bool try_poll(Thread& thread, u64 handle, u64 alertable, u64 timeout, u64& result) {
-     u64 deadline;
-@@ -229,20 +250,19 @@ extern "C" __attribute__((visibility("hidden")))
- u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -230,10 +251,9 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
      Thread* th = t_self;
      if (!th || th->control.load() ||
          th->in_call.load() || process().exiting.load()) return 0;
@@ -119,7 +108,7 @@ index fbfc7bf..38b7f33 100644
      if (nt == DirectNt::CallbackReturn) {
          if (th->callouts.empty()) return 0;
          startup.complete();
-         return finish_native_callback(args[0], static_cast<u32>(args[1]), static_cast<NTSTATUS>(args[2]));
+@@ -241,7 +261,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
      }
      if (nt == DirectNt::Native) {
          if ((number & 0x1000) && !th->win32) return 0;
@@ -128,9 +117,7 @@ index fbfc7bf..38b7f33 100644
          return 1;
      }
      if (nt == DirectNt::Poll) {
-         if (!try_poll(*th, args[0], args[1], args[2], args[0])) return 0;
-@@ -251,9 +271,9 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
-         if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
+@@ -252,7 +272,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
              PN_INFO("[nt] direct ARM64 event polling active");
          return 1;
      }
@@ -139,9 +126,7 @@ index fbfc7bf..38b7f33 100644
          if (!try_query_registry(args, nt == DirectNt::QueryValue, args[0])) return 0;
          startup.complete();
          static std::atomic<bool> announced{false};
-         if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
-@@ -288,28 +308,29 @@ struct DirectLeafPatch {
-     u64 site, fallback;
+@@ -289,26 +309,27 @@ struct DirectLeafPatch {
      u32 number, branch;
  };
  
@@ -177,9 +162,7 @@ index fbfc7bf..38b7f33 100644
          const i64 offset = static_cast<i64>(veneer) - static_cast<i64>(site);
          if (offset < -(1ll << 27) || offset >= (1ll << 27)) continue;
          const u32 insns[] = {
-             0x580000d0,  // ldr x16, address at +24
-@@ -320,9 +341,10 @@ static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
-             0xd65f03c0,  // ret
+@@ -321,7 +342,8 @@ static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
          };
          std::memcpy(gp<void>(veneer), insns, sizeof(insns));
          *gp<u64>(veneer + 24) = reinterpret_cast<u64>(pn_win32k_leaf_entry);
@@ -189,9 +172,7 @@ index fbfc7bf..38b7f33 100644
                              0x14000000 | (static_cast<u32>(offset / 4) & 0x03ffffff)});
      }
      __builtin___clear_cache(gp<char>(code), gp<char>(code + bytes));
-     u32 old = 0;
-@@ -330,17 +352,20 @@ static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
-         u64 released = 0;
+@@ -331,6 +353,8 @@ static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
          vm.free(code, released, MEM_RELEASE);
          return {};
      }
@@ -200,8 +181,7 @@ index fbfc7bf..38b7f33 100644
      return branches;
  }
  
- static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
-     if (sites.empty()) fatal("no compatible Windows NT service stubs in %s", image_name);
+@@ -339,7 +363,8 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
      std::sort(sites.begin(), sites.end());
      sites.erase(std::unique(sites.begin(), sites.end()), sites.end());
      auto& vm = AddressSpace::get();
@@ -211,9 +191,7 @@ index fbfc7bf..38b7f33 100644
      auto branch = direct.begin();
      for (auto i = sites.begin(); i != sites.end();) {
          u64 page = align_down(i->first, kPage), size = kPage;
-         u32 original = 0, unused = 0;
-@@ -363,9 +388,10 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
-         for (const auto& leaf : direct) sites.emplace_back(leaf.fallback, leaf.number);
+@@ -364,7 +389,8 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
          std::sort(sites.begin(), sites.end());
          PN_INFO("[%s] prepared %zu direct ARM64 leaf stubs", index == 0 ? "nt" : "win32k", direct.size());
      }
@@ -223,4 +201,3 @@ index fbfc7bf..38b7f33 100644
      if (!direct.empty()) leaf_stubs_ready.store(true, std::memory_order_release);
  }
  
- void bind_wow64win_syscalls(u64 base, const ImageInfo& image) {

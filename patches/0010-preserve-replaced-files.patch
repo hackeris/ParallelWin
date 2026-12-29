@@ -1,5 +1,5 @@
 diff --git a/kernel/src/nt.hpp b/kernel/src/nt.hpp
-index 2fb35e9..5d069f4 100644
+index be36f8e..2fc4c2f 100644
 --- a/kernel/src/nt.hpp
 +++ b/kernel/src/nt.hpp
 @@ -92,6 +92,7 @@ constexpr NTSTATUS MEMORY_NOT_ALLOCATED = 0xC00000A0;
@@ -11,7 +11,7 @@ index 2fb35e9..5d069f4 100644
  constexpr NTSTATUS STACK_OVERFLOW = 0xC00000FD;
  constexpr NTSTATUS DIRECTORY_NOT_EMPTY = 0xC0000101;
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index 1741ba1..ff2f70a 100644
+index e50b469..a48430e 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
 @@ -50,16 +50,28 @@ NTSTATUS pipe_write(Call& c, const std::shared_ptr<File>& f, u64 buf, u32 len);
@@ -34,13 +34,13 @@ index 1741ba1..ff2f70a 100644
 -    if (fd >= 0 && owns_fd) ::close(fd);
 -    if (delete_on_close && !host_path.empty()) {
 -        journal(host_path, kDeleted);
--        if ((directory ? rmdir(host_path.c_str()) : unlink(host_path.c_str())) != 0)
+-        if ((directory && !link ? rmdir(host_path.c_str()) : unlink(host_path.c_str())) != 0)
 -            PN_TRACE("    %s stays: %s", host_path.c_str(), std::strerror(errno));
 +    if (delete_on_close && dev == Device::Disk && fd >= 0 && !host_path.empty()) {
 +        ke::Guard guard;
 +        if (path_names_open_file(*this)) {
 +            journal(host_path, kDeleted);
-+            if ((directory ? rmdir(host_path.c_str()) : unlink(host_path.c_str())) != 0)
++            if ((directory && !link ? rmdir(host_path.c_str()) : unlink(host_path.c_str())) != 0)
 +                PN_TRACE("    %s stays: %s", host_path.c_str(), std::strerror(errno));
 +        }
      }
@@ -48,7 +48,7 @@ index 1741ba1..ff2f70a 100644
  }
  
  std::shared_ptr<File> make_fd_file(int fd, bool owns, Device dev) {
-@@ -714,13 +726,19 @@ NTSYS(NtSetInformationFile) {
+@@ -768,13 +780,19 @@ NTSYS(NtSetInformationFile) {
              };
              set(t[0], b.LastAccessTime);
              set(t[1], b.LastWriteTime);
@@ -68,8 +68,8 @@ index 1741ba1..ff2f70a 100644
 +            if ((fl & 1) && f->dev == Device::Disk && !path_names_open_file(*f)) return st::FILE_RENAMED;
              struct stat sb;
              std::error_code ec;
-             if ((fl & 0x11) == 1 && !f->directory && !f->host_path.empty() && stat(f->host_path.c_str(), &sb) == 0 &&
-@@ -771,19 +789,32 @@ NTSYS(NtSetInformationFile) {
+             if ((fl & 0x11) == 1 && !f->directory && !f->link && !f->host_path.empty() && stat(f->host_path.c_str(), &sb) == 0 &&
+@@ -825,19 +843,32 @@ NTSYS(NtSetInformationFile) {
          case 11:
          case 72: {  // FileLinkInformation(Ex)
              const bool link = cls == 11 || cls == 72, ex = cls == 65 || cls == 72;
@@ -101,14 +101,14 @@ index 1741ba1..ff2f70a 100644
              s = resolve_nt_path(name, rp);
              if (!nt_success(s)) return s;
 +            if (!path_names_open_file(*f)) return st::FILE_RENAMED;
-             if (rp.exists && !replace) return st::OBJECT_NAME_COLLISION;
-             if (rp.exists && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
+             if ((rp.exists || rp.link) && !replace) return st::OBJECT_NAME_COLLISION;
+             if (rp.exists && !rp.link && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
              if (link) {
-@@ -1098,6 +1129,7 @@ NTSYS(NtDeleteFile) {
+@@ -1162,6 +1193,7 @@ NTSYS(NtDeleteFile) {
+     ResolvedPath rp;
      s = resolve_nt_path(path, rp);
      if (!nt_success(s)) return s;
-     if (!rp.exists) return st::OBJECT_NAME_NOT_FOUND;
 +    ke::Guard guard;
+     if (!rp.exists && !rp.link) return st::OBJECT_NAME_NOT_FOUND;
      journal(rp.host, kDeleted);
      if (unlink(rp.host.c_str()) != 0 && rmdir(rp.host.c_str()) != 0) return errno_status(errno);
-     return st::SUCCESS;

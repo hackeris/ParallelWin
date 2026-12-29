@@ -1,9 +1,8 @@
 diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 658dccc..1e53ad4 100644
+index 0c4ae67..86f3205 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -420,9 +420,22 @@ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
-     if (!read_image_bytes(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
+@@ -426,7 +426,20 @@ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
      for (auto& sc : img.sections) {
          u32 raw = std::min<u32>(sc.raw_size, sc.vsize ? static_cast<u32>(align_up(sc.vsize, 0x200)) : sc.raw_size);
          raw = std::min<u32>(raw, img.size_of_image - std::min(sc.va, img.size_of_image));
@@ -25,4 +24,3 @@ index 658dccc..1e53ad4 100644
      }
      make_changes(image, img.size_of_image, img.changes);
      if (no_atomics() && img.wide) {
-         const auto code = arm64_code(image, img);

@@ -1,8 +1,8 @@
 diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
-index 9f30cf5..2c0fb63 100644
+index 876ef0b..d79ac94 100644
 --- a/kernel/src/file.hpp
 +++ b/kernel/src/file.hpp
-@@ -60,6 +60,7 @@ struct File : Object {
+@@ -63,6 +63,7 @@ struct File : Object {
      bool shared() const override { return wait_on != nullptr || Object::shared(); }
  
      std::mutex mu;
@@ -11,10 +11,10 @@ index 9f30cf5..2c0fb63 100644
      u64 pos() const { off_t p = ::lseek(fd, 0, SEEK_CUR); return p < 0 ? 0 : static_cast<u64>(p); }
      void set_pos(u64 p) { ::lseek(fd, static_cast<off_t>(p), SEEK_SET); }
 diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index ba5f681..5457e74 100644
+index 9f7f0ca..9fb5231 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -28,12 +28,13 @@ Section::~Section() {
+@@ -29,12 +29,13 @@ Section::~Section() {
      if (fd >= 0) ::close(fd);
  }
  
@@ -32,10 +32,10 @@ index ba5f681..5457e74 100644
  
  void Section::use_file(int file) {
 diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
-index c8c33c3..3443e99 100644
+index 720d5e1..bf6acdf 100644
 --- a/kernel/src/image.hpp
 +++ b/kernel/src/image.hpp
-@@ -93,7 +93,7 @@ struct Section : Object {
+@@ -94,7 +94,7 @@ struct Section : Object {
      std::u16string nt_path;  // for images: \??\C:\... of the file
      void use_file(int file);  // takes it for its own; `image` is set already
  };
@@ -45,7 +45,7 @@ index c8c33c3..3443e99 100644
  // ---- x64 programs ---------------------------------------------------------------------------
  // Windows brings their translator, xtajit64.dll; docs/architecture.md says what the kernel does for it. In the process of such
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index e09662a..9a36c5c 100644
+index d83e561..23f739b 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
 @@ -74,6 +74,7 @@ File::~File() {
@@ -56,7 +56,7 @@ index e09662a..9a36c5c 100644
      if (fd >= 0 && owns_fd) ::close(fd);
  }
  
-@@ -198,6 +199,10 @@ static bool wants_write(u32 access) {
+@@ -217,6 +218,10 @@ static bool wants_write(u32 access) {
      return access & (0x2 | 0x4 | 0x40000000 | 0x10000000 | 0x02000000);  // WRITE/APPEND/GENERIC_WRITE/ALL/MAX
  }
  
@@ -67,8 +67,8 @@ index e09662a..9a36c5c 100644
  static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 iosb, u32 disposition,
                            u32 options, u32 share, u64 ea = 0, u32 ea_len = 0, u32 attributes = 0) {
      std::u16string path;
-@@ -316,7 +321,8 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
-     if (dir) {
+@@ -348,7 +353,8 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
+     } else if (dir) {
          fd = ::open(rp.host.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
      } else {
 -        fd = wants_write(access) ? ::open(rp.host.c_str(), O_RDWR | O_CLOEXEC) : -1;
@@ -77,7 +77,7 @@ index e09662a..9a36c5c 100644
          if (fd < 0) fd = ::open(rp.host.c_str(), O_RDONLY | O_CLOEXEC);
      }
      if (fd < 0) return errno_status(errno);
-@@ -417,6 +423,28 @@ NTSYS(NtReadFile) {
+@@ -452,6 +458,28 @@ NTSYS(NtReadFile) {
      return st::SUCCESS;
  }
  
@@ -106,7 +106,7 @@ index e09662a..9a36c5c 100644
  NTSYS(NtWriteFile) {
      NTSTATUS s;
      auto f = file_of(c.arg(0), s);
-@@ -444,17 +472,15 @@ NTSYS(NtWriteFile) {
+@@ -479,17 +507,15 @@ NTSYS(NtWriteFile) {
      } else {
          std::lock_guard lk(f->mu);
          int64_t off = off_ptr ? *gp<int64_t>(off_ptr) : -2;

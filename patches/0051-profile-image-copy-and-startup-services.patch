@@ -1,5 +1,5 @@
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index 6e9c660..057d2f5 100644
+index 90ef16f..6f8efb6 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
 @@ -17,6 +17,7 @@
@@ -10,7 +10,7 @@ index 6e9c660..057d2f5 100644
  #include "../boot.hpp"
  #include "../console.hpp"
  #include "../file.hpp"
-@@ -1225,8 +1226,12 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1266,8 +1267,12 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
          return st::INVALID_INFO_CLASS;
      }
      std::lock_guard lk(f->mu);
@@ -23,7 +23,7 @@ index 6e9c660..057d2f5 100644
          DIR* d = opendir(f->host_path.c_str());
          if (!d) return errno_status(errno);
          const std::u16string mask = mask_ptr ? read_ustr(mask_ptr) : u"";
-@@ -1262,7 +1267,9 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1303,7 +1308,9 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
          f->listed = true;
          f->next_entry = 0;
          PN_TRACE("    list %s for '%s'", f->host_path.c_str(), narrow(mask).c_str());
@@ -33,7 +33,7 @@ index 6e9c660..057d2f5 100644
      u64 at = buf, prev = 0;
      u32 used = 0;
      int count = 0;
-@@ -1300,6 +1307,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1344,6 +1351,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
          return e;
      }
      put_iosb(iosb, st::SUCCESS, used);
@@ -42,7 +42,7 @@ index 6e9c660..057d2f5 100644
      return st::SUCCESS;
  }
 diff --git a/kernel/src/nt/spawn.cpp b/kernel/src/nt/spawn.cpp
-index 0abe1d3..0d08525 100644
+index 9f2bb2c..59a3695 100644
 --- a/kernel/src/nt/spawn.cpp
 +++ b/kernel/src/nt/spawn.cpp
 @@ -126,7 +126,10 @@ static NTSTATUS start_child(const BootSpec& spec, std::vector<int> fds, const st
@@ -57,10 +57,10 @@ index 0abe1d3..0d08525 100644
      ::close(sv[1]);
      for (int d : owned) ::close(d);
 diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
-index 4ad4765..2e24463 100644
+index f6b81ea..b4c2688 100644
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -1535,7 +1535,9 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
+@@ -1757,7 +1757,9 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
          return;
      }
      if (first) sh.session_start = sh.end = static_cast<u64>(lseek(g_journal, 0, SEEK_END));
@@ -71,10 +71,10 @@ index 4ad4765..2e24463 100644
      if (first) leave_temporary_profile(root);
  }
 diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index a8a2e60..72ae201 100644
+index 55817db..199b28a 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -528,8 +528,9 @@ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared
+@@ -639,8 +639,9 @@ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared
      NTSTATUS status = map_view(at, size, MEM_IMAGE, PAGE_READONLY, fd, 0, false, std::move(section), 0, 0, behind);
      if (!nt_success(status)) return status;
  
@@ -86,7 +86,7 @@ index a8a2e60..72ae201 100644
      for (const auto& part : code) {
          const u64 bytes = part.end - part.offset;
          char length[24]{};
-@@ -538,22 +539,26 @@ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared
+@@ -649,21 +650,25 @@ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared
          StartupSpan load("image-private-code", trace, length);
          auto* start = gp<char>(at + part.offset);
          if (mmap(start, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
@@ -121,4 +121,3 @@ index a8a2e60..72ae201 100644
  }
  #endif
  
- void AddressSpace::drop_behind(u64 end, u64 size) {

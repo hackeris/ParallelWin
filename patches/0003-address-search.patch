@@ -1,5 +1,5 @@
 diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index 99699dd..a406caa 100644
+index 940262c..d6b484f 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
 @@ -5,6 +5,7 @@
@@ -62,8 +62,8 @@ index 99699dd..a406caa 100644
 +        return true;
      };
      if (!top_down) {
-         u64 cand = lowest;
-@@ -133,8 +131,9 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
+         // What is there for less than this has no room for this either.
+@@ -146,8 +144,9 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
              u64 next = cand;
              auto it = regions_.upper_bound(cand + size - 1);
              if (it != regions_.begin() && std::prev(it)->second.end > cand) next = std::prev(it)->second.end;
@@ -76,11 +76,11 @@ index 99699dd..a406caa 100644
          }
          return 0;
 diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index a51bea8..1a918cc 100644
+index aabc2af..c3241a7 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -107,13 +107,13 @@ private:
-     void apply(u64 start, u64 end, u32 state, u32 prot);
+@@ -124,7 +124,7 @@ private:
+     bool undo_reset_range(u64 start, u64 end);
      void reload_host_ranges();
      void avoid(u64 base, u64 size);
 -    bool host_overlaps(u64 base, u64 size) const;
@@ -88,10 +88,3 @@ index a51bea8..1a918cc 100644
  
      std::recursive_mutex mu_;
      u64 limit_ = 1ull << 39;
-     std::map<u64, Region> regions_;  // key: start
-     std::map<u64, Alloc> allocs_;    // key: allocation base
--    std::vector<std::pair<u64, u64>> host_;  // host mappings, refreshed on conflicts
-+    std::vector<std::pair<u64, u64>> host_;  // non-overlapping host mappings, ordered by address
- };
- 
- int host_prot(u32 win_prot);

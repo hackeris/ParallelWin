@@ -1,5 +1,5 @@
 diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
-index 5049b03..2cd4fb6 100644
+index bbc119e..a64782f 100644
 --- a/kernel/src/fs.cpp
 +++ b/kernel/src/fs.cpp
 @@ -8,6 +8,7 @@
@@ -34,7 +34,7 @@ index 5049b03..2cd4fb6 100644
  }
  
  // Brings the listings of watched directories up to date. The host's kernel queues what happened as it happens.
-@@ -156,31 +161,25 @@ static void hear_changes() {
+@@ -156,24 +161,25 @@ static void hear_changes() {
              } else if (l.twins) {
                  unwatch(l);
              } else {
@@ -46,15 +46,8 @@ index 5049b03..2cd4fb6 100644
  }
  
 -// Finds the entry of dir whose name matches comp case-insensitively.
--static bool find_entry(const std::string& dir, const std::string& comp, std::string& out) {
--    struct stat sb;
--    std::string exact = dir + "/" + comp;
--    if (lstat(exact.c_str(), &sb) == 0) {
--        out = comp;
--        return true;
--    }
+-static bool find_entry(const std::string& dir, const struct stat& sb, const std::string& comp, std::string& out) {
 -    const char* path = dir.empty() ? "/" : dir.c_str();
--    if (stat(path, &sb) != 0) return false;
 -    std::u16string want = fold(widen(comp));
 -    std::lock_guard lk(g_listings_mu);
 +// g_listings_mu is held. Both lookup and enumeration use this validation.
@@ -74,7 +67,7 @@ index 5049b03..2cd4fb6 100644
      if (l.watch < 0 && (!l.settled || l.changed.tv_sec != sb.st_mtim.tv_sec || l.changed.tv_nsec != sb.st_mtim.tv_nsec)) {
          // The watch comes first: what happens while the directory is read is then heard after it.
          if (l.names.size() >= kLarge && on_disk(path)) {
-@@ -190,7 +189,11 @@ static bool find_entry(const std::string& dir, const std::string& comp, std::str
+@@ -183,7 +189,11 @@ static bool find_entry(const std::string& dir, const struct stat& sb, const std:
              if (l.watch >= 0) {
                  // One directory has one watch, also when two paths lead there.
                  std::string& whose = g_watched[l.watch];
@@ -87,7 +80,7 @@ index 5049b03..2cd4fb6 100644
                  whose = dir;
              }
          }
-@@ -202,15 +205,63 @@ static bool find_entry(const std::string& dir, const std::string& comp, std::str
+@@ -195,15 +205,56 @@ static bool find_entry(const std::string& dir, const struct stat& sb, const std:
          l.settled = (now.tv_sec - sb.st_mtim.tv_sec) * 1000000000ll + now.tv_nsec - sb.st_mtim.tv_nsec > 50000000;
          if (!l.read(path)) {
              unwatch(l);
@@ -101,15 +94,8 @@ index 5049b03..2cd4fb6 100644
 +}
 +
 +// Finds the entry of dir whose name matches comp case-insensitively.
-+static bool find_entry(const std::string& dir, const std::string& comp, std::string& out) {
-+    struct stat sb;
-+    std::string exact = dir + "/" + comp;
-+    if (lstat(exact.c_str(), &sb) == 0) {
-+        out = comp;
-+        return true;
-+    }
++static bool find_entry(const std::string& dir, const struct stat& sb, const std::string& comp, std::string& out) {
 +    const char* path = dir.empty() ? "/" : dir.c_str();
-+    if (stat(path, &sb) != 0) return false;
 +    std::u16string want = fold(widen(comp));
 +    std::lock_guard lk(g_listings_mu);
 +    const Listing* listing = directory_listing(dir, path, sb);
@@ -155,7 +141,7 @@ index 5049b03..2cd4fb6 100644
      static const char16_t* devs[] = {u"NUL", u"CON", u"CONIN$", u"CONOUT$", u"CONERR$", u"Nsi", u"MountPointManager", u"PntSound", u"PntAndroid"};
      for (auto* d : devs) {
 diff --git a/kernel/src/fs.hpp b/kernel/src/fs.hpp
-index bb708a3..a5e106f 100644
+index 5671550..c716322 100644
 --- a/kernel/src/fs.hpp
 +++ b/kernel/src/fs.hpp
 @@ -4,6 +4,7 @@
@@ -164,9 +150,9 @@ index bb708a3..a5e106f 100644
  #pragma once
 +#include <memory>
  #include <string>
+ #include <sys/stat.h>
  #include <vector>
- 
-@@ -14,6 +15,15 @@ namespace pn {
+@@ -15,6 +16,15 @@ namespace pn {
  void fs_init(const std::string& root);
  const std::string& fs_root();
  
@@ -183,10 +169,10 @@ index bb708a3..a5e106f 100644
      char16_t letter;
      u32 number;  // of \Device\HarddiskVolume, and the end of the volume's name
 diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index 057d2f5..25a6dd1 100644
+index 6f8efb6..eb58f1a 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -1232,38 +1232,47 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1273,38 +1273,47 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
      bool first = !f->listed;
      if (!f->listed || restart) {
          StartupSpan snapshot("directory-snapshot", trace, detail);
@@ -258,7 +244,7 @@ index 057d2f5..25a6dd1 100644
          f->listed = true;
          f->next_entry = 0;
          PN_TRACE("    list %s for '%s'", f->host_path.c_str(), narrow(mask).c_str());
-@@ -1281,6 +1290,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1322,6 +1331,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
          if (at - buf + size > len) {
              if (!count) {
                  put_iosb(iosb, st::BUFFER_OVERFLOW, 0);
@@ -266,7 +252,7 @@ index 057d2f5..25a6dd1 100644
                  return st::BUFFER_OVERFLOW;
              }
              break;
-@@ -1301,13 +1311,13 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1345,13 +1355,13 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
          ++f->next_entry;
          if (single) break;
      }

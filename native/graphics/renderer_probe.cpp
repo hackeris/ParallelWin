@@ -1,4 +1,10 @@
 int pocketnt_gpu_main(int argc, char** argv);
+int pocketnt_gpu_info(int fd);
+
+extern "C" __attribute__((visibility("default"))) int HondowsRendererInfo(int fd)
+{
+    return pocketnt_gpu_info(fd);
+}
 
 extern "C" __attribute__((visibility("default"))) int HondowsRendererRun()
 {

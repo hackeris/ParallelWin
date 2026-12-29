@@ -1,8 +1,8 @@
 diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index 5f0d666..107175b 100644
+index 81b4c2f..d623b3a 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -2658,22 +2658,113 @@ void present(const PresentCmd& c) {
+@@ -2724,22 +2724,113 @@ void present(const PresentCmd& c) {
      g_now->read_size.push_back(bytes);
  }
  
@@ -123,6 +123,6 @@ index 5f0d666..107175b 100644
 -        vkCmdClearColorImage(g_cmd, v->image->image, VK_IMAGE_LAYOUT_GENERAL, &x, 1, &r);
 -        return;
 -    }
-     Buffer* b = g_buffers.get(v->is.resource);
+     Buffer* b = use_buffer(v->is.resource, true);
      if (!b) return;
      bool raw = (v->is.flags & 1) || !f.color;

@@ -2,8 +2,7 @@ diff --git a/kernel/src/nt/accounts.cpp b/kernel/src/nt/accounts.cpp
 index 3d91f00..e8d2e72 100644
 --- a/kernel/src/nt/accounts.cpp
 +++ b/kernel/src/nt/accounts.cpp
-@@ -30,9 +30,11 @@ std::shared_ptr<RegNode> open(const char16_t* path) {
- }
+@@ -31,7 +31,9 @@ std::shared_ptr<RegNode> open(const char16_t* path) {
  
  void each_node(RegNode& n, const std::function<void(RegNode&)>& f) {
      reg_load(n);
@@ -14,13 +13,11 @@ index 3d91f00..e8d2e72 100644
      for (auto& k : kids) each_node(*k, f);
      f(n);
  }
- 
 diff --git a/kernel/src/nt/ksec.cpp b/kernel/src/nt/ksec.cpp
 index 605ea66..2c5fdf6 100644
 --- a/kernel/src/nt/ksec.cpp
 +++ b/kernel/src/nt/ksec.cpp
-@@ -196,11 +196,13 @@ static NTSTATUS provider_registration(u64 in, u32 in_len, u64 out, u32 out_len,
-         if (!file) continue;
+@@ -197,9 +197,11 @@ static NTSTATUS provider_registration(u64 in, u32 in_len, u64 out, u32 out_len,
          std::u16string image(reinterpret_cast<const char16_t*>(file->data.data()), file->data.size() / 2);
          reg_load(*key);
          std::vector<RegNode*> interfaces;
@@ -33,13 +30,11 @@ index 605ea66..2c5fdf6 100644
          if (interfaces.empty()) continue;
          any = true;
          u64 reg = r.reserve(0x18), list = r.reserve(interfaces.size() * 8), text = r.text(image.c_str());
-         r.put<u64>(head + 0x10 + kernel * 8, reg);
 diff --git a/kernel/src/nt/registry.cpp b/kernel/src/nt/registry.cpp
-index b5720d8..00e3595 100644
+index 7b41e3a..3d263f5 100644
 --- a/kernel/src/nt/registry.cpp
 +++ b/kernel/src/nt/registry.cpp
-@@ -84,12 +84,12 @@ struct Stats {
- 
+@@ -85,10 +85,10 @@ struct Stats {
  Stats stats_of(RegNode& n) {
      reg_load(n);
      Stats s;
@@ -53,9 +48,7 @@ index b5720d8..00e3595 100644
      }
      for (auto& v : n.values) {
          ++s.values;
-         s.max_value_name = std::max<u32>(s.max_value_name, static_cast<u32>(v.name.size() * 2));
-@@ -308,9 +308,9 @@ NTSYS(NtEnumerateKey) {
-     RegistryLock lk;
+@@ -309,7 +309,7 @@ NTSYS(NtEnumerateKey) {
      reg_load(*k->node);
      u32 index = c.arg32(1);
      if (index >= k->node->kids.size()) return st::NO_MORE_ENTRIES;
@@ -64,13 +57,11 @@ index b5720d8..00e3595 100644
      reg_load(kid);
      std::vector<u8> blob;
      u32 fixed;
-     s = key_info(kid, c.arg32(2), blob, fixed);
 diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
-index a541da7..5df2e13 100644
+index e0c61eb..7caba90 100644
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -101,17 +101,22 @@ T rd(const u8* p, u32 off) {
-     return v;
+@@ -106,15 +106,20 @@ T rd(const u8* p, u32 off) {
  }
  
  // Names are Latin-1 when the "compressed name" flag is set, UTF-16 otherwise.
@@ -97,9 +88,7 @@ index a541da7..5df2e13 100644
      return s;
  }
  
- // Key node ("nk") fields.
-@@ -210,14 +215,19 @@ int compare_names(std::u16string_view a, std::u16string_view b) {
- }
+@@ -215,12 +220,17 @@ int compare_names(std::u16string_view a, std::u16string_view b) {
  
  bool same_name(std::u16string_view a, std::u16string_view b) { return a.size() == b.size() && !compare_names(a, b); }
  
@@ -120,9 +109,7 @@ index a541da7..5df2e13 100644
  }
  
  std::shared_ptr<RegNode> make_node(std::u16string_view name, bool is_volatile) {
-     auto n = std::make_shared<RegNode>();
-@@ -576,11 +586,11 @@ void drop_value(RegNode& n, const std::u16string& name) {
- }
+@@ -689,9 +699,9 @@ void drop_value(RegNode& n, const std::u16string& name) {
  
  void drop_key(RegNode& n, const std::u16string& name) {
      reg_load(n);
@@ -134,9 +121,7 @@ index a541da7..5df2e13 100644
      n.kids.erase(first, last);
  }
  
- std::u16string sz_of(RegNode& n, const std::u16string& name) {
-@@ -815,9 +825,9 @@ static void fix_service(RegNode& n) {
-         auto* p = reinterpret_cast<const u8*>(kept.data());
+@@ -981,7 +991,7 @@ static void fix_service(RegNode& n) {
          v.data.assign(p, p + kept.size() * 2);
      }
      // Without its triggers a service no longer starts because of a device, a network, a policy...
@@ -145,9 +130,7 @@ index a541da7..5df2e13 100644
      u32 value;
      std::memcpy(&value, start->data.data(), 4);
      // services.exe starts the first ones by itself, whatever the registry says about when. They look
-     // after packaged apps, devices and network adapters. The search index needs the first one.
-@@ -852,28 +862,29 @@ void reg_load(RegNode& n) {
-     if (clen) {
+@@ -1024,26 +1034,27 @@ static void load_hive(RegNode& n) {
          u32 cl;
          if (const u8* cp = h.cell(rd<u32>(p, nk::ClassName), &cl)) n.cls = cell_name(cp, std::min<u32>(clen, cl), false);
      }
@@ -183,9 +166,7 @@ index a541da7..5df2e13 100644
          if (!std::is_sorted(n.kids.begin(), n.kids.end(), less)) std::sort(n.kids.begin(), n.kids.end(), less);
      }
      // Values.
-     u32 vcount = rd<u32>(p, nk::ValueCount);
-@@ -926,19 +937,32 @@ RegNode* reg_child(RegNode& n, std::u16string_view name) {
-             if (!cur) return nullptr;
+@@ -1098,17 +1109,30 @@ RegNode* reg_child(RegNode& n, std::u16string_view name) {
          }
          return cur;
      }
@@ -223,9 +204,7 @@ index a541da7..5df2e13 100644
      return nullptr;
  }
  
- // Whether parts[at..], a path below SOFTWARE\WOW6432Node, is one that 32-bit programs share with the others: the list is
-@@ -1069,15 +1093,15 @@ NTSTATUS reg_delete(RegNode& n) {
-     RegistryLock lk;
+@@ -1241,13 +1265,13 @@ NTSTATUS reg_delete(RegNode& n) {
      reg_load(n);
      if (n.deleted) return reg::KEY_DELETED;
      if (!n.parent) return st::ACCESS_DENIED;
@@ -242,9 +221,7 @@ index a541da7..5df2e13 100644
              sib.erase(it);  // open handles keep the node itself alive
              break;
          }
-     }
-@@ -1091,9 +1115,9 @@ NTSTATUS reg_rename(RegNode& n, const std::u16string& name) {
-     if (reg_child(*n.parent, name)) return 0xC0000035;  // OBJECT_NAME_COLLISION
+@@ -1275,7 +1299,7 @@ NTSTATUS reg_rename(RegNode& n, const std::u16string& name) {
      journal(kRenameKey, n, name, 0, nullptr, 0);
      auto self = shared_of(&n);
      auto& sib = n.parent->kids;
@@ -253,13 +230,11 @@ index a541da7..5df2e13 100644
      n.name = name;
      insert_kid(*n.parent, self);
      return st::SUCCESS;
- }
 diff --git a/kernel/src/registry.hpp b/kernel/src/registry.hpp
-index ee4438d..fdbfb8e 100644
+index 6e674d9..4f9e8a8 100644
 --- a/kernel/src/registry.hpp
 +++ b/kernel/src/registry.hpp
-@@ -16,31 +16,48 @@
- 
+@@ -17,6 +17,7 @@
  namespace pn {
  
  class Hive;
@@ -267,7 +242,7 @@ index ee4438d..fdbfb8e 100644
  
  struct RegValue {
      std::u16string name;
-     u32 type = 0;
+@@ -24,6 +25,15 @@ struct RegValue {
      std::vector<u8> data;
  };
  
@@ -283,7 +258,7 @@ index ee4438d..fdbfb8e 100644
  struct RegNode {
      std::u16string name;
      RegNode* parent = nullptr;
-     // Backing hive cell, if any; children and values are read from it on first use.
+@@ -31,7 +41,10 @@ struct RegNode {
      Hive* hive = nullptr;
      u32 nk = 0;
      bool loaded = false;
@@ -295,8 +270,7 @@ index ee4438d..fdbfb8e 100644
      std::vector<RegValue> values;
      std::u16string cls;
      u64 last_write = 0;
-     bool is_volatile = false;
-     bool deleted = false;
+@@ -41,6 +54,10 @@ struct RegNode {
      std::u16string link;  // symbolic link target (a full registry path), if this key is a link
  };
  
@@ -307,9 +281,7 @@ index ee4438d..fdbfb8e 100644
  namespace reg {
  constexpr u32 REG_NONE = 0, REG_SZ = 1, REG_EXPAND_SZ = 2, REG_BINARY = 3, REG_DWORD = 4, REG_LINK = 6,
                REG_MULTI_SZ = 7, REG_QWORD = 11;
- constexpr u32 OPTION_VOLATILE = 1, OPTION_CREATE_LINK = 2, OPTION_OPEN_LINK = 8;
-@@ -70,8 +87,10 @@ void reg_load(RegNode& n);
- std::u16string reg_path(const RegNode& n);  // \REGISTRY\...
+@@ -72,6 +89,8 @@ std::u16string reg_path(const RegNode& n);  // \REGISTRY\...
  // Whether lsass.exe has made its policy and accounts, which it does the first time it runs. Locked.
  bool security_database_exists();
  RegNode* reg_child(RegNode& n, std::u16string_view name);
@@ -318,13 +290,11 @@ index ee4438d..fdbfb8e 100644
  
  // Resolves a full path. Links are followed except for the final component when open_link.
  NTSTATUS reg_open(const std::u16string& path, bool open_link, std::shared_ptr<RegNode>& out);
- // Creates the final component if missing. created tells which happened.
 diff --git a/kernel/src/timezone.cpp b/kernel/src/timezone.cpp
 index 899e0f1..9f3df77 100644
 --- a/kernel/src/timezone.cpp
 +++ b/kernel/src/timezone.cpp
-@@ -269,10 +269,10 @@ void timezone_init() {
-         if (RegNode* n = reg_child(*all, widen(name))) found = load(*n, z, year) && fits(z, january, july);
+@@ -270,8 +270,8 @@ void timezone_init() {
      // A place that is not in the table, or whose rules have changed: any zone with the same time.
      if (!found) {
          reg_load(*all);
@@ -335,4 +305,3 @@ index 899e0f1..9f3df77 100644
      }
      if (!found) {
          z = {};
-         z.bias = -minutes_east(now);

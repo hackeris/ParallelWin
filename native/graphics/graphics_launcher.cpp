@@ -101,6 +101,8 @@ void serve_graphics_launcher(int socket, bool compatible)
             launch_renderer({fds, RunOpenGL});
         else if (command == 1 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
             launch_renderer({fds, compatible ? RunCompatibleRenderer : RunRenderer});
+        else if (command == 3 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+            launch_renderer({fds, RunRendererInfo});
         else for (int fd : fds) close(fd);
     }
     close(socket);

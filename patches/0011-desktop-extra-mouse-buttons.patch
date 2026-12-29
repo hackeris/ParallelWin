@@ -1,5 +1,5 @@
 diff --git a/kernel/src/win32k/defwnd.cpp b/kernel/src/win32k/defwnd.cpp
-index 0d02c81..3fa72ba 100644
+index de47c7d..7ba7714 100644
 --- a/kernel/src/win32k/defwnd.cpp
 +++ b/kernel/src/win32k/defwnd.cpp
 @@ -20,8 +20,8 @@ namespace {
@@ -13,7 +13,7 @@ index 0d02c81..3fa72ba 100644
  };
  
  i32 lo16(u64 v) { return static_cast<i16>(v & 0xFFFF); }
-@@ -247,6 +247,17 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
+@@ -248,6 +248,17 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
      case 0xa5:  // WM_NCRBUTTONUP
          send_message(c, w, 0x7b, w->hwnd, lp);
          return 0;
@@ -32,7 +32,7 @@ index 0d02c81..3fa72ba 100644
          return forward(c, w, msg, wp, lp);
      case 0x1f:  // WM_CANCELMODE
 diff --git a/kernel/src/win32k/input.cpp b/kernel/src/win32k/input.cpp
-index c6ae64e..8f1db8b 100644
+index b9f73a1..6013797 100644
 --- a/kernel/src/win32k/input.cpp
 +++ b/kernel/src/win32k/input.cpp
 @@ -1,4 +1,5 @@
@@ -41,7 +41,7 @@ index c6ae64e..8f1db8b 100644
  #include <algorithm>
  #include <cstdio>
  #include <cstring>
-@@ -64,7 +65,7 @@ void keep_in_clip(i32& x, i32& y) {
+@@ -65,7 +66,7 @@ void keep_in_clip(i32& x, i32& y) {
  
  u64 mouse_keys() {
      u32 b = input_state().buttons, m = key_modifiers();
@@ -49,9 +49,9 @@ index c6ae64e..8f1db8b 100644
 +    return (b & 3) | ((b & 4) ? 0x10 : 0) | ((b & 0x18) << 2) | ((m & 1) ? 4 : 0) | ((m & 2) ? 8 : 0);
  }
  
- // ---- keyboard layout: US ------------------------------------------------------------------
-@@ -306,7 +307,7 @@ NTSYS(NtUserVkKeyScanEx) {
- //   k <vk> <1|0>        a key down or up (Windows virtual-key code)
+ // ---- keys ----------------------------------------------------------------------------------
+@@ -263,7 +264,7 @@ NTSYS(NtUserVkKeyScanEx) {
+ //                       which may have another layout than Windows
  //   c <codepoint>       a character, as a keyboard with an input method sends it
  //   t <utf-8 text>      characters
 -//   m <x> <y> <buttons> [<dx> <dy>]  the pointer, in screen pixels; buttons: 1 left, 2 right, 4 middle; how far a
@@ -59,7 +59,7 @@ index c6ae64e..8f1db8b 100644
  //                       mouse went, which is more than the pointer does at the edge of the screen
  //   w <delta>           the mouse wheel, in WHEEL_DELTA units of 120; positive is away
  //   h <delta>           the same sideways; positive is to the right
-@@ -427,46 +428,44 @@ void pointer(i32 x, i32 y, u32 buttons, const i32* relative = nullptr) {
+@@ -385,46 +386,44 @@ void pointer(i32 x, i32 y, u32 buttons, const i32* relative = nullptr) {
          in.touch_y = in.y;
          in.touch = 2;
      }
@@ -123,7 +123,7 @@ index c6ae64e..8f1db8b 100644
      }
      if (!moved && !any && !moved_only) send(0x200);
  }
-@@ -655,6 +654,9 @@ NTSYS(NtUserSendInput) {
+@@ -613,6 +612,9 @@ NTSYS(NtUserSendInput) {
                  if (flags & (2u << (2 * b))) buttons |= 1u << b;
                  if (flags & (4u << (2 * b))) buttons &= ~(1u << b);
              }
@@ -134,10 +134,10 @@ index c6ae64e..8f1db8b 100644
              if ((flags & 1) || buttons != input_state().buttons) pointer(x, y, buttons, (flags & 0x8001) == 0x8001 ? nullptr : by);
              if (flags & 0x800) wheel(data);
 diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
-index dc0fdbf..d1c6d69 100644
+index 06e1485..539117b 100644
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
-@@ -612,7 +612,8 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
+@@ -613,7 +613,8 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
          }
          return false;
      }
@@ -147,17 +147,17 @@ index dc0fdbf..d1c6d69 100644
      u64 point = u64(u32(m.x) & 0xFFFF) | (u64(u32(m.y) & 0xFFFF) << 16);
      if (!captured && !enabled(w)) {
          // The owner of a modal dialog: a click brings the dialog up.
-@@ -662,7 +663,7 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
+@@ -663,7 +664,7 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
              for (Window *k = w, *p; k->child() && (p = k->parent()) && p != desktop(); k = p) {
                  if (k->exstyle() & WS_EX_NOPARENTNOTIFY) continue;
                  Rect pc = p->client();
 -                send_message(c, p, 0x210 /*WM_PARENTNOTIFY*/, m.message,
 +                send_message(c, p, 0x210 /*WM_PARENTNOTIFY*/, m.message | extra,
-                              u64(u32(m.x - pc.left) & 0xFFFF) | (u64(u32(m.y - pc.top) & 0xFFFF) << 16));
+                              u64(u32(client_x(p, m.x)) & 0xFFFF) | (u64(u32(m.y - pc.top) & 0xFFFF) << 16));
                  if (w->dead) return false;
              }
-@@ -690,16 +691,17 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
-         m.lParam = u64(u32(m.x - cl.left) & 0xFFFF) | (u64(u32(m.y - cl.top) & 0xFFFF) << 16);
+@@ -691,16 +692,17 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
+         m.lParam = u64(u32(client_x(w, m.x)) & 0xFFFF) | (u64(u32(m.y - cl.top) & 0xFFFF) << 16);
      } else {
          m.message = msg - 0x200 + 0xA0;
 -        m.wParam = hit;
@@ -177,7 +177,7 @@ index dc0fdbf..d1c6d69 100644
          in.click_time = m.time;
          in.click_x = m.x;
          in.click_y = m.y;
-@@ -741,8 +743,9 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
+@@ -742,8 +744,9 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
              } else {
                  struct { i32 x, y; u64 hwnd; u32 hit, pad; u64 extra; u32 data, pad2; } mh{};
                  mh.x = m.x, mh.y = m.y, mh.hwnd = m.hwnd;
@@ -189,7 +189,7 @@ index dc0fdbf..d1c6d69 100644
                  refused = call_hooks(c, WH_MOUSE, code, m.message, reinterpret_cast<u64>(&mh));
              }
              i = std::min(i, q.input.size());
-@@ -759,6 +762,14 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
+@@ -760,6 +763,14 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
                  u8 vk = static_cast<u8>(m.wParam);
                  if ((vk == 0x11 || vk == 0x12) && (m.lParam & (1 << 24))) vk = vk == 0x11 ? 0xA3 : 0xA5;
                  set_key(q.keys, vk, !(m.message & 1));
@@ -205,10 +205,10 @@ index dc0fdbf..d1c6d69 100644
              // A tap is let go before anyone looks: with the press the button is down all the same, or DirectUI drops the click.
              if (mouse) {
 diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
-index 1bf9ecb..1cdca42 100644
+index d7c900f..47cf4de 100644
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
-@@ -403,7 +403,20 @@ bool raw_move(i32 dx, i32 dy);
+@@ -434,6 +434,19 @@ bool raw_move(i32 dx, i32 dy);
  bool raw_button(u32 flags, u32 data);  // RI_MOUSE_*
  bool raw_key(u8 vk, u32 scan, bool down);
  void raw_gone(u32 tid);
@@ -228,4 +228,3 @@ index 1bf9ecb..1cdca42 100644
  // One line of input from outside (host.cpp): see the format there.
  void input_line(const std::string& line);
  
- // ---- window events (events.cpp) -----------------------------------------------------------
