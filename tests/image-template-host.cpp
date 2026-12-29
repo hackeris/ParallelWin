@@ -1,3 +1,4 @@
+#include "image.hpp"
 #include "image_template.hpp"
 #include "vm.hpp"
 
@@ -26,6 +27,8 @@ bool read_image_bytes(int fd, void* dest, size_t len, u64 offset)
 }
 int code_template_offers = 0;
 void offer_image_template(int, u32, std::span<const ImageCopyRange>) { ++code_template_offers; }
+Object::~Object() = default;
+Section::~Section() { if (fd >= 0) close(fd); }
 } // namespace pn
 
 int main()
@@ -51,21 +54,38 @@ int main()
         pwrite(source, instructions.data(), sizeof instructions, code_file_offset) != sizeof instructions) return 1;
     setenv("POCKETNT_INHERITED_IMAGES", "1", 1);
     setenv("POCKETNT_SYNC_IMAGE_TEMPLATES", "1", 1);
+    setenv("POCKETNT_INPLACE_IMAGE_TEMPLATES", "1", 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     if (!queue_image_template(dup(source), image_size, ranges)) return 2;
     while (image_templates_pending()) load_image_template_chunk();
 
-    const auto worker = [&](int file, bool expect_hit, std::span<const ImageCopyRange> plan) {
+    const auto worker = [&](int file, bool expect_hit, std::span<const ImageCopyRange> plan, bool inplace = false) {
         const pid_t pid = fork();
         if (pid < 0) return false;
         if (pid == 0) {
             AddressSpace::get().init();
             u64 address = 0;
-            if (!nt_success(AddressSpace::get().map_view(address, image_size, MEM_IMAGE, PAGE_READWRITE,
-                                                         -1, 0, false, {}))) _exit(3);
-            bool moved = false;
-            if (!nt_success(use_image_template(file, address, image_size, plan, moved)) || moved != expect_hit)
-                _exit(4);
+            if (inplace) {
+                auto section = std::make_shared<Section>();
+                section->fd = dup(file);
+                section->img.image_base = 0x180000000;
+                u64 preferred = section->img.image_base;
+                if (adopt_image_template(section, image_size, plan, address)) _exit(29);
+                auto& space = AddressSpace::get();
+                if (!nt_success(space.map_view(preferred, kPage, MEM_PRIVATE, PAGE_READWRITE,
+                                               -1, 0, false, {}))) _exit(30);
+                if (!adopt_image_template(section, image_size, plan, address) || address == preferred ||
+                    address % kAllocationGranularity || space.section_at(address) != section) _exit(31);
+                MemInfo mapped{};
+                if (!space.query(address, mapped) || mapped.Type != MEM_IMAGE ||
+                    mapped.RegionSize != image_size || mapped.Protect != PAGE_READWRITE) _exit(32);
+            } else {
+                if (!nt_success(AddressSpace::get().map_view(address, image_size, MEM_IMAGE, PAGE_READWRITE,
+                                                             -1, 0, false, {}))) _exit(3);
+                bool moved = false;
+                if (!nt_success(use_image_template(file, address, image_size, plan, moved)) || moved != expect_hit)
+                    _exit(4);
+            }
             auto* memory = reinterpret_cast<volatile unsigned char*>(address);
             if (memory[image_offset] != (expect_hit ? original : 0) || memory[image_offset + 1] != 0) _exit(5);
             memory[image_offset] = modified;
@@ -90,7 +110,8 @@ int main()
     };
 
     if (!worker(source, true, ranges) || !worker(source, true, ranges) ||
-        !worker(source, false, different_plan) || !worker(source, false, different_protection))
+        !worker(source, false, different_plan) || !worker(source, false, different_protection) ||
+        !worker(source, true, ranges, true) || !worker(source, true, ranges, true))
         return 8;
     const int replacement = memfd_create("image-template-replacement", MFD_CLOEXEC);
     if (replacement < 0 || pwrite(replacement, &modified, 1, file_offset) != 1 ||
@@ -154,6 +175,7 @@ int main()
     close(layout);
 
     std::puts("Template reuse, private writes, layout mismatch, and source changes passed");
+    std::puts("In-place templates preserved a free preferred base, private writes and guest memory metadata");
     if (image_template_code_synchronized()) std::puts("Synchronized executable template code passed");
     std::puts("Truncated file-backed images remained protected against guest read faults");
     std::puts("Cached layouts reused executable ranges while preserving private data and source invalidation");

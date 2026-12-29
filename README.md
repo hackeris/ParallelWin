@@ -233,6 +233,12 @@ Release 1000243 的诊断会关联跨线程同步消息的发送、接收和回�
 
 1000243 的另一次鸿蒙硬件采样使用 `hiperf record -e hw-cpu-cycles,hw-instructions -f 997 -s fp --clockid realtime`，以启动日志截取三个关键线程各自的阶段。按周期采样权重估算，COM 辅助进程、Explorer 加载线程和窗口线程的内核态占比分别约为 76%、73% 和 51%。将内核样本的用户态调用点对照签名包对应的原生库，主要开销集中在未命中模板的映像布局和 `pread`、继承映像的 `mremap`，以及改变页面权限的 `mprotect`。这些比例来自平板上的单次硬件采样。
 
+Release 1000245 默认允许 ARM64 系统 DLL 直接使用继承模板的地址。仅在调用方未指定地址、映像支持重定位、首选地址已被客体使用，且模板地址满足客体范围与 64 KiB 对齐要求时接管映射。将 `trace.inplace-image-templates` 写为 `0`，重开 Windows 后可测量原迁移路径。
+
+1000244 使用同一签名包和 Windows 安装交替测试，各四轮关闭详细诊断的样本中，原迁移路径的首窗中位数为 1.76 秒，原位映射为 1.66 秒，两组区间有重叠。详细样本中，COM 辅助进程和 Explorer 共 47 次直接接管模板，查找及迁移或接管的累计时间从约 46 ms 降至约 4 ms。在另一次对应的硬件采样中，三个阶段的模板迁移调用点均未出现采样。COM 辅助进程的 `shell32.dll` 在两轮详细采样中各有三个映像视图，首个命中模板，后两次展开合计用时约 34–42 ms。
+
+1000245 默认配置的一次真机复测中，关闭服务诊断的首窗为 1.52 秒，「此电脑」首次显示两条容量条为 0.794–0.803 秒，随后三次为 0.493–0.610 秒。
+
 在 Windows 的「运行」中打开下列探针，可校验零超时、线程消息、事件唤醒、同时等待消息和事件，以及自动重置事件是否被正确消费。结果写入 C 盘的 `MessageWaitProbe.txt`。
 
 ```bash
@@ -240,7 +246,7 @@ zig c++ -target aarch64-windows-gnu -O2 -Wl,--subsystem,windows \
   tests/message-wait.cpp -o MessageWaitProbe.exe -luser32
 ```
 
-使用 Linux 的 fork 和映射接口可以复测模板命中、写时复制、段范围不匹配和源文件更新。先运行 `scripts/prepare-pocketnt.sh` 生成 PocketNT 源码。
+使用 Linux 的 fork 和映射接口可以复测模板命中、原位映射、写时复制、段范围不匹配和源文件更新。先运行 `scripts/prepare-pocketnt.sh` 生成 PocketNT 源码。
 
 ```bash
 src=out/pocketnt-source/kernel/src

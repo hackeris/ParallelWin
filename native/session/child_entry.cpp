@@ -148,6 +148,8 @@ extern "C" __attribute__((visibility("default"))) void HondowsSession(NativeChil
         setenv("POCKETNT_INHERITED_IMAGES", "1", 1);
         if (trace_enabled(home, "trace.image-template-sync", true))
             setenv("POCKETNT_SYNC_IMAGE_TEMPLATES", "1", 1);
+        if (trace_enabled(home, "trace.inplace-image-templates", true))
+            setenv("POCKETNT_INPLACE_IMAGE_TEMPLATES", "1", 1);
     }
     if (trace_enabled(home, "trace.startup")) {
         setenv("POCKETNT_EXPLORER_STARTUP", "1", 1);
