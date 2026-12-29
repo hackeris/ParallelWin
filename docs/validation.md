@@ -44,10 +44,19 @@ zig c++ -target x86_64-windows-gnu -O2 tests/x64-unaligned.cpp -o out/probes/X64
 zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o out/probes/X86.exe -luser32
 for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -O2 tests/user32-init.cpp -o "out/probes/User32Init-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -O2 tests/edit-font.cpp -luser32 -lgdi32 -o "out/probes/EditFont-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -O2 tests/guard-page.cpp -o "out/probes/GuardPage-$arch.exe"
 done
 ```
 
 依次运行三个 [User32Init](../tests/user32-init.cpp) 探针。普通进程应能动态加载 USER32 和 OLE32，初始化 COM，在新线程创建并销毁隐藏窗口，收到窗口回调后输出 `USER32_INIT_OK`。受保护进程的启动还需要用系统服务单独验证，分别检查 DLL 初始化、服务状态和实际客户端调用。
+
+按架构分别运行 [EditFont](../tests/edit-font.cpp) 和 [GuardPage](../tests/guard-page.cpp)，每次运行后先检查退出码，再读取 C 盘根目录下的结果文件。同名文件会在下一轮覆盖。
+
+| 结果文件 | 通过条件 |
+| --- | --- |
+| `EditFontProbe.txt` | 输出 `EDIT_FONT_OK`，字符宽度缓冲区两端的标记未变，设置字体后只读编辑框能显示指定文本。 |
+| `GuardPageProbe.txt` | 输出 `GUARD_PAGE_OK`，连续两次读到 42，首次读取触发一次 `0x80000001`，异常标志为零。 |
 
 在 Windows 命令行运行 [X64Unaligned.exe](../tests/x64-unaligned.cpp)，检查 8 字节读写在对齐、跨 16 字节边界、跨页和重新对齐时的结果。每组运行两轮，所有行应显示 `result=ok`，退出码为 0。同一设备上比较第二轮的单次读写耗时（纳秒），第一轮可能包含翻译和异常处理开销。
 
