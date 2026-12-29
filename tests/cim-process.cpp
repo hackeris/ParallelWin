@@ -4,11 +4,11 @@
 #include <windows.h>
 #include <mi.h>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 
-int main()
+static int query_self()
 {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
     wchar_t path[MAX_PATH]{};
     const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (!length || length >= MAX_PATH) return 1;
@@ -65,5 +65,55 @@ int main()
     const bool ok = found && rows == 1 && op_close == MI_RESULT_OK &&
                     session_close == MI_RESULT_OK && app_close == MI_RESULT_OK;
     std::puts(ok ? "CIM_OK" : "CIM_FAIL");
+    FreeLibrary(dll);
     return ok ? 0 : 4;
+}
+
+namespace {
+struct Service {
+    SC_HANDLE handle;
+    ~Service() { if (handle) CloseServiceHandle(handle); }
+
+    DWORD running_pid() const {
+        SERVICE_STATUS_PROCESS status{};
+        DWORD bytes = 0;
+        if (!QueryServiceStatusEx(handle, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&status), sizeof(status), &bytes))
+            return 0;
+        return status.dwCurrentState == SERVICE_RUNNING ? status.dwProcessId : 0;
+    }
+};
+
+// A new query can silently start another service host. Monitor the original
+// process through the WMI maintenance and user manager startup timeouts.
+int watch_services()
+{
+    Service scm{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (!scm.handle) return 5;
+    Service wmi{OpenServiceW(scm.handle, L"Winmgmt", SERVICE_QUERY_STATUS)};
+    Service profile{OpenServiceW(scm.handle, L"ProfSvc", SERVICE_QUERY_STATUS)};
+    Service user{OpenServiceW(scm.handle, L"UserManager", SERVICE_QUERY_STATUS | SERVICE_START)};
+    if (!wmi.handle || !profile.handle || !user.handle) return 6;
+    if (!StartServiceW(user.handle, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) return 7;
+    const auto start = GetTickCount64();
+    while (!user.running_pid() && GetTickCount64() - start < 30000) Sleep(100);
+    const auto u = user.running_pid(), w = wmi.running_pid(), p = profile.running_pid();
+    std::printf("UserManager=%lu Winmgmt=%lu ProfSvc=%lu\n", u, w, p);
+    if (!u || !w || !p || u == w || u == p) return 8;
+    for (unsigned sec = 1; sec <= 315; ++sec) {
+        Sleep(1000);
+        const auto wm = wmi.running_pid(), prof = profile.running_pid();
+        if (sec % 60 == 0 || sec == 315 || wm != w || prof != p)
+            std::printf("t=%us UserManager=%lu Winmgmt=%lu ProfSvc=%lu\n", sec, user.running_pid(), wm, prof);
+        if (wm != w || prof != p) return 9;
+    }
+    return query_self();
+}
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 2 || (argc == 2 && std::strcmp(argv[1], "--watch-services"))) return 10;
+    const int result = query_self();
+    return result || argc == 1 ? result : watch_services();
 }

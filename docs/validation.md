@@ -87,11 +87,13 @@ for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/mutant-lifetime.cpp -o "out/probes/MutantLifetime-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/cim-process.cpp -o "out/probes/CimProcess-$arch.exe"
+    tests/cim-process.cpp -ladvapi32 -o "out/probes/CimProcess-$arch.exe"
 done
 ```
 
 分别在三个架构上运行 [SessionProcesses](../tests/session-processes.cpp) 和 [CimProcess](../tests/cim-process.cpp)。前者检查父子进程通过 Toolhelp 枚举彼此的线程、读取创建时间，验证持锁线程及子进程退出时的互斥量废弃通知，并确认退出的线程和进程从快照中消失，成功时输出 `SESSION_PROCESSES_OK`。后者通过 WMI 的 `Win32_Process` 按当前进程号查询，确认返回的唯一一行具有正确的进程号和程序名，成功时输出 `CIM_OK`。
+
+在允许 [Windows 按内存拆分服务](https://learn.microsoft.com/en-us/windows/application-management/svchost-service-refactoring) 的设备上，运行 `CimProcess-aarch64.exe --watch-services`。测试按需启动用户管理服务，在 315 秒内每秒核对 WMI 和用户配置文件服务的进程号。两项服务应一直在原进程中运行，首尾两次查询都应显示 `CIM_OK`。平行窗直接启动桌面，用户管理服务可能因等待完整登录流程而退出。测试允许该服务退出，其他两项服务中断或重启都会导致测试失败。
 
 [MutantLifetime](../tests/mutant-lifetime.cpp) 测试无名互斥量。持锁线程退出后，等待方应收到一次 `WAIT_ABANDONED`，再次取得同一个锁时应返回 `WAIT_OBJECT_0`。探针分别检查单个对象等待、多选一等待和等待全部对象，成功时输出 `MUTANT_LIFETIME_OK`。
 

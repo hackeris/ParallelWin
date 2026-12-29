@@ -1,0 +1,33 @@
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -1026,6 +1026,20 @@
+         auto* p = reinterpret_cast<const u8*>(system.c_str());
+         account->data.assign(p, p + system.size() * 2 + 2);
+     }
++    // Keep the shared hosts on a per-service basis. With the direct desktop
++    // launch UserManager can time out waiting for the Windows logon sequence.
++    // Leave its split policy to Windows so an exit need not take Winmgmt,
++    // ProfSvc and Appinfo down with it. Respect explicit settings in the image.
++    if ((type & 0x30) != 0x20 || name == u"USERMANAGER") return;
++    bool hosted = false;
++    for (const auto& v : n.values) {
++        if (same_name(v.name, u"SvcHostSplitDisable")) return;
++        if (v.data.empty() || !same_name(v.name, u"ImagePath") || (v.type != reg::REG_SZ && v.type != reg::REG_EXPAND_SZ)) continue;
++        std::u16string path(v.data.size() / 2, 0);
++        std::memcpy(path.data(), v.data.data(), path.size() * 2);
++        hosted = upcase(path).find(u"SVCHOST.EXE -K ") != std::u16string::npos;
++    }
++    if (hosted) set_dword(n, u"SvcHostSplitDisable", 1);
+ }
+ 
+ static void load_hive(RegNode& n);
+@@ -1090,8 +1104,6 @@
+         fix_service(n);
+     if (n.parent && upcase(n.name) == u"CONTROL" && upcase(n.parent->name).compare(0, 10, u"CONTROLSET") == 0) {
+         set_dword(n, u"AutostartDelay", 1);  // seconds, for services with DelayedAutostart
+-        // With this much memory each service would get a process of its own. No phone has 64 GB.
+-        set_dword(n, u"SvcHostSplitThresholdInKB", 64u << 20);
+     }
+     if (n.parent && upcase(n.name) == u"SVCHOST" && upcase(n.parent->name) == u"CURRENTVERSION") fix_groups(n);
+     if (flags & nk::SymLink) {
