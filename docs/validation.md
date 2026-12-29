@@ -14,6 +14,21 @@ python3 tests/smoke.py --kernel "${ARM64_KERNEL:?}"
 
 有自备的英文 ARM64 Windows 精简根目录时，可在同一命令加上 `--windows-root "$WINDOWS_ROOT"`，用原版 `winver.exe` 验证窗口协议。可用 PocketNT 的 `scripts/make_rootfs.py --small --lang en-US` 从自己的安装介质生成。
 
+## ARM64 子进程入口
+
+在 Linux 构建机上运行 [child-stubs-host](../tests/child-stubs-host.cpp)。测试使用移植后的地址空间实现，在子进程恢复前检查分段写入的 NT 服务入口，不执行客体指令。
+
+```bash
+scripts/prepare-pocketnt.sh
+kernel=out/pocketnt-source/kernel/src
+mkdir -p out/probes
+c++ -std=c++20 -O2 -D__OHOS__ -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread -I"$kernel" \
+  tests/child-stubs-host.cpp "$kernel/vm.cpp" "$kernel/oldlinux.cpp" -o out/probes/child-stubs-host
+out/probes/child-stubs-host
+```
+
+预期输出 `CHILD_STUBS_OK`。跨页分段、乱序和重叠写入应与单次完整写入一致。缺字节、内容被覆盖、页面不可执行或已释放时应跳过该入口，并保留保护页标志。
+
 ## 真机回归
 
 用[签名 Release HAP](build.md#调试签名-release-hap)执行下列用例。记录设备型号、系统版本、应用构建、Windows 镜像和应用架构，以便复现问题。
