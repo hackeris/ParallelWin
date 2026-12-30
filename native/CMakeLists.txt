@@ -38,7 +38,7 @@ add_library(hondows_child SHARED
     graphics/opengl_renderer.cpp
     $<TARGET_OBJECTS:nt_kernel>
     $<TARGET_OBJECTS:nt_setup>)
-target_include_directories(hondows_child PRIVATE "${POCKETNT_SOURCE}/kernel/src" "${POCKETNT_SOURCE}/driver/common")
+target_include_directories(hondows_child PRIVATE ../graphics "${POCKETNT_SOURCE}/kernel/src" "${POCKETNT_SOURCE}/driver/common")
 target_link_options(hondows_child PRIVATE -Wl,--exclude-libs,ALL)
 target_link_libraries(hondows_child PRIVATE ipc_capi)
 add_library(hondows SHARED

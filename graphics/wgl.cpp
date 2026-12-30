@@ -1,11 +1,14 @@
 #define WIN32_LEAN_AND_MEAN
-#define WINGDIAPI
+// Build the WGL and GL entry points, without dllimport declarations.
+#define _GDI32_
 #include <windows.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <GL/wglext.h>
 
 #include "opengl_bridge.hpp"
+#include "gl11_commands.hpp"
+#include "gl11_values.hpp"
 
 #include <array>
 #include <bit>
@@ -41,7 +44,7 @@ struct KmtEscape {
     UINT size, context;
 };
 
-bool send(pntgl::Escape& packet)
+bool send_raw(pntgl::Escape& packet)
 {
     using EscapeFn = LONG(WINAPI*)(const KmtEscape*);
     static const auto escape = reinterpret_cast<EscapeFn>(GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "D3DKMTEscape"));
@@ -63,6 +66,8 @@ struct Context {
     GLuint vertex_array = 0;
     std::array<ClientPointer, static_cast<size_t>(ClientArray::Count)> client_arrays{};
     std::vector<char> draw_data;
+    bool immediate = false;
+    std::vector<GL11Command> commands;
 };
 std::mutex context_lock;
 std::unordered_map<uint32_t, Context> contexts;
@@ -106,6 +111,26 @@ pntgl::Escape make_call(Op op, uint32_t context, std::initializer_list<uint32_t>
     return packet;
 }
 
+bool flush_commands()
+{
+    if (!current.state || current.state->commands.empty()) return true;
+    auto& pending = current.state->commands;
+    auto packet = make_call(Op::GL11Commands, current.id);
+    packet.input = reinterpret_cast<uintptr_t>(pending.data());
+    packet.request.input_size = static_cast<uint32_t>(pending.size() * sizeof(GL11Command));
+    const bool ok = send_raw(packet);
+    pending.clear();
+    if (!ok) bridge_error = GL_INVALID_OPERATION;
+    return ok;
+}
+
+// Queries, pointer transfers and WGL calls must observe all previous commands.
+// The queue belongs to the GL context, including across thread hand-offs.
+bool send(pntgl::Escape& packet)
+{
+    return flush_commands() && send_raw(packet);
+}
+
 uint32_t gl_call(Op op, std::initializer_list<uint32_t> args = {}, const void* input = nullptr,
                  uint32_t input_size = 0, void* output = nullptr, uint32_t output_capacity = 0,
                  uint32_t* result = nullptr)
@@ -124,15 +149,49 @@ uint32_t gl_call(Op op, std::initializer_list<uint32_t> args = {}, const void* i
     return output ? packet.reply.output_size : packet.reply.value;
 }
 
-void fixed_function_vector(Op op, GLenum target, GLenum name, const GLfloat* values, unsigned count)
+template<typename... Args>
+void submit(Scalar function, Args... args)
+{
+    if (!current.state) return;
+    const auto command = GL11Command::pack(function, args...);
+    if (!current.state->immediate) {
+        gl_call(Op::GL11Commands, {}, &command, sizeof(command));
+        return;
+    }
+    auto& pending = current.state->commands;
+    pending.push_back(command);
+    if (pending.size() == kMaxGL11Commands) flush_commands();
+}
+
+template<typename T, size_t... I>
+void submit_vector(Scalar function, const T* values, std::index_sequence<I...>)
 {
     if (!values) {
         bridge_error = GL_INVALID_VALUE;
         return;
     }
-    uint32_t words[4]{};
-    for (unsigned index = 0; index < count; ++index) words[index] = std::bit_cast<uint32_t>(values[index]);
-    gl_call(op, {target, name, words[0], words[1], words[2], words[3]});
+    submit(function, values[I]...);
+}
+
+template<typename T>
+void set_vector(Vector fn, GLenum target, GLenum name, const T* values, uint32_t count)
+{
+    if (!values) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    gl_call(Op::GL11Vector, {static_cast<uint32_t>(fn), target, name}, values, sizeof(T) * count);
+}
+
+template<typename T>
+void get_vector(Vector fn, GLenum target, GLenum name, GLint level, T* values, uint32_t count)
+{
+    if (!values) {
+        bridge_error = GL_INVALID_VALUE;
+        return;
+    }
+    gl_call(Op::GL11Vector, {static_cast<uint32_t>(fn), target, name, static_cast<uint32_t>(level)},
+            nullptr, 0, values, sizeof(T) * count);
 }
 
 HGLRC create_context(HDC dc, HGLRC share, uint32_t major, uint32_t minor, bool core, uint32_t flags = 0)
@@ -690,16 +749,35 @@ void APIENTRY get_query_object(GLuint id, GLenum name, T* value)
     gl_call(Op::GetQueryObject, {id, name, static_cast<uint32_t>(kind)}, value, sizeof(*value), value, sizeof(*value));
 }
 
-void APIENTRY get_integer64(GLenum name, GLint64* values)
+template<typename T>
+void get_state(Op op, GLenum name, T* values)
 {
-    if (name == GL_NUM_EXTENSIONS && current.state) {
-        *values = static_cast<GLint64>(extension_count());
+    if (!current.state) return;
+    if (!values || current.state->immediate) {
+        bridge_error = values ? GL_INVALID_OPERATION : GL_INVALID_VALUE;
         return;
     }
-    GLint64 result[4]{};
-    const auto bytes = gl_call(Op::GetInteger64v, {name}, nullptr, 0, result, sizeof(result));
+    if (name == GL_NUM_EXTENSIONS) {
+        const auto count = extension_count();
+        if constexpr (std::is_same_v<T, GLboolean>) *values = count != 0;
+        else *values = static_cast<T>(count);
+        return;
+    }
+    if (const GLenum count_query = size_query(name)) {
+        GLint count = 0;
+        glGetIntegerv(count_query, &count);
+        if (count > 0 && static_cast<uint32_t>(count) <= kTransferBytes / sizeof(T))
+            gl_call(op, {name}, nullptr, 0, values, sizeof(T) * count);
+        return;
+    }
+    // Up to a 4x4 matrix. Do not probe the caller for more than the
+    // requested value, e.g. a scalar in the last word of a memory page.
+    T result[16]{};
+    const auto bytes = gl_call(op, {name}, nullptr, 0, result, sizeof(result));
     if (bytes && bytes <= sizeof(result)) std::memcpy(values, result, bytes);
 }
+
+void APIENTRY get_integer64(GLenum name, GLint64* values) { get_state(Op::GetInteger64v, name, values); }
 
 template<SamplerValue kind, class T>
 void APIENTRY set_sampler_parameter(GLuint sampler, GLenum name, const T* values)
@@ -1030,6 +1108,7 @@ EXPORT BOOL WINAPI wglShareLists(HGLRC source, HGLRC destination)
 
 EXPORT BOOL WINAPI wglMakeCurrent(HDC dc, HGLRC handle)
 {
+    if (!flush_commands()) return FALSE;
     std::lock_guard lock(context_lock);
     const auto id = id_of(handle);
     Context* state = nullptr;
@@ -1344,38 +1423,56 @@ EXPORT GLenum APIENTRY glGetError()
     return saved ? saved : gl_call(Op::GetError);
 }
 
-EXPORT void APIENTRY glBegin(GLenum mode) { gl_call(Op::Begin, {mode}); }
-EXPORT void APIENTRY glEnd() { gl_call(Op::End); }
-
-EXPORT void APIENTRY glVertex3f(GLfloat x, GLfloat y, GLfloat z)
+EXPORT void APIENTRY glBegin(GLenum mode)
 {
-    gl_call(Op::Vertex3f, {std::bit_cast<uint32_t>(x), std::bit_cast<uint32_t>(y), std::bit_cast<uint32_t>(z)});
+    if (current.state && !current.state->core && mode <= GL_POLYGON) current.state->immediate = true;
+    submit(Scalar::Begin, mode);
 }
 
-EXPORT void APIENTRY glVertex2f(GLfloat x, GLfloat y) { glVertex3f(x, y, 0); }
-EXPORT void APIENTRY glVertex3fv(const GLfloat* xyz) { glVertex3f(xyz[0], xyz[1], xyz[2]); }
-
-EXPORT void APIENTRY glNormal3f(GLfloat x, GLfloat y, GLfloat z)
+EXPORT void APIENTRY glEnd()
 {
-    gl_call(Op::Normal3f, {std::bit_cast<uint32_t>(x), std::bit_cast<uint32_t>(y), std::bit_cast<uint32_t>(z)});
+    submit(Scalar::End);
+    if (current.state) current.state->immediate = false;
+    flush_commands();
 }
 
-EXPORT void APIENTRY glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+EXPORT GLboolean APIENTRY glIsList(GLuint list)
 {
-    gl_call(Op::Color4f, {std::bit_cast<uint32_t>(r), std::bit_cast<uint32_t>(g),
-                        std::bit_cast<uint32_t>(b), std::bit_cast<uint32_t>(a)});
+    const auto command = GL11Command::pack(Scalar::IsList, list);
+    return gl_call(Op::GL11Commands, {}, &command, sizeof(command));
 }
 
-EXPORT void APIENTRY glColor3fv(const GLfloat* rgb) { glColor4f(rgb[0], rgb[1], rgb[2], 1); }
-EXPORT void APIENTRY glColor4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a)
+EXPORT GLboolean APIENTRY glIsTexture(GLuint texture)
 {
-    glColor4f(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
+    const auto command = GL11Command::pack(Scalar::IsTexture, texture);
+    return gl_call(Op::GL11Commands, {}, &command, sizeof(command));
 }
 
-EXPORT void APIENTRY glTexCoord2f(GLfloat s, GLfloat t)
-{
-    gl_call(Op::TexCoord2f, {std::bit_cast<uint32_t>(s), std::bit_cast<uint32_t>(t)});
-}
+#define GL11_CUSTOM(name)
+#define GL11_SCALAR(name, params, ...) \
+    EXPORT void APIENTRY gl##name params { submit(Scalar::name __VA_OPT__(,) __VA_ARGS__); }
+#define GL11_ARGS_1(t) (t x), x
+#define GL11_ARGS_2(t) (t x, t y), x, y
+#define GL11_ARGS_3(t) (t x, t y, t z), x, y, z
+#define GL11_ARGS_4(t) (t x, t y, t z, t w), x, y, z, w
+#define GL11_EXPAND(...) GL11_SCALAR(__VA_ARGS__)
+#define GL11_VECTOR(count, name, type) \
+    GL11_EXPAND(name, GL11_ARGS_##count(type)) \
+    EXPORT void APIENTRY gl##name##v(const type* values) \
+    { submit_vector(Scalar::name, values, std::make_index_sequence<count>{}); }
+#define GL11_RECT(name, type) \
+    GL11_EXPAND(name, GL11_ARGS_4(type)) \
+    EXPORT void APIENTRY gl##name##v(const type* a, const type* b) \
+    { \
+        if (!a || !b) { bridge_error = GL_INVALID_VALUE; return; } \
+        submit(Scalar::name, a[0], a[1], b[0], b[1]); \
+    }
+#include "gl11_commands.inc"
+#undef GL11_EXPAND
+#undef GL11_ARGS_1
+#undef GL11_ARGS_2
+#undef GL11_ARGS_3
+#undef GL11_ARGS_4
 
 EXPORT void APIENTRY glTexEnvf(GLenum target, GLenum name, GLfloat value)
 {
@@ -1387,12 +1484,25 @@ EXPORT void APIENTRY glTexEnvi(GLenum target, GLenum name, GLint value)
     gl_call(Op::TexEnvi, {target, name, static_cast<uint32_t>(value)});
 }
 
-EXPORT void APIENTRY glGetTexEnviv(GLenum target, GLenum name, GLint* values)
-{
-    GLint result[4]{};
-    const auto bytes = gl_call(Op::GetTexEnviv, {target, name}, nullptr, 0, result, sizeof(result));
-    if (bytes && bytes <= sizeof(result)) std::memcpy(values, result, bytes);
-}
+#define GL11_IN0(fn, type, n) \
+    EXPORT void APIENTRY gl##fn(const type* values) \
+    { set_vector(Vector::fn, 0, 0, values, n); }
+#define GL11_IN1(fn, type, n) \
+    EXPORT void APIENTRY gl##fn(GLenum pname, const type* values) \
+    { set_vector(Vector::fn, 0, pname, values, n); }
+#define GL11_IN2(fn, type, n) \
+    EXPORT void APIENTRY gl##fn(GLenum target, GLenum pname, const type* values) \
+    { set_vector(Vector::fn, target, pname, values, n); }
+#define GL11_OUT1(fn, type, n) \
+    EXPORT void APIENTRY gl##fn(GLenum pname, type* values) \
+    { get_vector(Vector::fn, 0, pname, 0, values, n); }
+#define GL11_OUT2(fn, type, n) \
+    EXPORT void APIENTRY gl##fn(GLenum target, GLenum pname, type* values) \
+    { get_vector(Vector::fn, target, pname, 0, values, n); }
+#define GL11_OUT3(fn, type, n) \
+    EXPORT void APIENTRY gl##fn(GLenum target, GLint level, GLenum pname, type* values) \
+    { get_vector(Vector::fn, target, pname, level, values, n); }
+#include "gl11_vectors.inc"
 
 EXPORT void APIENTRY glPushAttrib(GLbitfield groups) { gl_call(Op::PushAttrib, {groups}); }
 EXPORT void APIENTRY glPopAttrib() { gl_call(Op::PopAttrib); }
@@ -1400,18 +1510,6 @@ EXPORT void APIENTRY glPopAttrib() { gl_call(Op::PopAttrib); }
 EXPORT void APIENTRY glLineWidth(GLfloat width) { gl_call(Op::LineWidth, {std::bit_cast<uint32_t>(width)}); }
 EXPORT void APIENTRY glPointSize(GLfloat size) { gl_call(Op::PointSize, {std::bit_cast<uint32_t>(size)}); }
 
-EXPORT void APIENTRY glRasterPos2i(GLint x, GLint y)
-{
-    gl_call(Op::RasterPos2i, {static_cast<uint32_t>(x), static_cast<uint32_t>(y)});
-}
-
-EXPORT void APIENTRY glRectf(GLfloat left, GLfloat bottom, GLfloat right, GLfloat top)
-{
-    gl_call(Op::Rectf, {std::bit_cast<uint32_t>(left), std::bit_cast<uint32_t>(bottom),
-                        std::bit_cast<uint32_t>(right), std::bit_cast<uint32_t>(top)});
-}
-
-EXPORT void APIENTRY glColor3f(GLfloat r, GLfloat g, GLfloat b) { glColor4f(r, g, b, 1); }
 EXPORT void APIENTRY glShadeModel(GLenum mode) { gl_call(Op::ShadeModel, {mode}); }
 EXPORT void APIENTRY glMatrixMode(GLenum mode) { gl_call(Op::MatrixMode, {mode}); }
 EXPORT void APIENTRY glLoadIdentity() { gl_call(Op::LoadIdentity); }
@@ -1441,37 +1539,6 @@ EXPORT void APIENTRY glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLd
 {
     const GLdouble planes[] = {left, right, bottom, top, near_plane, far_plane};
     gl_call(Op::Projection, {0}, planes, sizeof(planes));
-}
-
-EXPORT void APIENTRY glLightfv(GLenum light, GLenum name, const GLfloat* values)
-{
-    switch (name) {
-    case GL_AMBIENT:
-    case GL_DIFFUSE:
-    case GL_SPECULAR:
-    case GL_POSITION: fixed_function_vector(Op::Lightfv, light, name, values, 4); break;
-    case GL_SPOT_DIRECTION: fixed_function_vector(Op::Lightfv, light, name, values, 3); break;
-    case GL_SPOT_EXPONENT:
-    case GL_SPOT_CUTOFF:
-    case GL_CONSTANT_ATTENUATION:
-    case GL_LINEAR_ATTENUATION:
-    case GL_QUADRATIC_ATTENUATION: fixed_function_vector(Op::Lightfv, light, name, values, 1); break;
-    default: bridge_error = GL_INVALID_ENUM;
-    }
-}
-
-EXPORT void APIENTRY glMaterialfv(GLenum face, GLenum name, const GLfloat* values)
-{
-    switch (name) {
-    case GL_AMBIENT:
-    case GL_DIFFUSE:
-    case GL_SPECULAR:
-    case GL_EMISSION:
-    case GL_AMBIENT_AND_DIFFUSE: fixed_function_vector(Op::Materialfv, face, name, values, 4); break;
-    case GL_COLOR_INDEXES: fixed_function_vector(Op::Materialfv, face, name, values, 3); break;
-    case GL_SHININESS: fixed_function_vector(Op::Materialfv, face, name, values, 1); break;
-    default: bridge_error = GL_INVALID_ENUM;
-    }
 }
 
 EXPORT GLuint APIENTRY glGenLists(GLsizei count) { return gl_call(Op::GenLists, {static_cast<uint32_t>(count)}); }
@@ -1523,23 +1590,10 @@ EXPORT void APIENTRY glDrawBuffer(GLenum buffer) { gl_call(Op::DrawBuffer, {buff
 EXPORT void APIENTRY glReadBuffer(GLenum buffer) { gl_call(Op::ReadBuffer, {buffer}); }
 EXPORT void APIENTRY glFinish() { gl_call(Op::Finish); }
 
-EXPORT void APIENTRY glGetIntegerv(GLenum name, GLint* values)
-{
-    if (name == GL_NUM_EXTENSIONS && current.state) {
-        *values = static_cast<GLint>(extension_count());
-        return;
-    }
-    GLint result[4]{};
-    const auto bytes = gl_call(Op::GetIntegerv, {name}, nullptr, 0, result, sizeof(result));
-    if (bytes && bytes <= sizeof(result)) std::memcpy(values, result, bytes);
-}
-
-EXPORT void APIENTRY glGetFloatv(GLenum name, GLfloat* values)
-{
-    GLfloat result[16]{};
-    const auto bytes = gl_call(Op::GetFloatv, {name}, nullptr, 0, result, sizeof(result));
-    if (bytes && bytes <= sizeof(result)) std::memcpy(values, result, bytes);
-}
+EXPORT void APIENTRY glGetIntegerv(GLenum name, GLint* values) { get_state(Op::GetIntegerv, name, values); }
+EXPORT void APIENTRY glGetFloatv(GLenum name, GLfloat* values) { get_state(Op::GetFloatv, name, values); }
+EXPORT void APIENTRY glGetDoublev(GLenum name, GLdouble* values) { get_state(Op::GetDoublev, name, values); }
+EXPORT void APIENTRY glGetBooleanv(GLenum name, GLboolean* values) { get_state(Op::GetBooleanv, name, values); }
 
 EXPORT void APIENTRY glGetPointerv(GLenum name, void** value)
 {
@@ -1611,15 +1665,6 @@ EXPORT void APIENTRY glBindTexture(GLenum target, GLuint name) { gl_call(Op::Bin
 EXPORT void APIENTRY glTexParameteri(GLenum target, GLenum name, GLint value)
 {
     gl_call(Op::TexParameteri, {target, name, static_cast<uint32_t>(value)});
-}
-
-EXPORT void APIENTRY glTexParameteriv(GLenum target, GLenum name, const GLint* values)
-{
-    if (!values) {
-        bridge_error = GL_INVALID_VALUE;
-        return;
-    }
-    gl_call(Op::TexParameteriv, {target, name}, values, texture_parameter_bytes(name));
 }
 
 EXPORT void APIENTRY glPixelStorei(GLenum name, GLint value)

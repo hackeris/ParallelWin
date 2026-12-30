@@ -1,10 +1,12 @@
 #include "opengl_renderer.hpp"
 
 #include "opengl_bridge.hpp"
+#include "gl11_commands.hpp"
 #include "opengl_egl.hpp"
 
 #define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
+#include "gl11_values.hpp"
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -64,7 +66,6 @@ struct OpenGL {
     GL_ENTRY(BindTexture);
     GL_ENTRY(DeleteTextures);
     GL_ENTRY(TexParameteri);
-    GL_ENTRY(TexParameteriv);
     GL_ENTRY(GenSamplers);
     GL_ENTRY(DeleteSamplers);
     GL_ENTRY(IsSampler);
@@ -167,11 +168,6 @@ struct OpenGL {
     GL_ENTRY(Uniform4fv);
     GL_ENTRY(UniformMatrix4fv);
     GL_ENTRY(Finish);
-    GL_ENTRY(Begin);
-    GL_ENTRY(End);
-    GL_ENTRY(Vertex3f);
-    GL_ENTRY(Normal3f);
-    GL_ENTRY(Color4f);
     GL_ENTRY(ShadeModel);
     GL_ENTRY(MatrixMode);
     GL_ENTRY(LoadIdentity);
@@ -181,8 +177,6 @@ struct OpenGL {
     GL_ENTRY(Rotatef);
     GL_ENTRY(Frustum);
     GL_ENTRY(Ortho);
-    GL_ENTRY(Lightfv);
-    GL_ENTRY(Materialfv);
     GL_ENTRY(GenLists);
     GL_ENTRY(NewList);
     GL_ENTRY(EndList);
@@ -190,12 +184,8 @@ struct OpenGL {
     GL_ENTRY(DeleteLists);
     GL_ENTRY(LineWidth);
     GL_ENTRY(PointSize);
-    GL_ENTRY(RasterPos2i);
-    GL_ENTRY(Rectf);
-    GL_ENTRY(TexCoord2f);
     GL_ENTRY(TexEnvf);
     GL_ENTRY(TexEnvi);
-    GL_ENTRY(GetTexEnviv);
     GL_ENTRY(PushAttrib);
     GL_ENTRY(PopAttrib);
     GL_ENTRY(DrawPixels);
@@ -207,6 +197,12 @@ struct OpenGL {
     GL_ENTRY(TexCoordPointer);
     GL_ENTRY(PushClientAttrib);
     GL_ENTRY(PopClientAttrib);
+#define GL11_ENTRY(name) GL_ENTRY(name);
+#include "gl11_commands.inc"
+    GL_ENTRY(GetBooleanv);
+    GL_ENTRY(GetDoublev);
+#define GL11_ENTRY(name) GL_ENTRY(name);
+#include "gl11_vectors.inc"
 #undef GL_ENTRY
 
     bool has_fixed_function() const
@@ -374,9 +370,12 @@ public:
         }
         case Op::GetError:
             return {1, context.pending_error ? std::exchange(context.pending_error, GL_NO_ERROR) : gl_.GetError(), 0};
-        case Op::GetIntegerv: return get_integers(request, gl_.GetIntegerv);
-        case Op::GetInteger64v: return get_integers(request, gl_.GetInteger64v);
-        case Op::GetFloatv: return get_floats(request, a[0]);
+        case Op::GetIntegerv: return get_state(context, request, gl_.GetIntegerv);
+        case Op::GetInteger64v: return get_state(context, request, gl_.GetInteger64v);
+        case Op::GetFloatv: return get_state(context, request, gl_.GetFloatv);
+        case Op::GetBooleanv: return get_state(context, request, gl_.GetBooleanv);
+        case Op::GetDoublev: return get_state(context, request, gl_.GetDoublev);
+        case Op::GL11Vector: return vector_parameter(context, request);
         case Op::Viewport: gl_.Viewport(a[0], a[1], a[2], a[3]); break;
         case Op::ClearColor:
             gl_.ClearColor(std::bit_cast<float>(a[0]), std::bit_cast<float>(a[1]),
@@ -643,6 +642,7 @@ public:
                                 static_cast<const GLfloat*>(transfer_));
             break;
         case Op::Finish: gl_.Finish(); break;
+        case Op::GL11Commands: return run_commands(request);
         case Op::Begin: gl_.Begin(a[0]); break;
         case Op::End: gl_.End(); break;
         case Op::Vertex3f:
@@ -739,6 +739,28 @@ public:
     }
 
 private:
+    Reply run_commands(const Request& request)
+    {
+        if (!request.input_size || request.input_size % sizeof(GL11Command) ||
+            request.input_size > kMaxGL11Commands * sizeof(GL11Command)) return {};
+        const auto* data = static_cast<const unsigned char*>(transfer_);
+        uint32_t result = 0;
+        for (uint32_t i = 0; i < request.input_size; i += sizeof(GL11Command)) {
+            GL11Command command;
+            std::memcpy(&command, data + i, sizeof(command));
+            switch (command.function) {
+#define GL11_ENTRY(name) \
+            case Scalar::name: \
+                if (!gl_.name) return {}; \
+                result = command.invoke(gl_.name); \
+                break;
+#include "gl11_commands.inc"
+            default: return {};
+            }
+        }
+        return {1, result, 0};
+    }
+
     static constexpr GLenum client_arrays_[] = {GL_VERTEX_ARRAY, GL_COLOR_ARRAY, GL_NORMAL_ARRAY, GL_TEXTURE_COORD_ARRAY};
 
     bool default_legacy_array(const Context& context) const
@@ -903,38 +925,93 @@ private:
         return {1, 0, 0};
     }
 
-    Reply get_floats(const Request& request, GLenum name)
+    template<typename Fn>
+    Reply checked_query(Context& context, const Request& request, uint32_t bytes, Fn query)
     {
-        uint32_t count = 1;
-        switch (name) {
-        case GL_MODELVIEW_MATRIX:
-        case GL_PROJECTION_MATRIX:
-        case GL_TEXTURE_MATRIX: count = 16; break;
-        case GL_CURRENT_COLOR:
-        case GL_CURRENT_TEXTURE_COORDS:
-        case GL_CURRENT_RASTER_POSITION:
-        case GL_COLOR_CLEAR_VALUE:
-        case GL_BLEND_COLOR:
-        case GL_COLOR_WRITEMASK: count = 4; break;
-        case GL_CURRENT_NORMAL: count = 3; break;
-        case GL_ALIASED_LINE_WIDTH_RANGE:
-        case GL_ALIASED_POINT_SIZE_RANGE:
-        case GL_SMOOTH_LINE_WIDTH_RANGE:
-        case GL_SMOOTH_POINT_SIZE_RANGE: count = 2; break;
-        case GL_LINE_WIDTH:
-        case GL_POINT_SIZE:
-        case GL_SAMPLER_BINDING:
-        case GL_TIMESTAMP:
-        case GL_BLEND_ADVANCED_COHERENT_KHR:
-        case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS:
-        case GL_DEPTH_CLEAR_VALUE: break;
+        if (bytes > request.output_capacity) return {};
+        // Some drivers write the destination even for an invalid query.
+        // Only copy a successful result, and preserve earlier GL errors.
+        const GLenum previous = gl_.GetError();
+        std::memset(transfer_, 0, bytes);
+        query();
+        const GLenum error = gl_.GetError();
+        if (!context.pending_error) context.pending_error = previous ? previous : error;
+        return {1, 0, error ? 0 : bytes};
+    }
+
+    Reply vector_parameter(Context& context, const Request& request)
+    {
+        const auto& a = request.args;
+        const GLenum target = a[1], pname = a[2];
+        const GLint level = std::bit_cast<GLint>(a[3]);
+        switch (static_cast<Vector>(a[0])) {
+#define GL11_INPUT(fn, type, count, ...) \
+        case Vector::fn: \
+            if (!gl_.fn || request.input_size != sizeof(type) * (count)) return {}; \
+            gl_.fn(__VA_ARGS__ __VA_OPT__(,) static_cast<const type*>(transfer_)); \
+            return {1, 0, 0};
+#define GL11_OUTPUT(fn, type, count, ...) \
+        case Vector::fn: \
+            if (!gl_.fn) return {}; \
+            return checked_query(context, request, sizeof(type) * (count), \
+                                 [&] { gl_.fn(__VA_ARGS__, static_cast<type*>(transfer_)); });
+#define GL11_IN0(fn, type, n) GL11_INPUT(fn, type, n)
+#define GL11_IN1(fn, type, n) GL11_INPUT(fn, type, n, pname)
+#define GL11_IN2(fn, type, n) GL11_INPUT(fn, type, n, target, pname)
+#define GL11_OUT1(fn, type, n) GL11_OUTPUT(fn, type, n, pname)
+#define GL11_OUT2(fn, type, n) GL11_OUTPUT(fn, type, n, target, pname)
+#define GL11_OUT3(fn, type, n) GL11_OUTPUT(fn, type, n, target, level, pname)
+#include "gl11_vectors.inc"
+#undef GL11_INPUT
+#undef GL11_OUTPUT
         default: return {};
         }
-        const uint32_t bytes = count * sizeof(GLfloat);
-        if (bytes > request.output_capacity) return {};
-        std::memset(transfer_, 0, bytes);
-        gl_.GetFloatv(name, static_cast<GLfloat*>(transfer_));
-        return {1, 0, bytes};
+    }
+
+    uint32_t state_count(GLenum name)
+    {
+        if (const GLenum query = size_query(name)) {
+            GLint count = 0;
+            gl_.GetIntegerv(query, &count);
+            return count > 0 ? static_cast<uint32_t>(count) : 0;
+        }
+        switch (name) {
+        case GL_MODELVIEW_MATRIX: case GL_PROJECTION_MATRIX: case GL_TEXTURE_MATRIX:
+        case GL_TRANSPOSE_MODELVIEW_MATRIX: case GL_TRANSPOSE_PROJECTION_MATRIX:
+        case GL_TRANSPOSE_TEXTURE_MATRIX: case GL_COLOR_MATRIX: case GL_TRANSPOSE_COLOR_MATRIX:
+        case GL_CURRENT_MATRIX_ARB: case GL_TRANSPOSE_CURRENT_MATRIX_ARB: return 16;
+        case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK:
+        case GL_CURRENT_COLOR: case GL_CURRENT_SECONDARY_COLOR:
+        case GL_CURRENT_RASTER_COLOR: case GL_CURRENT_RASTER_SECONDARY_COLOR:
+        case GL_CURRENT_TEXTURE_COORDS: case GL_CURRENT_RASTER_TEXTURE_COORDS:
+        case GL_CURRENT_RASTER_POSITION: case GL_COLOR_CLEAR_VALUE: case GL_ACCUM_CLEAR_VALUE:
+        case GL_BLEND_COLOR: case GL_FOG_COLOR: case GL_LIGHT_MODEL_AMBIENT:
+        case GL_MAP2_GRID_DOMAIN: case GL_PATCH_DEFAULT_OUTER_LEVEL: return 4;
+        case GL_CURRENT_NORMAL: case GL_POINT_DISTANCE_ATTENUATION: return 3;
+        case GL_MAP1_GRID_DOMAIN: case GL_MAP2_GRID_SEGMENTS: case GL_DEPTH_RANGE:
+        case GL_LINE_WIDTH_RANGE: case GL_POINT_SIZE_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE:
+        case GL_ALIASED_POINT_SIZE_RANGE: case GL_MAX_VIEWPORT_DIMS: case GL_POLYGON_MODE:
+        case GL_PATCH_DEFAULT_INNER_LEVEL: case GL_VIEWPORT_BOUNDS_RANGE: return 2;
+        default: return 1;
+        }
+    }
+
+    template<typename T>
+    Reply get_state(Context& context, const Request& request, void (*query)(GLenum, T*))
+    {
+        const GLenum name = request.args[0];
+        const auto count = state_count(name);
+        if (!query || count > kTransferBytes / sizeof(T)) return {};
+        // The driver always writes into the full shared transfer area. The
+        // caller receives exactly the elements belonging to this query.
+        return checked_query(context, request, count * sizeof(T), [&] {
+            auto* values = static_cast<T*>(transfer_);
+            if (name != GL_NUM_EXTENSIONS) query(name, values);
+            if constexpr (!std::is_same_v<T, GLboolean>) {
+                if ((name == GL_MAX_TEXTURE_SIZE || name == GL_MAX_RENDERBUFFER_SIZE) && *values > T(kMaxSide))
+                    *values = T(kMaxSide);
+            }
+        });
     }
 
     Reply draw_pixels(const Request& request)
@@ -1021,13 +1098,9 @@ private:
     Reply get_vertex_attrib(Context& context, const Request& request, void (*query)(GLuint, GLenum, T*))
     {
         const uint32_t bytes = (request.args[1] == GL_CURRENT_VERTEX_ATTRIB ? 4 : 1) * sizeof(T);
-        if (request.output_capacity < bytes) return {};
-        // Mesa can overwrite the destination on an invalid query.
-        const GLenum previous = gl_.GetError();
-        query(request.args[0], request.args[1], static_cast<T*>(transfer_));
-        const GLenum error = gl_.GetError();
-        if (!context.pending_error) context.pending_error = previous ? previous : error;
-        return {1, 0, error ? 0 : bytes};
+        return checked_query(context, request, bytes, [&] {
+            query(request.args[0], request.args[1], static_cast<T*>(transfer_));
+        });
     }
 
     template<typename T>
@@ -1040,88 +1113,6 @@ private:
         setters[components - 1](static_cast<GLint>(request.args[0]), request.input_size / vector_bytes,
                                 static_cast<const T*>(transfer_));
         return {1, 0, 0};
-    }
-
-    template<typename T>
-    Reply get_integers(const Request& request, void (*query)(GLenum, T*))
-    {
-        // GL query destinations have different lengths. Only forward queries
-        // whose result size is known to the bridge.
-        auto* values = static_cast<T*>(transfer_);
-        const GLenum name = request.args[0];
-        uint32_t count = 1;
-        switch (name) {
-        case GL_VIEWPORT:
-        case GL_SCISSOR_BOX:
-        case GL_COLOR_WRITEMASK: count = 4; break;
-        case GL_POLYGON_MODE: count = 2; break;
-        case GL_NUM_EXTENSIONS:
-        case GL_MAJOR_VERSION:
-        case GL_MINOR_VERSION:
-        case GL_CONTEXT_FLAGS:
-        case GL_CONTEXT_PROFILE_MASK:
-        case GL_TIMESTAMP:
-        case GL_MAX_SERVER_WAIT_TIMEOUT:
-        case GL_ACTIVE_TEXTURE:
-        case GL_SHADE_MODEL:
-        case GL_CURRENT_PROGRAM:
-        case GL_TEXTURE_BINDING_2D:
-        case GL_TEXTURE_BINDING_2D_MULTISAMPLE:
-        case GL_SAMPLER_BINDING:
-        case GL_PACK_ALIGNMENT:
-        case GL_PACK_ROW_LENGTH:
-        case GL_UNPACK_ALIGNMENT:
-        case GL_UNPACK_ROW_LENGTH:
-        case GL_PIXEL_UNPACK_BUFFER_BINDING:
-        case GL_ARRAY_BUFFER_BINDING:
-        case GL_ELEMENT_ARRAY_BUFFER_BINDING:
-        case GL_VERTEX_ARRAY_BINDING:
-        case GL_BLEND_SRC_RGB:
-        case GL_BLEND_DST_RGB:
-        case GL_BLEND_SRC_ALPHA:
-        case GL_BLEND_DST_ALPHA:
-        case GL_BLEND_EQUATION_RGB:
-        case GL_BLEND_EQUATION_ALPHA:
-        case GL_BLEND_ADVANCED_COHERENT_KHR:
-        case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS:
-        case GL_DRAW_FRAMEBUFFER_BINDING:
-        case GL_READ_FRAMEBUFFER_BINDING:
-        case GL_RENDERBUFFER_BINDING:
-        case GL_READ_BUFFER:
-        case GL_DRAW_BUFFER:
-        case GL_DEPTH_FUNC:
-        case GL_DEPTH_WRITEMASK:
-        case GL_STENCIL_FUNC:
-        case GL_STENCIL_REF:
-        case GL_STENCIL_VALUE_MASK:
-        case GL_STENCIL_WRITEMASK:
-        case GL_STENCIL_FAIL:
-        case GL_STENCIL_PASS_DEPTH_FAIL:
-        case GL_STENCIL_PASS_DEPTH_PASS:
-        case GL_MAX_RENDERBUFFER_SIZE:
-        case GL_MAX_COLOR_ATTACHMENTS:
-        case GL_MAX_DRAW_BUFFERS:
-        case GL_MAX_SAMPLES:
-        case GL_MAX_COLOR_TEXTURE_SAMPLES:
-        case GL_MAX_DEPTH_TEXTURE_SAMPLES:
-        case GL_MAX_INTEGER_SAMPLES:
-        case GL_MAX_SAMPLE_MASK_WORDS:
-        case GL_SAMPLE_BUFFERS:
-        case GL_SAMPLES:
-        case GL_MAX_VERTEX_ATTRIBS:
-        case GL_MAX_TEXTURE_SIZE:
-        case GL_MAX_TEXTURE_IMAGE_UNITS:
-        case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: break;
-        default:
-            if (name < GL_DRAW_BUFFER0 || name > GL_DRAW_BUFFER15) return {};
-            break;
-        }
-        const uint32_t bytes = count * sizeof(T);
-        if (bytes > request.output_capacity) return {};
-        std::memset(values, 0, bytes);
-        if (name != GL_NUM_EXTENSIONS) query(name, values);
-        if ((name == GL_MAX_TEXTURE_SIZE || name == GL_MAX_RENDERBUFFER_SIZE) && *values > kMaxSide) *values = kMaxSide;
-        return {1, 0, bytes};
     }
 
     Reply upload_texture(const Request& request)

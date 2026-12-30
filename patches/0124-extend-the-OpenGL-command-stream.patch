@@ -1,0 +1,8 @@
+diff --git a/driver/common/opengl_bridge.hpp b/driver/common/opengl_bridge.hpp
+--- a/driver/common/opengl_bridge.hpp
++++ b/driver/common/opengl_bridge.hpp
+@@ -57,2 +57,4 @@
+     VertexAttrib4f, BindAttribLocation, UniformInts, CullFace, FrontFace, TexParameteriv,
++    GL11Commands,  // Ordered, typed scalar commands in the transfer buffer.
++    GL11Vector, GetBooleanv, GetDoublev,
+ };
