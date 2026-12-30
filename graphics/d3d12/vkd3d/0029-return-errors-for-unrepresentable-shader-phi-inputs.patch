@@ -1,0 +1,112 @@
+--- a/subprojects/dxil-spirv/cfg_structurizer.hpp
++++ b/subprojects/dxil-spirv/cfg_structurizer.hpp
+@@ -151,8 +151,8 @@
+ 		unsigned phi_index;
+ 	};
+ 	Vector<PHINode> phi_nodes;
+-	void insert_phi();
+-	void insert_phi(PHINode &node);
++	bool insert_phi();
++	bool insert_phi(PHINode &node);
+ 	void fixup_phi(PHINode &node);
+ 	void cleanup_breaking_phi_constructs();
+ 	void eliminate_node_link_preds_to_succ(CFGNode *node);
+--- a/subprojects/dxil-spirv/cfg_structurizer.cpp
++++ b/subprojects/dxil-spirv/cfg_structurizer.cpp
+@@ -497,9 +497,7 @@
+ 		log_cfg_graphviz(graphviz_final.c_str());
+ 	}
+ 
+-	insert_phi();
+-
+-	return true;
++	return insert_phi();
+ }
+ 
+ CFGNode *CFGStructurizer::get_entry_block() const
+@@ -952,7 +950,7 @@
+ 	}
+ }
+ 
+-void CFGStructurizer::insert_phi()
++bool CFGStructurizer::insert_phi()
+ {
+ 	prune_dead_preds();
+ 
+@@ -987,8 +985,13 @@
+ 	for (auto &phi_node : phi_nodes)
+ 	{
+ 		fixup_phi(phi_node);
+-		insert_phi(phi_node);
+-	}
++		if (!insert_phi(phi_node))
++		{
++			LOGE("Cannot merge PHI inputs in block %s.\n", phi_node.block->name.c_str());
++			return false;
++		}
++	}
++	return true;
+ }
+ 
+ Vector<IncomingValue>::const_iterator CFGStructurizer::find_incoming_value(
+@@ -1113,7 +1116,7 @@
+ 	return true;
+ }
+ 
+-void CFGStructurizer::insert_phi(PHINode &node)
++bool CFGStructurizer::insert_phi(PHINode &node)
+ {
+ 	// We start off with N values defined in N blocks.
+ 	// These N blocks *used* to branch to the PHI node, but due to our structurizer,
+@@ -1177,7 +1180,11 @@
+ 				placed_frontiers.insert(frontier);
+ 		}
+ 
+-		assert(frontier);
++		// If no remaining frontier can merge the required definitions,
++		// the structurized graph cannot represent this PHI. Report a
++		// conversion failure without emitting a partial shader.
++		if (!frontier)
++			return false;
+ 
+ 		if (frontier == node.block)
+ 		{
+@@ -1188,7 +1195,8 @@
+ 				// end up with a single-pred PHI, which makes no sense (even if it should work).
+ 				// Just copy the ID for the frontier node which made the final merge.
+ 				auto itr = find_incoming_value(frontier->pred.front(), incoming_values);
+-				assert(itr != incoming_values.end());
++				if (itr == incoming_values.end())
++					return false;
+ 
+ 				auto *op = module.allocate_op(spv::OpCopyObject, phi.id, phi.type_id);
+ 				op->add_id(itr->id);
+@@ -1232,7 +1240,7 @@
+ 
+ 				incoming_values = std::move(final_incoming);
+ 			}
+-			return;
++			return true;
+ 		}
+ 
+ 		// A candidate dominance frontier is a place where we might want to place a PHI node in order to merge values.
+@@ -1248,7 +1256,8 @@
+ 		frontier_phi.type_id = phi.type_id;
+ 		module.get_builder().addName(frontier_phi.id, (String("frontier_phi_") + frontier->name).c_str());
+ 
+-		assert(!frontier->pred_back_edge);
++		if (frontier->pred_back_edge)
++			return false;
+ 		for (auto *input : frontier->pred)
+ 		{
+ 			auto itr = find_incoming_value(input, incoming_values);
+@@ -1318,7 +1327,8 @@
+ 				// There should be only one block the frontier can dominate.
+ 				// The candidate block must also post-dominate the frontier on the CFG subset which terminates at node.block,
+ 				// otherwise we will get a proper merge later anyways.
+-				assert(!dominated_incoming);
++				if (dominated_incoming)
++					return false;
+ 				dominated_incoming = &incoming;
+ 			}
+ 		}
