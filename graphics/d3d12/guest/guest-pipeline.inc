@@ -250,15 +250,15 @@ static void STDMETHODCALLTYPE GraphicsCommandList_OMSetRenderTargets(
     }
     uint32_t index = 0;
     obj *h = lookup_rtv(*render_target_descriptors, &index);
-    if (!h || !h->heap.target[index]) {
+    if (!h || !h->heap.attachments[index].target) {
         O->fault = E_INVALIDARG;
         return;
     }
     cmd *c = record(O, render_target_descriptor_count == 2 ? PW12_RTV_PAIR : PW12_RTV);
     if (!c)
         return;
-    c->id = h->heap.target[index];
-    c->a[4] = h->heap.color_format[index];
+    c->id = h->heap.attachments[index].target;
+    c->a[4] = h->heap.attachments[index].color_format;
     c->other = h->id;
     c->aux = index;
     if (render_target_descriptor_count == 2) {
@@ -270,26 +270,26 @@ static void STDMETHODCALLTYPE GraphicsCommandList_OMSetRenderTargets(
                 next = NULL;
         } else
             next = lookup_rtv(render_target_descriptors[1], &index);
-        if (!next || !next->heap.target[index] || next->heap.target[index] == c->id) {
+        if (!next || !next->heap.attachments[index].target || next->heap.attachments[index].target == c->id) {
             O->fault = E_INVALIDARG;
             return;
         }
-        c->second.image = next->heap.target[index];
-        c->a[5] = next->heap.color_format[index];
+        c->second.image = next->heap.attachments[index].target;
+        c->a[5] = next->heap.attachments[index].color_format;
         c->second.heap = next->id;
         c->second.index = index;
     }
     if (depth_stencil_descriptor) {
         obj *dsv =
             lookup_descriptor(depth_stencil_descriptor->ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, &index);
-        if (!dsv || !dsv->heap.target[index]) {
+        if (!dsv || !dsv->heap.attachments[index].target) {
             O->fault = E_INVALIDARG;
             return;
         }
-        c->a[0] = dsv->heap.target[index];
+        c->a[0] = dsv->heap.attachments[index].target;
         c->a[1] = dsv->id;
         c->a[2] = index;
-        c->a[3] = dsv->heap.read_only[index];
+        c->a[3] = dsv->heap.attachments[index].read_only;
     }
 }
 static void STDMETHODCALLTYPE GraphicsCommandList_DrawInstanced(ID3D12GraphicsCommandList *This,

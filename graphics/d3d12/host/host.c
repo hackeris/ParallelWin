@@ -84,7 +84,8 @@ struct batch {
 static struct slot slots[PW12_MAX_OBJECTS];
 static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
-static unsigned sampled_blocks;
+static unsigned sampled_blocks, resource_views;
+extern uint32_t pw12_max_resource_views(ID3D12Device *);
 static uint64_t allocated;
 static int failed, started;
 static unsigned nr_dispatch, nr_submit, nr_commands;
@@ -238,11 +239,15 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
         if (!pw_supported())
             return OUT_OF_SCOPE;
         sampled_blocks = query_blocks(gpa);
+        resource_views = pw12_max_resource_views(device);
+        if (resource_views > PW12_MAX_HEAP)
+            resource_views = PW12_MAX_HEAP;
     }
     out->id = 1;
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS | PW12_FENCE_GROUPS;
     out->a[6] = sampled_blocks;
+    out->a[7] = resource_views;
     if (pw12_sampler_heaps_supported(device))
         out->a[5] |= PW12_SAMPLER_HEAPS;
     for (unsigned i = 0; i < 4; ++i)
@@ -489,7 +494,9 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
         const int sampler = r->a[2] == PW12_HEAP_SAMPLERS;
         const int shader_visible = sampler || r->a[2] == PW12_HEAP_VIEWS;
         if (r->a[2] > PW12_HEAP_SAMPLERS || r->a[0] > 1 ||
-            s->w > (shader_visible ? PW12_MAX_VIEWS : PW12_MAX_RTV))
+            s->w > (sampler          ? PW12_MAX_VIEWS
+                    : shader_visible ? resource_views
+                                     : PW12_MAX_RTV))
             return E_INVALIDARG;
         if (sampler && !pw12_sampler_heaps_supported(device))
             return OUT_OF_SCOPE;
@@ -502,7 +509,14 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
                                                                 : D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                                         .NodeMask = r->a[0],
                                         .NumDescriptors = s->w};
+        /* Account for descriptor metadata and Vulkan sets independently
+         * from the number of frames currently referencing the heap. */
+        uint64_t charge = (uint64_t)s->w * (shader_visible ? 256u : 128u);
+        if (charge > MAX_LIVE_BYTES - allocated)
+            return E_OUTOFMEMORY;
         TRY(ID3D12Device_CreateDescriptorHeap(device, &d, &IID_ID3D12DescriptorHeap, (void **)&s->as.heap));
+        s->bytes = charge;
+        allocated += charge;
         if (shader_visible) {
             if (sampler)
                 s->samplers = calloc(s->w, sizeof(*s->samplers));

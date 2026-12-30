@@ -27,7 +27,10 @@
 #define PW12_MAX_DIMENSION 4096u
 #define PW12_QUEUE_LIMIT 8u
 #define PW12_MAX_EVENT_SLOTS 64u
-#define PW12_MAX_RTV 128u
+/* A descriptor table can start at any slot of a large heap. Packet size
+ * still limits each copy batch to PW12_MAX_VIEWS entries. */
+#define PW12_MAX_HEAP 16384u
+#define PW12_MAX_RTV PW12_MAX_HEAP
 #define PW12_MAX_INPUT 16u
 /* One inline vertex block, descriptor tables and direct CBVs share the
  * Vulkan minimum push constant budget. A GPU address costs two words. */

@@ -41,8 +41,9 @@ static HRESULT descriptor_layout(struct descriptor_ranges ranges, D3D12_DESCRIPT
                 } else if (heap->heap.bindings)
                     w->binding = heap->heap.bindings[index];
                 else
-                    w->binding = (struct pw12_range){heap->heap.target[index], heap->heap.read_only[index],
-                                                     heap->heap.color_format[index]};
+                    w->binding = (struct pw12_range){heap->heap.attachments[index].target,
+                                                     heap->heap.attachments[index].read_only,
+                                                     heap->heap.attachments[index].color_format};
                 if (!w->binding.resource)
                     return E_INVALIDARG;
             } else {
@@ -124,9 +125,9 @@ static HRESULT copy_descriptors(obj *device, struct descriptor_ranges dst, struc
         if (heap->heap.bindings)
             heap->heap.bindings[w->index] = w->binding;
         else {
-            heap->heap.target[w->index] = w->binding.resource;
-            heap->heap.read_only[w->index] = (uint8_t)w->binding.offset;
-            heap->heap.color_format[w->index] = (uint8_t)w->binding.size;
+            heap->heap.attachments[w->index].target = w->binding.resource;
+            heap->heap.attachments[w->index].read_only = (uint8_t)w->binding.offset;
+            heap->heap.attachments[w->index].color_format = (uint8_t)w->binding.size;
         }
     }
     return S_OK;

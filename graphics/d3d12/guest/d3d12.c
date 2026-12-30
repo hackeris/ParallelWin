@@ -31,8 +31,12 @@ typedef struct obj obj;
         .op = (what), .id = (key)                                                                              \
     }
 #define TAG 0x62723132u
-#define CPU_BASE 0x5057000000000000ull
-#define GPU_BASE 0x5058000000000000ull
+/* Opaque handles contain a tag, all 32 generation and slot bits, and a
+ * byte offset. Offsets in a 16K heap can exceed the old 16-bit field. */
+#define CPU_BASE 0x5000000000000000ull
+#define GPU_BASE 0x5100000000000000ull
+#define DESCRIPTOR_SHIFT 24u
+#define DESCRIPTOR_BYTES (1u << DESCRIPTOR_SHIFT)
 static SRWLOCK transport_lock = SRWLOCK_INIT, device_lock = SRWLOCK_INIT;
 static obj *active_device;
 /* The low byte of an opaque object ID names its slot. Host allocations
@@ -52,7 +56,7 @@ struct obj {
     WCHAR *name;
     union {
         struct {
-            UINT nodes, strides[4], features, sampled_blocks;
+            UINT nodes, strides[4], features, sampled_blocks, resource_views;
         } dev;
         D3D12_COMMAND_QUEUE_DESC queue;
         struct {
@@ -62,8 +66,10 @@ struct obj {
         } allocator;
         struct {
             D3D12_DESCRIPTOR_HEAP_DESC desc;
-            uint32_t target[PW12_MAX_RTV];
-            uint8_t read_only[PW12_MAX_RTV], color_format[PW12_MAX_RTV];
+            struct {
+                uint32_t target;
+                uint8_t read_only, color_format;
+            } *attachments;
             struct pw12_range *bindings;
             struct pw12_sampler *samplers;
         } heap;
@@ -280,6 +286,7 @@ static ULONG release(obj *v) {
             ReleaseSRWLockExclusive(&device_lock);
         free_bytes(v->heap.bindings);
         free_bytes(v->heap.samplers);
+        free_bytes(v->heap.attachments);
     }
     if (v->kind == PW12_LIST) {
         end_recording(v);
@@ -422,6 +429,7 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
                     v->dev.nodes = ret.a[0];
                     v->dev.features = ret.a[5];
                     v->dev.sampled_blocks = ret.a[6];
+                    v->dev.resource_views = ret.a[7] && ret.a[7] <= PW12_MAX_HEAP ? ret.a[7] : PW12_MAX_VIEWS;
                     memcpy(v->dev.strides, ret.a + 1, sizeof(v->dev.strides));
                     *out = active_device = v;
                 }
@@ -540,6 +548,10 @@ static BOOL allocate_descriptors(obj *v, const D3D12_DESCRIPTOR_HEAP_DESC *desc)
         v->heap.samplers = alloc_bytes(desc->NumDescriptors * sizeof(*v->heap.samplers));
         return v->heap.samplers != NULL;
     }
+    if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+        v->heap.attachments = alloc_bytes(desc->NumDescriptors * sizeof(*v->heap.attachments));
+        return v->heap.attachments != NULL;
+    }
     v->heap.bindings = alloc_bytes(desc->NumDescriptors * sizeof(*v->heap.bindings));
     return v->heap.bindings != NULL;
 }
@@ -587,13 +599,13 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
     if (views) {
         if (desc->Flags && desc->Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
             return UNSUPPORTED;
-        if (desc->NumDescriptors > PW12_MAX_VIEWS)
+        if (desc->NumDescriptors > (sampler ? PW12_MAX_VIEWS : O->dev.resource_views))
             return E_INVALIDARG;
     } else if ((desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) ||
                desc->Flags || desc->NumDescriptors > PW12_MAX_RTV)
         return UNSUPPORTED;
     UINT stride = O->dev.strides[desc->Type];
-    if (!stride || desc->NumDescriptors > 65536u / stride)
+    if (!stride || desc->NumDescriptors > DESCRIPTOR_BYTES / stride)
         return E_INVALIDARG;
     if (views && !desc->Flags)
         return create_staging_heap(O, desc, riid, descriptor_heap);
@@ -607,7 +619,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
     HRESULT hr = CHILD(DescriptorHeap, r, riid, descriptor_heap);
     if (hr == S_OK) {
         obj *v = *descriptor_heap;
-        if (views && !allocate_descriptors(v, desc)) {
+        if (!allocate_descriptors(v, desc)) {
             release(v);
             *descriptor_heap = NULL;
             return E_OUTOFMEMORY;
@@ -618,8 +630,8 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
     return hr;
 }
 static obj *lookup_descriptor(uint64_t ptr, uint64_t base, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t *index) {
-    uint32_t id = (uint32_t)(ptr >> 16), offset = (uint32_t)(ptr & 65535);
-    if ((ptr >> 48) != (base >> 48))
+    uint32_t id = (uint32_t)(ptr >> DESCRIPTOR_SHIFT), offset = (uint32_t)(ptr & (DESCRIPTOR_BYTES - 1));
+    if ((ptr >> (32 + DESCRIPTOR_SHIFT)) != (base >> (32 + DESCRIPTOR_SHIFT)))
         return NULL;
     obj *heap = descriptor_heaps[id % DESCRIPTOR_SLOTS];
     if (!heap || heap->id != id || heap->heap.desc.Type != type ||
@@ -653,8 +665,8 @@ static void STDMETHODCALLTYPE Device_CreateRenderTargetView(ID3D12Device *This, 
         O->fault = UNSUPPORTED;
         return;
     }
-    heap->heap.target[index] = ((obj *)resource)->id;
-    heap->heap.color_format[index] = (uint8_t)format;
+    heap->heap.attachments[index].target = ((obj *)resource)->id;
+    heap->heap.attachments[index].color_format = (uint8_t)format;
 }
 static void STDMETHODCALLTYPE Device_CreateDepthStencilView(ID3D12Device *This, ID3D12Resource *resource,
                                                             const D3D12_DEPTH_STENCIL_VIEW_DESC *desc,
@@ -669,8 +681,8 @@ static void STDMETHODCALLTYPE Device_CreateDepthStencilView(ID3D12Device *This, 
         O->fault = E_INVALIDARG;
         return;
     }
-    heap->heap.target[index] = ((obj *)resource)->id;
-    heap->heap.read_only[index] = desc && (desc->Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH);
+    heap->heap.attachments[index].target = ((obj *)resource)->id;
+    heap->heap.attachments[index].read_only = desc && (desc->Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH);
 }
 static BOOL simple_resource(const D3D12_RESOURCE_DESC *d) {
     return d && d->Width && d->Height && !d->Alignment && d->DepthOrArraySize == 1 &&
@@ -926,17 +938,17 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ClearRenderTargetView(ID3D12Gr
                                                                         const D3D12_RECT *rects) {
     uint32_t index = 0;
     obj *heap = lookup_rtv(rtv, &index);
-    if (!heap || !heap->heap.target[index] || !color || rect_count) {
+    if (!heap || !heap->heap.attachments[index].target || !color || rect_count) {
         O->fault = E_INVALIDARG;
         return;
     }
     cmd *c = record(O, PW12_CLEAR);
     if (!c)
         return;
-    c->id = heap->heap.target[index];
+    c->id = heap->heap.attachments[index].target;
     c->other = heap->id;
     c->aux = index;
-    c->a[4] = heap->heap.color_format[index];
+    c->a[4] = heap->heap.attachments[index].color_format;
     memcpy(c->rgba, color, sizeof(c->rgba));
 }
 static void STDMETHODCALLTYPE GraphicsCommandList_ClearDepthStencilView(ID3D12GraphicsCommandList *This,
@@ -946,15 +958,15 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ClearDepthStencilView(ID3D12Gr
                                                                         const D3D12_RECT *rects) {
     uint32_t index;
     obj *heap = lookup_descriptor(dsv.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, &index);
-    if (!heap || !heap->heap.target[index] || heap->heap.read_only[index] || flags != D3D12_CLEAR_FLAG_DEPTH ||
-        rect_count) {
+    if (!heap || !heap->heap.attachments[index].target || heap->heap.attachments[index].read_only ||
+        flags != D3D12_CLEAR_FLAG_DEPTH || rect_count) {
         O->fault = E_INVALIDARG;
         return;
     }
     cmd *c = record(O, PW12_CLEAR_DEPTH);
     if (!c)
         return;
-    c->id = heap->heap.target[index];
+    c->id = heap->heap.attachments[index].target;
     c->other = heap->id;
     c->aux = index;
     c->rgba[0] = depth < 0 ? 0 : depth > 1 ? 1 : depth;
@@ -1316,13 +1328,13 @@ static D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE DescriptorHeap_GetDesc(ID3D
 }
 static D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE DescriptorHeap_GetCPUDescriptorHandleForHeapStart(
     ID3D12DescriptorHeap *This, D3D12_CPU_DESCRIPTOR_HANDLE *__ret) {
-    __ret->ptr = CPU_BASE | ((uint64_t)O->id << 16);
+    __ret->ptr = CPU_BASE | ((uint64_t)O->id << DESCRIPTOR_SHIFT);
     return __ret;
 }
 static D3D12_GPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE DescriptorHeap_GetGPUDescriptorHandleForHeapStart(
     ID3D12DescriptorHeap *This, D3D12_GPU_DESCRIPTOR_HANDLE *__ret) {
     __ret->ptr = O->heap.desc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
-                     ? GPU_BASE | ((uint64_t)O->id << 16)
+                     ? GPU_BASE | ((uint64_t)O->id << DESCRIPTOR_SHIFT)
                      : 0;
     return __ret;
 }

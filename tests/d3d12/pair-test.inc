@@ -184,8 +184,23 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged, i
     D3D12_DESCRIPTOR_HEAP_DESC h = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                     .NumDescriptors = 1024,
                                     .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-    OK(ID3D12Device_CreateDescriptorHeap(dev, &h, &IID_ID3D12DescriptorHeap, (void **)&heap));
-    h = (D3D12_DESCRIPTOR_HEAP_DESC){.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+    /* Test handles beyond 64 KiB. A smaller Vulkan descriptor budget
+     * must keep the original 1024-entry path working. */
+    if (dynamic && staged) {
+        h.NumDescriptors = 16384;
+        HRESULT hr = ID3D12Device_CreateDescriptorHeap(dev, &h, &IID_ID3D12DescriptorHeap, (void **)&heap);
+        if (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED)
+            h.NumDescriptors = 1024;
+        else
+            OK(hr);
+    }
+    if (!heap)
+        OK(ID3D12Device_CreateDescriptorHeap(dev, &h, &IID_ID3D12DescriptorHeap, (void **)&heap));
+    UINT view_count = h.NumDescriptors;
+    if (ID3D12DescriptorHeap_GetDesc(heap).NumDescriptors != view_count)
+        return 2;
+    h = (D3D12_DESCRIPTOR_HEAP_DESC){.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                                     .NumDescriptors = dynamic && staged ? 16384 : 1};
     OK(ID3D12Device_CreateDescriptorHeap(dev, &h, &IID_ID3D12DescriptorHeap, (void **)&rtv));
     enum { width = 32, height = 16 };
     const DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -235,6 +250,11 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged, i
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap);
     const unsigned step =
         ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    cpu.ptr += (view_count - 1024) * step;
+    gpu.ptr += (view_count - 1024) * step;
+    attachment.ptr += (h.NumDescriptors - 1) * ID3D12Device_GetDescriptorHandleIncrementSize(dev, h.Type);
+    if (dynamic && staged)
+        TRACE("descriptor heap views=%u rtv=%u", view_count, h.NumDescriptors);
     ID3D12Device_CreateRenderTargetView(dev, target, NULL, attachment);
     D3D12_SHADER_RESOURCE_VIEW_DESC srv = {.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
                                            .Format = format,

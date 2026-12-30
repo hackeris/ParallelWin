@@ -61,7 +61,7 @@ static VkResult VKAPI_CALL p_vkAllocateDescriptorSets(VkDevice dev, const VkDesc
         if (p->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO) {
             const VkDescriptorSetVariableDescriptorCountAllocateInfo *counts = (const void *)p;
             for (unsigned i = 0; i < counts->descriptorSetCount; ++i)
-                if (counts->pDescriptorCounts[i] > PW12_MAX_VIEWS) {
+                if (counts->pDescriptorCounts[i] > PW12_MAX_HEAP) {
                     reject("descriptor allocation exceeds the heap budget");
                     return VK_ERROR_OUT_OF_POOL_MEMORY;
                 }
