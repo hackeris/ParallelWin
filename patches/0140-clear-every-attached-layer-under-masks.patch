@@ -1,0 +1,74 @@
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -415,6 +415,7 @@
+     bool write_z = false;
+     float z = 0;
+     UINT8 stencil = 0, write_stencil = 0;
++    const Attachment* attachment = nullptr;
+ };
+ bool draw_clear(Context& c, Device& d, const D3D11_RECT& area, const PartialClear& clear);
+ 
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -604,7 +604,6 @@
+         x.UpdateSubresource(value, 0, nullptr, clear.value, 0, 0);
+         x.PSSetConstantBuffers(0, 1, &value);
+     }
+-    x.OMSetRenderTargets(clear.color ? 1 : 0, clear.color ? &clear.color : nullptr, clear.depth);
+     x.OMSetBlendState(blend, nullptr, ~0u);
+     x.OMSetDepthStencilState(depth, clear.stencil);
+     x.RSSetState(raster);
+@@ -622,10 +621,27 @@
+         q->earlier.push_back(std::move(q->first));
+         q->first = std::move(next);
+     }
+-    x.Draw(3, 0);
++    auto draw = [&](ID3D11RenderTargetView* color, ID3D11DepthStencilView* depth) {
++        x.OMSetRenderTargets(color ? 1 : 0, color ? &color : nullptr, depth);
++        x.Draw(3, 0);
++    };
++    bool ok = true;
++    // Clear affects every layer. A triangle without a geometry shader
++    // writes only layer zero of its view, so use the cached slice views.
++    if (const auto* a = clear.attachment; a && a->layer < 0) {
++        auto& t = *a->t;
++        const int layers = t.target == GL_TEXTURE_3D ? t.depth(a->level) : t.layers();
++        const bool srgb = c.enabled(GL_FRAMEBUFFER_SRGB);
++        for (int i = 0; i < layers; ++i) {
++            auto* color = clear.color ? t.draw_on(d, a->level, i, srgb) : nullptr;
++            auto* depth_view = clear.depth ? t.depth_of(d, a->level, i) : nullptr;
++            if (!color && !depth_view) { ok = false; break; }
++            draw(color, depth_view);
++        }
++    } else draw(clear.color, clear.depth);
+     for (auto& [q, next] : resume) x.Begin(q->first.get());
+     forget(d);
+-    return true;
++    return ok;
+ }
+ 
+ // In a list the arrays are kept as they are now.
+diff --git a/driver/glicd/framebuffer.cpp b/driver/glicd/framebuffer.cpp
+--- a/driver/glicd/framebuffer.cpp
++++ b/driver/glicd/framebuffer.cpp
+@@ -286,7 +286,9 @@
+         }
+     }
+     constexpr GLenum type = std::is_same_v<T, GLint> ? GL_INT : std::is_same_v<T, GLuint> ? GL_UNSIGNED_INT : GL_FLOAT;
+-    if (!draw_clear(c, d, r, {t.color[i], channels, type, v})) c.fail(GL_OUT_OF_MEMORY);
++    PartialClear partial{t.color[i], channels, type, v};
++    if (c.draw_to) partial.attachment = at(*c.draw_to, c.draw_to->draw[i]);
++    if (!draw_clear(c, d, r, partial)) c.fail(GL_OUT_OF_MEMORY);
+ }
+ 
+ void clear_depth(Context& c, Device& d, const Targets& t, GLbitfield what, float depth, int stencil) {
+@@ -304,6 +306,7 @@
+     PartialClear partial;
+     partial.depth = t.depth, partial.write_z = write_z, partial.z = depth;
+     partial.stencil = UINT8(stencil), partial.write_stencil = write_stencil;
++    if (c.draw_to) partial.attachment = c.draw_to->depth.t ? &c.draw_to->depth : &c.draw_to->stencil;
+     if (!draw_clear(c, d, r, partial)) c.fail(GL_OUT_OF_MEMORY);
+ }
+ GLenum framebuffer_status(Framebuffer* f);
