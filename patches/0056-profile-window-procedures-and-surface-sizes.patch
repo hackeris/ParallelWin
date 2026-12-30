@@ -1,12 +1,11 @@
-diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
-index d1c6d69..642660b 100644
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
-@@ -1,9 +1,11 @@
+@@ -1,10 +1,12 @@
  // Messages: sending, thread queues, input and activation, timers, GetMessage.
  #include <algorithm>
 +#include <cstdio>
  #include <cstring>
+ #include <optional>
  
  #include "narrow.hpp"
  #include "../boot.hpp"
@@ -14,9 +13,9 @@ index d1c6d69..642660b 100644
  #include "../log.hpp"
  #include "../nls.hpp"
  #include "../syscall.hpp"
-@@ -290,7 +292,13 @@ u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u
-     *gp<u64>(cinfo + ci::CallbackWnd) = w->hwnd;
+@@ -293,7 +295,13 @@
      *gp<u64>(cinfo + ci::CallbackWnd + 8) = w->pwnd;
+     *gp<u64>(cinfo + ci::CallbackWnd + 16) = w->f<u64>(wnd::actctx);
      std::vector<u8> out;
 +    const bool trace = startup_services_enabled() && startup_counting();
 +    char detail[48]{};
@@ -27,9 +26,7 @@ index d1c6d69..642660b 100644
 +    callback.finish(3000000);
      *gp<u64>(cinfo + ci::CallbackWnd) = saved_h;
      *gp<u64>(cinfo + ci::CallbackWnd + 8) = saved_p;
-     if (!nt_success(s)) PN_INFO("[win32k] message %x: callback failed (0x%x)", msg, s);
-diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
-index 02cad25..04fcd5f 100644
+     *gp<u64>(cinfo + ci::CallbackWnd + 16) = saved_c;
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
 @@ -1,4 +1,5 @@
@@ -38,7 +35,7 @@ index 02cad25..04fcd5f 100644
  #include <cstring>
  #include <mutex>
  
-@@ -425,10 +426,14 @@ void ensure_surface(Window* t) {
+@@ -432,10 +433,14 @@
      cy = std::min(cy, 8192);
      if (t->surf && t->surf_w == cx && t->surf_h == cy) return;
      const bool trace = startup_counting();

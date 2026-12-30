@@ -1,42 +1,6 @@
-diff --git a/driver/gpu/spirv.hpp b/driver/gpu/spirv.hpp
---- a/driver/gpu/spirv.hpp
-+++ b/driver/gpu/spirv.hpp
-@@ -57,7 +57,8 @@
- };
- enum Glsl : u32 {
-     Trunc = 3, RoundEven = 2, FAbs = 4, Floor = 8, Ceil = 9, Fract = 10, Sin = 13, Cos = 14, Exp2 = 29, Log2 = 30, Sqrt = 31,
--    InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41, SMax = 42, Fma = 50, PackHalf2x16 = 58, UnpackHalf2x16 = 62, FindILsb = 73,
-+    InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41, SMax = 42, Fma = 50, PackSnorm4x8 = 54, PackUnorm4x8 = 55,
-+    PackHalf2x16 = 58, UnpackHalf2x16 = 62, UnpackSnorm4x8 = 63, UnpackUnorm4x8 = 64, FindILsb = 73,
-     FindSMsb = 74, FindUMsb = 75, InterpolateAtCentroid = 76, InterpolateAtSample = 77, InterpolateAtOffset = 78, NMin = 79, NMax = 80,
-     NClamp = 81,
- };
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
---- a/driver/gpu/dxbc.hpp
-+++ b/driver/gpu/dxbc.hpp
-@@ -54,7 +54,8 @@
-     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
-     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
-     bool list_offsets = false;  // keep SV_VertexID and SV_InstanceID relative to the original draw
--    TileBlend tile_blend{};     // pixel shader: blend both outputs with the current UNORM color attachment
-+    u32 snorm8 = 0;            // color outputs packed as signed RGBA bytes into UNORM attachments
-+    TileBlend tile_blend{};     // pixel shader: blend against the current color attachment
-     u8 patch = 0;               // hull shader: control points that come in
-     u32 pass = 0;               // hull shader: the registers that come in, for one that only passes its control points on
-     std::map<u32, Texels> texels;  // by SRV slot, where it is not the usual
-@@ -64,7 +65,7 @@
-     bool operator==(const Key& o) const {
-         if (texels != o.texels) return false;
-         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
--        if (list_offsets != o.list_offsets || tile_blend != o.tile_blend) return false;
-+        if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
-         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i]) return false;
-         for (int i = 0; i < 8; ++i) if (out[i] != o.out[i]) return false;
-         return true;
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -613,7 +613,8 @@
+@@ -615,7 +615,8 @@
              info_.outputs |= 1u << (i & 31);
          }
          if (stage_ == Stage::Hull) return r;
@@ -46,7 +10,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          if (direct) {
              r.var = r.link;
              r.storage = Output;
-@@ -762,7 +763,11 @@
+@@ -764,7 +765,11 @@
          const auto second_output = out_.find(1);
          const u32 weight = second_output == out_.end() ? zero : m_.op(OpLoad, vec, {second_output->second.var});
  
@@ -59,7 +23,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          source = clamp(source);
          const u32 second = clamp(weight);
          u32 blend_constant = 0;
-@@ -833,7 +838,9 @@
+@@ -835,7 +840,9 @@
                  return value = m_.op(OpLoad, m_.f32(4), {from});
              };
              if (r.link && (r.link != r.var || out_array_)) {
@@ -70,7 +34,27 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
                  m_.put(OpStore, {r.link, as(value, F, T(r.link_type), 4)});
              }
              for (auto& s : r.system) {
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -54,7 +54,8 @@
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
+     bool list_offsets = false;  // keep SV_VertexID and SV_InstanceID relative to the original draw
+-    TileBlend tile_blend{};     // pixel shader: blend both outputs with the current UNORM color attachment
++    u32 snorm8 = 0;            // color outputs packed as signed RGBA bytes into UNORM attachments
++    TileBlend tile_blend{};     // pixel shader: blend against the current color attachment
+     u8 patch = 0;               // hull shader: control points that come in
+     u8 clip[32] = {};           // pixel shader: the clip distances in each register, for GPUs that do not clip with them
+     u32 pass = 0;               // hull shader: the registers that come in, for one that only passes its control points on
+@@ -65,7 +66,7 @@
+     bool operator==(const Key& o) const {
+         if (texels != o.texels) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
+-        if (list_offsets != o.list_offsets || tile_blend != o.tile_blend) return false;
++        if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
+         for (int i = 0; i < 8; ++i) if (out[i] != o.out[i]) return false;
+         return true;
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
 @@ -55,6 +55,7 @@
@@ -81,7 +65,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  
  using namespace gpu;
  
-@@ -218,8 +219,16 @@
+@@ -219,8 +220,16 @@
      return usage;
  }
  
@@ -98,7 +82,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      u8 family_counts[kDxgiFormats];
      std::fill(std::begin(family_counts), std::end(family_counts), kSampleCounts);
      auto query = [](const Format& format, bool depth, bool sampled) -> u8 {
-@@ -234,7 +243,7 @@
+@@ -235,7 +244,7 @@
      };
      for (u32 i = 1; i < kDxgiFormats; ++i) {
          const u8 features = g_header->formats[i];
@@ -107,7 +91,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          if (format.block > 1 || !(format.color || format.depth)) continue;
          const bool color = (features & Target) && i != 40 && i != 55;  // typed depth-only formats
          const bool depth = features & Depth;
-@@ -255,6 +264,8 @@
+@@ -256,6 +265,8 @@
              counts &= query(format, true, false);
              load &= query(format, true, true);
          }
@@ -116,7 +100,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          family_counts[family] &= counts;
          const bool plane = i == 21 || i == 22 || i == 46 || i == 47;
          const bool depth_only = i == 20 || i == 40 || i == 45 || i == 55;
-@@ -1004,6 +1015,9 @@
+@@ -1016,6 +1027,9 @@
      VkFormat format = VK_FORMAT_UNDEFINED;
      u32 width = 0, height = 0, samples = 1, type = 0;
      std::shared_ptr<Image> image;
@@ -126,7 +110,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      std::vector<std::pair<u32, VkImageView>> other;  // the same as other dimensions
  };
  struct Variant {
-@@ -1546,7 +1560,7 @@
+@@ -1562,7 +1576,7 @@
      Variant* stage[5];
      u32 layout, topology;
      BlendTarget blend[8];
@@ -135,7 +119,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      VkFormat color[8], depth, stencil;
      u32 fill, clip, bias, streams;
      Baked baked;
-@@ -1554,6 +1568,7 @@
+@@ -1570,6 +1584,7 @@
  struct Pipeline {
      VkPipeline pipeline = {};
      VkPipelineLayout layout = {};
@@ -143,7 +127,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      bool tile_blend = false, input = false;
  };
  struct KeyHash {
-@@ -1618,6 +1633,7 @@
+@@ -1634,6 +1649,7 @@
          set = v->set;
          n = std::max(n, set_of(i) + 1);
      }
@@ -151,7 +135,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      p.tile_blend = k.stage[0] && k.stage[0]->key.tile_blend.enabled();
      p.input = p.tile_blend && k.stage[0]->key.tile_blend.subpass;
      p.layout = pipeline_layout(sets, n, p.tile_blend);
-@@ -1781,6 +1797,7 @@
+@@ -1797,6 +1813,7 @@
  
  // What the command buffer has. Everything is set again when `g_fresh` says so.
  struct Recorded {
@@ -159,7 +143,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      bool rendering = false, input = false;
      bool fresh = true;       // nothing is set in this command buffer
      bool state = true;       // some dynamic state changed
-@@ -1807,35 +1824,46 @@
+@@ -1823,35 +1840,46 @@
  std::shared_ptr<QuerySlot> g_counting[kPools];
  bool g_restart = false;  // the queries that are open have to begin again
  
@@ -212,7 +196,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          i.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
          i.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
          i.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-@@ -1843,10 +1871,16 @@
+@@ -1859,10 +1887,16 @@
          for (auto& c : g_clears)
              if (c.view == v && (!aspect || (c.is.flags & aspect))) {
                  i.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -231,7 +215,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      VkRenderingInfo r{VK_STRUCTURE_TYPE_RENDERING_INFO};
      if (depth) {
          attach(d, depth, 1);
-@@ -1870,7 +1904,7 @@
+@@ -1886,7 +1920,7 @@
          u32 m = 0;
          for (u32 i = 0; i < n; ++i) {
              if (!a[i].imageView) continue;
@@ -240,7 +224,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              k.samples = color[i]->samples;
              k.clears |= u32(a[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) << i;
              views[m] = a[i].imageView, clears[m++] = a[i].clearValue;
-@@ -1921,7 +1955,7 @@
+@@ -1937,7 +1971,7 @@
  
  VkSampleCountFlagBits samples_of(u32 n) { return VkSampleCountFlagBits(n ? n : 1); }
  
@@ -249,7 +233,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      auto& t = g_ctx->targets;
      if (g_rec.rendering) return true;
      std::shared_ptr<View> c[8], d = t.depth ? g_views[t.depth] : nullptr;
-@@ -1939,7 +1973,7 @@
+@@ -1955,7 +1989,7 @@
      }
      VkExtent2D none{1, 1};
      if (g_ctx->viewports.count) none = {u32(std::max(1.f, g_ctx->viewports.v[0][0] + g_ctx->viewports.v[0][2])), u32(std::max(1.f, g_ctx->viewports.v[0][1] + g_ctx->viewports.v[0][3]))};
@@ -258,7 +242,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      return true;
  }
  
-@@ -2001,6 +2035,33 @@
+@@ -2018,6 +2052,33 @@
      return v.other.back().second;
  }
  
@@ -292,7 +276,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  void create_view(const ViewCmd& c) {
      auto v = std::make_shared<View>();
      v->is = c;
-@@ -2018,10 +2079,13 @@
+@@ -2035,10 +2096,13 @@
          auto im = g_images[c.resource];
          if (!im) return;
          v->image = im;
@@ -307,7 +291,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      }
      g_views[c.id] = v;
  }
-@@ -2271,8 +2335,8 @@
+@@ -2288,8 +2352,8 @@
      if (!g_tile_blend && !g_split_lists) return nullptr;
      const auto* blend = g_blends.get(x.blend);
      const auto* target = g_views.get(x.targets.target[0]);
@@ -318,7 +302,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          !(g_header->formats[target->is.format] & Blendable)) return nullptr;
      switch (target->format) {
      case VK_FORMAT_R8G8B8A8_UNORM:
-@@ -2332,6 +2396,7 @@
+@@ -2349,6 +2413,7 @@
      auto* blend = g_blends.get(x.blend);
      auto* raster = g_rasters.get(x.raster);
      u32 samples = 0;
@@ -326,7 +310,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      dxbc::Key key[5];
      for (u32 i = 0; i < 8; ++i) {
          k.blend[i] = {0, 2, 1, 1, 2, 1, 1, 0xF};
-@@ -2340,6 +2405,7 @@
+@@ -2357,6 +2422,7 @@
              k.blend[i].mask = 0;
              continue;
          }
@@ -334,7 +318,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          k.color[i] = v->format;
          samples = v->samples;
          key[0].out[i] = v->type;
-@@ -2350,8 +2416,25 @@
+@@ -2367,8 +2433,25 @@
      if (sh[0]) {
          if (const auto* b = tile_blend(x)) {
              key[0].tile_blend = {u8(b->src), u8(b->dst), u8(b->op), u8(b->src_alpha), u8(b->dst_alpha), u8(b->op_alpha), g_split_lists};
@@ -360,7 +344,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          }
      }
      if (g_passes == 2) {
-@@ -2510,9 +2593,10 @@
+@@ -2528,9 +2611,10 @@
      if (!g_ctx || !prepare_pipeline()) return false;
      auto& x = *g_ctx;
      // Moving buffers and textures into place may need work outside of rendering: there is none now.
@@ -373,7 +357,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (g_pipe->tile_blend && (g_rec.state || g_rec.layout != g_pipe->layout))
          vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 0, sizeof(x.factor), x.factor);
      if (g_rec.pipeline != g_pipe->pipeline) {
-@@ -2561,6 +2645,10 @@
+@@ -2579,6 +2663,10 @@
          end_rendering();  // the next draw may go on where this one stopped
          g_dirty = true;
      }
@@ -384,7 +368,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  }
  
  // Memory of our own, such as for texels on their way to an image. Lives until the submission is done.
-@@ -2844,7 +2932,9 @@
+@@ -2873,7 +2961,9 @@
  std::shared_ptr<Image> allocate_image(const ImageCmd& c) {
      auto im = std::make_shared<Image>();
      im->is = c;
@@ -395,15 +379,15 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      im->deep = (c.bind & 0x40) && im->format.depth;  // D3D11_BIND_DEPTH_STENCIL
      if (!im->vk()) im->deep = im->format.depth != VK_FORMAT_UNDEFINED;
      if (!im->vk()) {
-@@ -2862,6 +2952,7 @@
+@@ -2902,6 +2992,7 @@
      i.arrayLayers = c.dimension == 3 ? 1 : c.layers;
      i.samples = samples_of(c.samples);
      i.usage = image_usage(c.bind, im->deep);
 +    if (signed_view) i.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-     VkImageCompressionControlEXT plain{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, nullptr, VK_IMAGE_COMPRESSION_DISABLED_EXT};
+     VkImageCompressionControlEXT plain{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, i.pNext, VK_IMAGE_COMPRESSION_DISABLED_EXT};
      if (g_uncompressed) {
          if (g_compression_control) i.pNext = &plain;
-@@ -2927,6 +3018,192 @@
+@@ -2976,6 +3067,192 @@
      return image ? image->image : VK_NULL_HANDLE;
  }
  
@@ -596,7 +580,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  void resolve_image(const CopyImageCmd& k) {
      Image *to = g_images.get(k.to), *from = g_images.get(k.from);
      if (!to || !from || to->deep || from->deep) return;
-@@ -2939,6 +3216,7 @@
+@@ -2988,6 +3265,7 @@
      const VkImageSubresourceLayers source{VK_IMAGE_ASPECT_COLOR_BIT, k.from_mip, k.from_layer, 1};
      const VkImageSubresourceLayers destination{VK_IMAGE_ASPECT_COLOR_BIT, k.to_mip, k.to_layer, 1};
      const VkImageSubresourceLayers temporary{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -604,7 +588,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      const bool cast_source = from->vk() != vk, cast_destination = to->vk() != vk;
      // Vulkan resolves use identical image formats, while DXGI can specify a typed resolve of a typeless image.
      const VkImage src = cast_source ? temporary_color_image(format, extent.width, extent.height, from->is.samples) : from->image;
-@@ -3307,9 +3585,15 @@
+@@ -3355,9 +3633,15 @@
          u32 id = as<ObjectCmd>(c).id;
          flush_clears();
          if (auto v = g_views[id]) {
@@ -620,3 +604,15 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                  for (VkBufferView x : v->texels) vkDestroyBufferView(g_dev, x, nullptr);
                  for (auto& [d, o] : v->other) vkDestroyImageView(g_dev, o, nullptr);
              });
+--- a/driver/gpu/spirv.hpp
++++ b/driver/gpu/spirv.hpp
+@@ -57,7 +57,8 @@
+ };
+ enum Glsl : u32 {
+     Trunc = 3, RoundEven = 2, FAbs = 4, Floor = 8, Ceil = 9, Fract = 10, Sin = 13, Cos = 14, Exp2 = 29, Log2 = 30, Sqrt = 31,
+-    InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41, SMax = 42, Fma = 50, PackHalf2x16 = 58, UnpackHalf2x16 = 62, FindILsb = 73,
++    InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41, SMax = 42, Fma = 50, PackSnorm4x8 = 54, PackUnorm4x8 = 55,
++    PackHalf2x16 = 58, UnpackHalf2x16 = 62, UnpackSnorm4x8 = 63, UnpackUnorm4x8 = 64, FindILsb = 73,
+     FindSMsb = 74, FindUMsb = 75, InterpolateAtCentroid = 76, InterpolateAtSample = 77, InterpolateAtOffset = 78, NMin = 79, NMax = 80,
+     NClamp = 81,
+ };

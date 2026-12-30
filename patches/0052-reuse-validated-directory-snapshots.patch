@@ -1,5 +1,3 @@
-diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
-index bbc119e..a64782f 100644
 --- a/kernel/src/fs.cpp
 +++ b/kernel/src/fs.cpp
 @@ -8,6 +8,7 @@
@@ -10,7 +8,7 @@ index bbc119e..a64782f 100644
  #include <mutex>
  #include <unordered_map>
  #include <vector>
-@@ -105,12 +106,15 @@ struct Listing {
+@@ -105,12 +106,15 @@
      bool twins = false;    // there are names that differ in case only
      int watch = -1;
      std::unordered_map<std::u16string, std::string> names;  // folded, and as they are
@@ -26,7 +24,7 @@ index bbc119e..a64782f 100644
          names.clear();
          twins = false;
          DIR* d = opendir(dir);
-@@ -132,6 +136,7 @@ static void unwatch(Listing& l) {
+@@ -132,6 +136,7 @@
      g_watched.erase(l.watch);
      l.watch = -1;
      l.settled = false;
@@ -34,22 +32,27 @@ index bbc119e..a64782f 100644
  }
  
  // Brings the listings of watched directories up to date. The host's kernel queues what happened as it happens.
-@@ -156,24 +161,25 @@ static void hear_changes() {
+@@ -156,24 +161,25 @@
              } else if (l.twins) {
                  unwatch(l);
              } else {
 -                l.names.erase(fold(widen(e->name)));
-+                if (l.names.erase(fold(widen(e->name)))) l.sorted.reset();
-             }
-         }
-     }
- }
- 
+-            }
+-        }
+-    }
+-}
+-
 -// Finds the entry of dir whose name matches comp case-insensitively.
 -static bool find_entry(const std::string& dir, const struct stat& sb, const std::string& comp, std::string& out) {
 -    const char* path = dir.empty() ? "/" : dir.c_str();
 -    std::u16string want = fold(widen(comp));
 -    std::lock_guard lk(g_listings_mu);
++                if (l.names.erase(fold(widen(e->name)))) l.sorted.reset();
++            }
++        }
++    }
++}
++
 +// g_listings_mu is held. Both lookup and enumeration use this validation.
 +static Listing* directory_listing(const std::string& dir, const char* path, const struct stat& sb) {
      hear_changes();
@@ -67,7 +70,7 @@ index bbc119e..a64782f 100644
      if (l.watch < 0 && (!l.settled || l.changed.tv_sec != sb.st_mtim.tv_sec || l.changed.tv_nsec != sb.st_mtim.tv_nsec)) {
          // The watch comes first: what happens while the directory is read is then heard after it.
          if (l.names.size() >= kLarge && on_disk(path)) {
-@@ -183,7 +189,11 @@ static bool find_entry(const std::string& dir, const struct stat& sb, const std:
+@@ -183,7 +189,11 @@
              if (l.watch >= 0) {
                  // One directory has one watch, also when two paths lead there.
                  std::string& whose = g_watched[l.watch];
@@ -80,16 +83,18 @@ index bbc119e..a64782f 100644
                  whose = dir;
              }
          }
-@@ -195,15 +205,56 @@ static bool find_entry(const std::string& dir, const struct stat& sb, const std:
+@@ -195,13 +205,54 @@
          l.settled = (now.tv_sec - sb.st_mtim.tv_sec) * 1000000000ll + now.tv_nsec - sb.st_mtim.tv_nsec > 50000000;
          if (!l.read(path)) {
              unwatch(l);
 -            return false;
-+            return nullptr;
-         }
-     }
+-        }
+-    }
 -    auto it = l.names.find(want);
 -    if (it == l.names.end()) return false;
++            return nullptr;
++        }
++    }
 +    return &l;
 +}
 +
@@ -104,8 +109,8 @@ index bbc119e..a64782f 100644
 +    if (it == listing->names.end()) return false;
      out = it->second;
      return true;
- }
- 
++}
++
 +std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string& path) {
 +    struct stat sb;
 +    const Volume* vol = volume_of(path);
@@ -132,16 +137,12 @@ index bbc119e..a64782f 100644
 +    });
 +    auto names = std::make_shared<DirectoryNames>();
 +    names->reserve(keys.size());
-+    for (const auto& key : keys) names->push_back({*key.name, narrow(key.folded)});
++    for (const auto& key : keys) names->push_back({*key.name, key.folded});
 +    if (listing->settled || listing->watch >= 0) listing->sorted = names;
 +    return names;
-+}
-+
+ }
+ 
  static bool device_name(const std::u16string& name, std::u16string& dev) {
-     static const char16_t* devs[] = {u"NUL", u"CON", u"CONIN$", u"CONOUT$", u"CONERR$", u"Nsi", u"MountPointManager", u"PntSound", u"PntAndroid"};
-     for (auto* d : devs) {
-diff --git a/kernel/src/fs.hpp b/kernel/src/fs.hpp
-index 5671550..c716322 100644
 --- a/kernel/src/fs.hpp
 +++ b/kernel/src/fs.hpp
 @@ -4,6 +4,7 @@
@@ -152,30 +153,45 @@ index 5671550..c716322 100644
  #include <string>
  #include <sys/stat.h>
  #include <vector>
-@@ -15,6 +16,15 @@ namespace pn {
+@@ -14,6 +15,15 @@
+ 
  void fs_init(const std::string& root);
  const std::string& fs_root();
- 
++
 +struct DirectoryName {
 +    std::string name;
-+    std::string folded_utf8;
++    std::u16string folded;
 +};
 +using DirectoryNames = std::vector<DirectoryName>;
 +// A sorted snapshot from the local directory-name cache. Callers enumerate
 +// the directory themselves if its names cannot be cached without loss.
 +std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string& path);
-+
+ 
  struct Volume {
      char16_t letter;
-     u32 number;  // of \Device\HarddiskVolume, and the end of the volume's name
-diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index 9f73aeb..c123054 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -1279,37 +1279,55 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
-         // Patterns ending in .* also match names without a dot.
-         const std::string no_extension = pattern.size() > 2 && pattern.ends_with(".*")
-                                              ? pattern.substr(0, pattern.size() - 2) : "";
+@@ -1220,9 +1220,9 @@
+ //   <  any characters, but not the last period of the name ("*." asks for names without an extension)
+ //   >  one character, or none at a period and at the end of the name
+ //   "  a period, or nothing at the end of the name ("cmd.exe.*" finds cmd.exe)
+-static bool mask_match(const std::u16string& mask, const std::u16string& name) {
+-    if (mask.empty() || mask == u"*" || mask == u"*.*") return true;
+-    const std::u16string m = upcase(mask), n = upcase(name);
++// Both the pattern and cached directory names are already uppercased.
++static bool mask_match(const std::u16string& m, const std::u16string& n) {
++    if (m.empty() || m == u"*" || m == u"*.*") return true;
+     const size_t last_period = n.rfind(u'.');
+     std::vector<bool> at(m.size() + 1), next;  // the places in the mask that the name so far can have led to
+     at[0] = true;
+@@ -1310,41 +1310,52 @@
+     if (!f->listed || restart) {
+         StartupSpan snapshot("directory-snapshot", trace, detail);
+         const std::u16string mask = mask_ptr ? read_ustr(mask_ptr) : u"";
+-        const std::string pattern = directory_pattern(mask);
+-        // Patterns ending in .* also match names without a dot.
+-        const std::string no_extension = pattern.size() > 2 && pattern.ends_with(".*")
+-                                             ? pattern.substr(0, pattern.size() - 2) : "";
 -        struct Entry {
 -            std::string name;
 -            std::u16string folded;
@@ -192,18 +208,16 @@ index 9f73aeb..c123054 100644
 -            }
 -            const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
 -            matched.push_back({std::move(name), std::move(folded), rank});
-+        const auto matches = [&](const std::string& candidate) {
-+            return pattern.empty() || fnmatch(pattern.c_str(), candidate.c_str(), 0) == 0 ||
-+                (!no_extension.empty() && candidate.find('.') == std::string::npos &&
-+                 fnmatch(no_extension.c_str(), candidate.c_str(), 0) == 0);
-         };
+-        };
++        const auto pattern = upcase(mask);
++        auto matches = [&](const std::u16string& candidate) { return mask_match(pattern, candidate); };
          if (f->pipe_dir) {
 -            for (const auto& pipe : pipe_list()) collect(narrow(pipe.first));
 +            struct PipeName { std::u16string name, folded; };
 +            std::vector<PipeName> pipes;
 +            for (const auto& pipe : pipe_list()) {
 +                auto folded = upcase(pipe.first);
-+                if (matches(narrow(folded))) pipes.push_back({pipe.first, std::move(folded)});
++                if (matches(folded)) pipes.push_back({pipe.first, std::move(folded)});
 +            }
 +            std::sort(pipes.begin(), pipes.end(), [](const PipeName& a, const PipeName& b) {
 +                return a.folded < b.folded;
@@ -214,7 +228,7 @@ index 9f73aeb..c123054 100644
 +        } else if (const auto names = cached_directory_names(f->host_path)) {
 +            f->entries.clear();
 +            for (const auto& entry : *names)
-+                if (matches(entry.folded_utf8)) f->entries.push_back(entry.name);
++                if (matches(entry.folded)) f->entries.push_back(entry.name);
          } else {
              DIR* d = opendir(f->host_path.c_str());
 -            if (!d) return errno_status(errno);
@@ -232,28 +246,29 @@ index 9f73aeb..c123054 100644
 +            while (dirent* e = readdir(d)) {
 +                std::string name(e->d_name);
 +                std::u16string folded = upcase(widen(name));
-+                if (!pattern.empty() && !matches(narrow(folded))) continue;
++                if (!pattern.empty() && !matches(folded)) continue;
 +                const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
 +                matched.push_back({std::move(name), std::move(folded), rank});
 +            }
              closedir(d);
-+            std::sort(matched.begin(), matched.end(), [](const Entry& a, const Entry& b) {
-+                return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
-+            });
-+            f->entries.clear();
-+            f->entries.reserve(matched.size());
-+            for (auto& entry : matched) f->entries.push_back(std::move(entry.name));
-         }
+-        }
 -        std::sort(matched.begin(), matched.end(), [](const Entry& a, const Entry& b) {
 -            return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
 -        });
 -        f->entries.clear();
 -        f->entries.reserve(matched.size());
 -        for (auto& entry : matched) f->entries.push_back(std::move(entry.name));
++            std::sort(matched.begin(), matched.end(), [](const Entry& a, const Entry& b) {
++                return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
++            });
++            f->entries.clear();
++            f->entries.reserve(matched.size());
++            for (auto& entry : matched) f->entries.push_back(std::move(entry.name));
++        }
          f->listed = true;
          f->next_entry = 0;
          PN_TRACE("    list %s for '%s'", f->host_path.c_str(), narrow(mask).c_str());
-@@ -1327,6 +1345,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1362,6 +1373,7 @@
          if (at - buf + size > len) {
              if (!count) {
                  put_iosb(iosb, st::BUFFER_OVERFLOW, 0);
@@ -261,7 +276,7 @@ index 9f73aeb..c123054 100644
                  return st::BUFFER_OVERFLOW;
              }
              break;
-@@ -1353,13 +1372,13 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1388,13 +1400,13 @@
          ++f->next_entry;
          if (single) break;
      }

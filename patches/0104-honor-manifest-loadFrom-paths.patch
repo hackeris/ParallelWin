@@ -10,11 +10,12 @@
  };
  
  using Guid = std::array<u32, 4>;  // as in memory
-@@ -219,7 +220,11 @@
+@@ -219,8 +220,11 @@
          } else if (name == "file") {
              const std::u16string dll = widen(value("name"));
              if (dll.empty()) continue;
--            out.dlls.push_back({dll, directory});
+-            // With loadFrom it is not beside the program. Installers name Windows' own DLLs that way, which are found without this.
+-            if (value("loadFrom").empty()) out.dlls.push_back({dll, directory});
 +            // Keep environment references for the guest loader. It expands them
 +            // using the process environment before applying WOW64 redirection.
 +            const auto from = widen(value("loadFrom"));
@@ -23,7 +24,7 @@
              file = alone ? std::u16string() : dll;
          } else if (name == "comClass" && !file.empty()) {
              ComClass k{};
-@@ -442,7 +447,7 @@
+@@ -444,7 +448,7 @@
          u32 bytes = static_cast<u32>(dlls[i].directory.size() * 2);
          u32 d = o.reserve(0x14), segment = o.reserve(8);
          o.put(segment, {bytes, path - redirect});

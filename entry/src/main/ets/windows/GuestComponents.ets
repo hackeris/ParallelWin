@@ -95,7 +95,7 @@ export function hasWow64(root: string): boolean {
   }
 }
 
-export async function installGuestComponent(context: common.Context, directory: string, filename: string,
+async function installGuestComponent(context: common.Context, directory: string, filename: string,
   destination: string = filename): Promise<void> {
   const bytes = await context.resourceManager.getRawFileContent(filename);
   const path = directory + '/' + destination;
@@ -103,11 +103,24 @@ export async function installGuestComponent(context: common.Context, directory: 
   await replaceFile(path, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 }
 
+async function installLibrary(context: common.Context, system32: string, syswow64: string, name: string): Promise<void> {
+  await installGuestComponent(context, system32, name + '.dll');
+  await installGuestComponent(context, system32, name + '64.dll');
+  if (syswow64) await installGuestComponent(context, syswow64, name + '32.dll', name + '.dll');
+}
+
+export async function installSystemComponents(context: common.Context, system32: string, syswow64: string): Promise<void> {
+  await installGuestComponent(context, system32, 'pntshell.exe');
+  if (syswow64) await installGuestComponent(context, syswow64, 'pntshell.exe');
+  await installLibrary(context, system32, syswow64, 'pntsxs');
+  await installLibrary(context, system32, syswow64, 'pntui');
+  // The system OpenGL ICD also works with WARP when the hardware adapter is off.
+  await installLibrary(context, system32, syswow64, 'pntgl');
+}
+
 export async function installGraphicsDrivers(context: common.Context, system32: string, syswow64: string, home: string,
   openGL: boolean): Promise<void> {
-  await installGuestComponent(context, system32, 'pntd3d.dll');
-  await installGuestComponent(context, system32, 'pntd3d64.dll');
-  if (syswow64) await installGuestComponent(context, syswow64, 'pntd3d32.dll', 'pntd3d.dll');
+  await installLibrary(context, system32, syswow64, 'pntd3d');
   if (openGL) {
     await installGuestComponent(context, home, 'opengl-arm64.dll');
     await installGuestComponent(context, home, 'opengl-x64.dll');

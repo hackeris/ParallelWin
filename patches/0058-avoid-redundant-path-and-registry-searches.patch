@@ -1,8 +1,6 @@
-diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
-index b4c2688..afad75f 100644
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -668,12 +668,15 @@ void set_sz(RegNode& n, const std::u16string& name, const std::u16string& s, u32
+@@ -794,7 +794,7 @@
  
  void drop_value(RegNode& n, const std::u16string& name) {
      reg_load(n);
@@ -11,16 +9,7 @@ index b4c2688..afad75f 100644
  }
  
  void drop_key(RegNode& n, const std::u16string& name) {
-     reg_load(n);
--    std::erase_if(n.kids, [&](auto& k) { return upcase(k->name) == upcase(name); });
-+    auto first = std::lower_bound(n.kids.begin(), n.kids.end(), std::u16string_view(name), name_less);
-+    auto last = first;
-+    while (last != n.kids.end() && same_name((*last)->name, name)) ++last;
-+    n.kids.erase(first, last);
- }
- 
- std::u16string sz_of(RegNode& n, const std::u16string& name) {
-@@ -1533,6 +1536,7 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
+@@ -1849,6 +1849,7 @@
      drop_key(ensure(ensure(all, u"shellex", false), u"ContextMenuHandlers", false), u"Open With");
      // These have a type with a program that is not in the image, such as Media Player, or with none at all: then the
      // first verb there is would run, which is to print a picture.
@@ -28,7 +17,7 @@ index b4c2688..afad75f 100644
      const bool viewer = program_there(u"\"%ProgramFiles%\\Windows Photo Viewer\\PhotoViewer.dll\"");
      std::set<std::u16string> gone;
      for (const char16_t* ext : {u".jpg", u".jpeg", u".jpe", u".jfif", u".png", u".gif", u".bmp", u".dib", u".ico", u".tif", u".tiff", u".wdp", u".jxr",
-@@ -1592,6 +1596,7 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
+@@ -1908,6 +1909,7 @@
                  if (RegNode* verb = reg_child(*shell, u"setdesktopwallpaper")) command(*verb, u"background");
      // Printing pictures is Photo Viewer's, too.
      if (!viewer) drop_key(ensure(ensure(kinds, u"image", false), u"shell", false), u"print");

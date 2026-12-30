@@ -34,24 +34,29 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         path = f"resources/rawfile/pocketnt-licenses/{notice}"
         if hap.read(path) != (project / "out/pocketnt-source" / notice).read_bytes():
             raise SystemExit(f"HAP contains an unexpected PocketNT license notice: {notice}")
-    guest_components = {
-        f"resources/rawfile/{name}": project / "out/guest" / name
-        for name in ("pntshell.exe", "pntd3d.dll", "pntd3d64.dll", "pntd3d32.dll",
-                     "pntsxs.dll", "pntsxs64.dll", "pntsxs32.dll")
-    }
-    guest_components.update({
-        "resources/rawfile/opengl-arm64.dll": project / "out/guest/wgl/opengl32.dll",
-        "resources/rawfile/opengl-x64.dll": project / "out/guest/wgl64/opengl32.dll",
-        "resources/rawfile/opengl-x86.dll": project / "out/guest/wgl32/opengl32.dll",
-    })
-    for path, component in guest_components.items():
+    guest = project / "out/guest"
+    guest_components = {"resources/rawfile/pntshell.exe": (guest / "pntshell.exe", "COFF-ARM64", set())}
+    for suffix, arch, machine in (("", "arm64", "COFF-ARM64"), ("64", "x64", "COFF-x86-64"), ("32", "x86", "COFF-i386")):
+        for library, symbols in {
+            "pntd3d": {"OpenAdapter10_2"},
+            "pntgl": {"DrvCreateContext", "DrvSetContext", "DrvGetProcAddress", "DrvSwapBuffers"},
+            "pntsxs": {"SxsFindClrClassInformation"},
+            "pntui": {"DllCanUnloadNow", "DllGetActivationFactory"},
+        }.items():
+            name = f"{library}{suffix}.dll"
+            guest_components[f"resources/rawfile/{name}"] = (guest / name, machine, symbols)
+        guest_components[f"resources/rawfile/opengl-{arch}.dll"] = (
+            guest / f"wgl{suffix}/opengl32.dll", machine, set((project / "graphics/wgl.def").read_text().split("EXPORTS", 1)[1].split())
+        )
+    for path, (component, machine, required) in guest_components.items():
         if hap.read(path) != component.read_bytes():
             raise SystemExit(f"HAP contains an unexpected guest component: {path}")
-    for name in ("pntd3d32.dll", "pntsxs32.dll", "opengl-x86.dll"):
-        data = hap.read(f"resources/rawfile/{name}")
-        offset, = struct.unpack_from("<I", data, 0x3C)
-        if data[:2] != b"MZ" or data[offset:offset + 6] != b"PE\0\0\x4c\x01":
-            raise SystemExit(f"{name}: expected an x86 PE image")
+        info = subprocess.check_output([readelf.with_name("llvm-readobj"), "--coff-exports", component], text=True)
+        if f"Format: {machine}" not in info.splitlines():
+            raise SystemExit(f"{component.name}: expected a {machine} image")
+        names = {line.split()[1] for line in info.splitlines() if line.strip().startswith("Name: ")}
+        if required - names:
+            raise SystemExit(f"{component.name}: missing exports {sorted(required - names)}")
     for path in hap.namelist():
         if path not in guest_components and path.lower().endswith((".wim", ".esd", ".iso", ".dll", ".exe")):
             raise SystemExit(f"unexpected guest payload: {path}")

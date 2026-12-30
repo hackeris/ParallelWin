@@ -1,5 +1,3 @@
-diff --git a/kernel/src/explorer_startup.hpp b/kernel/src/explorer_startup.hpp
-index 3518864..da4606f 100644
 --- a/kernel/src/explorer_startup.hpp
 +++ b/kernel/src/explorer_startup.hpp
 @@ -4,6 +4,7 @@
@@ -10,42 +8,40 @@ index 3518864..da4606f 100644
  #include <string_view>
  #include <unistd.h>
  
-@@ -47,10 +48,14 @@ public:
+@@ -47,10 +48,14 @@
            cpu_(enabled ? startup_clock(CLOCK_THREAD_CPUTIME_ID) : 0) {}
      ~StartupSpan() { finish(); }
      StartupSpan(const StartupSpan&) = delete;
 -    void finish() {
 +    void finish(u64 minimum = 0) {
          if (!real_) return;
--        const u64 cpu_end = startup_clock(CLOCK_THREAD_CPUTIME_ID);
-         const u64 wall = startup_clock(CLOCK_MONOTONIC) - wall_;
++        const u64 wall = startup_clock(CLOCK_MONOTONIC) - wall_;
 +        if (wall < minimum) {
 +            real_ = 0;
 +            return;
 +        }
-+        const u64 cpu_end = startup_clock(CLOCK_THREAD_CPUTIME_ID);
+         const u64 cpu_end = startup_clock(CLOCK_THREAD_CPUTIME_ID);
+-        const u64 wall = startup_clock(CLOCK_MONOTONIC) - wall_;
          logf("[explorer-phase] %s %d %d %d %llu %llu %llu %.*s", phase_, getpid(), gettid(), child_,
               static_cast<unsigned long long>(real_), static_cast<unsigned long long>(wall),
               static_cast<unsigned long long>(cpu_ && cpu_end >= cpu_ ? cpu_end - cpu_ : 0),
-@@ -65,6 +70,13 @@ private:
+@@ -64,6 +69,13 @@
+     int child_ = 0;
      u64 real_, wall_, cpu_;
  };
- 
++
 +inline bool startup_services_enabled() {
 +    static const bool enabled = std::getenv("POCKETNT_EXPLORER_STARTUP_SERVICES") != nullptr;
 +    return enabled && startup_trace_enabled();
 +}
 +
 +inline thread_local std::optional<StartupSpan> startup_initial_loader;
-+
+ 
  constexpr u32 kStartupServices = 0x2000;
  struct StartupCounters {
-     struct Entry {
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 5322691..ba47927 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -740,6 +740,7 @@ void images_init(const std::string& root, bool tidy) {
+@@ -741,6 +741,7 @@
  }
  
  static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
@@ -53,20 +49,18 @@ index 5322691..ba47927 100644
      std::string_view file;
      const bool count = startup_trace_enabled();
      if (count) {
-diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
-index d4afbfb..9f54b02 100644
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -3,6 +3,8 @@
+@@ -2,6 +2,8 @@
+ #include "nt/nsi.hpp"
  #include "fs.hpp"
  #include "registry.hpp"
- 
-+#include "explorer_startup.hpp"
 +
++#include "explorer_startup.hpp"
+ 
  #include "roots.hpp"
  
- #include <asm/hwcap.h>
-@@ -1481,6 +1483,7 @@ bool reg_is_users(const RegNode& n) {
+@@ -1675,6 +1677,7 @@
  }
  
  void registry_init(const std::string& root, const std::u16string& user_sid) {
@@ -74,11 +68,9 @@ index d4afbfb..9f54b02 100644
      g_user_sid = user_sid;
      std::lock_guard lk(registry_mutex());
      g_root = make_node(u"REGISTRY", false);
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 6587853..3784bc8 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -735,6 +735,11 @@ void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample,
+@@ -735,6 +735,11 @@
              for (int i = 0; i < 4; ++i) args[i] = c.x(i);
              began = std::chrono::steady_clock::now();
          }
@@ -90,7 +82,7 @@ index 6587853..3784bc8 100644
          const u32 bad_before = c.th ? std::exchange(c.th->bad_pointer, 0) : 0;  // of the service that called back to here
          try {
              r = s.fn(c);
-@@ -746,6 +751,7 @@ void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample,
+@@ -746,6 +751,7 @@
              PN_INFO("[syscall] %s: access violation", s.name);
              r = (ssn & 0x1000) ? 0 : st::ACCESS_VIOLATION;
          }
@@ -98,8 +90,6 @@ index 6587853..3784bc8 100644
          if (count) count_call(ssn, (std::chrono::steady_clock::now() - began).count());
          if (slow) {
              auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index dbe8a12..9d9326c 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
 @@ -1,5 +1,6 @@
@@ -126,7 +116,7 @@ index dbe8a12..9d9326c 100644
  #include "console.hpp"
  #include "image.hpp"
  #include "spawn.hpp"
-@@ -544,10 +548,45 @@ static void schedule_win32k(ucontext_t* uc, u32 number) {
+@@ -548,6 +552,29 @@
  }
  #endif
  
@@ -156,6 +146,9 @@ index dbe8a12..9d9326c 100644
  static void on_fault(int sig, siginfo_t* si, void* ucv) {
      ENTER_HOST();
      auto* uc = static_cast<ucontext_t*>(ucv);
+@@ -558,6 +585,18 @@
+     }
+ #endif
      u64 pc = uc->uc_mcontext.pc;
 +    if (startup_guest_entry) {
 +        startup_guest_entry.reset();
@@ -169,10 +162,10 @@ index dbe8a12..9d9326c 100644
 +             now.usage.ru_majflt - before.usage.ru_majflt);
 +        startup_guest_usage.reset();
 +    }
-     const StackGrowth grown = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? grow_stack(reinterpret_cast<u64>(si->si_addr)) : StackGrowth::None;
-     if (grown == StackGrowth::Done || (grown == StackGrowth::Overflow && host_pc(pc))) return;
-     if (const u64 at = reinterpret_cast<u64>(si->si_addr); sig == SIGSEGV && si->si_code == SEGV_ACCERR && AddressSpace::get().clean(at) && fault_esr(uc) >> 6 & 1) {
-@@ -1385,6 +1424,13 @@ u64 next_client_id() {
+     const u64 at = reinterpret_cast<u64>(si->si_addr);
+     const bool write = fault_esr(uc) >> 6 & 1;
+     // Whether there is memory we know ourselves. si_code may be wrong: Android's Linux 5.10 says SEGV_MAPERR for every fault of a process
+@@ -1450,6 +1489,13 @@
          regs[18] = th->teb;
          regs[31] = sp;
          regs[32] = g_ntdll.LdrInitializeThunk;

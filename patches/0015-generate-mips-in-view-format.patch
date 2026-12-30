@@ -1,8 +1,6 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index 7f50e0d..5f0d666 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -839,6 +839,7 @@ struct Image {
+@@ -975,6 +975,7 @@
      u32 width(u32 mip) const { return std::max(1u, is.width >> mip); }
      u32 height(u32 mip) const { return std::max(1u, is.height >> mip); }
      u32 depth(u32 mip) const { return std::max(1u, is.depth >> mip); }
@@ -10,7 +8,7 @@ index 7f50e0d..5f0d666 100644
  };
  struct Buffer {
      Place at;
-@@ -2427,7 +2428,7 @@ void upload_decoded(const TransferCmd& k, const Image& im) {
+@@ -2648,7 +2649,7 @@
      vkCmdCopyBufferToImage(g_cmd, buffer, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
  }
  
@@ -19,7 +17,7 @@ index 7f50e0d..5f0d666 100644
      auto im = std::make_shared<Image>();
      im->is = c;
      im->format = format_of(c.format);
-@@ -2435,7 +2436,7 @@ void create_image(const ImageCmd& c) {
+@@ -2656,7 +2657,7 @@
      if (!im->vk()) im->deep = im->format.depth != VK_FORMAT_UNDEFINED;
      if (!im->vk()) {
          log("[gpu] an image of format %u", c.format);
@@ -27,8 +25,8 @@ index 7f50e0d..5f0d666 100644
 +        return {};
      }
      VkImageCreateInfo i{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-     i.flags = image_flags(im->format, im->deep);
-@@ -2460,7 +2461,7 @@ void create_image(const ImageCmd& c) {
+     // Adreno's driver 512.615 spoils an image that a pass goes on drawing on, all but its first tile, if views may have other formats: often
+@@ -2692,7 +2693,7 @@
      }
      if (VkResult r = vkCreateImage(g_dev, &i, nullptr, &im->image)) {
          log("[gpu] an image of format %u, %ux%u, bind %x cannot be made (%d)", c.format, c.width, c.height, c.bind, r);
@@ -37,7 +35,7 @@ index 7f50e0d..5f0d666 100644
      }
      VkMemoryRequirements r;
      vkGetImageMemoryRequirements(g_dev, im->image, &r);
-@@ -2483,7 +2484,21 @@ void create_image(const ImageCmd& c) {
+@@ -2724,7 +2725,21 @@
          barrier();
          g_dirty = true;
      }
@@ -60,7 +58,7 @@ index 7f50e0d..5f0d666 100644
  }
  
  VkImage temporary_color_image(u32 format, u32 width, u32 height, u32 samples) {
-@@ -2495,14 +2510,8 @@ VkImage temporary_color_image(u32 format, u32 width, u32 height, u32 samples) {
+@@ -2736,14 +2751,8 @@
      c.mips = c.layers = 1;
      c.samples = samples;
      c.bind = 0x20;
@@ -77,7 +75,7 @@ index 7f50e0d..5f0d666 100644
  }
  
  void resolve_image(const CopyImageCmd& k) {
-@@ -2537,13 +2546,8 @@ void resolve_image(const CopyImageCmd& k) {
+@@ -2778,13 +2787,8 @@
      g_dirty = true;
  }
  
@@ -93,8 +91,8 @@ index 7f50e0d..5f0d666 100644
          VkImageBlit b{};
          b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, first, layers};
          b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, first, layers};
-@@ -2554,6 +2558,58 @@ void generate_mips(const View& v) {
-     }
+@@ -2803,6 +2807,58 @@
+     });
  }
  
 +void copy_mip(const Image& src, u32 src_mip, u32 src_layer, const Image& dst, u32 dst_mip, u32 dst_layer) {
@@ -152,9 +150,9 @@ index 7f50e0d..5f0d666 100644
  static std::shared_ptr<Image> g_resolve_image;
  
  static Image* resolve_target(const Image& im) {
-@@ -2567,10 +2623,8 @@ static Image* resolve_target(const Image& im) {
-             });
-         }
+@@ -2810,10 +2866,8 @@
+         g_resolve_image->is.width != im.is.width || g_resolve_image->is.height != im.is.height) {
+         if (g_resolve_image) drop_image(g_resolve_image);
          ImageCmd r = im.is;
 -        r.samples = 1, r.mips = r.layers = 1, r.bind = 0x28, r.id = 0;
 -        create_image(r);

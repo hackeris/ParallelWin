@@ -28,6 +28,11 @@ for cpu in aarch64 x86_64 x86; do
     "${compiler[@]}" c++ -target "$cpu-windows-gnu" -O2 -s -fno-exceptions -fno-rtti -Wno-pragma-pack \
         -shared -o "out/guest/pntd3d$suffix.dll" out/pocketnt-source/driver/umd/*.cpp \
         out/pocketnt-source/driver/umd/pntd3d.def -luser32 -lntdll
+    "${compiler[@]}" c++ -std=c++20 -target "$cpu-windows-gnu" -O2 -s -fms-extensions \
+        -shared -o "out/guest/pntgl$suffix.dll" out/pocketnt-source/driver/glicd/*.cpp \
+        out/pocketnt-source/driver/glicd/pntgl.def -ld3d11 -ldxgi -ld3dcompiler_47 -lgdi32 -luser32
+    "${compiler[@]}" c++ -std=c++20 -target "$cpu-windows-gnu" -O2 -s -fno-exceptions -fno-rtti \
+        -shared -o "out/guest/pntui$suffix.dll" out/pocketnt-source/driver/ui/{tracker.cpp,pntui.def}
     "${compiler[@]}" c++ -std=c++20 -target "$cpu-windows-gnu" -O2 -s -fno-exceptions -fno-rtti \
         -shared -o "out/guest/pntsxs$suffix.dll" out/pocketnt-source/driver/sxs/{cache.cpp,pntsxs.rc,pntsxs.def} \
         -lole32 -lshlwapi -luser32

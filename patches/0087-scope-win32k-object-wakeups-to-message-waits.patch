@@ -1,21 +1,14 @@
-diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
-@@ -1034,7 +1034,12 @@
-     if (n > 63) return 0xFFFFFFFF;
-     const u64* hs = c.arg(1) ? gp<u64>(c.arg(1)) : nullptr;
-     u64 end = ms == 0xFFFFFFFF ? ~0ull : now_ms() + ms;
--    ObjectWakeup listen(&q.ev.seq);
-+    // A pure message wait is notified by its queue. Kernel objects are only
-+    // relevant when the caller waits for handles or permits an alert.
-+    static const bool broadcast = std::getenv("POCKETNT_WAKE_ALL_MESSAGE_WAITS") != nullptr;
-+    std::optional<ObjectWakeup> listen;
-+    if (broadcast || (ms && (n || (flags & 2 /*MWMO_ALERTABLE*/)))) listen.emplace(&q.ev.seq);
+@@ -1095,6 +1095,7 @@
+     // A message that another thread sends ends the wait, too, though it is answered here. The shell's thread that is told which
+     // folders the desktop and Explorer show starts to watch them only then.
+     u32 sent = 0;
 +    const bool measure = startup_services_enabled() && startup_counting();
      for (;;) {
          u32 seen = q.ev.seq.load();
-         receive_sent(c, q);
-@@ -1053,7 +1058,16 @@
+         if (receive_sent(c, q)) sent = QS_SENDMESSAGE;
+@@ -1115,7 +1116,16 @@
          u64 wait = std::min<u64>(end - t, 1000);
          if (mask & QS_TIMER) wait = timer_wait(q, wait, (flags & 4) ? 0 : q.timers_seen);
          u32 depth = user_unlock_all();

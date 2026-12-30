@@ -1,8 +1,6 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index e7c81de..6094cdc 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -1122,6 +1122,15 @@ struct CacheRanges {
+@@ -1134,6 +1134,15 @@
      }
  };
  
@@ -18,7 +16,7 @@ index e7c81de..6094cdc 100644
  struct Submission {
      CacheRanges before, after;
      VkCommandPool pool = {};
-@@ -1133,6 +1142,7 @@ struct Submission {
+@@ -1145,6 +1154,7 @@
      std::vector<Finished> queries;
      std::vector<Place> read_at;
      std::vector<u64> read_size;
@@ -26,7 +24,7 @@ index e7c81de..6094cdc 100644
      u32 serial = 0;
  };
  std::mutex g_mu;
-@@ -1174,6 +1184,7 @@ void completion_thread() {
+@@ -1186,6 +1196,7 @@
          if (r != VK_SUCCESS) die("the GPU has stopped", r);
          s->after.sync();
          for (size_t i = 0; i < s->read_at.size(); ++i) sync_range(s->read_at[i], s->read_size[i], false);
@@ -34,7 +32,7 @@ index e7c81de..6094cdc 100644
          for (auto& q : s->queries) finish_query(q);
          std::atomic_thread_fence(std::memory_order_seq_cst);
          g_header->completed = s->serial;
-@@ -1224,6 +1235,7 @@ void start_submission() {
+@@ -1236,6 +1247,7 @@
          s->queries.clear();
          s->read_at.clear();
          s->read_size.clear();
@@ -42,7 +40,7 @@ index e7c81de..6094cdc 100644
          vkResetFences(g_dev, 1, &s->fence);
          vkResetCommandPool(g_dev, s->pool, 0);
          for (auto p : s->pools) vkResetDescriptorPool(g_dev, p, 0);
-@@ -2583,12 +2595,89 @@ VkBufferImageCopy region(const TransferCmd& c, const Image& im) {
+@@ -2612,10 +2624,87 @@
      r.bufferOffset = c.at.offset;
      r.bufferRowLength = c.row_pitch / im.format.bytes * block;
      r.bufferImageHeight = c.slice_pitch && c.row_pitch ? c.slice_pitch / c.row_pitch * block : 0;
@@ -51,8 +49,8 @@ index e7c81de..6094cdc 100644
      r.imageOffset = {int(c.x), int(c.y), int(c.z)};
      r.imageExtent = {c.w, c.h, c.d};
      return r;
- }
- 
++}
++
 +// Vulkan transfers each depth/stencil aspect separately. The guest stores D24 in the
 +// low 24 bits with stencil in the high byte, or float depth followed by stencil and padding.
 +template<bool upload>
@@ -128,12 +126,10 @@ index e7c81de..6094cdc 100644
 +        g_now->depth_stencil_reads.push_back(t);
 +    }
 +    return true;
-+}
-+
+ }
+ 
  void upload_decoded(const TransferCmd& k, const Image& im) {
-     static constexpr u32 kTexel[8] = {0, 4, 4, 4, 1, 2, 8, 4};
-     u32 which = im.format.decode, texel = kTexel[which], block = im.format.bytes, bw = (k.w + 3) / 4, bh = (k.h + 3) / 4, row = bw * 4 * texel;
-@@ -3163,6 +3252,11 @@ void run(const Command* c) {
+@@ -3211,6 +3300,11 @@
              else log("[gpu] reading back format %u is not implemented", im->is.format);
              break;
          }
@@ -145,7 +141,7 @@ index e7c81de..6094cdc 100644
          auto r = region(k, *im);
          if (g_arenas[k.at.arena].sync_cache && k.w && k.h && k.d) {
              // A subrectangle may start part way into a row. Stop at the last block copied.
-@@ -3176,12 +3270,9 @@ void run(const Command* c) {
+@@ -3224,12 +3318,9 @@
          u64 bytes = u64(k.slice_pitch ? k.slice_pitch : k.row_pitch) * k.d;
          sync_range(k.at, bytes, true);
          VkBuffer b = g_arenas[k.at.arena].buffer;
@@ -160,29 +156,27 @@ index e7c81de..6094cdc 100644
              g_now->read_at.push_back(k.at);
              g_now->read_size.push_back(bytes);
          }
-diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
-index 29e7d3f..2581daa 100644
 --- a/driver/umd/main.cpp
 +++ b/driver/umd/main.cpp
-@@ -26,6 +26,9 @@ FormatInfo format_info(u32 f) {
-     if (f >= 94 && f <= 99) return {16, 4};
-     return {u8(f == 85 || f == 86 || f == 115 ? 2 : 4), 1};
- }
+@@ -30,6 +30,9 @@
+ // images, which shaders see as two anyway.
+ bool planar(u32 f) { return f >= 103 && f <= 105; }
+ u32 plane_format(u32 f, u32 plane) { return f == 103 ? (plane ? 49 : 61) : plane ? 35 : 56; }  // R8, R8G8, R16, R16G16
 +bool packed_depth_stencil(u32 format) {
 +    return (format >= 19 && format <= 22) || (format >= 44 && format <= 47);  // D32S8 and D24S8 families
 +}
  u32 max_u(u32 a, u32 b) { return a > b ? a : b; }
  u32 min_u(u32 a, u32 b) { return a < b ? a : b; }
  
-@@ -44,6 +47,7 @@ struct Resource {
-     Slice written;    // how many bytes stream output has put in this buffer
+@@ -49,6 +52,7 @@
      Slice memory;     // a buffer's, a staging or dynamic texture's
+     Slice shown;      // of a swap chain's last buffer: the frame that is on the screen, as the present has copied it
      u32 busy;         // the last submission that uses a staging resource
 +    u32 depth_readback;  // the last submission that packs depth and stencil into staging memory
      u32 mapped;       // which part of a dynamic texture
      Surface* surface;
      UINT opened;      // the kernel's handle, of a texture that another device has made
-@@ -501,7 +505,12 @@ void copy_part(Use& u, Resource& to, u32 to_sub, u32 x, u32 y, u32 z, Resource&
+@@ -564,7 +568,12 @@
          u32 at = offset(to, to_sub, x, y, z, q);
          transfer(u, Op::ImageReadback, from, from_sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, to.memory.place(at), q.row, q.slice);
          to.busy = u.c.serial();

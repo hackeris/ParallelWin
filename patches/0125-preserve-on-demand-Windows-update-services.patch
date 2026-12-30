@@ -1,0 +1,13 @@
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -1074,9 +1074,8 @@
+ static const std::unordered_set<std::u16string>& disabled_services() {
+     // services.exe starts the first ones by itself, whatever the registry says about when. They look
+     // after packaged apps, devices and network adapters. The search index needs the first one.
+-    // Delivery Optimization and Windows Update Medic cannot run here and stall delayed-autostart services.
+     static const std::unordered_set<std::u16string> disabled = {u"DEVICEINSTALL", u"NETSETUPSVC",
+-                                                                u"WSEARCH", u"DOSVC", u"WAASMEDICSVC"};
++                                                                u"WSEARCH"};
+     return disabled;
+ }
+ 

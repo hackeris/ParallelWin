@@ -1,8 +1,6 @@
-diff --git a/kernel/src/explorer_startup.hpp b/kernel/src/explorer_startup.hpp
-index 1924a78..2e91dd6 100644
 --- a/kernel/src/explorer_startup.hpp
 +++ b/kernel/src/explorer_startup.hpp
-@@ -65,6 +65,7 @@ public:
+@@ -65,6 +65,7 @@
               static_cast<int>(detail_.size()), detail_.empty() ? "" : detail_.data());
          real_ = 0;
      }
@@ -10,14 +8,12 @@ index 1924a78..2e91dd6 100644
      void child(int pid) { child_ = pid; }
  private:
      const char* phase_;
-diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
-index 032182e..36d6866 100644
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
-@@ -321,7 +321,13 @@ void receive_sent(Call& c, Queue& q) {
-         case Sent::Notify:
+@@ -327,7 +327,13 @@
          case Sent::Callback:
              if (w) {
+                 any = true;
 +                char detail[80]{};
 +                if (s->startup_enqueue)
 +                    std::snprintf(detail, sizeof detail, "enqueue=%llu message=0x%04x",
@@ -28,7 +24,7 @@ index 032182e..36d6866 100644
                  s = q.handling[depth];  // ReplyMessage puts another one here
                  s->result = r;
              }
-@@ -454,6 +460,13 @@ u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bo
+@@ -470,6 +476,13 @@
      s->wp = wp;
      s->lp = foreign ? m.lp : lp;
      s->from = me;
@@ -42,7 +38,7 @@ index 032182e..36d6866 100644
      to->sent.push_back(s);
      to->notify(QS_SENDMESSAGE);
      u64 end = timeout_ms ? now_ms() + timeout_ms : ~0ull;
-@@ -466,6 +479,7 @@ u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bo
+@@ -482,6 +495,7 @@
              s->orphan = true;
              // The receiver may still read the data: leave it to it.
              m.shm = 0;
@@ -50,7 +46,7 @@ index 032182e..36d6866 100644
              return 0;
          }
          u32 seen = q.ev.seq.load();
-@@ -480,6 +494,7 @@ u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bo
+@@ -496,6 +510,7 @@
  #endif
          user_relock(depth);
      }
@@ -58,13 +54,11 @@ index 032182e..36d6866 100644
      u64 r = s->result;
      shm_delete(s);
      if (foreign) m.finish(r, false);
-diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
-index 22b42e6..c0f828a 100644
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
-@@ -223,6 +223,7 @@ struct Sent {
-     u64 wp = 0, lp = 0, result = 0;
+@@ -235,6 +235,7 @@
      u64 callback = 0, data = 0;
+     Rect at;  // Place: where to; msg has the flags, wp the window before it. Show has its command in msg
      u64 text = 0;  // what lp points to, where nobody waits: it goes with the message
 +    u64 startup_enqueue = 0;  // realtime timestamp of a traced synchronous send
      u32 from = 0;  // sender's thread

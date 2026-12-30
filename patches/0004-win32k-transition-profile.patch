@@ -1,8 +1,6 @@
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 6a39d5b..421f9bb 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -255,16 +255,20 @@ static void count_call(u32 ssn, u64 ns) {
+@@ -255,16 +255,20 @@
  }
  
  #ifdef __OHOS__
@@ -25,7 +23,7 @@ index 6a39d5b..421f9bb 100644
  struct ExplorerTrace {
      char magic[8];
      u64 realtime;
-@@ -274,7 +278,9 @@ struct ExplorerTrace {
+@@ -274,7 +278,9 @@
      ExplorerEvent events[kTraceCapacity];
  };
  
@@ -36,7 +34,7 @@ index 6a39d5b..421f9bb 100644
  
  u64 timestamp(clockid_t clock) {
      timespec stamp{};
-@@ -293,7 +299,7 @@ ExplorerTrace* open_explorer_trace(const char* directory) {
+@@ -293,7 +299,7 @@
      if (mapping == MAP_FAILED) return nullptr;
  
      auto* trace = new (mapping) ExplorerTrace;
@@ -45,7 +43,7 @@ index 6a39d5b..421f9bb 100644
      trace->realtime = timestamp(CLOCK_REALTIME);
      trace->monotonic = timestamp(CLOCK_MONOTONIC);
      trace->claimed = 0;
-@@ -310,8 +316,7 @@ ExplorerTrace* armed_explorer_trace(const char* directory) {
+@@ -310,8 +316,7 @@
      }();
      if (!explorer) return nullptr;
  
@@ -55,7 +53,7 @@ index 6a39d5b..421f9bb 100644
  
      static std::atomic<u64> next_check{0};
      u64 check = next_check.load(std::memory_order_relaxed);
-@@ -328,7 +333,7 @@ ExplorerTrace* armed_explorer_trace(const char* directory) {
+@@ -328,7 +333,7 @@
      if (count != 1 || mode != '2') return nullptr;
  
      static ExplorerTrace* trace = open_explorer_trace(directory);
@@ -64,7 +62,7 @@ index 6a39d5b..421f9bb 100644
      return trace;
  }
  
-@@ -348,6 +353,8 @@ public:
+@@ -348,6 +353,8 @@
          __atomic_store_n(&event->began, timestamp(CLOCK_MONOTONIC), __ATOMIC_RELEASE);
      }
  
@@ -73,10 +71,11 @@ index 6a39d5b..421f9bb 100644
      ~ExplorerCall() {
          if (event)
              __atomic_store_n(&event->finished, timestamp(CLOCK_MONOTONIC), __ATOMIC_RELEASE);
-@@ -357,6 +364,18 @@ private:
+@@ -356,6 +363,18 @@
+ private:
      ExplorerEvent* event = nullptr;
  };
- }
++}
 +
 +u64 explorer_trace_time() {
 +    return active_explorer_trace.load(std::memory_order_relaxed) ? timestamp(CLOCK_MONOTONIC) : 0;
@@ -88,11 +87,10 @@ index 6a39d5b..421f9bb 100644
 +    event->dispatched = dispatched;
 +    event->resuming = resuming;
 +    __atomic_store_n(&event->restored, timestamp(CLOCK_MONOTONIC), __ATOMIC_RELEASE);
-+}
+ }
  #endif
  
- // The entry and return can be separated by other threads or nested callbacks.
-@@ -370,20 +389,21 @@ static NtTrace nt_trace_mode() {
+@@ -370,20 +389,21 @@
      return NtTrace::Off;
  }
  
@@ -118,7 +116,7 @@ index 6a39d5b..421f9bb 100644
  #endif
      u64 r;
      // A thread becomes a GUI thread on its first win32k call.
-@@ -464,7 +484,7 @@ void dispatch_syscall(u32 ssn, Call& c) {
+@@ -464,7 +484,7 @@
          r = (ssn & 0x1000) ? 0 : st::NOT_IMPLEMENTED;
      }
      if (user) win32k::user_unlock();
@@ -127,11 +125,9 @@ index 6a39d5b..421f9bb 100644
          if (c.replaced)
              logf("[nt1] %d %llu %llu %04x %s replaced", getpid(), tid, id, ssn, syscall_name(ssn));
          else
-diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
-index 94697ed..06dcfcf 100644
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -26,7 +26,13 @@ void bind_syscalls(u64 image_base, const char* image_name);
+@@ -32,7 +32,13 @@
  constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
  int patched_syscall(u64 pc);
  #endif
@@ -146,20 +142,18 @@ index 94697ed..06dcfcf 100644
  void log_recent_syscalls(u32 count);  // the last ones, kept at -v and above
  const char* syscall_name(u32 ssn);
  u32 syscall_number(std::string_view name);  // of ntdll.dll
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 66c29bc..f07ea10 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -480,7 +480,7 @@ static bool pass_over(ucontext_t* uc, u64 addr) {
-     return true;
- }
+@@ -484,7 +484,7 @@
+ static void on_sigsys(int, siginfo_t* si, void* ucv);
  
+ #endif
 -static void run_nt_service(ucontext_t* uc, u32 number);
 +static void run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample = nullptr);
  
  #ifdef __OHOS__
  // Win32k may call into guest Windows code and wait for NtCallbackReturn.
-@@ -489,16 +489,19 @@ constexpr size_t kDispatchStack = 512 * 1024;
+@@ -493,16 +493,19 @@
  struct Win32kCall {
      ucontext_t guest;
      u32 number;
@@ -182,7 +176,7 @@ index 66c29bc..f07ea10 100644
      auto& target = uc->uc_mcontext;
      std::memcpy(target.regs, saved->uc_mcontext.regs, sizeof(target.regs));
      target.sp = saved->uc_mcontext.sp;
-@@ -507,16 +510,21 @@ static void resume_guest_thread(int, siginfo_t*, void* context) {
+@@ -511,16 +514,21 @@
      if (auto* dst = fpsimd_of(uc))
          if (auto* src = fpsimd_of(const_cast<ucontext_t*>(saved))) *dst = *src;
      uc->uc_sigmask = saved->uc_sigmask;
@@ -206,7 +200,7 @@ index 66c29bc..f07ea10 100644
      const size_t depth = t_self->callouts.size();
      while (t_dispatch_stacks.size() <= depth) {
          void* stack = mmap(nullptr, kDispatchStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-@@ -526,6 +534,7 @@ static void schedule_win32k(ucontext_t* uc, u32 number) {
+@@ -530,6 +538,7 @@
      auto* call = t_dispatch_stacks[depth];
      std::memcpy(&call->guest, uc, sizeof(call->guest));
      call->number = number;
@@ -214,7 +208,7 @@ index 66c29bc..f07ea10 100644
      auto& m = uc->uc_mcontext;
      m.pc = reinterpret_cast<u64>(dispatch_win32k);
      m.sp = reinterpret_cast<u64>(call) + kDispatchStack;
-@@ -1089,10 +1098,10 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
+@@ -1119,10 +1128,10 @@
      ke::thread_ended(th->tid);
  }
  

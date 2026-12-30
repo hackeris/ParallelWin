@@ -1,6 +1,6 @@
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -969,10 +969,9 @@
+@@ -1107,10 +1107,9 @@
              set_dword(n, u"Type", 0x20);  // SERVICE_WIN32_SHARE_PROCESS
              break;                        // the values moved
          }
@@ -11,6 +11,6 @@
 +    // Keep the session manager in the image's COM Infrastructure group.
 +    // Delaying it makes clients of TermSrvReadyEvent wait for unrelated
 +    // auto-start services and their network timeouts.
-     static const std::unordered_set<std::u16string> automatic = {u"RPCSS", u"RPCEPTMAPPER", u"DCOMLAUNCH", u"POWER",
-                                                                  u"DNSCACHE", u"NSI", u"LSM"};
      RegValue *start = nullptr, *account = nullptr;
+     u32 type = 0;
+     for (auto& v : n.values) {

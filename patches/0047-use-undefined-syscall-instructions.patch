@@ -1,8 +1,6 @@
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 3784bc8..6238024 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -61,12 +61,24 @@ std::atomic<const Stubs*> g_patched[3];
+@@ -61,12 +61,24 @@
  }  // namespace
  
  #ifdef __OHOS__
@@ -28,7 +26,7 @@ index 3784bc8..6238024 100644
              return static_cast<int>(it->second);
      }
      return -1;
-@@ -272,7 +284,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -272,7 +284,7 @@
  SyscallRegistration::SyscallRegistration(const char* name, Handler h) { registry()[name] = h; }
  
  #ifdef __OHOS__
@@ -37,7 +35,7 @@ index 3784bc8..6238024 100644
  // unregistered thread. Only patch native exports whose SVC is followed by RET.
  struct DirectLeafPatch {
      u64 site, fallback;
-@@ -303,10 +315,10 @@ static std::vector<DirectLeafPatch> install_direct_leaves(const Stubs& sites) {
+@@ -303,10 +315,10 @@
          if (offset < -(1ll << 27) || offset >= (1ll << 27)) continue;
          const u32 insns[] = {
              0x580000d0,  // ldr x16, address at +24
@@ -50,7 +48,7 @@ index 3784bc8..6238024 100644
              0xd65f03c0,  // ret
          };
          std::memcpy(gp<void>(veneer), insns, sizeof(insns));
-@@ -337,7 +349,7 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
+@@ -337,7 +349,7 @@
          if (!nt_success(vm.protect(page, size, PAGE_READWRITE, original)))
              fatal("cannot prepare Windows NT stubs in %s", image_name);
          do {
@@ -59,13 +57,11 @@ index 3784bc8..6238024 100644
              if (branch != direct.end() && branch->site == i->first)
                  instruction = (branch++)->branch;
              *gp<u32>(i->first) = instruction;
-diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
-index de36135..2b769e3 100644
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -22,9 +22,10 @@ struct SyscallRegistration {
- // Binds every Nt* export of a loaded image that is a system call stub.
- void bind_syscalls(u64 image_base, const char* image_name);
+@@ -28,9 +28,10 @@
+ inline bool g_untrapped = false;
+ constexpr bool is_service_call(u32 insn) { return (insn & 0xFFE0001F) == kSvc || (insn & 0xFFE0001F) == kHvc; }
  #ifdef __OHOS__
 -// An ARM64 Windows stub rewritten in the guest mapping to BRK, with its original SVC number.
 +// An ARM64 Windows stub rewritten in the guest mapping to a fault instruction, with its original SVC number.
@@ -75,20 +71,18 @@ index de36135..2b769e3 100644
  void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
  void register_win32k_leaf_stack(Thread& th);
  void unregister_win32k_leaf_stack();
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 9d9326c..48a28fc 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -602,7 +602,7 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+@@ -622,7 +622,7 @@
      }
-     if (sig == SIGSEGV && host_pc(pc) && pass_over(uc, reinterpret_cast<u64>(si->si_addr))) return;
+     if (sig == SIGSEGV && host_pc(pc) && pass_over(uc, at)) return;
  #ifdef __OHOS__
 -    if (sig == SIGTRAP && t_self) {
 +    if (t_self && sig == syscall_trap_signal()) {
          const int number = patched_syscall(pc);
          if (number >= 0) {
              uc->uc_mcontext.pc += 4;
-@@ -1351,7 +1351,7 @@ void trap_init() {
+@@ -1416,7 +1416,7 @@
      sa.sa_sigaction = resume_guest_thread;
      if (sigaction(guest_resume_signal(), &sa, nullptr) != 0)
          fatal("cannot install the guest continuation signal: %s", strerror(errno));
@@ -97,8 +91,6 @@ index 9d9326c..48a28fc 100644
  #endif
  }
  
-diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
-index 5c18c3f..becdb2d 100644
 --- a/kernel/src/win32k_leaf.S
 +++ b/kernel/src/win32k_leaf.S
 @@ -1,6 +1,6 @@

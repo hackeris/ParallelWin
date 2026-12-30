@@ -27,7 +27,8 @@ if [[ -f "$dst/.port-inputs" && $(<"$dst/.port-inputs") == "$stamp" ]]; then
 fi
 work=$(mktemp -d out/pocketnt-source.XXXXXXXX)
 trap 'if [[ -n "$work" ]]; then python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$work"; fi' EXIT
-git -C "$ref" archive "$revision" LICENSE ADDITIONAL-TERMS.md kernel setup shell driver/common driver/gpu driver/sxs driver/umd scripts/make_rootfs.py |
+git -C "$ref" archive "$revision" LICENSE ADDITIONAL-TERMS.md kernel setup shell \
+    driver/common driver/glicd driver/gpu driver/sxs driver/ui driver/umd scripts/make_rootfs.py |
     tar -x -C "$work"
 for patch_file in patches/*.patch; do
     patch -s -d "$work" -p1 --batch --forward --fuzz=0 --no-backup-if-mismatch < "$patch_file"

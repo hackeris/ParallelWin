@@ -1,5 +1,3 @@
-diff --git a/kernel/src/nls.cpp b/kernel/src/nls.cpp
-index af1bdf4..4740740 100644
 --- a/kernel/src/nls.cpp
 +++ b/kernel/src/nls.cpp
 @@ -1,5 +1,6 @@
@@ -17,7 +15,7 @@ index af1bdf4..4740740 100644
  
  namespace pn {
  
-@@ -182,11 +184,25 @@ const Language& installed_language() {
+@@ -182,11 +184,25 @@
          {u"zh-CN", 0x804, 936, 936, u"Microsoft YaHei UI"},
          {u"zh-TW", 0x404, 950, 950, u"Microsoft JhengHei UI", "msjh.ttc"}, {u"en-US", 0x409, 1252, 437}};
      static const Language* const found = [] {
@@ -25,6 +23,7 @@ index af1bdf4..4740740 100644
 -            ResolvedPath rp;
 -            const std::u16string file = std::u16string(u"C:\\Windows\\System32\\") + l.name + u"\\user32.dll.mui";
 -            if (nt_success(resolve_nt_path(file, rp)) && rp.exists) return &l;
+-        }
 +        // All workers in the desktop use the same installed Windows and code pages.
 +        // Discover the language once for that session and publish only its numeric ID.
 +        auto& locale = win32k::shared_state<std::atomic<u32>>(win32k::SLOT_LANGUAGE);
@@ -41,22 +40,20 @@ index af1bdf4..4740740 100644
 +            }
 +            u32 unset = 0;
 +            if (!locale.compare_exchange_strong(unset, chosen, std::memory_order_relaxed)) chosen = unset;
-         }
++        }
 +        for (const auto& language : kLanguages)
 +            if (language.lcid == chosen) return &language;
          return &std::end(kLanguages)[-1];
      }();
      return *found;
-diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
-index 5a7d132..272c8a5 100644
 --- a/kernel/src/win32k/session.hpp
 +++ b/kernel/src/win32k/session.hpp
-@@ -134,7 +134,7 @@ enum Slot {
+@@ -134,7 +134,7 @@
      SLOT_SHARED, SLOT_USER_ATOMS, SLOT_GLOBAL_ATOMS, SLOT_CLASSES, SLOT_WINDOWS, SLOT_QUEUES, SLOT_MENUS,
      SLOT_CURSORS, SLOT_INPUT, SLOT_CARET, SLOT_ACCELS, SLOT_SCROLL, SLOT_CLIPBOARD, SLOT_DISPLAY, SLOT_HOOKS, SLOT_MSGMAPS,
      SLOT_SOCKETS, SLOT_KE, SLOT_ALPC, SLOT_REGISTRY, SLOT_LOGONS, SLOT_SESSION_DIBS, SLOT_API_HOOK, SLOT_PROC_HANDLES,
--    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_PIPE_WRITES,
-+    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_PIPE_WRITES, SLOT_LANGUAGE,
+-    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_PIPE_WRITES, SLOT_PADS,
++    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_PIPE_WRITES, SLOT_PADS, SLOT_LANGUAGE,
      SLOT_COUNT = 32,
  };
  u64& session_slot(int i);

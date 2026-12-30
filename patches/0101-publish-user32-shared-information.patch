@@ -22,7 +22,7 @@
  #include "gdi.hpp"
  #include "window.hpp"
  
-@@ -183,6 +184,42 @@
+@@ -184,6 +185,42 @@
      return 1;
  }
  
@@ -65,7 +65,7 @@
  NTSTATUS user_connect(u64 info, u32 size) {
      gdi_connect();
      the_monitor();
-@@ -191,17 +228,24 @@
+@@ -192,17 +229,24 @@
          PN_INFO("[win32k] user connect: %u bytes of connection information is too little", size);
          return st::INFO_LENGTH_MISMATCH;
      }
@@ -88,9 +88,9 @@
 +    const NTSTATUS status = publish_shared_info(table);
 +    if (!nt_success(status)) return status;
 +#endif
+     user32_loaded();
      PN_INFO("[win32k] process connected to the user server");
      return st::SUCCESS;
- }
 --- a/kernel/src/win32k/thread.cpp
 +++ b/kernel/src/win32k/thread.cpp
 @@ -46,7 +46,8 @@

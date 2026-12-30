@@ -1,7 +1,6 @@
-diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
 --- a/kernel/src/boot.cpp
 +++ b/kernel/src/boot.cpp
-@@ -638,7 +638,7 @@
+@@ -650,7 +650,7 @@
      g_ntdll.KiUserEmulationDispatcher = pe_export(nb, "KiUserEmulationDispatcher");
      g_ntdll.LdrSystemDllInitBlock = pe_export(nb, "LdrSystemDllInitBlock");
      if (!g_ntdll.LdrInitializeThunk || !g_ntdll.RtlUserThreadStart) fatal("ntdll.dll lacks its entry points");
@@ -10,7 +9,7 @@ diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
      if (g_wow) {
          auto other = open_image_section(u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll", s);
          if (!other || !nt_success(s = map_image(other, g_ntdll32))) fatal("cannot map the 32-bit ntdll.dll (0x%x)", s);
-@@ -903,6 +903,9 @@
+@@ -921,6 +921,9 @@
          child_report_ready(p, pp, th->tid);
          StartupSpan resume("child-wait-resume", program != nullptr, program ? program : "");
          child_wait_resume();
@@ -20,10 +19,76 @@ diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
      }
      run_initial_thread(th.get(), ctx);
  }
-diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+--- /dev/null
++++ b/kernel/src/child_stubs.hpp
+@@ -0,0 +1,64 @@
++// ARM64 NT entries copied into a suspended guest before its first thread runs.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <iterator>
++#include <map>
++
++#include "vm.hpp"
++
++namespace pn {
++
++// A write can be split at either the source or the destination page boundary.
++// Keep the union of successful byte ranges. Gaps must not contribute bytes from
++// an unrelated instruction, even if both writes touched the same page.
++class ChildStubWrites {
++    std::map<u64, u64> ranges_;  // start -> exclusive end
++
++public:
++    void note(u64 start, u64 size) {
++        if (!size || start > AddressSpace::kHighestUserAddress ||
++            size - 1 > AddressSpace::kHighestUserAddress - start) return;
++        auto it = ranges_.upper_bound(start);
++        if (it != ranges_.begin() && std::prev(it)->second >= start) --it;
++        else it = ranges_.emplace_hint(it, start, start);
++        it->second = std::max(it->second, start + size);
++        auto next = std::next(it);
++        while (next != ranges_.end() && next->first <= it->second) {
++            it->second = std::max(it->second, next->second);
++            next = ranges_.erase(next);
++        }
++    }
++
++    // Read the final bytes once, after the launcher has finished changing
++    // them and their protection. Never read a guard page or join allocations.
++    template<class Visitor>
++    void visit(AddressSpace& vm, Visitor emit) const {
++        std::array<u32, kPage / sizeof(u32)> words;
++        for (auto [start, end] : ranges_) {
++            u32 previous = 0;
++            u64 allocation = 0;
++            for (u64 at = align_up(start, 4), limit = align_down(end, 4); at < limit;) {
++                const u64 n = std::min(limit - at, kPage - at % kPage);
++                MemInfo info{};
++                if (!vm.query(at, info) || info.State != MEM_COMMIT || info.Type != MEM_PRIVATE ||
++                    !(info.Protect & 0xF0) || (info.Protect & PAGE_GUARD) ||
++                    vm.copy_guest(at, words.data(), n, false) != n) {
++                    previous = 0;
++                } else {
++                    if (allocation != info.AllocationBase) previous = 0;
++                    allocation = info.AllocationBase;
++                    for (u64 i = 0; i < n / 4; ++i) {
++                        if ((previous & 0xFFE0001F) == 0xD4000001 && words[i] == 0xD65F03C0)  // SVC, RET
++                            emit(at + i * 4 - 4, (previous >> 5) & 0xFFFF);
++                        previous = words[i];
++                    }
++                }
++                at += n;
++            }
++        }
++    }
++};
++
++}  // namespace pn
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
-@@ -879,6 +879,7 @@
+@@ -881,6 +881,7 @@
              if (!write) a.bytes.resize(size);
              a.a[0] = as.copy_guest(q.a[0], write ? q.bytes.data() : a.bytes.data(), size, write);
              if (!write) a.bytes.resize(a.a[0]);
@@ -31,27 +96,6 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
              a.status = a.a[0] == size ? st::SUCCESS : st::PARTIAL_COPY;
              break;
          }
-diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
---- a/kernel/src/syscall.hpp
-+++ b/kernel/src/syscall.hpp
-@@ -20,12 +20,15 @@
- };
- 
- // Binds every Nt* export of a loaded image that is a system call stub.
--void bind_syscalls(u64 image_base, const char* image_name);
-+void bind_syscalls(u64 image_base, const char* image_name, bool child = false);
- #ifdef __OHOS__
- // An ARM64 Windows stub rewritten in the guest mapping to a fault instruction, with its original SVC number.
- constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
- int patched_syscall(u64 pc);
- int syscall_trap_signal();
-+// ARM64 child initialization, between mapping ntdll and entering the initial thread.
-+void note_child_write(u64 address, u64 size);
-+void finish_child_syscalls();
- void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
- void register_win32k_leaf_stack(Thread& th);
- void unregister_win32k_leaf_stack();
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
 @@ -21,8 +21,10 @@
@@ -141,72 +185,24 @@ diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
          return;
      }
      // Resolve names and service numbers from the native view. The x64
-diff --git a/kernel/src/child_stubs.hpp b/kernel/src/child_stubs.hpp
-new file mode 100644
---- /dev/null
-+++ b/kernel/src/child_stubs.hpp
-@@ -0,0 +1,64 @@
-+// ARM64 NT entries copied into a suspended guest before its first thread runs.
-+#pragma once
-+
-+#include <algorithm>
-+#include <array>
-+#include <iterator>
-+#include <map>
-+
-+#include "vm.hpp"
-+
-+namespace pn {
-+
-+// A write can be split at either the source or the destination page boundary.
-+// Keep the union of successful byte ranges. Gaps must not contribute bytes from
-+// an unrelated instruction, even if both writes touched the same page.
-+class ChildStubWrites {
-+    std::map<u64, u64> ranges_;  // start -> exclusive end
-+
-+public:
-+    void note(u64 start, u64 size) {
-+        if (!size || start > AddressSpace::kHighestUserAddress ||
-+            size - 1 > AddressSpace::kHighestUserAddress - start) return;
-+        auto it = ranges_.upper_bound(start);
-+        if (it != ranges_.begin() && std::prev(it)->second >= start) --it;
-+        else it = ranges_.emplace_hint(it, start, start);
-+        it->second = std::max(it->second, start + size);
-+        auto next = std::next(it);
-+        while (next != ranges_.end() && next->first <= it->second) {
-+            it->second = std::max(it->second, next->second);
-+            next = ranges_.erase(next);
-+        }
-+    }
-+
-+    // Read the final bytes once, after the launcher has finished changing
-+    // them and their protection. Never read a guard page or join allocations.
-+    template<class Visitor>
-+    void visit(AddressSpace& vm, Visitor emit) const {
-+        std::array<u32, kPage / sizeof(u32)> words;
-+        for (auto [start, end] : ranges_) {
-+            u32 previous = 0;
-+            u64 allocation = 0;
-+            for (u64 at = align_up(start, 4), limit = align_down(end, 4); at < limit;) {
-+                const u64 n = std::min(limit - at, kPage - at % kPage);
-+                MemInfo info{};
-+                if (!vm.query(at, info) || info.State != MEM_COMMIT || info.Type != MEM_PRIVATE ||
-+                    !(info.Protect & 0xF0) || (info.Protect & PAGE_GUARD) ||
-+                    vm.copy_guest(at, words.data(), n, false) != n) {
-+                    previous = 0;
-+                } else {
-+                    if (allocation != info.AllocationBase) previous = 0;
-+                    allocation = info.AllocationBase;
-+                    for (u64 i = 0; i < n / 4; ++i) {
-+                        if ((previous & 0xFFE0001F) == 0xD4000001 && words[i] == 0xD65F03C0)  // SVC, RET
-+                            emit(at + i * 4 - 4, (previous >> 5) & 0xFFFF);
-+                        previous = words[i];
-+                    }
-+                }
-+                at += n;
-+            }
-+        }
-+    }
-+};
-+
-+}  // namespace pn
+--- a/kernel/src/syscall.hpp
++++ b/kernel/src/syscall.hpp
+@@ -20,7 +20,7 @@
+ };
+ 
+ // Binds every Nt* export of a loaded image that is a system call stub.
+-void bind_syscalls(u64 image_base, const char* image_name);
++void bind_syscalls(u64 image_base, const char* image_name, bool child = false);
+ 
+ // Windows' DLLs call a service with svc #number, which the seccomp filter of trap.cpp turns into a signal. Where Linux does not pass
+ // every one to the filter, map_image() makes them hvc #number, which no program may use, so that it faults.
+@@ -32,6 +32,9 @@
+ constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
+ int patched_syscall(u64 pc);
+ int syscall_trap_signal();
++// ARM64 child initialization, between mapping ntdll and entering the initial thread.
++void note_child_write(u64 address, u64 size);
++void finish_child_syscalls();
+ void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
+ void register_win32k_leaf_stack(Thread& th);
+ void unregister_win32k_leaf_stack();

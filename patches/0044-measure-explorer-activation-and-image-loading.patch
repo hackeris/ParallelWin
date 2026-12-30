@@ -1,8 +1,6 @@
-diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
-index c60c47c..ee15f5f 100644
 --- a/kernel/src/boot.cpp
 +++ b/kernel/src/boot.cpp
-@@ -588,7 +588,8 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
+@@ -600,7 +600,8 @@
      const bool time_startup = g_verbose >= 1 && log_details();
      const auto startup_began = time_startup ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
      const bool trace_startup = startup_explorer(spec.image);
@@ -12,7 +10,7 @@ index c60c47c..ee15f5f 100644
      auto& as = AddressSpace::get();
      auto& proc = process();
      proc.pid = static_cast<u64>(getpid()) * 8;
-@@ -898,6 +899,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
+@@ -916,6 +917,7 @@
      ke::start();
      if (spec.child) {
          child_report_ready(p, pp, th->tid);
@@ -20,11 +18,9 @@ index c60c47c..ee15f5f 100644
          child_wait_resume();
      }
      run_initial_thread(th.get(), ctx);
-diff --git a/kernel/src/explorer_startup.hpp b/kernel/src/explorer_startup.hpp
-index c8d48df..3518864 100644
 --- a/kernel/src/explorer_startup.hpp
 +++ b/kernel/src/explorer_startup.hpp
-@@ -17,15 +17,23 @@ inline bool startup_trace_enabled() {
+@@ -17,13 +17,21 @@
      return enabled;
  }
  
@@ -37,8 +33,8 @@ index c8d48df..3518864 100644
 +    return std::equal(path.begin(), path.end(), name.begin(), name.end(), [](char16_t a, char16_t b) {
          return (a >= u'A' && a <= u'Z' ? a + (u'a' - u'A') : a) == b;
      });
- }
- 
++}
++
 +inline bool startup_explorer(std::u16string_view path) { return startup_image_is(path, u"explorer.exe"); }
 +
 +inline const char* startup_program(std::u16string_view path, std::u16string_view cmdline) {
@@ -46,16 +42,12 @@ index c8d48df..3518864 100644
 +    if (startup_image_is(path, u"rundll32.exe") && cmdline.find(u"SHCreateLocalServerRunDll") != cmdline.npos)
 +        return "rundll32.exe";
 +    return nullptr;
-+}
-+
+ }
+ 
  inline u64 startup_clock(clockid_t clock) {
-     timespec time{};
-     return clock_gettime(clock, &time) ? 0 : u64(time.tv_sec) * 1000000000 + time.tv_nsec;
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 1d4fdc0..5322691 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -741,7 +741,7 @@ void images_init(const std::string& root, bool tidy) {
+@@ -742,7 +742,7 @@
  
  static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
      std::string_view file;
@@ -64,7 +56,7 @@ index 1d4fdc0..5322691 100644
      if (count) {
          file = sec->host_path;
          file.remove_prefix(file.find_last_of('/') + 1);
-@@ -751,10 +751,15 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
+@@ -752,10 +752,15 @@
      // A 32-bit program that looks into a 64-bit file has to get it where its pointers reach.
      const u64 below = img.wide ? zero_bits : 0;
      Origin o;
@@ -84,7 +76,7 @@ index 1d4fdc0..5322691 100644
      }
      auto& as = AddressSpace::get();
      // How much follows the image is known once it is laid out, so that is done apart first where something does.
-@@ -776,6 +781,7 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
+@@ -777,6 +782,7 @@
          s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
          if (!nt_success(s)) return s;
      }
@@ -92,7 +84,7 @@ index 1d4fdc0..5322691 100644
      if (apart) {
          std::memcpy(gp<void>(at), apart.get(), img.size_of_image);
          if (behind) std::memcpy(gp<u8>(at) + align_up(img.size_of_image, kPage), pieces.data(), pieces.size() * 4);
-@@ -784,8 +790,14 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
+@@ -785,8 +791,14 @@
          as.unmap_view(at);
          return st::INVALID_IMAGE_FORMAT;
      }
@@ -107,11 +99,9 @@ index 1d4fdc0..5322691 100644
      pieces_ready(at, img, behind);
      // Page protections: headers read-only, then each section.
      u64 hb = at, hs = align_up(img.size_of_headers, kPage);
-diff --git a/kernel/src/nt/spawn.cpp b/kernel/src/nt/spawn.cpp
-index 3df903d..c7f2a69 100644
 --- a/kernel/src/nt/spawn.cpp
 +++ b/kernel/src/nt/spawn.cpp
-@@ -121,7 +121,8 @@ std::shared_ptr<Process> remote_process(u64 handle) {
+@@ -121,7 +121,8 @@
  // descriptors; the ones in `owned` are closed here.
  static NTSTATUS start_child(const BootSpec& spec, std::vector<int> fds, const std::vector<int>& owned, const std::u16string& image_nt,
                              const Section& sec, std::shared_ptr<Process>& proc, std::shared_ptr<Thread>& th) {
@@ -121,15 +111,15 @@ index 3df903d..c7f2a69 100644
      int sv[2];
      if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return st::INSUFFICIENT_RESOURCES;
      fds[kChildCtlFd] = sv[1];
-@@ -321,6 +322,7 @@ NTSYS(NtCreateUserProcess) {
-     while (!image_nt.empty() && image_nt.back() == 0) image_nt.pop_back();
-     if (image_nt.empty()) return st::INVALID_PARAMETER;
+@@ -332,6 +333,7 @@
+     // beside it, which are for x86.
+     if (upcase(image_nt) == u"\\??\\C:\\WINDOWS\\SYSWOW64\\PNTSHELL.EXE") image_nt = u"\\??\\C:\\Windows\\System32\\pntshell.exe";
  
 +    StartupSpan prepare("parent-prepare", startup_explorer(image_nt));
      // The image must be one we can run.
      NTSTATUS s;
      auto sec = open_image_section(image_nt, s);
-@@ -436,6 +438,7 @@ NTSYS(NtCreateUserProcess) {
+@@ -448,6 +450,7 @@
  
      std::shared_ptr<Process> proc;
      std::shared_ptr<Thread> th;
@@ -137,29 +127,26 @@ index 3df903d..c7f2a69 100644
      s = start_child(spec, fds, owned, image_nt, *sec, proc, th);
      if (!nt_success(s)) return s;
      if (priority) set_priority_class(proc->host_pid, priority);
-@@ -473,6 +476,9 @@ NTSYS(NtCreateUserProcess) {
+@@ -485,6 +488,9 @@
  }
  
- void resume_remote(Thread& th) {
-+    const char* program = th.remote ? startup_program(th.remote->image_path, th.remote->command_line) : nullptr;
+ bool resume_remote(Process& p) {
++    const char* program = startup_program(p.image_path, p.command_line);
 +    StartupSpan resume("parent-resume", program != nullptr, program ? program : "");
-+    if (program) resume.child(th.remote->host_pid);
++    if (program) resume.child(p.host_pid);
      std::lock_guard lk(wait_mutex());
-     if (th.remote_started || !th.remote || th.remote->ctl < 0) return;
-     th.remote_started = true;
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index e4cfc96..4c4cd52 100644
+     if (p.remote_started || p.ctl < 0) return false;
+     p.remote_started = true;
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -1,5 +1,7 @@
+@@ -1,4 +1,6 @@
  #include "vm.hpp"
- 
-+#include "explorer_startup.hpp"
 +
++#include "explorer_startup.hpp"
+ 
  #include <sys/mman.h>
  #include <sys/stat.h>
- #include <sys/uio.h>
-@@ -469,7 +471,11 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
+@@ -469,7 +471,11 @@
  // Android does not let an app run pages of a file that were changed. They become memory of no file then, in one
  // step: other threads may be running there.
  static bool detach_from_file(u64 start, u64 end, int prot) {
@@ -171,23 +158,21 @@ index e4cfc96..4c4cd52 100644
      // With a page before and after, or it may become one with a thread's stack, which must not be run either.
      void* room = mmap(nullptr, size + 2 * kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
      if (room == MAP_FAILED) return false;
-diff --git a/kernel/src/win32k/input.cpp b/kernel/src/win32k/input.cpp
-index 6013797..8399b66 100644
 --- a/kernel/src/win32k/input.cpp
 +++ b/kernel/src/win32k/input.cpp
-@@ -5,6 +5,7 @@
- #include <cstring>
+@@ -6,6 +6,7 @@
  
+ #include "../nt/pad.hpp"
  #include "../boot.hpp"
 +#include "../explorer_startup.hpp"
  #include "../log.hpp"
  #include "../nls.hpp"
  #include "../syscall.hpp"
-@@ -328,6 +329,7 @@ void key(u8 vk, bool down, bool extended = false, char16_t types = 0) {
-     // Messages name Shift, Ctrl and Alt without the side, of which the extended bit and the scan code tell.
-     if (vk >= 0xA0 && vk <= 0xA5) vk = static_cast<u8>(0x10 + (vk - 0xA0) / 2);
+@@ -371,6 +372,7 @@
+         }
+     }
      if (quiet) return;
 +    StartupSpan enter("input-enter", vk == 13 && down && startup_trace_enabled());
-     post_input(keyboard_target(), msg, vk, lp);
+     post_input(keyboard_target(), msg, legacy_vk, lp);
  }
  

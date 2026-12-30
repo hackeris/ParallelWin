@@ -1,43 +1,3 @@
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
---- a/driver/gpu/dxbc.hpp
-+++ b/driver/gpu/dxbc.hpp
-@@ -1,5 +1,6 @@
- // Direct3D 10 and 11 shader bytecode (shader models 4 and 5) to SPIR-V.
- #pragma once
-+#include <array>
- #include <cstdint>
- #include <map>
- #include <string>
-@@ -24,7 +25,7 @@
- constexpr u32 kMostParts = 32;
- 
- // Where a slot is in its stage's descriptor set.
--constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288;
-+constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289;
- 
- struct Slot {
-     Kind kind;
-@@ -47,7 +48,10 @@
- };
- 
- // What a translation depends on besides the bytecode.
-+using BorderColors = std::map<u32, std::array<u32, 4>>;  // direct float bits by sampler slot
- struct Key {
-+    BorderColors borders;
-+    u32 sampler_limit = 0;  // physical device limit, constant across shader variants
-     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
-     u8 out[8] = {};             // pixel shader: the same for each render target
-     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
-@@ -63,7 +67,7 @@
-     u32 so_stride[4] = {};
-     u32 so_id = 0;              // which declaration that is
-     bool operator==(const Key& o) const {
--        if (texels != o.texels) return false;
-+        if (texels != o.texels || borders != o.borders) return false;
-         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
-         if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
-         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i]) return false;
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
 @@ -111,7 +111,7 @@
@@ -49,7 +9,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
      std::map<u32, Resource> srvs_, uavs_, groups_;
      std::map<u32, u32> uav_use_;  // 1 read, 2 atomic, 4 its counter
      u32 icb_ = 0;
-@@ -1570,6 +1570,32 @@
+@@ -1594,6 +1594,32 @@
          return m_.op(OpPhi, t, values);
      }
  
@@ -82,7 +42,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
      bool texture(u32 op, u32 token, const int* off) {
          bool offsets = off[0] || off[1] || off[2];
          auto offset_constant = [&](Dim d) {
-@@ -1583,7 +1609,7 @@
+@@ -1607,7 +1633,7 @@
              Operand to = operand(), at = operand(), res = operand(), smp = operand();
              Resource& r = resource(res);
              u32 si = m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}), {image(r), m_.op(OpLoad, m_.type(OpTypeSampler, {}), {samplers_[smp.idx[0].imm]})});
@@ -91,7 +51,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
              std::vector<u32> a{si, xy}, more;
              u32 bits = 0;
              bool lod = false;
-@@ -1605,7 +1631,7 @@
+@@ -1629,7 +1655,7 @@
                  int n = count(to.mask);
                  store(to, n == 1 ? v : m_.op(OpCompositeConstruct, m_.f32(n), std::vector<u32>(n, v)), F);
              } else {
@@ -100,7 +60,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
              }
              return true;
          }
-@@ -1627,7 +1653,8 @@
+@@ -1651,7 +1677,8 @@
                  a.push_back(8);
                  a.push_back(offset_constant(r.dim));
              }
@@ -110,10 +70,47 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
              return true;
          }
          case LD: case LD_MS: {
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -1,5 +1,6 @@
+ // Direct3D 10 and 11 shader bytecode (shader models 4 and 5) to SPIR-V.
+ #pragma once
++#include <array>
+ #include <cstdint>
+ #include <map>
+ #include <string>
+@@ -24,7 +25,7 @@
+ constexpr u32 kMostParts = 32;
+ 
+ // Where a slot is in its stage's descriptor set.
+-constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288;
++constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289;
+ 
+ struct Slot {
+     Kind kind;
+@@ -47,7 +48,10 @@
+ };
+ 
+ // What a translation depends on besides the bytecode.
++using BorderColors = std::map<u32, std::array<u32, 4>>;  // direct float bits by sampler slot
+ struct Key {
++    BorderColors borders;
++    u32 sampler_limit = 0;  // physical device limit, constant across shader variants
+     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
+     u8 out[8] = {};             // pixel shader: the same for each render target
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+@@ -64,7 +68,7 @@
+     u32 so_stride[4] = {};
+     u32 so_id = 0;              // which declaration that is
+     bool operator==(const Key& o) const {
+-        if (texels != o.texels) return false;
++        if (texels != o.texels || borders != o.borders) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
+         if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -1066,7 +1066,8 @@
+@@ -1078,7 +1078,8 @@
  Table<State<DepthCmd>> g_depths;
  Table<State<RasterCmd>> g_rasters;
  struct SamplerState {
@@ -123,7 +120,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  };
  Table<SamplerState> g_samplers;
  
-@@ -1341,6 +1342,10 @@
+@@ -1353,6 +1354,10 @@
      if (s.failed) return nullptr;
      // What is bound where the shader reads no typed buffer does not make another variant.
      auto only_read = [&](const Variant& v) {
@@ -134,7 +131,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          std::erase_if(key.texels, [&](auto& p) {
              return std::none_of(v.info.slots.begin(), v.info.slots.end(), [&](auto& x) { return x.kind == dxbc::Kind::TypedBuffer && x.slot == p.first; });
          });
-@@ -1353,7 +1358,9 @@
+@@ -1365,7 +1370,9 @@
          key.so = so->so;
          memcpy(key.so_stride, so->so_stride, sizeof key.so_stride);
      }
@@ -145,8 +142,8 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      std::vector<u32> spirv;
      std::string error;
      if (!dxbc::translate(s.code.data(), u32(s.code.size()), key, set_of(u32(s.stage)), spirv, v->info, error)) {
-@@ -1362,7 +1369,7 @@
-         return nullptr;
+@@ -1378,7 +1385,7 @@
+         if (FILE* f = fopen((std::string(to) + "/" + std::to_string(n++) + ".spv").c_str(), "wb")) fwrite(spirv.data(), 4, spirv.size(), f), fclose(f);
      }
      only_read(*v);
 -    v->key.texels = key.texels;
@@ -154,7 +151,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spirv.size() * 4, spirv.data()};
      VK(vkCreateShaderModule(g_dev, &mi, nullptr, &v->module));
      std::sort(v->info.slots.begin(), v->info.slots.end(), [](auto& a, auto& b) { return a.binding < b.binding; });
-@@ -1769,6 +1776,7 @@
+@@ -1785,6 +1792,7 @@
  // ---- a Direct3D device's state ----
  
  struct Stage {
@@ -162,7 +159,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      std::map<u32, dxbc::Texels> texels;
      u32 shader = 0;
      u32 constants[16] = {}, textures[128] = {}, samplers[16] = {};
-@@ -2209,10 +2217,10 @@
+@@ -2226,10 +2234,10 @@
                  View* view = nullptr;
                  if (x.kind == dxbc::Kind::InputAttachment) {
                      view = g_views.get(g_ctx->targets.target[0]);
@@ -175,7 +172,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                      view = g_views.get(s.textures[x.slot]);
                  }
                  switch (x.kind) {
-@@ -2227,7 +2235,8 @@
+@@ -2244,7 +2252,8 @@
                      break;
                  case dxbc::Kind::Sampler: {
                      auto* q = g_samplers.get(s.samplers[x.slot]);
@@ -185,15 +182,15 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                      d.pImageInfo = &ii.back();
                      break;
                  }
-@@ -2474,6 +2483,7 @@
-         if (!sh[i]) continue;
+@@ -2492,6 +2501,7 @@
          if (i == 3 && g_vs[1]) key[3].pass = g_vs[1]->info.outputs;
+         if (i == 0 && !g_can.shaderClipDistance) memcpy(key[0].clip, g_vs[sh[2] ? 2 : tess ? 4 : 1]->info.clip, sizeof key[0].clip);
          key[i].texels = x.stage[i].texels;
 +        key[i].borders = x.stage[i].borders;
          k.stage[i] = g_vs[i] = variant(*sh[i], key[i]);
          if (!k.stage[i]) return false;
      }
-@@ -2756,6 +2766,7 @@
+@@ -2774,6 +2784,7 @@
      if (!sh) return false;
      dxbc::Key key;
      key.texels = s.texels;
@@ -201,7 +198,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      Variant* v = variant(*sh, key);
      if (!v) return false;
      auto& p = compute_pipeline(v);
-@@ -3479,7 +3490,7 @@
+@@ -3530,7 +3541,7 @@
      vkCmdFillBuffer(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + v->is.first * u64(unit), u64(v->is.count) * unit, c.u[0]);
  }
  
@@ -210,7 +207,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      VkSamplerCreateInfo i{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
      // D3D11_FILTER: mip 0x1, magnification 0x4, minification 0x10, anisotropic 0x40, comparison 0x80
      bool aniso = c.filter & 0x40;
-@@ -3501,10 +3512,19 @@
+@@ -3552,10 +3563,19 @@
      i.borderColor = c.border[0] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : c.border[3] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
      VkSamplerCustomBorderColorCreateInfoEXT own{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
      bool rgb = c.border[0] == c.border[1] && c.border[1] == c.border[2], plain = rgb && ((c.border[0] == 0 && (c.border[3] == 0 || c.border[3] == 1)) || (c.border[0] == 1 && c.border[3] == 1));
@@ -234,7 +231,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      }
      VkSampler s;
      VK(vkCreateSampler(g_dev, &i, nullptr, &s));
-@@ -3638,13 +3658,16 @@
+@@ -3686,13 +3706,16 @@
      case Op::DestroyRaster: g_rasters[as<ObjectCmd>(c).id] = nullptr; break;
      case Op::CreateSampler: {
          auto s = std::make_shared<SamplerState>();
@@ -253,7 +250,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_samplers[id] = nullptr;
          break;
      }
-@@ -3766,8 +3789,19 @@
+@@ -3814,8 +3837,19 @@
      }
      case Op::Samplers: {
          auto& k = as<BindCmd>(c);

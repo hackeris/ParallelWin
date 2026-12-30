@@ -1,6 +1,6 @@
 --- a/kernel/src/unaligned.cpp
 +++ b/kernel/src/unaligned.cpp
-@@ -42,11 +42,15 @@
+@@ -57,11 +57,15 @@
  u32 jump(u64 from, u64 to) { return 0x14000000 | (u32(i64(to - from) / 4) & 0x3FFFFFF); }
  u64 target(u64 at, u32 w) { return at + u64(i64(i32(w << 6) >> 6) * 4); }
  
@@ -18,7 +18,25 @@
  }
  
  bool in_pool(u64 at) {
-@@ -125,7 +129,7 @@
+@@ -127,7 +131,7 @@
+         }
+         if (is_exclusive_store(found) && (found >> 5 & 31) == n && found >> 30 == w >> 30) {
+             g_stores[p] = found;
+-            put_word(p, kStoreStop);
++            if (s != kStoreStop) put_word(p, s, kStoreStop);
+             store = p;
+             break;
+         }
+@@ -157,7 +161,7 @@
+         w = it->second;
+         const u32 now = word_at(pc);
+         if (now != w && now != kStoreStop) return false;  // other code has come here since
+-        if (now != w) put_word(pc, w);
++        if (now != w) put_word(pc, now, w);
+     }
+     const u32 s = w >> 16 & 31, n = w >> 5 & 31, t = w & 31, bytes = 1u << (w >> 30);
+     const u64 at = n == 31 ? u64(m.sp) : u64(m.regs[n]);
+@@ -206,7 +210,7 @@
          code[3] = w;
          __builtin___clear_cache(gp<char>(at), gp<char>(at + kDetour));
      }
@@ -27,7 +45,7 @@
  }
  
  bool has_detour(u64 pc) {
-@@ -141,7 +145,8 @@
+@@ -222,7 +226,8 @@
      const bool done = pc >= at + (is_load(w) ? 4 : 8);
      if (done) std::atomic_thread_fence(std::memory_order_seq_cst);  // the barrier may still be ahead
      pc = done ? site + 4 : site;
@@ -39,7 +57,7 @@
  }  // namespace pn
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -913,6 +913,21 @@
+@@ -928,6 +928,21 @@
      return true;
  }
  

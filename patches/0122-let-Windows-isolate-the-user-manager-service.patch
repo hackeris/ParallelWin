@@ -1,7 +1,6 @@
-diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -1026,6 +1026,20 @@
+@@ -1142,6 +1142,20 @@
          auto* p = reinterpret_cast<const u8*>(system.c_str());
          account->data.assign(p, p + system.size() * 2 + 2);
      }
@@ -9,7 +8,7 @@ diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
 +    // launch UserManager can time out waiting for the Windows logon sequence.
 +    // Leave its split policy to Windows so an exit need not take Winmgmt,
 +    // ProfSvc and Appinfo down with it. Respect explicit settings in the image.
-+    if ((type & 0x30) != 0x20 || name == u"USERMANAGER") return;
++    if ((type & 0x30) != 0x20 || same_name(n.name, u"UserManager")) return;
 +    bool hosted = false;
 +    for (const auto& v : n.values) {
 +        if (same_name(v.name, u"SvcHostSplitDisable")) return;
@@ -21,8 +20,8 @@ diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
 +    if (hosted) set_dword(n, u"SvcHostSplitDisable", 1);
  }
  
- static void load_hive(RegNode& n);
-@@ -1090,8 +1104,6 @@
+ // What programs scroll with: Windows' own hears from the window manager where it is, ours (driver/ui) does without.
+@@ -1249,8 +1263,6 @@
          fix_service(n);
      if (n.parent && upcase(n.name) == u"CONTROL" && upcase(n.parent->name).compare(0, 10, u"CONTROLSET") == 0) {
          set_dword(n, u"AutostartDelay", 1);  // seconds, for services with DelayedAutostart
@@ -30,4 +29,4 @@ diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
 -        set_dword(n, u"SvcHostSplitThresholdInKB", 64u << 20);
      }
      if (n.parent && upcase(n.name) == u"SVCHOST" && upcase(n.parent->name) == u"CURRENTVERSION") fix_groups(n);
-     if (flags & nk::SymLink) {
+     if (same_name(n.name, u"Windows.UI.Composition.Interactions.InteractionTracker")) fix_tracker(n);

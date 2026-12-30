@@ -1,5 +1,3 @@
-diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
-index ba3dfcd..c60c47c 100644
 --- a/kernel/src/boot.cpp
 +++ b/kernel/src/boot.cpp
 @@ -1,6 +1,7 @@
@@ -10,7 +8,7 @@ index ba3dfcd..c60c47c 100644
  #include "console.hpp"
  #include "registry.hpp"
  #include "oldcpu.hpp"
-@@ -586,6 +587,8 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
+@@ -598,6 +599,8 @@
  [[noreturn]] void boot(const BootSpec& spec) {
      const bool time_startup = g_verbose >= 1 && log_details();
      const auto startup_began = time_startup ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -19,7 +17,7 @@ index ba3dfcd..c60c47c 100644
      auto& as = AddressSpace::get();
      auto& proc = process();
      proc.pid = static_cast<u64>(getpid()) * 8;
-@@ -880,6 +883,8 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
+@@ -898,6 +901,8 @@
      ctx.X[1] = th->param;
      ctx.X[18] = th->teb;
      ctx.Sp = th->stack_base;
@@ -28,9 +26,6 @@ index ba3dfcd..c60c47c 100644
      PN_INFO("[boot] %s at %llx, ntdll at %llx, PEB %llx, TEB %llx", narrow(image_dos).c_str(), (unsigned long long)eb,
              (unsigned long long)nb, (unsigned long long)p, (unsigned long long)th->teb);
      // A child tells its parent where things are, then waits for NtResumeThread.
-diff --git a/kernel/src/explorer_startup.hpp b/kernel/src/explorer_startup.hpp
-new file mode 100644
-index 0000000..c8d48df
 --- /dev/null
 +++ b/kernel/src/explorer_startup.hpp
 @@ -0,0 +1,115 @@
@@ -149,17 +144,16 @@ index 0000000..c8d48df
 +}
 +
 +}  // namespace pn
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 17d1d4c..1d4fdc0 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -1,4 +1,5 @@
+@@ -1,5 +1,6 @@
  #include "image.hpp"
+ #include "syscall.hpp"
 +#include "explorer_startup.hpp"
  
  #include "fs.hpp"
  
-@@ -739,6 +740,13 @@ void images_init(const std::string& root, bool tidy) {
+@@ -740,6 +741,13 @@
  }
  
  static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
@@ -173,8 +167,6 @@ index 17d1d4c..1d4fdc0 100644
      const ImageInfo& img = sec->img;
      // A 32-bit program that looks into a 64-bit file has to get it where its pointers reach.
      const u64 below = img.wide ? zero_bits : 0;
-diff --git a/kernel/src/nt/spawn.cpp b/kernel/src/nt/spawn.cpp
-index a03ed63..3df903d 100644
 --- a/kernel/src/nt/spawn.cpp
 +++ b/kernel/src/nt/spawn.cpp
 @@ -1,4 +1,5 @@
@@ -183,7 +175,7 @@ index a03ed63..3df903d 100644
  #include <poll.h>
  #include <signal.h>
  #include <sys/socket.h>
-@@ -120,10 +121,12 @@ std::shared_ptr<Process> remote_process(u64 handle) {
+@@ -120,10 +121,12 @@
  // descriptors; the ones in `owned` are closed here.
  static NTSTATUS start_child(const BootSpec& spec, std::vector<int> fds, const std::vector<int>& owned, const std::u16string& image_nt,
                              const Section& sec, std::shared_ptr<Process>& proc, std::shared_ptr<Thread>& th) {
@@ -196,8 +188,6 @@ index a03ed63..3df903d 100644
      ::close(sv[1]);
      for (int d : owned) ::close(d);
      if (pid <= 0) {
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index fbc82e0..a3399f3 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
 @@ -5,6 +5,7 @@
@@ -208,7 +198,7 @@ index fbc82e0..a3399f3 100644
  #include <unistd.h>
  
  
-@@ -167,9 +168,11 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -167,9 +168,11 @@
          th->in_call.load() || process().exiting.load()) return 0;
      const int number = patched_syscall(fallback);
      if (number < 0 || !direct_leaf(number)) return 0;
@@ -220,7 +210,7 @@ index fbc82e0..a3399f3 100644
          static std::atomic<bool> announced{false};
          if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
              PN_INFO("[nt] direct ARM64 event polling active");
-@@ -177,6 +180,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -177,6 +180,7 @@
      }
      if (nt != DirectNt::None) {
          if (!try_query_registry(args, nt == DirectNt::QueryValue, args[0])) return 0;
@@ -228,7 +218,7 @@ index fbc82e0..a3399f3 100644
          static std::atomic<bool> announced{false};
          if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
              PN_INFO("[nt] direct ARM64 registry queries active");
-@@ -191,6 +195,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -191,6 +195,7 @@
      win32k::show_composition(true);
      args[0] = g_table[number].fn(c);
      win32k::user_unlock();
@@ -236,7 +226,7 @@ index fbc82e0..a3399f3 100644
      static std::atomic<bool> announced[2]{};
      const bool callback = !th->callouts.empty();
      auto& reported = announced[callback];
-@@ -609,6 +614,7 @@ static NtTrace nt_trace_mode() {
+@@ -609,6 +614,7 @@
  }
  
  void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample) {
@@ -244,7 +234,7 @@ index fbc82e0..a3399f3 100644
      const Slot& s = g_table[ssn & 0xFFFF];
      static const NtTrace mode = nt_trace_mode();
      const bool trace_nt = mode != NtTrace::Off && !(ssn & 0x1000) && log_details();
-@@ -714,6 +720,7 @@ void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample)
+@@ -714,6 +720,7 @@
                   s.fn ? "return" : "missing", u32(r));
      }
      if (!c.replaced) c.x(0) = r;
@@ -252,8 +242,6 @@ index fbc82e0..a3399f3 100644
  }
  
  }  // namespace pn
-diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
-index cd19854..e71ddad 100644
 --- a/kernel/src/win32k/dc.cpp
 +++ b/kernel/src/win32k/dc.cpp
 @@ -1,4 +1,5 @@
@@ -262,10 +250,10 @@ index cd19854..e71ddad 100644
  #include <cmath>
  #include <cstring>
  
-@@ -471,6 +472,14 @@ NTSYS(NtUserBeginPaint) {
- NTSYS(NtUserEndPaint) {
+@@ -474,6 +475,14 @@
      u64 ps = c.arg(1);
      if (ps) release_dc(*gp<u64>(ps));
+     if (Window* w = window(c.arg(0))) match_scroll_bars(w);
 +    if (startup_explorer(process().image_path)) {
 +        static std::atomic<bool> painted{false};
 +        Window* w = window(c.arg(0));
@@ -277,8 +265,6 @@ index cd19854..e71ddad 100644
      return 1;
  }
  
-diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
-index 3df0369..4b874fc 100644
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
 @@ -3,6 +3,7 @@
@@ -289,7 +275,7 @@ index 3df0369..4b874fc 100644
  #include "../image.hpp"
  #include "../log.hpp"
  #include "../nls.hpp"
-@@ -540,6 +541,8 @@ NTSYS(NtUserCreateWindowEx) {
+@@ -546,6 +547,8 @@
          set_last_error(c, 1407);  // ERROR_CANNOT_FIND_WND_CLASS: user32 then loads the class's DLL
          return 0;
      }
@@ -298,7 +284,7 @@ index 3df0369..4b874fc 100644
      Window* parent = nullptr;
      Window* owner = nullptr;
      if (hparent == static_cast<u64>(-3)) {  // HWND_MESSAGE: a message-only window
-@@ -681,18 +684,22 @@ NTSYS(NtUserCreateWindowEx) {
+@@ -688,18 +691,22 @@
          convert(cs.lpszClass, c.arg(1), cname.text, names[1]);
      }
      u64 h = w->hwnd;
@@ -321,7 +307,7 @@ index 3df0369..4b874fc 100644
      // WM_SIZE and WM_MOVE report the client area; a top-level window hears when it is shown.
      if (!w->child()) {
          w->tell_size = true;
-@@ -715,6 +722,7 @@ NTSYS(NtUserCreateWindowEx) {
+@@ -725,6 +732,7 @@
      PN_TRACE("[win32k] window %llx '%s' class '%s' at %d,%d %dx%d", (unsigned long long)h,
               narrow(w->title()).c_str(), narrow(str(k->name)).c_str(), w->rect().left, w->rect().top, w->rect().width(),
               w->rect().height());
@@ -329,7 +315,7 @@ index 3df0369..4b874fc 100644
      return h;
  }
  
-@@ -945,6 +953,8 @@ bool set_window_pos(Call& c, Window* w, u64 hafter, i32 x, i32 y, i32 cx, i32 cy
+@@ -962,6 +970,8 @@
          x = mm.max_pos[0], y = mm.max_pos[1], cx = mm.max_size[0], cy = mm.max_size[1];
          flags &= ~3u;
      }
@@ -338,7 +324,7 @@ index 3df0369..4b874fc 100644
      u64 h = w->hwnd;
      Rect before = w->rect();
      Rect before_client = w->client();
-@@ -992,6 +1002,12 @@ bool set_window_pos(Call& c, Window* w, u64 hafter, i32 x, i32 y, i32 cx, i32 cy
+@@ -1009,6 +1019,12 @@
      bool shown = w->visible();
      if (flags & 0x40 /*SWP_SHOWWINDOW*/) w->style() |= WS_VISIBLE;
      if (flags & 0x80 /*SWP_HIDEWINDOW*/) w->style() &= ~WS_VISIBLE;

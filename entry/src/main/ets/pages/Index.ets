@@ -7,7 +7,7 @@ import nt from 'libhondows.so';
 import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync } from '../desktop/DesktopClipboard';
 import { DesktopIme } from '../desktop/DesktopIme';
 import { DesktopInput } from '../desktop/DesktopInput';
-import { GraphicsMode, graphicsPreference, hasBundledOpenGL, hasWow64, installGraphicsDrivers, installGuestComponent,
+import { GraphicsMode, graphicsPreference, hasBundledOpenGL, hasWow64, installGraphicsDrivers, installSystemComponents,
   resolveGraphics, saveGraphicsSetting } from '../windows/GuestComponents';
 import { ImageDownloadState, WINDOWS_ESD_BYTES, WINDOWS_ESD_LABEL, WindowsDownload } from '../windows/WindowsDownload';
 import { appDownload, authorizedFolder, exchangeFiles, exportFile, importFile, setSharedFolder,
@@ -590,13 +590,7 @@ struct Index {
       const root = nt.root(this.home);
       const system32 = root + '/Windows/System32';
       const syswow64 = hasWow64(root) ? root + '/Windows/SysWOW64' : '';
-      await installGuestComponent(context, system32, 'pntshell.exe');
-      await installGuestComponent(context, system32, 'pntsxs.dll');
-      await installGuestComponent(context, system32, 'pntsxs64.dll');
-      if (syswow64) {
-        await installGuestComponent(context, syswow64, 'pntshell.exe');
-        await installGuestComponent(context, syswow64, 'pntsxs32.dll', 'pntsxs.dll');
-      }
+      await installSystemComponents(context, system32, syswow64);
       const preference = graphicsPreference(this.home);
       const graphics = await resolveGraphics(this.home, preference, preference !== GraphicsMode.Off && await this.zinkAvailable);
       this.hardwareGraphics = graphics.mode !== GraphicsMode.Off;

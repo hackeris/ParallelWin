@@ -1,18 +1,16 @@
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
-index 2a998bc..2e77479 100644
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -576,7 +576,8 @@ private:
-         T t = stage_ == Stage::Pixel && i < 8 ? T(key_.out[i] == 1 ? U : key_.out[i] == 2 ? I : F) : F;
-         r.link_type = t;
-         bool linked = r.system.empty() || key_.link_all || stage_ == Stage::Hull;
+@@ -582,7 +582,8 @@
+         for (auto& s : r.system)
+             if (s.name == N_CLIP) info_.clip[i & 31] |= s.mask;
+         bool linked = r.system.empty() || r.plain || (g_no_clip && info_.clip[i & 31]) || key_.link_all || stage_ == Stage::Hull;
 -        if (linked) {
 +        const bool tile_output = stage_ == Stage::Pixel && key_.tile_blend.enabled() && i < 2;
 +        if (linked && !(tile_output && i == 1)) {
              u32 ty = type(t, 4);
              if (stage_ == Stage::Hull) ty = m_.array(ty, std::max(out_points_, 1u));
              r.link = m_.global(Output, ty);
-@@ -590,7 +591,7 @@ private:
+@@ -596,7 +597,7 @@
              info_.outputs |= 1u << (i & 31);
          }
          if (stage_ == Stage::Hull) return r;
@@ -21,7 +19,7 @@ index 2a998bc..2e77479 100644
          if (direct) {
              r.var = r.link;
              r.storage = Output;
-@@ -708,6 +709,75 @@ private:
+@@ -714,6 +715,75 @@
  
      // Copies the output registers to where Vulkan looks for them: at the end, or for each vertex emitted.
      std::vector<u32> clip_, cull_;  // variables' sizes are known once all is declared
@@ -97,7 +95,7 @@ index 2a998bc..2e77479 100644
      void store_outputs() {
          if (stage_ == Stage::Hull) return;
          u32 clip_n = 0, cull_n = 0, clip = 0, cull = 0;
-@@ -729,7 +799,10 @@ private:
+@@ -735,7 +805,10 @@
                  (void)st;
                  return value = m_.op(OpLoad, m_.f32(4), {from});
              };
@@ -109,11 +107,9 @@ index 2a998bc..2e77479 100644
              for (auto& s : r.system) {
                  switch (s.name) {
                  case N_POSITION: m_.put(OpStore, {builtin(BPosition, Output, m_.f32(4)), whole()}); break;
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
-index db6af94..47e8ea1 100644
 --- a/driver/gpu/dxbc.hpp
 +++ b/driver/gpu/dxbc.hpp
-@@ -39,6 +39,12 @@ struct StreamOut {
+@@ -39,6 +39,12 @@
      u32 offset;
  };
  
@@ -126,27 +122,25 @@ index db6af94..47e8ea1 100644
  // What a translation depends on besides the bytecode.
  struct Key {
      u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
-@@ -46,6 +52,7 @@ struct Key {
+@@ -46,6 +52,7 @@
      bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
      bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
      bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
 +    TileBlend tile_blend{};     // pixel shader: blend both outputs with the current UNORM color attachment
      u8 patch = 0;               // hull shader: control points that come in
+     u8 clip[32] = {};           // pixel shader: the clip distances in each register, for GPUs that do not clip with them
      u32 pass = 0;               // hull shader: the registers that come in, for one that only passes its control points on
-     std::map<u32, Texels> texels;  // by SRV slot, where it is not the usual
-@@ -55,6 +62,7 @@ struct Key {
+@@ -56,6 +63,7 @@
      bool operator==(const Key& o) const {
          if (texels != o.texels) return false;
          if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
 +        if (tile_blend != o.tile_blend) return false;
-         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i]) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
          for (int i = 0; i < 8; ++i) if (out[i] != o.out[i]) return false;
          return true;
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index 6094cdc..23897c3 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -131,6 +131,7 @@ PFN_vkGetMemoryFdPropertiesKHR p_fd_types;
+@@ -131,6 +131,7 @@
  PFN_vkGetAndroidHardwareBufferPropertiesANDROID p_android;
  #endif
  VkPhysicalDeviceFeatures g_can;
@@ -154,7 +148,7 @@ index 6094cdc..23897c3 100644
  
  // These are of Vulkan 1.2 and 1.3: an older driver may have them as extensions.
  #define PNT_LATER(X)                                                                                                        \
-@@ -382,7 +383,17 @@ void init_device() {
+@@ -383,7 +384,17 @@
      VkPhysicalDeviceImageCompressionControlFeaturesEXT compression{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
      g_uncompressed = (g_props.vendorID == 0x13B5 && VK_API_VERSION_MAJOR(g_props.driverVersion) < 44) || lacks("compression");
      if (g_uncompressed && want("VK_EXT_image_compression_control")) chain(compression);
@@ -172,7 +166,7 @@ index 6094cdc..23897c3 100644
      bool draws_streamed = false;
      if (has_xfb) {
          VkPhysicalDeviceTransformFeedbackPropertiesEXT xp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};
-@@ -425,6 +436,7 @@ void init_device() {
+@@ -436,6 +447,7 @@
      if (tell) log("[gpu] requested Vulkan %u.%u, queue %u, host query reset %u, geometry %u, dual-source blend %u, logic op %u",
                    VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api), g_queue_family, g_host_query_reset,
                    g_can.geometryShader, g_can.dualSrcBlend, g_can.logicOp);
@@ -180,7 +174,7 @@ index 6094cdc..23897c3 100644
      auto proc = [&](auto& p, const char* name) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(vkGetDeviceProcAddr(g_dev, name)); };
      proc(p_fd, "vkGetMemoryFdKHR");
  #ifdef __OHOS__
-@@ -1443,12 +1455,18 @@ void save_pipeline_cache() {
+@@ -1459,12 +1471,18 @@
  std::unordered_map<Bytes, VkPipelineLayout, BytesHash> g_pipeline_layouts;
  VkDescriptorSetLayout g_empty_set;
  
@@ -200,7 +194,7 @@ index 6094cdc..23897c3 100644
          VK(vkCreatePipelineLayout(g_dev, &li, nullptr, &l));
      }
      return l;
-@@ -1512,6 +1530,7 @@ struct PipelineKey {
+@@ -1528,6 +1546,7 @@
  struct Pipeline {
      VkPipeline pipeline = {};
      VkPipelineLayout layout = {};
@@ -208,7 +202,7 @@ index 6094cdc..23897c3 100644
  };
  struct KeyHash {
      size_t operator()(const PipelineKey& k) const { return hash(&k, sizeof k); }
-@@ -1575,7 +1594,8 @@ Pipeline make_pipeline(const PipelineKey& k) {
+@@ -1591,7 +1610,8 @@
          set = v->set;
          n = std::max(n, set_of(i) + 1);
      }
@@ -218,7 +212,7 @@ index 6094cdc..23897c3 100644
      std::vector<VkPipelineShaderStageCreateInfo> stages;
      for (u32 i = 0; i < 5; ++i)
          if (k.stage[i]) stages.push_back({VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, kStageBits[i], k.stage[i]->module, "main", nullptr});
-@@ -2203,6 +2223,31 @@ void bake(Baked& b) {
+@@ -2220,6 +2240,31 @@
          }
  }
  
@@ -250,7 +244,7 @@ index 6094cdc..23897c3 100644
  // Blending with two sources, on a GPU that has not got it: first what is there times its factor, for which the shader's
  // second colour comes out as its first, then the first colour is added. Whether that gives the same here. (A count of
  // pixels that is under way counts these twice.)
-@@ -2210,6 +2255,7 @@ bool g_first_pass = false;
+@@ -2227,6 +2272,7 @@
  bool two_passes() {
      if (g_can.dualSrcBlend) return false;
      auto& x = *g_ctx;
@@ -258,7 +252,7 @@ index 6094cdc..23897c3 100644
      auto* blend = g_blends.get(x.blend);
      if (!blend || !blend->is.target[0].enable || x.targets.uav_count) return false;  // what a shader writes, it writes once
      for (u32 i = 1; i < 8; ++i)
-@@ -2262,8 +2308,13 @@ bool prepare_pipeline() {
+@@ -2279,8 +2325,13 @@
          if (blend) k.blend[i] = blend->is.target[i];
          if (v->type || !(g_header->formats[v->is.format] & Blendable)) k.blend[i].enable = 0;
      }
@@ -274,7 +268,7 @@ index 6094cdc..23897c3 100644
      if (g_passes == 2) {
          auto& b = k.blend[0];
          if (g_first_pass) {
-@@ -2422,6 +2473,8 @@ bool before_draw() {
+@@ -2440,6 +2491,8 @@
      // Moving buffers and textures into place may need work outside of rendering: there is none now.
      start_queries();
      begin_rendering();
@@ -283,18 +277,17 @@ index 6094cdc..23897c3 100644
      if (g_rec.pipeline != g_pipe->pipeline) {
          vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe->pipeline);
          g_rec.pipeline = g_pipe->pipeline;
-diff --git a/driver/gpu/spirv.hpp b/driver/gpu/spirv.hpp
-index 002d6af..ebfca20 100644
 --- a/driver/gpu/spirv.hpp
 +++ b/driver/gpu/spirv.hpp
-@@ -36,9 +36,13 @@ enum Op : u32 {
+@@ -36,9 +36,13 @@
      OpAtomicCompareExchange = 230, OpAtomicIAdd = 234, OpAtomicISub = 235, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238,
      OpAtomicUMax = 239, OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248,
      OpPhi = 245, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
 -    OpDemoteToHelperInvocation = 5380,
-+    OpColorAttachmentReadEXT = 4160, OpDemoteToHelperInvocation = 5380,
- };
+-};
 -enum Storage : u32 { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7, StorageBuffer = 12 };
++    OpColorAttachmentReadEXT = 4160, OpDemoteToHelperInvocation = 5380,
++};
 +enum Storage : u32 {
 +    UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7,
 +    PushConstant = 9, StorageBuffer = 12, TileImageEXT = 4172

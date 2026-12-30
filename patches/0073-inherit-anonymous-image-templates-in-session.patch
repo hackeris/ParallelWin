@@ -1,15 +1,14 @@
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 86f3205..1ddbbe5 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -1,5 +1,6 @@
+@@ -1,6 +1,7 @@
  #include "image.hpp"
+ #include "syscall.hpp"
  #include "explorer_startup.hpp"
 +#include "image_template.hpp"
  
  #include "fs.hpp"
  
-@@ -418,14 +419,40 @@ static Arm64Code arm64_code(const u8* image, const ImageInfo& img) {
+@@ -422,14 +423,40 @@
      return out;
  }
  
@@ -52,7 +51,7 @@ index 86f3205..1ddbbe5 100644
          if (!raw || !sc.raw_off) continue;
          u8* start = image + sc.va;
  #ifdef __OHOS__
-@@ -737,6 +764,7 @@ void tidy_shared_images() {
+@@ -766,6 +793,7 @@
  
  void images_init(const std::string& root, bool tidy) {
  #ifdef __OHOS__
@@ -60,7 +59,7 @@ index 86f3205..1ddbbe5 100644
      const char* enabled = std::getenv("POCKETNT_SHARED_IMAGES");
      if (!enabled || *enabled != '1') return;
  #endif
-@@ -794,7 +822,23 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+@@ -824,7 +852,23 @@
          if (!nt_success(s)) return s;
      }
      StartupSpan layout("image-layout", count, file);
@@ -85,7 +84,7 @@ index 86f3205..1ddbbe5 100644
          std::memcpy(gp<void>(at), apart.get(), img.size_of_image);
          if (behind) std::memcpy(gp<u8>(at) + align_up(img.size_of_image, kPage), pieces.data(), pieces.size() * 4);
          apart.reset();
-@@ -803,6 +847,9 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+@@ -833,6 +877,9 @@
          return st::INVALID_IMAGE_FORMAT;
      }
      layout.finish();
@@ -95,9 +94,6 @@ index 86f3205..1ddbbe5 100644
      StartupSpan relocate_image("image-relocate", count, file);
      settle(gp<u8>(at), img, at);
      relocate_image.finish();
-diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
-new file mode 100644
-index 0000000..c4dd58a
 --- /dev/null
 +++ b/kernel/src/image_template.cpp
 @@ -0,0 +1,147 @@
@@ -248,9 +244,6 @@ index 0000000..c4dd58a
 +}  // namespace pn
 +
 +#endif
-diff --git a/kernel/src/image_template.hpp b/kernel/src/image_template.hpp
-new file mode 100644
-index 0000000..2a8cbef
 --- /dev/null
 +++ b/kernel/src/image_template.hpp
 @@ -0,0 +1,33 @@
@@ -287,8 +280,6 @@ index 0000000..2a8cbef
 +}  // namespace pn
 +
 +#endif
-diff --git a/kernel/src/spawn.cpp b/kernel/src/spawn.cpp
-index e69f8bc..b8be337 100644
 --- a/kernel/src/spawn.cpp
 +++ b/kernel/src/spawn.cpp
 @@ -8,12 +8,14 @@
@@ -306,7 +297,7 @@ index e69f8bc..b8be337 100644
  #include "log.hpp"
  #include "oldlinux.hpp"
  #include "vm.hpp"
-@@ -188,7 +190,7 @@ bool decode_spec(const std::string& data, BootSpec& s) {
+@@ -190,7 +192,7 @@
  
  constexpr int kMaxFds = 160;  // fewer than win32k::kSessionFd
  
@@ -315,7 +306,7 @@ index e69f8bc..b8be337 100644
      msghdr m{};
      iovec io{const_cast<void*>(data), len};
      m.msg_iov = &io;
-@@ -204,7 +206,7 @@ bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fd
+@@ -206,7 +208,7 @@
          std::memcpy(CMSG_DATA(c), fds.data(), sizeof(int) * fds.size());
      }
      ssize_t n;
@@ -324,7 +315,7 @@ index e69f8bc..b8be337 100644
      while (n < 0 && errno == EINTR);
      return n == static_cast<ssize_t>(len);
  }
-@@ -324,7 +326,7 @@ std::string vulkan_program() {
+@@ -329,7 +331,7 @@
  
  // What comes with a request, before the child's own descriptors.
  struct Request {
@@ -333,7 +324,7 @@ index e69f8bc..b8be337 100644
      u32 alive = 0;   // the session's liveness descriptor comes too
      int32_t sid = 0;  // the session (of the host) the one who asks is in
  #ifdef __OHOS__
-@@ -333,6 +335,17 @@ struct Request {
+@@ -338,6 +340,17 @@
  };
  
  #ifdef __OHOS__
@@ -351,7 +342,7 @@ index e69f8bc..b8be337 100644
  // In a cold worker, restore only the descriptors belonging to the NT session.
  constexpr int kSharedFds[] = {win32k::kSessionFd, win32k::kFrameFd, win32k::kSoundFd, win32k::kTimeFd};
  constexpr size_t kRequestFds = 2 + std::size(kSharedFds);
-@@ -358,6 +371,15 @@ static void restore_session_fds(const Request& request, const std::vector<int>&
+@@ -363,6 +376,15 @@
      for (int sig : {SIGINT, SIGQUIT, SIGHUP, SIGTSTP}) signal(sig, SIG_IGN);  // for the Windows processes
      signal(SIGCHLD, SIG_IGN);  // children are reaped automatically
      for (;;) {
@@ -367,7 +358,7 @@ index e69f8bc..b8be337 100644
          std::string buf(64 << 10, '\0');
          std::vector<int> fds;
          ssize_t n = recv_fds(sock, buf.data(), buf.size(), fds);
-@@ -367,11 +389,22 @@ static void restore_session_fds(const Request& request, const std::vector<int>&
+@@ -372,11 +394,22 @@
              _exit(1);
          }
          Request r;
@@ -391,7 +382,7 @@ index e69f8bc..b8be337 100644
  #ifdef __OHOS__
          const size_t first = kRequestFds + bool(r.alive);
          if (fds.size() < first + 3 || fds.size() > kMaxFds || buf[n - 1] != '\0' ||
-@@ -402,6 +435,7 @@ static void restore_session_fds(const Request& request, const std::vector<int>&
+@@ -407,6 +440,7 @@
              if (r.sid != sid) setsid();  // a service's: not the terminal's
  #ifdef __OHOS__
              if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent) _exit(127);
@@ -399,10 +390,11 @@ index e69f8bc..b8be337 100644
              restore_session_fds(r, fds);
              std::vector<int> own(fds.begin() + first, fds.end());
  #else
-@@ -454,6 +488,17 @@ bool write_full(int fd, const void* p, size_t n) {
+@@ -458,6 +492,17 @@
+ }
  
  }  // namespace
- 
++
 +#ifdef __OHOS__
 +void offer_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges) {
 +    Request request{};
@@ -413,15 +405,12 @@ index e69f8bc..b8be337 100644
 +    send_fds(win32k::kZygoteFd, packet.data(), packet.size(), {fd}, MSG_DONTWAIT);
 +}
 +#endif
-+
+ 
  static void find_self() {
      char buf[4096];
-     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-diff --git a/kernel/src/spawn.hpp b/kernel/src/spawn.hpp
-index e3b5054..299df7c 100644
 --- a/kernel/src/spawn.hpp
 +++ b/kernel/src/spawn.hpp
-@@ -62,7 +62,7 @@ struct BootSpec {
+@@ -63,7 +63,7 @@
  std::string encode_handle(const SpecHandle& h);
  bool decode_handle(const std::string& data, size_t& at, SpecHandle& h);
  // Data and descriptors over a Unix socket.
@@ -430,11 +419,9 @@ index e3b5054..299df7c 100644
  ssize_t recv_fds(int sock, void* data, size_t len, std::vector<int>& fds);
  std::string encode_spec(const BootSpec& s);
  bool decode_spec(const std::string& data, BootSpec& s);
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index 730360b..00b2266 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -655,6 +655,22 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
+@@ -655,6 +655,22 @@
  }
  
  #ifdef __OHOS__
@@ -457,11 +444,9 @@ index 730360b..00b2266 100644
  NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared_ptr<Section> section,
                                         u64 behind, std::span<const ImagePart> code) {
      std::lock_guard lk(mu_);
-diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index cc0e64f..132f938 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -67,6 +67,7 @@ public:
+@@ -67,6 +67,7 @@
      NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
                        std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
  #ifdef __OHOS__

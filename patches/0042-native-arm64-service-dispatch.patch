@@ -1,8 +1,6 @@
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index a3399f3..cbbf000 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -99,12 +99,28 @@ bool leaf_enabled(size_t index) {
+@@ -99,12 +99,28 @@
      return (index == 0 ? nt : index == 1 && win32k) && !measured && !g_ec && !g_wow && g_verbose < 2;
  }
  
@@ -32,7 +30,7 @@ index a3399f3..cbbf000 100644
      return DirectNt::None;
  }
  
-@@ -112,6 +128,8 @@ bool direct_leaf(u32 number) {
+@@ -112,6 +128,8 @@
      const char* name = g_table[number].name;
      return name && g_table[number].fn &&
             (std::strcmp(name, "NtUserGetProp") == 0 || std::strcmp(name, "NtUserGetAncestor") == 0 ||
@@ -41,7 +39,7 @@ index a3399f3..cbbf000 100644
              direct_nt(name) != DirectNt::None);
  }
  
-@@ -170,6 +188,10 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -170,6 +188,10 @@
      if (number < 0 || !direct_leaf(number)) return 0;
      StartupSyscall startup(static_cast<u32>(number), true);
      const DirectNt nt = direct_nt(g_table[number].name);
@@ -52,7 +50,7 @@ index a3399f3..cbbf000 100644
      if (nt == DirectNt::Poll) {
          if (!try_poll(*th, args[0], args[1], args[2], args[0])) return 0;
          startup.complete();
-@@ -613,8 +635,8 @@ static NtTrace nt_trace_mode() {
+@@ -613,8 +635,8 @@
      return NtTrace::Off;
  }
  
@@ -63,11 +61,9 @@ index a3399f3..cbbf000 100644
      const Slot& s = g_table[ssn & 0xFFFF];
      static const NtTrace mode = nt_trace_mode();
      const bool trace_nt = mode != NtTrace::Off && !(ssn & 0x1000) && log_details();
-diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
-index 5e49fb9..960ae91 100644
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -28,6 +28,7 @@ int patched_syscall(u64 pc);
+@@ -34,6 +34,7 @@
  void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
  void register_win32k_leaf_stack(Thread& th);
  void unregister_win32k_leaf_stack();
@@ -75,7 +71,7 @@ index 5e49fb9..960ae91 100644
  #endif
  
  struct ExplorerEvent;
-@@ -62,7 +63,7 @@ private:
+@@ -68,7 +69,7 @@
  
  void trace_explorer_bridge(ExplorerEvent* event, u64 trapped, u64 dispatched, u64 resuming);
  #endif
@@ -84,20 +80,18 @@ index 5e49fb9..960ae91 100644
  void log_recent_syscalls(u32 count);  // the last ones, kept at -v and above
  const char* syscall_name(u32 ssn);
  u32 syscall_number(std::string_view name);  // of ntdll.dll
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 8ba8839..d21506a 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -480,7 +480,7 @@ static bool pass_over(ucontext_t* uc, u64 addr) {
-     return true;
- }
+@@ -484,7 +484,7 @@
+ static void on_sigsys(int, siginfo_t* si, void* ucv);
  
+ #endif
 -static void run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample = nullptr);
 +static bool run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample = nullptr, bool direct = false);
  
  #ifdef __OHOS__
  // Win32k may call into guest Windows code and wait for NtCallbackReturn.
-@@ -1121,25 +1121,67 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
+@@ -1151,25 +1151,67 @@
      ke::thread_ended(th->tid);
  }
  
@@ -131,6 +125,7 @@ index 8ba8839..d21506a 100644
 +        }
          to_emulator(uc);
      }
+-}
 +    return changed;
 +}
 +
@@ -165,16 +160,14 @@ index 8ba8839..d21506a 100644
 +    t_resume_guest = &call;
 +    raise(guest_resume_signal());
 +    fatal("cannot resume the replaced native NT context");
- }
++}
 +#endif
  
  #ifndef __OHOS__
- static void on_sigsys(int, siginfo_t* si, void* ucv) {
-diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
-index 0ea6d74..4ea5fe7 100644
+ // Where the test in install_seccomp() makes a system call; 0 once it was seen.
 --- a/kernel/src/win32k_leaf.S
 +++ b/kernel/src/win32k_leaf.S
-@@ -28,7 +28,7 @@ pn_win32k_leaf_entry:
+@@ -28,7 +28,7 @@
      ldp     x10, x11, [x16, #16]   // host SP, host x18
      mov     x12, sp
      mov     sp, x10
@@ -183,7 +176,7 @@ index 0ea6d74..4ea5fe7 100644
      stp     x0, x1, [sp, #0]
      stp     x2, x3, [sp, #16]
      stp     x4, x5, [sp, #32]
-@@ -55,6 +55,17 @@ pn_win32k_leaf_entry:
+@@ -55,6 +55,17 @@
      stp     q26, q27, [sp, #544]
      stp     q28, q29, [sp, #576]
      stp     q30, q31, [sp, #608]

@@ -1,8 +1,6 @@
-diff --git a/kernel/src/main.cpp b/kernel/src/main.cpp
-index 26d64b7..850a992 100644
 --- a/kernel/src/main.cpp
 +++ b/kernel/src/main.cpp
-@@ -212,9 +212,9 @@ int pocketnt_main(int argc, char** argv, bool worker) {
+@@ -212,9 +212,9 @@
      // The system account, with the privileges a service starts with (all but a few).
      if (as_system) set_process_token(system_token_state());
      StartupSpan host_setup("worker-host-setup", program);
@@ -14,11 +12,9 @@ index 26d64b7..850a992 100644
      host_setup.finish();
      worker_init.finish();
      boot(spec);
-diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
-index a9d0493..f9258bd 100644
 --- a/kernel/src/thread.hpp
 +++ b/kernel/src/thread.hpp
-@@ -130,7 +130,7 @@ void context_from_uc(const ucontext_t* uc, Context& c);
+@@ -135,7 +135,7 @@
  void context_to_uc(const Context& c, ucontext_t* uc);
  
  // Installs signal handlers and the seccomp filter. Call before mapping any Windows code.
@@ -27,11 +23,9 @@ index a9d0493..f9258bd 100644
  void trap_report_init();  // SIGUSR2 makes a thread log where it is
  // Per-thread setup: alternate signal stack and host x18 area.
  void trap_thread_init(Thread* th);
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 63f2b14..11aa524 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -1194,18 +1194,6 @@ static void on_stop(int, siginfo_t*, void* ucv) {
+@@ -1306,18 +1306,6 @@
  
  // ---- seccomp ------------------------------------------------------------------------------
  
@@ -48,9 +42,9 @@ index 63f2b14..11aa524 100644
 -}
 -
  #ifndef __OHOS__
- static void install_seccomp() {
-     // Split ranges so each lies within one 4 GiB window; BPF compares 32 bits at a time.
-@@ -1258,11 +1246,11 @@ void trap_report_init() {
+ // Does the filter see calls with any number? The Android side of newer Huawei tablets answers those that it has none for with ENOSYS,
+ // before the filter, and Windows' own calls have whatever is in x8 (#471).
+@@ -1394,11 +1382,11 @@
      sigaction(SIGUSR2, &sa, nullptr);
  }
  
@@ -64,8 +58,6 @@ index 63f2b14..11aa524 100644
  #ifndef __OHOS__
      sa.sa_sigaction = on_sigsys;
      sigaction(SIGSYS, &sa, nullptr);
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index c8b8502..730360b 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
 @@ -9,6 +9,7 @@
@@ -76,7 +68,7 @@ index c8b8502..730360b 100644
  #include <cstdio>
  #include <cstring>
  
-@@ -49,7 +50,7 @@ int host_prot(u32 p) {
+@@ -49,7 +50,7 @@
      return PROT_NONE;
  }
  
@@ -85,7 +77,7 @@ index c8b8502..730360b 100644
      // Phones often give user space 39 bits (512 GB); desktops and boards give 47 or 48.
      // The stack is in the upper half of it, whether or not the last page is free.
      const u64 stack = reinterpret_cast<u64>(__builtin_frame_address(0));
-@@ -62,19 +63,34 @@ void AddressSpace::init() {
+@@ -62,19 +63,34 @@
              break;
          }
      }
@@ -93,10 +85,12 @@ index c8b8502..730360b 100644
 +    std::vector<std::pair<u64, u64>> executable;
 +    reload_host_ranges(&executable);
      PN_INFO("[vm] user address space limit 0x%llx", static_cast<unsigned long long>(limit_));
-+    return executable;
- }
- 
+-}
+-
 -void AddressSpace::reload_host_ranges() {
++    return executable;
++}
++
 +void AddressSpace::reload_host_ranges(std::vector<std::pair<u64, u64>>* executable) {
      host_.clear();
      search_hints_.fill({});
@@ -125,11 +119,9 @@ index c8b8502..730360b 100644
      }
      std::fclose(f);
      std::sort(host_.begin(), host_.end());
-diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index d66cef1..cc0e64f 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -44,7 +44,8 @@ class AddressSpace {
+@@ -44,7 +44,8 @@
  public:
      static AddressSpace& get();
  
@@ -139,7 +131,7 @@ index d66cef1..cc0e64f 100644
      u64 limit() const { return limit_; }                  // first address user mode cannot use
      // What programs are told: Windows' own number. Phones often have 39 bits of address space, which some
      // programs take for a mistake; that nothing can be had above limit() looks like memory in use.
-@@ -134,7 +135,7 @@ private:
+@@ -138,7 +139,7 @@
      void apply(u64 start, u64 end, u32 state, u32 prot);
      u64 discard_range(u64 start, u64 end);
      bool undo_reset_range(u64 start, u64 end);

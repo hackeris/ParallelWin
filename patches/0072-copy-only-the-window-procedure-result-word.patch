@@ -1,8 +1,6 @@
-diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
-index 8094e9f..97b2d21 100644
 --- a/kernel/src/thread.hpp
 +++ b/kernel/src/thread.hpp
-@@ -167,6 +167,7 @@ void raise_exception(ucontext_t* uc, const ExceptionRecord& rec);
+@@ -172,6 +172,7 @@
  // of PEB->KernelCallbackTable with a copy of `in`, and this returns when that calls
  // NtCallbackReturn, with its output copied to `out`. Callbacks nest.
  NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8>* out = nullptr);
@@ -10,11 +8,9 @@ index 8094e9f..97b2d21 100644
  
  // Runs a guest function from a system call, on the caller's stack below its frame, and
  // returns its x0. Up to 8 arguments.
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 962d460..e94cabf 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -721,6 +721,8 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
+@@ -751,6 +751,8 @@
  struct Thread::Callout {
      sigjmp_buf back;
      std::vector<u8> out;
@@ -23,7 +19,7 @@ index 962d460..e94cabf 100644
      NTSTATUS status = 0;
  };
  
-@@ -758,7 +760,7 @@ static void set_signal_stack(void* p) {
+@@ -788,7 +790,7 @@
      if (set_signal_stack_old(ss) != 0) fatal("sigaltstack: %s", strerror(errno));
  }
  
@@ -32,7 +28,7 @@ index 962d460..e94cabf 100644
      Thread* th = c.th;
      if (!th || !g_ntdll.KiUserCallbackDispatcher) return st::NOT_SUPPORTED;
      size_t depth = th->callouts.size();
-@@ -780,6 +782,8 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
+@@ -810,6 +812,8 @@
      *gp<u32>(sp + 12) = api;
  
      Thread::Callout co;
@@ -41,10 +37,12 @@ index 962d460..e94cabf 100644
      th->callouts.push_back(&co);
      u32 locked = win32k::user_unlock_all();  // user code runs without the user lock
      ucontext_t* call = th->in_call.exchange(nullptr);  // it is in its program for as long
-@@ -811,6 +815,15 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
+@@ -839,6 +843,15 @@
+     th->callouts.pop_back();
+     if (out) *out = std::move(co.out);
      return co.status;
- }
- 
++}
++
 +NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8>* out) {
 +    return call_user(c, api, in, len, out, nullptr);
 +}
@@ -52,12 +50,10 @@ index 962d460..e94cabf 100644
 +NTSTATUS user_callback_word(Call& c, u32 api, const void* in, u32 len, u64& out) {
 +    out = 0;
 +    return call_user(c, api, in, len, nullptr, &out);
-+}
-+
+ }
+ 
  // The return address of a guest_call: hands x0 back through NtCallbackReturn.
- static u64 guest_return_stub() {
-     static u64 stub = [] {
-@@ -921,7 +934,10 @@ static Thread::Callout* save_callback_result(Thread* th, u64 p, u32 n, NTSTATUS
+@@ -951,7 +964,10 @@
      if (!th || th->callouts.empty()) return nullptr;
      Thread::Callout* co = th->callouts.back();
      co->status = status;
@@ -69,14 +65,12 @@ index 962d460..e94cabf 100644
      return co;
  }
  
-diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
-index 02350cc..9a4b849 100644
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
-@@ -292,20 +292,18 @@ u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u
-     u64 saved_h = *gp<u64>(cinfo + ci::CallbackWnd), saved_p = *gp<u64>(cinfo + ci::CallbackWnd + 8);
+@@ -294,21 +294,19 @@
      *gp<u64>(cinfo + ci::CallbackWnd) = w->hwnd;
      *gp<u64>(cinfo + ci::CallbackWnd + 8) = w->pwnd;
+     *gp<u64>(cinfo + ci::CallbackWnd + 16) = w->f<u64>(wnd::actctx);
 -    std::vector<u8> out;
 +    u64 result;
      const bool trace = startup_services_enabled() && startup_counting();
@@ -89,6 +83,7 @@ index 02350cc..9a4b849 100644
      callback.finish(3000000);
      *gp<u64>(cinfo + ci::CallbackWnd) = saved_h;
      *gp<u64>(cinfo + ci::CallbackWnd + 8) = saved_p;
+     *gp<u64>(cinfo + ci::CallbackWnd + 16) = saved_c;
      if (!nt_success(s)) PN_INFO("[win32k] message %x: callback failed (0x%x)", msg, s);
 -    u64 r = 0;
 -    if (out.size() >= 8) std::memcpy(&r, out.data(), 8);
@@ -96,4 +91,4 @@ index 02350cc..9a4b849 100644
 +    return result;
  }
  
- void receive_sent(Call& c, Queue& q) {
+ bool receive_sent(Call& c, Queue& q) {
