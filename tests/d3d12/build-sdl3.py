@@ -48,7 +48,7 @@ def sdk_root():
 
 def main():
     libs = Path(os.getenv("D3D12_LIBS") or ROOT / "out/d3d12").resolve()
-    targets = {"Renderer.exe": HERE.parent / "sdl3-renderer.c"}
+    targets = {"Renderer.exe": HERE.parent / "sdl3-renderer.c", "Sprites.exe": HERE / "sdl3-sprites.c"}
     for cpu in CPUS:
         for name in ("dxgi.dll", "d3d12.dll"):
             if not (libs / cpu / name).is_file():
