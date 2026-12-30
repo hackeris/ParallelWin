@@ -9,7 +9,7 @@ struct uv_loop_s;
 namespace display {
 inline constexpr size_t kClipboardPayloadLimit = 64 * 1024;
 void set_event_loop(uv_loop_s* loop, void (*frame_ready)());
-void begin(std::string socket, const std::string& home);
+void begin(std::string socket, const std::string& home, bool accelerated);
 void end();
 void surface(const std::string& id);
 void set_visible(bool visible);

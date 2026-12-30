@@ -49,10 +49,11 @@ add_library(hondows SHARED
     audio/playback.cpp
     host/application.cpp
     host/display.cpp
+    host/desktop_gl.cpp
     session/windows_root.cpp
     graphics/graphics_launcher.cpp)
 target_include_directories(hondows PRIVATE audio session graphics "${POCKETNT_SOURCE}/driver/common")
-target_link_libraries(hondows PRIVATE child_process ipc_capi libace_napi.z.so native_window native_buffer uv ohaudio hilog_ndk.z)
+target_link_libraries(hondows PRIVATE child_process ipc_capi libace_napi.z.so native_window native_buffer EGL GLESv3 uv ohaudio hilog_ndk.z)
 
 add_library(hondows_renderer SHARED
     graphics/renderer_probe.cpp

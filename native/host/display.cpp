@@ -1,4 +1,5 @@
 #include "display.hpp"
+#include "desktop_gl.hpp"
 #include "playback.hpp"
 #include "desktop_damage.hpp"
 
@@ -82,6 +83,8 @@ struct NativeMapping {
 std::array<NativeMapping, 4> mappings{};
 
 struct PreparedFrame {
+    bool texture = false;
+    bool ready() const { return buffer || texture; }
     OHNativeWindowBuffer* buffer = nullptr;
     BufferVersion* version = nullptr;
     uint64_t sequence = 0;
@@ -114,6 +117,8 @@ std::array<BufferVersion, 8> buffer_versions{};
 size_t next_buffer_version = 0;
 uint64_t seen = UINT64_MAX;
 OHNativeWindow* window = nullptr;
+uint64_t window_id = 0;
+bool use_gles = false;
 bool visible = false;
 bool shell_ready = false;
 PreparedFrame prepared;
@@ -139,14 +144,15 @@ void reset_buffer_versions()
 
 void discard_prepared_frame()
 {
-    if (!prepared.buffer) return;
-    OH_NativeWindow_NativeWindowAbortBuffer(window, prepared.buffer);
+    if (prepared.buffer) OH_NativeWindow_NativeWindowAbortBuffer(window, prepared.buffer);
     prepared = {};
 }
 
 void clear_frame()
 {
     discard_prepared_frame();
+    gles::release();
+    buffer_size = {};
     if (mapping != MAP_FAILED) munmap(mapping, mapped_size);
     mapping = MAP_FAILED;
     header = nullptr;
@@ -255,8 +261,11 @@ bool frame_ready()
 
 bool has_new_frame()
 {
-    return visible && window && header && __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE) != seen &&
-           frame_ready();
+    if (!visible || !window || !header) return false;
+    // A newly received descriptor may already have valid dimensions but
+    // sequence zero still precedes its first completed desktop frame.
+    const auto sequence = __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE);
+    return sequence && sequence != seen && frame_ready();
 }
 
 void notify_frame();
@@ -432,7 +441,7 @@ uint64_t copy_pixels(void* pixels, const BufferHandle& handle, DamageRect area)
     return uint64_t(area.right - area.left) * (area.bottom - area.top) * sizeof(uint32_t);
 }
 
-bool prepare_frame()
+bool prepare_buffer()
 {
     if (frame_epoch() & 1) {
         if (copy_trace >= 0) ++copy_statistics.write_waits;
@@ -533,18 +542,134 @@ bool prepare_frame()
     return true;
 }
 
+void close_window()
+{
+    discard_prepared_frame();
+    gles::release();
+    reset_buffer_versions();
+    if (window) OH_NativeWindow_DestroyNativeWindow(window);
+    window = nullptr;
+    seen = UINT64_MAX;
+    buffer_size = {};
+}
+
+bool configure_window()
+{
+    OHNativeWindow* target = nullptr;
+    if (OH_NativeWindow_CreateNativeWindowFromSurfaceId(window_id, &target) != 0 || !target) return false;
+    const auto format = use_gles ? NATIVEBUFFER_PIXEL_FMT_RGBA_8888 : NATIVEBUFFER_PIXEL_FMT_BGRA_8888;
+    const uint64_t usage = NATIVEBUFFER_USAGE_MEM_DMA |
+        (use_gles ? NATIVEBUFFER_USAGE_HW_RENDER | NATIVEBUFFER_USAGE_HW_TEXTURE : NATIVEBUFFER_USAGE_CPU_WRITE);
+    if (OH_NativeWindow_NativeWindowHandleOpt(target, SET_FORMAT, format) == 0 &&
+        OH_NativeWindow_NativeWindowHandleOpt(target, SET_USAGE, usage) == 0 &&
+        OH_NativeWindow_NativeWindowSetScalingModeV2(target, OH_SCALING_MODE_SCALE_TO_WINDOW_V2) == 0 &&
+        OH_NativeWindow_NativeWindowHandleOpt(target, SET_TIMEOUT, 8) == 0) {
+        window = target;
+        return true;
+    }
+    OH_NativeWindow_DestroyNativeWindow(target);
+    return false;
+}
+
+void cpu_fallback()
+{
+    // The same surface cannot have an EGL and a CPU producer at once.
+    // Retry acceleration only at the start of another Windows session.
+    close_window();
+    use_gles = false;
+    if (window_id) configure_window();
+}
+
+void open_window()
+{
+    close_window();
+    if (!window_id) return;
+    if (!configure_window() && use_gles) cpu_fallback();
+}
+
+gles::Result prepare_texture()
+{
+    const auto began = trace_timing ? monotonic_us() : 0;
+    if (!damage_history) return gles::Result::Failed;
+    if (buffer_size != frame) {
+        // An XComponent may keep its ID while its pixel dimensions change.
+        if (!gles::detach() ||
+            OH_NativeWindow_NativeWindowHandleOpt(window, SET_BUFFER_GEOMETRY, frame.width, frame.height) != 0)
+            return gles::Result::Failed;
+        buffer_size = frame;
+        seen = UINT64_MAX;
+    }
+    const auto epoch = frame_epoch();
+    if (epoch & 1) {
+        if (copy_trace >= 0) ++copy_statistics.write_waits;
+        return gles::Result::Changed;
+    }
+    const auto sequence = __atomic_load_n(&header->sequence, __ATOMIC_ACQUIRE);
+    if (!sequence || !frame_ready()) return gles::Result::Changed;
+    pnt_desktop::DamageRegions updates{};
+    if (!copy_full_frame)
+        updates = pnt_desktop::updates_since(*damage_history, seen, sequence, frame.width, frame.height);
+    const auto* src = static_cast<const uint8_t*>(mapping) + pixel_offset;
+    const auto stable = [](uint64_t e) { return same_frame(e) && frame_ready(); };
+    uint64_t copied = 0;
+    const auto result = gles::prepare(window, frame.width, frame.height, src, updates, epoch, stable, copied);
+    const auto full = uint64_t(frame.width) * frame.height * 4;
+    if (result == gles::Result::Changed) {
+        // Keep the last successful sequence for partial uploads. Retrying
+        // from it replays every rectangle the interrupted upload touched.
+        if (!updates.count || copied == full) seen = UINT64_MAX;
+        if (copy_trace >= 0) ++copy_statistics.copy_races;
+    }
+    if (result != gles::Result::Ready) return result;
+
+    prepared.texture = true;
+    prepared.sequence = sequence;
+    prepared.copied_bytes = copied;
+    prepared.full_bytes = full;
+    prepared.reason = updates.count ? "damage" : copy_full_frame ? "forced" : "refresh";
+    prepared.regions = updates.count ? updates.count : 1;
+    if (trace_timing) {
+        prepared.prepared_us = monotonic_us();
+        prepared.prepare_us = prepared.prepared_us - began;
+    }
+    return result;
+}
+
+bool prepare_frame()
+{
+    if (use_gles) {
+        const auto result = prepare_texture();
+        if (result != gles::Result::Failed) return result == gles::Result::Ready;
+        cpu_fallback();
+        if (!has_new_frame()) return false;
+    }
+    return prepare_buffer();
+}
+
 void notify_frame()
 {
-    if (!frame_available || prepared.buffer || !has_new_frame()) return;
-    // Copy at publication time when the guest has just finished composing.
+    if (!frame_available || prepared.ready() || !has_new_frame()) return;
+    // Consume the pixels on publication. VSync only submits the prepared frame.
     prepare_frame();
     frame_available();
 }
 
 void submit_frame()
 {
-    const auto began = trace_timing ? monotonic_us() : 0;
-    if (OH_NativeWindow_NativeWindowFlushBuffer(window, prepared.buffer, -1, Region{}) != 0) {
+    auto began = trace_timing ? monotonic_us() : 0;
+    if (prepared.texture) {
+        if (!frame_ready()) {
+            discard_prepared_frame();
+            seen = UINT64_MAX;
+            return;
+        }
+        if (!gles::submit(frame.width, frame.height)) {
+            cpu_fallback();
+            if (!has_new_frame() || !prepare_buffer()) return;
+            began = trace_timing ? monotonic_us() : 0;
+        }
+    }
+    if (prepared.buffer && OH_NativeWindow_NativeWindowFlushBuffer(window, prepared.buffer, -1, Region{}) != 0) {
         discard_prepared_frame();
         reset_buffer_versions();
         return;
@@ -556,11 +681,13 @@ void submit_frame()
         const auto finished = monotonic_us();
         dprintf(copy_trace,
                 "frame time_us=%lld sequence=%llu submit_us=%lld queue_us=%lld copied_bytes=%llu"
-                " reason=%s regions=%u checks=%llu\n",
+                " reason=%s regions=%u checks=%llu backend=%s source=%dx%d waits=%llu races=%llu\n",
                 finished, static_cast<unsigned long long>(prepared.sequence), prepared.prepare_us + finished - began,
                 began - prepared.prepared_us, static_cast<unsigned long long>(prepared.copied_bytes),
                 prepared.reason, prepared.regions,
-                static_cast<unsigned long long>(copy_statistics.frame_checks));
+                static_cast<unsigned long long>(copy_statistics.frame_checks), prepared.texture ? "gles" : "cpu",
+                frame.width, frame.height, static_cast<unsigned long long>(copy_statistics.write_waits),
+                static_cast<unsigned long long>(copy_statistics.copy_races));
     }
     if (copy_trace >= 0) {
         ++copy_statistics.frames;
@@ -578,9 +705,11 @@ void set_event_loop(uv_loop_s* loop, void (*callback)())
     frame_available = callback;
 }
 
-void begin(std::string name, const std::string& home)
+void begin(std::string name, const std::string& home, bool accelerated)
 {
     end();
+    use_gles = accelerated;
+    if (window_id) open_window();
     socket_name = std::move(name);
     const int fd = open((home + "/trace.display").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return;
@@ -596,6 +725,8 @@ void begin(std::string name, const std::string& home)
 void end()
 {
     close_socket();
+    close_window();
+    use_gles = false;
     socket_name.clear();
     if (copy_trace >= 0) {
         dprintf(copy_trace,
@@ -619,25 +750,10 @@ void end()
 
 void surface(const std::string& id)
 {
-    discard_prepared_frame();
-    reset_buffer_versions();
-    if (window) OH_NativeWindow_DestroyNativeWindow(window);
-    window = nullptr;
-    seen = UINT64_MAX;
-    buffer_size = {};
-    if (id.empty()) return;
-    char* end = nullptr;
-    const uint64_t surface_id = std::strtoull(id.c_str(), &end, 10);
-    if (*end || !surface_id || OH_NativeWindow_CreateNativeWindowFromSurfaceId(surface_id, &window) != 0)
-        return;
-    if (OH_NativeWindow_NativeWindowHandleOpt(window, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_BGRA_8888) != 0 ||
-        OH_NativeWindow_NativeWindowHandleOpt(window, SET_USAGE,
-            static_cast<uint64_t>(NATIVEBUFFER_USAGE_CPU_WRITE | NATIVEBUFFER_USAGE_MEM_DMA)) != 0 ||
-        OH_NativeWindow_NativeWindowSetScalingModeV2(window, OH_SCALING_MODE_SCALE_TO_WINDOW_V2) != 0 ||
-        OH_NativeWindow_NativeWindowHandleOpt(window, SET_TIMEOUT, 8) != 0) {
-        OH_NativeWindow_DestroyNativeWindow(window);
-        window = nullptr;
-    }
+    uint64_t value = 0;
+    const auto result = std::from_chars(id.data(), id.data() + id.size(), value);
+    window_id = result.ec == std::errc{} && result.ptr == id.data() + id.size() ? value : 0;
+    open_window();
     notify_frame();
 }
 
@@ -648,6 +764,9 @@ void set_visible(bool value)
     else {
         discard_prepared_frame();
         reset_buffer_versions();
+        gles::release();
+        buffer_size = {};
+        seen = UINT64_MAX;
     }
 }
 
@@ -679,11 +798,11 @@ bool desktop_ready()
 bool present_frame()
 {
     if (copy_trace >= 0) ++copy_statistics.frame_checks;
-    if (!prepared.buffer && !has_new_frame()) {
+    if (!prepared.ready() && !has_new_frame()) {
         if (copy_trace >= 0) ++copy_statistics.idle_checks;
         return false;
     }
-    if (prepared.buffer || prepare_frame()) {
+    if (prepared.ready() || prepare_frame()) {
         submit_frame();
         // A notification may have arrived while the previous buffer was waiting for VSync.
         if (has_new_frame()) prepare_frame();

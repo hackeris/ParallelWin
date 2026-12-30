@@ -143,9 +143,12 @@ napi_value start(napi_env env, napi_callback_info info)
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto socket = "hondows." + std::to_string(getpid()) + "." + std::to_string(tick);
     int graphics[2]{-1, -1};
+    // Resolved in GuestComponents.ets before the session starts.
+    enum class GraphicsMode : int32_t { Off, On, Compatible };
     int32_t graphics_mode = 0;
     if (argc > 6) napi_get_value_int32(env, argv[6], &graphics_mode);
-    if ((graphics_mode == 1 || graphics_mode == 2) &&
+    const auto graphics_setting = static_cast<GraphicsMode>(graphics_mode);
+    if ((graphics_setting == GraphicsMode::On || graphics_setting == GraphicsMode::Compatible) &&
         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, graphics) != 0) {
         return string_value(env, "无法建立图形加速通道");
     }
@@ -155,10 +158,10 @@ napi_value start(napi_env env, napi_callback_info info)
                                    graphics[1], session_pid);
     if (graphics[1] >= 0) {
         close(graphics[1]);
-        if (error.empty()) std::thread(serve_graphics_launcher, graphics[0], graphics_mode == 2).detach();
+        if (error.empty()) std::thread(serve_graphics_launcher, graphics[0], graphics_setting == GraphicsMode::Compatible).detach();
         else close(graphics[0]);
     }
-    if (error.empty()) display::begin(socket, home);
+    if (error.empty()) display::begin(socket, home, graphics_setting == GraphicsMode::On);
     return string_value(env, error);
 }
 
