@@ -86,6 +86,8 @@ python3 tests/wine-d3d11.py build
 
 - `pw12.exe` 验证设备、队列、资源和同步。`pw12-draw.exe` 进一步验证绘制、多个渲染目标、描述符复制、资源复制和命令包复用。每次运行后查看同目录的 `pw12.log`。
 - `flip.exe` 检查窗口呈现、缓冲轮转、格式切换和尺寸改变，成功时输出 `D3D12_DXGI_OK`。运行 `flip.exe --bench` 可在 1281×721 下检查非对齐行宽，预热后测量 160 次关闭垂直同步的 `Present` 和 `Present1` 调用。报告的毫秒数只覆盖这些调用，实际显示帧率需在宿主端测量。
+- `flip.exe --unscaled` 验证 `DXGI_SCALING_NONE`，覆盖等尺寸、窗口小于图像和窗口大于图像的情况，成功时输出 `D3D12_DXGI_UNSCALED_OK`。
+- `python3 tests/d3d12/build-sdl3.py` 构建 SDL3 的 D3D12 用例。可设置 `SDL3_SDK` 指向 SDL 3.2.30 的 Windows VC SDK。进入 `out/d3d12-sdl` 下的对应架构目录运行 `Renderer.exe direct3d12`，检查离屏纹理更新、窗口内容、尺寸变化及 `SDL_RENDERER_OK`。
 - `python3 tests/d3d12/build-hello.py` 构建微软的 HelloTriangle、HelloTexture、HelloFrameBuffering、HelloConstBuffers 和 HelloBundles。在 `out/d3d12-hello` 各示例的架构目录中运行 `check-hello.exe`，它会启动示例并独立检查窗口像素。离线构建可指定 `DIRECTX_SAMPLES_SRC` 和 `DIRECTX_HEADERS_SRC`。
 - `python3 tests/d3d12/build-city.py` 构建微软 D3D12Bundles 城市场景，使用动态采样器、BC1 纹理和深度缓冲。在 `out/d3d12-city` 对应架构目录中运行 `check-city.exe`，保持窗口在前台。检查器会比对建筑像素、转动视角、复位后再次比对。离线构建还需指定 `DIRECTXMATH_SRC` 和 `PIXEVENTS_SRC`。
 - `python3 tests/d3d12/build-amd.py` 构建 AMD HelloD3D12。在 `out/d3d12-amd` 的架构目录中依次运行 `check-amd-quad.exe`、`check-amd-animated.exe`、`check-amd-texture.exe`。纹理示例的入口会先初始化 COM 以便使用 WIC 读取 JPEG。离线构建可指定 `AMD_HELLOD3D12_SRC`。
