@@ -1,0 +1,32 @@
+diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
+--- a/kernel/src/win32k/dxgk.cpp
++++ b/kernel/src/win32k/dxgk.cpp
+@@ -496,9 +496,13 @@
+         if (type == 15) info[3] = 0;  // DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR
+         return st::SUCCESS;
+     }
++    case -2:  // DisplayInformation queries the same layout for the active source.
++        if (size != 0x808 || *gp<u32>(p + 8) != display_luid() || *gp<u32>(p + 0x10) != 0)
++            return st::INVALID_PARAMETER;
++        [[fallthrough]];
+     case -21:  // to DXGI: the adapter, first as the one that shows, then as the one that draws
+         if (size < 0x808) return st::INVALID_PARAMETER;
+-        std::memset(gp<void>(p + 0x14), 0, size - 0x14);
++        std::memset(gp<void>(p + 0x14), 0, 0x808 - 0x14);
+         for (u64 at : {p + 0x14, p + 0x340}) {  // {bus, vendor, device, subsystem x 2, revision, driver model, name}
+             adapter_ids(gpu, gp<u32>(at)[1], gp<u32>(at)[2]);
+             gp<u32>(at)[6] = 2000;
+@@ -511,8 +515,11 @@
+             // {target, in use, width, height, format, pictures a second x 2, rotation, scaling, rectangle, .., bits a channel}
+             const u32 shown[] = {kTarget, 1, w, h, 4, 60, 1, 1, 1, 0, 0, w, h, 0, 0, 8};
+             std::memcpy(gp<void>(p + 0x77C), shown, sizeof shown);
+-            // Red, green, blue and white of sRGB in 1/1024; the darkest, the brightest and the brightest whole picture in 1/10000 nit.
+-            const u32 colours[] = {655, 338, 307, 614, 154, 61, 320, 337, 5000, 2700000, 2700000};
++            // Both DXGI and WinRT decode xy with 20 fractional bits.
++            // Luminance is in units of 1/10000 nit (min, max, max full frame).
++            constexpr auto xy = [](double v) { return u32(v * (1u << 20) + 0.5); };
++            constexpr u32 colours[] = {xy(0.64), xy(0.33), xy(0.30), xy(0.60), xy(0.15), xy(0.06),
++                                       xy(0.3127), xy(0.3290), 5000, 2700000, 2700000};
+             std::memcpy(gp<void>(p + 0x7C0), colours, sizeof colours);
+         }
+         return st::SUCCESS;

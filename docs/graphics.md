@@ -55,6 +55,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 窗口测试期间请保持桌面在前台。
 
 - `display-color` 通过活动显示路径查询 Windows 虚拟显示器。两版高级色彩接口均应返回 8 位 RGB 与 SDR，白电平应为 SDR 参考值的 100%。测试还会传入错误的目标编号和过短的数据结构，检查系统拒绝请求。
+- `display-interop` 交叉检查 DXGI 和 WinRT 的 sRGB 原色、D65 白点、亮度与 80 尼特 SDR 参考白。通过窗口和显示器分别获取颜色信息，都要能订阅再取消颜色变化通知。
 - `file-volume` 从普通文件和目录句柄查询卷是否已挂载，检查同步调用和异步完成通知。从映射盘运行可以同时检查系统盘和映射盘。
 - `paint-frame` 在 `WM_NCPAINT` 中再次查询、绘制、刷新或更新客户区，检查窗口边框与客户区的绘制顺序，以及回调中新增的更新区域。
 - `paint-reentry` 在 `WM_ERASEBKGND` 回调中查询更新区域，检查同一区域不会重复擦除、回调中的新请求仍然生效，以及窗口拒绝擦除时 `BeginPaint` 返回的 `fErase`。

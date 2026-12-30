@@ -70,6 +70,7 @@ LOCAL = {
     "paint-reentry": (WIN, "PAINT_REENTRY_OK"),
     "paint-frame": (WIN, "PAINT_FRAME_OK"),
     "display-color": (("user32",), "DISPLAY_COLOR_OK"),
+    "display-interop": (("dxgi", "ole32", "uuid", "user32"), "DISPLAY_INTEROP_OK"),
     "file-volume": ((), "FILE_VOLUME_OK"),
     "poll-semantics": ((), "[poll-test] PASS"),
     "vulkan-capabilities": (WIN, "ICD capabilities OK, win32 surface 1"),
