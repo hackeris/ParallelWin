@@ -112,6 +112,21 @@ static void check_storage(response caps) {
     CHECK(!pw12_valid_copy(&copy, 4, 4, 1024, 0));
     reject((request){.op = PW12_IMAGE, .id = 1, .a = {4, 4, srgb, uav, PW12_STORAGE}}, NULL, 0);
     reject((request){.op = PW12_IMAGE, .id = 1, .a = {4, 4, rgba, uav, PW12_SAMPLED}}, NULL, 0);
+    CHECK(caps.a[7] & PW12_TYPELESS_SRV);
+    uint32_t image = create((request){.op = PW12_IMAGE, .a = {4, 4, 27, copy_src, PW12_SAMPLED}});
+    uint32_t views_heap = create((request){.op = PW12_HEAP, .a = {0, 2, PW12_HEAP_VIEWS}});
+    request srv = {.op = PW12_WRITE_SRV, .id = views_heap, .a = {0, image, rgba}};
+    issue(srv);
+    srv.a[0] = 1;
+    srv.a[2] = srgb;
+    issue(srv);
+    srv.a[2] = r32;
+    reject(srv, NULL, 0);
+    srv.a[2] = 0;
+    reject(srv, NULL, 0);
+    drop(views_heap);
+    drop(image);
+    puts("D3D12_TYPELESS_VIEWS_OK");
     if (!(caps.a[4] & 1))
         return;
     uint32_t tex = create((request){.op = PW12_IMAGE, .a = {4, 4, r32, uav, PW12_STORAGE}});

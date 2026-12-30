@@ -208,6 +208,19 @@ static int exercise(create_fn create) {
     }
     if (test_placed && placed_test(dev, queue))
         return 2;
+    if (test_typeless) {
+        const DXGI_FORMAT types[] = {DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                                     DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
+                                     DXGI_FORMAT_R32G32B32A32_TYPELESS};
+        for (unsigned i = 0; i < sizeof(types) / sizeof(*types); ++i) {
+            const struct draw_case test = {.label = "typeless", .texture = 2, .sample_format = types[i]};
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {.Format = types[i]};
+            OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)));
+            if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || vertex_test(dev, queue, &test))
+                return 2;
+        }
+        TRACE("D3D12_TYPELESS_OK formats=5 linear-srgb-linear");
+    }
     if (test_shadow) {
         const struct draw_case shadow = {.label = "shadow", .texture = 2, .shadow = 1};
         if (vertex_test(dev, queue, &shadow))
@@ -262,6 +275,7 @@ int main(int argc, char **argv) {
         test_indirect |= test_indirect_count || !strcmp(argv[i], "--indirect");
         test_timestamps |= !strcmp(argv[i], "--timestamps");
         test_shadow |= !strcmp(argv[i], "--shadow");
+        test_typeless |= !strcmp(argv[i], "--typeless");
         test_placed |= !strcmp(argv[i], "--placed");
         test_buffers |= !strcmp(argv[i], "--buffers");
         test_sparse |= !strcmp(argv[i], "--sparse");

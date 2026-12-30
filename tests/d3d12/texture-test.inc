@@ -4,6 +4,7 @@ enum { TEX_WIDTH = 257, TEX_HEIGHT = 131, HEAP_COUNT = 1024 };
 typedef HRESULT(WINAPI *serialize_versioned_fn)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *, ID3DBlob **,
                                                 ID3DBlob **);
 static serialize_versioned_fn serialize_versioned;
+static int test_typeless;
 struct sample_texture {
     ID3D12Resource *image, *upload;
     ID3D12DescriptorHeap *heap;
@@ -11,9 +12,44 @@ struct sample_texture {
     int persistent;
 };
 static uint32_t texel(DXGI_FORMAT format, unsigned x, unsigned y) {
-    if (format == DXGI_FORMAT_R8_UNORM)
+    if (format == DXGI_FORMAT_R8_UNORM || format == DXGI_FORMAT_R8_TYPELESS)
         return 0xff000000u | (x & 255u);
+    if (format == DXGI_FORMAT_R32_TYPELESS)
+        return 0xff000000u | (x & 1 ? 255u : 0u);
+    if (format == DXGI_FORMAT_R32G32B32A32_TYPELESS)
+        return 0xff0000ffu | (x & 1 ? 0xff00u : 0) | (y & 1 ? 0xff0000u : 0);
+    if (format == DXGI_FORMAT_R8G8B8A8_TYPELESS || format == DXGI_FORMAT_B8G8R8A8_TYPELESS)
+        return 0xff008000u | (x & 1 ? 255u : 0u) | (y & 1 ? 0xff0000u : 0u);
     return 0xff000000u | ((x ^ y) & 255u) << 16 | (y & 255u) << 8 | (x & 255u);
+}
+static int bind_sample_view(ID3D12Device *dev, ID3D12GraphicsCommandList *list, struct sample_texture *t,
+                            DXGI_FORMAT format, unsigned slot, int srgb) {
+    if (format == DXGI_FORMAT_R8G8B8A8_TYPELESS)
+        format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (format == DXGI_FORMAT_B8G8R8A8_TYPELESS)
+        format = srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (format == DXGI_FORMAT_R8_TYPELESS)
+        format = DXGI_FORMAT_R8_UNORM;
+    if (format == DXGI_FORMAT_R32_TYPELESS)
+        format = DXGI_FORMAT_R32_FLOAT;
+    if (format == DXGI_FORMAT_R32G32B32A32_TYPELESS)
+        format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(t->heap);
+    t->handle = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(t->heap);
+    unsigned stride = ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (!cpu.ptr || !t->handle.ptr || !stride)
+        return 2;
+    cpu.ptr += stride * slot;
+    t->handle.ptr += stride * slot;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view = {.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+                                            .Format = format,
+                                            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                            .Texture2D = {.MipLevels = 1}};
+    ID3D12Device_CreateShaderResourceView(dev, t->image, &view, cpu);
+    OK(ID3D12Device_GetDeviceRemovedReason(dev));
+    ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &t->heap);
+    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, t->handle);
+    return 0;
 }
 static HRESULT texture_signature(ID3DBlob **blob, int version) {
     D3D12_STATIC_SAMPLER_DESC sampler = {.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -64,6 +100,8 @@ static int prepare_texture(ID3D12Device *dev, ID3D12GraphicsCommandList *list, s
                              .SampleDesc = {1, 0}};
     OK(ID3D12Device_CreateCommittedResource(dev, &hp, 0, &d, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
                                             &IID_ID3D12Resource, (void **)&t->image));
+    if (ID3D12Resource_GetDesc(t->image).Format != d.Format)
+        return 2;
     D3D12_TEXTURE_COPY_LOCATION source = {.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
     UINT64 bytes = 0;
     ID3D12Device_GetCopyableFootprints(dev, &d, 0, 1, 0, &source.PlacedFootprint, NULL, NULL, &bytes);
@@ -87,12 +125,20 @@ static int prepare_texture(ID3D12Device *dev, ID3D12GraphicsCommandList *list, s
     for (unsigned y = 0; y < TEX_HEIGHT; y++)
         for (unsigned x = 0; x < TEX_WIDTH; x++) {
             uint32_t pixel = texel(format, x, y);
-            if (format == DXGI_FORMAT_R8_UNORM)
+            if (format == DXGI_FORMAT_R8_UNORM || format == DXGI_FORMAT_R8_TYPELESS)
                 ((uint8_t *)buffer)[y * pitch + x] = (uint8_t)pixel;
-            else {
+            else if (format == DXGI_FORMAT_R32_TYPELESS)
+                ((float *)buffer)[y * (pitch / 4) + x] = (float)(x & 1);
+            else if (format == DXGI_FORMAT_R32G32B32A32_TYPELESS) {
+                float *v = (float *)buffer + y * (pitch / 4) + 4 * x;
+                for (unsigned k = 0; k < 4; ++k)
+                    v[k] = (float)((pixel >> (8 * k)) & 255u) / 255.0f;
+            } else {
                 /* Force the unused X byte to zero. Sampling must return A = 1. */
                 if (format == DXGI_FORMAT_B8G8R8X8_UNORM)
                     pixel = (pixel & 255u) << 16 | (pixel & 0xff00u) | ((pixel >> 16) & 255u);
+                if (format == DXGI_FORMAT_B8G8R8A8_TYPELESS)
+                    pixel = (pixel & 255u) << 16 | (pixel & 0xff00ff00u) | ((pixel >> 16) & 255u);
                 ((uint32_t *)buffer)[y * (pitch / 4) + x] = pixel;
             }
         }
@@ -109,21 +155,8 @@ static int prepare_texture(ID3D12Device *dev, ID3D12GraphicsCommandList *list, s
                        .StateBefore = D3D12_RESOURCE_STATE_COPY_DEST,
                        .StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE}};
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &transition);
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(t->heap);
-    t->handle = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(t->heap);
-    unsigned stride = ID3D12Device_GetDescriptorHandleIncrementSize(dev, hd.Type);
-    if (!cpu.ptr || !t->handle.ptr || !stride)
+    if (bind_sample_view(dev, list, t, d.Format, hd.NumDescriptors - 1, 0))
         return 2;
-    cpu.ptr += stride * (hd.NumDescriptors - 1);
-    t->handle.ptr += stride * (hd.NumDescriptors - 1);
-    D3D12_SHADER_RESOURCE_VIEW_DESC view = {.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-                                            .Format = d.Format,
-                                            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                            .Texture2D = {.MipLevels = 1}};
-    ID3D12Device_CreateShaderResourceView(dev, t->image, &view, cpu);
-    OK(ID3D12Device_GetDeviceRemovedReason(dev));
-    ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &t->heap);
-    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, t->handle);
     TRACE("texture bytes=%llu pitch=%u slot=%u persistent=%d", (unsigned long long)bytes, pitch,
           hd.NumDescriptors - 1, t->persistent);
     return 0;

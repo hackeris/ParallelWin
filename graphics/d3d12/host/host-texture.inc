@@ -422,7 +422,11 @@ static HRESULT validate_view(struct slot *heap, unsigned index, struct pw12_rang
     } else if (pw12_is_uav(binding)) {
         if (resource->image_kind != PW12_STORAGE)
             return E_INVALIDARG;
-    } else if (resource->format == DXGI_FORMAT_D32_FLOAT || binding.offset || binding.size)
+    } else if (resource->image_kind == PW12_SAMPLED && sampled_type(resource->format) != resource->format) {
+        if (!sampled_view(resource->format, binding.offset) ||
+            !sampled_capable(binding.offset, typed_caps, storage_formats))
+            return E_INVALIDARG;
+    } else if (resource->format == DXGI_FORMAT_D32_FLOAT || binding.offset)
         return E_INVALIDARG;
     if (!heap->inflight || !memcmp(heap->views + index, &binding, sizeof(binding)))
         return S_OK;
@@ -456,8 +460,7 @@ static HRESULT apply_view(struct slot *heap, unsigned index, struct pw12_range b
                                                  .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
         ID3D12Device_CreateUnorderedAccessView(device, resource->as.resource, NULL, &desc, cpu);
     } else {
-        DXGI_FORMAT format = resource->format == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_R32_FLOAT
-                                                                          : (DXGI_FORMAT)resource->format;
+        DXGI_FORMAT format = (DXGI_FORMAT)(binding.offset ? binding.offset : sampled_type(resource->format));
         D3D12_SHADER_RESOURCE_VIEW_DESC desc = {.Format = format,
                                                 .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
                                                 .Shader4ComponentMapping =
@@ -500,7 +503,7 @@ static HRESULT write_views(const request *r, const uint8_t *data, unsigned bytes
 /* Single-plane color textures admit implicit COPY and shader reads,
  * but depth-stencil allocations always need explicit transitions. */
 static int image_use(struct slot *img, uint32_t *states, uint8_t *promoted, uint32_t access) {
-    if (depth_format(img->format) || access == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    if (img->image_kind == PW12_DEPTH || access == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
         return states[img - slots] == access;
     return implicit_use(img, states, promoted, access);
 }
@@ -511,11 +514,12 @@ static HRESULT validate_texture_copy(const command *c, struct slot *img, struct 
     struct slot *other = get(c->other, (flags & PW12_COPY_IMAGE) ? PW12_IMAGE
                                        : destination             ? PW12_UPLOAD
                                                                  : PW12_READBACK);
-    if (!other || c->aux != copy_layout(img->format) || !copyable_format(img->format) ||
+    if (!other || img->image_kind == PW12_DEPTH || c->aux != copy_layout(img->format) ||
+        !copyable_format(img->format) ||
         !image_use(img, states, promoted,
                    destination ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
         ((flags & PW12_COPY_IMAGE) &&
-         (other->format != img->format ||
+         (other->image_kind == PW12_DEPTH || !copy_compatible(other->format, img->format) ||
           !image_use(other, states, promoted, D3D12_RESOURCE_STATE_COPY_SOURCE))) ||
         !pw12_valid_copy(c, img->w, img->h, other->w, other->h))
         return E_INVALIDARG;

@@ -7,7 +7,7 @@ static int placed_test(ID3D12Device *dev, ID3D12CommandQueue *direct) {
     D3D12_RESOURCE_DESC image = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                  .Width = side,
                                  .Height = side,
-                                 .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                                 .Format = test_typeless ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM,
                                  .DepthOrArraySize = 1,
                                  .MipLevels = 1,
                                  .SampleDesc = {1, 0},

@@ -503,7 +503,7 @@ static HRESULT device_info(const request *r, response *out) {
     out->a[4] = storage_formats;
     out->a[5] = filterable_storage;
     out->a[6] = resource_views;
-    out->a[7] = PW12_BUFFER_DENY_SRV | PW12_CS_CONSTANTS | PW12_LARGE_UAV_BUFFERS;
+    out->a[7] = PW12_BUFFER_DENY_SRV | PW12_CS_CONSTANTS | PW12_LARGE_UAV_BUFFERS | PW12_TYPELESS_SRV;
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {
@@ -681,7 +681,7 @@ static HRESULT footprint(const request *r, response *out) {
     if (r->a[4] == PW12_STORAGE && (storage_formats & storage_bit(format)))
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     else if (r->a[4] == PW12_SAMPLED &&
-             (valid_color(format) || (storage_formats & storage_bit(format)) ||
+             (valid_color(sampled_type(format)) || (storage_formats & storage_bit(sampled_type(format))) ||
               (compressed_block(format) && !((r->a[0] | r->a[1]) & 3u))))
         d.Flags = D3D12_RESOURCE_FLAG_NONE;
     else if (r->a[4] != PW12_COLOR || !valid_color(format))
@@ -716,16 +716,20 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         if ((s->image_kind == PW12_COLOR || storage) && (r->a[5] || r->a[6] || r->y || r->x))
             return E_INVALIDARG;
         unsigned block = compressed_block(s->format);
-        if (s->image_kind > PW12_STORAGE || (s->image_kind == PW12_DEPTH) != depth_format(s->format))
+        if (s->image_kind > PW12_STORAGE || (s->image_kind == PW12_DEPTH && !depth_format(s->format)) ||
+            (s->format == DXGI_FORMAT_D32_FLOAT && s->image_kind != PW12_DEPTH))
             return E_INVALIDARG;
         unsigned required = s->image_kind == PW12_DEPTH ? PW12_CAP_DEPTH
                             : sampled                   ? PW12_CAP_SAMPLE
                                                         : PW12_CAP_RTV;
-        if (s->format == DXGI_FORMAT_R32_TYPELESS) {
+        if (s->format == DXGI_FORMAT_R32_TYPELESS && s->image_kind == PW12_DEPTH) {
             if (!(image_features & PW12_SAMPLED_DEPTH) || r->x != 1 ||
                 r->a[5] != D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
                 return OUT_OF_SCOPE;
-        } else if (storage || (sampled && !valid_color(s->format) && !block)) {
+        } else if (sampled && !block) {
+            if (!sampled_capable(sampled_type(s->format), typed_caps, storage_formats))
+                return OUT_OF_SCOPE;
+        } else if (storage) {
             if (!(storage_formats & storage_bit(s->format)))
                 return OUT_OF_SCOPE;
         } else if (block ? (!sampled || ((s->w | s->h) & 3u) || !(sampled_blocks & compressed_bit(s->format)))
@@ -1263,10 +1267,10 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
             if (c->a[0] == c->a[1] ||
                 (c->a[0] != *state &&
                  (*state != D3D12_RESOURCE_STATE_COMMON || img->kind != PW12_IMAGE ||
-                  depth_format(img->format) ||
+                  img->image_kind == PW12_DEPTH ||
                   !pw12_texture_state(PW12_SAMPLED, c->a[0]))))
                 return E_INVALIDARG;
-            if (depth_format(img->format)) {
+            if (img->image_kind == PW12_DEPTH) {
                 if (!depth_state(img->format, c->a[1]))
                     return E_INVALIDARG;
             } else if (!pw12_texture_state(img->image_kind, c->a[0]) ||

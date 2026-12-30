@@ -70,6 +70,9 @@
 #define PW12_CS_CONSTANTS 2u
 /* DEFAULT UAV buffers can span multiple transfer packets. */
 #define PW12_LARGE_UAV_BUFFERS 4u
+/* For sampled typeless images, a size-zero SRV binding carries the
+ * concrete DXGI view format in offset. */
+#define PW12_TYPELESS_SRV 8u
 #define PW12_MAX_INDIRECT 1024u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u

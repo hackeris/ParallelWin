@@ -52,7 +52,11 @@ func _ready() -> void:
     var previous := PackedByteArray()
     var compatibility := RenderingServer.get_current_rendering_method() == "gl_compatibility"
     var expected := "opengl3" if compatibility else "vulkan"
+    if "--expect-d3d12" in OS.get_cmdline_user_args():
+        expected = "d3d12"
     var good := backend == expected
+    if not good:
+        printerr("Expected ", expected, ", got ", backend)
     for frame in range(12):
         cube.rotation = Vector3(0.06, frame * 0.035, 0.07)
         await RenderingServer.frame_post_draw
@@ -67,6 +71,6 @@ func _ready() -> void:
                 good = false
                 break
             previous = pixels
-    var label := "GODOT_OPENGL" if compatibility else "GODOT_VULKAN"
+    var label := "GODOT_OPENGL" if expected == "opengl3" else "GODOT_" + expected.to_upper()
     print(label, "_OK" if good else "_FAILED")
     get_tree().quit(0 if good else 1)

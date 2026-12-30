@@ -798,6 +798,7 @@ static void STDMETHODCALLTYPE Device_CreateDepthStencilView(ID3D12Device *This, 
     uint32_t index;
     obj *heap = lookup_descriptor(descriptor.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, &index);
     if (!heap || !kind_of(resource, PW12_IMAGE) || !depth_format(((obj *)resource)->resource.desc.Format) ||
+        !(((obj *)resource)->resource.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
         (((obj *)resource)->resource.desc.Format == DXGI_FORMAT_R32_TYPELESS &&
          (!desc || desc->Format != DXGI_FORMAT_D32_FLOAT)) ||
         (desc && ((desc->Format != DXGI_FORMAT_UNKNOWN && desc->Format != DXGI_FORMAT_D32_FLOAT) ||
@@ -829,6 +830,10 @@ static BOOL valid_image(const D3D12_RESOURCE_DESC *d, const obj *device) {
         return valid_color(d->Format);
     if (d->Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         return !!(device->dev.storage_formats & storage_bit(d->Format));
+    unsigned typed = sampled_type(d->Format);
+    if (typed != d->Format)
+        return !d->Flags && (device->dev.extra_features & PW12_TYPELESS_SRV) &&
+               sampled_capable(typed, device->dev.typed_caps, device->dev.storage_formats);
     return !d->Flags && (valid_color(d->Format) || (device->dev.storage_formats & storage_bit(d->Format)) ||
                          (compressed_block(d->Format) && !((d->Width | d->Height) & 3u)));
 }
@@ -869,7 +874,9 @@ Device_GetResourceAllocationInfo(ID3D12Device *This, D3D12_RESOURCE_ALLOCATION_I
                 goto done;
             total += (d->Width + align - 1) & ~(align - 1);
         } else {
-            if (d->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !d->Format ||
+            if ((!d->Flags && sampled_type(d->Format) != d->Format &&
+                 !(O->dev.extra_features & PW12_TYPELESS_SRV)) ||
+                d->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !d->Format ||
                 d->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN)
                 goto done;
             buffers = FALSE;
@@ -922,13 +929,15 @@ static HRESULT create_resource(ID3D12Device *This, const D3D12_HEAP_PROPERTIES *
         depth.MipLevels = desc->MipLevels ? desc->MipLevels : (UINT16)levels;
         desc = &depth;
     }
+    BOOL depth_image =
+        desc && (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && depth_format(desc->Format);
     if (!heap_properties || !simple_resource(desc) || heap_flags ||
-        (optimized_clear_value && !depth_format(desc->Format)) || heap_properties->CreationNodeMask > 1 ||
+        (optimized_clear_value && !depth_image) || heap_properties->CreationNodeMask > 1 ||
         heap_properties->VisibleNodeMask > 1 || heap_properties->CPUPageProperty ||
         heap_properties->MemoryPoolPreference)
         return UNSUPPORTED;
     req r = {0};
-    if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && depth_format(desc->Format)) {
+    if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && depth_image) {
         BOOL sample = desc->Format == DXGI_FORMAT_R32_TYPELESS;
         if (sample &&
             (!(O->dev.features & PW12_SAMPLED_DEPTH) || desc->Flags != D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
@@ -1358,13 +1367,13 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyTextureRegion(ID3D12Graphi
     const D3D12_RESOURCE_DESC *d = &img->resource.desc, *o = &second->resource.desc;
     cmd copy = {.op = PW12_COPY_TEXTURE, .id = img->id, .other = second->id};
     copy.aux = copy_layout(d->Format);
-    if (!copyable_format(d->Format)) {
+    if ((d->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || !copyable_format(d->Format)) {
         O->fault = UNSUPPORTED;
         return;
     }
     UINT src_width = (UINT)d->Width, src_height = d->Height;
     if (direct) {
-        if (o->Format != d->Format) {
+        if ((o->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || !copy_compatible(o->Format, d->Format)) {
             O->fault = UNSUPPORTED;
             return;
         }
@@ -1373,7 +1382,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyTextureRegion(ID3D12Graphi
         src_height = o->Height;
     } else {
         const D3D12_SUBRESOURCE_FOOTPRINT *f = &other->PlacedFootprint.Footprint;
-        if (f->Format != d->Format || f->Depth != 1) {
+        if (!copy_compatible(f->Format, d->Format) || f->Depth != 1) {
             O->fault = E_INVALIDARG;
             return;
         }

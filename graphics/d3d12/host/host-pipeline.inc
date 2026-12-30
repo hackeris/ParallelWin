@@ -596,7 +596,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
                 return E_INVALIDARG;
         return S_OK;
     case PW12_CLEAR_DEPTH:
-        if (!s || s->kind != PW12_IMAGE || !depth_format(s->format) || !other || other->kind != PW12_HEAP ||
+        if (!s || s->kind != PW12_IMAGE || s->image_kind != PW12_DEPTH || !other || other->kind != PW12_HEAP ||
             other->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV || c->aux >= other->w ||
             states[s - slots] != D3D12_RESOURCE_STATE_DEPTH_WRITE || !isfinite(c->rgba[0]) || c->rgba[0] < 0 ||
             c->rgba[0] > 1)
@@ -630,7 +630,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         }
         if (c->a[0]) {
             struct slot *d = get(c->a[0], PW12_IMAGE), *h = get(c->a[1], PW12_HEAP);
-            if (!d || !depth_format(d->format) || (s && (d->w != s->w || d->h != s->h)) || !h ||
+            if (!d || d->image_kind != PW12_DEPTH || (s && (d->w != s->w || d->h != s->h)) || !h ||
                 h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV || c->a[2] >= h->w || c->a[3] > 1)
                 return E_INVALIDARG;
             st->dsv = d;

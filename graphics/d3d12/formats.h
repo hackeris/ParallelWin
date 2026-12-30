@@ -80,7 +80,36 @@ static inline unsigned storage_bit(unsigned format) {
             return 1u << i;
     return 0;
 }
+/* The native image retains its typeless format. This representative is
+ * used only to check sampling support and linear transfer geometry. */
+static inline unsigned sampled_type(unsigned format) {
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R8_TYPELESS:
+        return DXGI_FORMAT_R8_UNORM;
+    case DXGI_FORMAT_R32_TYPELESS:
+        return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    default:
+        return format;
+    }
+}
+static inline int sampled_view(unsigned format, unsigned view) {
+    unsigned base = sampled_type(format);
+    if (format == base)
+        return view == format;
+    return view == base || (base == DXGI_FORMAT_R8G8B8A8_UNORM && view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
+           (base == DXGI_FORMAT_B8G8R8A8_UNORM && view == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+}
+static inline int copy_compatible(unsigned a, unsigned b) {
+    return a == b || sampled_view(a, b) || sampled_view(b, a);
+}
 static inline unsigned copy_layout(unsigned format) {
+    format = sampled_type(format);
     if (valid_color(format))
         return format == DXGI_FORMAT_R8_UNORM ? 1u : 0;
     unsigned bit = storage_bit(format);
@@ -90,6 +119,7 @@ static inline unsigned copy_layout(unsigned format) {
     return bytes == 4 ? 0 : bytes == 1 ? 1 : PW12_COPY_TEXEL | bytes;
 }
 static inline int copyable_format(unsigned format) {
+    format = sampled_type(format);
     return valid_color(format) || compressed_block(format) || storage_bit(format);
 }
 static inline unsigned compressed_bit(unsigned format) {
@@ -122,6 +152,9 @@ static inline unsigned format_caps(uint64_t caps, unsigned format) {
             return (unsigned)(caps >> (5 * i)) & 31u;
     return 0;
 }
+static inline int sampled_capable(unsigned format, uint64_t caps, unsigned storage) {
+    return (format_caps(caps, format) & PW12_CAP_SAMPLE) || (storage & storage_bit(format));
+}
 
 /* An elongated sprite atlas can cost less than a 4096x4096 surface.
  * Larger attachment sizes would affect scissor, presentation and depth
@@ -139,13 +172,15 @@ static inline int pw12_image_extent(uint64_t width, unsigned height, unsigned fo
 }
 
 /* The uncompressed, single-sample 2D formats accepted for small
- * placement occupy 32x32 (32 bpp) or 64x64 (8 bpp) texels per 4 KiB
+ * placement occupy 16x16, 32x32 or 64x64 texels per 4 KiB
  * tile. The top mip must fit in at most 16 such tiles. The physical
  * allocation query is still authoritative for size and alignment. */
 static inline int pw12_small_texture(unsigned format, unsigned w, unsigned h) {
-    if (!valid_color(format) || !w || !h || w > PW12_MAX_DIMENSION || h > PW12_MAX_DIMENSION)
+    format = sampled_type(format);
+    if ((!valid_color(format) && format != DXGI_FORMAT_R32_FLOAT && format != DXGI_FORMAT_R32G32B32A32_FLOAT) ||
+        !w || !h || w > PW12_MAX_DIMENSION || h > PW12_MAX_DIMENSION)
         return 0;
-    unsigned tile = format == DXGI_FORMAT_R8_UNORM ? 64 : 32;
+    unsigned tile = format == DXGI_FORMAT_R8_UNORM ? 64 : format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 16 : 32;
     return ((w + tile - 1) / tile) * ((h + tile - 1) / tile) <= 16;
 }
 /* Both sides reject unsupported allocation requests before asking the
@@ -160,7 +195,7 @@ static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_
                 a->flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     if (!pw12_image_extent(a->width, a->height, a->format, !a->flags, features))
         return 0;
-    if (a->format == DXGI_FORMAT_R32_TYPELESS)
+    if (a->format == DXGI_FORMAT_R32_TYPELESS && a->flags)
         return (features & PW12_SAMPLED_DEPTH) && a->mips == 1 &&
                a->flags == D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     if (a->format == DXGI_FORMAT_D32_FLOAT)
@@ -178,5 +213,5 @@ static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_
         return 0;
     if (compressed_bit(a->format))
         return (compressed_bit(a->format) & blocks) && !((a->width | a->height) & 3u);
-    return (format_caps(caps, a->format) & PW12_CAP_SAMPLE) || (storage & storage_bit(a->format));
+    return sampled_capable(sampled_type(a->format), caps, storage);
 }

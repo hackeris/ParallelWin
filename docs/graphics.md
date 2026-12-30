@@ -137,6 +137,14 @@ python3 tests/wine-d3d11.py build
 
 先按[构建说明](build.md#构建-direct3d-12-实验组件)打包并安装实验 HAP，在 Windows 中启用图形加速。将 `out/d3d12/aarch64` 或 `out/d3d12/x86_64` 复制到测试目录，两种架构分开放置。保持两个 DLL、测试程序及着色器同目录，避免覆盖系统 DLL。
 
+可将对应架构的两个 DLL 放在 Godot 4.8 可执行文件旁，使用相同的[旋转立方体工程](../tests/godot)检查 D3D12。此用例用于定位兼容性问题，只有驱动名、图像和退出码均通过检查时才算成功。`--` 后的参数由测试脚本读取，回退到其他驱动时会判定失败。
+
+```bat
+godot.exe --path godot --rendering-driver d3d12 --rendering-method mobile --audio-driver Dummy --resolution 320x240 --log-file d3d12.log -- --expect-d3d12
+```
+
+日志应包含 `Renderer d3d12` 和 `GODOT_D3D12_OK`，退出码应为 0。
+
 设备接受 FL 11_0。应用可用 `CheckFeatureSupport` 查询特性级别、着色器模型和可选能力。桥接层最多报告 Shader Model 6.0。仅计算阶段支持子组操作的设备在满足 DXIL 布局、整数和子组要求时可运行普通 SM 6.0 着色器，`WaveOps` 仍为假。创建管线时会检查着色器声明的可选指令需求。用 `pw12-draw.exe` 检查能力协商、可选指令和随后的绘制与计算结果。
 
 呈现时，vkd3d 将交换链图像复制到与 win32k 共享的鸿蒙原生缓冲区，GPU 按实际行宽写入。这样可以省去 CPU 逐行去除填充和复制整帧的步骤。设备或组件不支持共享时，使用 D3D12 读回堆。两条路径都会等待 GPU 完成，再将画面绘制到窗口。
@@ -154,6 +162,7 @@ python3 tests/wine-d3d11.py build
 - `pw12-draw.exe --buffers` 对比普通缓冲区、禁止着色器读取的缓冲区和允许无序访问的缓冲区，输出三条 `resource copies PASS`。按 [Unmap 接口约定](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12resource-unmap)，即使写入范围提示为空或只覆盖开头 64 字节，GPU 也应读到本次写入的完整内容。测试还会让计算着色器写入 288 KiB 和 1 MiB 缓冲区的末尾，并在独立复制队列上逐字核对两轮 1 MiB 传输。
 - `pw12-draw.exe --indirect` 检查单一 Draw、DrawIndexed 和 Dispatch 签名，覆盖带填充的参数、复制到 DEFAULT 的参数和更新上传数据后重复提交。支持间接绘制计数的设备还可运行 `--indirect-count` 验证计数为零时不绘制。成功标记为 `D3D12_INDIRECT_OK`。每次提交最多 1,024 条间接操作。参数须来自上传缓冲区或可追踪的复制，暂不支持 GPU 写入的参数、间接更改根绑定和带计数的 Dispatch。
 - `pw12-draw.exe --placed` 在同一默认堆放置两张采样纹理，检查堆对象释放、复制队列和跨队列读回。`flip.exe --copy-queue` 验证交换链拒绝复制队列，随后以直接队列呈现。
+- `pw12-draw.exe --typeless --placed --shadow` 验证 RGBA8、BGRA8、R8、R32 和 RGBA32 无类型二维采样纹理。前两种格式在同一张纹理上按线性、sRGB、线性切换视图，检查绿色通道依次读到 128、55、128。还会单独检查无类型纹理的放置、跨队列复制和深度图采样，成功标记为 `D3D12_TYPELESS_OK`、`shadow PASS`。
 - `pw12-draw.exe --atlas` 用 RGBA、BGRA 和 R8 三种格式在横向和纵向图集之间复制跨越接缝的矩形，校验分配大小、行距和读回内容。再运行 SDL3 用例中的 `Atlas.exe`，交替绘制 512 × 14272、16384 × 32 和普通纹理，检查边缘、接缝和局部更新，成功时输出 `SDL_ATLAS_OK`。
 - `python3 tests/d3d12/build-city.py --small-resources` 构建微软 D3D12SmallResources。在 `out/d3d12-small` 对应架构目录运行 `check-small.exe --require-local`，测试 77 张棋盘格纹理从放置资源切到独立分配，再切回放置资源。成功标记为 `D3D12_SMALL_OK`。目前支持在默认堆中放置不重叠的单层采样纹理，实际对齐以设备返回值为准。
 - `python3 tests/d3d12/build-mini.py` 编译微软 MiniEngine 的命令队列管理器、分配器池和本项目的计算用例。在 `out/d3d12-mini` 对应架构目录运行 `check-mini.exe`，检查复制、计算、直接队列之间的 GPU 等待、分配器复用和 2,048 个计算结果。成功标记为 `D3D12_MINI_QUEUES_OK`。在途资源的跨队列依赖检查依赖有序的栅栏信号。多个生产者对同一栅栏写入旧值时，驱动可能拒绝尚未确认安全的交接。

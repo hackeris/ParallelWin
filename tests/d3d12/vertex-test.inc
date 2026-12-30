@@ -197,7 +197,10 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     D3D12_VIEWPORT vp = {0, 0, w, height, 0, 1};
     D3D12_RECT sc = {1, 1, w - 1, height - 1};
     h.ptr += stride;
-    unsigned errors = 0, frames = constant || indexed || with_depth || test->geometry || test->shadow ? 3 : 1;
+    int reinterpret = test->sample_format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+                      test->sample_format == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    unsigned errors = 0;
+    unsigned frames = constant || indexed || with_depth || test->geometry || test->shadow || reinterpret ? 3 : 1;
     for (unsigned frame = 0; frame < frames; frame++) {
         if (test->geometry && indexed == 32 && frame) {
             if (frame == 1) {
@@ -217,7 +220,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
             set_indices(&indices, frame);
         if (constant)
             update_constant(dev, &constants, constant, frame);
-        if (!frame || constant == 2 || test->geometry) {
+        if (!frame || constant == 2 || test->geometry || reinterpret) {
             if (frame) {
                 OK(ID3D12CommandAllocator_Reset(allocator));
                 OK(ID3D12GraphicsCommandList_Reset(list, allocator, test->bundle ? NULL : pso));
@@ -238,8 +241,11 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
             }
             if (constants.local && constant == 1)
                 load_constants(list, constants.local, constants.upload, constants.offset, 8 * sizeof(float));
-            if (textured && !test->shadow &&
+            if (textured && !test->shadow && !frame &&
                 prepare_texture(dev, list, &texture, textured, test->sample_format))
+                return 2;
+            if (reinterpret && frame &&
+                bind_sample_view(dev, list, &texture, test->sample_format, HEAP_COUNT - 1, frame == 1))
                 return 2;
             ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
             ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
@@ -350,6 +356,10 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
                     expected = test->shadow ? (x < w / 2 ? 0xff000040u : 0xff0000bfu)
                                             : texel(test->sample_format, (2 * x + 1) * TEX_WIDTH / (2 * w),
                                                     (2 * y + 1) * TEX_HEIGHT / (2 * height));
+                /* Sampling the same 128-valued channel through an sRGB view
+                 * yields 55 in the linear UNORM target. */
+                if (reinterpret && frame == 1 && x && y && x < w - 1 && y < height - 1)
+                    expected = (expected & 0xffff00ffu) | (55u << 8);
                 if (value != expected && !errors)
                     TRACE("first mismatch frame=%u x=%u y=%u value=%08x expected=%08x", frame, x, y, value,
                           expected);

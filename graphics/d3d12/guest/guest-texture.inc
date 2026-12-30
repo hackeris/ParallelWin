@@ -9,6 +9,10 @@ static HRESULT format_support(const obj *dev, DXGI_FORMAT format, unsigned *supp
         return E_NOTIMPL;
     unsigned caps = format_caps(dev->dev.typed_caps, f);
     unsigned flags = 0;
+    unsigned typed = sampled_type(f);
+    if ((dev->dev.extra_features & PW12_TYPELESS_SRV) && typed != f &&
+        sampled_capable(typed, dev->dev.typed_caps, dev->dev.storage_formats))
+        flags |= D3D12_FORMAT_SUPPORT1_TEXTURE2D;
     if (dev->dev.features & PW12_SAMPLED_DEPTH) {
         if (f == DXGI_FORMAT_R32_TYPELESS)
             flags |= D3D12_FORMAT_SUPPORT1_TEXTURE2D;
@@ -203,9 +207,9 @@ static void STDMETHODCALLTYPE Device_CreateShaderResourceView(ID3D12Device *This
         O->fault = UNSUPPORTED;
         return;
     }
-    BOOL shadow = format == DXGI_FORMAT_R32_TYPELESS;
-    if (format == DXGI_FORMAT_D32_FLOAT || (shadow && !desc) ||
-        (desc && (desc->Format != (shadow ? DXGI_FORMAT_R32_FLOAT : format) ||
+    BOOL typeless = sampled_type(format) != format;
+    if (format == DXGI_FORMAT_D32_FLOAT || (typeless && !desc) ||
+        (desc && (!sampled_view(format, desc->Format) ||
                   desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
                   desc->Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING ||
                   desc->Texture2D.MostDetailedMip || desc->Texture2D.PlaneSlice ||
@@ -214,6 +218,9 @@ static void STDMETHODCALLTYPE Device_CreateShaderResourceView(ID3D12Device *This
         O->fault = E_INVALIDARG;
         return;
     }
+    if (resource && typeless &&
+        !(((obj *)resource)->resource.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        view.offset = desc->Format;
     write_view(O, heap, index, PW12_WRITE_SRV, view);
 }
 static void STDMETHODCALLTYPE Device_CreateUnorderedAccessView(ID3D12Device *This, ID3D12Resource *resource,
