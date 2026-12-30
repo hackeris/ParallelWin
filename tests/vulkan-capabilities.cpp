@@ -118,6 +118,10 @@ int main() {
     other.shaderSampledImageArrayDynamicIndexing = VK_FALSE;
     EXPECT(features.occlusionQueryPrecise <= VK_TRUE);
     other.occlusionQueryPrecise = VK_FALSE;
+    EXPECT(features.shaderClipDistance <= VK_TRUE);
+    EXPECT(features.shaderClipDistance ? props.limits.maxClipDistances >= 8 : !props.limits.maxClipDistances);
+    EXPECT(!props.limits.maxCullDistances && props.limits.maxCombinedClipAndCullDistances == props.limits.maxClipDistances);
+    other.shaderClipDistance = VK_FALSE;
     const VkPhysicalDeviceFeatures zero{};
     EXPECT(!std::memcmp(&other, &zero, sizeof(zero)));
     VkQueueFamilyProperties q{};
@@ -134,9 +138,10 @@ int main() {
         EXPECT(!props.limits.timestampComputeAndGraphics);
     }
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, "not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
-    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 2);
+    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 3);
+    bool maintenance1 = false;
     if (count) {
-        VkExtensionProperties extensions[2]{};
+        VkExtensionProperties extensions[3]{};
         uint32_t partial = count - 1;
         EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &partial, extensions) == VK_INCOMPLETE);
         EXPECT(partial + 1 == count);
@@ -150,6 +155,9 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME)) {
                 EXPECT(!draw && e.specVersion == VK_KHR_SHADER_DRAW_PARAMETERS_SPEC_VERSION);
                 draw = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME)) {
+                EXPECT(!maintenance1 && e.specVersion == VK_KHR_MAINTENANCE1_SPEC_VERSION);
+                maintenance1 = true;
             } else EXPECT(false);
         }
     }
@@ -174,6 +182,9 @@ int main() {
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateInstance"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateSwapchainKHR"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkUnknown"));
+    EXPECT(bool(proc(instance, "vkTrimCommandPoolKHR")) == maintenance1);
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkTrimCommandPoolKHR"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkTrimCommandPool"));
     const auto queue = reinterpret_cast<PFN_vkGetDeviceQueue>(vkGetDeviceProcAddr(dev, "vkGetDeviceQueue"));
     const auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(dev, "vkDestroyDevice"));
     EXPECT(queue && destroy);
@@ -182,6 +193,17 @@ int main() {
     queue(dev, 0, 0, &again);
     EXPECT(first && first == again);
     destroy(dev, nullptr);
+    const char* trimExt = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
+    di.ppEnabledExtensionNames = &trimExt;
+    di.enabledExtensionCount = 1;
+    if (maintenance1) {
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        EXPECT(vkGetDeviceProcAddr(dev, "vkTrimCommandPoolKHR"));
+        EXPECT(!vkGetDeviceProcAddr(dev, "vkTrimCommandPool"));
+        destroy(dev, nullptr);
+    } else {
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    }
     vkDestroyInstance(instance, nullptr);
     std::printf("ICD capabilities OK, win32 surface %d\n", int(surface));
     return 0;

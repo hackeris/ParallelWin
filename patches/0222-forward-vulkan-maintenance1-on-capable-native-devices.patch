@@ -1,0 +1,447 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 22;
++constexpr u32 kProtocolVersion = 23;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -194,6 +194,7 @@
+     Event = 92,
+     GetDeviceMemoryCommitment = 93,
+     CreatePresentBuffer = 94,
++    TrimCommandPool = 95,  // same wire layout as ResetCommandPoolReq
+ };
+ 
+ // Queue submissions remain atomic at the native API boundary, including
+@@ -524,6 +525,8 @@
+ // WSI and extension queries do not have to round-trip for every call.
+ constexpr u32 kShaderDrawParameters = 1u << 0;
+ constexpr u32 kSwapchain = 1u << 1;  // CreateDeviceReq only
++constexpr u32 kMaintenance1 = 1u << 2;
++constexpr u32 kImageCreate2DArrayCompatible = 0x20;
+ struct PhysicalDeviceInfo {
+     u64 handle;
+     u32 extensions, reserved;
+@@ -1148,6 +1151,7 @@
+     case Op::CreateImageView:
+     case Op::DestroyImageView:
+     case Op::GetFenceStatus:
++    case Op::TrimCommandPool:
+     case Op::ResetCommandPool:
+     case Op::DeviceWaitIdle:
+     case Op::QueueWaitIdle:
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -134,6 +134,7 @@
+ static_assert(sizeof(VkPhysicalDeviceFeatures) == sizeof(pntvk::PhysicalDeviceFeaturesPayload));
+ 
+ struct DeviceObject : DispatchableObject {
++    uint32_t extensions = 0;
+     VkPhysicalDeviceFeatures enabled{};
+     // A pipeline can ignore state pointers for attachments not used by its
+     // subpass. Keep the minimal metadata here, off the draw/record path.
+@@ -166,7 +167,8 @@
+ };
+ 
+ struct InstanceObject : DispatchableObject {
+-    bool surface = false, win32 = false, swapchain = false, properties2 = false;
++    bool surface = false, win32 = false, properties2 = false;
++    uint32_t available_device_extensions = 0;
+     std::once_flag probe;
+     std::vector<std::unique_ptr<PhysicalObject>> physicals;
+ };
+@@ -413,6 +415,22 @@
+ 
+ #include "icd_query.hpp"
+ #include "icd_descriptors.hpp"
++// GIPA exposes a device extension command when at least one physical
++// device supports it. GDPA checks the logical device's enabled set instead.
++// Query only on an actual extension lookup, independently of surface support.
++bool extension_available(InstanceObject& instance, uint32_t bit) {
++    std::call_once(instance.probe, [&] {
++        auto* c = get_client();
++        std::vector<pntvk::PhysicalDeviceInfo> devices;
++        if (!c || !c->enumerate_physical_devices(devices)) return;
++        for (const auto& gpu : devices) {
++            instance.available_device_extensions |= gpu.extensions;
++            if (gpu.present.formats) instance.available_device_extensions |= pntvk::kSwapchain;
++        }
++    });
++    return (instance.available_device_extensions & bit) != 0;
++}
++
+ #include "icd_wsi.hpp"
+ 
+ constexpr VkExtensionProperties instance_exts[] = {
+@@ -444,6 +462,7 @@
+     return wsi::enumerate(count, out, instance_exts, std::size(instance_exts));
+ }
+ 
++constexpr VkExtensionProperties maintenance1_ext{"VK_KHR_maintenance1", 2};
+ constexpr VkExtensionProperties draw_parameters_ext{"VK_KHR_shader_draw_parameters", 1};
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+@@ -451,10 +470,11 @@
+     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+     if (!pd) return VK_ERROR_DEVICE_LOST;
+     const auto* gpu = static_cast<const PhysicalObject*>(pd);
+-    VkExtensionProperties extensions[2];
++    VkExtensionProperties extensions[3];
+     uint32_t n = 0;
+     if (gpu->support.formats) extensions[n++] = wsi::device_ext;
+     if (gpu->extensions & pntvk::kShaderDrawParameters) extensions[n++] = draw_parameters_ext;
++    if (gpu->extensions & pntvk::kMaintenance1) extensions[n++] = maintenance1_ext;
+     return wsi::enumerate(count, out, extensions, n);
+ }
+ 
+@@ -741,6 +761,9 @@
+             } else if (!std::strcmp(name, draw_parameters_ext.extensionName)) {
+                 if (!(gpu->extensions & pntvk::kShaderDrawParameters)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+                 req.extensions |= pntvk::kShaderDrawParameters;
++            } else if (!std::strcmp(name, maintenance1_ext.extensionName)) {
++                if (!(gpu->extensions & pntvk::kMaintenance1)) return VK_ERROR_EXTENSION_NOT_PRESENT;
++                req.extensions |= pntvk::kMaintenance1;
+             } else {
+                 return VK_ERROR_EXTENSION_NOT_PRESENT;
+             }
+@@ -760,6 +783,7 @@
+     if (!reply.device) return VK_ERROR_INITIALIZATION_FAILED;
+     auto* dev = new DeviceObject{};
+     dev->remote_handle = reply.device;
++    dev->extensions = req.extensions;
+     dev->physical = req.physical;
+     std::memcpy(&dev->enabled, &req.features, sizeof(req.features));
+     dev->instance = instance;
+@@ -938,13 +962,16 @@
+     *pImage = 0;
+     // No sparse images or shaderStorageImageMultisample. Multisampled
+     // images are 2D, optimal tiled, non-cube, with one mip level.
+-    if ((ci->flags & ~0x18u) || !pntvk::sample_bit(ci->samples) || ci->sharingMode || (ci->usage & ~0xffu))
++    auto* dev = static_cast<DeviceObject*>(device);
++    const bool slices = (dev->extensions & pntvk::kMaintenance1) && ci->imageType == 2 && ci->arrayLayers == 1;
++    const uint32_t flags = 0x08u | (ci->imageType == 1 ? 0x10u : 0u) |
++                           (slices ? pntvk::kImageCreate2DArrayCompatible : 0u);
++    if ((ci->flags & ~flags) || !pntvk::sample_bit(ci->samples) || ci->sharingMode || (ci->usage & ~0xffu))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+     if (ci->samples != 1 && (ci->imageType != 1 || ci->tiling || ci->mipLevels != 1 ||
+                              (ci->flags & 0x10u) || (ci->usage & 8u))) return VK_ERROR_FEATURE_NOT_PRESENT;
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+     pntvk::CreateImageReq req{dev->remote_handle, ci->imageType, ci->format, ci->extent.width, ci->extent.height,
+                              ci->extent.depth, ci->mipLevels, ci->arrayLayers, ci->samples, ci->tiling, ci->usage,
+                              ci->sharingMode, ci->initialLayout, ci->flags, 0};
+@@ -1104,6 +1131,16 @@
+     if (!c->reset_command_pool(dev->remote_handle, pool, flags)) return VK_ERROR_INITIALIZATION_FAILED;
+     g_commands.reset(dev->remote_handle, pool, flags & 1u);  // RELEASE_RESOURCES
+     return VK_SUCCESS;
++}
++
++void VKAPI_CALL pnt_vkTrimCommandPoolKHR(VkInstance device, uint64_t pool, VkFlags flags) {
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (!dev || !(dev->extensions & pntvk::kMaintenance1) || !pool || flags) return;
++    g_commands.trim(dev->remote_handle, pool);
++    const pntvk::ResetCommandPoolReq req{dev->remote_handle, pool, 0, 0};
++    auto* c = get_client();
++    if (!c || !c->query(pntvk::Op::TrimCommandPool, &req, sizeof(req), nullptr, 0))
++        dev->update_failed = true;
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkDeviceWaitIdle(VkInstance device) {
+@@ -1853,7 +1890,11 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetViewport);
+     if (std::strcmp(name, "vkCmdSetScissor") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetScissor);
+-    return device && static_cast<DeviceObject*>(device)->support.formats ? wsi::device_proc(name) : nullptr;
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (!dev) return nullptr;
++    if (!std::strcmp(name, "vkTrimCommandPoolKHR") && (dev->extensions & pntvk::kMaintenance1))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkTrimCommandPoolKHR);
++    return dev->support.formats ? wsi::device_proc(name) : nullptr;
+ }
+ 
+ PFN_vkVoidFunction lookup_proc(InstanceObject* instance, const char* name);
+@@ -1892,7 +1933,10 @@
+             return reinterpret_cast<PFN_vkVoidFunction>(wsi::destroy_surface);
+     }
+     if (instance) {
+-        if (auto fn = wsi::device_proc(name)) return wsi::available(*instance) ? fn : nullptr;
++        if (!std::strcmp(name, "vkTrimCommandPoolKHR") && extension_available(*instance, pntvk::kMaintenance1))
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkTrimCommandPoolKHR);
++        if (auto fn = wsi::device_proc(name))
++            return extension_available(*instance, pntvk::kSwapchain) ? fn : nullptr;
+     }
+     return pnt_vkGetDeviceProcAddr(nullptr, name);
+ }
+diff --git a/driver/vulkan/icd_recording.hpp b/driver/vulkan/icd_recording.hpp
+--- a/driver/vulkan/icd_recording.hpp
++++ b/driver/vulkan/icd_recording.hpp
+@@ -112,6 +112,15 @@
+         });
+     }
+ 
++    // The native pool owns the executable commands. Reclaim just the
++    // guest's unused transport storage, preserving pending recordings.
++    void trim(uint64_t device, uint64_t pool) {
++        std::lock_guard lk(mu);
++        for (auto& [_, command] : live)
++            if (command->owner_device == device && command->pool == pool && command->packet.empty())
++                std::vector<uint8_t>().swap(command->packet);
++    }
++
+     void reset(uint64_t device, uint64_t pool, bool release) {
+         std::lock_guard lk(mu);
+         for (auto& e : live)
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+--- a/driver/vulkan/icd_wsi.hpp
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -74,24 +74,6 @@
+     if (!pd) return false;
+     caps = static_cast<const PhysicalObject*>(pd)->support;
+     return true;
+-}
+-
+-// GIPA exposes device commands if at least one enumerated physical device
+-// supports the extension. Probe lazily, only on a matching name. GDPA checks
+-// what was actually enabled when creating that specific logical device.
+-bool available(InstanceObject& instance) {
+-    std::call_once(instance.probe, [&] {
+-        auto* c = get_client();
+-        std::vector<pntvk::PhysicalDeviceInfo> devices;
+-        if (!c || !c->enumerate_physical_devices(devices)) return;
+-        for (const auto& gpu : devices) {
+-            if (gpu.present.formats) {
+-                instance.swapchain = true;
+-                break;
+-            }
+-        }
+-    });
+-    return instance.swapchain;
+ }
+ 
+ struct Surface {
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -116,6 +116,7 @@
+ #include "native_present.hpp"
+ 
+ struct LogicalDeviceState {
++    PFN_vkTrimCommandPool trim_pool = nullptr;  // set only for guest VK_KHR_maintenance1
+     NativePresentSupport present_support;
+     u32 draw_offset = 0;
+     PFN_vkGetBufferDeviceAddress get_address = nullptr;
+@@ -158,6 +159,25 @@
+ 
+ struct ImageState {
+     VkExtent3D extent{};
++    VkImageType type = VK_IMAGE_TYPE_2D;
++    VkImageCreateFlags flags = 0;
++    u32 mips = 1, layers = 1;
++
++    u32 mip_depth(u32 level) const {
++        return level < mips && level < 32 ? std::max(1u, extent.depth >> level) : 0u;
++    }
++
++    bool slice_view(const CreateImageViewReq& req) const {
++        if (!(flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) return false;
++        const auto depth = mip_depth(req.base_mip_level);
++        if (req.base_array_layer >= depth) return false;
++        const auto available = depth - req.base_array_layer;
++        const auto slices = req.layer_count == VK_REMAINING_ARRAY_LAYERS ? available : req.layer_count;
++        const auto levels = req.level_count == VK_REMAINING_MIP_LEVELS ? mips - req.base_mip_level : req.level_count;
++        return levels == 1 && slices && slices <= available &&
++               (req.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY || (req.view_type == VK_IMAGE_VIEW_TYPE_2D && slices == 1));
++    }
++
+     u32 pitch_slice_limit = 0;
+     MemorySlice range;
+     u64 owner_device = 0;
+@@ -381,6 +401,10 @@
+             st->device = pd;
+             vkGetPhysicalDeviceProperties(pd, &st->props);
+             st->features = supported_features(pd, st->props.limits);
++            // Only relay maintenance1 from its promoted native implementation.
++            // In particular a 1.0 host may not accept inverted viewports.
++            if (std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_1 &&
++                vkGetInstanceProcAddr(instance, "vkTrimCommandPool")) st->extensions |= kMaintenance1;
+             if (features2 && st->props.apiVersion >= VK_API_VERSION_1_1) {
+                 VkPhysicalDeviceShaderDrawParametersFeatures draw{};
+                 draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+@@ -551,15 +575,17 @@
+         if (!format || format > VK_FORMAT_ASTC_12x12_SRGB_BLOCK) return {};
+         VkFormatProperties p{};
+         vkGetPhysicalDeviceFormatProperties(pd.device, VkFormat(format), &p);
++        const VkFormatFeatureFlags transfer = (pd.extensions & kMaintenance1) ?
++            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT : 0;
+         if (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK) {
+-            constexpr auto sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
++            const auto sampled = transfer | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+             return {p.linearTilingFeatures & sampled, p.optimalTilingFeatures & sampled, 0};
+         }
+         VkFormatFeatureFlags images = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+             VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | transfer;
+         VkFormatFeatureFlags buffers = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT | VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+         if (pd.compute()) {
+             switch (format) {
+@@ -589,17 +615,28 @@
+         return counts & (limits.maxSampleMaskWords >= 2 ? 0x7fu : 0x3fu);
+     }
+ 
++    static VkImageCreateFlags image_flags(u32 type, bool maintenance1) {
++        VkImageCreateFlags flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++        if (type == VK_IMAGE_TYPE_2D) flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
++        if (type == VK_IMAGE_TYPE_3D && maintenance1) flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
++        return flags;
++    }
++
+     static ImageFormatReply image_format_properties(const PhysicalDeviceState& pd, const FormatQuery& req) {
+         constexpr ImageFormatReply unsupported{{}, VK_ERROR_FORMAT_NOT_SUPPORTED, 0};
+         constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+                               VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+-        constexpr u32 flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
++        const auto flags = image_flags(req.type, pd.extensions & kMaintenance1);
+         if (!req.usage || (req.usage & ~usage) || (req.flags & ~flags) || req.type > VK_IMAGE_TYPE_3D ||
+             req.tiling > VK_IMAGE_TILING_LINEAR) return unsupported;
+         const auto props = format_properties(pd, req.format);
+         const auto features = req.tiling == VK_IMAGE_TILING_LINEAR ? props.linear_features : props.optimal_features;
++        if ((pd.extensions & kMaintenance1) &&
++            (((req.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && !(features & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) ||
++             ((req.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && !(features & VK_FORMAT_FEATURE_TRANSFER_DST_BIT))))
++            return unsupported;
+         if (!features || ((req.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) ||
+             ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) ||
+             ((req.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+@@ -991,6 +1028,13 @@
+             if (rc != VK_SUCCESS) return reply(rc);
+             auto st = std::make_shared<LogicalDeviceState>();
+             if (native) st->present_support.load(dev);
++            if (req.extensions & kMaintenance1) {
++                st->trim_pool = reinterpret_cast<PFN_vkTrimCommandPool>(vkGetDeviceProcAddr(dev, "vkTrimCommandPool"));
++                if (!st->trim_pool) {
++                    vkDestroyDevice(dev, nullptr);
++                    return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
++                }
++            }
+             if (address.bufferDeviceAddress) {
+                 st->draw_offset = pd->draw_parameters.offset;
+                 st->get_address = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+@@ -1329,7 +1373,8 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto dev = devices.get(req.device);
+             if (!dev || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers ||
+-                (req.flags & ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT))) return -1;
++                req.image_type > VK_IMAGE_TYPE_3D || (req.image_type == VK_IMAGE_TYPE_3D && req.array_layers != 1) ||
++                (req.flags & ~image_flags(req.image_type, dev->trim_pool != nullptr))) return -1;
+             if ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !dev->physical->compute()) return -1;
+             if (!sample_bit(req.samples)) return -1;
+             if (req.samples != VK_SAMPLE_COUNT_1_BIT &&
+@@ -1355,6 +1400,10 @@
+             st->device = dev->device;
+             st->image = img;
+             st->extent = ici.extent;
++            st->type = ici.imageType;
++            st->flags = ici.flags;
++            st->mips = ici.mipLevels;
++            st->layers = ici.arrayLayers;
+             st->linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
+             st->format = ici.format;
+             if (maleoon_916(dev->physical->props) &&
+@@ -1418,6 +1467,10 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto ist = images.get(req.image);
+             if (!ist || ist->owner_device != req.device) return -1;
++            // For 2D views into a volume, baseArrayLayer selects a depth
++            // slice of the chosen mip, not a layer of the parent image.
++            if (ist->type == VK_IMAGE_TYPE_3D && req.view_type != VK_IMAGE_VIEW_TYPE_3D && !ist->slice_view(req))
++                return -1;
+             VkImageViewCreateInfo ivci{};
+             ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+             ivci.image = ist->image;
+@@ -1591,6 +1644,17 @@
+             command_pools.erase(req.handle);
+             (void)command_buffers.take_if([&](const CommandBufferState& c) { return c.pool == st->pool; });  // they go with it
+             if (st->pool != VK_NULL_HANDLE) vkDestroyCommandPool(st->device, st->pool, nullptr);
++            return 0;
++        }
++        case Op::TrimCommandPool: {
++            if (in_size != sizeof(ResetCommandPoolReq)) return -1;
++            ResetCommandPoolReq req{};
++            std::memcpy(&req, in, sizeof(req));
++            auto dev = devices.get(req.device);
++            auto pool = command_pools.get(req.pool);
++            if (!dev || !dev->trim_pool || req.flags || req.reserved || !pool || pool->owner_device != req.device)
++                return -1;
++            dev->trim_pool(dev->device, pool->pool, 0);
+             return 0;
+         }
+         case Op::ResetCommandPool: {
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -103,6 +103,20 @@
+     }
+     if (n) submit(n, batch);
+     return true;
++}
++
++// A 2D<->3D copy maps array layers to Z slices. Do not reinterpret
++// width or height here: compressed and plain texels have different units.
++// Those coordinates (and format compatibility) remain native Vulkan rules.
++inline bool valid_slices(const ImageState& image, const VkImageSubresourceLayers& sub,
++                         const VkOffset3D& offset, u32 depth) {
++    if (!depth || sub.mipLevel >= image.mips) return false;
++    if (image.type == VK_IMAGE_TYPE_2D)
++        return offset.z == 0 && sub.layerCount == depth && depth <= image.layers &&
++               sub.baseArrayLayer <= image.layers - depth;
++    const auto available = image.mip_depth(sub.mipLevel);
++    return image.type == VK_IMAGE_TYPE_3D && !sub.baseArrayLayer && sub.layerCount == 1 &&
++           offset.z >= 0 && depth <= available && u32(offset.z) <= available - depth;
+ }
+ 
+ template<class Host>
+@@ -285,18 +299,26 @@
+             (upload ? usage.writes : usage.reads).add(image_state->range);
+             if (!copy_image(*image_state, upload ? dst_layout : src_layout, *b, upload, regions)) return false;
+         } else {
+-            auto src = image(q.src), dst = image(q.dst);
+-            if (!src || !dst) return false;
+-            usage.reads.add(image_range(q.src));
+-            usage.writes.add(image_range(q.dst));
++            auto a = host.images.get(q.src), b = host.images.get(q.dst);
++            if (!a || !b || a->owner_device != batch.device || b->owner_device != batch.device) return false;
++            auto src = a->image, dst = b->image;
++            usage.reads.add(a->range);
++            usage.writes.add(b->range);
+             if (op == RecordOp::CopyImage) {
+                 std::vector<VkImageCopy> regions;
+                 if (!r.regions(q.count, regions)) return false;
++                if (a->type != b->type) {
++                    auto dev = host.devices.get(batch.device);
++                    if (!dev || !dev->trim_pool) return false;
++                    for (const auto& region : regions)
++                        if (!valid_slices(*a, region.srcSubresource, region.srcOffset, region.extent.depth) ||
++                            !valid_slices(*b, region.dstSubresource, region.dstOffset, region.extent.depth))
++                            return false;
++                }
+                 vkCmdCopyImage(cmd, src, src_layout, dst, dst_layout, q.count, regions.data());
+             } else if (op == RecordOp::ResolveImage) {
+                 std::vector<VkImageResolve> regions;
+-                auto a = host.images.get(q.src), b = host.images.get(q.dst);
+-                if (!a || !b || a->format != b->format || a->samples == VK_SAMPLE_COUNT_1_BIT ||
++                if (a->format != b->format || a->samples == VK_SAMPLE_COUNT_1_BIT ||
+                     b->samples != VK_SAMPLE_COUNT_1_BIT || !r.regions(q.count, regions)) return false;
+                 for (const auto& region : regions)
+                     if (region.srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||

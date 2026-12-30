@@ -1,0 +1,74 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 21;
++constexpr u32 kProtocolVersion = 22;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -1239,7 +1239,7 @@
+     float point_size_granularity;
+     float line_width_granularity;
+     u32 strict_lines;
+-    u32 standard_sample_locations, reserved;
++    u32 standard_sample_locations, max_clip_distances;
+     u64 buffer_image_granularity;
+     u64 optimal_buffer_copy_offset_alignment;
+     u64 optimal_buffer_copy_row_pitch_alignment;
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -621,6 +621,8 @@
+     l.maxVertexInputAttributeOffset = p.graphics.max_vertex_input_attribute_offset;
+     l.maxVertexInputBindingStride = p.graphics.max_vertex_input_binding_stride;
+     l.maxVertexOutputComponents = p.graphics.max_vertex_output_components;
++    // CullDistance is not exposed. All available slots are for clipping.
++    l.maxClipDistances = l.maxCombinedClipAndCullDistances = p.graphics.max_clip_distances;
+     l.maxFragmentInputComponents = p.graphics.max_fragment_input_components;
+     l.subPixelPrecisionBits = p.graphics.sub_pixel_precision_bits;
+     l.subTexelPrecisionBits = p.graphics.sub_texel_precision_bits;
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -69,7 +69,7 @@
+ 
+ // Expose a feature only when its complete path is present in the bridge.
+ // Other core features remain false even if the host driver advertises them.
+-static VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice device) {
++static VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice device, const VkPhysicalDeviceLimits& limits) {
+     VkPhysicalDeviceFeatures native{}, supported{};
+     vkGetPhysicalDeviceFeatures(device, &native);
+     supported.fullDrawIndexUint32 = native.fullDrawIndexUint32;
+@@ -83,6 +83,10 @@
+     supported.depthBounds = native.depthBounds;
+     supported.alphaToOne = native.alphaToOne;
+     supported.samplerAnisotropy = native.samplerAnisotropy;
++    // Vulkan 1.0 requires at least eight distances if clipping is enabled.
++    // The guest requests this native feature explicitly at device creation.
++    supported.shaderClipDistance = native.shaderClipDistance && limits.maxClipDistances >= 8 &&
++                                   limits.maxCombinedClipAndCullDistances >= 8;
+     supported.textureCompressionBC = native.textureCompressionBC &&
+         compression_family(device, VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK);
+     supported.textureCompressionETC2 = native.textureCompressionETC2 &&
+@@ -376,7 +380,7 @@
+             auto st = std::make_shared<PhysicalDeviceState>();
+             st->device = pd;
+             vkGetPhysicalDeviceProperties(pd, &st->props);
+-            st->features = supported_features(pd);
++            st->features = supported_features(pd, st->props.limits);
+             if (features2 && st->props.apiVersion >= VK_API_VERSION_1_1) {
+                 VkPhysicalDeviceShaderDrawParametersFeatures draw{};
+                 draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+@@ -807,6 +811,8 @@
+             p.graphics.max_vertex_input_attribute_offset = limits.maxVertexInputAttributeOffset;
+             p.graphics.max_vertex_input_binding_stride = limits.maxVertexInputBindingStride;
+             p.graphics.max_vertex_output_components = limits.maxVertexOutputComponents;
++            if (st->features.shaderClipDistance)
++                p.graphics.max_clip_distances = std::min(limits.maxClipDistances, limits.maxCombinedClipAndCullDistances);
+             p.graphics.max_fragment_input_components = limits.maxFragmentInputComponents;
+             p.graphics.max_color_attachments = std::min(kMaxColorAttachments, limits.maxColorAttachments);
+             p.graphics.max_fragment_output_attachments = std::min(kMaxColorAttachments, limits.maxFragmentOutputAttachments);
