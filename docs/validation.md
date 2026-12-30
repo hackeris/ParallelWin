@@ -98,6 +98,10 @@ for arch in aarch64 x86_64 x86; do
     tests/local-pipe.cpp -lnetapi32 -o "out/probes/LocalPipe-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
     tests/registry-replay.cpp -ladvapi32 -o "out/probes/RegistryReplay-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
+    out/pocketnt-source/tests/guest/src/regwatch.cpp -ladvapi32 -o "out/probes/RegWatch-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
+    tests/registry-notification.cpp -ladvapi32 -o "out/probes/RegistryNotification-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/rpc-service.cpp -lole32 -ladvapi32 -o "out/probes/RpcService-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
@@ -134,6 +138,10 @@ done
 在三个架构上运行 [LocalPipe](../tests/local-pipe.cpp)。本机管道两端的进程号应正确，查询远程计算机名时应得到 `ERROR_PIPE_LOCAL`（229）。在完整桌面中加 `--workstation` 复测，确认 Windows 工作站服务能响应本机查询，输出 `local workstation status=0` 和 `LOCAL_PIPE_OK`。
 
 分别运行三个架构的 [RegistryReplay](../tests/registry-replay.cpp)，加上 `--stdout` 可直接在终端查看结果。子进程先验证同一键的连续写入和删除，再验证原键改名、同名新键重建后两者的值各自正确，成功时输出 `REGISTRY_REPLAY PASS`。测开销时在同一 C 盘、相近的日志记录数下重复启动相同探针，比较 `trace.startup` 输出中 `registry-journal` 的耗时中位数。
+
+在三个架构上依次运行 `RegWatch`，将输出和 `out/pocketnt-source/tests/guest/regwatch.expected` 对照。末行 `[exit 0]` 表示退出码。探针会在当前用户下创建临时键，遇到同名键时退出并保留原数据。检查跨进程写入、子树筛选、重新订阅、同步等待和关闭通知。
+
+再运行 [RegistryNotification](../tests/registry-notification.cpp)，确认输出 `KEY_NOTIFICATION_OK`。它验证 `KEY_NOTIFY` 权限、订阅线程退出、重复句柄和直接等待键句柄，并检查写入 64 KiB 值后重新订阅收到的状态块和相邻内存。
 
 分别在三个架构上运行 [SessionProcesses](../tests/session-processes.cpp) 和 [CimProcess](../tests/cim-process.cpp)。前者检查父子进程通过 Toolhelp 枚举彼此的线程、读取创建时间，验证持锁线程及子进程退出时的互斥量废弃通知，并确认退出的线程和进程从快照中消失，成功时输出 `SESSION_PROCESSES_OK`。后者通过 WMI 的 `Win32_Process` 按当前进程号查询，确认返回的唯一一行具有正确的进程号和程序名，成功时输出 `CIM_OK`。
 
