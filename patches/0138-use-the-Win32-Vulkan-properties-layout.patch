@@ -1,0 +1,54 @@
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -117,7 +117,9 @@
+ };
+ static_assert(sizeof(VkPhysicalDeviceFeatures) == 220);
+ 
+-// Exact Khronos Vulkan 1.0 VkPhysicalDeviceLimits ABI layout (504 bytes).
++// Vulkan 1.0 uses size_t for minMemoryMapAlignment. On Win32 this moves
++// all later members back eight bytes, including the end of the caller's
++// VkPhysicalDeviceProperties. Keep the guest ABI independent of the host.
+ struct VkPhysicalDeviceLimits {
+     uint32_t maxImageDimension1D;                 // +0
+     uint32_t maxImageDimension2D;                 // +4
+@@ -134,17 +136,21 @@
+     VkDeviceSize bufferImageGranularity;          // +48
+     VkDeviceSize sparseAddressSpaceSize;          // +56
+     uint32_t maxBoundDescriptorSets;              // +64
+-    uint32_t pad_mid[63];                         // +68 .. +319
+-    VkDeviceSize minUniformBufferOffsetAlignment; // +320
+-    VkDeviceSize minStorageBufferOffsetAlignment; // +328
+-    uint32_t pad_tail[42];                        // +336 .. +503
+-};
+-static_assert(sizeof(VkPhysicalDeviceLimits) == 504);
++    uint32_t pad_mid[58];                         // through viewportSubPixelBits
++    size_t minMemoryMapAlignment;
++    VkDeviceSize minTexelBufferOffsetAlignment;
++    VkDeviceSize minUniformBufferOffsetAlignment;
++    VkDeviceSize minStorageBufferOffsetAlignment;
++    uint32_t pad_tail[42];
++};
++static_assert(sizeof(VkPhysicalDeviceLimits) == (sizeof(size_t) == 4 ? 496 : 504));
+ static_assert(offsetof(VkPhysicalDeviceLimits, maxImageDimension2D) == 4);
+ static_assert(offsetof(VkPhysicalDeviceLimits, maxPushConstantsSize) == 32);
+ static_assert(offsetof(VkPhysicalDeviceLimits, maxBoundDescriptorSets) == 64);
+-static_assert(offsetof(VkPhysicalDeviceLimits, minUniformBufferOffsetAlignment) == 320);
+-static_assert(offsetof(VkPhysicalDeviceLimits, minStorageBufferOffsetAlignment) == 328);
++static_assert(offsetof(VkPhysicalDeviceLimits, minMemoryMapAlignment) == (sizeof(size_t) == 4 ? 300 : 304));
++static_assert(offsetof(VkPhysicalDeviceLimits, minTexelBufferOffsetAlignment) == (sizeof(size_t) == 4 ? 304 : 312));
++static_assert(offsetof(VkPhysicalDeviceLimits, minUniformBufferOffsetAlignment) == (sizeof(size_t) == 4 ? 312 : 320));
++static_assert(offsetof(VkPhysicalDeviceLimits, minStorageBufferOffsetAlignment) == (sizeof(size_t) == 4 ? 320 : 328));
+ 
+ struct VkPhysicalDeviceProperties {
+     uint32_t apiVersion;
+@@ -157,7 +163,8 @@
+     VkPhysicalDeviceLimits limits;
+     uint8_t sparseProperties[20];
+ };
+-static_assert(sizeof(VkPhysicalDeviceProperties) == 824);
++static_assert(sizeof(VkPhysicalDeviceProperties) == (sizeof(size_t) == 4 ? 816 : 824));
++static_assert(offsetof(VkPhysicalDeviceProperties, sparseProperties) == (sizeof(size_t) == 4 ? 792 : 800));
+ static_assert(offsetof(VkPhysicalDeviceProperties, deviceName) == 20);
+ static_assert(offsetof(VkPhysicalDeviceProperties, limits) == 296);
+ 

@@ -1,0 +1,49 @@
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -2,6 +2,7 @@
+ #include "nt/nsi.hpp"
+ #include "fs.hpp"
+ #include "registry.hpp"
++#include "spawn.hpp"
+ 
+ #include "explorer_startup.hpp"
+ 
+@@ -1764,6 +1765,24 @@
+     for (const char16_t* k : {u"SOFTWARE", u"Microsoft", u"Windows", u"CurrentVersion", u"Installer"}) installer = &ensure(*installer, k, false);
+     ensure(*installer, u"Folders", false);
+     ensure(ensure(ensure(*installer, u"UserData", false), u"S-1-5-18", false), u"Patches", false);
++
++
++#ifdef __OHOS__
++    // The loader enumerates ICD manifests in both registry views. Install the
++    // default before journal replay, so user changes still take precedence.
++    if (vulkan_available()) {
++        for (bool narrow : {false, true}) {
++            if (access((root + (narrow ? "/Windows/SysWOW64/parallelwin-vulkan.json" :
++                                         "/Windows/System32/parallelwin-vulkan.json")).c_str(), R_OK) != 0) continue;
++            RegNode* key = &ensure(machine, u"SOFTWARE", false);
++            if (narrow) key = &ensure(*key, u"WOW6432Node", false);
++            for (const char16_t* k : {u"Khronos", u"Vulkan", u"Drivers"}) key = &ensure(*key, k, false);
++            const auto* path = narrow ? u"C:\\Windows\\SysWOW64\\parallelwin-vulkan.json" :
++                                        u"C:\\Windows\\System32\\parallelwin-vulkan.json";
++            if (!reg_value(*key, path)) set_dword(*key, path, 0);
++        }
++    }
++#endif
+ 
+     // Sound: our own driver (driver/audio) instead of the one that needs a sound card's.
+     for (const bool narrow : {false, true}) {  // the second for 32-bit programs
+diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
+--- a/kernel/src/fs.cpp
++++ b/kernel/src/fs.cpp
+@@ -567,7 +567,8 @@
+     }
+     if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"System32")) {
+         if (ieq(comps[2], u"MMDevAPI.dll")) redirect(cur.substr(0, cur.rfind('/') + 1) + (g_ec ? "pntaudio64.dll" : "pntaudio.dll"));
+-        else if (g_ec && starts_with_i(comps[2], u"pnt")) redirect(cur.substr(0, cur.rfind('.')) + "64.dll");  // if there is one
++        else if (g_ec && starts_with_i(comps[2], u"pnt") && upcase(comps[2]).ends_with(u".DLL"))
++            redirect(cur.substr(0, cur.rfind('.')) + "64.dll");  // if there is one
+     }
+     if (sxs && !windows_own) redirect(cur.substr(0, cur.rfind('/') + 1) + (g_ec && ieq(comps[1], u"System32") ? "pntsxs64.dll" : "pntsxs.dll"));
+     // The Windows Update Agent ends the program that asks it if its other files are missing, as in a root made before 0.2.6:

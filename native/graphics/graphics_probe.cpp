@@ -166,7 +166,9 @@ void run_renderer(const std::array<int, 3>& fds, GraphicsRequest request)
     }
     // The native child already runs IPC threads. Replacing their descriptors with
     // dup2 can let a later close in the runtime disconnect the renderer.
+#ifdef WITH_ZINK
     if (request == RunOpenGL) _exit(run_opengl_renderer(fds[0], fds[1]));
+#endif
     if (request == RunCompatibleRenderer) {
         setenv("POCKETNT_GPU_API_1_2", "1", 1);
         setenv("POCKETNT_GPU_LACKS", "host-query-reset,geometry,dual-src,logic-op,null,demote", 1);
@@ -184,6 +186,9 @@ void run_renderer(const std::array<int, 3>& fds, GraphicsRequest request)
 int handle_probe(uint32_t code, const OHIPCParcel* input, OHIPCParcel* output, void*)
 {
     if (OH_IPCSkeleton_GetCallingUid() != getuid()) return 1909001;
+#ifndef WITH_ZINK
+    if (code == RunOpenGL) return 1909002;
+#endif
     if (code == RunRenderer || code == RunCompatibleRenderer || code == RunOpenGL || code == RunRendererInfo || code == RunVulkan)
         return handle_renderer(input, output, static_cast<GraphicsRequest>(code));
     if (code == CloseProbe) {
@@ -201,8 +206,13 @@ int handle_probe(uint32_t code, const OHIPCParcel* input, OHIPCParcel* output, v
     }
     // Keep the driver's allocations and shader compilation away from the UI process.
     GraphicsSupport support = SoftwareOnly;
-    if (probe_vulkan(log) && probe_renderer(log))
-        support = probe_zink(log) ? Direct3DAndZink : Direct3D;
+    if (probe_vulkan(log) && probe_renderer(log)) {
+        // The default Windows OpenGL ICD uses the same D3D11 adapter.
+        support = Direct3D;
+#ifdef WITH_ZINK
+        if (probe_zink(log)) support = Direct3DAndZink;
+#endif
+    }
     std::fclose(log);
     return OH_IPCParcel_WriteInt32(output, support);
 }

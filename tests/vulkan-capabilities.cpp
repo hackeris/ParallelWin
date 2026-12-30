@@ -68,8 +68,17 @@ int main() {
     count = 1;
     VkResult rc = vkEnumeratePhysicalDevices(instance, &count, &gpu);
     EXPECT((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && count == 1 && gpu);
-    VkPhysicalDeviceProperties props{};
+    // On Win32 the size_t member in VkPhysicalDeviceLimits shifts the tail
+    // by eight bytes. Check the caller's boundary as well as the fields.
+    struct Properties {
+        VkPhysicalDeviceProperties value;
+        unsigned char guard[16];
+    } storage{};
+    static_assert(sizeof(VkPhysicalDeviceProperties) == (sizeof(size_t) == 4 ? 816 : 824));
+    std::memset(storage.guard, 0xa5, sizeof(storage.guard));
+    auto& props = storage.value;
     vkGetPhysicalDeviceProperties(gpu, &props);
+    for (auto byte : storage.guard) EXPECT(byte == 0xa5);
     EXPECT(props.apiVersion == version && props.deviceName[0]);
     VkPhysicalDeviceFeatures features{};
     std::memset(&features, 0xff, sizeof(features));

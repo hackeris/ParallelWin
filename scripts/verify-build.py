@@ -21,13 +21,17 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         path = f"libs/arm64-v8a/{library}"
         verify_arm64(hap.read(path), 3, path)
     zink_libraries = ("libEGL_hondows.so", "libgallium-25.0.1.so", "libc++_shared.so")
-    if os.environ.get("ZINK_LIBS") or f"libs/arm64-v8a/{zink_libraries[0]}" in hap.namelist():
+    zink = bool(os.environ.get("ZINK_LIBS"))
+    if zink:
         for library in zink_libraries:
             path = f"libs/arm64-v8a/{library}"
             verify_arm64(hap.read(path), 3, path)
         for notice in ("Mesa.rst", "libdrm.txt", "LLVM.txt"):
             if not hap.read(f"resources/rawfile/zink-licenses/{notice}"):
                 raise SystemExit(f"HAP is missing the Zink dependency notice: {notice}")
+    elif any(name.startswith("resources/rawfile/zink-licenses/") or
+             name.endswith(("/libEGL_hondows.so", "/libgallium-25.0.1.so")) for name in hap.namelist()):
+        raise SystemExit("Default build contains unexpected Zink files")
     if not any(path.endswith("modules.abc") for path in hap.namelist()):
         raise SystemExit("HAP is missing compiled ArkTS code")
     for notice in ("LICENSE", "ADDITIONAL-TERMS.md"):
@@ -35,6 +39,9 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         if hap.read(path) != (project / "out/pocketnt-source" / notice).read_bytes():
             raise SystemExit(f"HAP contains an unexpected PocketNT license notice: {notice}")
     guest = project / "out/guest"
+    manifest = "parallelwin-vulkan.json"
+    if hap.read(f"resources/rawfile/{manifest}") != (project / "graphics" / manifest).read_bytes():
+        raise SystemExit("Unexpected Windows Vulkan ICD manifest")
     guest_components = {"resources/rawfile/pntshell.exe": (guest / "pntshell.exe", "COFF-ARM64", set())}
     for suffix, arch, machine in (("", "arm64", "COFF-ARM64"), ("64", "x64", "COFF-x86-64"), ("32", "x86", "COFF-i386")):
         for library, symbols in {
@@ -49,9 +56,11 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         }.items():
             name = f"{library}{suffix}.dll"
             guest_components[f"resources/rawfile/{name}"] = (guest / name, machine, symbols)
-        guest_components[f"resources/rawfile/opengl-{arch}.dll"] = (
-            guest / f"wgl{suffix}/opengl32.dll", machine, set((project / "graphics/wgl.def").read_text().split("EXPORTS", 1)[1].split())
-        )
+        if zink:
+            guest_components[f"resources/rawfile/opengl-{arch}.dll"] = (
+                guest / f"wgl{suffix}/opengl32.dll", machine,
+                set((project / "graphics/wgl.def").read_text().split("EXPORTS", 1)[1].split())
+            )
     for path, (component, machine, required) in guest_components.items():
         if hap.read(path) != component.read_bytes():
             raise SystemExit(f"HAP contains an unexpected guest component: {path}")

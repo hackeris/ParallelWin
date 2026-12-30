@@ -1,0 +1,1185 @@
+diff --git a/driver/common/vk_frame.hpp b/driver/common/vk_frame.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/common/vk_frame.hpp
+@@ -0,0 +1,51 @@
++// A single staging frame for the synchronous PNVK transport. win32k owns the
++// size of the memfd, and holds the query lock from reserve to the final blit.
++// Its mapping of the guest command ring does not include this extra region.
++#pragma once
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "vk_protocol.hpp"
++
++namespace pntvk {
++
++class FrameMap {
++    // Keep the offset aligned even on hosts with large pages.
++    static constexpr off_t offset = (kHeaderBytes + kRingSize + 65535u) & ~65535u;
++    size_t capacity_ = 0;
++
++public:
++    int fd = -1;  // borrowed from the control channel's owner
++    void* data = nullptr;
++
++    FrameMap() = default;
++    FrameMap(const FrameMap&) = delete;
++    FrameMap& operator=(const FrameMap&) = delete;
++    ~FrameMap() { reset(); }
++
++    void reset(bool trim = false) {
++        if (data) munmap(data, capacity_);
++        capacity_ = 0;
++        data = nullptr;
++        if (trim && fd >= 0) {
++            // The file can safely stay at its high-water mark if trimming fails.
++            [[maybe_unused]] int rc = ftruncate(fd, kHeaderBytes + kRingSize);
++        }
++    }
++
++    bool reserve(const PresentFrameReq& frame, bool producer) {
++        const size_t bytes = frame.bytes();
++        if (!bytes || fd < 0) return false;
++        if (bytes <= capacity_) return true;
++        if (!producer && ftruncate(fd, offset + bytes)) return false;
++        void* map = mmap(nullptr, bytes, producer ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, offset);
++        if (map == MAP_FAILED) return false;
++        reset();
++        data = map;
++        capacity_ = bytes;
++        return true;
++    }
++};
++
++}  // namespace pntvk
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 1;
++constexpr u32 kProtocolVersion = 2;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -54,6 +54,7 @@
+         QueryInfo = 5,
+         Disconnect = 6,
+         Query = 7,
++        SurfaceExtent = 8,  // p = HWND, a/b = pixel extent, zero while minimized
+     };
+     u32 magic = kMagic;
+     u32 op = 0;
+@@ -172,7 +173,41 @@
+     CmdCopyBuffer = 70,
+     CmdSetViewport = 71,
+     CmdSetScissor = 72,
+-};
++    PresentFormats = 73,
++    CmdPresentCopy = 74,
++    PresentFrame = 75,
++    ReleaseFrame = 76,
++};
++
++// Vulkan wire values for BGRA8 and RGBA8, UNORM and sRGB respectively.
++// The display accepts tightly packed four-byte pixels in either byte order.
++constexpr u32 kPresentFormats[] = {44, 50, 37, 43};
++constexpr u32 kPresentLimit = 8192;
++constexpr i32 kSurfaceLost = -1000000000, kOutOfDate = -1000001004;
++
++struct PresentSupport {
++    u32 formats;  // bit i if kPresentFormats[i] supports rendering and transfer
++    u32 max_width, max_height;
++};
++static_assert(sizeof(PresentSupport) == 12);
++
++struct PresentFrameReq {
++    u64 device, cmd, memory, hwnd;
++    u32 width, height, format, wait_count;  // followed by wait_count semaphore handles
++
++    u32 packet_size() const {
++        if (wait_count > (kMaxQueryBytes - sizeof(*this)) / sizeof(u64)) return 0;
++        return sizeof(*this) + wait_count * sizeof(u64);
++    }
++
++    u32 bytes() const {
++        if (!width || width > kPresentLimit || !height || height > kPresentLimit) return 0;
++        for (u32 f : kPresentFormats)
++            if (f == format) return width * height * 4;
++        return 0;
++    }
++};
++static_assert(sizeof(PresentFrameReq) == 48);
+ 
+ // Common header for every ring command; `size` includes this header and must be a multiple of 8.
+ struct Command {
+@@ -620,6 +655,10 @@
+ // Minimum valid byte size for each opcode; returns 0 for unknown opcodes.
+ inline constexpr u32 min_command_size(Op op) {
+     switch (op) {
++    case Op::PresentFormats:
++    case Op::CmdPresentCopy:
++    case Op::PresentFrame:
++    case Op::ReleaseFrame: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+     case Op::GetInstanceVersion:
+diff --git a/driver/vulkan/icd_client.cpp b/driver/vulkan/icd_client.cpp
+--- a/driver/vulkan/icd_client.cpp
++++ b/driver/vulkan/icd_client.cpp
+@@ -416,7 +416,7 @@
+ }
+ 
+ bool IcdClient::queue_submit(const SubmitCmdReq& req) {
+-    if (!req.device || !req.cmd) return false;
++    if (!req.device || (!req.cmd && !req.wait_semaphore && !req.signal_semaphore && !req.fence)) return false;
+     return query(Op::QueueSubmit, &req, sizeof(req), nullptr, 0, nullptr);
+ }
+ 
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -10,6 +10,8 @@
+ #endif
+ 
+ #include <algorithm>
++#include <chrono>
++#include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -20,6 +22,7 @@
+ 
+ #include "../common/protocol.hpp"
+ #include "../common/vk_protocol.hpp"
++#include "handle_table.hpp"
+ #include "icd_client.hpp"
+ 
+ namespace {
+@@ -59,10 +62,18 @@
+     uintptr_t loader_magic = kIcdMagic;
+     uint64_t remote_handle = 0;
+     uint64_t owner_device = 0;  // owning logical device handle (for command buffers)
++    VkInstance instance = nullptr;
+     DispatchableObject* queue = nullptr;  // of a device, once it is asked for
+ };
+ 
++struct DeviceObject : DispatchableObject {
++    uint64_t physical = 0;
++    pntvk::PresentSupport support{};  // nonempty only when VK_KHR_swapchain is enabled
++};
++
+ struct InstanceObject : DispatchableObject {
++    bool surface = false, win32 = false, swapchain = false;
++    std::once_flag probe;
+     std::vector<std::unique_ptr<DispatchableObject>> physicals;
+ };
+ 
+@@ -218,6 +229,8 @@
+     const VkPhysicalDeviceFeatures* pEnabledFeatures;
+ };
+ 
++#include "icd_wsi.hpp"
++
+ VkResult VKAPI_CALL pnt_vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
+     if (!pApiVersion) return VK_ERROR_INITIALIZATION_FAILED;
+     *pApiVersion = kGuestApiVersion;
+@@ -230,16 +243,17 @@
+     return VK_SUCCESS;
+ }
+ 
+-VkResult VKAPI_CALL pnt_vkEnumerateInstanceExtensionProperties(const char* layer, uint32_t* count, VkExtensionProperties*) {
++VkResult VKAPI_CALL pnt_vkEnumerateInstanceExtensionProperties(const char* layer, uint32_t* count, VkExtensionProperties* out) {
+     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+-    if (!count) return VK_ERROR_INITIALIZATION_FAILED;
+-    *count = 0;
+-    return VK_SUCCESS;
+-}
+-
+-VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice, const char* layer, uint32_t* count,
+-                                                           VkExtensionProperties* properties) {
+-    return pnt_vkEnumerateInstanceExtensionProperties(layer, count, properties);
++    return wsi::enumerate(count, out, wsi::instance_exts, std::size(wsi::instance_exts));
++}
++
++VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
++                                                           VkExtensionProperties* out) {
++    if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
++    pntvk::PresentSupport caps{};
++    if (!wsi::support(pd, caps)) return VK_ERROR_DEVICE_LOST;
++    return wsi::enumerate(count, out, &wsi::device_ext, caps.formats ? 1 : 0);
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkCreateInstance(const VkInstanceCreateInfoAbi* ci, const void*, VkInstance* pInstance) {
+@@ -247,10 +261,19 @@
+     *pInstance = nullptr;
+     // PocketNT's direct ICD probes request default creation with null create info.
+     if (ci && ci->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
+-    if (ci && ci->enabledExtensionCount) return VK_ERROR_EXTENSION_NOT_PRESENT;
++    bool surface = false, win32 = false;
++    for (uint32_t i = 0; ci && i < ci->enabledExtensionCount; ++i) {
++        const char* name = ci->ppEnabledExtensionNames ? ci->ppEnabledExtensionNames[i] : nullptr;
++        if (name && !std::strcmp(name, wsi::instance_exts[0].extensionName)) surface = true;
++        else if (name && !std::strcmp(name, wsi::instance_exts[1].extensionName)) win32 = true;
++        else return VK_ERROR_EXTENSION_NOT_PRESENT;
++    }
++    if (win32 && !surface) return VK_ERROR_EXTENSION_NOT_PRESENT;
+     if (!get_client()) return VK_ERROR_INITIALIZATION_FAILED;
+     auto* inst = new InstanceObject{};
+     inst->remote_handle = 1;
++    inst->surface = surface;
++    inst->win32 = win32;
+     *pInstance = inst;
+     return VK_SUCCESS;
+ }
+@@ -270,8 +293,11 @@
+     auto& physicals = static_cast<InstanceObject*>(instance)->physicals;
+     if (physicals.size() < handles.size()) physicals.resize(handles.size());
+     for (size_t i = 0; i < handles.size(); ++i) {
+-        if (!physicals[i]) physicals[i] = std::make_unique<DispatchableObject>();
+-        physicals[i]->remote_handle = handles[i];
++        if (!physicals[i]) {
++            physicals[i] = std::make_unique<DispatchableObject>();
++            physicals[i]->instance = instance;
++            physicals[i]->remote_handle = handles[i];
++        }
+     }
+     const uint32_t total = static_cast<uint32_t>(handles.size());
+     if (!pDevices) {
+@@ -365,8 +391,16 @@
+ VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfoAbi* ci, const void*, VkInstance* pDevice) {
+     if (!pd || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
+     *pDevice = nullptr;
++    auto* instance = static_cast<InstanceObject*>(static_cast<DispatchableObject*>(pd)->instance);
++    pntvk::PresentSupport caps{};
+     if (ci) {
+-        if (ci->enabledExtensionCount) return VK_ERROR_EXTENSION_NOT_PRESENT;
++        for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
++            const char* name = ci->ppEnabledExtensionNames ? ci->ppEnabledExtensionNames[i] : nullptr;
++            if (!name || std::strcmp(name, wsi::device_ext.extensionName) || !instance || !instance->surface)
++                return VK_ERROR_EXTENSION_NOT_PRESENT;
++            if (!wsi::support(pd, caps)) return VK_ERROR_DEVICE_LOST;
++            if (!caps.formats) return VK_ERROR_EXTENSION_NOT_PRESENT;
++        }
+         if (ci->pEnabledFeatures)
+             for (auto feature : ci->pEnabledFeatures->fields)
+                 if (feature) return VK_ERROR_FEATURE_NOT_PRESENT;
+@@ -388,15 +422,18 @@
+         written != sizeof(dev_handle) || !dev_handle) {
+         return VK_ERROR_INITIALIZATION_FAILED;
+     }
+-    auto* dev = new DispatchableObject{};
++    auto* dev = new DeviceObject{};
+     dev->remote_handle = dev_handle;
++    dev->physical = pd_handle;
++    dev->instance = instance;
++    dev->support = caps;
+     *pDevice = dev;
+     return VK_SUCCESS;
+ }
+ 
+ void VKAPI_CALL pnt_vkDestroyDevice(VkInstance device, const void*) {
+     if (!device) return;
+-    auto* obj = reinterpret_cast<DispatchableObject*>(device);
++    auto* obj = static_cast<DeviceObject*>(device);
+     if (pntvk::IcdClient* c = get_client()) {
+         pntvk::u64 dh = obj->remote_handle;
+         (void)c->query(pntvk::Op::DestroyDevice, &dh, sizeof(dh), nullptr, 0, nullptr);
+@@ -1341,7 +1378,7 @@
+     return pOut->ok ? VK_SUCCESS : (pOut->vk_result ? pOut->vk_result : VK_ERROR_INITIALIZATION_FAILED);
+ }
+ 
+-PFN_vkVoidFunction lookup_physical(const char* name) {
++PFN_vkVoidFunction lookup_physical(InstanceObject* instance, const char* name) {
+     if (!name) return nullptr;
+     if (std::strcmp(name, "vkCreateDevice") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDevice);
+@@ -1357,10 +1394,10 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceQueueFamilyProperties);
+     if (std::strcmp(name, "vk_pntRunTriangleTest") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkRunTriangleTest);
+-    return nullptr;
+-}
+-
+-PFN_vkVoidFunction VKAPI_CALL pnt_vkGetDeviceProcAddr(VkInstance, const char* name) {
++    return wsi::physical_proc(instance, name);
++}
++
++PFN_vkVoidFunction VKAPI_CALL pnt_vkGetDeviceProcAddr(VkInstance device, const char* name) {
+     if (!name) return nullptr;
+     if (std::strcmp(name, "vkDestroyDevice") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDevice);
+@@ -1472,10 +1509,10 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetViewport);
+     if (std::strcmp(name, "vkCmdSetScissor") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetScissor);
+-    return nullptr;
+-}
+-
+-PFN_vkVoidFunction lookup_proc(const char* name) {
++    return device && static_cast<DeviceObject*>(device)->support.formats ? wsi::device_proc(name) : nullptr;
++}
++
++PFN_vkVoidFunction lookup_proc(InstanceObject* instance, const char* name) {
+     if (!name) return nullptr;
+     if (std::strcmp(name, "vkEnumerateInstanceVersion") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateInstanceVersion);
+@@ -1489,7 +1526,16 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyInstance);
+     if (std::strcmp(name, "vkEnumeratePhysicalDevices") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumeratePhysicalDevices);
+-    if (auto fn = lookup_physical(name)) return fn;
++    if (auto fn = lookup_physical(instance, name)) return fn;
++    if (instance && instance->surface) {
++        if (instance->win32 && !std::strcmp(name, "vkCreateWin32SurfaceKHR"))
++            return reinterpret_cast<PFN_vkVoidFunction>(wsi::create_surface);
++        if (!std::strcmp(name, "vkDestroySurfaceKHR"))
++            return reinterpret_cast<PFN_vkVoidFunction>(wsi::destroy_surface);
++    }
++    if (instance) {
++        if (auto fn = wsi::device_proc(name)) return wsi::available(*instance) ? fn : nullptr;
++    }
+     return pnt_vkGetDeviceProcAddr(nullptr, name);
+ }
+ 
+@@ -1503,12 +1549,12 @@
+     return VK_SUCCESS;
+ }
+ 
+-PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char* pName) {
+-    return lookup_proc(pName);
+-}
+-
+-PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInstance, const char* pName) {
+-    return lookup_physical(pName);
++PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* pName) {
++    return lookup_proc(static_cast<InstanceObject*>(instance), pName);
++}
++
++PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char* pName) {
++    return lookup_physical(static_cast<InstanceObject*>(instance), pName);
+ }
+ 
+ }  // extern "C"
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -0,0 +1,447 @@
++// Win32 presentation for the direct PocketNT ICD. The host sees only regular
++// Vulkan images. win32k owns the HWND and composites the finished pixels.
++// Included once inside icd_dll.cpp, alongside its self-contained Vulkan ABI.
++namespace wsi {
++
++using pntvk::u32;
++using pntvk::u64;
++using pntvk::Op;
++using pntvk::IcdClient;
++using pntvk::PresentSupport;
++using pntvk::kPresentFormats;
++using pntvk::kSurfaceLost;
++using pntvk::kOutOfDate;
++
++constexpr VkResult kWindowInUse = -1000000001, kNotReady = 1, kOutOfDeviceMemory = -2;
++constexpr u32 kIdentity = 1, kOpaque = 1, kFifo = 2, kSrgbNonlinear = 0;
++constexpr u32 kTransferSrc = 1, kTransferDst = 2, kColorAttachment = 0x10;
++constexpr u32 kUsage = kTransferSrc | kColorAttachment;
++constexpr u32 kMinImages = 2, kMaxImages = 4;
++constexpr VkExtensionProperties instance_exts[] = {{"VK_KHR_surface", 25}, {"VK_KHR_win32_surface", 6}};
++constexpr VkExtensionProperties device_ext{"VK_KHR_swapchain", 70};
++
++struct Extent { u32 width, height; };
++struct Format { u32 format, colorSpace; };
++struct Win32SurfaceCreateInfo {
++    u32 sType;
++    const void* pNext;
++    u32 flags;
++    HINSTANCE hinstance;
++    HWND hwnd;
++};
++struct SurfaceCapabilities {
++    u32 minImageCount, maxImageCount;
++    Extent currentExtent, minImageExtent, maxImageExtent;
++    u32 maxImageArrayLayers, supportedTransforms, currentTransform, supportedCompositeAlpha, supportedUsageFlags;
++};
++struct SwapchainCreateInfo {
++    u32 sType;
++    const void* pNext;
++    u32 flags;
++    u64 surface;
++    u32 minImageCount, imageFormat, imageColorSpace;
++    Extent imageExtent;
++    u32 imageArrayLayers, imageUsage, imageSharingMode, queueFamilyIndexCount;
++    const u32* pQueueFamilyIndices;
++    u32 preTransform, compositeAlpha, presentMode, clipped;
++    u64 oldSwapchain;
++};
++struct PresentInfo {
++    u32 sType;
++    const void* pNext;
++    u32 waitSemaphoreCount;
++    const u64* pWaitSemaphores;
++    u32 swapchainCount;
++    const u64* pSwapchains;
++    const u32* pImageIndices;
++    VkResult* pResults;
++};
++static_assert(sizeof(SurfaceCapabilities) == 52);
++static_assert(sizeof(SwapchainCreateInfo) == (sizeof(void*) == 8 ? 104 : 88));
++static_assert(sizeof(PresentInfo) == (sizeof(void*) == 8 ? 64 : 32));
++
++template <class T>
++VkResult enumerate(u32* count, T* out, const T* values, u32 total) {
++    if (!count) return VK_ERROR_INITIALIZATION_FAILED;
++    if (!out) {
++        *count = total;
++        return VK_SUCCESS;
++    }
++    *count = std::min<u32>(*count, total);
++    std::copy_n(values, *count, out);
++    return *count < total ? VK_INCOMPLETE : VK_SUCCESS;
++}
++
++bool support_for_handle(u64 h, PresentSupport& caps) {
++    auto* c = get_client();
++    u32 written = 0;
++    return c && h && c->query(Op::PresentFormats, &h, sizeof(h), &caps, sizeof(caps), &written) && written == sizeof(caps);
++}
++
++bool support(VkPhysicalDevice pd, PresentSupport& caps) {
++    return support_for_handle(handle_of(pd), caps);
++}
++
++// GIPA exposes device commands if at least one enumerated physical device
++// supports the extension. Probe lazily, only on a matching name. GDPA checks
++// what was actually enabled when creating that specific logical device.
++bool available(InstanceObject& instance) {
++    std::call_once(instance.probe, [&] {
++        auto* c = get_client();
++        std::vector<u64> handles;
++        if (!c || !c->enumerate_physical_devices(handles)) return;
++        for (auto h : handles) {
++            PresentSupport caps{};
++            if (support_for_handle(h, caps) && caps.formats) {
++                instance.swapchain = true;
++                break;
++            }
++        }
++    });
++    return instance.swapchain;
++}
++
++struct Surface {
++    VkInstance instance;
++    u64 hwnd;
++
++    VkResult extent(Extent& size) const {
++        pntvk::Escape e{};
++        e.op = pntvk::Escape::SurfaceExtent;
++        e.p = hwnd;
++        if (invoke_escape(e)) return kSurfaceLost;
++        size = {e.a, e.b};
++        return VK_SUCCESS;
++    }
++
++    VkResult check(Extent expected) const {
++        Extent size{};
++        if (extent(size) != VK_SUCCESS) return kSurfaceLost;
++        return size.width == expected.width && size.height == expected.height ? VK_SUCCESS : kOutOfDate;
++    }
++};
++
++pntvk::HandleTable<Surface> surfaces;
++
++VkResult VKAPI_CALL create_surface(VkInstance instance, const Win32SurfaceCreateInfo* ci, const void*, u64* out) {
++    if (!instance || !ci || !out || ci->flags) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    auto s = std::make_shared<Surface>(Surface{instance, reinterpret_cast<uintptr_t>(ci->hwnd)});
++    Extent extent{};
++    if (!s->hwnd || s->extent(extent) != VK_SUCCESS) return kSurfaceLost;
++    *out = surfaces.insert(std::move(s));
++    return VK_SUCCESS;
++}
++
++void VKAPI_CALL destroy_surface(VkInstance instance, u64 surface, const void*) {
++    auto s = surfaces.get(surface);
++    if (s && s->instance == instance) surfaces.erase(surface);
++}
++
++VkBool32 VKAPI_CALL win32_support(VkPhysicalDevice pd, u32 family) {
++    PresentSupport caps{};
++    return !family && support(pd, caps) && caps.formats;
++}
++
++VkResult describe(VkPhysicalDevice pd, u64 surface, Extent& extent, PresentSupport& caps) {
++    auto s = surfaces.get(surface);
++    if (!pd || !s || s->instance != static_cast<DispatchableObject*>(pd)->instance ||
++        s->extent(extent) != VK_SUCCESS) return kSurfaceLost;
++    return support(pd, caps) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
++}
++
++VkResult VKAPI_CALL surface_support(VkPhysicalDevice pd, u32 family, u64 surface, VkBool32* out) {
++    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
++    Extent size{};
++    PresentSupport caps{};
++    auto result = describe(pd, surface, size, caps);
++    *out = !family && caps.formats;
++    return result;
++}
++
++VkResult VKAPI_CALL capabilities(VkPhysicalDevice pd, u64 surface, SurfaceCapabilities* out) {
++    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
++    Extent size{};
++    PresentSupport caps{};
++    auto result = describe(pd, surface, size, caps);
++    if (result != VK_SUCCESS) return result;
++    if (!caps.formats || size.width > caps.max_width || size.height > caps.max_height) return kSurfaceLost;
++    // Only native-size presentation. Minimized windows have a zero extent and
++    // must wait for a nonempty client area before creating the next chain.
++    *out = {kMinImages, kMaxImages, size, size, size, 1, kIdentity, kIdentity, kOpaque, kUsage};
++    return VK_SUCCESS;
++}
++
++VkResult VKAPI_CALL formats(VkPhysicalDevice pd, u64 surface, u32* count, Format* out) {
++    Extent size{};
++    PresentSupport caps{};
++    auto result = describe(pd, surface, size, caps);
++    if (result != VK_SUCCESS) return result;
++    Format list[std::size(kPresentFormats)];
++    u32 n = 0;
++    for (u32 i = 0; i < std::size(kPresentFormats); ++i)
++        if (caps.formats & (1u << i)) list[n++] = {kPresentFormats[i], kSrgbNonlinear};
++    return enumerate(count, out, list, n);
++}
++
++VkResult VKAPI_CALL modes(VkPhysicalDevice pd, u64 surface, u32* count, u32* out) {
++    Extent size{};
++    PresentSupport caps{};
++    auto result = describe(pd, surface, size, caps);
++    if (result != VK_SUCCESS) return result;
++    return enumerate(count, out, &kFifo, caps.formats ? 1 : 0);
++}
++
++struct Image {
++    u64 image = 0, memory = 0, copy = 0;
++    bool acquired = false;
++};
++
++struct Swapchain {
++    std::shared_ptr<Surface> surface;
++    u64 device = 0, pool = 0, buffer = 0, staging = 0;
++    Extent size{};
++    u32 format = 0, next = 0;
++    std::vector<Image> images;
++
++    std::mutex mu;
++    std::condition_variable changed;
++    bool retired = false;
++
++    // A single host-coherent transfer buffer serves every image in this
++    // synchronous FIFO. Never map device-local image memory for CPU reads.
++    bool allocate(IcdClient& c, const DeviceObject& dev, const SwapchainCreateInfo& ci) {
++        device = dev.remote_handle;
++        size = ci.imageExtent;
++        format = ci.imageFormat;
++        pntvk::MemoryPropertiesPayload props{};
++        if (!c.get_physical_device_memory_properties(dev.physical, props)) return false;
++        auto allocate_for = [&](const pntvk::MemoryRequirementsPayload& req, u32 required, u32 preferred, u64& out) {
++            u32 index = UINT32_MAX;
++            for (u32 i = 0; i < props.memory_type_count; ++i) {
++                const u32 flags = props.memory_types[i].property_flags;
++                if (!(req.memory_type_bits & (1u << i)) || (flags & required) != required) continue;
++                if ((flags & preferred) == preferred) {
++                    index = i;
++                    break;
++                }
++                if (index == UINT32_MAX) index = i;
++            }
++            return index != UINT32_MAX && c.allocate_memory(device, req.size, index, 0, out);
++        };
++
++        pntvk::MemoryRequirementsPayload req{};
++        constexpr u32 device_local = 1, host_coherent_visible = 2 | 4, host_cached = 8;
++        if (!c.create_command_pool(device, 0, 0, pool) ||
++            !c.create_buffer(device, u64(size.width) * size.height * 4, kTransferDst, 0, buffer) ||
++            !c.get_buffer_memory_requirements(device, buffer, req) ||
++            !allocate_for(req, host_coherent_visible, host_cached, staging) ||
++            !c.bind_buffer_memory(device, buffer, staging, 0)) return false;
++
++        const pntvk::CreateImageReq create{device, 1, format, size.width, size.height, 1, 1, 1, 1, 0, kUsage, 0, 0};
++        images.resize(ci.minImageCount);
++        for (Image& im : images) {
++            if (!c.create_image(create, im.image) || !c.get_image_memory_requirements(device, im.image, req) ||
++                !allocate_for(req, 0, device_local, im.memory) || !c.bind_image_memory(device, im.image, im.memory, 0) ||
++                !c.allocate_command_buffer(device, pool, 0, im.copy) || !c.begin_command_buffer(device, im.copy, 0))
++                return false;
++            pntvk::CmdCopyImageToBufferReq copy{};
++            copy.device = device;
++            copy.cmd = im.copy;
++            copy.src_image = im.image;
++            copy.dst_buffer = buffer;
++            copy.src_layout = 6;  // VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
++            copy.aspect_mask = copy.layer_count = copy.depth = 1;
++            copy.width = size.width;
++            copy.height = size.height;
++            if (!c.query(Op::CmdPresentCopy, &copy, sizeof(copy), nullptr, 0) ||
++                !c.end_command_buffer(device, im.copy)) return false;
++        }
++        return true;
++    }
++
++    void release(IcdClient& c) {
++        if (pool) c.destroy_command_pool(device, pool);  // frees the private copy commands
++        for (const Image& im : images) {
++            if (im.image) c.destroy_image(device, im.image);
++            if (im.memory) c.free_memory(device, im.memory);
++        }
++        if (buffer) c.destroy_buffer(device, buffer);
++        if (staging) c.free_memory(device, staging);
++    }
++};
++
++pntvk::HandleTable<Swapchain> chains;
++std::mutex windows_mu;
++std::unordered_map<u64, u64> active;  // one non-retired swapchain per HWND
++
++VkResult VKAPI_CALL create_swapchain(VkInstance device, const SwapchainCreateInfo* ci, const void*, u64* out) {
++    if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (!dev->support.formats) return VK_ERROR_EXTENSION_NOT_PRESENT;
++    auto surface = surfaces.get(ci->surface);
++    if (!surface || surface->instance != dev->instance) return kSurfaceLost;
++
++    std::lock_guard registry(windows_mu);
++    auto current = active.find(surface->hwnd);
++    if (ci->oldSwapchain) {
++        auto old = chains.get(ci->oldSwapchain);
++        if (!old || old->device != dev->remote_handle || old->surface != surface ||
++            current == active.end() || current->second != ci->oldSwapchain) return kOutOfDate;
++        // Vulkan retires the old chain even when creation fails. An image
++        // acquired before retirement may still be presented.
++        std::lock_guard lk(old->mu);
++        old->retired = true;
++        old->changed.notify_all();
++        active.erase(current);
++    } else if (current != active.end()) {
++        return kWindowInUse;
++    }
++
++    const auto size = ci->imageExtent;
++    if (auto rc = surface->check(size); rc != VK_SUCCESS) return rc;
++    if (!size.width || !size.height || size.width > dev->support.max_width || size.height > dev->support.max_height)
++        return kOutOfDate;
++    bool available = false;
++    for (u32 i = 0; i < std::size(kPresentFormats); ++i)
++        if (ci->imageFormat == kPresentFormats[i] && (dev->support.formats & (1u << i))) available = true;
++    if (!available || ci->flags || ci->minImageCount < kMinImages || ci->minImageCount > kMaxImages ||
++        ci->imageColorSpace != kSrgbNonlinear || ci->imageArrayLayers != 1 || !ci->imageUsage || (ci->imageUsage & ~kUsage) ||
++        ci->imageSharingMode || ci->preTransform != kIdentity || ci->compositeAlpha != kOpaque || ci->presentMode != kFifo)
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++
++    auto* c = get_client();
++    if (!c) return VK_ERROR_DEVICE_LOST;
++    auto chain = std::make_shared<Swapchain>();
++    chain->surface = surface;
++    if (!chain->allocate(*c, *dev, *ci)) {
++        chain->release(*c);
++        return c->is_lost() ? VK_ERROR_DEVICE_LOST : kOutOfDeviceMemory;
++    }
++    *out = chains.insert(std::move(chain));
++    active.emplace(surface->hwnd, *out);
++    return VK_SUCCESS;
++}
++
++void VKAPI_CALL destroy_swapchain(VkInstance device, u64 handle, const void*) {
++    std::lock_guard registry(windows_mu);
++    auto chain = chains.get(handle);
++    if (!chain || chain->device != handle_of(device)) return;
++    std::lock_guard lk(chain->mu);
++    chain->retired = true;
++    chain->changed.notify_all();
++    auto current = active.find(chain->surface->hwnd);
++    if (current != active.end() && current->second == handle) active.erase(current);
++    chains.erase(handle);
++    if (auto* c = get_client()) {
++        chain->release(*c);
++        if (!chains.count()) c->query(Op::ReleaseFrame, nullptr, 0, nullptr, 0);
++    }
++}
++
++VkResult VKAPI_CALL swapchain_images(VkInstance device, u64 handle, u32* count, u64* out) {
++    auto chain = chains.get(handle);
++    if (!chain || chain->device != handle_of(device)) return kOutOfDate;
++    u64 list[kMaxImages];
++    u32 n = 0;
++    for (auto& im : chain->images) list[n++] = im.image;
++    return enumerate(count, out, list, n);
++}
++
++VkResult VKAPI_CALL acquire(VkInstance device, u64 handle, u64 timeout, u64 semaphore, u64 fence, u32* out) {
++    if (!out || (!fence && !semaphore)) return VK_ERROR_INITIALIZATION_FAILED;
++    auto chain = chains.get(handle);
++    if (!chain || chain->device != handle_of(device)) return kOutOfDate;
++    std::unique_lock lk(chain->mu);
++    auto available = [&] {
++        return chain->retired || std::any_of(chain->images.begin(), chain->images.end(), [](const Image& im) {
++            return !im.acquired;
++        });
++    };
++    if (!available()) {
++        if (!timeout) return kNotReady;
++        if (timeout == UINT64_MAX) chain->changed.wait(lk, available);
++        else if (!chain->changed.wait_for(lk, std::chrono::nanoseconds(std::min<u64>(timeout, INT64_MAX / 2)), available))
++            return VK_TIMEOUT;
++    }
++    if (chain->retired) return kOutOfDate;
++    if (auto rc = chain->surface->check(chain->size); rc != VK_SUCCESS) return rc;
++    const u32 count = static_cast<u32>(chain->images.size());
++    while (chain->images[chain->next].acquired) chain->next = (chain->next + 1) % count;
++    auto* c = get_client();
++    // The slot is already idle. Signal real Vulkan objects, including when
++    // the application acquires with a fence and no semaphore.
++    if (!c || !c->queue_submit({chain->device, 0, fence, 0, semaphore, 0, 0})) return VK_ERROR_DEVICE_LOST;
++    *out = chain->next;
++    chain->images[chain->next].acquired = true;
++    chain->next = (chain->next + 1) % count;
++    return VK_SUCCESS;
++}
++
++VkResult present_image(IcdClient& c, u64 device, u64 handle, u32 index, u32 wait_count, const u64* waits) {
++    auto chain = chains.get(handle);
++    if (!chain || chain->device != device) return kOutOfDate;
++    std::lock_guard lk(chain->mu);
++    if (index >= chain->images.size() || !chain->images[index].acquired) return VK_ERROR_INITIALIZATION_FAILED;
++    auto& im = chain->images[index];
++    const pntvk::PresentFrameReq frame{device, im.copy, chain->staging, chain->surface->hwnd,
++                                      chain->size.width, chain->size.height, chain->format, wait_count};
++    if (!frame.packet_size()) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    std::vector<uint8_t> packet(frame.packet_size());
++    std::memcpy(packet.data(), &frame, sizeof(frame));
++    if (wait_count) std::memcpy(packet.data() + sizeof(frame), waits, wait_count * sizeof(u64));
++    VkResult result = VK_ERROR_DEVICE_LOST;
++    u32 written = 0;
++    if (!c.query(Op::PresentFrame, packet.data(), frame.packet_size(), &result, sizeof(result), &written) ||
++        written != sizeof(result)) return VK_ERROR_DEVICE_LOST;
++    if (result == VK_SUCCESS || result == kOutOfDate || result == kSurfaceLost) {
++        im.acquired = false;
++        chain->changed.notify_one();
++    }
++    return result;
++}
++
++VkResult VKAPI_CALL present(VkInstance queue, const PresentInfo* info) {
++    if (!queue || !info || !info->swapchainCount || !info->pSwapchains || !info->pImageIndices ||
++        (info->waitSemaphoreCount && !info->pWaitSemaphores)) return VK_ERROR_INITIALIZATION_FAILED;
++    auto* c = get_client();
++    if (!c) return VK_ERROR_DEVICE_LOST;
++    const u64 device = handle_of(queue);
++    // Consume the wait list once in the first transfer. This also happens
++    // if the HWND is lost or resized before win32k gets to blit the pixels.
++    VkResult result = VK_SUCCESS;
++    for (u32 i = 0; i < info->swapchainCount; ++i) {
++        const auto rc = present_image(*c, device, info->pSwapchains[i], info->pImageIndices[i],
++                                      i ? 0 : info->waitSemaphoreCount, info->pWaitSemaphores);
++        if (info->pResults) info->pResults[i] = rc;
++        if (rc != VK_SUCCESS && rc != kSurfaceLost && rc != kOutOfDate) {
++            if (info->pResults) std::fill_n(info->pResults + i + 1, info->swapchainCount - i - 1, rc);
++            return rc;
++        }
++        if (result == VK_SUCCESS || (rc == kSurfaceLost && result == kOutOfDate)) result = rc;
++    }
++    return result;
++}
++
++PFN_vkVoidFunction physical_proc(InstanceObject* instance, const char* name) {
++    if (!instance || !instance->surface) return nullptr;
++    if (instance->win32 && !std::strcmp(name, "vkGetPhysicalDeviceWin32PresentationSupportKHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(win32_support);
++    if (!std::strcmp(name, "vkGetPhysicalDeviceSurfaceSupportKHR")) return reinterpret_cast<PFN_vkVoidFunction>(surface_support);
++    if (!std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return reinterpret_cast<PFN_vkVoidFunction>(capabilities);
++    if (!std::strcmp(name, "vkGetPhysicalDeviceSurfaceFormatsKHR")) return reinterpret_cast<PFN_vkVoidFunction>(formats);
++    if (!std::strcmp(name, "vkGetPhysicalDeviceSurfacePresentModesKHR")) return reinterpret_cast<PFN_vkVoidFunction>(modes);
++    return nullptr;
++}
++
++PFN_vkVoidFunction device_proc(const char* name) {
++    if (!std::strcmp(name, "vkCreateSwapchainKHR")) return reinterpret_cast<PFN_vkVoidFunction>(create_swapchain);
++    if (!std::strcmp(name, "vkDestroySwapchainKHR")) return reinterpret_cast<PFN_vkVoidFunction>(destroy_swapchain);
++    if (!std::strcmp(name, "vkGetSwapchainImagesKHR")) return reinterpret_cast<PFN_vkVoidFunction>(swapchain_images);
++    if (!std::strcmp(name, "vkAcquireNextImageKHR")) return reinterpret_cast<PFN_vkVoidFunction>(acquire);
++    if (!std::strcmp(name, "vkQueuePresentKHR")) return reinterpret_cast<PFN_vkVoidFunction>(present);
++    return nullptr;
++}
++
++}  // namespace wsi
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -21,6 +21,7 @@
+ #include <cstring>
+ #include <vector>
+ 
++#include "../common/vk_frame.hpp"
+ #include "../common/vk_protocol.hpp"
+ #include "daemon_loop.hpp"
+ #include "handle_table.hpp"
+@@ -134,6 +135,7 @@
+ 
+ struct VulkanDaemon final : ControlHandler, Backend {
+     Header* header = nullptr;
++    FrameMap frame;
+     VkInstance instance = VK_NULL_HANDLE;
+     u32 api_version = VK_API_VERSION_1_0;
+     std::vector<VkExtensionProperties> instance_exts;
+@@ -242,6 +244,64 @@
+         return h;
+     }
+ 
++    static PresentSupport present_support(const PhysicalDeviceState& pd) {
++        const auto required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        bool can_read = false;
++        for (u32 i = 0; i < pd.memory.memoryTypeCount; ++i)
++            if ((pd.memory.memoryTypes[i].propertyFlags & required) == required) can_read = true;
++        if (!can_read) return {};
++
++        PresentSupport support{0, kPresentLimit, kPresentLimit};
++        for (u32 i = 0; i < std::size(kPresentFormats); ++i) {
++            const auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++            VkImageFormatProperties p{};
++            if (vkGetPhysicalDeviceImageFormatProperties(pd.device, VkFormat(kPresentFormats[i]), VK_IMAGE_TYPE_2D,
++                                                        VK_IMAGE_TILING_OPTIMAL, usage, 0, &p) != VK_SUCCESS)
++                continue;
++            support.formats |= 1u << i;
++            support.max_width = std::min(support.max_width, p.maxExtent.width);
++            support.max_height = std::min(support.max_height, p.maxExtent.height);
++        }
++        return support;
++    }
++
++    // Presentation is synchronous. The image and staging allocation stay
++    // unavailable to the application until the GPU and win32k have both read them.
++    VkResult present(const PresentFrameReq& req, const u8* waits) {
++        auto dev = devices.get(req.device);
++        auto cs = command_buffers.get(req.cmd);
++        auto mem = memories.get(req.memory);
++        if (!dev || !cs || !mem || cs->owner_device != req.device || mem->owner_device != req.device ||
++            !req.bytes() || req.bytes() > mem->size) return VK_ERROR_DEVICE_LOST;
++        std::vector<VkSemaphore> semaphores_to_wait(req.wait_count);
++        std::vector<VkPipelineStageFlags> stages(req.wait_count, VK_PIPELINE_STAGE_TRANSFER_BIT);
++        for (u32 i = 0; i < req.wait_count; ++i) {
++            u64 id;
++            std::memcpy(&id, waits + i * sizeof(id), sizeof(id));
++            auto sem = semaphores.get(id);
++            if (!sem || sem->owner_device != req.device) return VK_ERROR_DEVICE_LOST;
++            semaphores_to_wait[i] = sem->semaphore;
++        }
++        // Finish all mapping before enqueueing. A failed allocation must
++        // leave the application's wait semaphores and image ownership intact.
++        if (!frame.reserve(req, true)) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        void* src = nullptr;
++        VkResult rc = vkMapMemory(dev->device, mem->memory, 0, req.bytes(), 0, &src);
++        if (rc != VK_SUCCESS) return rc == VK_ERROR_MEMORY_MAP_FAILED ? VK_ERROR_OUT_OF_HOST_MEMORY : rc;
++        VkSubmitInfo si{};
++        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++        si.waitSemaphoreCount = req.wait_count;
++        si.pWaitSemaphores = semaphores_to_wait.data();
++        si.pWaitDstStageMask = stages.data();
++        si.commandBufferCount = 1;
++        si.pCommandBuffers = &cs->cmd;
++        rc = vkQueueSubmit(dev->queue, 1, &si, VK_NULL_HANDLE);
++        if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(dev->queue);
++        if (rc == VK_SUCCESS) std::memcpy(frame.data, src, req.bytes());
++        vkUnmapMemory(dev->device, mem->memory);
++        return rc;
++    }
++
+     i32 on_query(Op op, const u8* in, u32 in_size, std::vector<u8>& out) override {
+         out.clear();
+         switch (op) {
+@@ -335,6 +395,27 @@
+             std::memcpy(out.data(), &p, sizeof(p));
+             return 0;
+         }
++        case Op::PresentFormats: {
++            auto pd = physicals.get(read_handle(in, in_size));
++            if (!pd) return -1;
++            const auto result = present_support(*pd);
++            out.resize(sizeof(result));
++            std::memcpy(out.data(), &result, sizeof(result));
++            return 0;
++        }
++        case Op::PresentFrame: {
++            if (in_size < sizeof(PresentFrameReq)) return -1;
++            PresentFrameReq req{};
++            std::memcpy(&req, in, sizeof(req));
++            if (in_size != req.packet_size()) return -1;
++            const i32 result = present(req, in + sizeof(req));
++            out.resize(sizeof(result));
++            std::memcpy(out.data(), &result, sizeof(result));
++            return 0;
++        }
++        case Op::ReleaseFrame:
++            frame.reset();
++            return 0;
+         case Op::CreateDevice: {
+             auto pd = physicals.get(read_handle(in, in_size));
+             if (!pd) return -1;
+@@ -808,8 +889,13 @@
+             att.storeOp = static_cast<VkAttachmentStoreOp>(req.store_op);
+             att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+             att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+-            att.initialLayout = static_cast<VkImageLayout>(req.initial_layout);
+-            att.finalLayout = static_cast<VkImageLayout>(req.final_layout);
++            // Our presentation engine reads ordinary images via a transfer.
++            // The host device does not use VK_KHR_swapchain.
++            auto layout = [](u32 value) {
++                return value == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VkImageLayout(value);
++            };
++            att.initialLayout = layout(req.initial_layout);
++            att.finalLayout = layout(req.final_layout);
+             VkAttachmentReference cref{0, static_cast<VkImageLayout>(req.attachment_layout)};
+             VkSubpassDescription sub{};
+             sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+@@ -1109,7 +1195,7 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto dev = devices.get(req.device);
+             auto cs = command_buffers.get(req.cmd);
+-            if (!dev || !cs || cs->owner_device != req.device) return -1;
++            if (!dev || (req.cmd && (!cs || cs->owner_device != req.device))) return -1;
+             VkFence fence = VK_NULL_HANDLE;
+             if (req.fence) {
+                 auto fs = fences.get(req.fence);
+@@ -1133,12 +1219,13 @@
+             si.waitSemaphoreCount = wait_sem ? 1 : 0;
+             si.pWaitSemaphores = wait_sem ? &wait_sem : nullptr;
+             si.pWaitDstStageMask = wait_sem ? &wait_stage : nullptr;
+-            si.commandBufferCount = 1;
+-            si.pCommandBuffers = &cs->cmd;
++            si.commandBufferCount = cs ? 1 : 0;  // signal acquisition without a command buffer
++            si.pCommandBuffers = cs ? &cs->cmd : nullptr;
+             si.signalSemaphoreCount = sig_sem ? 1 : 0;
+             si.pSignalSemaphores = sig_sem ? &sig_sem : nullptr;
+             return vkQueueSubmit(dev->queue, 1, &si, fence) == VK_SUCCESS ? 0 : -1;
+         }
++        case Op::CmdPresentCopy:
+         case Op::CmdCopyImageToBuffer: {
+             if (in_size < sizeof(CmdCopyImageToBufferReq)) return -1;
+             CmdCopyImageToBufferReq req{};
+@@ -1156,7 +1243,30 @@
+             region.imageSubresource = {req.aspect_mask, req.mip_level, req.base_layer, req.layer_count};
+             region.imageOffset = {req.x, req.y, req.z};
+             region.imageExtent = {req.width, req.height, req.depth};
++            if (op == Op::CmdPresentCopy) {
++                VkImageMemoryBarrier b{};
++                b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++                b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++                b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++                b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++                b.image = im->image;
++                b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++                vkCmdPipelineBarrier(cs->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                     0, 0, nullptr, 0, nullptr, 1, &b);
++            }
+             vkCmdCopyImageToBuffer(cs->cmd, im->image, static_cast<VkImageLayout>(req.src_layout), buf->buffer, 1, &region);
++            if (op == Op::CmdPresentCopy) {
++                VkBufferMemoryBarrier b{};
++                b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++                b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++                b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++                b.buffer = buf->buffer;
++                b.size = VK_WHOLE_SIZE;
++                vkCmdPipelineBarrier(cs->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                                     0, 0, nullptr, 1, &b, 0, nullptr);
++            }
+             return 0;
+         }
+         case Op::ReadMemory: {
+@@ -1307,6 +1417,7 @@
+     auto* header = reinterpret_cast<Header*>(map);
+     VulkanDaemon daemon;
+     daemon.header = header;
++    daemon.frame.fd = ring_fd;
+     header->version = kProtocolVersion;
+     if (!daemon.init(false)) {
+         __atomic_store_n(&header->lost, 1u, __ATOMIC_RELEASE);
+diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
+--- a/kernel/src/win32k/dxgk.cpp
++++ b/kernel/src/win32k/dxgk.cpp
+@@ -890,11 +890,15 @@
+ NTSYS(NtGdiDdDDIWaitForVerticalBlankEvent) {
+     u64 p = c.arg(0);
+     if (!p || !is_adapter(*gp<u32>(p)) || *gp<u32>(p + 8)) return st::INVALID_PARAMETER;
++    wait_for_vertical_blank();
++    return st::SUCCESS;
++}
++
++void dxgk::wait_for_vertical_blank() {
+     const u64 now = display_clock(), height = static_cast<u64>(screen()->height), all = height + blank_lines(u32(height));
+     const u64 blank = now / kPicture * kPicture + kPicture * height / all, until = blank > now ? blank : blank + kPicture;
+     timespec t{time_t(until / 1'000'000'000), long(until % 1'000'000'000)};
+     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, nullptr) == EINTR) {}
+-    return st::SUCCESS;
+ }
+ 
+ // D3DKMT_CREATEDCFROMMEMORY {memory*, format, width, height, pitch, hdc, colours*, hDc@0x28 out, hBitmap out}
+diff --git a/kernel/src/win32k/dxgk.hpp b/kernel/src/win32k/dxgk.hpp
+--- a/kernel/src/win32k/dxgk.hpp
++++ b/kernel/src/win32k/dxgk.hpp
+@@ -12,6 +12,8 @@
+ namespace pn::win32k::dxgk {
+ 
+ struct Object;
++
++void wait_for_vertical_blank();
+ 
+ // What a context of the later driver model has to do, in order.
+ struct Work {
+diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
+--- a/kernel/src/win32k/vulkan.cpp
++++ b/kernel/src/win32k/vulkan.cpp
+@@ -3,6 +3,13 @@
+ // dma_buf/memory FD passing over SOCK_SEQPACKET, provides futex wake/wait synchronization, and
+ // supports clean shutdown / daemon-loss recovery.
+ #include "vulkan.hpp"
++
++#include "../../../driver/common/vk_frame.hpp"
++#include "draw.hpp"
++#include "dxgk.hpp"
++#include "internal.hpp"
++#include "win32k.hpp"
++#include "window.hpp"
+ 
+ #include <fcntl.h>
+ #include <linux/futex.h>
+@@ -34,12 +41,18 @@
+ int g_vk_sock = -1;
+ Header* g_vk_header = nullptr;
+ u64 g_vk_ring_at = 0;
++FrameMap g_frame;
+ 
+ void wake_all_locked(volatile u32* word) {
+     if (word) syscall(SYS_futex, word, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+ }
+ 
+ void mark_lost_locked() {
++    g_frame.reset();
++    if (g_frame.fd >= 0) {
++        ::close(g_frame.fd);
++        g_frame.fd = -1;
++    }
+     if (g_vk_header) {
+         __atomic_store_n(&g_vk_header->lost, 1u, __ATOMIC_RELEASE);
+         wake_all_locked(&g_vk_header->ready);
+@@ -104,13 +117,14 @@
+         setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof patience);
+         int pid = spawn_vulkan({sv[1], mem, log_fd()});
+         ::close(sv[1]);
+-        ::close(mem);
+         if (pid < 0) {
++            ::close(mem);
+             AddressSpace::get().unmap_view(base);
+             ::close(sv[0]);
+             return st::UNSUCCESSFUL;
+         }
+         PN_INFO("[vulkan] daemon started, process %d", pid);
++        g_frame.fd = mem;
+         g_vk_sock = sv[0];
+         g_vk_ring_at = base;
+         g_vk_header = reinterpret_cast<Header*>(base);
+@@ -166,6 +180,42 @@
+     return st::SUCCESS;
+ }
+ 
++// Use the same physical client coordinates as D3DKMTPresent, independent of
++// the DPI mode selected by user32 on the calling thread.
++NTSTATUS surface_extent(Escape& e) {
++    UserGuard lock;
++    auto* w = window(e.p);
++    if (!w) return st::INVALID_HANDLE;
++    e.a = e.b = 0;
++    if (!(w->style() & WS_MINIMIZE) && w->client().width() > 0 && w->client().height() > 0) {
++        e.a = w->client().width();
++        e.b = w->client().height();
++    }
++    return st::SUCCESS;
++}
++
++i32 publish_frame(const PresentFrameReq& frame) {
++    dxgk::wait_for_vertical_blank();  // FIFO, with the same refresh clock as DXGI
++    UserGuard lock;
++    auto* w = window(frame.hwnd);
++    if (!w) return kSurfaceLost;
++    const i32 width = i32(frame.width), height = i32(frame.height);
++    if ((w->style() & WS_MINIMIZE) || w->client().width() != width || w->client().height() != height)
++        return kOutOfDate;
++    Bitmap b;
++    b.width = width;
++    b.height = height;
++    b.dib_bits = reinterpret_cast<u64>(g_frame.data);
++    b.dib_stride = width * 4;
++    const Rect bounds{0, 0, width, height};
++    const u64 h = window_dc(w, false);
++    auto d = dc_get(h);
++    const bool valid = d && d->surface;
++    if (valid) put_frame(*d, bounds, b, bounds, frame.format == 37 || frame.format == 43);
++    if (h) release_dc(h);
++    return valid ? 0 : kSurfaceLost;
++}
++
+ NTSTATUS vk_query(Escape& e) {
+     if (!e.p) return st::INVALID_PARAMETER;
+     auto* qb = gp<QueryBuffer>(e.p);
+@@ -184,6 +234,19 @@
+     std::memcpy(send_buf.data(), &hdr, sizeof(hdr));
+     if (qb->in_size) std::memcpy(send_buf.data() + sizeof(hdr), gp<const void>(qb->in_ptr), qb->in_size);
+ 
++    const Op op = static_cast<Op>(hdr.op);
++    PresentFrameReq frame{};
++    if (op == Op::PresentFrame) {
++        if (hdr.size < sizeof(frame) || qb->out_size != sizeof(i32)) return st::INVALID_PARAMETER;
++        std::memcpy(&frame, send_buf.data() + sizeof(hdr), sizeof(frame));
++        if (hdr.size != frame.packet_size() || !frame.bytes()) return st::INVALID_PARAMETER;
++        if (!g_frame.reserve(frame, false)) {
++            *gp<i32>(qb->out_ptr) = -1;  // VK_ERROR_OUT_OF_HOST_MEMORY, no work submitted
++            qb->bytes_written = sizeof(i32);
++            return st::SUCCESS;
++        }
++    }
++
+     if (send(g_vk_sock, send_buf.data(), send_buf.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(send_buf.size())) {
+         mark_lost_locked();
+         return st::UNSUCCESSFUL;
+@@ -210,6 +273,18 @@
+         qb->bytes_written = 0;
+         return st::BUFFER_OVERFLOW;
+     }
++    if (op == Op::PresentFrame) {
++        if (reply.size != sizeof(i32)) return st::UNSUCCESSFUL;
++        i32 result;
++        std::memcpy(&result, recv_buf.data() + sizeof(reply), sizeof(result));
++        if (!result) {
++            result = publish_frame(frame);
++            std::memcpy(recv_buf.data() + sizeof(reply), &result, sizeof(result));
++        }
++    } else if (op == Op::ReleaseFrame) {
++        // Both sides must drop their mappings before shrinking the file.
++        g_frame.reset(true);
++    }
+     if (reply.size) std::memcpy(gp<void>(qb->out_ptr), recv_buf.data() + sizeof(ControlReply), reply.size);
+     qb->bytes_written = reply.size;
+     return st::SUCCESS;
+@@ -239,6 +314,7 @@
+     }
+     if (!header) return st::INVALID_PARAMETER;
+     switch (e.op) {
++    case Escape::SurfaceExtent: return surface_extent(e);
+     case Escape::MapMemoryFd: return vk_map_memory_fd(e);
+     case Escape::Query: return vk_query(e);
+     case Escape::Wake:

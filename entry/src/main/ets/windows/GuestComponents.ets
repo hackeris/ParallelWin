@@ -13,10 +13,10 @@ export enum GraphicsMode {
 
 export interface GraphicsOptions {
   mode: GraphicsMode;
-  openGL: boolean;
+  useZink: boolean;
 }
 
-export function hasBundledOpenGL(context: common.Context): Promise<boolean> {
+export function hasBundledZink(context: common.Context): Promise<boolean> {
   return context.resourceManager.getRawFileContent('zink-licenses/Mesa.rst').then(() => true).catch(() => false);
 }
 
@@ -32,16 +32,16 @@ export function graphicsPreference(home: string): GraphicsMode {
   return GraphicsMode.Automatic;
 }
 
-export async function resolveGraphics(home: string, preference: GraphicsMode, bundledGL: boolean): Promise<GraphicsOptions> {
+export async function resolveGraphics(home: string, preference: GraphicsMode, bundledZink: boolean): Promise<GraphicsOptions> {
   if (preference !== GraphicsMode.Automatic) {
-    return { mode: preference, openGL: preference !== GraphicsMode.Off && bundledGL };
+    return { mode: preference, useZink: preference !== GraphicsMode.Off && bundledZink };
   }
   let support = nt.probeGraphics(home);
   while (support < 0) {
     await new Promise<void>((resolve: () => void) => setTimeout(resolve, 50));
     support = nt.probeGraphics(home);
   }
-  return { mode: support > 0 ? GraphicsMode.On : GraphicsMode.Off, openGL: bundledGL && support === 2 };
+  return { mode: support > 0 ? GraphicsMode.On : GraphicsMode.Off, useZink: bundledZink && support === 2 };
 }
 
 async function replaceFile(path: string, content: ArrayBuffer | string): Promise<void> {
@@ -120,10 +120,12 @@ export async function installSystemComponents(context: common.Context, system32:
 }
 
 export async function installGraphicsDrivers(context: common.Context, system32: string, syswow64: string, home: string,
-  openGL: boolean): Promise<void> {
+  useZink: boolean): Promise<void> {
   await installLibrary(context, system32, syswow64, 'pntd3d');
   await installLibrary(context, system32, syswow64, 'pntvk');
-  if (openGL) {
+  await installGuestComponent(context, system32, 'parallelwin-vulkan.json');
+  if (syswow64) await installGuestComponent(context, syswow64, 'parallelwin-vulkan.json');
+  if (useZink) {
     await installGuestComponent(context, home, 'opengl-arm64.dll');
     await installGuestComponent(context, home, 'opengl-x64.dll');
     if (syswow64) await installGuestComponent(context, home, 'opengl-x86.dll');

@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(hondows_native LANGUAGES CXX ASM)
+option(WITH_ZINK "Build the experimental WGL to Mesa bridge" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,10 +35,12 @@ add_library(hondows_child SHARED
     session/child_entry.cpp
     session/windows_root.cpp
     graphics/graphics_probe.cpp
-    graphics/opengl_probe.cpp
-    graphics/opengl_renderer.cpp
     $<TARGET_OBJECTS:nt_kernel>
     $<TARGET_OBJECTS:nt_setup>)
+if(WITH_ZINK)
+    target_compile_definitions(hondows_child PRIVATE WITH_ZINK)
+    target_sources(hondows_child PRIVATE graphics/opengl_probe.cpp graphics/opengl_renderer.cpp)
+endif()
 target_include_directories(hondows_child PRIVATE ../graphics "${POCKETNT_SOURCE}/kernel/src" "${POCKETNT_SOURCE}/driver/common")
 target_link_options(hondows_child PRIVATE -Wl,--exclude-libs,ALL)
 target_link_libraries(hondows_child PRIVATE ipc_capi)
