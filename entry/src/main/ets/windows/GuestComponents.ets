@@ -121,6 +121,7 @@ export async function installSystemComponents(context: common.Context, system32:
 export async function installGraphicsDrivers(context: common.Context, system32: string, syswow64: string, home: string,
   openGL: boolean): Promise<void> {
   await installLibrary(context, system32, syswow64, 'pntd3d');
+  await installLibrary(context, system32, syswow64, 'pntvk');
   if (openGL) {
     await installGuestComponent(context, home, 'opengl-arm64.dll');
     await installGuestComponent(context, home, 'opengl-x64.dll');

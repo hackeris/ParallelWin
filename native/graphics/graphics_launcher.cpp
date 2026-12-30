@@ -1,4 +1,5 @@
 #include "graphics_launcher.hpp"
+#include "renderer_command.hpp"
 
 #include <AbilityKit/native_child_process.h>
 #include <IPCKit/ipc_cparcel.h>
@@ -73,7 +74,7 @@ void launch_renderer(const Launch& launch)
 void serve_graphics_launcher(int socket, bool compatible)
 {
     for (;;) {
-        char command = 0;
+        RendererCommand command{};
         iovec data{&command, sizeof(command)};
         alignas(cmsghdr) char ancillary[CMSG_SPACE(sizeof(Descriptors))]{};
         msghdr message{};
@@ -97,13 +98,17 @@ void serve_graphics_launcher(int socket, bool compatible)
         }
         Descriptors fds;
         std::memcpy(fds.data(), CMSG_DATA(rights), sizeof(fds));
-        if (command == 2 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
-            launch_renderer({fds, RunOpenGL});
-        else if (command == 1 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
-            launch_renderer({fds, compatible ? RunCompatibleRenderer : RunRenderer});
-        else if (command == 3 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
-            launch_renderer({fds, RunRendererInfo});
-        else for (int fd : fds) close(fd);
+        if (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+            for (int fd : fds) close(fd);
+            continue;
+        }
+        switch (command) {
+        case RendererCommand::Direct3D: launch_renderer({fds, compatible ? RunCompatibleRenderer : RunRenderer}); break;
+        case RendererCommand::OpenGL: launch_renderer({fds, RunOpenGL}); break;
+        case RendererCommand::DeviceInfo: launch_renderer({fds, RunRendererInfo}); break;
+        case RendererCommand::Vulkan: launch_renderer({fds, RunVulkan}); break;
+        default: for (int fd : fds) close(fd);
+        }
     }
     close(socket);
 }

@@ -13,7 +13,7 @@ file(GLOB kernel_sources CONFIGURE_DEPENDS
     "${POCKETNT_SOURCE}/kernel/src/nt/*.cpp"
     "${POCKETNT_SOURCE}/kernel/src/win32k/*.cpp")
 add_library(nt_kernel OBJECT ${kernel_sources} filesystem/hard_links.cpp)
-target_include_directories(nt_kernel PRIVATE filesystem)
+target_include_directories(nt_kernel PRIVATE filesystem graphics)
 target_compile_options(nt_kernel PRIVATE
     -ffixed-x18 -fno-sanitize=shadow-call-stack -fno-rtti
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
@@ -59,3 +59,14 @@ set_source_files_properties(${POCKETNT_SOURCE}/driver/gpu/server.cpp PROPERTIES 
 set_target_properties(hondows_renderer PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_link_options(hondows_renderer PRIVATE -Wl,--exclude-libs,ALL)
 target_link_libraries(hondows_renderer PRIVATE vulkan native_buffer native_window)
+
+# Windows Vulkan ICD requests load this daemon on demand in their own native
+# child. Keep it out of the desktop, Direct3D and OpenGL processes.
+add_library(hondows_vulkan SHARED
+    ${POCKETNT_SOURCE}/driver/vulkan/main.cpp
+    ${POCKETNT_SOURCE}/driver/vulkan/daemon_loop.cpp
+    ${POCKETNT_SOURCE}/driver/vulkan/server_dispatch.cpp
+    ${POCKETNT_SOURCE}/driver/vulkan/triangle.cpp)
+set_target_properties(hondows_vulkan PROPERTIES CXX_VISIBILITY_PRESET hidden)
+target_link_options(hondows_vulkan PRIVATE -Wl,--exclude-libs,ALL)
+target_link_libraries(hondows_vulkan PRIVATE vulkan)

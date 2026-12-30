@@ -17,7 +17,7 @@ def verify_arm64(data, kind, name):
 
 
 with zipfile.ZipFile(sys.argv[1]) as hap:
-    for library in ("libhondows.so", "libhondows_child.so", "libhondows_renderer.so"):
+    for library in ("libhondows.so", "libhondows_child.so", "libhondows_renderer.so", "libhondows_vulkan.so"):
         path = f"libs/arm64-v8a/{library}"
         verify_arm64(hap.read(path), 3, path)
     zink_libraries = ("libEGL_hondows.so", "libgallium-25.0.1.so", "libc++_shared.so")
@@ -42,6 +42,8 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
             "pntgl": {"DrvCreateContext", "DrvSetContext", "DrvGetProcAddress", "DrvSwapBuffers"},
             "pntsxs": {"SxsFindClrClassInformation"},
             "pntui": {"DllCanUnloadNow", "DllGetActivationFactory"},
+            "pntvk": {"vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetInstanceProcAddr",
+                      "vk_icdGetPhysicalDeviceProcAddr"},
         }.items():
             name = f"{library}{suffix}.dll"
             guest_components[f"resources/rawfile/{name}"] = (guest / name, machine, symbols)
@@ -72,6 +74,7 @@ for library, symbols in (
     ("libhondows_child.so", ("HondowsSession", "HondowsInstall", "HondowsInspectImage",
                             "NativeChildProcess_OnConnect", "NativeChildProcess_MainProc")),
     ("libhondows_renderer.so", ("HondowsRendererProbe", "HondowsRendererRun", "HondowsRendererInfo")),
+    ("libhondows_vulkan.so", ("HondowsVulkanRun",)),
 ):
     exports = subprocess.check_output([readelf, "--dyn-syms", "--wide", project / "out/native" / library], text=True)
     for symbol in symbols:

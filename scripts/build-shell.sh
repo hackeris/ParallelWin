@@ -36,6 +36,9 @@ for cpu in aarch64 x86_64 x86; do
     "${compiler[@]}" c++ -std=c++20 -target "$cpu-windows-gnu" -O2 -s -fno-exceptions -fno-rtti \
         -shared -o "out/guest/pntsxs$suffix.dll" out/pocketnt-source/driver/sxs/{cache.cpp,pntsxs.rc,pntsxs.def} \
         -lole32 -lshlwapi -luser32
+    "${compiler[@]}" c++ -std=c++20 -target "$cpu-windows-gnu" -O2 -s -fno-exceptions -fno-rtti \
+        -shared -o "out/guest/pntvk$suffix.dll" out/pocketnt-source/driver/vulkan/{icd_dll.cpp,icd_client.cpp,pntvk.def} \
+        -lgdi32 -lkernel32
     mkdir -p "out/guest/wgl$suffix"
     "${compiler[@]}" c++ -std=c++20 -target "$cpu-windows-gnu" -O2 -s -fno-exceptions -fno-rtti -shared \
         -I out/pocketnt-source/driver/common -o "out/guest/wgl$suffix/opengl32.dll" graphics/wgl.cpp \
