@@ -1,0 +1,77 @@
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+--- a/driver/vulkan/icd_wsi.hpp
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -201,8 +201,9 @@
+     std::condition_variable changed;
+     bool retired = false;
+ 
+-    // A single host-coherent transfer buffer serves every image in this
+-    // synchronous FIFO. Never map device-local image memory for CPU reads.
++    // The FIFO owns one private transfer buffer. CPU reads touch every
++    // pixel, so prefer cached memory even when an invalidate is necessary.
++    // Swapchain images themselves remain device-local and unmapped.
+     bool allocate(IcdClient& c, const DeviceObject& dev, const SwapchainCreateInfo& ci) {
+         device = dev.remote_handle;
+         size = ci.imageExtent;
+@@ -224,11 +225,12 @@
+         };
+ 
+         pntvk::MemoryRequirementsPayload req{};
+-        constexpr u32 device_local = 1, host_coherent_visible = 2 | 4, host_cached = 8;
++        constexpr u32 device_local = 1, visible = 2, coherent = 4, cached = 8;
+         if (!c.create_command_pool(device, 0, 0, pool) ||
+             !c.create_buffer(device, u64(size.width) * size.height * 4, kTransferDst, 0, buffer) ||
+             !c.get_buffer_memory_requirements(device, buffer, req) ||
+-            !allocate_for(req, host_coherent_visible, host_cached, staging) ||
++            (!allocate_for(req, visible | cached, coherent, staging) &&
++             !allocate_for(req, visible | coherent, 0, staging)) ||
+             !c.bind_buffer_memory(device, buffer, staging, 0)) return false;
+ 
+         const pntvk::CreateImageReq create{device, 1, format, size.width, size.height, 1, 1, 1, 1, 0, ci.imageUsage | kTransferSrc, 0, 0, 0, 0};
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -538,7 +538,7 @@
+         // leave the application's wait semaphores and image ownership intact.
+         if (!frame.reserve(req, true)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+         void* src = nullptr;
+-        VkResult rc = vkMapMemory(dev->device, mem->memory, 0, req.bytes(), 0, &src);
++        VkResult rc = vkMapMemory(dev->device, mem->memory, 0, VK_WHOLE_SIZE, 0, &src);
+         if (rc != VK_SUCCESS) return rc == VK_ERROR_MEMORY_MAP_FAILED ? VK_ERROR_OUT_OF_HOST_MEMORY : rc;
+         VkSubmitInfo si{};
+         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+@@ -551,7 +551,10 @@
+         if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(dev->queue);
+         if (rc == VK_SUCCESS) {
+             dev->submissions.finish(memories, dev->submissions.serial);
+-            std::memcpy(frame.data, src, req.bytes());
++            // The GPU already consumed the wait semaphores. A failed
++            // post-submit readback cannot be retried as an unqueued present.
++            if (!mem->invalidate_present()) rc = VK_ERROR_DEVICE_LOST;
++            else std::memcpy(frame.data, src, req.bytes());
+         }
+         vkUnmapMemory(dev->device, mem->memory);
+         return rc;
+diff --git a/driver/vulkan/mapped_memory.hpp b/driver/vulkan/mapped_memory.hpp
+--- a/driver/vulkan/mapped_memory.hpp
++++ b/driver/vulkan/mapped_memory.hpp
+@@ -100,6 +100,19 @@
+     bool coherent() const {
+         constexpr auto mask = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+         return (properties & mask) == mask;
++    }
++
++    // CmdPresentCopy already supplies the TRANSFER_WRITE -> HOST_READ
++    // dependency. Only invalidate after queue completion. The private
++    // staging allocation is mapped in full, including any tail padding,
++    // so the range covers the last non-coherent atom even on odd widths.
++    bool invalidate_present() const {
++        if (coherent()) return true;
++        VkMappedMemoryRange range{};
++        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++        range.memory = memory;
++        range.size = VK_WHOLE_SIZE;
++        return vkInvalidateMappedMemoryRanges(device, 1, &range) == VK_SUCCESS;
+     }
+ 
+     MemorySlice slice(u64 handle, u64 offset, u64 count) const {

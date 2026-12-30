@@ -1,0 +1,81 @@
+diff --git a/driver/glicd/glsl.hpp b/driver/glicd/glsl.hpp
+--- a/driver/glicd/glsl.hpp
++++ b/driver/glicd/glsl.hpp
+@@ -78,6 +78,7 @@
+     std::vector<Leaf> leaves;             // of the uniforms, then of the blocks (block: their place in `blocks`)
+     int uniform_bytes = 0;
+     std::vector<Variable> samplers;       // location: the first register
++    unsigned sampler_slots[3] = {};       // texture and sampler registers declared in each Stage
+     std::vector<Block> blocks;            // binding: the register, from 1
+ };
+ struct Wishes {                           // what the program has asked for before linking
+diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
+--- a/driver/glicd/glsl.cpp
++++ b/driver/glicd/glsl.cpp
+@@ -1380,7 +1380,11 @@
+             t += "};\n";
+         }
+         for (const Variable& x : s.samplers) {
+-            const string n = to_string(samplers[x.name]);
++            const int first = samplers[x.name];
++            const int count = x.type.dims.empty() ? 1 : x.type.dims[0];
++            for (int i = 0; i < count && unsigned(first + i) < 16; ++i)
++                l.sampler_slots[int(s.stage)] |= 1u << (first + i);
++            const string n = to_string(first);
+             t += texture_type(x.type) + " " + x.name + "_" + brackets(x.type) + " : register(t" + n + ");\n";
+             t += (shadow(x.type) ? "SamplerComparisonState " : "SamplerState ") + x.name + "_s" + brackets(x.type) + " : register(s" + n + ");\n";
+             string each = n;
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -5,6 +5,7 @@
+ #include <string.h>
+ 
+ #include <algorithm>
++#include <bit>
+ #include <utility>
+ 
+ namespace gl {
+@@ -390,7 +391,6 @@
+     const Program& p = *c.program;
+     ID3D11ShaderResourceView* views[16] = {};
+     ID3D11SamplerState* samplers[16] = {};
+-    int n = 0;
+     bool swizzled = false;
+     for (auto& s : values->swizzles) for (UINT i = 0; i < 4; ++i) s[i] = i;
+     for (const glsl::Variable& v : p.l.samplers) {
+@@ -401,7 +401,6 @@
+             const int unit = p.units[v.location + k];
+             if (unit < 0 || unit >= 32) continue;
+             const Unit& u = c.units[unit];
+-            n = std::max(n, v.location + k + 1);
+             if (!u.t[slot]) continue;
+             if (memcmp(u.t[slot]->swizzle, kStraight, sizeof kStraight)) {
+                 swizzled = true;
+@@ -414,10 +413,22 @@
+             samplers[v.location + k] = sampler(d, u.sampler ? *u.sampler : u.t[slot]->s, compares, target == GL_TEXTURE_RECTANGLE);
+         }
+     }
+-    if (!n) return false;
+-    x.VSSetShaderResources(0, n, views), x.PSSetShaderResources(0, n, views);
+-    x.VSSetSamplers(0, n, samplers), x.PSSetSamplers(0, n, samplers);
+-    if (!p.l.geometry.empty()) x.GSSetShaderResources(0, n, views), x.GSSetSamplers(0, n, samplers);
++    // Linkage assigns common registers across stages. Set only the runs
++    // declared by this stage, including null views. Submit them on every
++    // draw, since changing the render targets may have unbound an SRV.
++    auto bind = [&](glsl::Stage stage, auto resources, auto sampling) {
++        unsigned slots = p.l.sampler_slots[int(stage)];
++        while (slots) {
++            const UINT first = std::countr_zero(slots);
++            const UINT count = std::countr_one(slots >> first);
++            (x.*resources)(first, count, views + first);
++            (x.*sampling)(first, count, samplers + first);
++            slots &= ~(((1u << count) - 1) << first);
++        }
++    };
++    bind(glsl::Stage::Vertex, &ID3D11DeviceContext::VSSetShaderResources, &ID3D11DeviceContext::VSSetSamplers);
++    bind(glsl::Stage::Geometry, &ID3D11DeviceContext::GSSetShaderResources, &ID3D11DeviceContext::GSSetSamplers);
++    bind(glsl::Stage::Fragment, &ID3D11DeviceContext::PSSetShaderResources, &ID3D11DeviceContext::PSSetSamplers);
+     return swizzled;
+ }
+ 

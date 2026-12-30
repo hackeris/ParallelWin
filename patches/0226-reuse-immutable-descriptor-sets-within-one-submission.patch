@@ -1,0 +1,114 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1479,6 +1479,10 @@
+     return b;
+ }
+ 
++// Flushes internal to the renderer may reuse the D3D serial. Give each
++// recording its own generation before allocating any descriptor sets.
++u64 g_descriptor_generation = 0;
++
+ void start_submission() {
+     Submission* s = nullptr;
+     {
+@@ -1509,6 +1513,7 @@
+     }
+     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+     VK(vkBeginCommandBuffer(s->cmd, &bi));
++    ++g_descriptor_generation;
+     s->view_table = {};
+     s->view_data = nullptr;
+     s->view_used = 0;
+@@ -2602,7 +2607,55 @@
+     g_dirty = true;
+ }
+ 
+-// Binds the set of one stage for shader variant v. Returns whether anything was written.
++// A material may recur after other draws in the same submission. Sets
++// are immutable once recorded. Resource handles stay live until their
++// submission retires, and a new recording never reuses the old sets.
++VkDescriptorSet stage_set(VkDescriptorSetLayout layout, std::vector<VkWriteDescriptorSet>& writes) {
++    constexpr u32 max_slots = 8;
++    struct Entry {
++        u64 generation;
++        VkDescriptorSetLayout layout;
++        VkDescriptorSet set;
++        u64 data[3 * max_slots];
++    };
++    static Entry entries[128]{};
++    Entry* remember = nullptr;
++    if (writes.size() <= max_slots) {
++        // The layout fixes the binding order, descriptor type and array
++        // length. Compare every payload field, excluding struct padding.
++        // Dynamic constant offsets are supplied separately when binding.
++        u64 data[3 * max_slots];
++        u32 n = 0;
++        for (const auto& w : writes) {
++            if (auto* b = w.pBufferInfo) {
++                data[n++] = std::bit_cast<u64>(b->buffer);
++                data[n++] = b->offset;
++                data[n++] = b->range;
++            } else if (auto* i = w.pImageInfo) {
++                data[n++] = std::bit_cast<u64>(i->imageView);
++                data[n++] = std::bit_cast<u64>(i->sampler);
++                data[n++] = i->imageLayout;
++            } else {
++                data[n++] = std::bit_cast<u64>(*w.pTexelBufferView);
++            }
++        }
++        const auto bytes = n * sizeof(*data);
++        auto& e = entries[hash(data, bytes, std::bit_cast<u64>(layout)) % std::size(entries)];
++        if (e.generation == g_descriptor_generation && e.layout == layout && !memcmp(e.data, data, bytes))
++            return e.set;
++        e.generation = g_descriptor_generation;
++        e.layout = layout;
++        memcpy(e.data, data, bytes);
++        remember = &e;
++    }
++    const auto set = take_set(layout);
++    for (auto& w : writes) w.dstSet = set;
++    vkUpdateDescriptorSets(g_dev, u32(writes.size()), writes.data(), 0, nullptr);
++    if (remember) remember->set = set;
++    return set;
++}
++
++// Resolve views and track buffer ranges even on a descriptor cache hit.
+ void bind_stage(Stage& s, Variant* v, VkPipelineLayout layout, u32 set, VkPipelineBindPoint point, const u32* uavs, u32 uav_start, u32 uav_count) {
+     u32 offsets[16], n = 0;
+     VkBuffer buffers[16];
+@@ -2615,9 +2668,9 @@
+         ++n;
+     }
+     if (!same) {
++        const auto previous = s.set;
+         s.set = {};
+         if (!v->info.slots.empty()) {
+-            s.set = take_set(v->set);
+             static std::vector<VkWriteDescriptorSet> w;
+             static std::deque<VkDescriptorBufferInfo> bi;
+             static std::deque<VkDescriptorImageInfo> ii;
+@@ -2625,7 +2678,7 @@
+             w.clear(), bi.clear(), ii.clear(), tv.clear();
+             u32 cb = 0;
+             for (auto& x : v->info.slots) {
+-                VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.set, x.binding, 0, 1, descriptor_type(x.kind)};
++                VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, {}, x.binding, 0, 1, descriptor_type(x.kind)};
+                 auto buffer = [&](Place at, u64 offset, u64 size, const LocalBuffer* local = nullptr) {
+                     if (local) bi.push_back({local->buffer, offset, size});
+                     else if (at.arena) {
+@@ -2723,12 +2776,12 @@
+                 }
+                 w.push_back(d);
+             }
+-            vkUpdateDescriptorSets(g_dev, u32(w.size()), w.data(), 0, nullptr);
++            s.set = stage_set(v->set, w);
+         }
+         s.dirty = false;
+         s.set_for = v;
+         memcpy(s.set_buffers, buffers, n * sizeof *buffers);
+-        s.bound = false;
++        if (s.set != previous) s.bound = false;
+     }
+     if (s.set && (!s.bound || memcmp(offsets, s.offsets, n * 4))) {
+         vkCmdBindDescriptorSets(g_cmd, point, layout, set, 1, &s.set, n, offsets);

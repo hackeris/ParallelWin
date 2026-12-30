@@ -1,0 +1,576 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 20;
++constexpr u32 kProtocolVersion = 21;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -193,6 +193,7 @@
+     QueryPool = 91,
+     Event = 92,
+     GetDeviceMemoryCommitment = 93,
++    CreatePresentBuffer = 94,
+ };
+ 
+ // Queue submissions remain atomic at the native API boundary, including
+@@ -522,6 +523,7 @@
+ // Immutable per physical device. Discover these alongside the handle so
+ // WSI and extension queries do not have to round-trip for every call.
+ constexpr u32 kShaderDrawParameters = 1u << 0;
++constexpr u32 kSwapchain = 1u << 1;  // CreateDeviceReq only
+ struct PhysicalDeviceInfo {
+     u64 handle;
+     u32 extensions, reserved;
+@@ -529,9 +531,24 @@
+ };
+ static_assert(sizeof(PhysicalDeviceInfo) == 32);
+ 
++// The kernel, never the application, requests this one-shot descriptor
++// after CreatePresentBuffer. ControlHeader::arg carries the full buffer ID.
++// Match flags exactly: ordinary staged-blob tokens also set kMappedAllocation.
++constexpr u32 kPresentBufferFd = 0x20000000u;
++struct CreatePresentBufferReq {
++    u64 device;
++    u32 width, height;
++};
++struct CreatePresentBufferReply {
++    u64 buffer;
++    u32 mapped, reserved;  // mapped is set by win32k after successful mmap
++};
++static_assert(sizeof(CreatePresentBufferReq) == 16 && sizeof(CreatePresentBufferReply) == 16);
++
+ struct PresentFrameReq {
+     u64 device, cmd, memory, hwnd;
+-    u32 width, height, format, wait_count;  // followed by wait_count semaphore handles
++    u32 width, height, format, wait_count;
++    u64 native_buffer = 0;  // replaces memory when nonzero, then wait_count semaphore handles
+ 
+     u32 packet_size() const {
+         if (wait_count > (kMaxQueryBytes - sizeof(*this)) / sizeof(u64)) return 0;
+@@ -545,7 +562,7 @@
+         return 0;
+     }
+ };
+-static_assert(sizeof(PresentFrameReq) == 48);
++static_assert(sizeof(PresentFrameReq) == 56);
+ 
+ // Common header for every ring command; `size` includes this header and must be a multiple of 8.
+ struct Command {
+@@ -1092,6 +1109,7 @@
+     case Op::CreateComputePipeline:
+     case Op::QueryPool:
+     case Op::Event:
++    case Op::CreatePresentBuffer:
+     case Op::GetDeviceMemoryCommitment:
+     case Op::Descriptors: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -735,6 +735,7 @@
+             if (!std::strcmp(name, wsi::device_ext.extensionName)) {
+                 if (!instance || !instance->surface || !gpu->support.formats) return VK_ERROR_EXTENSION_NOT_PRESENT;
+                 caps = gpu->support;
++                req.extensions |= pntvk::kSwapchain;
+             } else if (!std::strcmp(name, draw_parameters_ext.extensionName)) {
+                 if (!(gpu->extensions & pntvk::kShaderDrawParameters)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+                 req.extensions |= pntvk::kShaderDrawParameters;
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+--- a/driver/vulkan/icd_wsi.hpp
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -200,6 +200,23 @@
+     std::mutex mu;
+     std::condition_variable changed;
+     bool retired = false;
++
++    // A native buffer is usable only after win32k has independently
++    // mapped it. Any allocation, descriptor, or mapping failure falls back
++    // before recording commands or touching the previous swapchain.
++    bool shared_buffer(IcdClient& c) {
++        const pntvk::CreatePresentBufferReq req{device, size.width, size.height};
++        pntvk::CreatePresentBufferReply reply{};
++        u32 written = 0;
++        if (!c.query(Op::CreatePresentBuffer, &req, sizeof(req), &reply, sizeof(reply), &written) ||
++            written != sizeof(reply) || !reply.buffer) return false;
++        if (reply.mapped != 1 || reply.reserved) {
++            c.destroy_buffer(device, reply.buffer);
++            return false;
++        }
++        buffer = reply.buffer;
++        return true;
++    }
+ 
+     // The FIFO owns one private transfer buffer. CPU reads touch every
+     // pixel, so prefer cached memory even when an invalidate is necessary.
+@@ -226,12 +243,14 @@
+ 
+         pntvk::MemoryRequirementsPayload req{};
+         constexpr u32 device_local = 1, visible = 2, coherent = 4, cached = 8;
+-        if (!c.create_command_pool(device, 0, 0, pool) ||
+-            !c.create_buffer(device, u64(size.width) * size.height * 4, kTransferDst, 0, buffer) ||
+-            !c.get_buffer_memory_requirements(device, buffer, req) ||
+-            (!allocate_for(req, visible | cached, coherent, staging) &&
+-             !allocate_for(req, visible | coherent, 0, staging)) ||
+-            !c.bind_buffer_memory(device, buffer, staging, 0)) return false;
++        if (!c.create_command_pool(device, 0, 0, pool)) return false;
++        if (!shared_buffer(c)) {
++            if (!c.create_buffer(device, u64(size.width) * size.height * 4, kTransferDst, 0, buffer) ||
++                !c.get_buffer_memory_requirements(device, buffer, req) ||
++                (!allocate_for(req, visible | cached, coherent, staging) &&
++                 !allocate_for(req, visible | coherent, 0, staging)) ||
++                !c.bind_buffer_memory(device, buffer, staging, 0)) return false;
++        }
+ 
+         const pntvk::CreateImageReq create{device, 1, format, size.width, size.height, 1, 1, 1, 1, 0, ci.imageUsage | kTransferSrc, 0, 0, 0, 0};
+         images.resize(ci.minImageCount);
+@@ -381,7 +400,8 @@
+     if (index >= chain->images.size() || !chain->images[index].acquired) return VK_ERROR_INITIALIZATION_FAILED;
+     auto& im = chain->images[index];
+     const pntvk::PresentFrameReq frame{device, im.copy, chain->staging, chain->surface->hwnd,
+-                                      chain->size.width, chain->size.height, chain->format, wait_count};
++                                      chain->size.width, chain->size.height, chain->format, wait_count,
++                                      chain->staging ? 0 : chain->buffer};
+     if (!frame.packet_size()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+     std::vector<uint8_t> packet(frame.packet_size());
+     std::memcpy(packet.data(), &frame, sizeof(frame));
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -13,6 +13,11 @@
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ #include <vulkan/vulkan.h>
++#ifdef __OHOS__
++#include <native_buffer/native_buffer.h>
++#include <native_window/external_window.h>
++#include <vulkan/vulkan_ohos.h>
++#endif
+ 
+ #include <algorithm>
+ #include <cerrno>
+@@ -100,8 +105,10 @@
+ #include "mapped_memory.hpp"
+ #include "memory_use.hpp"
+ #include "transfer_scratch.hpp"
++#include "native_present.hpp"
+ 
+ struct LogicalDeviceState {
++    NativePresentSupport present_support;
+     u32 draw_offset = 0;
+     PFN_vkGetBufferDeviceAddress get_address = nullptr;
+     VkPhysicalDeviceFeatures enabled{};
+@@ -123,6 +130,15 @@
+ };
+ 
+ struct BufferState {
++    std::unique_ptr<NativePresentBuffer> native;
++    u64 bound_at_zero = 0;
++
++    void destroy() {
++        if (native) native.reset();
++        else if (buffer) vkDestroyBuffer(device, buffer, nullptr);
++        buffer = VK_NULL_HANDLE;
++    }
++
+     bool addressable = false;
+     VkDeviceAddress argument_address = 0;
+     MemorySlice range;
+@@ -133,6 +149,7 @@
+ };
+ 
+ struct ImageState {
++    VkExtent3D extent{};
+     u32 pitch_slice_limit = 0;
+     MemorySlice range;
+     u64 owner_device = 0;
+@@ -212,6 +229,7 @@
+ };
+ 
+ struct CommandBufferState {
++    u64 present_image = 0, present_buffer = 0;
+     draw_parameters::Binding parameters;
+     CommandUsage usage;
+     u64 owner_device = 0;
+@@ -244,6 +262,7 @@
+ 
+     void invalidate() {
+         ++revision;
++        present_image = present_buffer = 0;
+         children.clear();
+         usage.reset();
+         parameters = {};
+@@ -522,9 +541,24 @@
+     VkResult present(const PresentFrameReq& req, const u8* waits) {
+         auto dev = devices.get(req.device);
+         auto cs = command_buffers.get(req.cmd);
+-        auto mem = memories.get(req.memory);
+-        if (!dev || !cs || !mem || cs->owner_device != req.device || mem->owner_device != req.device ||
+-            !req.bytes() || req.bytes() > mem->size) return VK_ERROR_DEVICE_LOST;
++        if (!dev || !cs || !cs->can_submit() || cs->owner_device != req.device || !req.bytes())
++            return VK_ERROR_DEVICE_LOST;
++        // Only publish the exact image and transfer target recorded by
++        // CmdPresentCopy. Re-recording invalidates the association.
++        auto image = images.get(cs->present_image);
++        auto dst = buffers.get(cs->present_buffer);
++        if (!image || !dst || image->owner_device != req.device || dst->owner_device != req.device ||
++            image->extent.width != req.width || image->extent.height != req.height ||
++            u32(image->format) != req.format || dst->size != req.bytes()) return VK_ERROR_DEVICE_LOST;
++        std::shared_ptr<MemoryState> mem;
++        if (req.native_buffer) {
++            if (req.memory || req.native_buffer != cs->present_buffer || !dst->native || dst->native->fd >= 0)
++                return VK_ERROR_DEVICE_LOST;
++        } else {
++            mem = memories.get(req.memory);
++            if (!mem || dst->native || dst->bound_at_zero != req.memory || mem->owner_device != req.device ||
++                req.bytes() > mem->size || mem->view) return VK_ERROR_DEVICE_LOST;
++        }
+         std::vector<VkSemaphore> semaphores_to_wait(req.wait_count);
+         std::vector<VkPipelineStageFlags> stages(req.wait_count, VK_PIPELINE_STAGE_TRANSFER_BIT);
+         for (u32 i = 0; i < req.wait_count; ++i) {
+@@ -536,10 +570,12 @@
+         }
+         // Finish all mapping before enqueueing. A failed allocation must
+         // leave the application's wait semaphores and image ownership intact.
+-        if (!frame.reserve(req, true)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+         void* src = nullptr;
+-        VkResult rc = vkMapMemory(dev->device, mem->memory, 0, VK_WHOLE_SIZE, 0, &src);
+-        if (rc != VK_SUCCESS) return rc == VK_ERROR_MEMORY_MAP_FAILED ? VK_ERROR_OUT_OF_HOST_MEMORY : rc;
++        if (mem) {
++            if (!frame.reserve(req, true)) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            const auto map = vkMapMemory(dev->device, mem->memory, 0, VK_WHOLE_SIZE, 0, &src);
++            if (map != VK_SUCCESS) return map == VK_ERROR_MEMORY_MAP_FAILED ? VK_ERROR_OUT_OF_HOST_MEMORY : map;
++        }
+         VkSubmitInfo si{};
+         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+         si.waitSemaphoreCount = req.wait_count;
+@@ -547,16 +583,19 @@
+         si.pWaitDstStageMask = stages.data();
+         si.commandBufferCount = 1;
+         si.pCommandBuffers = &cs->cmd;
+-        rc = vkQueueSubmit(dev->queue, 1, &si, VK_NULL_HANDLE);
++        VkResult rc = vkQueueSubmit(dev->queue, 1, &si, VK_NULL_HANDLE);
+         if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(dev->queue);
+         if (rc == VK_SUCCESS) {
+             dev->submissions.finish(memories, dev->submissions.serial);
+-            // The GPU already consumed the wait semaphores. A failed
+-            // post-submit readback cannot be retried as an unqueued present.
+-            if (!mem->invalidate_present()) rc = VK_ERROR_DEVICE_LOST;
+-            else std::memcpy(frame.data, src, req.bytes());
+-        }
+-        vkUnmapMemory(dev->device, mem->memory);
++            // Native transfers are complete now. win32k owns the CPU
++            // mapping and its cache maintenance. Only the fallback copies.
++            if (mem) {
++                // Do not retry a present whose waits were consumed.
++                if (!mem->invalidate_present()) rc = VK_ERROR_DEVICE_LOST;
++                else std::memcpy(frame.data, src, req.bytes());
++            }
++        }
++        if (mem) vkUnmapMemory(dev->device, mem->memory);
+         return rc;
+     }
+ 
+@@ -780,7 +819,7 @@
+                 std::memcpy(out.data(), &res, sizeof(res));
+                 return 0;
+             };
+-            if (req.extensions & ~pd->extensions) return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
++            if (req.extensions & ~(pd->extensions | kSwapchain)) return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+             PhysicalDeviceFeaturesPayload available{};
+             std::memcpy(&available, &pd->features, sizeof(available));
+             for (u32 i = 0; i < 55; ++i)
+@@ -801,7 +840,7 @@
+             VkDevice dev = VK_NULL_HANDLE;
+             dci.pEnabledFeatures = &enabled;
+             VkPhysicalDeviceShaderDrawParametersFeatures draw{};
+-            const char* address_extension = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
++            const char* extensions[2]{};
+             VkPhysicalDeviceBufferDeviceAddressFeatures address{};
+             if (req.extensions & kShaderDrawParameters) {
+                 draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+@@ -811,15 +850,26 @@
+                     draw.pNext = &address;
+                     address.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+                     address.bufferDeviceAddress = VK_TRUE;
+-                    if (pd->draw_parameters.khr) {
+-                        dci.enabledExtensionCount = 1;
+-                        dci.ppEnabledExtensionNames = &address_extension;
+-                    }
++                    if (pd->draw_parameters.khr)
++                        extensions[dci.enabledExtensionCount++] = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+                 }
+             }
++            // The native import is private and optional. An advertised
++            // but unusable extension must not prevent device creation.
++            const char* native = (req.extensions & kSwapchain) ?
++                NativePresentSupport::extension(pd->device, std::min(api_version, pd->props.apiVersion)) : nullptr;
++            if (native) extensions[dci.enabledExtensionCount++] = native;
++            dci.ppEnabledExtensionNames = extensions;
+             auto rc = vkCreateDevice(pd->device, &dci, nullptr, &dev);
++            if (rc != VK_SUCCESS && native && rc != VK_ERROR_DEVICE_LOST) {
++                --dci.enabledExtensionCount;
++                native = nullptr;
++                dev = VK_NULL_HANDLE;
++                rc = vkCreateDevice(pd->device, &dci, nullptr, &dev);
++            }
+             if (rc != VK_SUCCESS) return reply(rc);
+             auto st = std::make_shared<LogicalDeviceState>();
++            if (native) st->present_support.load(dev);
+             if (address.bufferDeviceAddress) {
+                 st->draw_offset = pd->draw_parameters.offset;
+                 st->get_address = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+@@ -862,7 +912,7 @@
+                 for (auto& rp : render_passes.take_if(owned)) vkDestroyRenderPass(rp->device, rp->rp, nullptr);
+                 for (auto& iv : image_views.take_if(owned)) vkDestroyImageView(iv->device, iv->view, nullptr);
+                 for (auto& im : images.take_if(owned)) vkDestroyImage(im->device, im->image, nullptr);
+-                for (auto& b : buffers.take_if(owned)) vkDestroyBuffer(b->device, b->buffer, nullptr);
++                for (auto& b : buffers.take_if(owned)) b->destroy();
+                 for (auto& sh : shaders.take_if(owned)) vkDestroyShaderModule(sh->device, sh->module, nullptr);
+                 for (auto& f : fences.take_if(owned)) vkDestroyFence(f->device, f->fence, nullptr);
+                 for (auto& s : semaphores.take_if(owned)) vkDestroySemaphore(s->device, s->semaphore, nullptr);
+@@ -924,6 +974,27 @@
+             if (!st || st->owner_device != req.device) return -1;
+             shaders.erase(req.handle);
+             if (st->module != VK_NULL_HANDLE) vkDestroyShaderModule(st->device, st->module, nullptr);
++            return 0;
++        }
++        case Op::CreatePresentBuffer: {
++            if (in_size != sizeof(CreatePresentBufferReq)) return -1;
++            CreatePresentBufferReq req{};
++            std::memcpy(&req, in, sizeof(req));
++            auto dev = devices.get(req.device);
++            if (!dev || !req.width || req.width > kPresentLimit || !req.height || req.height > kPresentLimit) return -1;
++            CreatePresentBufferReply reply{};
++            auto native = std::make_unique<NativePresentBuffer>();
++            if (native->create(dev->present_support, dev->device, dev->physical->memory, req)) {
++                auto b = std::make_shared<BufferState>();
++                b->device = dev->device;
++                b->owner_device = req.device;
++                b->size = u64(req.width) * req.height * 4;
++                b->buffer = native->buffer;
++                b->native = std::move(native);
++                reply.buffer = buffers.insert(std::move(b));
++            }
++            out.resize(sizeof(reply));
++            std::memcpy(out.data(), &reply, sizeof(reply));
+             return 0;
+         }
+         case Op::CreateBuffer: {
+@@ -963,7 +1034,7 @@
+             auto st = buffers.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
+             buffers.erase(req.handle);
+-            if (st->buffer != VK_NULL_HANDLE) vkDestroyBuffer(st->device, st->buffer, nullptr);
++            st->destroy();
+             return 0;
+         }
+         case Op::GetBufferMemoryRequirements: {
+@@ -1116,8 +1187,9 @@
+             auto bst = buffers.get(req.buffer);
+             auto mst = memories.get(req.memory);
+             if (!bst || !mst || bst->owner_device != req.device || mst->owner_device != req.device) return -1;
+-            if (req.offset > mst->size) return -1;
++            if (bst->native || req.offset > mst->size) return -1;
+             if (vkBindBufferMemory(bst->device, bst->buffer, mst->memory, req.offset) != VK_SUCCESS) return -1;
++            bst->bound_at_zero = req.offset ? 0 : req.memory;
+             bst->range = mst->slice(req.memory, req.offset, bst->size);
+             if (bst->addressable) {
+                 auto dev = devices.get(req.device);
+@@ -1161,6 +1233,7 @@
+             st->owner_device = req.device;
+             st->device = dev->device;
+             st->image = img;
++            st->extent = ici.extent;
+             st->linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
+             st->format = ici.format;
+             if (maleoon_916(dev->physical->props) &&
+@@ -1959,6 +2032,16 @@
+             if (!cs || !im || !buf) return -1;
+             if (cs->owner_device != req.device || im->owner_device != req.device || buf->owner_device != req.device) return -1;
+             if (!req.width || !req.height || !req.depth) return -1;
++            if (op == Op::CmdPresentCopy) {
++                if (!cs->recording || cs->secondary || cs->present_buffer ||
++                    req.width != im->extent.width || req.height != im->extent.height || req.depth != 1 ||
++                    req.src_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || req.aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT ||
++                    req.layer_count != 1 || req.base_layer || req.mip_level || req.x || req.y || req.z ||
++                    req.buffer_offset || req.row_length || req.image_height || buf->size != u64(req.width) * req.height * 4)
++                    return -1;
++                if (buf->native && (buf->native->fd >= 0 || buf->native->width != req.width ||
++                                    buf->native->height != req.height)) return -1;
++            } else if (buf->native) return -1;
+             VkBufferImageCopy region{};
+             region.bufferOffset = req.buffer_offset;
+             region.bufferRowLength = req.row_length;
+@@ -1985,6 +2068,8 @@
+             if (!copy_image_regions(cs->cmd, *im, static_cast<VkImageLayout>(req.src_layout), *buf, false,
+                                     1, &region)) return -1;
+             if (op == Op::CmdPresentCopy) {
++                cs->present_image = req.src_image;
++                cs->present_buffer = req.dst_buffer;
+                 VkBufferMemoryBarrier b{};
+                 b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                 b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+@@ -2096,6 +2181,15 @@
+     }
+ 
+     bool on_map_memory(u32 flags, u64 size, u32& out_id, int& out_fd) override {
++        if (flags == kPresentBufferFd) {
++            // arg is the generation-keyed buffer handle for this operation.
++            auto b = buffers.get(size);
++            if (!b || !b->native || b->native->fd < 0) return false;
++            out_id = 1;
++            out_fd = b->native->fd;
++            b->native->fd = -1;
++            return true;
++        }
+         if (flags & kMappedAllocation) {
+             const auto token = flags & ~kMappedLowAddress;
+             if (token & kStagedBlob) return pipeline_objects.export_blob(token, size, out_id, out_fd);
+diff --git a/driver/vulkan/native_present.hpp b/driver/vulkan/native_present.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/native_present.hpp
+@@ -0,0 +1,138 @@
++// Private GPU-to-win32k transfer target. The application still sees only
++// ordinary VkSwapchainKHR images. The cached native BLOB and its dedicated
++// allocation live as long as the swapchain's private transfer buffer.
++struct NativePresentSupport {
++#ifdef __OHOS__
++    PFN_vkGetNativeBufferPropertiesOHOS properties = nullptr;
++#endif
++
++    static const char* extension(VkPhysicalDevice pd, u32 api) {
++#ifdef __OHOS__
++        // Use core external-memory and dedicated allocation structures.
++        if (api < VK_API_VERSION_1_1) return nullptr;
++        u32 n = 0;
++        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr) != VK_SUCCESS || !n) return nullptr;
++        std::vector<VkExtensionProperties> available(n);
++        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, available.data()) != VK_SUCCESS) return nullptr;
++        for (const auto& ext : available)
++            if (!std::strcmp(ext.extensionName, VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME))
++                return VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME;
++#else
++        (void)pd;
++        (void)api;
++#endif
++        return nullptr;
++    }
++
++    void load(VkDevice dev) {
++#ifdef __OHOS__
++        properties = reinterpret_cast<PFN_vkGetNativeBufferPropertiesOHOS>(
++            vkGetDeviceProcAddr(dev, "vkGetNativeBufferPropertiesOHOS"));
++#else
++        (void)dev;
++#endif
++    }
++};
++
++struct NativePresentBuffer {
++    VkDevice device = VK_NULL_HANDLE;
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    u32 width = 0, height = 0;
++    int fd = -1;
++#ifdef __OHOS__
++    OH_NativeBuffer* native = nullptr;
++#endif
++
++    NativePresentBuffer() = default;
++    NativePresentBuffer(const NativePresentBuffer&) = delete;
++    NativePresentBuffer& operator=(const NativePresentBuffer&) = delete;
++    ~NativePresentBuffer() {
++        if (fd >= 0) close(fd);
++        if (buffer) vkDestroyBuffer(device, buffer, nullptr);
++        if (memory) vkFreeMemory(device, memory, nullptr);
++#ifdef __OHOS__
++        if (native) OH_NativeBuffer_Unreference(native);
++#endif
++    }
++
++    bool create(const NativePresentSupport& support, VkDevice dev, const VkPhysicalDeviceMemoryProperties& types,
++                const CreatePresentBufferReq& req) {
++#ifdef __OHOS__
++        if (!support.properties) return false;
++        device = dev;
++        width = req.width;
++        height = req.height;
++        const u64 bytes = u64(width) * height * 4;
++        VkExternalMemoryBufferCreateInfo external{};
++        external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
++        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OH_NATIVE_BUFFER_BIT_OHOS;
++        VkBufferCreateInfo ci{};
++        ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++        ci.pNext = &external;
++        ci.size = bytes;
++        ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        VkBuffer b{};
++        if (vkCreateBuffer(dev, &ci, nullptr, &b) != VK_SUCCESS) return false;
++        buffer = b;
++        VkMemoryRequirements requirements{};
++        vkGetBufferMemoryRequirements(dev, buffer, &requirements);
++        if (requirements.size < bytes || requirements.size > INT32_MAX) return false;
++        OH_NativeBuffer_Config config{};
++        config.width = i32(requirements.size);
++        config.height = 1;
++        config.format = NATIVEBUFFER_PIXEL_FMT_BLOB;
++        config.usage = NATIVEBUFFER_USAGE_MEM_DMA | NATIVEBUFFER_USAGE_HW_TEXTURE | NATIVEBUFFER_USAGE_HW_RENDER |
++                       NATIVEBUFFER_USAGE_CPU_READ | NATIVEBUFFER_USAGE_CPU_WRITE |
++                       NATIVEBUFFER_USAGE_MEM_MMZ_CACHE | NATIVEBUFFER_USAGE_CPU_READ_OFTEN;
++        native = OH_NativeBuffer_Alloc(&config);
++        if (!native) return false;
++        VkNativeBufferPropertiesOHOS properties{};
++        properties.sType = VK_STRUCTURE_TYPE_NATIVE_BUFFER_PROPERTIES_OHOS;
++        if (support.properties(dev, native, &properties) != VK_SUCCESS ||
++            properties.allocationSize < requirements.size) return false;
++        const u32 compatible = requirements.memoryTypeBits & properties.memoryTypeBits;
++        u32 type = UINT32_MAX;
++        for (u32 i = 0; i < types.memoryTypeCount; ++i) {
++            const auto flags = types.memoryTypes[i].propertyFlags;
++            if (!(compatible & (1u << i)) ||
++                (flags & (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))) continue;
++            if (type == UINT32_MAX) type = i;
++            if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
++                type = i;
++                break;
++            }
++        }
++        if (type == UINT32_MAX) return false;
++        VkMemoryDedicatedAllocateInfo dedicated{};
++        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
++        dedicated.buffer = buffer;
++        VkImportNativeBufferInfoOHOS imported{};
++        imported.sType = VK_STRUCTURE_TYPE_IMPORT_NATIVE_BUFFER_INFO_OHOS;
++        imported.pNext = &dedicated;
++        imported.buffer = native;
++        VkMemoryAllocateInfo ai{};
++        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++        ai.pNext = &imported;
++        ai.allocationSize = properties.allocationSize;
++        ai.memoryTypeIndex = type;
++        VkDeviceMemory m{};
++        if (vkAllocateMemory(dev, &ai, nullptr, &m) != VK_SUCCESS) return false;
++        memory = m;
++        if (vkBindBufferMemory(dev, buffer, memory, 0) != VK_SUCCESS) return false;
++        auto* window = OH_NativeWindow_CreateNativeWindowBufferFromNativeBuffer(native);
++        if (!window) return false;
++        const BufferHandle* handle = OH_NativeWindow_GetBufferHandleFromNative(window);
++        if (handle && handle->fd >= 0 && handle->size > 0 && u64(handle->size) >= bytes)
++            fd = fcntl(handle->fd, F_DUPFD_CLOEXEC, 0);
++        OH_NativeWindow_DestroyNativeWindowBuffer(window);
++        return fd >= 0;
++#else
++        (void)support;
++        (void)dev;
++        (void)types;
++        (void)req;
++        return false;
++#endif
++    }
++};

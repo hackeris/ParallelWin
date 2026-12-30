@@ -1,0 +1,181 @@
+diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
+--- a/kernel/src/win32k/vulkan.cpp
++++ b/kernel/src/win32k/vulkan.cpp
+@@ -26,6 +26,7 @@
+ #include <cstring>
+ #include <ctime>
+ #include <mutex>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "../log.hpp"
+@@ -44,11 +45,44 @@
+ u64 g_vk_ring_at = 0;
+ FrameMap g_frame;
+ 
++// One private, GPU-written BLOB per swapchain, indexed by the complete
++// generation-tagged buffer handle. g_vk_mu spans the reply, cache maintenance
++// and synchronous window blit, so the producer cannot overwrite a live frame.
++struct NativeFrame {
++    u64 device;
++    u32 width, height;
++    void* pixels;
++
++    NativeFrame(const CreatePresentBufferReq& req, void* map)
++        : device(req.device), width(req.width), height(req.height), pixels(map) {}
++    NativeFrame(const NativeFrame&) = delete;
++    NativeFrame& operator=(const NativeFrame&) = delete;
++    ~NativeFrame() { munmap(pixels, bytes()); }
++    size_t bytes() const { return size_t(width) * height * 4; }
++
++    void sync() const {
++#if defined(__aarch64__)
++        // The dedicated cached allocation isn't necessarily CPU coherent.
++        // Clean once before first GPU use. Thereafter win32k only reads it,
++        // and invalidates after completion, outside the USER lock.
++        uintptr_t ctr;
++        asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
++        const uintptr_t line = 4u << ((ctr >> 16) & 15);
++        const auto base = reinterpret_cast<uintptr_t>(pixels);
++        for (uintptr_t p = base & ~(line - 1); p < base + bytes(); p += line)
++            asm volatile("dc civac, %0" :: "r"(p) : "memory");
++        asm volatile("dsb sy" ::: "memory");
++#endif
++    }
++};
++std::unordered_map<u64, NativeFrame> g_native_frames;
++
+ void wake_all_locked(volatile u32* word) {
+     if (word) syscall(SYS_futex, word, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+ }
+ 
+ void mark_lost_locked() {
++    g_native_frames.clear();
+     g_frame.reset();
+     if (g_frame.fd >= 0) {
+         ::close(g_frame.fd);
+@@ -156,7 +190,42 @@
+     return g_vk_header->lost ? st::UNSUCCESSFUL : st::SUCCESS;
+ }
+ 
++// Take the one-shot FD over the existing private socket. A missing FD or
++// mmap failure lets the ICD destroy the buffer and use the cached fallback.
++// A short control exchange loses framing and requires reconnecting instead.
++bool map_present_locked(const CreatePresentBufferReq& req, CreatePresentBufferReply& out) {
++    out.mapped = 0;
++    if (!out.buffer || out.reserved) return true;
++    ControlHeader control{ControlKind::MapMemoryFd, 0, 0, kPresentBufferFd, out.buffer};
++    ssize_t sent;
++    do sent = send(g_vk_sock, &control, sizeof(control), MSG_NOSIGNAL);
++    while (sent < 0 && errno == EINTR);
++    if (sent != sizeof(control)) return false;
++    u32 id = 0;
++    std::vector<int> fds;
++    const auto got = recv_fds(g_vk_sock, &id, sizeof(id), fds);
++    const size_t bytes = size_t(req.width) * req.height * 4;
++    void* pixels = MAP_FAILED;
++    if (got == sizeof(id) && id == 1 && fds.size() == 1)
++        pixels = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds.front(), 0);
++    for (int fd : fds) ::close(fd);
++    if (got != sizeof(id)) return false;
++    if (pixels != MAP_FAILED) {
++        auto [it, inserted] = g_native_frames.try_emplace(out.buffer, req, pixels);
++        if (!inserted) {
++            munmap(pixels, bytes);
++            return false;
++        }
++        it->second.sync();
++        out.mapped = 1;
++        PN_INFO("[vulkan] shared present %ux%u", req.width, req.height);
++    }
++    return true;
++}
++
+ NTSTATUS vk_map_memory_fd(Escape& e) {
++    // Presentation buffers must never be mapped into the guest address space.
++    if (e.b == kPresentBufferFd) return st::INVALID_PARAMETER;
+     std::lock_guard lk(g_vk_mu);
+     const u64 size = e.p;
+     if (g_vk_sock < 0 || !size || size > kMaxMemoryMapBytes || (size & 0xFFFull) != 0) return st::INVALID_PARAMETER;
+@@ -197,7 +266,7 @@
+     return st::SUCCESS;
+ }
+ 
+-i32 publish_frame(const PresentFrameReq& frame, bool stretch, u32 interval) {
++i32 publish_frame(const PresentFrameReq& frame, bool stretch, u32 interval, const void* pixels) {
+     for (u32 i = 0; i < interval; ++i) dxgk::wait_for_vertical_blank();
+     UserGuard lock;
+     auto* w = window(frame.hwnd);
+@@ -209,7 +278,7 @@
+     Bitmap b;
+     b.width = width;
+     b.height = height;
+-    b.dib_bits = reinterpret_cast<u64>(g_frame.data);
++    b.dib_bits = reinterpret_cast<u64>(pixels);
+     b.dib_stride = width * 4;
+     const Rect bounds{0, 0, width, height};
+     const u64 h = window_dc(w, false);
+@@ -239,6 +308,13 @@
+     if (qb->in_size) std::memcpy(send_buf.data() + sizeof(hdr), gp<const void>(qb->in_ptr), qb->in_size);
+ 
+     const Op op = static_cast<Op>(hdr.op);
++    CreatePresentBufferReq create{};
++    if (op == Op::CreatePresentBuffer) {
++        if (hdr.size != sizeof(create) || qb->out_size != sizeof(CreatePresentBufferReply)) return st::INVALID_PARAMETER;
++        std::memcpy(&create, send_buf.data() + sizeof(hdr), sizeof(create));
++        if (!create.device || !create.width || create.width > kPresentLimit ||
++            !create.height || create.height > kPresentLimit) return st::INVALID_PARAMETER;
++    }
+     PresentFrameReq frame{};
+ #ifdef PW12_TEST
+     const bool dxgi = hdr.op == kDXGIPresent;
+@@ -258,7 +334,14 @@
+         std::memcpy(&frame, send_buf.data() + sizeof(hdr), sizeof(frame));
+         if (hdr.size != frame.packet_size() || !frame.bytes()) return st::INVALID_PARAMETER;
+     }
+-    if (dxgi || op == Op::PresentFrame) {
++    const NativeFrame* native = nullptr;
++    if (frame.native_buffer) {
++        const auto it = g_native_frames.find(frame.native_buffer);
++        if (dxgi || frame.memory || it == g_native_frames.end()) return st::INVALID_PARAMETER;
++        native = &it->second;
++        if (frame.device != native->device || frame.width != native->width || frame.height != native->height)
++            return st::INVALID_PARAMETER;
++    } else if (dxgi || op == Op::PresentFrame) {
+         if (!g_frame.reserve(frame, false)) {
+             *gp<i32>(qb->out_ptr) = dxgi ? i32(0x8007000eu) : -1;
+             qb->bytes_written = sizeof(i32);
+@@ -297,12 +380,32 @@
+         i32 result;
+         std::memcpy(&result, recv_buf.data() + sizeof(reply), sizeof(result));
+         if (!result) {
+-            result = publish_frame(frame, dxgi, interval);
++            if (native) native->sync();
++            result = publish_frame(frame, dxgi, interval, native ? native->pixels : g_frame.data);
+             if (dxgi && result == kOutOfDate) result = 0x087a0001;  // DXGI_STATUS_OCCLUDED
+             if (dxgi && result == kSurfaceLost) result = i32(0x887a0001u);  // DXGI_ERROR_INVALID_CALL
+             std::memcpy(recv_buf.data() + sizeof(reply), &result, sizeof(result));
+         }
++    } else if (op == Op::CreatePresentBuffer) {
++        CreatePresentBufferReply out{};
++        if (reply.size != sizeof(out)) return st::UNSUCCESSFUL;
++        std::memcpy(&out, recv_buf.data() + sizeof(reply), sizeof(out));
++        if (!map_present_locked(create, out)) {
++            mark_lost_locked();
++            return st::UNSUCCESSFUL;
++        }
++        std::memcpy(recv_buf.data() + sizeof(reply), &out, sizeof(out));
++    } else if (op == Op::DestroyBuffer && !g_native_frames.empty() && hdr.size == sizeof(DestroyResourceReq)) {
++        DestroyResourceReq destroy{};
++        std::memcpy(&destroy, send_buf.data() + sizeof(hdr), sizeof(destroy));
++        const auto it = g_native_frames.find(destroy.handle);
++        if (it != g_native_frames.end() && it->second.device == destroy.device) g_native_frames.erase(it);
++    } else if (op == Op::DestroyDevice && hdr.size == sizeof(u64)) {
++        u64 device;
++        std::memcpy(&device, send_buf.data() + sizeof(hdr), sizeof(device));
++        std::erase_if(g_native_frames, [device](const auto& entry) { return entry.second.device == device; });
+     } else if (op == Op::ReleaseFrame) {
++        // Native mappings belong to individual buffers, not the reusable memfd.
+         // Both sides must drop their mappings before shrinking the file.
+         g_frame.reset(true);
+     }

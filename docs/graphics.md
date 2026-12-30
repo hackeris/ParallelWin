@@ -12,6 +12,8 @@
 
 这些路径共享桌面上屏环节。测试时分别核对设备名称、离屏像素和窗口内容。应用自带的 DLL 可能改变渲染路径，验证系统驱动时请用干净的测试目录。
 
+Vulkan 窗口优先让 GPU 直接把交换链图像写入鸿蒙原生缓冲区。每条交换链有独立的缓冲区，win32k 在 GPU 完成并同步缓存后读取像素，省去渲染进程向共享文件的整帧复制。窗口绘制和桌面合成仍由 CPU 参与。原生缓冲区分配、导入或映射失败时，驱动回退到普通读回路径，优先选择带 CPU 缓存的内存。
+
 ## 基础绘制和上屏
 
 ```bash
@@ -41,6 +43,8 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 ## 驱动回归
 
 在[构建环境](build.md#构建环境)中运行 `python3 tests/drivers.py build`，把 `out/driver-tests` 整个目录复制到测试 Windows，执行 `run.cmd`。将生成的 `report.txt` 复制回构建机，运行 `python3 tests/drivers.py check report.txt`。检查器核对每组程序、运行模式、退出码和预期结果，也会拒绝中断或拼接的报告。
+
+窗口测试期间请保持桌面在前台。`vulkan-dual-window` 同时呈现两个窗口，销毁其中一条交换链后继续核对另一条的像素。`gl-present` 对照 OpenGL 读回、窗口像素和桌面截图，并在调整窗口尺寸后重测。`d3d11-constant-window` 检查局部常量缓冲区的可见范围和越界读零，`d3d11-descriptors` 与 `gl-stage-textures` 检查切换绘制资源后使用的绑定是否正确。
 
 ### Wine Direct3D 11 测试
 

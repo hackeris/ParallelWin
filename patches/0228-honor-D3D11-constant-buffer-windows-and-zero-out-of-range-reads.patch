@@ -1,0 +1,389 @@
+diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
+--- a/driver/common/protocol.hpp
++++ b/driver/common/protocol.hpp
+@@ -132,7 +132,8 @@
+ struct VertexBuffer { u32 buffer, stride, offset; };
+ struct VertexBuffersCmd : Command { u32 start, count; /* VertexBuffer, padded */ };
+ struct IndexBufferCmd : Command { u32 buffer, format, offset, pad; };
+-struct BindCmd : Command { u32 stage, start, count, parts; /* numbers, padded; with parts, for each the first byte of a constant buffer */ };
++// Resource IDs, then (parts >= 1) first bytes, then (parts == 2) counts of 16-byte constants.
++struct BindCmd : Command { u32 stage, start, count, parts; };
+ struct TargetsCmd : Command { u32 target[8], depth, uav_start, uav_count, pad; u32 uav[64], counts[64]; };
+ struct UavsCmd : Command { u32 start, count; u32 uav[64], counts[64]; };
+ struct ViewportsCmd : Command { u32 count, pad; float v[16][6]; };
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -141,7 +141,7 @@
+     ViewportsCmd viewports;
+     ScissorsCmd scissors;
+     struct Stage {
+-        u32 textures[128], samplers[16], constants[16], offset[16];
++        u32 textures[128], samplers[16], constants[16], offset[16], length[16];
+     } sent[6];
+     template <size_t N> static void forget(u32 (&slots)[N], u32 id) {
+         for (auto& slot : slots) if (slot == id) slot = ~0u;
+@@ -863,7 +863,7 @@
+ void WINAPI set_shader_ifaces(Handle h, Handle o, UINT, const UINT*, const void*) { set_shader<S>(h, o); }
+ 
+ template <Op O, StageNumber S>
+-void bind_slots(Handle h, UINT start, UINT n, const Handle* o, const UINT* first) {
++void bind_slots(Handle h, UINT start, UINT n, const Handle* o, const UINT* first, const UINT* count = nullptr) {
+     if (!n) return;
+     Use u(h);
+     auto& s = u.d.sent[S];
+@@ -872,24 +872,31 @@
+     if (start >= limit || n > limit - start) return u.d.error(E_INVALIDARG);
+     auto offset = [&](UINT i) -> u32 {
+         if (!first) return 0;
+-        auto* r = static_cast<Resource*>(o[i].p);
+-        return r && first[i] * 16 < r->bytes ? first[i] * 16 : 0;
++        // An offset beyond the resource denotes an empty window. It must
++        // never wrap around to the first constant.
++        return first[i] <= ~0u / 16 ? first[i] * 16 : ~0u;
+     };
++    auto length = [&](UINT i) -> u32 { return count ? count[i] : 4096; };
+     auto same = [&](UINT i) {
+-        return slots[start + i] == id_of(o[i]) && (O != Op::Constants || s.offset[start + i] == offset(i));
++        return slots[start + i] == id_of(o[i]) &&
++               (O != Op::Constants || (s.offset[start + i] == offset(i) && s.length[start + i] == length(i)));
+     };
+     UINT left = 0;
+     while (left < n && same(left)) ++left;
+     if (left == n) return;
+     while (n > left + 1 && same(n - 1)) --n;
+-    auto& k = u.add<BindCmd>(O, (n - left) * (first ? 8 : 4));
+-    k.stage = S, k.start = start + left, k.count = n - left, k.parts = first != nullptr;
++    auto& k = u.add<BindCmd>(O, (n - left) * (first ? 12 : 4));
++    k.stage = S, k.start = start + left, k.count = n - left, k.parts = first ? 2 : 0;
+     auto* p = reinterpret_cast<u32*>(&k + 1);
+     for (UINT i = left; i < n; ++i) {
+         p[i - left] = slots[start + i] = id_of(o[i]);
+         if (O == Op::Constants) {
+             s.offset[start + i] = offset(i);
+-            if (first) p[k.count + i - left] = s.offset[start + i];
++            s.length[start + i] = length(i);
++            if (first) {
++                p[k.count + i - left] = s.offset[start + i];
++                p[2 * k.count + i - left] = s.length[start + i];
++            }
+         }
+     }
+     u.c.push();
+@@ -899,10 +906,9 @@
+     bind_slots<O, S>(h, start, n, o, nullptr);
+ }
+ 
+-// Of each buffer the part from first[i] on, in constants of 16 bytes. What lies behind count[i] can still be read.
+ template <StageNumber S>
+ void WINAPI set_constants(Handle h, UINT start, UINT n, const Handle* o, const UINT* first, const UINT* count) {
+-    bind_slots<Op::Constants, S>(h, start, n, o, count ? first : nullptr);
++    bind_slots<Op::Constants, S>(h, start, n, o, count ? first : nullptr, first ? count : nullptr);
+ }
+ 
+ void WINAPI set_layout(Handle h, Handle o) { Use(h).object(Op::Layout, id_of(o)); }
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -12,7 +12,7 @@
+ using u32 = uint32_t;
+ 
+ enum class Stage : u8 { Pixel = 0, Vertex = 1, Geometry = 2, Hull = 3, Domain = 4, Compute = 5 };
+-enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics, Arguments, Instance, Viewports };
++enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics, Arguments, Instance, Viewports, ConstantLimits };
+ // As the bytecode numbers them (D3D10_SB_RESOURCE_DIMENSION).
+ enum Dim : u8 { Unknown, Buffer, Tex1D, Tex2D, Tex2DMS, Tex3D, Cube, Tex1DArray, Tex2DArray, Tex2DMSArray, CubeArray };
+ 
+@@ -30,6 +30,7 @@
+ constexpr u32 kShadowCubes = kStatistics + 1;
+ constexpr u32 kArguments = kShadowCubes + 128, kInstances = kArguments + 1;
+ constexpr u32 kViewports = kInstances + 32;
++constexpr u32 kConstantLimits = kViewports + 1;
+ constexpr u32 kCubeFaces = ~0u;  // use a single view of the individual faces
+ 
+ struct Slot {
+@@ -74,6 +75,7 @@
+     bool operator==(const SteppedInput&) const = default;
+ };
+ struct Key {
++    bool limit_constants = false;  // a declared constant buffer exceeds the bound window
+     u32 first_instance = 0;  // word within the aligned argument view, zero for a direct draw
+     u32 opaque_inputs = 0;   // B8G8R8X8 vertex inputs with implicit alpha
+     u32 zero_inputs = 0;     // missing attributes without a spare native binding
+@@ -113,6 +115,7 @@
+     std::vector<StreamOut> so;
+     u32 so_stride[4] = {};
+     bool operator==(const Key& o) const {
++        if (limit_constants != o.limit_constants) return false;
+         if (opaque_inputs != o.opaque_inputs || zero_inputs != o.zero_inputs) return false;
+         if (first_instance != o.first_instance || stepped != o.stepped) return false;
+         if (shadow_cubes != o.shadow_cubes || alpha_in_red != o.alpha_in_red) return false;
+@@ -140,6 +143,7 @@
+     Stage stage = Stage::Pixel;
+     bool remaps_viewport = false;
+     bool reads_raster_samples = false;
++    u32 constants[16] = {};  // number of 16-byte constants declared at each register
+     std::vector<Slot> slots;
+     std::vector<u32> cube_slots;  // array resources used for shadow comparisons
+     std::vector<u32> comparisons;  // resource/sampler pairs actually used by comparison instructions
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -116,6 +116,7 @@
+     };
+     std::map<u32, Resource> shadow_cubes_;
+     std::map<u32, u32> cbs_, samplers_, white_;
++    u32 constant_limits_ = 0;
+     std::map<u32, Resource> srvs_, uavs_, groups_;
+     std::map<u32, u32> uav_use_;  // 1 read, 2 atomic, 4 its counter
+     u32 icb_ = 0;
+@@ -359,7 +360,25 @@
+         Storage storage = Private;
+         T t = F;
+         u32 value = 0;    // or this scalar, in every component
++        u32 in_range = 0; // zero the result of a read outside the visible window
+     };
++
++    // Only the bounded shader variant needs a limits table. Its contents
++    // may change on each draw without creating a variant per window size.
++    u32 constant_limit(u32 i) {
++        if (!constant_limits_) {
++            const u32 a = m_.own_type(OpTypeArray, {m_.uint(4), m_.cu(4)});
++            m_.decorate(a, ArrayStride, {16});
++            const u32 block = m_.own_type(OpTypeStruct, {a});
++            m_.decorate(block, Block);
++            m_.decorate_member(block, 0, Offset, {0});
++            constant_limits_ = m_.global(Uniform, block);
++            slot(Kind::ConstantLimits, Buffer, 0, kConstantLimits, constant_limits_);
++        }
++        const u32 p = m_.op(OpAccessChain, m_.pointer(Uniform, m_.uint()),
++                            {constant_limits_, m_.cu(0), m_.cu(i / 4), m_.cu(i % 4)});
++        return m_.op(OpLoad, m_.uint(), {p});
++    }
+ 
+     u32 patch_vertex(const Index& x) { return index(x); }
+ 
+@@ -380,7 +399,16 @@
+         case CONSTANT_BUFFER: {
+             auto it = cbs_.find(o.idx[0].imm);
+             if (it == cbs_.end()) fail("a constant buffer that was not declared");
+-            chain(it->second, Uniform, {m_.cu(0), index(o.idx[1])});
++            u32 at = index(o.idx[1]);
++            if (key_.limit_constants) {
++                const u32 i = o.idx[0].imm;
++                u32 n = constant_limit(i);
++                if (o.idx[1].relative) n = m_.glsl(UMin, m_.uint(), {n, m_.cu(info_.constants[i])});
++                p.in_range = m_.op(OpULessThan, m_.bool_(), {at, n});
++                // Never issue a speculative read into a neighbouring allocation.
++                at = m_.op(OpSelect, m_.uint(), {p.in_range, at, m_.cu(0)});
++            }
++            chain(it->second, Uniform, {m_.cu(0), at});
+             return p;
+         }
+         case IMMEDIATE_CONSTANT_BUFFER: chain(icb_, Private, {index(o.idx[0])}); return p;
+@@ -482,6 +510,11 @@
+                 }
+             }
+             v = as(v, have, t, n);
++            if (p.in_range) {
++                u32 valid = p.in_range;
++                if (n != 1) valid = m_.op(OpCompositeConstruct, m_.bool_(n), std::vector<u32>(n, valid));
++                v = m_.op(OpSelect, type(t, n), {valid, v, m_.null(type(t, n))});
++            }
+         }
+         if (o.abs) v = m_.glsl(FAbs, type(F, n), {t == F ? v : as(v, t, F, n)}), v = as(v, F, t, n);
+         if (o.neg) v = t == F ? m_.op(OpFNegate, type(F, n), {v}) : m_.op(OpSNegate, type(t, n), {v});
+@@ -1531,6 +1564,8 @@
+             Operand o = operand();
+             u32 i = o.idx[0].imm, n = o.idx[1].imm;
+             if (!n) n = 4096;
++            if (i >= std::size(info_.constants)) fail("constant buffer register out of range");
++            info_.constants[i] = n;
+             u32 a = m_.own_type(OpTypeArray, {m_.f32(4), m_.cu(n)});
+             m_.decorate(a, ArrayStride, {16});
+             u32 s = m_.own_type(OpTypeStruct, {a});
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1383,7 +1383,7 @@
+     std::vector<std::function<void()>> trash;
+     std::vector<Finished> queries;
+     Slots segments;
+-    CounterMemory page;
++    CounterMemory page, constant_page;
+     u64 statistics_bytes = 0;
+     std::vector<Place> read_at;
+     std::vector<u64> read_size;
+@@ -1517,6 +1517,7 @@
+     s->view_table = {};
+     s->view_data = nullptr;
+     s->view_used = 0;
++    s->constant_page = {};
+     g_now = s;
+     g_cmd = s->cmd;
+ }
+@@ -1563,6 +1564,7 @@
+     using dxbc::Kind;
+     switch (k) {
+     case Kind::InputAttachment: return VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
++    case Kind::ConstantLimits:
+     case Kind::Viewports: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+     case Kind::Constants: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+     case Kind::Sampler: return VK_DESCRIPTOR_TYPE_SAMPLER;
+@@ -1580,7 +1582,10 @@
+     return stage == 4 && g_props.limits.maxBoundDescriptorSets < 5 ? 2 : kSet[stage];
+ }
+ 
+-Variant* variant(Shader& s, dxbc::Key& key, const u32* textures, const u32* samplers) {
++// Empty windows use the zero buffer. Full windows need no shader checks.
++bool short_window(u32 visible, u32 declared) { return visible && visible < declared; }
++
++Variant* variant(Shader& s, dxbc::Key& key, const u32* textures, const u32* samplers, const u32* visible) {
+     if (s.failed) return nullptr;
+     // What is bound where the shader reads no typed buffer does not make another variant.
+     auto only_read = [&](const Variant& v) {
+@@ -1593,7 +1598,9 @@
+             return std::none_of(v.info.slots.begin(), v.info.slots.end(), [&](auto& x) { return x.kind == dxbc::Kind::TypedBuffer && x.slot == p.first; });
+         });
+     };
+-    auto comparisons = [&](const dxbc::Info& info) {
++    auto bound_resources = [&](const dxbc::Info& info) {
++        for (u32 i = 0; i < std::size(info.constants); ++i)
++            if (short_window(visible[i], info.constants[i])) key.limit_constants = true;
+         if (!info.cube_slots.empty()) {
+             // Bind ordinary native cube views of the same image. Limit
+             // shader size and reserve a fair share for every other stage.
+@@ -1632,7 +1639,7 @@
+     };
+     if (!s.variants.empty()) {
+         only_read(*s.variants[0]);
+-        comparisons(s.variants[0]->info);
++        bound_resources(s.variants[0]->info);
+     }
+     for (auto& v : s.variants)
+         if (v->key == key) return v.get();
+@@ -1647,9 +1654,9 @@
+     };
+     bool translated = translate();
+     if (translated && s.variants.empty()) {
+-        // The first translation identifies the comparisons that need special handling.
+-        comparisons(v->info);
+-        if (!key.color_comparisons.empty() || !key.shadow_cubes.empty()) {
++        // The first translation identifies declarations that need special handling.
++        bound_resources(v->info);
++        if (key.limit_constants || !key.color_comparisons.empty() || !key.shadow_cubes.empty()) {
+             v->info = {};
+             spirv.clear();
+             translated = translate();
+@@ -2098,6 +2105,8 @@
+     u32 shader = 0;
+     u32 constants[16] = {}, textures[128] = {}, samplers[16] = {};
+     u32 constants_at[16] = {};         // where in its buffer each begins
++    u32 visible[16] = {};              // intersection of the binding and the resource
++    VkDescriptorBufferInfo constant_limits{};
+     bool dirty = true;                 // the set has to be written again
+     VkDescriptorSet set = {};          // the last one,
+     Variant* set_for = nullptr;        // for this,
+@@ -2605,6 +2614,25 @@
+         }
+     }
+     g_dirty = true;
++}
++
++std::pair<VkBuffer, void*> scratch(u64 size, VkBufferUsageFlags usage);
++
++// A bounded stage needs only one word per binding, never a copy of the
++// application's constants. Keep each table immutable until the fence.
++const VkDescriptorBufferInfo* constant_limits(Stage& s) {
++    if (s.constant_limits.buffer) return &s.constant_limits;
++    auto& page = g_now->constant_page;
++    const u64 stride = std::max<u64>(sizeof s.visible, g_props.limits.minUniformBufferOffsetAlignment);
++    if (page.available < stride) {
++        auto [buffer, data] = scratch(stride * 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
++        page = {buffer, static_cast<u8*>(data), 0, stride * 64};
++    }
++    s.constant_limits = {page.buffer, page.offset, sizeof s.visible};
++    memcpy(page.data + page.offset, s.visible, sizeof s.visible);
++    page.offset += stride;
++    page.available -= stride;
++    return &s.constant_limits;
+ }
+ 
+ // A material may recur after other draws in the same submission. Sets
+@@ -2764,6 +2792,9 @@
+                     d.pBufferInfo = &bi.back();
+                     break;
+                 }
++                case dxbc::Kind::ConstantLimits:
++                    d.pBufferInfo = constant_limits(s);
++                    break;
+                 case dxbc::Kind::Viewports:
+                     d.pBufferInfo = &g_now->view_table;
+                     break;
+@@ -2795,7 +2826,11 @@
+     g_rec.pipeline = {};
+     g_rec.layout = {};
+     if (g_ctx)
+-        for (auto& s : g_ctx->stage) s.dirty = true, s.bound = false;
++        for (auto& s : g_ctx->stage) {
++            s.dirty = true;
++            s.bound = false;
++            s.constant_limits = {};
++        }
+ }
+ 
+ // ---- drawing ----
+@@ -3111,7 +3146,7 @@
+         if (i == 0 && !g_can.shaderClipDistance) memcpy(key[0].clip, g_vs[sh[2] ? 2 : tess ? 4 : 1]->info.clip, sizeof key[0].clip);
+         key[i].texels = x.stage[i].texels;
+         key[i].borders = x.stage[i].borders;
+-        k.stage[i] = g_vs[i] = variant(*sh[i], key[i], x.stage[i].textures, x.stage[i].samplers);
++        k.stage[i] = g_vs[i] = variant(*sh[i], key[i], x.stage[i].textures, x.stage[i].samplers, x.stage[i].visible);
+         if (!k.stage[i]) return false;
+ #ifdef __OHOS__
+         if (i == 3 && g_vs[i]->info.unit_quad_possible && g_props.vendorID == 0x19E5 &&
+@@ -3128,8 +3163,6 @@
+     g_rec.pipeline_dirty = false;
+     return g_pipe->pipeline != VK_NULL_HANDLE;
+ }
+-
+-std::pair<VkBuffer, void*> scratch(u64 size, VkBufferUsageFlags usage);
+ 
+ // Allocate immutable tables in submission-sized batches. A range is never
+ // overwritten while a recorded draw may still reference it.
+@@ -3765,7 +3798,7 @@
+     dxbc::Key key;
+     key.texels = s.texels;
+     key.borders = s.borders;
+-    Variant* v = variant(*sh, key, s.textures, s.samplers);
++    Variant* v = variant(*sh, key, s.textures, s.samplers, s.visible);
+     if (!v) return false;
+     auto& p = compute_pipeline(v);
+     if (!p.pipeline) return false;
+@@ -5106,9 +5139,24 @@
+     case Op::Constants: {
+         auto& k = as<BindCmd>(c);
+         auto* ids = reinterpret_cast<const u32*>(&k + 1);
++        // D3D11.3 section 5.3.4.3.2 permits a window past either end
++        // of a buffer. Out-of-window constants must read as zero.
++        auto& s = x.stage[k.stage];
+         for (u32 i = 0; i < k.count && k.start + i < 16; ++i) {
+-            x.stage[k.stage].constants[k.start + i] = ids[i];
+-            x.stage[k.stage].constants_at[k.start + i] = k.parts ? ids[k.count + i] : 0;
++            const u32 slot = k.start + i;
++            const u32 first = k.parts ? ids[k.count + i] : 0;
++            const u32 count = k.parts >= 2 ? ids[2 * k.count + i] : 4096;
++            const auto* b = g_buffers.get(ids[i]);
++            const u32 length = b && first < b->size ? std::min(count, (b->size - first) / 16) : 0;
++            s.constants[slot] = length ? ids[i] : 0;
++            s.constants_at[slot] = length ? first : 0;
++            if (s.visible[slot] == length) continue;
++            const u32 declared = s.set_for ? s.set_for->info.constants[slot] : 0;
++            const bool was = short_window(s.visible[slot], declared), now = short_window(length, declared);
++            if (was != now && k.stage != 5) g_rec.pipeline_dirty = true;
++            if (was || now) s.dirty = true;
++            s.visible[slot] = length;
++            s.constant_limits = {};
+         }
+         break;
+     }
