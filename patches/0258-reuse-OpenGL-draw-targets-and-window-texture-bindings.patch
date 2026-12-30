@@ -1,0 +1,193 @@
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <bit>
++#include <string_view>
+ #include <utility>
+ 
+ namespace gl {
+@@ -109,8 +110,8 @@
+ 
+ // These bindings live on the one immediate context, under Device::lock.
+ // D3D holds the references while bound. Forget them on context switches,
+-// internal draws or ClearState. Keep rebinding shader resources and vertex
+-// buffers: target and stream output hazards can unbind them implicitly.
++// internal draws or ClearState. Vertex buffers can be unbound implicitly
++// by stream output, so keep rebinding them.
+ template <typename T>
+ struct Binding {
+     T value{};
+@@ -119,6 +120,21 @@
+         if (valid && value == next) return false;
+         value = next;
+         return valid = true;
++    }
++};
++// Sampler, texture and uniform-block runs need not start at slot zero.
++// The mask distinguishes a known null binding from a slot we never set.
++template <typename T>
++struct Slots {
++    T values[16]{};
++    UINT known = 0;
++    bool changed(UINT first, UINT count, T* next) {
++        const UINT run = ((1u << count) - 1) << first;
++        const size_t bytes = count * sizeof(T);
++        if ((known & run) == run && !memcmp(values + first, next, bytes)) return false;
++        memcpy(values + first, next, bytes);
++        known |= run;
++        return true;
+     }
+ };
+ struct Bindings {
+@@ -133,6 +149,13 @@
+     Binding<ID3D11BlendState*> blend;
+     UINT mask = 0, reference = 0;
+     float color[4]{};
++    Targets targets{};
++    D3D11_VIEWPORT viewport{};
++    D3D11_RECT scissor{};
++    bool valid = false;
++    Slots<ID3D11SamplerState*> samplers[3];
++    Slots<ID3D11ShaderResourceView*> textures[3];
++    Slots<ID3D11Buffer*> blocks;
+ } bound_draw;
+ 
+ void state(Context& c, Device& d, const Targets& s, bool widened) {
+@@ -141,7 +164,13 @@
+         d.last = &c;
+     }
+     ID3D11DeviceContext& x = *d.context.get();
+-    x.OMSetRenderTargets(s.count, s.color, s.depth);
++    auto& previous = bound_draw.targets;
++    if (!bound_draw.valid || previous.depth != s.depth || previous.count != s.count ||
++        memcmp(previous.color, s.color, sizeof(*s.color) * s.count)) {
++        x.OMSetRenderTargets(s.count, s.color, s.depth);
++        previous = s;
++        for (auto& stage : bound_draw.textures) stage.known = 0;
++    }
+ 
+     D3D11_BLEND_DESC b;
+     memset(&b, 0, sizeof b);
+@@ -196,12 +225,19 @@
+ 
+     const D3D11_VIEWPORT v{float(c.viewport[0]), float(c.viewport[1]), float(c.viewport[2]), float(c.viewport[3]), float(std::min(c.depth_range[0], c.depth_range[1])),
+                            float(std::max(c.depth_range[0], c.depth_range[1]))};
+-    x.RSSetViewports(1, &v);
++    if (!bound_draw.valid || memcmp(&bound_draw.viewport, &v, sizeof v)) {
++        x.RSSetViewports(1, &v);
++        bound_draw.viewport = v;
++    }
+     D3D11_RECT cut{0, 0, s.w, s.h};
+     if (c.enabled(GL_SCISSOR_TEST))
+         cut = {std::max(c.scissor[0], 0), std::max(c.scissor[1], 0), std::max(c.scissor[0] + c.scissor[2], 0), std::max(c.scissor[1] + c.scissor[3], 0)};
+     if (c.enabled(GL_RASTERIZER_DISCARD)) cut = {};
+-    x.RSSetScissorRects(1, &cut);
++    if (!bound_draw.valid || memcmp(&bound_draw.scissor, &cut, sizeof cut)) {
++        x.RSSetScissorRects(1, &cut);
++        bound_draw.scissor = cut;
++    }
++    bound_draw.valid = true;
+ }
+ 
+ int bytes_of(GLenum type) {
+@@ -393,8 +429,8 @@
+     ID3D11Buffer* buffers[16] = {};
+     UINT strides[16] = {}, offsets[16] = {};
+     UINT n = 0;
+-    std::string key;
+-    key.reserve(p.l.attributes.size() * 3 * sizeof(int));
++    // The common case is a hit. Only allocate a string on a new layout.
++    UINT format_key[16][3];
+     VertexUploads uploads;
+     const UINT shared = rebase && !low ? client_stride(c, high) : 0;
+     UINT at_byte = 0;
+@@ -461,12 +497,16 @@
+                 }
+             }
+             e[n] = {"ATTR", UINT(at), f, n, 0, divisor ? D3D11_INPUT_PER_INSTANCE_DATA : D3D11_INPUT_PER_VERTEX_DATA, divisor};
+-            const int say[] = {at, int(f), int(divisor)};
+-            key.append(reinterpret_cast<const char*>(say), sizeof say);
++            format_key[n][0] = UINT(at);
++            format_key[n][1] = UINT(f);
++            format_key[n][2] = divisor;
+         }
+     }
+     if (!uploads.submit(d, buffers, offsets)) return c.fail(GL_OUT_OF_MEMORY), false;
+-    auto [i, fresh] = p.layouts.try_emplace(key);
++    const std::string_view key(reinterpret_cast<const char*>(format_key), n * sizeof(format_key[0]));
++    auto i = p.layouts.lower_bound(key);
++    const bool fresh = i == p.layouts.end() || i->first != key;
++    if (fresh) i = p.layouts.emplace_hint(i, std::string(key), Com<ID3D11InputLayout>{});
+     const auto& code = packed ? packed->code : p.code;
+     if (fresh && n && FAILED(d.device->CreateInputLayout(e, n, code->GetBufferPointer(), code->GetBufferSize(), i->second.put()))) say("[pntgl] no input layout for the program");
+     if (bound_draw.layout.changed(i->second.get())) x.IASetInputLayout(i->second.get());
+@@ -519,7 +559,8 @@
+         const auto n = UINT(p.l.blocks.size());
+         for (UINT i = 0; i < n; ++i)
+             buffers[i] = uniform_block(c, d, i, p.l.blocks[i].size, c.uniform_ranges[p.block_binding[i]]);
+-        x.VSSetConstantBuffers(1, n, buffers), x.GSSetConstantBuffers(1, n, buffers), x.PSSetConstantBuffers(1, n, buffers);
++        if (bound_draw.blocks.changed(1, n, buffers))
++            x.VSSetConstantBuffers(1, n, buffers), x.GSSetConstantBuffers(1, n, buffers), x.PSSetConstantBuffers(1, n, buffers);
+     }
+     if (!driver_constants) {
+         const D3D11_BUFFER_DESC b{sizeof(Values), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+@@ -563,15 +604,18 @@
+         }
+     }
+     // Linkage assigns common registers across stages. Set only the runs
+-    // declared by this stage, including null views. Submit them on every
+-    // draw, since changing the render targets may have unbound an SRV.
++    // declared by this stage, including null views. A window cannot alias
++    // a GL texture. With an FBO the runtime can reject a conflicting SRV
++    // without retaining the view, so always bind those runs again.
+     auto bind = [&](glsl::Stage stage, auto resources, auto sampling) {
+         unsigned slots = p.l.sampler_slots[int(stage)];
+         while (slots) {
+             const UINT first = std::countr_zero(slots);
+             const UINT count = std::countr_one(slots >> first);
+-            (x.*resources)(first, count, views + first);
+-            (x.*sampling)(first, count, samplers + first);
++            if (c.draw_to || bound_draw.textures[int(stage)].changed(first, count, views + first))
++                (x.*resources)(first, count, views + first);
++            if (bound_draw.samplers[int(stage)].changed(first, count, samplers + first))
++                (x.*sampling)(first, count, samplers + first);
+             slots &= ~(((1u << count) - 1) << first);
+         }
+     };
+diff --git a/driver/glicd/framebuffer.cpp b/driver/glicd/framebuffer.cpp
+--- a/driver/glicd/framebuffer.cpp
++++ b/driver/glicd/framebuffer.cpp
+@@ -144,6 +144,7 @@
+     if (kept && same_size && inside && uncut && (whole || (!from.f->depth() && from.samples == 1)) && !(from.resource == to.resource && from.sub() == to.sub)) {
+         ID3D11RenderTargetView* none = nullptr;
+         d.context->OMSetRenderTargets(1, &none, nullptr);
++        forget(d);
+         const D3D11_BOX part{UINT(a[0]), UINT(a[1]), UINT(from.depth_at()), UINT(a[2]), UINT(a[3]), UINT(from.depth_at()) + 1};
+         d.context->CopySubresourceRegion(to.resource, to.sub, UINT(b[0]), UINT(b[1]), UINT(to.depth_at), from.resource, from.sub(), whole && !from.depth_at() ? nullptr : &part);
+         return true;
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -134,7 +134,7 @@
+     bool no_gradients = false;
+     Com<ID3D11Buffer> constants;
+     Com<ID3DBlob> code;                   // of the vertex shader, for the layouts
+-    std::map<std::string, Com<ID3D11InputLayout>> layouts;
++    std::map<std::string, Com<ID3D11InputLayout>, std::less<>> layouts;
+     struct PackedInput {
+         UINT mask = 0;
+         Com<ID3D11VertexShader> shader;
+diff --git a/driver/glicd/texture.cpp b/driver/glicd/texture.cpp
+--- a/driver/glicd/texture.cpp
++++ b/driver/glicd/texture.cpp
+@@ -448,6 +448,7 @@
+     for (int i = t->base; i <= last; ++i) t->present |= 1u << i;
+     ID3D11RenderTargetView* none = nullptr;
+     dev.context->OMSetRenderTargets(1, &none, nullptr);
++    forget(dev);
+     if (ID3D11ShaderResourceView* v = t->view(dev)) dev.context->GenerateMips(v);
+ }
+ 

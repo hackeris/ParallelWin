@@ -132,6 +132,8 @@ static bool exercise() {
     const auto remove = entry<PFNGLDELETEPROGRAMPROC>("glDeleteProgram");
     const auto location = entry<PFNGLGETUNIFORMLOCATIONPROC>("glGetUniformLocation");
     const auto assign = entry<PFNGLUNIFORM1IPROC>("glUniform1i");
+    const auto mipmap = entry<PFNGLGENERATEMIPMAPPROC>("glGenerateMipmap");
+    const auto blit = entry<PFNGLBLITFRAMEBUFFERPROC>("glBlitFramebuffer");
     const auto gen = entry<PFNGLGENFRAMEBUFFERSPROC>("glGenFramebuffers");
     const auto bind = entry<PFNGLBINDFRAMEBUFFERPROC>("glBindFramebuffer");
     const auto attach = entry<PFNGLFRAMEBUFFERTEXTURE2DPROC>("glFramebufferTexture2D");
@@ -194,6 +196,14 @@ static bool exercise() {
     for (int row = 0; row < 32; ++row) {
         int next = 1 + (row % 3);
         draw(0, colors[0]);
+        // The ICD may temporarily unbind the draw target for either operation.
+        // The next draw still targets the window with the same GL bindings.
+        if (row % 4 == 1) mipmap(GL_TEXTURE_2D);
+        if (row % 4 == 2) {
+            bind(GL_READ_FRAMEBUFFER, fbo);
+            blit(0, 0, 1, 1, n - 1, 0, n, 1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            bind(GL_READ_FRAMEBUFFER, 0);
+        }
         draw(1, colors[0]);
         draw(2, colors[0]);
         // Force the old SRV out of all three stages by using it as the output.
