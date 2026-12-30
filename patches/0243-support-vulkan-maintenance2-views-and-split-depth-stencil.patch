@@ -1,0 +1,534 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 25;
++constexpr u32 kProtocolVersion = 26;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -530,11 +530,14 @@
+ constexpr u32 kMemoryRequirements2 = 1u << 4;
+ constexpr u32 kDedicatedAllocation = 1u << 5;
+ constexpr u32 kBindMemory2 = 1u << 6;
++constexpr u32 kMaintenance2 = 1u << 7;
++constexpr u32 kImageCreateBlockTexelViewCompatible = 0x80;
++constexpr u32 kImageCreateExtendedUsage = 0x100;
+ constexpr u32 kImageCreateAlias = 0x400;
+ constexpr u32 kImageCreate2DArrayCompatible = 0x20;
+ struct PhysicalDeviceInfo {
+     u64 handle;
+-    u32 extensions, reserved;
++    u32 extensions, point_clipping;
+     PresentSupport present;
+ };
+ static_assert(sizeof(PhysicalDeviceInfo) == 32);
+@@ -786,7 +789,7 @@
+     u32 level_count;
+     u32 base_array_layer;
+     u32 layer_count;
+-    u32 reserved;
++    u32 usage;  // zero inherits the original image's usage
+     u32 components[4];
+ };
+ static_assert(sizeof(CreateImageViewReq) == 64);
+@@ -886,10 +889,12 @@
+ static_assert(sizeof(GraphicsState) == 172);
+ 
+ // VkAttachmentDescription[], then each subpass and its arrays, followed
+-// by VkSubpassDependency[]. All references are indices, never pointers.
++// by VkSubpassDependency[] and VkInputAttachmentAspectReference[].
++// All references are indices, never pointers.
++constexpr u32 kInputAspectBytes = 12;
+ struct CreateRenderPassReq {
+     u64 device;
+-    u32 attachment_count, dependency_count, subpass_count, reserved;
++    u32 attachment_count, dependency_count, subpass_count, aspect_count;
+ };
+ struct AttachmentWire {
+     u32 flags, format, samples, load, store, stencil_load, stencil_store, initial, final;
+diff --git a/driver/vulkan/attachments.hpp b/driver/vulkan/attachments.hpp
+--- a/driver/vulkan/attachments.hpp
++++ b/driver/vulkan/attachments.hpp
+@@ -16,7 +16,16 @@
+     std::vector<SubpassState> states;
+     std::vector<VkSubpassDependency> dependencies;
+ 
+-    // The wire uses integers even for enums. Validate the Vulkan 1.0 ranges
++    bool maintenance2 = false;
++    VkRenderPassInputAttachmentAspectCreateInfo input_aspects{};
++    std::vector<VkInputAttachmentAspectReference> aspects;
++
++    bool split_layout(u32 layout) const {
++        return maintenance2 && (layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL ||
++                                layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
++    }
++
++    // The wire uses integers even for enums. Validate supported ranges
+     // before constructing native enums, also for truncated or corrupt packets.
+     bool description(RecordReader& arrays, VkAttachmentDescription& out) {
+         AttachmentWire a{};
+@@ -24,8 +33,10 @@
+             !sample_bit(a.samples) || (a.flags & ~VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT) ||
+             a.load > VK_ATTACHMENT_LOAD_OP_DONT_CARE || a.store > VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+             a.stencil_load > VK_ATTACHMENT_LOAD_OP_DONT_CARE || a.stencil_store > VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+-            (a.initial > VK_IMAGE_LAYOUT_PREINITIALIZED && a.initial != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) ||
+-            !a.final || (a.final >= VK_IMAGE_LAYOUT_PREINITIALIZED && a.final != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR))
++            (a.initial > VK_IMAGE_LAYOUT_PREINITIALIZED && a.initial != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR &&
++             !split_layout(a.initial)) ||
++            !a.final || (a.final >= VK_IMAGE_LAYOUT_PREINITIALIZED && a.final != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR &&
++                         !split_layout(a.final)))
+             return false;
+         out = {a.flags, VkFormat(a.format), VkSampleCountFlagBits(a.samples),
+                VkAttachmentLoadOp(a.load), VkAttachmentStoreOp(a.store),
+@@ -38,7 +49,8 @@
+         u32 index, layout;
+         if (!arrays.take(index) || !arrays.take(layout)) return false;
+         if (index == VK_ATTACHMENT_UNUSED) layout = VK_IMAGE_LAYOUT_UNDEFINED;
+-        else if (index >= attachments.size() || !layout || layout > VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
++        else if (index >= attachments.size() || !layout ||
++                 (layout > VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && !split_layout(layout))) return false;
+         out = {index, VkImageLayout(layout)};
+         return true;
+     }
+@@ -96,7 +108,9 @@
+         return true;
+     }
+ 
+-    bool decode(RecordReader arrays, const CreateRenderPassReq& req) {
++    bool decode(RecordReader arrays, const CreateRenderPassReq& req, bool allow_split = false) {
++        maintenance2 = allow_split;
++        if (req.aspect_count && !maintenance2) return false;
+         if (req.attachment_count > kMaxPassAttachments || req.attachment_count > arrays.left / kAttachmentBytes) return false;
+         attachments.resize(req.attachment_count);
+         for (auto& a : attachments)
+@@ -107,7 +121,19 @@
+         states.resize(req.subpass_count);
+         for (u32 i = 0; i < req.subpass_count; ++i)
+             if (!decode_subpass(arrays, i)) return false;
+-        if (!arrays.array(req.dependency_count, dependencies) || arrays.left) return false;
++        static_assert(sizeof(VkInputAttachmentAspectReference) == kInputAspectBytes);
++        if (!arrays.array(req.dependency_count, dependencies) || !arrays.array(req.aspect_count, aspects) || arrays.left)
++            return false;
++        if (!aspects.empty()) {
++            constexpr u32 allowed = VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
++            for (const auto& a : aspects)
++                if (a.subpass >= refs.size() || a.inputAttachmentIndex >= refs[a.subpass].inputs.size() ||
++                    (a.aspectMask & ~allowed)) return false;
++            input_aspects.sType = VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO;
++            input_aspects.aspectReferenceCount = req.aspect_count;
++            input_aspects.pAspectReferences = aspects.data();
++            info.pNext = &input_aspects;
++        }
+         for (const auto& d : dependencies)
+             if ((d.srcSubpass != VK_SUBPASS_EXTERNAL && d.srcSubpass >= req.subpass_count) ||
+                 (d.dstSubpass != VK_SUBPASS_EXTERNAL && d.dstSubpass >= req.subpass_count)) return false;
+diff --git a/driver/vulkan/cube_array.hpp b/driver/vulkan/cube_array.hpp
+--- a/driver/vulkan/cube_array.hpp
++++ b/driver/vulkan/cube_array.hpp
+@@ -70,9 +70,14 @@
+ struct View {
+     VkDevice device;
+     VkImageViewCreateInfo info;
++    VkImageUsageFlags usage;
+     std::vector<VkImageView> aliases;
+ 
+-    View(VkDevice device, VkImageViewCreateInfo info, u32 layers) : device(device), info(info) {
++    View(VkDevice device, VkImageViewCreateInfo info, u32 layers, VkImageUsageFlags usage)
++        : device(device), info(info), usage(usage) {
++        // The original pNext belongs to CreateImageView's stack. Keep the
++        // effective restriction by value until the first lazy alias is used.
++        this->info.pNext = nullptr;
+         this->info.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+         this->info.subresourceRange.layerCount = 6;
+         aliases.resize(layers / 6);
+@@ -82,9 +87,13 @@
+     }
+ 
+     bool create() {
++        VkImageViewUsageCreateInfo restriction{};
++        restriction.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
++        restriction.usage = usage;
+         for (u32 i = 0; i < aliases.size(); ++i) {
+             if (aliases[i]) continue;
+             auto face = info;
++            if (usage) face.pNext = &restriction;
+             face.subresourceRange.baseArrayLayer += 6 * i;
+             VkImageView view{};
+             if (vkCreateImageView(device, &face, nullptr, &view) != VK_SUCCESS) return false;
+diff --git a/driver/vulkan/icd_attachments.hpp b/driver/vulkan/icd_attachments.hpp
+--- a/driver/vulkan/icd_attachments.hpp
++++ b/driver/vulkan/icd_attachments.hpp
+@@ -3,6 +3,17 @@
+ static_assert(sizeof(VkAttachmentDescriptionAbi) == pntvk::kAttachmentBytes);
+ static_assert(sizeof(VkAttachmentReferenceAbi) == pntvk::kAttachmentRefBytes);
+ static_assert(sizeof(VkClearValueAbi) == pntvk::kClearValueBytes);
++
++struct VkInputAttachmentAspectReferenceAbi {
++    uint32_t subpass, inputAttachmentIndex, aspectMask;
++};
++struct VkRenderPassInputAttachmentAspectCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint32_t aspectReferenceCount;
++    const VkInputAttachmentAspectReferenceAbi* pAspectReferences;
++};
++static_assert(sizeof(VkInputAttachmentAspectReferenceAbi) == pntvk::kInputAspectBytes);
+ 
+ VkResult VKAPI_CALL pnt_vkCreateRenderPass(VkInstance device, const VkRenderPassCreateInfoAbi* ci, const void*, uint64_t* out) {
+     if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -19,9 +30,12 @@
+         // D16_UNORM through D32_SFLOAT_S8_UINT, following the color formats.
+         return depth ? format >= 124 && format <= 130 : format && format < 124;
+     };
++    auto* dev = static_cast<DeviceObject*>(device);
++    const auto* aspects = (dev->extensions & pntvk::kMaintenance2) ?
++        find_input<VkRenderPassInputAttachmentAspectCreateInfoAbi>(ci->pNext, kInputAspects) : nullptr;
+     ObjectQuery query;
+     query.append(pntvk::CreateRenderPassReq{handle_of(device), ci->attachmentCount, ci->dependencyCount,
+-                                             ci->subpassCount, 0});
++                                             ci->subpassCount, aspects ? aspects->aspectReferenceCount : 0});
+     query.append_bytes(ci->pAttachments, uint64_t(ci->attachmentCount) * pntvk::kAttachmentBytes);
+     std::vector<DeviceObject::PassUse> uses(ci->subpassCount);
+     for (uint32_t i = 0; i < ci->subpassCount; ++i) {
+@@ -55,9 +69,10 @@
+         if (query.status != VK_SUCCESS) return query.status;
+     }
+     query.append_bytes(ci->pDependencies, uint64_t(ci->dependencyCount) * pntvk::kDependencyBytes);
++    if (aspects)
++        query.append_bytes(aspects->pAspectReferences, uint64_t(aspects->aspectReferenceCount) * pntvk::kInputAspectBytes);
+     auto result = query.create(pntvk::Op::CreateRenderPass, out);
+     if (result == VK_SUCCESS) {
+-        auto* dev = static_cast<DeviceObject*>(device);
+         std::lock_guard lk(dev->passes_mu);
+         dev->passes.emplace(*out, std::move(uses));
+     }
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -163,6 +163,7 @@
+ };
+ 
+ struct PhysicalObject : DispatchableObject {
++    uint32_t point_clipping = 0;
+     uint32_t extensions = 0;
+     pntvk::PresentSupport support{};
+ };
+@@ -477,6 +478,7 @@
+     {pntvk::kMemoryRequirements2, {"VK_KHR_get_memory_requirements2", 1}},
+     {pntvk::kDedicatedAllocation, {"VK_KHR_dedicated_allocation", 3}},
+     {pntvk::kBindMemory2, {"VK_KHR_bind_memory2", 1}},
++    {pntvk::kMaintenance2, {"VK_KHR_maintenance2", 1}},
+ };
+ 
+ uint32_t supported_device_extensions(const PhysicalObject& gpu) {
+@@ -540,6 +542,7 @@
+             physicals[i]->instance = instance;
+             physicals[i]->remote_handle = devices[i].handle;
+             physicals[i]->extensions = devices[i].extensions;
++            physicals[i]->point_clipping = devices[i].point_clipping;
+             physicals[i]->support = devices[i].present;
+         }
+     }
+@@ -930,6 +933,11 @@
+     uint32_t baseArrayLayer;
+     uint32_t layerCount;
+ };
++struct VkImageViewUsageCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags usage;
++};
+ struct VkImageViewCreateInfoAbi {
+     uint32_t sType;
+     const void* pNext;
+@@ -951,7 +959,9 @@
+     // images are 2D, optimal tiled, non-cube, with one mip level.
+     auto* dev = static_cast<DeviceObject*>(device);
+     const bool slices = (dev->extensions & pntvk::kMaintenance1) && ci->imageType == 2 && ci->arrayLayers == 1;
+-    const uint32_t flags = 0x08u | (ci->imageType == 1 ? 0x10u : 0u) |
++    const uint32_t extended = (dev->extensions & pntvk::kMaintenance2) ?
++        pntvk::kImageCreateBlockTexelViewCompatible | pntvk::kImageCreateExtendedUsage : 0u;
++    const uint32_t flags = extended | 0x08u | (ci->imageType == 1 ? 0x10u : 0u) |
+                            (slices ? pntvk::kImageCreate2DArrayCompatible : 0u) |
+                            ((dev->extensions & pntvk::kBindMemory2) ? pntvk::kImageCreateAlias : 0u);
+     if ((ci->flags & ~flags) || !pntvk::sample_bit(ci->samples) || ci->sharingMode || (ci->usage & ~0xffu))
+@@ -1008,6 +1018,13 @@
+                                  ci->subresourceRange.layerCount, 0,
+                                  {ci->components.r, ci->components.g, ci->components.b, ci->components.a}};
+     pntvk::u64 handle = 0;
++    if (dev->extensions & pntvk::kMaintenance2) {
++        const auto* usage = find_input<VkImageViewUsageCreateInfoAbi>(ci->pNext, kViewUsage);
++        if (usage) {
++            if (!usage->usage) return VK_ERROR_INITIALIZATION_FAILED;
++            req.usage = usage->usage;
++        }
++    }
+     if (!c->create_image_view(req, handle)) return VK_ERROR_INITIALIZATION_FAILED;
+     *pView = handle;
+     return VK_SUCCESS;
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -36,6 +36,13 @@
+     void* pNext;
+     VkPhysicalDeviceMemoryProperties memoryProperties;
+ };
++
++struct VkPhysicalDevicePointClippingPropertiesAbi {
++    uint32_t sType;
++    void* pNext;
++    uint32_t pointClippingBehavior;
++};
++constexpr uint32_t kPointClipping = 1000117000, kInputAspects = 1000117001, kViewUsage = 1000117002;
+ 
+ namespace feature_chain {
+ constexpr uint32_t loader_device = 48, features2 = 1000059000;
+@@ -82,6 +89,14 @@
+ }
+ }  // namespace feature_chain
+ 
++template<class T>
++const T* find_input(const void* chain, uint32_t type) {
++    using feature_chain::Header;
++    for (auto* node = static_cast<const Header*>(chain); node; node = static_cast<const Header*>(node->pNext))
++        if (node->sType == type) return reinterpret_cast<const T*>(node);
++    return nullptr;
++}
++
+ void VKAPI_CALL pnt_vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2Abi* out) {
+     if (!out) return;
+     pnt_vkGetPhysicalDeviceFeatures(pd, &out->features);
+@@ -98,7 +113,16 @@
+ }
+ 
+ void VKAPI_CALL pnt_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceProperties2Abi* out) {
+-    if (out) pnt_vkGetPhysicalDeviceProperties(pd, &out->properties);
++    if (!out) return;
++    pnt_vkGetPhysicalDeviceProperties(pd, &out->properties);
++    auto* physical = static_cast<const PhysicalObject*>(pd);
++    if (!physical || !(physical->extensions & pntvk::kMaintenance2)) return;
++    using feature_chain::Header;
++    for (auto* node = static_cast<Header*>(out->pNext); node; node = static_cast<Header*>(node->pNext)) {
++        if (node->sType == kPointClipping)
++            reinterpret_cast<VkPhysicalDevicePointClippingPropertiesAbi*>(node)->pointClippingBehavior =
++                physical->point_clipping;
++    }
+ }
+ 
+ void VKAPI_CALL pnt_vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice pd, uint32_t format,
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -111,6 +111,7 @@
+     VkPhysicalDeviceProperties props{};
+     VkPhysicalDeviceFeatures features{};
+     u32 extensions = 0;
++    u32 point_clipping = 0;
+     draw_parameters::Support draw_parameters;
+     VkPhysicalDeviceMemoryProperties memory{};
+     u32 graphics_family = 0;
+@@ -125,6 +126,7 @@
+ #include "native_present.hpp"
+ 
+ struct LogicalDeviceState {
++    u32 extensions = 0;
+     MemoryApi memory_api;
+     PFN_vkTrimCommandPool trim_pool = nullptr;  // set only for guest VK_KHR_maintenance1
+     NativePresentSupport present_support;
+@@ -174,6 +176,7 @@
+     VkExtent3D extent{};
+     VkImageType type = VK_IMAGE_TYPE_2D;
+     VkImageCreateFlags flags = 0;
++    VkImageUsageFlags usage = 0;
+     u32 mips = 1, layers = 1;
+ 
+     u32 mip_depth(u32 level) const {
+@@ -428,6 +431,22 @@
+                     vkGetInstanceProcAddr(instance, "vkBindImageMemory2"))
+                     st->extensions |= kBindMemory2;
+                 if (vkGetInstanceProcAddr(instance, "vkTrimCommandPool")) st->extensions |= kMaintenance1;
++                auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
++                    vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
++                if (properties) {
++                    VkPhysicalDevicePointClippingProperties clipping{};
++                    clipping.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES;
++                    clipping.pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_MAX_ENUM;
++                    VkPhysicalDeviceProperties2 details{};
++                    details.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
++                    details.pNext = &clipping;
++                    properties(pd, &details);
++                    if (clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES ||
++                        clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY) {
++                        st->extensions |= kMaintenance2;
++                        st->point_clipping = clipping.pointClippingBehavior;
++                    }
++                }
+             }
+             if (features2 && maleoon_916(st->props) && std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_2) {
+                 st->shadow.probe(instance, pd, st->props.limits, features2);
+@@ -643,13 +662,63 @@
+         return counts & (limits.maxSampleMaskWords >= 2 ? 0x7fu : 0x3fu);
+     }
+ 
+-    static VkImageCreateFlags image_flags(u32 type, bool maintenance1, bool alias) {
++    static VkImageCreateFlags image_flags(u32 type, u32 extensions) {
+         static_assert(kImageCreateAlias == VK_IMAGE_CREATE_ALIAS_BIT);
++        static_assert(kImageCreateBlockTexelViewCompatible == VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT);
++        static_assert(kImageCreateExtendedUsage == VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+         VkImageCreateFlags flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+-        if (alias) flags |= VK_IMAGE_CREATE_ALIAS_BIT;
++        if (extensions & kBindMemory2) flags |= VK_IMAGE_CREATE_ALIAS_BIT;
++        if (extensions & kMaintenance2)
++            flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+         if (type == VK_IMAGE_TYPE_2D) flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+-        if (type == VK_IMAGE_TYPE_3D && maintenance1) flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
++        if (type == VK_IMAGE_TYPE_3D && (extensions & kMaintenance1)) flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+         return flags;
++    }
++
++    static bool supports_image_usage(const PhysicalDeviceState& pd, const FormatQuery& req) {
++        if (!req.format || req.format > VK_FORMAT_ASTC_12x12_SRGB_BLOCK) return false;
++        auto features = [&](u32 format) {
++            const auto props = format_properties(pd, format);
++            return req.tiling == VK_IMAGE_TILING_LINEAR ? props.linear_features : props.optimal_features;
++        };
++        VkFormatFeatureFlags needed = 0;
++        if (pd.extensions & kMaintenance1) {
++            if (req.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) needed |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
++            if (req.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) needed |= VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
++        }
++        if (req.usage & VK_IMAGE_USAGE_SAMPLED_BIT) needed |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++        if (req.usage & VK_IMAGE_USAGE_STORAGE_BIT) needed |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
++        if (req.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) needed |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
++        if (req.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) needed |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
++        constexpr auto input = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
++        u32 have = features(req.format);
++        auto supported = [&] {
++            return have && (have & needed) == needed && (!(req.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) || (have & input));
++        };
++        if (supported()) return true;
++        if (!(req.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) || !(req.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
++            return false;
++
++        // Extended usage combines capabilities across compatible views. The
++        // bridge filters some native storage formats, so check the same
++        // filtered properties here before the final native image query.
++        auto bytes = texel_bytes(VkFormat(req.format));
++        const auto block = compressed_block(VkFormat(req.format));
++        if (block.bytes) {
++            constexpr u32 first = VK_FORMAT_BC1_RGB_UNORM_BLOCK;
++            have |= features(first + ((req.format - first) ^ 1u));
++            if (supported()) return true;
++            if (req.flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) bytes = block.bytes;
++        }
++        // Within the 1.0 color formats, uncompressed compatibility classes
++        // are determined by the texel size. Depth/stencil has no alternatives.
++        if (!bytes) return false;
++        for (u32 f = 1; f < VK_FORMAT_D16_UNORM; ++f) {
++            if (f == req.format || texel_bytes(VkFormat(f)) != bytes) continue;
++            have |= features(f);
++            if (supported()) return true;
++        }
++        return false;
+     }
+ 
+     static ImageFormatReply image_format_properties(const PhysicalDeviceState& pd, const FormatQuery& req) {
+@@ -658,23 +727,10 @@
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+                               VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+-        const auto flags = image_flags(req.type, pd.extensions & kMaintenance1, pd.extensions & kBindMemory2);
++        const auto flags = image_flags(req.type, pd.extensions);
+         if (!req.usage || (req.usage & ~usage) || (req.flags & ~flags) || req.type > VK_IMAGE_TYPE_3D ||
+             req.tiling > VK_IMAGE_TILING_LINEAR) return unsupported;
+-        const auto props = format_properties(pd, req.format);
+-        const auto features = req.tiling == VK_IMAGE_TILING_LINEAR ? props.linear_features : props.optimal_features;
+-        if ((pd.extensions & kMaintenance1) &&
+-            (((req.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && !(features & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) ||
+-             ((req.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && !(features & VK_FORMAT_FEATURE_TRANSFER_DST_BIT))))
+-            return unsupported;
+-        if (!features || ((req.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) ||
+-            ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) ||
+-            ((req.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+-             !(features & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))) ||
+-            ((req.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+-             !(features & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) ||
+-            ((req.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))
+-            return unsupported;
++        if (!supports_image_usage(pd, req)) return unsupported;
+         VkImageFormatProperties p{};
+         const auto rc = vkGetPhysicalDeviceImageFormatProperties(pd.device, VkFormat(req.format), VkImageType(req.type),
+                                                                  VkImageTiling(req.tiling), req.usage, req.flags, &p);
+@@ -811,7 +867,7 @@
+             if (device_info.empty()) {
+                 for (auto h : physical_handles) {
+                     auto pd = physicals.get(h);
+-                    device_info.push_back({h, pd->extensions, 0, present_support(*pd)});
++                    device_info.push_back({h, pd->extensions, pd->point_clipping, present_support(*pd)});
+                 }
+             }
+             out.resize(device_info.size() * sizeof(PhysicalDeviceInfo));
+@@ -1063,6 +1119,7 @@
+             }
+             if (rc != VK_SUCCESS) return reply(rc);
+             auto st = std::make_shared<LogicalDeviceState>();
++            st->extensions = req.extensions;
+             if (!st->memory_api.load(dev, req.extensions)) {
+                 vkDestroyDevice(dev, nullptr);
+                 return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+@@ -1442,7 +1499,7 @@
+             auto dev = devices.get(req.device);
+             if (!dev || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers ||
+                 req.image_type > VK_IMAGE_TYPE_3D || (req.image_type == VK_IMAGE_TYPE_3D && req.array_layers != 1) ||
+-                (req.flags & ~image_flags(req.image_type, dev->trim_pool != nullptr, dev->memory_api.bind_image != nullptr))) return -1;
++                (req.flags & ~image_flags(req.image_type, dev->extensions))) return -1;
+             if ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !dev->physical->compute()) return -1;
+             if (!sample_bit(req.samples)) return -1;
+             if (req.samples != VK_SAMPLE_COUNT_1_BIT &&
+@@ -1470,6 +1527,7 @@
+             st->extent = ici.extent;
+             st->type = ici.imageType;
+             st->flags = ici.flags;
++            st->usage = ici.usage;
+             st->mips = ici.mipLevels;
+             st->layers = ici.arrayLayers;
+             st->linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
+@@ -1536,6 +1594,14 @@
+             }
+             VkImageViewCreateInfo ivci{};
+             ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
++            VkImageViewUsageCreateInfo restriction{};
++            if (req.usage) {
++                auto dev = devices.get(req.device);
++                if (!dev || !(dev->extensions & kMaintenance2) || (req.usage & ~ist->usage)) return -1;
++                restriction.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
++                restriction.usage = req.usage;
++                ivci.pNext = &restriction;
++            }
+             ivci.image = ist->image;
+             ivci.viewType = static_cast<VkImageViewType>(req.view_type);
+             ivci.format = static_cast<VkFormat>(req.format);
+@@ -1549,7 +1615,8 @@
+             st->owner_device = req.device;
+             st->device = ist->device;
+             st->view = view;
+-            if (shadow_layers) st->shadow = std::make_shared<cube_array::View>(ist->device, ivci, shadow_layers);
++            if (shadow_layers && (!req.usage || (req.usage & VK_IMAGE_USAGE_SAMPLED_BIT)))
++                st->shadow = std::make_shared<cube_array::View>(ist->device, ivci, shadow_layers, req.usage);
+             st->range = ist->range;
+             const u64 h = image_views.insert(std::move(st));
+             if (!h) {
+@@ -1753,7 +1820,8 @@
+             auto dev = devices.get(req.device);
+             if (!dev) return -1;
+             PassPacket packet;
+-            if (!packet.decode({in + sizeof(req), u32(in_size - sizeof(req))}, req)) return -1;
++            if (!packet.decode({in + sizeof(req), u32(in_size - sizeof(req))}, req, dev->extensions & kMaintenance2))
++                return -1;
+             if (dev->draw_offset) {
+                 for (auto& dep : packet.dependencies) {
+                     dep.srcStageMask = draw_parameters::stages(dep.srcStageMask);

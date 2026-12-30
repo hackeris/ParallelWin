@@ -140,10 +140,11 @@ int main() {
         EXPECT(!props.limits.timestampComputeAndGraphics);
     }
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, "not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
-    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 7);
-    bool maintenance1 = false, storageClass = false, requirements = false, dedicated = false, bind2 = false;
+    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 8);
+    bool maintenance1 = false, maintenance2 = false, storageClass = false;
+    bool requirements = false, dedicated = false, bind2 = false;
     if (count) {
-        VkExtensionProperties extensions[7]{};
+        VkExtensionProperties extensions[8]{};
         uint32_t partial = count - 1;
         EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &partial, extensions) == VK_INCOMPLETE);
         EXPECT(partial + 1 == count);
@@ -172,6 +173,9 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME)) {
                 EXPECT(!bind2 && e.specVersion == VK_KHR_BIND_MEMORY_2_SPEC_VERSION);
                 bind2 = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_2_EXTENSION_NAME)) {
+                EXPECT(!maintenance2 && e.specVersion == VK_KHR_MAINTENANCE_2_SPEC_VERSION);
+                maintenance2 = true;
             } else EXPECT(false);
         }
     }
@@ -266,6 +270,14 @@ int main() {
         EXPECT(!vkGetDeviceProcAddr(dev, "vkBindBufferMemory2"));
         EXPECT(!vkGetDeviceProcAddr(dev, "vkBindImageMemory2"));
         EXPECT(!vkGetDeviceProcAddr(dev, "vkGetImageMemoryRequirements2KHR"));
+        destroy(dev, nullptr);
+    } else {
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    }
+    const char* usageExt = VK_KHR_MAINTENANCE_2_EXTENSION_NAME;
+    di.ppEnabledExtensionNames = &usageExt;
+    if (maintenance2) {
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
         destroy(dev, nullptr);
     } else {
         EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);

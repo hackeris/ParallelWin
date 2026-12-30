@@ -68,6 +68,7 @@ LOCAL = {
     "vulkan-drawpush": ((), "DrawPush 36 GPU-produced draws, two guest push ranges, no shader DrawIndex input, 0 mismatched cases"),
     "vulkan-clip": ((), "Clip distance 4096 pixels, 0 mismatches"),
     "vulkan-maintenance1": ((), "Viewport, winding and trim replay 65536 pixels, 0 mismatches"),
+    "vulkan-maintenance2": ((), "Maintenance2 split depth/stencil and mutable views, 4096 pixels, 0 mismatches"),
     "vulkan-slices": ((), "Slice copies, 2D/2D array views 1, 5632 pixels including guards, 0 mismatches"),
     "vulkan-cube-shadow": ((), "Cube shadow 4096 pixels, 0 mismatches"),
     "vulkan-cube-array": ((), "CubeArray 49152 pixels, 0 mismatches"),
