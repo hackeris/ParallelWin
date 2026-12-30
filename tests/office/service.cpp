@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <cstdio>
 
-static void report_service()
+static void report_service(bool wait_for_stop = false)
 {
     const auto manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!manager) {
@@ -11,12 +11,23 @@ static void report_service()
         return;
     }
     const auto service = OpenServiceW(manager, L"sppsvc", SERVICE_QUERY_STATUS);
-    SERVICE_STATUS status{};
-    if (service && QueryServiceStatus(service, &status)) {
-        std::printf("sppsvc state=%lu win32=%lu service=%lu\n",
-                    status.dwCurrentState, status.dwWin32ExitCode, status.dwServiceSpecificExitCode);
-    } else {
-        std::printf("sppsvc status unavailable %lu\n", GetLastError());
+    // SLOpen can fail while the service is still reporting RUNNING or
+    // STOP_PENDING. Capture its final exit code without starting or stopping it.
+    const auto start = GetTickCount64();
+    DWORD previous = 0;
+    for (;;) {
+        SERVICE_STATUS status{};
+        if (!service || !QueryServiceStatus(service, &status)) {
+            std::printf("sppsvc status unavailable %lu\n", GetLastError());
+            break;
+        }
+        if (previous != status.dwCurrentState) {
+            std::printf("sppsvc state=%lu win32=%lu service=%lu\n",
+                        status.dwCurrentState, status.dwWin32ExitCode, status.dwServiceSpecificExitCode);
+            previous = status.dwCurrentState;
+        }
+        if (!wait_for_stop || status.dwCurrentState == SERVICE_STOPPED || GetTickCount64() - start >= 2000) break;
+        Sleep(50);
     }
     if (service) CloseServiceHandle(service);
     CloseServiceHandle(manager);
@@ -50,7 +61,7 @@ int main()
         closed = close(context);
         std::printf("SLClose=%08lx\n", static_cast<DWORD>(closed));
     }
-    report_service();
+    report_service(FAILED(result));
     FreeLibrary(library);
     if (result != S_OK || closed != S_OK) return 1;
     std::puts("SERVICE_CONNECTION_OK");

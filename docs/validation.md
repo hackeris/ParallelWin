@@ -220,7 +220,9 @@ done
 - Word 打开 `PWRead.docx`，核对首页「春风」和末页「冬雪」，共四页。用 Ctrl+End 和 Ctrl+Home 往返。
 - Excel 打开 `PWRead.xlsx`，在「平行窗」工作表滚动到第 160 行，核对 D160 为 159000，再回到首行。
 
-若启动报错，在命令提示符中单独运行 `OfficeService-aarch64.exe`。探针仅通过系统 DLL 的 [SLOpen](https://learn.microsoft.com/windows/win32/api/slpublic/nf-slpublic-slopen) 和 SLClose 打开、关闭连接，并记录调用前后的服务状态。成功输出 `SERVICE_CONNECTION_OK`。如失败，记录 HRESULT 和 `sc query sppsvc` 的退出码。服务可连接、应用能阅读和授权账户能编辑分开验收。
+若启动报错，在命令提示符中单独运行 `OfficeService-aarch64.exe`。探针仅通过系统 DLL 的 [SLOpen](https://learn.microsoft.com/windows/win32/api/slpublic/nf-slpublic-slopen) 和 SLClose 打开、关闭连接，并记录调用前后的服务状态。成功输出 `SERVICE_CONNECTION_OK`。若连接失败，探针额外观察至多两秒。服务可能还在退出，需同时记录调用的 HRESULT 和服务停止后的 Win32 退出码。
+
+在未安装 Office 的干净系统也能运行该探针。用它对照原系统，分别测试 ARM64、x64 和 x86，并核对 Windows 应用程序日志中同一时间的 `Microsoft-Windows-Security-SPP` 事件。服务可连接、应用能阅读和授权账户能编辑分开验收。
 
 ### 文件保存、替换和刷盘
 
