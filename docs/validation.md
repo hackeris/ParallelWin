@@ -114,6 +114,8 @@ for arch in aarch64 x86_64 x86; do
     tests/service-environment.cpp -ladvapi32 -luserenv -o "out/probes/ServiceEnvironment-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
     tests/token-privileges.cpp -ladvapi32 -o "out/probes/TokenPrivileges-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
+    tests/bits-logon.cpp -lole32 -o "out/probes/BitsLogon-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/rpc-service.cpp -lole32 -ladvapi32 -o "out/probes/RpcService-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
@@ -148,6 +150,12 @@ done
 分别运行三个架构的 [ProcessStartup](../tests/process-startup.cpp)。子进程恢复前后应读到相同的 Unicode 启动标题和窗口标志。首次恢复前，挂起时间应随等待增加。子进程退出后，保留句柄再查，退出时间和累计时间应保持不变。成功时输出 `PROCESS_STARTUP_OK`。
 
 在 Windows 冷启动后运行 [RpcService](../tests/rpc-service.cpp)。它只连接本地任务计划服务，不读取或创建任务。服务起初停止时应显示 `before=1 loaded=1 after=4`，表示加载 DLL 不会提前启动服务。再次连接应显示 `before=4 loaded=4 after=4`。分别在三个架构上检查 `SCHEDULER_CONNECTION_OK`，并与 Office 服务探针交替运行，确认系统事件代理启动后仍能按需启动服务。
+
+使用 [BitsLogon](../tests/bits-logon.cpp) 检查 Windows 用户管理器是否已经收到交互登录通知。探针用后台智能传输服务（BITS）[创建暂停的任务](https://learn.microsoft.com/windows/win32/api/bits/nf-bits-ibackgroundcopymanager-createjob)，向其中添加一个回环地址，确认传输字节数为零后取消任务。它不会启动下载。若取消失败，按输出的任务 ID 清理本次测试的任务。
+
+在桌面启动后和至少 6 分钟后各运行一轮，三个架构均应输出 `BITS_SUSPENDED_JOB_OK`。用 `sc qtriggerinfo UserManager` 检查镜像自带的 [RPC 接口触发器](https://learn.microsoft.com/windows/win32/api/winsvc/ns-winsvc-service_trigger)，测试期间不要手动启动服务。
+
+用 `sc queryex UserManager` 记录两轮的服务进程号。若进程号变化，核对会话日志中原进程的退出状态、`RPC trigger for UserManager` 和新进程的启动顺序。服务可能因登录流程不完整而异常退出。此时应分别记录进程稳定性和服务恢复后第一笔任务的结果。
 
 分别运行三个架构的 `RpcCancel`，检查测试进程在本机 RPC 的同步、异步和回调过程中退出时，另一端是否及时收到错误。将标准输出的六行结果与 `out/pocketnt-source/tests/guest/unanswered.expected` 比较。只看退出码会漏掉未返回的调用。
 
