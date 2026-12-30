@@ -308,7 +308,7 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
     if (count && !table->pinned) {
         if (b->view_count >= PW12_MAX_COMMANDS)
             return OUT_OF_SCOPE;
-        b->views[b->view_count].heap = heap;
+        b->views[b->view_count].heap = heap - slots;
         b->views[b->view_count].index = table->index;
         b->views[b->view_count++].count = count;
         table->pinned = 1;
@@ -334,7 +334,7 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
             continue;
         if (b->view_count >= PW12_MAX_COMMANDS)
             return OUT_OF_SCOPE;
-        b->views[b->view_count].heap = heap;
+        b->views[b->view_count].heap = heap - slots;
         b->views[b->view_count].index = table->last = address;
         b->views[b->view_count++].count = 1;
     }

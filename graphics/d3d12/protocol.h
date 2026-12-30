@@ -36,13 +36,16 @@
 #define PW12_INLINE_COMMANDS 256u
 #define PW12_MAX_COMMANDS 8192u
 #define PW12_PACKET_COMMANDS (PW12_MAX_READ / sizeof(struct pw12_cmd))
-/* DEVICE.a[1] requests a slot count, DEVICE.x confirms it. The daemon
- * keeps legacy guests within their 192-slot table. The remaining slots
- * in each namespace are reserved for CPU-only staging heaps. */
+/* DEVICE.a[1] requests the existing namespace. New clients may also
+ * request an extended table in a[2]. DEVICE.x selects the supported
+ * size before the first child is allocated. Upper entries in each
+ * namespace are for guest-only descriptor heaps. */
 #define PW12_LEGACY_OBJECTS 192u
 #define PW12_LEGACY_SLOTS 256u
-#define PW12_MAX_OBJECTS 768u
-#define PW12_OBJECT_SLOTS 1024u
+#define PW12_BASE_OBJECTS 768u
+#define PW12_BASE_SLOTS 1024u
+#define PW12_MAX_OBJECTS 1536u
+#define PW12_OBJECT_SLOTS 2048u
 #define PW12_MAX_DIMENSION 4096u
 #define PW12_QUEUE_LIMIT 8u
 #define PW12_MAX_EVENT_SLOTS 64u
@@ -341,6 +344,10 @@ static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t
 #else
 #define PW12_STATIC_ASSERT _Static_assert
 #endif
+/* Legacy clients take ID modulo their own namespace. Preserve the low
+ * slot index when the daemon adds a generation number. */
+PW12_STATIC_ASSERT(!(PW12_OBJECT_SLOTS % PW12_BASE_SLOTS) && !(PW12_BASE_SLOTS % PW12_LEGACY_SLOTS),
+                   "nested slot namespaces");
 PW12_STATIC_ASSERT(sizeof(struct pw12_fence_point) == 16, "fence point");
 PW12_STATIC_ASSERT(sizeof(struct pw12_allocation) == 16, "allocation description");
 PW12_STATIC_ASSERT(PW12_MAX_OBJECTS * sizeof(struct pw12_allocation) <= PW12_MAX_READ, "allocation packet");

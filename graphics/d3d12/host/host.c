@@ -77,15 +77,21 @@ struct slot {
 };
 struct batch {
     uint64_t serial;
-    struct slot *queue, *list;
+    /* Slots can move between requests when the table grows. In-flight
+     * batches pin the queue, its fence, the list and every bound heap.
+     * Store slot indices, never pointers into the growable table. */
+    ID3D12Fence *retire;
+    unsigned list;
     uint8_t pinned[PW12_MAX_OBJECTS];
     unsigned view_count;
     struct {
-        struct slot *heap;
-        unsigned index, count;
+        unsigned heap, index, count;
     } views[PW12_MAX_COMMANDS];
 };
-static struct slot slots[PW12_MAX_OBJECTS];
+static struct slot *slots;
+static unsigned slot_count, slot_capacity;
+static uint16_t free_slots[PW12_MAX_OBJECTS];
+static unsigned free_count;
 static unsigned object_limit = PW12_LEGACY_OBJECTS;
 static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
@@ -275,8 +281,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
             return FAILED(hr) ? hr : E_FAIL;
         if (!pw_supported())
             return OUT_OF_SCOPE;
-        if (r->a[1] == PW12_OBJECT_SLOTS)
-            object_limit = PW12_MAX_OBJECTS;
+        if (r->a[1] == PW12_BASE_SLOTS)
+            object_limit = r->a[2] == PW12_OBJECT_SLOTS ? PW12_MAX_OBJECTS : PW12_BASE_OBJECTS;
         query_formats(gpa);
         VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
         PFN_vkGetPhysicalDeviceProperties properties =
@@ -293,7 +299,11 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
             resource_views = PW12_MAX_HEAP;
     }
     out->id = 1;
-    out->x = object_limit == PW12_MAX_OBJECTS ? PW12_OBJECT_SLOTS : PW12_LEGACY_SLOTS;
+    out->x = object_limit == PW12_MAX_OBJECTS    ? PW12_OBJECT_SLOTS
+             : object_limit == PW12_BASE_OBJECTS ? PW12_BASE_SLOTS
+                                                 : PW12_LEGACY_SLOTS;
+    if (out->x != PW12_LEGACY_SLOTS && r->a[1] != out->x && r->a[2] != out->x)
+        return OUT_OF_SCOPE;
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
                 PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS |
@@ -308,32 +318,49 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {
-    if (id % PW12_OBJECT_SLOTS >= object_limit)
+    if (id % PW12_OBJECT_SLOTS >= slot_count)
         return NULL;
     struct slot *s = slots + (id % PW12_OBJECT_SLOTS);
     return s->as.com && !s->released && s->generation == id / PW12_OBJECT_SLOTS && (!kind || s->kind == kind)
                ? s
                : NULL;
 }
+/* Only child creation can relocate slots. It begins a new serialized
+ * request before resolving any input IDs. Reuse a released slot in O(1)
+ * and leave its generation exhausted permanently instead of wrapping. */
 static struct slot *reserve(unsigned kind, uint32_t *id) {
-    for (unsigned i = 0; i < object_limit; ++i) {
-        struct slot *s = &slots[i];
-        if (s->as.com || s->generation >= UINT32_MAX / PW12_OBJECT_SLOTS)
-            continue;
-        uint32_t generation = s->generation + 1;
-        *s = (struct slot){.generation = generation, .kind = kind};
-        *id = generation * PW12_OBJECT_SLOTS + i;
-        return s;
+    unsigned i;
+    uint32_t generation = 1;
+    if (free_count) {
+        i = free_slots[--free_count];
+        generation = slots[i].generation + 1;
+    } else {
+        if (slot_count == object_limit)
+            return NULL;
+        if (slot_count == slot_capacity) {
+            unsigned capacity = slot_capacity ? 2 * slot_capacity : 64;
+            if (capacity > object_limit)
+                capacity = object_limit;
+            struct slot *larger = realloc(slots, capacity * sizeof(*slots));
+            if (!larger)
+                return NULL;
+            slot_capacity = capacity;
+            slots = larger;
+        }
+        i = slot_count++;
     }
-    return NULL;
+    slots[i] = (struct slot){.generation = generation, .kind = kind};
+    *id = generation * PW12_OBJECT_SLOTS + i;
+    return slots + i;
 }
 #include "host-geometry.inc"
 static void discard(struct slot *s) {
-    if (!s->as.com)
+    if (!s->kind)
         return;
     if (s->retire)
         ID3D12Fence_Release(s->retire);
-    IUnknown_Release(s->as.com);
+    if (s->as.com)
+        IUnknown_Release(s->as.com);
     free(s->saved);
     free(s->views);
     free(s->samplers);
@@ -351,15 +378,17 @@ static void discard(struct slot *s) {
     }
     allocated -= s->bytes;
     *s = (struct slot){.generation = s->generation};
+    if (s->generation < UINT32_MAX / PW12_OBJECT_SLOTS)
+        free_slots[free_count++] = (uint16_t)(s - slots);
 }
 static void collect(void) {
     for (unsigned i = 0; i < PW12_QUEUE_LIMIT; ++i) {
         struct batch *b = batches + i;
-        if (!b->queue)
+        if (!b->retire)
             continue;
-        if (ID3D12Fence_GetCompletedValue(b->queue->retire) < b->serial)
+        if (ID3D12Fence_GetCompletedValue(b->retire) < b->serial)
             continue;
-        for (unsigned j = 0; j < object_limit; ++j)
+        for (unsigned j = 0; j < slot_count; ++j)
             if (b->pinned[j]) {
                 struct slot *s = slots + j;
                 if (!--s->inflight && s->released)
@@ -753,10 +782,10 @@ static HRESULT submit_recording(const request *r, const command *cmds, struct sl
         return OUT_OF_SCOPE;
     ID3D12CommandList *cmd = (ID3D12CommandList *)l->as.list;
     ID3D12CommandQueue_ExecuteCommandLists(q->as.queue, 1, &cmd);
-    b->queue = q;
-    b->list = l;
+    b->retire = q->retire;
+    b->list = l - slots;
     b->serial = ++q->serial;
-    for (unsigned i = 0; i < object_limit; ++i)
+    for (unsigned i = 0; i < slot_count; ++i)
         if (b->pinned[i]) {
             slots[i].inflight++;
             slots[i].state = slots[i].kind == PW12_GEOMETRY ? D3D12_RESOURCE_STATE_COMMON : states[i];
@@ -804,14 +833,14 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
         return E_INVALIDARG;
     struct batch *b = NULL;
     for (unsigned i = 0; i < PW12_QUEUE_LIMIT; ++i)
-        if (!batches[i].queue) {
+        if (!batches[i].retire) {
             b = &batches[i];
             break;
         }
     if (!b)
         return STILL_DRAWING;
     uint32_t states[PW12_MAX_OBJECTS];
-    for (unsigned i = 0; i < object_limit; ++i)
+    for (unsigned i = 0; i < slot_count; ++i)
         states[i] = slots[i].state;
     memset(b, 0, offsetof(struct batch, views));
     b->pinned[q - slots] = b->pinned[l - slots] = b->pinned[allocator - slots] = 1;
@@ -1138,7 +1167,7 @@ ABI void ParallelWinD3D12ShutdownV1(void) {
         collect();
         unsigned busy = 0;
         for (unsigned i = 0; i < PW12_QUEUE_LIMIT; ++i)
-            busy += !!batches[i].queue;
+            busy += !!batches[i].retire;
         if (!busy)
             break;
         if (n == 199)
@@ -1149,8 +1178,11 @@ ABI void ParallelWinD3D12ShutdownV1(void) {
         pw12_present_shutdown();
     for (unsigned i = 0; i < PW12_MAX_EVENT_SLOTS; ++i)
         release_completion(completions + i);
-    for (unsigned i = 0; i < object_limit; ++i)
+    for (unsigned i = 0; i < slot_count; ++i)
         discard(slots + i);
+    free(slots);
+    slots = NULL;
+    slot_count = slot_capacity = free_count = 0;
     if (device)
         ID3D12Device_Release(device);
     device = NULL;

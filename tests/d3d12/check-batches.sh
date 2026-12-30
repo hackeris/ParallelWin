@@ -19,4 +19,6 @@ export LD_LIBRARY_PATH="$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # Both paths must accept the same packets and reject the same invalid ones.
 for disabled in '' 'VK_EXT_robustness2,VK_KHR_copy_commands2'; do
     VKD3D_DISABLE_EXTENSIONS="$disabled" timeout 30s "$work/wire-batches"
+    VKD3D_DISABLE_EXTENSIONS="$disabled" timeout 30s "$work/wire-batches" --base
+    VKD3D_DISABLE_EXTENSIONS="$disabled" timeout 30s "$work/wire-batches" --legacy
 done

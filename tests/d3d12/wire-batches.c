@@ -70,10 +70,46 @@ static void complete(uint32_t queue, uint32_t fence, unsigned value) {
 static void accepted(request r, const void *data, uint32_t size) {
     CHECK(!process(r, data, size) && !result.header.hr);
 }
-int main(void) {
+/* Exhaust only CPU fences; leave GPU memory and queue state alone. A
+ * failed construction must release its candidate, and recycling a live
+ * object's index must never make its old public ID valid again. */
+static void check_slots(unsigned limit, unsigned slots, unsigned occupied) {
+    uint32_t ids[PW12_MAX_OBJECTS];
+    const unsigned count = limit - occupied;
+    for (unsigned i = 0; i < count; ++i) {
+        ids[i] = create((request){.op = PW12_FENCE, .x = i});
+        CHECK(ids[i] % slots < limit);
+    }
+    reject((request){.op = PW12_FENCE, .id = 1}, NULL, 0);
+    for (unsigned i = 0; i < count; i += 3) {
+        uint32_t old = ids[i];
+        drop(old);
+        if (!i)
+            reject((request){.op = PW12_QUEUE, .id = 1, .a = {2}}, NULL, 0);
+        ids[i] = create((request){.op = PW12_FENCE, .x = i});
+        CHECK(ids[i] != old && ids[i] % slots == old % slots);
+        if (!i)
+            reject((request){.op = PW12_COMPLETED, .id = old}, NULL, 0);
+    }
+    reject((request){.op = PW12_FENCE, .id = 1}, NULL, 0);
+    for (unsigned i = 0; i < count; ++i) {
+        CHECK(issue((request){.op = PW12_COMPLETED, .id = ids[i]}).x == i);
+        drop(ids[i]);
+    }
+    printf("slots=%u live=%u recycle=%u\n", slots, limit, (count + 2) / 3);
+}
+int main(int argc, char **argv) {
     const unsigned chunk = PW12_PACKET_COMMANDS;
-    response device = issue((request){.op = PW12_DEVICE, .a = {0xb000, PW12_OBJECT_SLOTS}});
-    CHECK(device.id == 1 && device.a[5] & PW12_LONG_LISTS && device.a[5] & PW12_PACKED_LISTS);
+    int legacy = argc == 2 && !strcmp(argv[1], "--legacy");
+    int base = argc == 2 && !strcmp(argv[1], "--base");
+    CHECK(argc == 1 || legacy || base);
+    const unsigned slots = legacy ? PW12_LEGACY_SLOTS : base ? PW12_BASE_SLOTS : PW12_OBJECT_SLOTS;
+    const unsigned limit = legacy ? PW12_LEGACY_OBJECTS : base ? PW12_BASE_OBJECTS : PW12_MAX_OBJECTS;
+    response device =
+        issue((request){.op = PW12_DEVICE,
+                        .a = {0xb000, legacy ? 0 : PW12_BASE_SLOTS, legacy || base ? 0 : PW12_OBJECT_SLOTS}});
+    CHECK(device.id == 1 && device.x == slots && device.a[5] & PW12_LONG_LISTS &&
+          device.a[5] & PW12_PACKED_LISTS);
     uint32_t queue = create((request){.op = PW12_QUEUE});
     uint32_t alloc = create((request){.op = PW12_ALLOC});
     uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});
@@ -130,6 +166,8 @@ int main(void) {
         accepted(chunk1, prefix, sizeof(prefix));
         tail.word += 1;
         accepted(submit, &tail, sizeof(tail));
+        if (pass == 1)
+            check_slots(limit, slots, 6);
         complete(queue, fence, pass);
         issue((request){.op = PW12_MAP, .id = read, .x = 4, .y = 4});
         CHECK(length == sizeof(response) + 4 && !memcmp(result.bytes + sizeof(response), &tail.word, 4));

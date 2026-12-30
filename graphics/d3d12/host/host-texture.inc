@@ -298,10 +298,10 @@ static HRESULT serialize_root(const request *r, const uint8_t *payload, unsigned
 static HRESULT can_change_descriptor(struct slot *heap, unsigned index) {
     for (unsigned i = 0; i < PW12_QUEUE_LIMIT; i++) {
         struct batch *b = &batches[i];
-        if (!b->queue)
+        if (!b->retire)
             continue;
         for (unsigned j = 0; j < b->view_count; j++) {
-            if (b->views[j].heap == heap && index >= b->views[j].index &&
+            if (b->views[j].heap == (unsigned)(heap - slots) && index >= b->views[j].index &&
                 index - b->views[j].index < b->views[j].count)
                 return STILL_DRAWING;
         }

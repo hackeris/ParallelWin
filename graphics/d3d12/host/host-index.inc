@@ -182,7 +182,7 @@ static HRESULT stage_copy(struct geometry_transaction *tx, const command *c) {
     return S_OK;
 }
 static void finish_copies(struct geometry_transaction *tx, int accept) {
-    for (unsigned i = 0; i < PW12_MAX_OBJECTS; ++i)
+    for (unsigned i = 0; i < slot_count; ++i)
         if (tx->changed[i]) {
             if (accept)
                 release_ranges(tx->prior[i]);

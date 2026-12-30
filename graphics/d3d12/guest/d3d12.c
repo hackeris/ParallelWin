@@ -430,7 +430,8 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
         reply ret;
         req r = MAKE(PW12_DEVICE, 0);
         r.a[0] = minimum_level;
-        r.a[1] = PW12_OBJECT_SLOTS;
+        r.a[1] = PW12_BASE_SLOTS;
+        r.a[2] = PW12_OBJECT_SLOTS;
         hr = rpc(r, &ret);
         if (SUCCEEDED(hr)) {
             if (!out)
@@ -448,8 +449,12 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
                     v->refs = 1;
                     v->dev.nodes = ret.a[0];
                     v->dev.features = ret.a[5];
-                    object_slots = ret.x == PW12_OBJECT_SLOTS ? PW12_OBJECT_SLOTS : PW12_LEGACY_SLOTS;
-                    object_limit = ret.x == PW12_OBJECT_SLOTS ? PW12_MAX_OBJECTS : PW12_LEGACY_OBJECTS;
+                    object_slots = ret.x == PW12_OBJECT_SLOTS ? PW12_OBJECT_SLOTS
+                                   : ret.x == PW12_BASE_SLOTS ? PW12_BASE_SLOTS
+                                                              : PW12_LEGACY_SLOTS;
+                    object_limit = ret.x == PW12_OBJECT_SLOTS ? PW12_MAX_OBJECTS
+                                   : ret.x == PW12_BASE_SLOTS ? PW12_BASE_OBJECTS
+                                                              : PW12_LEGACY_OBJECTS;
                     v->dev.sampled_blocks = ret.a[6];
                     v->dev.typed_caps = ret.y;
                     v->dev.resource_views = ret.a[7] && ret.a[7] <= PW12_MAX_HEAP ? ret.a[7] : PW12_MAX_VIEWS;

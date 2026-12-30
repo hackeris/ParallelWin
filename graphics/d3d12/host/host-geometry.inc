@@ -144,9 +144,9 @@ static int pending_transfer(const struct slot *s, unsigned begin, unsigned end) 
     unsigned slot = s - slots;
     for (unsigned i = 0; i < PW12_QUEUE_LIMIT; ++i) {
         const struct batch *b = batches + i;
-        if (!b->queue || !b->pinned[slot])
+        if (!b->retire || !b->pinned[slot])
             continue;
-        const struct slot *l = b->list;
+        const struct slot *l = slots + b->list;
         for (unsigned j = 0; j < l->saved_count; ++j) {
             const command *cmd = l->saved + j;
             if (cmd->op == PW12_COPY_BUFFER && cmd->id % PW12_OBJECT_SLOTS == slot &&
@@ -164,7 +164,7 @@ static HRESULT preserve_upload(struct slot *s, unsigned begin, unsigned end) {
         return STILL_DRAWING;
     if (!s->origin || s->origin->refs == 1)
         return S_OK;
-    for (unsigned i = 0; i < PW12_MAX_OBJECTS; ++i) {
+    for (unsigned i = 0; i < slot_count; ++i) {
         struct ranges *map = slots[i].ranges;
         if (slots[i].kind != PW12_GEOMETRY || !map)
             continue;
