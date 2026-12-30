@@ -96,6 +96,8 @@ for arch in aarch64 x86_64 x86; do
     tests/known-folders.cpp -lshell32 -lole32 -luuid -o "out/probes/KnownFolders-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/local-pipe.cpp -lnetapi32 -o "out/probes/LocalPipe-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
+    tests/registry-replay.cpp -ladvapi32 -o "out/probes/RegistryReplay-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/rpc-service.cpp -lole32 -ladvapi32 -o "out/probes/RpcService-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
@@ -130,6 +132,8 @@ done
 在全新导入和保留旧 C 盘升级两种环境中，分别运行三个架构的 [KnownFolders](../tests/known-folders.cpp)。探针通过 `SHGetKnownFolderPath` 查询公共文档、用户启动目录等 13 个位置，查询时不创建目录。所有目录存在时显示 `KNOWN_FOLDERS_OK`。
 
 在三个架构上运行 [LocalPipe](../tests/local-pipe.cpp)。本机管道两端的进程号应正确，查询远程计算机名时应得到 `ERROR_PIPE_LOCAL`（229）。在完整桌面中加 `--workstation` 复测，确认 Windows 工作站服务能响应本机查询，输出 `local workstation status=0` 和 `LOCAL_PIPE_OK`。
+
+分别运行三个架构的 [RegistryReplay](../tests/registry-replay.cpp)，加上 `--stdout` 可直接在终端查看结果。子进程先验证同一键的连续写入和删除，再验证原键改名、同名新键重建后两者的值各自正确，成功时输出 `REGISTRY_REPLAY PASS`。测开销时在同一 C 盘、相近的日志记录数下重复启动相同探针，比较 `trace.startup` 输出中 `registry-journal` 的耗时中位数。
 
 分别在三个架构上运行 [SessionProcesses](../tests/session-processes.cpp) 和 [CimProcess](../tests/cim-process.cpp)。前者检查父子进程通过 Toolhelp 枚举彼此的线程、读取创建时间，验证持锁线程及子进程退出时的互斥量废弃通知，并确认退出的线程和进程从快照中消失，成功时输出 `SESSION_PROCESSES_OK`。后者通过 WMI 的 `Win32_Process` 按当前进程号查询，确认返回的唯一一行具有正确的进程号和程序名，成功时输出 `CIM_OK`。
 

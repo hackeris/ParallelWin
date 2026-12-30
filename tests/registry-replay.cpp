@@ -32,12 +32,14 @@ bool verify(const std::wstring& path, bool moved) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    const std::wstring id = argc == 2 ? argv[1] : std::to_wstring(GetCurrentProcessId());
+    const bool console = argc == 2 && !std::wcscmp(argv[1], L"--stdout");
+    const bool is_child = argc == 2 && !console;
+    const std::wstring id = is_child ? argv[1] : std::to_wstring(GetCurrentProcessId());
     const std::wstring path = L"Software\\ParallelWinReplayProbe-" + id;
     const std::wstring renamed = L"ParallelWinReplayProbeMoved-" + id;
     const std::wstring ready_name = L"Local\\ParallelWinReplayProbeReady-" + id;
     const std::wstring update_name = L"Local\\ParallelWinReplayProbeUpdate-" + id;
-    if (argc == 2) {
+    if (is_child) {
         HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_name.c_str());
         HANDLE update = OpenEventW(SYNCHRONIZE, FALSE, update_name.c_str());
         if (!ready || !update || !verify(path, false)) return 11;
@@ -45,7 +47,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!verify(path, true) || !verify(L"Software\\" + renamed, false)) return 13;
         return 0;
     }
-    if (!std::freopen("C:\\RegistryReplayProbe.txt", "w", stdout)) return 2;
+    if (!console && !std::freopen("C:\\RegistryReplayProbe.txt", "w", stdout)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, ready_name.c_str());
     HANDLE update = CreateEventW(nullptr, FALSE, FALSE, update_name.c_str());

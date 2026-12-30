@@ -1,0 +1,135 @@
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -100,7 +100,7 @@
+     u32 minor_ = 0;
+ };
+ 
+-static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, bool open_link, RegNode*& out, int depth = 0);
++static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, bool open_link, RegNode*& out, int depth = 0, RegNode** missing_parent = nullptr);
+ 
+ namespace {
+ 
+@@ -305,16 +305,14 @@
+ 
+ std::vector<std::u16string> split(const std::u16string& path) {
+     std::vector<std::u16string> parts;
+-    std::u16string cur;
+-    for (char16_t ch : path) {
+-        if (ch == u'\\') {
+-            if (!cur.empty()) parts.push_back(cur);
+-            cur.clear();
+-        } else {
+-            cur += ch;
+-        }
+-    }
+-    if (!cur.empty()) parts.push_back(cur);
++    parts.reserve(1 + std::count(path.begin(), path.end(), u'\\'));
++    size_t begin = 0;
++    for (size_t end = 0; end < path.size(); ++end) {
++        if (path[end] != u'\\') continue;
++        if (end != begin) parts.emplace_back(path, begin, end - begin);
++        begin = end + 1;
++    }
++    if (begin < path.size()) parts.emplace_back(path, begin, path.size() - begin);
+     return parts;
+ }
+ 
+@@ -355,7 +353,8 @@
+ 
+ // Whether `path` is the key or below it.
+ bool within(std::u16string_view path, std::u16string_view key) {
+-    return path.size() >= key.size() && same_name(path.substr(0, key.size()), key) && (path.size() == key.size() || path[key.size()] == u'\\');
++    return path.size() >= key.size() && (path.size() == key.size() || path[key.size()] == u'\\') &&
++           same_name(path.substr(0, key.size()), key);
+ }
+ 
+ // The hives of programs are below it, each by the mark in its file.
+@@ -429,9 +428,14 @@
+         at += n;
+         return true;
+     };
++    // Installers write many consecutive values to the same key. This cursor
++    // belongs to one locked replay only. Never carry it across a structural
++    // change, a deferred group or a nested replay.
++    std::u16string path, name, previous_path;
++    std::shared_ptr<RegNode> previous;
+     for (;;) {
+         u32 op, type, size;
+-        std::u16string path, name;
++        auto last = std::move(previous);
+         if (!get32(op) || !get32(type) || !getstr(path) || !getstr(name) || !get32(size) || at + size > end) break;
+         const u8* data = buf + at;
+         const u64 record = from + done;
+@@ -457,15 +461,18 @@
+                 reg_create(path, is_volatile ? reg::OPTION_VOLATILE : 0, name, n, created);
+                 // Only the program whose hive it is looks into it.
+                 if (created && n && is_app_hive(*n)) g_later.push_back({path, n});
++                else if (created && n && n->link.empty()) previous = n;
+                 break;
+             case kDeleteKey:
+                 if (nt_success(reg_open(path, true, n))) reg_delete(*n);
+                 break;
+             case kSetValue:
+-                if (nt_success(reg_open(path, true, n))) reg_set_value(*n, name, type, data, size);
+-                break;
+             case kDeleteValue:
+-                if (nt_success(reg_open(path, true, n))) reg_delete_value(*n, name);
++                if (last && previous_path == path && !last->deleted && last->link.empty()) n = std::move(last);
++                else if (!nt_success(reg_open(path, true, n))) break;
++                if (op == kSetValue) reg_set_value(*n, name, type, data, size);
++                else reg_delete_value(*n, name);
++                if (n->link.empty() && !n->deleted) previous = n;
+                 break;
+             case kRenameKey:
+                 if (nt_success(reg_open(path, true, n))) reg_rename(*n, name);
+@@ -479,6 +486,7 @@
+                 }
+                 break;
+         }
++        if (previous) previous_path.swap(path);
+         ++applied;
+     }
+     g_replaying = before;
+@@ -1357,13 +1365,18 @@
+ 
+ // Walks parts[0..count) from the root. Links are followed except, when open_link, at the end.
+ static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, bool open_link, RegNode*& out,
+-                     int depth) {
++                     int depth, RegNode** missing_parent) {
+     if (depth > 16) return 0xC0000034;
+     if (parts.empty() || upcase(parts[0]) != u"REGISTRY") return 0xC0000033;  // OBJECT_NAME_INVALID
+     RegNode* cur = g_root.get();
+     for (size_t i = 1; i < count; ++i) {
+         RegNode* next = reg_child(*cur, parts[i]);
+-        if (!next) return 0xC0000034;
++        if (!next) {
++            // A missing leaf is the common case for NtCreateKey. Its parent
++            // has already been resolved with all intermediate links followed.
++            if (missing_parent && i + 1 == count) *missing_parent = cur;
++            return 0xC0000034;
++        }
+         reg_load(*next);
+         bool last = i + 1 == count;
+         if (!next->link.empty() && !(last && open_link)) {
+@@ -1419,14 +1432,16 @@
+     auto parts = split(path);
+     if (parts.size() < 2) return 0xC0000033;
+     RegNode* n;
+-    NTSTATUS s = walk(parts, parts.size(), options & reg::OPTION_OPEN_LINK, n);
++    RegNode* parent = nullptr;
++    NTSTATUS s = walk(parts, parts.size(), options & reg::OPTION_OPEN_LINK, n, 0, &parent);
+     if (nt_success(s)) {
+         out = shared_of(n);
+         return st::SUCCESS;
+     }
+-    RegNode* parent;
+-    s = walk(parts, parts.size() - 1, false, parent);
+-    if (!nt_success(s)) return s;
++    if (!parent) {
++        s = walk(parts, parts.size() - 1, false, parent);
++        if (!nt_success(s)) return s;
++    }
+     if (parent->deleted) return reg::KEY_DELETED;
+     bool vol = (options & reg::OPTION_VOLATILE) || parent->is_volatile;
+     auto node = make_node(parts.back(), vol);
