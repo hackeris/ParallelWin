@@ -1,0 +1,320 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 28;
++constexpr u32 kProtocolVersion = 29;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -562,6 +562,29 @@
+ constexpr u32 kImageFormatList = 1u << 8;
+ constexpr u32 kMutableSwapchain = 1u << 9;
+ constexpr u32 kMaintenance3 = 1u << 10;
++constexpr u32 kStorage16 = 1u << 11;
++constexpr u32 kStorage8 = 1u << 12;
++constexpr u32 kFloat16Int8 = 1u << 13;
++constexpr u32 kProperties2Dependencies = kMaintenance3 | kStorage16 | kStorage8 | kFloat16Int8;
++
++// These independent feature bits follow each extension structure's
++// VkBool32 field order. No application pNext pointers cross the wire.
++namespace shader_types {
++constexpr u32 buffer16 = 1u << 0, uniform16 = 1u << 1, push16 = 1u << 2, io16 = 1u << 3;
++constexpr u32 buffer8 = 1u << 4, uniform8 = 1u << 5, push8 = 1u << 6;
++constexpr u32 float16 = 1u << 7, int8 = 1u << 8;
++constexpr u32 storage16 = buffer16 | uniform16 | push16 | io16;
++constexpr u32 storage8 = buffer8 | uniform8 | push8;
++constexpr u32 arithmetic = float16 | int8;
++inline constexpr bool valid_extensions(u32 extensions) {
++    return !(extensions & (kStorage16 | kStorage8)) || (extensions & kStorageBufferStorageClass);
++}
++inline constexpr u32 enabled_groups(u32 extensions) {
++    return ((extensions & kStorage16) ? storage16 : 0) |
++           ((extensions & kStorage8) ? storage8 : 0) |
++           ((extensions & kFloat16Int8) ? arithmetic : 0);
++}
++}  // namespace shader_types
+ constexpr u32 kMutableDependencies = kSwapchain | kMaintenance2 | kImageFormatList;
+ constexpr u32 kImageCreateMutableFormat = 0x08;
+ constexpr u32 kImageCreateBlockTexelViewCompatible = 0x80;
+@@ -578,8 +601,9 @@
+     u32 extensions, point_clipping;
+     PresentSupport present;
+     Maintenance3Limits maintenance3;
+-};
+-static_assert(sizeof(PhysicalDeviceInfo) == 48);
++    u32 shader_features, reserved;
++};
++static_assert(sizeof(PhysicalDeviceInfo) == 56);
+ 
+ // The kernel, never the application, requests this one-shot descriptor
+ // after CreatePresentBuffer. ControlHeader::arg carries the full buffer ID.
+@@ -1395,7 +1419,7 @@
+ struct CreateDeviceReq {
+     u64 physical;
+     PhysicalDeviceFeaturesPayload features;
+-    u32 extensions;
++    u32 extensions, shader_features, reserved;
+ };
+ struct CreateDeviceReply {
+     i32 result;
+@@ -1403,6 +1427,6 @@
+     u64 device;
+ };
+ static_assert(sizeof(PhysicalDeviceFeaturesPayload) == 220);
+-static_assert(sizeof(CreateDeviceReq) == 232 && sizeof(CreateDeviceReply) == 16);
++static_assert(sizeof(CreateDeviceReq) == 240 && sizeof(CreateDeviceReply) == 16);
+ 
+ }  // namespace pntvk
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -170,6 +170,7 @@
+ struct PhysicalObject : DispatchableObject {
+     uint32_t point_clipping = 0;
+     pntvk::Maintenance3Limits maintenance3{};
++    uint32_t shader_features = 0;
+     uint32_t extensions = 0;
+     pntvk::PresentSupport support{};
+ };
+@@ -428,7 +429,7 @@
+ // enumerated. Use the same filtered mask for GIPA and device creation.
+ uint32_t supported_device_extensions(const InstanceObject& instance, const pntvk::PhysicalDeviceInfo& gpu) {
+     uint32_t bits = gpu.extensions;
+-    if (!instance.properties2) bits &= ~pntvk::kMaintenance3;
++    if (!instance.properties2) bits &= ~pntvk::kProperties2Dependencies;
+     if (instance.surface && gpu.present.formats) bits |= pntvk::kSwapchain;
+     else bits &= ~(pntvk::kSwapchain | pntvk::kMutableSwapchain);
+     return bits | kTemplateExtension;
+@@ -529,6 +530,9 @@
+     {pntvk::kImageFormatList, {"VK_KHR_image_format_list", 1}},
+     {pntvk::kMutableSwapchain, {"VK_KHR_swapchain_mutable_format", 1}},
+     {pntvk::kMaintenance3, {"VK_KHR_maintenance3", 1}},
++    {pntvk::kStorage16, {"VK_KHR_16bit_storage", 1}},
++    {pntvk::kStorage8, {"VK_KHR_8bit_storage", 1}},
++    {pntvk::kFloat16Int8, {"VK_KHR_shader_float16_int8", 1}},
+     {kTemplateExtension, {"VK_KHR_descriptor_update_template", 1}},
+ };
+ 
+@@ -590,6 +594,7 @@
+             physicals[i]->remote_handle = devices[i].handle;
+             physicals[i]->extensions = supported_device_extensions(*static_cast<InstanceObject*>(instance), devices[i]);
+             physicals[i]->maintenance3 = devices[i].maintenance3;
++            physicals[i]->shader_features = devices[i].shader_features;
+             physicals[i]->point_clipping = devices[i].point_clipping;
+             physicals[i]->support = devices[i].present;
+         }
+@@ -848,6 +853,7 @@
+         if ((req.extensions & pntvk::kMutableSwapchain) &&
+             (req.extensions & pntvk::kMutableDependencies) != pntvk::kMutableDependencies)
+             return VK_ERROR_EXTENSION_NOT_PRESENT;
++        if (!pntvk::shader_types::valid_extensions(req.extensions)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+         if ((req.extensions & pntvk::kDedicatedAllocation) && !(req.extensions & pntvk::kMemoryRequirements2))
+             return VK_ERROR_EXTENSION_NOT_PRESENT;
+         if (ci->queueCreateInfoCount != 1 || !ci->pQueueCreateInfos) return VK_ERROR_INITIALIZATION_FAILED;
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -61,8 +61,18 @@
+ size_t disabled_bytes(uint32_t type) {
+     switch (type) {
+     case descriptor_indexing: return 20 * sizeof(VkBool32);
+-    case 1000082000: return 2 * sizeof(VkBool32);  // VkPhysicalDeviceShaderFloat16Int8Features
+-    case 1000083000: return 4 * sizeof(VkBool32);  // VkPhysicalDevice16BitStorageFeatures
++    default: return 0;
++    }
++}
++
++// Each of these KHR structures has the usual sType/pNext header
++// followed by contiguous VkBool32 fields. Read and write only those
++// fields, leaving padding, pNext and any unknown output records intact.
++uint32_t shader_group(uint32_t type) {
++    switch (type) {
++    case 1000083000: return pntvk::shader_types::storage16;
++    case 1000177000: return pntvk::shader_types::storage8;
++    case 1000082000: return pntvk::shader_types::arithmetic;
+     default: return 0;
+     }
+ }
+@@ -84,10 +94,20 @@
+             if (field > 1 || (field && !(req.extensions & pntvk::kShaderDrawParameters))) return false;
+             continue;
+         }
++        const auto* flags = reinterpret_cast<const uint8_t*>(node) + sizeof(Header);
++        if (auto group = shader_group(node->sType)) {
++            for (; group; group &= group - 1, flags += sizeof(VkBool32)) {
++                VkBool32 value;
++                std::memcpy(&value, flags, sizeof(value));
++                if (value > 1) return false;
++                if (value) req.shader_features |= group & -group;
++            }
++            continue;
++        }
+         const auto bytes = disabled_bytes(node->sType);
+-        const auto* flags = reinterpret_cast<const uint8_t*>(node) + sizeof(Header);
+         if (!bytes || std::any_of(flags, flags + bytes, [](uint8_t v) { return v != 0; })) return false;
+     }
++    if (req.shader_features & ~pntvk::shader_types::enabled_groups(req.extensions)) return false;
+     if (core) std::memcpy(&req.features, core, sizeof(req.features));
+     return true;
+ }
+@@ -102,6 +122,13 @@
+         if (node->sType == shader_draw_parameters) {
+             VkBool32 field = pd && (static_cast<const PhysicalObject*>(pd)->extensions & pntvk::kShaderDrawParameters);
+             std::memcpy(flags, &field, sizeof(field));
++        } else if (auto group = shader_group(node->sType)) {
++            const auto* gpu = static_cast<const PhysicalObject*>(pd);
++            const auto available = gpu ? gpu->shader_features & pntvk::shader_types::enabled_groups(gpu->extensions) : 0;
++            for (; group; group &= group - 1, flags += sizeof(VkBool32)) {
++                const VkBool32 value = (available & (group & -group)) != 0;
++                std::memcpy(flags, &value, sizeof(value));
++            }
+         } else if (auto bytes = disabled_bytes(node->sType)) {
+             std::memset(flags, 0, bytes);
+         }
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -117,6 +117,7 @@
+     supported.textureCompressionASTC_LDR = native.textureCompressionASTC_LDR &&
+         compression_family(device, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+     supported.shaderStorageImageExtendedFormats = native.shaderStorageImageExtendedFormats;
++    supported.shaderInt16 = native.shaderInt16;
+     supported.shaderSampledImageArrayDynamicIndexing = native.shaderSampledImageArrayDynamicIndexing;
+     supported.occlusionQueryPrecise = native.occlusionQueryPrecise;
+     return supported;
+@@ -125,6 +126,7 @@
+ #include "mapped_memory.hpp"
+ #include "memory_use.hpp"
+ #include "image_formats.hpp"
++#include "shader_types.hpp"
+ 
+ struct PhysicalDeviceState {
+     ImageFormatApi format_api;
+@@ -136,6 +138,7 @@
+     u32 point_clipping = 0;
+     PFN_vkGetDescriptorSetLayoutSupport layout_support = nullptr;
+     Maintenance3Limits maintenance3{};
++    u32 shader_features = 0;
+     draw_parameters::Support draw_parameters;
+     VkPhysicalDeviceMemoryProperties memory{};
+     u32 graphics_family = 0;
+@@ -499,7 +502,10 @@
+                 VkPhysicalDeviceFeatures2 info{};
+                 info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                 info.pNext = &draw;
++                NativeShaderTypes types;
++                types.query(draw, std::min(api_version, st->props.apiVersion));
+                 features2(pd, &info);
++                st->shader_features = types.collect(st->extensions);
+                 const bool stale_base = maleoon_916(st->props) || maleoon_920(st->props);
+                 if (draw.shaderDrawParameters &&
+                     (!stale_base || st->draw_parameters.probe(instance, std::min(api_version, st->props.apiVersion),
+@@ -972,7 +978,8 @@
+                     auto pd = physicals.get(h);
+                     const auto caps = present_support(*pd);
+                     if (mutable_swapchain(*pd, caps)) pd->extensions |= kMutableSwapchain;
+-                    device_info.push_back({h, pd->extensions, pd->point_clipping, caps, pd->maintenance3});
++                    device_info.push_back({h, pd->extensions, pd->point_clipping, caps,
++                                           pd->maintenance3, pd->shader_features, 0});
+                 }
+             }
+             out.resize(device_info.size() * sizeof(PhysicalDeviceInfo));
+@@ -1174,6 +1181,9 @@
+             if (req.extensions & ~(pd->extensions | kSwapchain)) return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+             if ((req.extensions & kMutableSwapchain) && (req.extensions & kMutableDependencies) != kMutableDependencies)
+                 return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
++            if (!shader_types::valid_extensions(req.extensions)) return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
++            if (req.reserved || (req.shader_features & ~(pd->shader_features & shader_types::enabled_groups(req.extensions))))
++                return reply(VK_ERROR_FEATURE_NOT_PRESENT);
+             PhysicalDeviceFeaturesPayload available{};
+             std::memcpy(&available, &pd->features, sizeof(available));
+             for (u32 i = 0; i < 55; ++i)
+@@ -1215,6 +1225,8 @@
+                 enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+                 cube_array::Support::enable(dci, indexing);
+             }
++            NativeShaderTypes types;
++            types.enable(req.shader_features, dci);
+             // The native import is private and optional. An advertised
+             // but unusable extension must not prevent device creation.
+             const char* native = (req.extensions & kSwapchain) ?
+diff --git a/driver/vulkan/shader_types.hpp b/driver/vulkan/shader_types.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/shader_types.hpp
+@@ -0,0 +1,71 @@
++// Core promotions on the native driver back individual Vulkan 1.0 KHR
++// extensions. A capability of one storage class implies nothing about
++// arithmetic, push constants, or stage inputs and outputs.
++struct NativeShaderTypes {
++    VkPhysicalDevice16BitStorageFeatures wide{};
++    VkPhysicalDevice8BitStorageFeatures narrow{};
++    VkPhysicalDeviceShaderFloat16Int8Features math{};
++
++    NativeShaderTypes() {
++        wide.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
++        narrow.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
++        math.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
++    }
++
++    void query(VkPhysicalDeviceShaderDrawParametersFeatures& head, u32 api) {
++        head.pNext = &wide;
++        if (api >= VK_API_VERSION_1_2) {
++            wide.pNext = &narrow;
++            narrow.pNext = &math;
++        }
++    }
++
++    u32 collect(u32& extensions) const {
++        using namespace shader_types;
++        u32 flags = 0;
++        // Both KHR storage extensions require their base buffer access.
++        if (wide.storageBuffer16BitAccess) {
++            extensions |= kStorage16;
++            flags |= buffer16;
++            if (wide.uniformAndStorageBuffer16BitAccess) flags |= uniform16;
++            if (wide.storagePushConstant16) flags |= push16;
++            if (wide.storageInputOutput16) flags |= io16;
++        }
++        if (narrow.storageBuffer8BitAccess) {
++            extensions |= kStorage8;
++            flags |= buffer8;
++            if (narrow.uniformAndStorageBuffer8BitAccess) flags |= uniform8;
++            if (narrow.storagePushConstant8) flags |= push8;
++        }
++        if (math.shaderFloat16) flags |= float16;
++        if (math.shaderInt8) flags |= int8;
++        if (flags & arithmetic) extensions |= kFloat16Int8;
++        return flags;
++    }
++
++    void enable(u32 flags, VkDeviceCreateInfo& info) {
++        using namespace shader_types;
++        auto prepend = [&](auto& record) {
++            record.pNext = const_cast<void*>(info.pNext);
++            info.pNext = &record;
++        };
++        if (flags & storage16) {
++            wide.storageBuffer16BitAccess = (flags & buffer16) != 0;
++            wide.uniformAndStorageBuffer16BitAccess = (flags & uniform16) != 0;
++            wide.storagePushConstant16 = (flags & push16) != 0;
++            wide.storageInputOutput16 = (flags & io16) != 0;
++            prepend(wide);
++        }
++        if (flags & storage8) {
++            narrow.storageBuffer8BitAccess = (flags & buffer8) != 0;
++            narrow.uniformAndStorageBuffer8BitAccess = (flags & uniform8) != 0;
++            narrow.storagePushConstant8 = (flags & push8) != 0;
++            prepend(narrow);
++        }
++        if (flags & arithmetic) {
++            math.shaderFloat16 = (flags & float16) != 0;
++            math.shaderInt8 = (flags & int8) != 0;
++            prepend(math);
++        }
++    }
++};

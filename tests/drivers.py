@@ -94,6 +94,7 @@ LOCAL = {
     "vulkan-stage-writes": ((), "results, 0 mismatches"),
     "vulkan-maintenance3": ((), "Maintenance3 descriptor limits and layout queries OK"),
     "vulkan-storage-formats": ((), "values, 0 mismatches"),
+    "vulkan-shader-types": ((), "checked values, 0 mismatches"),
     "vulkan-depth": ((), "4096 pixels, 0 mismatches, depth-only, stencil, clear and padded readback"),
     "vulkan-depth-regions": ((), "layers=3 round=1 checked=8388608 mismatches=0"),
     "vulkan-msaa": ((), "8192 pixels, 0 mismatches"),

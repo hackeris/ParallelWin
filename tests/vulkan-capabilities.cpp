@@ -77,6 +77,9 @@ int main() {
         EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, available.data()) == VK_SUCCESS);
         for (const auto& e : available) {
             EXPECT(std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_3_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME));
         }
@@ -158,6 +161,8 @@ int main() {
     EXPECT(features.shaderStorageImageExtendedFormats <= VK_TRUE);
     if (features.shaderStorageImageExtendedFormats) EXPECT(props.limits.maxPerStageDescriptorStorageImages > 0);
     other.shaderStorageImageExtendedFormats = VK_FALSE;
+    EXPECT(features.shaderInt16 <= VK_TRUE);
+    other.shaderInt16 = VK_FALSE;
     const VkPhysicalDeviceFeatures zero{};
     EXPECT(!std::memcmp(&other, &zero, sizeof(zero)));
     VkQueueFamilyProperties q{};
@@ -177,6 +182,7 @@ int main() {
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS);
     bool maintenance1 = false, maintenance2 = false, storageClass = false;
     bool requirements = false, dedicated = false, bind2 = false;
+    bool storage16 = false, storage8 = false, arithmetic = false;
     bool list = false, mutableSwap = false, maintenance3 = false, templates = false;
     if (count) {
         std::vector<VkExtensionProperties> extensions(count);
@@ -223,6 +229,15 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME)) {
                 EXPECT(!templates && e.specVersion == VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION);
                 templates = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME)) {
+                EXPECT(!storage16 && e.specVersion == VK_KHR_16BIT_STORAGE_SPEC_VERSION);
+                storage16 = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME)) {
+                EXPECT(!storage8 && e.specVersion == VK_KHR_8BIT_STORAGE_SPEC_VERSION);
+                storage8 = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) {
+                EXPECT(!arithmetic && e.specVersion == VK_KHR_SHADER_FLOAT16_INT8_SPEC_VERSION);
+                arithmetic = true;
             } else EXPECT(false);
         }
     }
@@ -243,7 +258,7 @@ int main() {
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
     features.geometryShader = VK_FALSE;
     for (auto* bit : {&features.vertexPipelineStoresAndAtomics, &features.fragmentStoresAndAtomics,
-                      &features.shaderStorageImageExtendedFormats}) {
+                      &features.shaderStorageImageExtendedFormats, &features.shaderInt16}) {
         if (*bit) continue;
         *bit = VK_TRUE;
         EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
@@ -376,6 +391,54 @@ int main() {
         EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     }
     std::printf("Maintenance3 %u\n", unsigned(maintenance3));
+    EXPECT(!(storage8 || storage16) || storageClass);
+    const char* small[] = {VK_KHR_16BIT_STORAGE_EXTENSION_NAME, VK_KHR_8BIT_STORAGE_EXTENSION_NAME,
+                           VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME};
+    for (uint32_t i = 0; i < 2; ++i) {
+        di.ppEnabledExtensionNames = small + i;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    }
+    LOAD(vkGetPhysicalDeviceFeatures2KHR);
+    VkPhysicalDeviceShaderFloat16Int8Features math{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    VkPhysicalDevice8BitStorageFeatures narrow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, &math};
+    VkPhysicalDevice16BitStorageFeatures wide{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &narrow};
+    VkPhysicalDeviceFeatures2 combined{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &wide};
+    VkBool32* fields[] = {&wide.storageBuffer16BitAccess, &wide.uniformAndStorageBuffer16BitAccess,
+                          &wide.storagePushConstant16, &wide.storageInputOutput16, &narrow.storageBuffer8BitAccess,
+                          &narrow.uniformAndStorageBuffer8BitAccess, &narrow.storagePushConstant8,
+                          &math.shaderFloat16, &math.shaderInt8};
+    for (auto* field : fields) *field = ~0u;
+    vkGetPhysicalDeviceFeatures2KHR(gpu, &combined);
+    EXPECT(combined.pNext == &wide && wide.pNext == &narrow && narrow.pNext == &math && !math.pNext);
+    EXPECT(storage16 == bool(wide.storageBuffer16BitAccess) && storage8 == bool(narrow.storageBuffer8BitAccess));
+    EXPECT(arithmetic == bool(math.shaderFloat16 || math.shaderInt8));
+    std::printf("Types int16=%u storage16=%u%u%u%u storage8=%u%u%u float16/int8=%u%u\n", features.shaderInt16,
+                *fields[0], *fields[1], *fields[2], *fields[3], *fields[4], *fields[5], *fields[6], *fields[7], *fields[8]);
+    VkBool32 advertised[9]{};
+    for (unsigned i = 0; i < 9; ++i) {
+        EXPECT(*fields[i] <= VK_TRUE);
+        advertised[i] = *fields[i];
+        *fields[i] = VK_FALSE;
+    }
+    std::vector<const char*> names;
+    if (storage8 || storage16) names.push_back(VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_EXTENSION_NAME);
+    if (storage16) names.push_back(small[0]);
+    if (storage8) names.push_back(small[1]);
+    if (arithmetic) names.push_back(small[2]);
+    di.pNext = &wide;
+    for (unsigned i = 0; i < 9; ++i) {
+        *fields[i] = VK_TRUE;
+        di.enabledExtensionCount = 0;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
+        di.ppEnabledExtensionNames = names.data();
+        di.enabledExtensionCount = uint32_t(names.size());
+        auto rc = vkCreateDevice(gpu, &di, nullptr, &dev);
+        EXPECT(rc == (advertised[i] ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT));
+        if (rc == VK_SUCCESS) destroy(dev, nullptr);
+        *fields[i] = VK_FALSE;
+    }
+    di.pNext = nullptr;
+    di.enabledExtensionCount = 1;
     EXPECT(!mutableSwap || (maintenance2 && list));
     const char* swap = VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME;
     di.ppEnabledExtensionNames = &swap;

@@ -79,8 +79,17 @@ static int test(PFN_vkGetInstanceProcAddr proc,const char* path,bool extension,b
         EXPECT(f.value.sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2&&f.value.pNext==&indexing.value);
         EXPECT(indexing.value.pNext==&storage.value && storage.intact() && arithmetic.intact());
         EXPECT(storage.value.pNext==&arithmetic.value && arithmetic.value.pNext==&draw.value && !draw.value.pNext);
-        EXPECT(!storage.value.storageBuffer16BitAccess && !storage.value.storageInputOutput16);
-        EXPECT(!arithmetic.value.shaderFloat16 && !arithmetic.value.shaderInt8);
+        auto available=[&](const char* name) {
+            for(const auto& e:advertised)if(!std::strcmp(e.extensionName,name))return true;
+            return false;
+        };
+        EXPECT(bool(storage.value.storageBuffer16BitAccess)==available(VK_KHR_16BIT_STORAGE_EXTENSION_NAME));
+        EXPECT(bool(arithmetic.value.shaderFloat16 || arithmetic.value.shaderInt8)==
+               available(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
+        // The next device opts out of both extensions, while still passing
+        // their disabled records in a longer application feature chain.
+        arithmetic.value={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,&draw.value};
+        storage.value={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,&arithmetic.value};
         EXPECT(!std::memcmp(&f.value.features,&core,sizeof(core)));
         EXPECT(!indexing.value.shaderSampledImageArrayNonUniformIndexing&&!indexing.value.descriptorBindingPartiallyBound&&
                !indexing.value.runtimeDescriptorArray&&draw.value.shaderDrawParameters==hasDraw);
@@ -139,8 +148,7 @@ static int test(PFN_vkGetInstanceProcAddr proc,const char* path,bool extension,b
         draw.value.shaderDrawParameters=VK_TRUE;
         EXPECT(vkCreateDevice(pd,&di,nullptr,&device)==VK_ERROR_FEATURE_NOT_PRESENT&&!device);
         draw.value.shaderDrawParameters=VK_FALSE;
-        // Unsupported records with no requested bits are harmless. Never
-        // accept actual feature requests simply because their type is known.
+        // A true bit requires explicit enablement of its extension.
         for(auto* bit:{&arithmetic.value.shaderFloat16,&arithmetic.value.shaderInt8,
                        &storage.value.storageBuffer16BitAccess,&storage.value.uniformAndStorageBuffer16BitAccess,
                        &storage.value.storagePushConstant16,&storage.value.storageInputOutput16}) {
