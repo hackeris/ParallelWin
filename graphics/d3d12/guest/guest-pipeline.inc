@@ -64,9 +64,10 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
         desc->StreamOutput.NumStrides || desc->InputLayout.NumElements > PW12_MAX_INPUT ||
         desc->IBStripCutValue || desc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ||
         desc->NumRenderTargets != 1 || desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality ||
-        desc->NodeMask > 1 || desc->DSVFormat != DXGI_FORMAT_UNKNOWN || desc->DepthStencilState.DepthEnable ||
+        desc->NodeMask > 1 ||
+        (desc->DSVFormat != DXGI_FORMAT_UNKNOWN && desc->DSVFormat != DXGI_FORMAT_D32_FLOAT) ||
+        (desc->DepthStencilState.DepthEnable && desc->DSVFormat == DXGI_FORMAT_UNKNOWN) ||
         desc->DepthStencilState.StencilEnable || desc->BlendState.AlphaToCoverageEnable ||
-        desc->BlendState.IndependentBlendEnable || desc->BlendState.RenderTarget[0].BlendEnable ||
         desc->BlendState.RenderTarget[0].LogicOpEnable ||
         desc->RasterizerState.FillMode != D3D12_FILL_MODE_SOLID || desc->RasterizerState.DepthBias ||
         desc->RasterizerState.DepthBiasClamp || desc->RasterizerState.SlopeScaledDepthBias ||
@@ -89,6 +90,19 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
                 r.y * sizeof(struct pw12_element) > PW12_MAX_READ - r.a[2] - r.a[3]))
         return E_INVALIDARG;
     uint32_t n = r.a[2] + r.a[3] + (uint32_t)r.y * sizeof(struct pw12_element);
+    uint32_t state_offset = n;
+    if (desc->DSVFormat != DXGI_FORMAT_UNKNOWN) {
+        r.a[5] |= PW12_PSO_DEPTH;
+        n += sizeof(struct pw12_depth);
+    }
+    if (desc->BlendState.RenderTarget[0].BlendEnable) {
+        r.a[5] |= PW12_PSO_BLEND;
+        n += sizeof(struct pw12_blend);
+    }
+    if (desc->BlendState.IndependentBlendEnable)
+        r.a[5] |= PW12_PSO_INDEPENDENT_BLEND;
+    if (n > PW12_MAX_READ)
+        return E_INVALIDARG;
     uint8_t *program = alloc_bytes(n);
     if (!program)
         return E_OUTOFMEMORY;
@@ -108,6 +122,20 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
         }
         strcpy(e.semantic, in->SemanticName);
         memcpy(program + r.a[2] + r.a[3] + i * sizeof(e), &e, sizeof(e));
+    }
+    if (r.a[5] & PW12_PSO_DEPTH) {
+        const D3D12_DEPTH_STENCIL_DESC *z = &desc->DepthStencilState;
+        struct pw12_depth depth = {desc->DSVFormat, !!z->DepthEnable,
+                                   z->DepthEnable ? z->DepthWriteMask : D3D12_DEPTH_WRITE_MASK_ZERO,
+                                   z->DepthEnable ? z->DepthFunc : D3D12_COMPARISON_FUNC_ALWAYS};
+        memcpy(program + state_offset, &depth, sizeof(depth));
+        state_offset += sizeof(depth);
+    }
+    if (r.a[5] & PW12_PSO_BLEND) {
+        const D3D12_RENDER_TARGET_BLEND_DESC *rt = desc->BlendState.RenderTarget;
+        struct pw12_blend blend = {rt->SrcBlend,      rt->DestBlend,      rt->BlendOp,
+                                   rt->SrcBlendAlpha, rt->DestBlendAlpha, rt->BlendOpAlpha};
+        memcpy(program + state_offset, &blend, sizeof(blend));
     }
     HRESULT hr =
         object_bytes(O, r, &table_PipelineState, &IID_ID3D12PipelineState, riid, pipeline_state, program, n);
@@ -177,11 +205,25 @@ static void STDMETHODCALLTYPE GraphicsCommandList_IASetPrimitiveTopology(
     if (c)
         c->a[0] = primitive_topology;
 }
+static void STDMETHODCALLTYPE GraphicsCommandList_OMSetBlendFactor(ID3D12GraphicsCommandList *This,
+                                                                   const FLOAT blend_factor[4]) {
+    cmd *c = record(O, PW12_BLEND_FACTOR);
+    if (!c)
+        return;
+    /* The public API resets to all ones on a null argument. The native
+     * backend expects an actual array. */
+    for (unsigned i = 0; i < 4; i++)
+        c->rgba[i] = blend_factor ? blend_factor[i] : 1.0f;
+}
 static void STDMETHODCALLTYPE GraphicsCommandList_OMSetRenderTargets(
     ID3D12GraphicsCommandList *This, UINT render_target_descriptor_count,
     const D3D12_CPU_DESCRIPTOR_HANDLE *render_target_descriptors, WINBOOL single_descriptor_handle,
     const D3D12_CPU_DESCRIPTOR_HANDLE *depth_stencil_descriptor) {
-    if (render_target_descriptor_count != 1 || !render_target_descriptors || depth_stencil_descriptor) {
+    if (!render_target_descriptor_count && !depth_stencil_descriptor) {
+        record(O, PW12_RTV);
+        return;
+    }
+    if (render_target_descriptor_count != 1 || !render_target_descriptors) {
         O->fault = E_INVALIDARG;
         return;
     }
@@ -197,6 +239,18 @@ static void STDMETHODCALLTYPE GraphicsCommandList_OMSetRenderTargets(
     c->id = h->heap.target[index];
     c->other = h->id;
     c->aux = index;
+    if (depth_stencil_descriptor) {
+        obj *dsv =
+            lookup_descriptor(depth_stencil_descriptor->ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, &index);
+        if (!dsv || !dsv->heap.target[index]) {
+            O->fault = E_INVALIDARG;
+            return;
+        }
+        c->a[0] = dsv->heap.target[index];
+        c->a[1] = dsv->id;
+        c->a[2] = index;
+        c->a[3] = dsv->heap.read_only[index];
+    }
 }
 static void STDMETHODCALLTYPE GraphicsCommandList_DrawInstanced(ID3D12GraphicsCommandList *This,
                                                                 UINT vertex_count_per_instance,
@@ -276,4 +330,34 @@ static void STDMETHODCALLTYPE GraphicsCommandList_IASetVertexBuffers(ID3D12Graph
     c->offset = (uint32_t)views->BufferLocation;
     c->a[0] = views->SizeInBytes;
     c->a[1] = views->StrideInBytes;
+}
+
+static void STDMETHODCALLTYPE GraphicsCommandList_IASetIndexBuffer(ID3D12GraphicsCommandList *This,
+                                                                   const D3D12_INDEX_BUFFER_VIEW *view) {
+    if (view && (!view->BufferLocation ||
+                 (view->Format != DXGI_FORMAT_R16_UINT && view->Format != DXGI_FORMAT_R32_UINT))) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    cmd *c = record(O, PW12_INDEX_BUFFER);
+    if (!c || !view)
+        return;
+    c->id = (uint32_t)(view->BufferLocation >> 32);
+    c->offset = (uint32_t)view->BufferLocation;
+    c->a[0] = view->SizeInBytes;
+    c->a[1] = view->Format;
+}
+static void STDMETHODCALLTYPE GraphicsCommandList_DrawIndexedInstanced(ID3D12GraphicsCommandList *This,
+                                                                       UINT count, UINT instances, UINT start,
+                                                                       INT base, UINT first_instance) {
+    if (!count || !instances)
+        return;
+    cmd *c = record(O, PW12_DRAW_INDEXED);
+    if (!c)
+        return;
+    c->a[0] = count;
+    c->a[1] = instances;
+    c->a[2] = start;
+    c->a[3] = (uint32_t)base;
+    c->a[4] = first_instance;
 }

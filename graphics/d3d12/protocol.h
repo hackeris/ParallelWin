@@ -53,6 +53,21 @@ enum pw12_op {
     PW12_WRITE_SRV,
     PW12_WRITE_CBV
 };
+enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV };
+enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };
+/* Optional pipeline state follows the input layout. Graphics request
+ * a[5] already uses bits 0 and 1 for rasterizer settings. */
+#define PW12_PSO_DEPTH (1u << 2)
+#define PW12_PSO_BLEND (1u << 3)
+#define PW12_PSO_INDEPENDENT_BLEND (1u << 4)
+struct pw12_depth {
+    uint32_t format, enabled, write_mask, comparison;
+};
+/* Blend state follows depth state when both are present. */
+struct pw12_blend {
+    uint32_t source, destination, operation;
+    uint32_t source_alpha, destination_alpha, operation_alpha;
+};
 enum pw12_command {
     PW12_CLEAR = 1,
     PW12_TRANSITION,
@@ -70,7 +85,11 @@ enum pw12_command {
     PW12_COPY_BUFFER,
     PW12_VERTEX_BUFFER,
     PW12_SET_HEAP,
-    PW12_SET_TABLE
+    PW12_SET_TABLE,
+    PW12_INDEX_BUFFER,
+    PW12_DRAW_INDEXED,
+    PW12_CLEAR_DEPTH,
+    PW12_BLEND_FACTOR
 };
 /* PW12_SERIALIZE may be followed by one pointer-free immutable sampler.
  * The visibility is PIXEL and the register space is zero. */
@@ -136,3 +155,5 @@ PW12_STATIC_ASSERT(sizeof(struct pw12_cmd) == 64, "wire command");
 PW12_STATIC_ASSERT(sizeof(struct pw12_element) == 64, "vertex element");
 PW12_STATIC_ASSERT(sizeof(struct pw12_sampler) == 44, "static sampler");
 PW12_STATIC_ASSERT(sizeof(struct pw12_range) == 12, "upload range");
+PW12_STATIC_ASSERT(sizeof(struct pw12_depth) == 16, "depth state");
+PW12_STATIC_ASSERT(sizeof(struct pw12_blend) == 24, "blend state");

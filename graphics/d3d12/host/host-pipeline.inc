@@ -55,6 +55,46 @@ static unsigned vertex_size(uint32_t format) {
         return 0;
     }
 }
+static int valid_blend_factor(unsigned factor, int alpha) {
+    /* Dual-source blending requires another pixel output and a separate
+     * hardware feature. Color factors are invalid for the alpha equation. */
+    switch (factor) {
+    case D3D12_BLEND_SRC_COLOR:
+    case D3D12_BLEND_INV_SRC_COLOR:
+    case D3D12_BLEND_DEST_COLOR:
+    case D3D12_BLEND_INV_DEST_COLOR:
+        return !alpha;
+    case D3D12_BLEND_ZERO:
+    case D3D12_BLEND_ONE:
+    case D3D12_BLEND_SRC_ALPHA:
+    case D3D12_BLEND_INV_SRC_ALPHA:
+    case D3D12_BLEND_DEST_ALPHA:
+    case D3D12_BLEND_INV_DEST_ALPHA:
+    case D3D12_BLEND_SRC_ALPHA_SAT:
+    case D3D12_BLEND_BLEND_FACTOR:
+    case D3D12_BLEND_INV_BLEND_FACTOR:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static HRESULT decode_blend(const uint8_t *bytes, D3D12_RENDER_TARGET_BLEND_DESC *rt) {
+    struct pw12_blend b;
+    memcpy(&b, bytes, sizeof(b));
+    if (!valid_blend_factor(b.source, 0) || !valid_blend_factor(b.destination, 0) ||
+        !valid_blend_factor(b.source_alpha, 1) || !valid_blend_factor(b.destination_alpha, 1) ||
+        b.operation < D3D12_BLEND_OP_ADD || b.operation > D3D12_BLEND_OP_MAX ||
+        b.operation_alpha < D3D12_BLEND_OP_ADD || b.operation_alpha > D3D12_BLEND_OP_MAX)
+        return OUT_OF_SCOPE;
+    rt->BlendEnable = TRUE;
+    rt->SrcBlend = (D3D12_BLEND)b.source;
+    rt->DestBlend = (D3D12_BLEND)b.destination;
+    rt->BlendOp = (D3D12_BLEND_OP)b.operation;
+    rt->SrcBlendAlpha = (D3D12_BLEND)b.source_alpha;
+    rt->DestBlendAlpha = (D3D12_BLEND)b.destination_alpha;
+    rt->BlendOpAlpha = (D3D12_BLEND_OP)b.operation_alpha;
+    return S_OK;
+}
 static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *payload, unsigned bytes) {
     struct slot *root = get(r->a[0], PW12_ROOT);
     if (!root || r->x > 1)
@@ -68,14 +108,36 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
         return ID3D12Device_CreateComputePipelineState(device, &p, &IID_ID3D12PipelineState,
                                                        (void **)&s->as.pso);
     }
+    unsigned extra = (r->a[5] & PW12_PSO_DEPTH) ? sizeof(struct pw12_depth) : 0;
+    if (r->a[5] & PW12_PSO_BLEND)
+        extra += sizeof(struct pw12_blend);
     if ((root->param_count && !root->table_resource) || !valid_color(r->a[1]) || r->a[2] > bytes ||
         r->a[3] > bytes - r->a[2] || r->y > PW12_MAX_INPUT ||
-        r->y * sizeof(struct pw12_element) != bytes - r->a[2] - r->a[3] || !dxbc(payload, r->a[2], 0) ||
+        r->y * sizeof(struct pw12_element) + extra != bytes - r->a[2] - r->a[3] || !dxbc(payload, r->a[2], 0) ||
         !dxbc(payload + r->a[2], r->a[3], 0) || r->a[4] < D3D12_CULL_MODE_NONE ||
-        r->a[4] > D3D12_CULL_MODE_BACK || r->a[5] > 3 || r->a[7] > 15)
+        r->a[4] > D3D12_CULL_MODE_BACK ||
+        (r->a[5] & ~(3u | PW12_PSO_DEPTH | PW12_PSO_BLEND | PW12_PSO_INDEPENDENT_BLEND)) || r->a[7] > 15)
         return E_INVALIDARG;
     s->format = r->a[1];
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p = {.pRootSignature = root->as.root, .NodeMask = (UINT)r->x};
+    const uint8_t *output_state = payload + bytes - extra;
+    if (r->a[5] & PW12_PSO_DEPTH) {
+        struct pw12_depth z;
+        memcpy(&z, output_state, sizeof(z));
+        if (z.format != DXGI_FORMAT_D32_FLOAT || z.enabled > 1 || z.write_mask > D3D12_DEPTH_WRITE_MASK_ALL ||
+            z.comparison < D3D12_COMPARISON_FUNC_NEVER || z.comparison > D3D12_COMPARISON_FUNC_ALWAYS)
+            return E_INVALIDARG;
+        s->depth_format = z.format;
+        s->depth_writes = z.enabled && z.write_mask == D3D12_DEPTH_WRITE_MASK_ALL;
+        p.DSVFormat = (DXGI_FORMAT)z.format;
+        p.DepthStencilState.DepthEnable = z.enabled;
+        p.DepthStencilState.DepthWriteMask = (D3D12_DEPTH_WRITE_MASK)z.write_mask;
+        p.DepthStencilState.DepthFunc = (D3D12_COMPARISON_FUNC)z.comparison;
+        output_state += sizeof(z);
+    }
+    if (r->a[5] & PW12_PSO_BLEND)
+        TRY(decode_blend(output_state, p.BlendState.RenderTarget));
+    p.BlendState.IndependentBlendEnable = (r->a[5] & PW12_PSO_INDEPENDENT_BLEND) != 0;
     struct pw12_element elements[PW12_MAX_INPUT];
     D3D12_INPUT_ELEMENT_DESC inputs[PW12_MAX_INPUT] = {0};
     if (r->y) {
@@ -116,6 +178,7 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     p.SampleDesc.Count = 1;
     return ID3D12Device_CreateGraphicsPipelineState(device, &p, &IID_ID3D12PipelineState, (void **)&s->as.pso);
 }
+#include "host-index.inc"
 static HRESULT publish_upload(struct slot *s, uint64_t offset, const uint8_t *bytes, unsigned n) {
     if (s->kind != PW12_UPLOAD || !n || offset > s->w || n > s->w - offset)
         return E_INVALIDARG;
@@ -124,11 +187,17 @@ static HRESULT publish_upload(struct slot *s, uint64_t offset, const uint8_t *by
     TRY(ID3D12Resource_Map(s->as.resource, 0, &empty, (void **)&dst));
     memcpy(dst + written.Begin, bytes, n);
     ID3D12Resource_Unmap(s->as.resource, 0, &written);
+    invalidate_indices(s, (uint32_t)offset, n);
     return S_OK;
 }
 struct command_state {
     struct slot *pso, *graphics, *compute, *rtv, *view_heap, *view;
     unsigned index;
+    struct slot *dsv;
+    unsigned depth_read_only;
+    struct slot *index_buffer;
+    unsigned index_offset, index_size, index_step, job_count;
+    struct index_job *jobs;
     unsigned viewport, scissor, topology, addresses, vertex_size, vertex_stride;
     uint64_t work;
 };
@@ -193,10 +262,39 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         st->index = c->aux;
         b->pinned[st->view - slots] = 1;
         break;
+    case PW12_BLEND_FACTOR:
+        for (unsigned i = 0; i < 4; ++i)
+            if (!isfinite(c->rgba[i]))
+                return E_INVALIDARG;
+        return S_OK;
+    case PW12_CLEAR_DEPTH:
+        if (!s || s->kind != PW12_IMAGE || s->format != DXGI_FORMAT_D32_FLOAT || !other ||
+            other->kind != PW12_HEAP || other->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV ||
+            c->aux >= other->w || states[s - slots] != D3D12_RESOURCE_STATE_DEPTH_WRITE ||
+            !isfinite(c->rgba[0]) || c->rgba[0] < 0 || c->rgba[0] > 1)
+            return E_INVALIDARG;
+        b->pinned[other - slots] = 1;
+        break;
     case PW12_RTV:
-        if (!s || s->kind != PW12_IMAGE || s->sampled || !other || other->kind != PW12_HEAP || other->views ||
+        st->dsv = NULL;
+        st->depth_read_only = 0;
+        if (!c->id && !c->other && !c->a[0]) {
+            st->rtv = NULL;
+            return S_OK;
+        }
+        if (!s || s->kind != PW12_IMAGE || !valid_color(s->format) || s->sampled || !other ||
+            other->kind != PW12_HEAP || other->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
             c->aux >= other->w)
             return E_INVALIDARG;
+        if (c->a[0]) {
+            struct slot *d = get(c->a[0], PW12_IMAGE), *h = get(c->a[1], PW12_HEAP);
+            if (!d || d->format != DXGI_FORMAT_D32_FLOAT || d->w != s->w || d->h != s->h || !h ||
+                h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV || c->a[2] >= h->w || c->a[3] > 1)
+                return E_INVALIDARG;
+            st->dsv = d;
+            st->depth_read_only = c->a[3];
+            b->pinned[d - slots] = b->pinned[h - slots] = 1;
+        }
         st->rtv = s;
         b->pinned[other - slots] = 1;
         break;
@@ -207,12 +305,36 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         st->vertex_size = c->a[0];
         st->vertex_stride = c->a[1];
         break;
+    case PW12_INDEX_BUFFER: {
+        if (!c->id) {
+            st->index_buffer = NULL;
+            return c->offset || c->a[0] || c->a[1] ? E_INVALIDARG : S_OK;
+        }
+        unsigned step = c->a[1] == DXGI_FORMAT_R16_UINT ? 2 : c->a[1] == DXGI_FORMAT_R32_UINT ? 4 : 0;
+        if (!s || s->kind != PW12_UPLOAD || !step || c->offset >= s->w || c->offset % step ||
+            c->a[0] > s->w - c->offset)
+            return E_INVALIDARG;
+        st->index_buffer = s;
+        st->index_offset = (unsigned)c->offset;
+        st->index_size = c->a[0];
+        st->index_step = step;
+        break;
+    }
+    case PW12_DRAW_INDEXED:
     case PW12_DRAW:
         if (!st->pso || st->pso->kind != PW12_GRAPHICS || !st->graphics ||
             get(st->pso->root, PW12_ROOT) != st->graphics || !st->rtv || st->rtv->format != st->pso->format ||
             states[st->rtv - slots] != D3D12_RESOURCE_STATE_RENDER_TARGET || !st->viewport || !st->scissor ||
             !st->topology)
             return E_INVALIDARG;
+        if ((st->dsv ? st->dsv->format : DXGI_FORMAT_UNKNOWN) != st->pso->depth_format)
+            return E_INVALIDARG;
+        if (st->dsv) {
+            unsigned expected =
+                st->depth_read_only ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            if (states[st->dsv - slots] != expected || (st->depth_read_only && st->pso->depth_writes))
+                return E_INVALIDARG;
+        }
         if (st->graphics->table_resource) {
             unsigned state = st->graphics->table_resource == PW12_IMAGE
                                  ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
@@ -224,9 +346,26 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         }
         if (c->a[0] > 65536 || c->a[1] > 1024)
             return OUT_OF_SCOPE;
-        if (c->a[0] && st->pso->element_end &&
-            (!st->vertex_stride ||
-             ((uint64_t)c->a[0] + c->a[2] - 1) * st->vertex_stride + st->pso->element_end > st->vertex_size))
+        if (c->op == PW12_DRAW_INDEXED) {
+            if (!st->index_buffer || !c->a[0] || !c->a[1] ||
+                (uint64_t)c->a[2] + c->a[0] > st->index_size / st->index_step)
+                return E_INVALIDARG;
+            if (st->pso->element_end) {
+                if (!st->vertex_stride || st->pso->element_end > st->vertex_size)
+                    return E_INVALIDARG;
+                unsigned count = 1 + (st->vertex_size - st->pso->element_end) / st->vertex_stride;
+                st->jobs[st->job_count++] =
+                    (struct index_job){.buffer = st->index_buffer,
+                                       .begin = st->index_offset + c->a[2] * st->index_step,
+                                       .count = c->a[0],
+                                       .step = st->index_step,
+                                       .vertices = count,
+                                       .base = (int32_t)c->a[3]};
+            }
+        } else if (c->a[0] && st->pso->element_end &&
+                   (!st->vertex_stride ||
+                    ((uint64_t)c->a[0] + c->a[2] - 1) * st->vertex_stride + st->pso->element_end >
+                        st->vertex_size))
             return E_INVALIDARG;
         st->work += (uint64_t)c->a[0] * c->a[1];
         return st->work <= 1048576 ? S_OK : OUT_OF_SCOPE;
@@ -267,6 +406,31 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
     b->pinned[s - slots] = 1;
     return S_OK;
 }
+/* RTV and DSV descriptors are consumed during recording. The packet keeps
+ * the resource and view selected at recording time, so subsequent rewrites
+ * of the same CPU descriptor do not change an already closed list. */
+static D3D12_CPU_DESCRIPTOR_HANDLE attachment_handle(uint32_t heap_id, unsigned index) {
+    struct slot *heap = get(heap_id, PW12_HEAP);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+    heap->as.heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap->as.heap, &cpu);
+    cpu.ptr += index * ID3D12Device_GetDescriptorHandleIncrementSize(device, heap->heap_type);
+    return cpu;
+}
+static D3D12_CPU_DESCRIPTOR_HANDLE color_handle(struct slot *image, uint32_t heap_id, unsigned index) {
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = attachment_handle(heap_id, index);
+    ID3D12Device_CreateRenderTargetView(device, image->as.resource, NULL, cpu);
+    return cpu;
+}
+static D3D12_CPU_DESCRIPTOR_HANDLE depth_handle(struct slot *image, uint32_t heap_id, unsigned index,
+                                                unsigned read_only) {
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = attachment_handle(heap_id, index);
+    D3D12_DEPTH_STENCIL_VIEW_DESC desc = {.Format = DXGI_FORMAT_D32_FLOAT,
+                                          .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D,
+                                          .Flags =
+                                              read_only ? D3D12_DSV_FLAG_READ_ONLY_DEPTH : D3D12_DSV_FLAG_NONE};
+    ID3D12Device_CreateDepthStencilView(device, image->as.resource, &desc, cpu);
+    return cpu;
+}
 static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
     struct slot *s = get(c->id, 0);
     switch (c->op) {
@@ -304,14 +468,24 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
         ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, gpu);
         break;
     }
+    case PW12_BLEND_FACTOR:
+        ID3D12GraphicsCommandList_OMSetBlendFactor(list, c->rgba);
+        break;
+    case PW12_CLEAR_DEPTH: {
+        D3D12_CPU_DESCRIPTOR_HANDLE dsv = depth_handle(s, c->other, c->aux, 0);
+        ID3D12GraphicsCommandList_ClearDepthStencilView(list, dsv, D3D12_CLEAR_FLAG_DEPTH, c->rgba[0], 0, 0,
+                                                        NULL);
+        break;
+    }
     case PW12_RTV: {
-        ID3D12DescriptorHeap *heap = get(c->other, PW12_HEAP)->as.heap;
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
-        heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &cpu);
-        cpu.ptr +=
-            c->aux * ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        ID3D12Device_CreateRenderTargetView(device, s->as.resource, NULL, cpu);
-        ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &cpu, FALSE, NULL);
+        if (!s) {
+            ID3D12GraphicsCommandList_OMSetRenderTargets(list, 0, NULL, FALSE, NULL);
+            break;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = color_handle(s, c->other, c->aux), dsv;
+        if (c->a[0])
+            dsv = depth_handle(get(c->a[0], PW12_IMAGE), c->a[1], c->a[2], c->a[3]);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, c->a[0] ? &dsv : NULL);
         break;
     }
     case PW12_VERTEX_BUFFER: {
@@ -320,6 +494,20 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
         ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &view);
         break;
     }
+    case PW12_INDEX_BUFFER: {
+        if (!s) {
+            ID3D12GraphicsCommandList_IASetIndexBuffer(list, NULL);
+            break;
+        }
+        D3D12_INDEX_BUFFER_VIEW view = {ID3D12Resource_GetGPUVirtualAddress(s->as.resource) + c->offset,
+                                        c->a[0], (DXGI_FORMAT)c->a[1]};
+        ID3D12GraphicsCommandList_IASetIndexBuffer(list, &view);
+        break;
+    }
+    case PW12_DRAW_INDEXED:
+        ID3D12GraphicsCommandList_DrawIndexedInstanced(list, c->a[0], c->a[1], c->a[2], (int32_t)c->a[3],
+                                                       c->a[4]);
+        break;
     case PW12_DRAW:
         ID3D12GraphicsCommandList_DrawInstanced(list, c->a[0], c->a[1], c->a[2], c->a[3]);
         break;

@@ -1,9 +1,17 @@
 static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant) {
-    static const char *const labels[] = {"vertex", "texture 1.0", "texture 1.1", "constant 1.0",
-                                         "constant 1.1"};
+    static const char *const labels[] = {"vertex",        "texture 1.0", "texture 1.1",    "constant 1.0",
+                                         "constant 1.1",  "indexed16",   "indexed32",      "depth LESS",
+                                         "depth GREATER", "blend alpha", "blend add mask", "blend dynamic",
+                                         "blend min max"};
     const char *label = labels[variant];
     int textured = variant == 1 || variant == 2;
-    int constant = variant >= 3 ? variant - 2 : 0;
+    int constant = variant == 3 || variant == 4 ? variant - 2 : 0;
+    int indexed = variant == 5 || variant == 6;
+    int with_depth = variant == 7 || variant == 8;
+    int reversed = variant == 8;
+    enum blend_test blend = variant >= 9 ? (enum blend_test)(variant - 8) : BLEND_NONE;
+    struct depth_test depth = {0};
+    struct index_test indices = {0};
     struct constant_test constants = {0};
     TRACE("test %s", label);
     struct sample_texture texture = {0};
@@ -44,6 +52,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
         d.PS = (D3D12_SHADER_BYTECODE){texture_ps, sizeof(texture_ps)};
     }
     d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    if (blend || reversed)
+        set_blend(&d.BlendState, blend ? blend : BLEND_ALPHA);
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     d.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
     d.RasterizerState.DepthClipEnable = TRUE;
@@ -52,6 +62,12 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
     d.NumRenderTargets = 1;
     d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     d.SampleDesc.Count = 1;
+    if (with_depth) {
+        d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        d.DepthStencilState.DepthEnable = TRUE;
+        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        d.DepthStencilState.DepthFunc = reversed ? D3D12_COMPARISON_FUNC_GREATER : D3D12_COMPARISON_FUNC_LESS;
+    }
     OK(ID3D12Device_CreateGraphicsPipelineState(dev, &d, &IID_ID3D12PipelineState, (void **)&pso));
     OK(ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator,
                                            (void **)&allocator));
@@ -101,32 +117,47 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
                                             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
                                             (void **)&dest));
     dst.pResource = dest;
-    float vertices[3][7] = {{-1, 1, 0, 1, 1, 0, 1}, {3, 1, 0, 1, 1, 0, 1}, {-1, -3, 0, 1, 1, 0, 1}};
+    float vertices[9][7] = {{-1, 1, 0, 1, 1, 0, 1}, {3, 1, 0, 1, 1, 0, 1}, {-1, -3, 0, 1, 1, 0, 1}};
+    if (blend)
+        for (unsigned i = 0; i < 3; ++i)
+            vertices[i][6] = blend == BLEND_DYNAMIC ? 0.0f : 64.0f / 255.0f;
+    if (with_depth) {
+        depth_vertices(vertices, reversed);
+        if (create_depth(dev, &depth, &image, &d, reversed))
+            return 2;
+    }
+    if (indexed) {
+        quad_vertices(vertices);
+        if (create_indices(dev, &indices, variant == 6))
+            return 2;
+    }
     if (textured)
         for (unsigned i = 0; i < 3; i++) {
             vertices[i][3] = i == 1 ? 2 : 0;
             vertices[i][4] = i == 2 ? 2 : 0;
         }
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    buffer.Width = sizeof(vertices);
+    buffer.Width = indexed || with_depth ? sizeof(vertices) : 3 * sizeof(vertices[0]);
     OK(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &buffer,
                                             D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
                                             (void **)&upload));
     D3D12_RANGE none = {0, 0};
     void *data = NULL;
     OK(ID3D12Resource_Map(upload, 0, &none, &data));
-    memcpy(data, vertices, sizeof(vertices));
+    memcpy(data, vertices, (SIZE_T)buffer.Width);
     if (constant != 2)
         ID3D12Resource_Unmap(upload, 0, NULL);
     if (constant && create_constant(dev, &constants, constant))
         return 2;
-    D3D12_VERTEX_BUFFER_VIEW vb = {ID3D12Resource_GetGPUVirtualAddress(upload), sizeof(vertices),
+    D3D12_VERTEX_BUFFER_VIEW vb = {ID3D12Resource_GetGPUVirtualAddress(upload), (UINT)buffer.Width,
                                    sizeof(vertices[0])};
     D3D12_VIEWPORT vp = {0, 0, w, height, 0, 1};
     D3D12_RECT sc = {1, 1, w - 1, height - 1};
     h.ptr += stride;
-    unsigned errors = 0, frames = constant ? 3 : 1;
+    unsigned errors = 0, frames = constant || indexed || with_depth ? 3 : 1;
     for (unsigned frame = 0; frame < frames; frame++) {
+        if (indices.mapped)
+            set_indices(&indices, frame);
         if (constant)
             update_constant(dev, &constants, constant, frame);
         if (!frame || constant == 2) {
@@ -143,12 +174,20 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
                 return 2;
             ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
             ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
-            ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &h, FALSE, NULL);
+            ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &h, FALSE,
+                                                         with_depth ? &depth.writable : NULL);
             FLOAT blue[] = {0, 0, 1, 1};
             ID3D12GraphicsCommandList_ClearRenderTargetView(list, h, blue, 0, NULL);
             ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &vb);
-            ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+            if (blend == BLEND_DYNAMIC)
+                draw_dynamic_blend(list, &sc);
+            else if (with_depth)
+                draw_depth(list, &depth, h, &sc);
+            else if (indexed)
+                draw_indices(list, &indices);
+            else
+                ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
             D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                         .Transition = {.pResource = color[1],
                                                        .Subresource = 0,
@@ -158,7 +197,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
             D3D12_TEXTURE_COPY_LOCATION src = {.pResource = color[1],
                                                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
             ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
-            if (constant) {
+            if (frames > 1) {
                 b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
                 b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
                 ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
@@ -193,6 +232,12 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
             for (unsigned x = 0; x < w; ++x) {
                 uint32_t value = ((const uint32_t *)data)[y * (dst.PlacedFootprint.Footprint.RowPitch / 4) + x];
                 uint32_t expected = (!x || !y || x == w - 1 || y == height - 1) ? 0xffff0000u : 0xff00ffffu;
+                if (indices.mapped && frame == 1 && x && y && x < w - 1 && y < height - 1)
+                    expected = 0xffffff00u;
+                if (with_depth && x >= w / 2 && y && x < w - 1 && y < height - 1)
+                    expected = 0xff00ff00u;
+                if (blend && x && y && x < w - 1 && y < height - 1)
+                    expected = blend_color(blend, x, w);
                 if (constant && x && y && x < w - 1 && y < height - 1)
                     expected = constant_color(frame, x, w);
                 if (textured && x && y && x < w - 1 && y < height - 1)
@@ -209,6 +254,10 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
     TRACE("%s %s size=%ux%u errors=%u RTV stride=%u fence=async+ready+null frames=%u", label,
           errors ? "FAIL" : "PASS", w, height, errors, stride, frames);
     ID3D12GraphicsCommandList_Release(list);
+    if (with_depth)
+        release_depth(&depth);
+    if (indexed)
+        release_indices(&indices);
     if (constant)
         release_constant(&constants);
     if (constant == 2)

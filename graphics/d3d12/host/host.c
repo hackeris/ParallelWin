@@ -54,7 +54,10 @@ struct slot {
     uint32_t saved_count, saved_capacity;
     unsigned sampled;
     unsigned table_resource;
+    D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
+    unsigned depth_format, depth_writes;
     struct pw12_range *views;
+    struct index_bounds *index_cache;
     command *saved;
     ID3D12Fence *retire;
     int released;
@@ -173,6 +176,7 @@ static void discard(struct slot *s) {
     IUnknown_Release(s->as.com);
     free(s->saved);
     free(s->views);
+    free(s->index_cache);
     allocated -= s->bytes;
     *s = (struct slot){.generation = s->generation};
 }
@@ -223,9 +227,15 @@ static HRESULT footprint(const request *r, response *out) {
     out->a[1] = fp.Footprint.RowPitch;
     return S_OK;
 }
+static int depth_state(unsigned state) {
+    return state == D3D12_RESOURCE_STATE_COMMON || state == D3D12_RESOURCE_STATE_DEPTH_READ ||
+           state == D3D12_RESOURCE_STATE_DEPTH_WRITE;
+}
 static HRESULT new_resource(const request *r, struct slot *s) {
     D3D12_HEAP_PROPERTIES heap = {.CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC desc;
+    D3D12_CLEAR_VALUE clear = {0};
+    const D3D12_CLEAR_VALUE *optimized = NULL;
     uint64_t bytes;
     if (s->kind == PW12_IMAGE) {
         s->w = r->a[0];
@@ -235,11 +245,26 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         s->format = r->a[2] ? r->a[2] : DXGI_FORMAT_R8G8B8A8_UNORM;
         s->state = r->a[2] ? r->a[3] : D3D12_RESOURCE_STATE_RENDER_TARGET;
-        if (r->a[4] > 1 || !valid_color(s->format))
+        if (r->a[4] > PW12_DEPTH ||
+            (r->a[4] == PW12_DEPTH ? s->format != DXGI_FORMAT_D32_FLOAT : !valid_color(s->format)))
             return E_INVALIDARG;
-        s->sampled = r->a[4];
+        s->sampled = r->a[4] == PW12_SAMPLED;
         desc = rgba(s->w, s->h, s->format);
-        if (s->sampled) {
+        if (r->a[4] == PW12_DEPTH) {
+            if (!depth_state(s->state) || r->a[6] > 1 ||
+                (r->a[5] & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) !=
+                    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                return E_INVALIDARG;
+            desc.Flags = (D3D12_RESOURCE_FLAGS)r->a[5];
+            if (r->a[6]) {
+                clear.Format = DXGI_FORMAT_D32_FLOAT;
+                memcpy(&clear.DepthStencil.Depth, r->a + 7, sizeof(float));
+                if (!isfinite(clear.DepthStencil.Depth) || clear.DepthStencil.Depth < 0 ||
+                    clear.DepthStencil.Depth > 1)
+                    return E_INVALIDARG;
+                optimized = &clear;
+            }
+        } else if (s->sampled) {
             if (s->state != D3D12_RESOURCE_STATE_COPY_DEST &&
                 s->state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
                 return E_INVALIDARG;
@@ -270,7 +295,7 @@ static HRESULT new_resource(const request *r, struct slot *s) {
     if (bytes > MAX_LIVE_BYTES - allocated)
         return E_OUTOFMEMORY;
     TRY(ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                             (D3D12_RESOURCE_STATES)s->state, NULL, &IID_ID3D12Resource,
+                                             (D3D12_RESOURCE_STATES)s->state, optimized, &IID_ID3D12Resource,
                                              (void **)&s->as.resource));
     allocated += bytes;
     s->bytes = bytes;
@@ -332,15 +357,19 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
         return new_resource(r, s);
     case PW12_HEAP: {
         s->w = r->a[1] ? r->a[1] : 1;
-        if (r->a[2] > 1 || r->a[0] > 1 || s->w > (r->a[2] ? PW12_MAX_VIEWS : PW12_MAX_RTV))
+        const int shader_visible = r->a[2] == PW12_HEAP_VIEWS;
+        if (r->a[2] > PW12_HEAP_DSV || r->a[0] > 1 || s->w > (shader_visible ? PW12_MAX_VIEWS : PW12_MAX_RTV))
             return E_INVALIDARG;
-        D3D12_DESCRIPTOR_HEAP_DESC d = {
-            .Type = r->a[2] ? D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-            .Flags = r->a[2] ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-            .NodeMask = r->a[0],
-            .NumDescriptors = s->w};
+        s->heap_type = shader_visible             ? D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                       : r->a[2] == PW12_HEAP_DSV ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV
+                                                  : D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        D3D12_DESCRIPTOR_HEAP_DESC d = {.Type = s->heap_type,
+                                        .Flags = shader_visible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                                                                : D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                                        .NodeMask = r->a[0],
+                                        .NumDescriptors = s->w};
         TRY(ID3D12Device_CreateDescriptorHeap(device, &d, &IID_ID3D12DescriptorHeap, (void **)&s->as.heap));
-        if (r->a[2]) {
+        if (shader_visible) {
             s->views = calloc(s->w, sizeof(*s->views));
             if (!s->views)
                 return E_OUTOFMEMORY;
@@ -358,7 +387,8 @@ static int valid_transition(uint32_t state) {
 }
 /* The command replay cache excludes mutable upload data. Validate every
  * referenced range before the first write, including on repeated executes. */
-static HRESULT publish_ranges(const uint8_t *data, unsigned count, unsigned bytes, const struct batch *batch) {
+static HRESULT publish_ranges(const uint8_t *data, unsigned count, unsigned bytes, const struct batch *batch,
+                              struct command_state *st) {
     struct pw12_range ranges[PW12_MAX_COMMANDS];
     memcpy(ranges, data, count * sizeof(*ranges));
     data += count * sizeof(*ranges);
@@ -374,7 +404,9 @@ static HRESULT publish_ranges(const uint8_t *data, unsigned count, unsigned byte
         return E_INVALIDARG;
     for (unsigned i = 0; i < count; ++i) {
         struct pw12_range *range = ranges + i;
-        TRY(publish_upload(get(range->resource, PW12_UPLOAD), range->offset, data, range->size));
+        struct slot *s = get(range->resource, PW12_UPLOAD);
+        TRY(publish_upload(s, range->offset, data, range->size));
+        locate_indices(st->jobs, st->job_count, s, range->offset, range->size, data);
         data += range->size;
     }
     return S_OK;
@@ -434,7 +466,8 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
         states[i] = slots[i].state;
     memset(b, 0, sizeof(*b));
     b->pinned[q - slots] = b->pinned[l - slots] = b->pinned[allocator - slots] = 1;
-    struct command_state st = {.pso = initial};
+    struct index_job jobs[PW12_MAX_COMMANDS];
+    struct command_state st = {.pso = initial, .jobs = jobs};
     if (initial)
         b->pinned[initial - slots] = 1;
     /* Preflight the entire packet before touching any native command list. */
@@ -452,7 +485,8 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
         switch (c->op) {
         case PW12_CLEAR: {
             struct slot *h = get(c->other, PW12_HEAP);
-            if (!h || h->views || c->aux >= h->w || *state != D3D12_RESOURCE_STATE_RENDER_TARGET)
+            if (!h || h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || !valid_color(img->format) ||
+                c->aux >= h->w || *state != D3D12_RESOURCE_STATE_RENDER_TARGET)
                 return E_INVALIDARG;
             for (unsigned j = 0; j < 4; ++j)
                 if (!isfinite(c->rgba[j]))
@@ -467,6 +501,9 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
                 if (c->a[1] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
                     c->a[1] != D3D12_RESOURCE_STATE_COPY_SOURCE)
                     return E_INVALIDARG;
+            } else if (img->format == DXGI_FORMAT_D32_FLOAT) {
+                if (!depth_state(c->a[1]))
+                    return E_INVALIDARG;
             } else if (img->sampled) {
                 if (c->a[1] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
                     c->a[1] != D3D12_RESOURCE_STATE_COPY_DEST)
@@ -479,7 +516,7 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
             bool upload = c->a[1] != 0;
             struct slot *buf = get(c->other, upload ? PW12_UPLOAD : PW12_READBACK);
             uint32_t pitch = c->a[0];
-            if (!buf || c->a[1] > 1 || img->sampled != upload ||
+            if (!buf || !valid_color(img->format) || c->a[1] > 1 || img->sampled != upload ||
                 *state != (upload ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
                 (c->offset & 511) || c->offset > buf->w || (pitch & 255) || pitch < img->w * 4u ||
                 pitch > PW12_MAX_UPLOAD ||
@@ -493,7 +530,9 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
         }
     }
     if (r->a[2])
-        TRY(publish_ranges(updates, r->a[2], r->a[3], b));
+        TRY(publish_ranges(updates, r->a[2], r->a[3], b, &st));
+    for (unsigned i = 0; i < st.job_count; ++i)
+        TRY(validate_indices(jobs + i));
     if (!l->recorded) {
         if (l->saved_capacity < r->a[1]) {
             command *replacement = realloc(l->saved, r->a[1] * sizeof(*cmds));
@@ -515,12 +554,7 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
             }
             struct slot *img = get(c->id, 0);
             if (c->op == PW12_CLEAR) {
-                ID3D12DescriptorHeap *heap = get(c->other, PW12_HEAP)->as.heap;
-                D3D12_CPU_DESCRIPTOR_HANDLE cpu;
-                heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &cpu);
-                cpu.ptr += c->aux * ID3D12Device_GetDescriptorHandleIncrementSize(
-                                        device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-                ID3D12Device_CreateRenderTargetView(device, img->as.resource, NULL, cpu);
+                D3D12_CPU_DESCRIPTOR_HANDLE cpu = color_handle(img, c->other, c->aux);
                 ID3D12GraphicsCommandList_ClearRenderTargetView(l->as.list, cpu, c->rgba, 0, NULL);
             } else if (c->op == PW12_TRANSITION) {
                 D3D12_RESOURCE_BARRIER brr = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -698,7 +732,8 @@ HRESULT pw12_present_objects(uint32_t qid, uint32_t imgid, ID3D12Device **dev, I
         return LOST;
     collect();
     struct slot *q = get(qid, PW12_QUEUE), *img = get(imgid, PW12_IMAGE);
-    if (!q || !img || img->state != D3D12_RESOURCE_STATE_PRESENT || (img->last_queue && img->last_queue != qid))
+    if (!q || !img || img->sampled || !valid_color(img->format) || img->state != D3D12_RESOURCE_STATE_PRESENT ||
+        (img->last_queue && img->last_queue != qid))
         return E_INVALIDARG;
     *dev = device;
     *queue = q->as.queue;

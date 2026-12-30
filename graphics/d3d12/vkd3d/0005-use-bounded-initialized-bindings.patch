@@ -44,7 +44,7 @@
 +                desc->NumDescriptors > VKD3D_PRIVATE_DESCRIPTOR_COUNT)
 +            return E_INVALIDARG;
 +    }
-+    else if (desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
++    else if (desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
 +        return E_NOTIMPL;
  
      if (FAILED(hr = d3d12_descriptor_heap_create(device, desc, &object)))

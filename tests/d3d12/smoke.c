@@ -28,6 +28,9 @@ static FILE *logfile;
 #include "pipeline-test.inc"
 #include "texture-test.inc"
 #include "constant-test.inc"
+#include "index-test.inc"
+#include "depth-test.inc"
+#include "blend-test.inc"
 #include "vertex-test.inc"
 #endif
 static int exercise(create_fn create) {
@@ -167,7 +170,7 @@ static int exercise(create_fn create) {
     int pipeline_rc = pipeline_test(dev, queue, allocator, list, fence, rtv);
     if (pipeline_rc)
         return pipeline_rc;
-    for (int variant = 0; variant < 5; variant++) {
+    for (int variant = 0; variant < 13; variant++) {
         int rc = vertex_test(dev, queue, variant);
         if (rc)
             return rc;

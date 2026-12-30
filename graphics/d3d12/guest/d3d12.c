@@ -55,6 +55,7 @@ struct obj {
         struct {
             D3D12_DESCRIPTOR_HEAP_DESC desc;
             uint32_t target[PW12_MAX_RTV];
+            uint8_t read_only[PW12_MAX_RTV];
             struct pw12_range *bindings;
         } heap;
         struct {
@@ -466,8 +467,8 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
             return UNSUPPORTED;
         if (desc->NumDescriptors > PW12_MAX_VIEWS)
             return E_INVALIDARG;
-    } else if (desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc->Flags ||
-               desc->NumDescriptors > PW12_MAX_RTV)
+    } else if ((desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) ||
+               desc->Flags || desc->NumDescriptors > PW12_MAX_RTV)
         return UNSUPPORTED;
     UINT stride = O->dev.strides[desc->Type];
     if (!stride || desc->NumDescriptors > 65536u / stride)
@@ -475,7 +476,9 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
     req r = MAKE(PW12_HEAP, 0);
     r.a[0] = desc->NodeMask;
     r.a[1] = desc->NumDescriptors;
-    r.a[2] = srv;
+    r.a[2] = srv                                            ? PW12_HEAP_VIEWS
+             : desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV ? PW12_HEAP_DSV
+                                                            : PW12_HEAP_RTV;
     HRESULT hr = CHILD(DescriptorHeap, r, riid, descriptor_heap);
     if (hr == S_OK) {
         obj *v = *descriptor_heap;
@@ -523,6 +526,22 @@ static void STDMETHODCALLTYPE Device_CreateRenderTargetView(ID3D12Device *This, 
     }
     heap->heap.target[index] = ((obj *)resource)->id;
 }
+static void STDMETHODCALLTYPE Device_CreateDepthStencilView(ID3D12Device *This, ID3D12Resource *resource,
+                                                            const D3D12_DEPTH_STENCIL_VIEW_DESC *desc,
+                                                            D3D12_CPU_DESCRIPTOR_HANDLE descriptor) {
+    uint32_t index;
+    obj *heap = lookup_descriptor(descriptor.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, &index);
+    if (!heap || !kind_of(resource, PW12_IMAGE) ||
+        ((obj *)resource)->resource.desc.Format != DXGI_FORMAT_D32_FLOAT ||
+        (desc && ((desc->Format != DXGI_FORMAT_UNKNOWN && desc->Format != DXGI_FORMAT_D32_FLOAT) ||
+                  desc->ViewDimension != D3D12_DSV_DIMENSION_TEXTURE2D || desc->Texture2D.MipSlice ||
+                  (desc->Flags & ~D3D12_DSV_FLAG_READ_ONLY_DEPTH)))) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    heap->heap.target[index] = ((obj *)resource)->id;
+    heap->heap.read_only[index] = desc && (desc->Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH);
+}
 static BOOL simple_resource(const D3D12_RESOURCE_DESC *d) {
     return d && d->Width && d->Height && !d->Alignment && d->DepthOrArraySize == 1 && d->MipLevels == 1 &&
            d->SampleDesc.Count == 1 && !d->SampleDesc.Quality;
@@ -538,12 +557,34 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
     ID3D12Device *This, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
     const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,
     const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID riid, void **resource) {
-    if (!heap_properties || !simple_resource(desc) || heap_flags || optimized_clear_value ||
+    if (!heap_properties || !simple_resource(desc) || heap_flags ||
+        (optimized_clear_value && desc->Format != DXGI_FORMAT_D32_FLOAT) ||
         heap_properties->CreationNodeMask > 1 || heap_properties->VisibleNodeMask > 1 ||
         heap_properties->CPUPageProperty || heap_properties->MemoryPoolPreference)
         return UNSUPPORTED;
     req r = {0};
-    if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && valid_image(desc)) {
+    if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && desc->Format == DXGI_FORMAT_D32_FLOAT) {
+        if (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc->Width > PW12_MAX_DIMENSION ||
+            desc->Height > PW12_MAX_DIMENSION || desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+            (desc->Flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) !=
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL ||
+            (initial_state != D3D12_RESOURCE_STATE_DEPTH_WRITE &&
+             initial_state != D3D12_RESOURCE_STATE_DEPTH_READ && initial_state != D3D12_RESOURCE_STATE_COMMON))
+            return UNSUPPORTED;
+        r.op = PW12_IMAGE;
+        r.a[0] = (uint32_t)desc->Width;
+        r.a[1] = desc->Height;
+        r.a[2] = desc->Format;
+        r.a[3] = initial_state;
+        r.a[4] = PW12_DEPTH;
+        r.a[5] = desc->Flags;
+        if (optimized_clear_value) {
+            if (optimized_clear_value->Format != desc->Format)
+                return E_INVALIDARG;
+            r.a[6] = 1;
+            memcpy(r.a + 7, &optimized_clear_value->DepthStencil.Depth, sizeof(float));
+        }
+    } else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && valid_image(desc)) {
         BOOL sampled = desc->Flags == D3D12_RESOURCE_FLAG_NONE;
         if (sampled ? (initial_state != D3D12_RESOURCE_STATE_COPY_DEST &&
                        initial_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
@@ -555,7 +596,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         r.a[1] = desc->Height;
         r.a[2] = desc->Format;
         r.a[3] = initial_state;
-        r.a[4] = sampled;
+        r.a[4] = sampled ? PW12_SAMPLED : PW12_COLOR;
     } else if (heap_properties->Type == D3D12_HEAP_TYPE_READBACK &&
                initial_state == D3D12_RESOURCE_STATE_COPY_DEST &&
                desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width <= PW12_MAX_READ &&
@@ -704,6 +745,26 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ClearRenderTargetView(ID3D12Gr
     c->aux = index;
     memcpy(c->rgba, color, sizeof(c->rgba));
 }
+static void STDMETHODCALLTYPE GraphicsCommandList_ClearDepthStencilView(ID3D12GraphicsCommandList *This,
+                                                                        D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+                                                                        D3D12_CLEAR_FLAGS flags, FLOAT depth,
+                                                                        UINT8 stencil, UINT rect_count,
+                                                                        const D3D12_RECT *rects) {
+    uint32_t index;
+    obj *heap = lookup_descriptor(dsv.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, &index);
+    if (!heap || !heap->heap.target[index] || heap->heap.read_only[index] || flags != D3D12_CLEAR_FLAG_DEPTH ||
+        rect_count) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    cmd *c = record(O, PW12_CLEAR_DEPTH);
+    if (!c)
+        return;
+    c->id = heap->heap.target[index];
+    c->other = heap->id;
+    c->aux = index;
+    c->rgba[0] = depth < 0 ? 0 : depth > 1 ? 1 : depth;
+}
 static void STDMETHODCALLTYPE GraphicsCommandList_ResourceBarrier(ID3D12GraphicsCommandList *This,
                                                                   UINT barrier_count,
                                                                   const D3D12_RESOURCE_BARRIER *barriers) {
@@ -785,12 +846,26 @@ static void add_upload(struct upload_range *ranges, unsigned *count, obj *resour
 }
 static HRESULT submit_mapped(req request, const obj *list) {
     struct upload_range ranges[PW12_MAX_COMMANDS];
+    const cmd *index_view = NULL;
     unsigned count = 0;
     for (unsigned i = 0; i < list->list.count; i++) {
         const cmd *c = &list->list.commands[i];
         uint32_t id = c->id;
         uint64_t begin = c->offset, n;
-        if (c->op == PW12_SET_TABLE) {
+        if (c->op == PW12_INDEX_BUFFER) {
+            index_view = c->id ? c : NULL;
+            continue;
+        }
+        if (c->op == PW12_DRAW_INDEXED) {
+            if (!index_view)
+                return E_INVALIDARG;
+            const unsigned step = index_view->a[1] == DXGI_FORMAT_R16_UINT ? 2 : 4;
+            if ((uint64_t)c->a[2] + c->a[0] > index_view->a[0] / step)
+                return E_INVALIDARG;
+            id = index_view->id;
+            begin = index_view->offset + (uint64_t)c->a[2] * step;
+            n = (uint64_t)c->a[0] * step;
+        } else if (c->op == PW12_SET_TABLE) {
             obj *heap = id % 256 < PW12_MAX_OBJECTS ? descriptor_heaps[id % 256] : NULL;
             if (!heap || heap->id != id || !heap->heap.bindings || c->aux >= heap->heap.desc.NumDescriptors)
                 return E_INVALIDARG;
