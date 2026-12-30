@@ -29,10 +29,11 @@ typedef struct obj obj;
         .op = (what), .id = (key)                                                                              \
     }
 #define TAG 0x62723132u
-#define RTV_BASE 0x5057000000000000ull
+#define CPU_BASE 0x5057000000000000ull
+#define GPU_BASE 0x5058000000000000ull
 static SRWLOCK transport_lock = SRWLOCK_INIT, device_lock = SRWLOCK_INIT;
 static obj *active_device;
-static obj *rtv_heaps[PW12_MAX_OBJECTS], *mapped_buffers[PW12_MAX_OBJECTS];
+static obj *descriptor_heaps[PW12_MAX_OBJECTS], *mapped_buffers[PW12_MAX_OBJECTS];
 static _Atomic int pw_fault;
 struct obj {
     void *table;
@@ -44,13 +45,17 @@ struct obj {
     WCHAR *name;
     union {
         struct {
-            UINT nodes, strides[4];
+            UINT nodes, strides[4], features;
         } dev;
         D3D12_COMMAND_QUEUE_DESC queue;
-        volatile LONG recording;
+        struct {
+            volatile LONG recording;
+            uint64_t epoch;
+        } allocator;
         struct {
             D3D12_DESCRIPTOR_HEAP_DESC desc;
             uint32_t target[PW12_MAX_RTV];
+            struct pw12_range *bindings;
         } heap;
         struct {
             D3D12_RESOURCE_DESC desc;
@@ -63,6 +68,8 @@ struct obj {
             uint32_t count;
             BOOL closed;
             obj *recording_allocator;
+            uint32_t allocator, initial_pso;
+            uint64_t epoch, serial;
         } list;
     };
 };
@@ -74,7 +81,12 @@ static void free_bytes(void *p) {
         HeapFree(GetProcessHeap(), 0, p);
 }
 extern int pw12_transport(const void *, uint32_t, void *, uint32_t *);
-static HRESULT send_bytes(req r, const void *items, uint32_t n, reply *result, void *data) {
+struct upload_range {
+    obj *resource;
+    uint32_t begin, end;
+};
+static HRESULT send_packet(req r, const void *items, uint32_t n, const struct upload_range *ranges,
+                           unsigned range_count, reply *result, void *data) {
     r.magic = PW12_QUERY;
     r.version = PW12_VERSION;
     if (r.op == PW12_EXECUTE && (!items || r.a[1] > PW12_MAX_COMMANDS))
@@ -82,30 +94,50 @@ static HRESULT send_bytes(req r, const void *items, uint32_t n, reply *result, v
     if (n > PW12_MAX_READ || (!items && n))
         return E_INVALIDARG;
     uint32_t bytes = sizeof(r) + n;
+    if (range_count) {
+        if (r.op != PW12_EXECUTE || range_count > r.a[1])
+            return E_INVALIDARG;
+        r.a[2] = range_count;
+        bytes += range_count * sizeof(struct pw12_range);
+        for (unsigned i = 0; i < range_count; ++i) {
+            uint32_t size = ranges[i].end - ranges[i].begin;
+            if (!size || bytes > PW12_MAX_BYTES || size > PW12_MAX_BYTES - bytes)
+                return E_INVALIDARG;
+            r.a[3] += size;
+            bytes += size;
+        }
+    }
     uint32_t count = sizeof(reply) + (r.op == PW12_MAP ? (uint32_t)r.y : 0);
     if (r.op == PW12_SERIALIZE)
         count = PW12_MAX_BYTES;
     if (count > PW12_MAX_BYTES)
         return E_INVALIDARG;
-    void *msg = &r;
     reply scratch, *resp = &scratch;
-    if (items) {
-        msg = alloc_bytes(bytes);
-        if (!msg)
-            return E_OUTOFMEMORY;
-        memcpy(msg, &r, sizeof(r));
-        memcpy((char *)msg + sizeof(r), items, bytes - sizeof(r));
-    }
     if (count > sizeof(reply)) {
         resp = alloc_bytes(count);
-        if (!resp) {
-            if (items)
-                free_bytes(msg);
+        if (!resp)
             return E_OUTOFMEMORY;
-        }
     }
     uint32_t got = count;
+    /* The transport serializes all messages. Reuse a single bounded staging
+     * area for variable payloads instead of allocating for each frame. */
+    static uint8_t packet[PW12_MAX_BYTES];
+    void *msg = &r;
     AcquireSRWLockExclusive(&transport_lock);
+    if (items) {
+        msg = packet;
+        memcpy(packet, &r, sizeof(r));
+        memcpy(packet + sizeof(r), items, n);
+        uint8_t *headers = packet + sizeof(r) + n;
+        uint8_t *dst = headers + range_count * sizeof(struct pw12_range);
+        for (unsigned i = 0; i < range_count; i++) {
+            const struct upload_range *u = ranges + i;
+            struct pw12_range header = {u->resource->id, u->begin, u->end - u->begin};
+            memcpy(headers + i * sizeof(header), &header, sizeof(header));
+            memcpy(dst, u->resource->resource.data + u->begin, header.size);
+            dst += header.size;
+        }
+    }
     int ok = pw12_transport(msg, bytes, resp, &got);
     ReleaseSRWLockExclusive(&transport_lock);
     HRESULT hr = LOST;
@@ -130,9 +162,10 @@ static HRESULT send_bytes(req r, const void *items, uint32_t n, reply *result, v
         pw_fault = 1;
     if (resp != &scratch)
         free_bytes(resp);
-    if (items)
-        free_bytes(msg);
     return hr;
+}
+static HRESULT send_bytes(req r, const void *items, uint32_t n, reply *result, void *data) {
+    return send_packet(r, items, n, NULL, 0, result, data);
 }
 static HRESULT rpc(req r, reply *out) {
     return send_bytes(r, NULL, 0, out, NULL);
@@ -142,9 +175,14 @@ static HRESULT publish(obj *resource, uint64_t start, uint64_t end) {
         return E_INVALIDARG;
     if (start == end)
         return S_OK;
-    req r = MAKE(PW12_PUBLISH, resource->id);
-    r.x = start;
-    return send_bytes(r, resource->resource.data + start, (uint32_t)(end - start), NULL, NULL);
+    while (start < end) {
+        req r = MAKE(PW12_PUBLISH, resource->id);
+        r.x = start;
+        uint32_t n = end - start > PW12_MAX_READ ? PW12_MAX_READ : (uint32_t)(end - start);
+        TRY(send_bytes(r, resource->resource.data + start, n, NULL, NULL));
+        start += n;
+    }
+    return S_OK;
 }
 static BOOL kind_of(const void *p, unsigned kind) {
     const obj *v = p;
@@ -181,7 +219,7 @@ static void end_recording(obj *v) {
     if (!allocator)
         return;
     v->list.recording_allocator = NULL;
-    InterlockedExchange(&allocator->recording, 0);
+    InterlockedExchange(&allocator->allocator.recording, 0);
     release(allocator);
 }
 static ULONG release(obj *v) {
@@ -195,8 +233,10 @@ static ULONG release(obj *v) {
     }
     if (refs)
         return refs;
-    if (v->kind == PW12_HEAP)
-        rtv_heaps[v->id % 256] = NULL;
+    if (v->kind == PW12_HEAP) {
+        descriptor_heaps[v->id % 256] = NULL;
+        free_bytes(v->heap.bindings);
+    }
     if (v->kind == PW12_LIST) {
         end_recording(v);
         free_bytes(v->list.commands);
@@ -327,6 +367,7 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
                     v->id = ret.id;
                     v->refs = 1;
                     v->dev.nodes = ret.a[0];
+                    v->dev.features = ret.a[5];
                     memcpy(v->dev.strides, ret.a + 1, sizeof(v->dev.strides));
                     *out = active_device = v;
                 }
@@ -384,7 +425,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandList(ID3D12Device *This, UI
     if (!kind_of(command_allocator, PW12_ALLOC))
         return E_INVALIDARG;
     obj *owner = (obj *)command_allocator;
-    if (InterlockedCompareExchange(&owner->recording, 1, 0))
+    if (InterlockedCompareExchange(&owner->allocator.recording, 1, 0))
         return E_INVALIDARG;
     req r = MAKE(PW12_LIST, 0);
     r.a[0] = ((obj *)command_allocator)->id;
@@ -402,7 +443,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandList(ID3D12Device *This, UI
             return E_OUTOFMEMORY;
         }
     } else {
-        InterlockedExchange(&owner->recording, 0);
+        InterlockedExchange(&owner->allocator.recording, 0);
     }
     return hr;
 }
@@ -417,32 +458,55 @@ static HRESULT STDMETHODCALLTYPE Device_CreateFence(ID3D12Device *This, UINT64 i
 static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
                                                              const D3D12_DESCRIPTOR_HEAP_DESC *desc,
                                                              REFIID riid, void **descriptor_heap) {
-    if (!desc || desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || !desc->NumDescriptors ||
-        desc->NumDescriptors > PW12_MAX_RTV || desc->Flags || desc->NodeMask > 1)
+    if (!desc || !desc->NumDescriptors || desc->NodeMask > 1)
+        return E_INVALIDARG;
+    BOOL srv = desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    if (srv) {
+        if (desc->Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+            return UNSUPPORTED;
+        if (desc->NumDescriptors > PW12_MAX_VIEWS)
+            return E_INVALIDARG;
+    } else if (desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc->Flags ||
+               desc->NumDescriptors > PW12_MAX_RTV)
         return UNSUPPORTED;
+    UINT stride = O->dev.strides[desc->Type];
+    if (!stride || desc->NumDescriptors > 65536u / stride)
+        return E_INVALIDARG;
     req r = MAKE(PW12_HEAP, 0);
     r.a[0] = desc->NodeMask;
     r.a[1] = desc->NumDescriptors;
+    r.a[2] = srv;
     HRESULT hr = CHILD(DescriptorHeap, r, riid, descriptor_heap);
     if (hr == S_OK) {
         obj *v = *descriptor_heap;
+        if (srv) {
+            v->heap.bindings = alloc_bytes(desc->NumDescriptors * sizeof(*v->heap.bindings));
+            if (!v->heap.bindings) {
+                release(v);
+                *descriptor_heap = NULL;
+                return E_OUTOFMEMORY;
+            }
+        }
         v->heap.desc = *desc;
-        rtv_heaps[v->id % 256] = v;
+        descriptor_heaps[v->id % 256] = v;
     }
     return hr;
 }
-static obj *lookup_rtv(D3D12_CPU_DESCRIPTOR_HANDLE cpu, uint32_t *index) {
-    uint32_t id = (uint32_t)(cpu.ptr >> 16), offset = (uint32_t)(cpu.ptr & 65535);
-    if ((cpu.ptr >> 48) != (RTV_BASE >> 48) || id % 256 >= PW12_MAX_OBJECTS)
+static obj *lookup_descriptor(uint64_t ptr, uint64_t base, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t *index) {
+    uint32_t id = (uint32_t)(ptr >> 16), offset = (uint32_t)(ptr & 65535);
+    if ((ptr >> 48) != (base >> 48) || id % 256 >= PW12_MAX_OBJECTS)
         return NULL;
-    obj *heap = rtv_heaps[id % 256];
-    if (!heap || heap->id != id)
+    obj *heap = descriptor_heaps[id % 256];
+    if (!heap || heap->id != id || heap->heap.desc.Type != type)
         return NULL;
-    UINT stride = heap->owner->dev.strides[D3D12_DESCRIPTOR_HEAP_TYPE_RTV];
+    UINT stride = heap->owner->dev.strides[type];
     if (!stride || offset % stride || offset / stride >= heap->heap.desc.NumDescriptors)
         return NULL;
     *index = offset / stride;
     return heap;
+}
+static obj *lookup_rtv(D3D12_CPU_DESCRIPTOR_HANDLE cpu, uint32_t *index) {
+    return lookup_descriptor(cpu.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, index);
 }
 static void STDMETHODCALLTYPE Device_CreateRenderTargetView(ID3D12Device *This, ID3D12Resource *resource,
                                                             const D3D12_RENDER_TARGET_VIEW_DESC *desc,
@@ -450,6 +514,7 @@ static void STDMETHODCALLTYPE Device_CreateRenderTargetView(ID3D12Device *This, 
     uint32_t index = 0;
     obj *heap = lookup_rtv(descriptor, &index);
     if (!heap || !kind_of(resource, PW12_IMAGE) ||
+        ((obj *)resource)->resource.desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ||
         (desc && (desc->Format != ((obj *)resource)->resource.desc.Format ||
                   desc->ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D || desc->Texture2D.MipSlice ||
                   desc->Texture2D.PlaneSlice))) {
@@ -467,7 +532,7 @@ static BOOL valid_image(const D3D12_RESOURCE_DESC *d) {
            d->Width <= PW12_MAX_DIMENSION && d->Height <= PW12_MAX_DIMENSION &&
            d->Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
            (d->Format == DXGI_FORMAT_R8G8B8A8_UNORM || d->Format == DXGI_FORMAT_B8G8R8A8_UNORM) &&
-           d->Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+           (d->Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET || d->Flags == D3D12_RESOURCE_FLAG_NONE);
 }
 static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
     ID3D12Device *This, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
@@ -478,15 +543,19 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         heap_properties->CPUPageProperty || heap_properties->MemoryPoolPreference)
         return UNSUPPORTED;
     req r = {0};
-    if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT &&
-        (initial_state == D3D12_RESOURCE_STATE_RENDER_TARGET ||
-         initial_state == D3D12_RESOURCE_STATE_PRESENT) &&
-        valid_image(desc)) {
+    if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && valid_image(desc)) {
+        BOOL sampled = desc->Flags == D3D12_RESOURCE_FLAG_NONE;
+        if (sampled ? (initial_state != D3D12_RESOURCE_STATE_COPY_DEST &&
+                       initial_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                    : (initial_state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                       initial_state != D3D12_RESOURCE_STATE_PRESENT))
+            return UNSUPPORTED;
         r.op = PW12_IMAGE;
         r.a[0] = (uint32_t)desc->Width;
         r.a[1] = desc->Height;
         r.a[2] = desc->Format;
         r.a[3] = initial_state;
+        r.a[4] = sampled;
     } else if (heap_properties->Type == D3D12_HEAP_TYPE_READBACK &&
                initial_state == D3D12_RESOURCE_STATE_COPY_DEST &&
                desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width <= PW12_MAX_READ &&
@@ -494,13 +563,13 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
                desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR && !desc->Flags) {
         r.op = PW12_READBACK;
         r.x = desc->Width;
-    } else if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width <= PW12_MAX_READ &&
+    } else if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width <= PW12_MAX_UPLOAD &&
                desc->Height == 1 && desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
                desc->Format == DXGI_FORMAT_UNKNOWN) {
         if (heap_properties->Type == D3D12_HEAP_TYPE_UPLOAD &&
             initial_state == D3D12_RESOURCE_STATE_GENERIC_READ && !desc->Flags)
             r.op = PW12_UPLOAD;
-        else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT &&
+        else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && desc->Width <= PW12_MAX_READ &&
                  initial_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
                  desc->Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
             r.op = PW12_BUFFER;
@@ -531,6 +600,7 @@ static void STDMETHODCALLTYPE Device_GetCopyableFootprints(ID3D12Device *This, c
     r.a[0] = (uint32_t)desc->Width;
     r.a[1] = desc->Height;
     r.a[2] = desc->Format;
+    r.a[4] = desc->Flags == D3D12_RESOURCE_FLAG_NONE;
     r.x = base_offset;
     reply out;
     if (FAILED(rpc(r, &out)))
@@ -550,10 +620,13 @@ static void STDMETHODCALLTYPE Device_GetCopyableFootprints(ID3D12Device *This, c
         *total_bytes = out.y;
 }
 static HRESULT STDMETHODCALLTYPE CommandAllocator_Reset(ID3D12CommandAllocator *This) {
-    if (InterlockedCompareExchange(&O->recording, -1, 0))
+    if (InterlockedCompareExchange(&O->allocator.recording, -1, 0))
         return E_FAIL;
-    HRESULT hr = rpc(MAKE(PW12_RESET_ALLOC, O->id), NULL);
-    InterlockedExchange(&O->recording, 0);
+    reply out;
+    HRESULT hr = rpc(MAKE(PW12_RESET_ALLOC, O->id), &out);
+    if (SUCCEEDED(hr))
+        O->allocator.epoch = out.x;
+    InterlockedExchange(&O->allocator.recording, 0);
     return hr;
 }
 static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GraphicsCommandList_GetType(ID3D12GraphicsCommandList *This) {
@@ -577,16 +650,26 @@ static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Reset(ID3D12GraphicsCommand
         return E_INVALIDARG;
     if (initial_state && !kind_of(initial_state, PW12_GRAPHICS) && !kind_of(initial_state, PW12_COMPUTE))
         return E_INVALIDARG;
-    req r = MAKE(PW12_RESET_LIST, O->id);
-    r.a[0] = ((obj *)allocator)->id;
-    r.a[1] = initial_state ? ((obj *)initial_state)->id : 0;
     obj *owner = (obj *)allocator;
-    if (InterlockedCompareExchange(&owner->recording, 1, 0))
+    if (InterlockedCompareExchange(&owner->allocator.recording, 1, 0))
         return E_INVALIDARG;
-    HRESULT hr = rpc(r, NULL);
-    if (FAILED(hr)) {
-        InterlockedExchange(&owner->recording, 0);
-        return hr;
+    uint32_t pso = initial_state ? ((obj *)initial_state)->id : 0;
+    if (O->owner->dev.features & PW12_BATCHED_EXECUTE) {
+        /* No native recording occurs before Execute. Keep this list reset
+         * local, including the allocator generation at recording time. */
+        O->list.allocator = owner->id;
+        O->list.epoch = owner->allocator.epoch;
+        O->list.initial_pso = pso;
+        ++O->list.serial;
+    } else {
+        req r = MAKE(PW12_RESET_LIST, O->id);
+        r.a[0] = owner->id;
+        r.a[1] = pso;
+        HRESULT hr = rpc(r, NULL);
+        if (FAILED(hr)) {
+            InterlockedExchange(&owner->allocator.recording, 0);
+            return hr;
+        }
     }
     retain(owner);
     O->list.recording_allocator = owner;
@@ -650,15 +733,21 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyTextureRegion(ID3D12Graphi
                                                                     UINT dst_x, UINT dst_y, UINT dst_z,
                                                                     const D3D12_TEXTURE_COPY_LOCATION *src,
                                                                     const D3D12_BOX *src_box) {
-    if (!src || !dst || src_box || dst_x || dst_y || dst_z ||
-        src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
-        dst->Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT || src->SubresourceIndex ||
-        !kind_of(src->pResource, PW12_IMAGE) || !kind_of(dst->pResource, PW12_READBACK)) {
+    if (!src || !dst || src_box || dst_x || dst_y || dst_z) {
         O->fault = E_INVALIDARG;
         return;
     }
-    const D3D12_SUBRESOURCE_FOOTPRINT *f = &dst->PlacedFootprint.Footprint;
-    obj *img = (obj *)src->pResource;
+    BOOL upload = src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    const D3D12_TEXTURE_COPY_LOCATION *buf = upload ? src : dst, *tex = upload ? dst : src;
+    if (tex->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
+        buf->Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT || tex->SubresourceIndex ||
+        !kind_of(tex->pResource, PW12_IMAGE) ||
+        !kind_of(buf->pResource, upload ? PW12_UPLOAD : PW12_READBACK)) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    const D3D12_SUBRESOURCE_FOOTPRINT *f = &buf->PlacedFootprint.Footprint;
+    obj *img = (obj *)tex->pResource;
     if (f->Format != img->resource.desc.Format || f->Width != img->resource.desc.Width ||
         f->Height != img->resource.desc.Height || f->Depth != 1) {
         O->fault = E_INVALIDARG;
@@ -668,14 +757,94 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyTextureRegion(ID3D12Graphi
     if (!c)
         return;
     c->id = img->id;
-    c->other = ((obj *)dst->pResource)->id;
-    c->offset = dst->PlacedFootprint.Offset;
+    c->other = ((obj *)buf->pResource)->id;
+    c->offset = buf->PlacedFootprint.Offset;
     c->a[0] = f->RowPitch;
+    c->a[1] = upload;
+    c->a[2] = f->Height;
+    c->a[3] = f->Width;
 }
-static D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE CommandQueue_GetDesc(ID3D12CommandQueue *This,
-                                                                        D3D12_COMMAND_QUEUE_DESC *__ret) {
-    *__ret = O->queue;
-    return __ret;
+/* Persistent mappings have no explicit write boundary. Coalesce overlapping
+ * or adjacent reads, preserving the gaps in a ring buffer that another
+ * frame may still be using. Only CPU uploads are eligible. */
+static void add_upload(struct upload_range *ranges, unsigned *count, obj *resource, uint32_t begin,
+                       uint32_t end) {
+    for (unsigned i = 0; i < *count;) {
+        struct upload_range *r = ranges + i;
+        if (r->resource != resource || end < r->begin || begin > r->end) {
+            i++;
+            continue;
+        }
+        if (r->begin < begin)
+            begin = r->begin;
+        if (r->end > end)
+            end = r->end;
+        *r = ranges[--*count];
+    }
+    ranges[(*count)++] = (struct upload_range){resource, begin, end};
+}
+static HRESULT submit_mapped(req request, const obj *list) {
+    struct upload_range ranges[PW12_MAX_COMMANDS];
+    unsigned count = 0;
+    for (unsigned i = 0; i < list->list.count; i++) {
+        const cmd *c = &list->list.commands[i];
+        uint32_t id = c->id;
+        uint64_t begin = c->offset, n;
+        if (c->op == PW12_SET_TABLE) {
+            obj *heap = id % 256 < PW12_MAX_OBJECTS ? descriptor_heaps[id % 256] : NULL;
+            if (!heap || heap->id != id || !heap->heap.bindings || c->aux >= heap->heap.desc.NumDescriptors)
+                return E_INVALIDARG;
+            const struct pw12_range *binding = heap->heap.bindings + c->aux;
+            if (!binding->size)
+                continue;
+            id = binding->resource;
+            begin = binding->offset;
+            n = binding->size;
+        } else if (c->op == PW12_COPY_TEXTURE && c->a[1]) {
+            id = c->other;
+            if (!c->a[2] || c->a[2] > PW12_MAX_DIMENSION || c->a[3] > PW12_MAX_DIMENSION)
+                return E_INVALIDARG;
+            n = (uint64_t)(c->a[2] - 1) * c->a[0] + c->a[3] * 4u;
+        } else if (c->op == PW12_COPY_BUFFER || c->op == PW12_VERTEX_BUFFER)
+            n = c->a[0];
+        else if (c->op == PW12_ADDRESS)
+            n = UINT64_MAX;
+        else
+            continue;
+        unsigned slot = id % 256;
+        if (slot >= PW12_MAX_OBJECTS)
+            return E_INVALIDARG;
+        obj *v = mapped_buffers[slot];
+        if (!v || v->id != id || v->kind != PW12_UPLOAD)
+            continue;
+        uint64_t size = v->resource.desc.Width;
+        if (begin > size)
+            return E_INVALIDARG;
+        if (n == UINT64_MAX)
+            n = size - begin;
+        if (n > size - begin)
+            return E_INVALIDARG;
+        if (n)
+            add_upload(ranges, &count, v, (uint32_t)begin, (uint32_t)(begin + n));
+    }
+    uint32_t command_bytes = list->list.count * sizeof(cmd);
+    uint32_t remaining = (list->owner->dev.features & PW12_BATCHED_EXECUTE) ? PW12_MAX_READ - command_bytes : 0;
+    unsigned attached = 0;
+    for (unsigned i = 0; i < count; i++) {
+        struct upload_range r = ranges[i];
+        /* Send large updates in full packets and append small updates and
+         * the final fragment to ExecuteCommandLists in the same round trip. */
+        while (r.begin < r.end && sizeof(struct pw12_range) + r.end - r.begin > remaining) {
+            uint32_t next = r.end - r.begin > PW12_MAX_READ ? r.begin + PW12_MAX_READ : r.end;
+            TRY(publish(r.resource, r.begin, next));
+            r.begin = next;
+        }
+        if (r.begin < r.end) {
+            remaining -= sizeof(struct pw12_range) + r.end - r.begin;
+            ranges[attached++] = r;
+        }
+    }
+    return send_packet(request, list->list.commands, command_bytes, ranges, attached, NULL, NULL);
 }
 static void STDMETHODCALLTYPE CommandQueue_ExecuteCommandLists(ID3D12CommandQueue *This,
                                                                UINT command_list_count,
@@ -692,21 +861,18 @@ static void STDMETHODCALLTYPE CommandQueue_ExecuteCommandLists(ID3D12CommandQueu
     req r = MAKE(PW12_EXECUTE, O->id);
     r.a[0] = l->id;
     r.a[1] = l->list.count;
-    uint8_t sent[PW12_MAX_OBJECTS] = {0};
-    for (unsigned i = 0; i < l->list.count; ++i) {
-        cmd *c = &l->list.commands[i];
-        if ((c->op != PW12_ADDRESS && c->op != PW12_COPY_BUFFER && c->op != PW12_VERTEX_BUFFER) ||
-            c->id % 256 >= PW12_MAX_OBJECTS)
-            continue;
-        obj *v = mapped_buffers[c->id % 256];
-        if (v && v->kind == PW12_UPLOAD && v->id == c->id && !sent[c->id % 256]) {
-            O->fault = publish(v, 0, v->resource.desc.Width);
-            if (FAILED(O->fault))
-                return;
-            sent[c->id % 256] = 1;
-        }
-    }
-    O->fault = send_bytes(r, l->list.commands, l->list.count * sizeof(cmd), NULL, NULL);
+    r.a[4] = l->list.allocator;
+    r.a[5] = l->list.initial_pso;
+    r.x = l->list.epoch;
+    r.y = l->list.serial;
+    O->fault = submit_mapped(r, l);
+}
+#include "guest-events.inc"
+static HRESULT signal_fence(req request) {
+    HRESULT hr = rpc(request, NULL);
+    if (SUCCEEDED(hr))
+        WakeConditionVariable(&event_wake);
+    return hr;
 }
 static HRESULT STDMETHODCALLTYPE CommandQueue_Signal(ID3D12CommandQueue *This, ID3D12Fence *fence,
                                                      UINT64 value) {
@@ -717,7 +883,7 @@ static HRESULT STDMETHODCALLTYPE CommandQueue_Signal(ID3D12CommandQueue *This, I
     req r = MAKE(PW12_SIGNAL, O->id);
     r.a[0] = ((obj *)fence)->id;
     r.x = value;
-    return rpc(r, NULL);
+    return signal_fence(r);
 }
 static UINT64 STDMETHODCALLTYPE Fence_GetCompletedValue(ID3D12Fence *This) {
     reply out;
@@ -726,7 +892,7 @@ static UINT64 STDMETHODCALLTYPE Fence_GetCompletedValue(ID3D12Fence *This) {
 static HRESULT STDMETHODCALLTYPE Fence_Signal(ID3D12Fence *This, UINT64 value) {
     req r = MAKE(PW12_SIGNAL_CPU, O->id);
     r.x = value;
-    return rpc(r, NULL);
+    return signal_fence(r);
 }
 static D3D12_RESOURCE_DESC *STDMETHODCALLTYPE Resource_GetDesc(ID3D12Resource *This,
                                                                D3D12_RESOURCE_DESC *__ret) {
@@ -795,12 +961,14 @@ static D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE DescriptorHeap_GetDesc(ID3D
 }
 static D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE DescriptorHeap_GetCPUDescriptorHandleForHeapStart(
     ID3D12DescriptorHeap *This, D3D12_CPU_DESCRIPTOR_HANDLE *__ret) {
-    __ret->ptr = RTV_BASE | ((uint64_t)O->id << 16);
+    __ret->ptr = CPU_BASE | ((uint64_t)O->id << 16);
     return __ret;
 }
 static D3D12_GPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE DescriptorHeap_GetGPUDescriptorHandleForHeapStart(
     ID3D12DescriptorHeap *This, D3D12_GPU_DESCRIPTOR_HANDLE *__ret) {
-    __ret->ptr = 0;
+    __ret->ptr = O->heap.desc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                     ? GPU_BASE | ((uint64_t)O->id << 16)
+                     : 0;
     return __ret;
 }
 /* DXGI uses opaque IDs only. A foreign COM object is recognized by its
@@ -820,5 +988,5 @@ HRESULT WINAPI ParallelWinD3D12ObjectV1(IUnknown *object, UINT kind, UINT *id) {
     return S_OK;
 }
 #include "guest-pipeline.inc"
-#include "guest-events.inc"
+#include "guest-texture.inc"
 #include "com-tables.h"

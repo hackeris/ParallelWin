@@ -1,5 +1,12 @@
-static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
-    TRACE("test vertex buffer, RTV stride and fence event");
+static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant) {
+    static const char *const labels[] = {"vertex", "texture 1.0", "texture 1.1", "constant 1.0",
+                                         "constant 1.1"};
+    const char *label = labels[variant];
+    int textured = variant == 1 || variant == 2;
+    int constant = variant >= 3 ? variant - 2 : 0;
+    struct constant_test constants = {0};
+    TRACE("test %s", label);
+    struct sample_texture texture = {0};
     D3D12_ROOT_SIGNATURE_DESC rs = {.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     ID3D12RootSignature *root = NULL;
     ID3D12PipelineState *pso = NULL;
@@ -9,7 +16,13 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
     ID3D12DescriptorHeap *heap = NULL;
     ID3D12Resource *upload = NULL, *dest = NULL, *color[2] = {NULL, NULL};
     ID3DBlob *blob = NULL;
-    OK(serialize(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
+    if (constant) {
+        OK(constant_signature(&blob, constant));
+    } else if (textured) {
+        OK(texture_signature(&blob, variant));
+    } else {
+        OK(serialize(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
+    }
     OK(ID3D12Device_CreateRootSignature(dev, 0, ID3D10Blob_GetBufferPointer(blob),
                                         ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature,
                                         (void **)&root));
@@ -21,6 +34,15 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
                                             .InputLayout = {layout, 2},
                                             .VS = {vertex_vs, sizeof(vertex_vs)},
                                             .PS = {vertex_ps, sizeof(vertex_ps)}};
+    if (constant) {
+        d.VS = (D3D12_SHADER_BYTECODE){constant_vs, sizeof(constant_vs)};
+        d.PS = (D3D12_SHADER_BYTECODE){constant_ps, sizeof(constant_ps)};
+    } else if (textured) {
+        layout[1].SemanticName = "TEXCOORD";
+        layout[1].Format = DXGI_FORMAT_R32G32_FLOAT;
+        d.VS = (D3D12_SHADER_BYTECODE){texture_vs, sizeof(texture_vs)};
+        d.PS = (D3D12_SHADER_BYTECODE){texture_ps, sizeof(texture_ps)};
+    }
     d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     d.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
@@ -79,7 +101,12 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
                                             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
                                             (void **)&dest));
     dst.pResource = dest;
-    const float vertices[3][7] = {{-1, 1, 0, 1, 1, 0, 1}, {3, 1, 0, 1, 1, 0, 1}, {-1, -3, 0, 1, 1, 0, 1}};
+    float vertices[3][7] = {{-1, 1, 0, 1, 1, 0, 1}, {3, 1, 0, 1, 1, 0, 1}, {-1, -3, 0, 1, 1, 0, 1}};
+    if (textured)
+        for (unsigned i = 0; i < 3; i++) {
+            vertices[i][3] = i == 1 ? 2 : 0;
+            vertices[i][4] = i == 2 ? 2 : 0;
+        }
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
     buffer.Width = sizeof(vertices);
     OK(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &buffer,
@@ -89,63 +116,105 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
     void *data = NULL;
     OK(ID3D12Resource_Map(upload, 0, &none, &data));
     memcpy(data, vertices, sizeof(vertices));
-    ID3D12Resource_Unmap(upload, 0, NULL);
+    if (constant != 2)
+        ID3D12Resource_Unmap(upload, 0, NULL);
+    if (constant && create_constant(dev, &constants, constant))
+        return 2;
     D3D12_VERTEX_BUFFER_VIEW vb = {ID3D12Resource_GetGPUVirtualAddress(upload), sizeof(vertices),
                                    sizeof(vertices[0])};
     D3D12_VIEWPORT vp = {0, 0, w, height, 0, 1};
     D3D12_RECT sc = {1, 1, w - 1, height - 1};
-    ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
-    ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
-    ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
     h.ptr += stride;
-    ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &h, FALSE, NULL);
-    FLOAT blue[] = {0, 0, 1, 1};
-    ID3D12GraphicsCommandList_ClearRenderTargetView(list, h, blue, 0, NULL);
-    ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &vb);
-    ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
-    D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                                .Transition = {.pResource = color[1],
-                                               .Subresource = 0,
-                                               .StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                               .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
-    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
-    D3D12_TEXTURE_COPY_LOCATION src = {.pResource = color[1],
-                                       .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
-    OK(ID3D12GraphicsCommandList_Close(list));
-    OK(ID3D12Fence_SetEventOnCompletion(fence, 1, event));
-    if (WaitForSingleObject(event, 0) != WAIT_TIMEOUT) {
-        TRACE("FAIL premature event");
-        return 2;
-    }
-    ID3D12CommandList *cmd = (ID3D12CommandList *)list;
-    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
-    OK(ID3D12CommandQueue_Signal(queue, fence, 1));
-    if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0 || ID3D12Fence_GetCompletedValue(fence) != 1) {
-        TRACE("FAIL async event");
-        return 2;
-    }
-    OK(ID3D12Fence_SetEventOnCompletion(fence, 1, event));
-    if (WaitForSingleObject(event, 1000) != WAIT_OBJECT_0) {
-        TRACE("FAIL completed event");
-        return 2;
-    }
-    OK(ID3D12Fence_SetEventOnCompletion(fence, 1, NULL));
-    CloseHandle(event);
-    D3D12_RANGE read = {0, (SIZE_T)bytes};
-    OK(ID3D12Resource_Map(dest, 0, &read, &data));
-    unsigned errors = 0;
-    for (unsigned y = 0; y < height; ++y)
-        for (unsigned x = 0; x < w; ++x) {
-            uint32_t value = ((const uint32_t *)data)[y * (dst.PlacedFootprint.Footprint.RowPitch / 4) + x];
-            uint32_t expected = (!x || !y || x == w - 1 || y == height - 1) ? 0xffff0000u : 0xff00ffffu;
-            errors += value != expected;
+    unsigned errors = 0, frames = constant ? 3 : 1;
+    for (unsigned frame = 0; frame < frames; frame++) {
+        if (constant)
+            update_constant(dev, &constants, constant, frame);
+        if (!frame || constant == 2) {
+            if (frame) {
+                OK(ID3D12CommandAllocator_Reset(allocator));
+                OK(ID3D12GraphicsCommandList_Reset(list, allocator, pso));
+            }
+            ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
+            if (constant) {
+                ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &constants.heap);
+                ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, constants.handle);
+            }
+            if (textured && prepare_texture(dev, list, &texture, variant))
+                return 2;
+            ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
+            ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
+            ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &h, FALSE, NULL);
+            FLOAT blue[] = {0, 0, 1, 1};
+            ID3D12GraphicsCommandList_ClearRenderTargetView(list, h, blue, 0, NULL);
+            ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &vb);
+            ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+            D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                        .Transition = {.pResource = color[1],
+                                                       .Subresource = 0,
+                                                       .StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                       .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+            ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
+            D3D12_TEXTURE_COPY_LOCATION src = {.pResource = color[1],
+                                               .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
+            if (constant) {
+                b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
+            }
+            OK(ID3D12GraphicsCommandList_Close(list));
         }
-    ID3D12Resource_Unmap(dest, 0, &none);
-    TRACE("vertex %s size=%ux%u errors=%u RTV stride=%u fence=async+ready+null", errors ? "FAIL" : "PASS", w,
-          height, errors, stride);
+        UINT64 fence_value = frame + 1;
+        OK(ID3D12Fence_SetEventOnCompletion(fence, fence_value, event));
+        if (WaitForSingleObject(event, 0) != WAIT_TIMEOUT) {
+            TRACE("FAIL premature event");
+            return 2;
+        }
+        ID3D12CommandList *cmd = (ID3D12CommandList *)list;
+        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
+        OK(ID3D12CommandQueue_Signal(queue, fence, fence_value));
+        if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0 ||
+            ID3D12Fence_GetCompletedValue(fence) != fence_value) {
+            TRACE("FAIL async event");
+            return 2;
+        }
+        OK(ID3D12Fence_SetEventOnCompletion(fence, fence_value, event));
+        if (WaitForSingleObject(event, 1000) != WAIT_OBJECT_0) {
+            TRACE("FAIL completed event");
+            return 2;
+        }
+        OK(ID3D12Fence_SetEventOnCompletion(fence, fence_value, NULL));
+
+        D3D12_RANGE read = {0, (SIZE_T)bytes};
+        OK(ID3D12Resource_Map(dest, 0, &read, &data));
+
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < w; ++x) {
+                uint32_t value = ((const uint32_t *)data)[y * (dst.PlacedFootprint.Footprint.RowPitch / 4) + x];
+                uint32_t expected = (!x || !y || x == w - 1 || y == height - 1) ? 0xffff0000u : 0xff00ffffu;
+                if (constant && x && y && x < w - 1 && y < height - 1)
+                    expected = constant_color(frame, x, w);
+                if (textured && x && y && x < w - 1 && y < height - 1)
+                    expected =
+                        texel((2 * x + 1) * TEX_WIDTH / (2 * w), (2 * y + 1) * TEX_HEIGHT / (2 * height));
+                if (value != expected && !errors)
+                    TRACE("first mismatch frame=%u x=%u y=%u value=%08x expected=%08x", frame, x, y, value,
+                          expected);
+                errors += value != expected;
+            }
+        ID3D12Resource_Unmap(dest, 0, &none);
+    }
+    CloseHandle(event);
+    TRACE("%s %s size=%ux%u errors=%u RTV stride=%u fence=async+ready+null frames=%u", label,
+          errors ? "FAIL" : "PASS", w, height, errors, stride, frames);
     ID3D12GraphicsCommandList_Release(list);
+    if (constant)
+        release_constant(&constants);
+    if (constant == 2)
+        ID3D12Resource_Unmap(upload, 0, &none);
+    if (textured)
+        release_texture(&texture);
     ID3D12CommandAllocator_Release(allocator);
     ID3D12Resource_Release(color[1]);
     ID3D12Resource_Release(color[0]);

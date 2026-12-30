@@ -32,45 +32,6 @@ static SIZE_T STDMETHODCALLTYPE blob_size(ID3D10Blob *self) {
     return ((pw12_blob *)self)->size;
 }
 static ID3D10BlobVtbl blob_vtbl = {blob_query, blob_addref, blob_release, blob_ptr, blob_size};
-HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *d,
-                                           D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob **out,
-                                           ID3DBlob **error) {
-    if (error)
-        *error = NULL;
-    if (!out)
-        return E_POINTER;
-    *out = NULL;
-    if (!d || version != D3D_ROOT_SIGNATURE_VERSION_1 || d->NumParameters > 2 || d->NumStaticSamplers ||
-        (d->NumParameters && !d->pParameters) ||
-        (d->Flags & ~D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT))
-        return E_INVALIDARG;
-    req r = MAKE(PW12_SERIALIZE, 0);
-    r.a[0] = d->NumParameters;
-    r.a[1] = d->Flags;
-    for (unsigned i = 0; i < d->NumParameters; ++i) {
-        const D3D12_ROOT_PARAMETER *p = d->pParameters + i;
-        if ((p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_UAV &&
-             p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_SRV) ||
-            p->Descriptor.RegisterSpace || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
-            return E_INVALIDARG;
-        r.a[2 + i * 2] = p->ParameterType;
-        r.a[3 + i * 2] = p->Descriptor.ShaderRegister;
-    }
-    pw12_blob *blob = alloc_bytes(sizeof(*blob) + PW12_MAX_READ);
-    if (!blob)
-        return E_OUTOFMEMORY;
-    reply result;
-    HRESULT hr = send_bytes(r, NULL, 0, &result, blob->data);
-    if (FAILED(hr)) {
-        free_bytes(blob);
-        return hr;
-    }
-    blob->table = &blob_vtbl;
-    blob->refs = 1;
-    blob->size = result.a[0];
-    *out = (ID3DBlob *)blob;
-    return S_OK;
-}
 static HRESULT STDMETHODCALLTYPE Device_CreateRootSignature(ID3D12Device *This, UINT node_mask,
                                                             const void *bytecode, SIZE_T bytecode_length,
                                                             REFIID riid, void **root_signature) {

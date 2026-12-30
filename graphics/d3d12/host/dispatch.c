@@ -1,6 +1,6 @@
 /* Private Vulkan dispatch for the opt-in D3D12 backend. Every process owns
- * one instance and device. Only core copy regions and non-null descriptor
- * writes are used. Preserve physical-device capabilities and limits. */
+ * one instance and device. Only intercept unsupported copy regions and
+ * descriptor writes. Preserve physical-device capabilities and limits. */
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -12,6 +12,7 @@
 #include <stdatomic.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "protocol.h"
 static FILE *sink;
 static PFN_vkGetInstanceProcAddr gpa;
 static PFN_vkGetDeviceProcAddr dpa;
@@ -30,13 +31,17 @@ static void reject(const char *why) {
 }
 #define I(fn) ((PFN_##fn)gpa(instance, #fn))
 #define D(fn) ((PFN_##fn)dpa(gpu, #fn))
-static bool native_copy;
+static bool native_copy, native_null;
 static VkResult VKAPI_CALL p_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
                                             const VkAllocationCallbacks *alloc, VkDevice *out) {
     VkResult r = I(vkCreateDevice)(pd, ci, alloc, out);
     if (r != VK_SUCCESS)
         return r;
     gpu = *out;
+    native_null = false;
+    for (const VkBaseInStructure *p = ci->pNext; p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT)
+            native_null = ((const VkPhysicalDeviceRobustness2FeaturesEXT *)p)->nullDescriptor;
     native_copy = false;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i)
         if (!strcmp(ci->ppEnabledExtensionNames[i], VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME))
@@ -49,8 +54,8 @@ static VkResult VKAPI_CALL p_vkAllocateDescriptorSets(VkDevice dev, const VkDesc
         if (p->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO) {
             const VkDescriptorSetVariableDescriptorCountAllocateInfo *counts = (const void *)p;
             for (unsigned i = 0; i < counts->descriptorSetCount; ++i)
-                if (counts->pDescriptorCounts[i]) {
-                    reject("variable descriptor allocation outside the root-only profile");
+                if (counts->pDescriptorCounts[i] > PW12_MAX_VIEWS) {
+                    reject("descriptor allocation exceeds the heap budget");
                     return VK_ERROR_OUT_OF_POOL_MEMORY;
                 }
         }
@@ -193,7 +198,9 @@ int pw_supported(void) {
 static PFN_vkVoidFunction VKAPI_CALL p_vkGetDeviceProcAddr(VkDevice device, const char *name) {
     ROUTE(vkCreateShaderModule);
     ROUTE(vkAllocateDescriptorSets);
-    ROUTE(vkUpdateDescriptorSets);
+    if (!native_null) {
+        ROUTE(vkUpdateDescriptorSets);
+    }
     if (!native_copy) {
         ROUTE(vkCmdCopyBuffer2KHR);
         ROUTE(vkCmdCopyImage2KHR);

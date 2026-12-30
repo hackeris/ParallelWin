@@ -11,6 +11,7 @@ guest = (
     (folder / "d3d12.c").read_text()
     + (folder / "guest-pipeline.inc").read_text()
     + (folder / "guest-events.inc").read_text()
+    + (folder / "guest-texture.inc").read_text()
 )
 declarations = []
 definitions = []

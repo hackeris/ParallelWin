@@ -26,6 +26,8 @@ static FILE *logfile;
     } while (0)
 #ifdef TEST_PIPELINES
 #include "pipeline-test.inc"
+#include "texture-test.inc"
+#include "constant-test.inc"
 #include "vertex-test.inc"
 #endif
 static int exercise(create_fn create) {
@@ -165,9 +167,11 @@ static int exercise(create_fn create) {
     int pipeline_rc = pipeline_test(dev, queue, allocator, list, fence, rtv);
     if (pipeline_rc)
         return pipeline_rc;
-    int vertex_rc = vertex_test(dev, queue);
-    if (vertex_rc)
-        return vertex_rc;
+    for (int variant = 0; variant < 5; variant++) {
+        int rc = vertex_test(dev, queue, variant);
+        if (rc)
+            return rc;
+    }
     OK(ID3D12CommandAllocator_Reset(allocator));
     OK(ID3D12GraphicsCommandList_Reset(list, allocator, NULL));
     OK(ID3D12GraphicsCommandList_Close(list));
@@ -223,7 +227,9 @@ int main(void) {
     }
 #ifdef TEST_PIPELINES
     serialize = (serialize_fn)(uintptr_t)GetProcAddress(dll, "D3D12SerializeRootSignature");
-    if (!serialize) {
+    serialize_versioned =
+        (serialize_versioned_fn)(uintptr_t)GetProcAddress(dll, "D3D12SerializeVersionedRootSignature");
+    if (!serialize || !serialize_versioned) {
         TRACE("FAIL serialize export");
         return 3;
     }

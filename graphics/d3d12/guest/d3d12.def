@@ -3,3 +3,4 @@ EXPORTS
     D3D12CreateDevice
     ParallelWinD3D12ObjectV1
     D3D12SerializeRootSignature
+    D3D12SerializeVersionedRootSignature

@@ -181,7 +181,7 @@ if not args.native:
     if not (cc / "clang").exists():
         sys.exit("No clang found under the specified OHOS native SDK.")
     ini = base / "ohos.ini"
-    ini.write_text(f"""[binaries]
+    cross = f"""[binaries]
 c = '{cc}/clang'
 cpp = '{cc}/clang++'
 ar = '{cc}/llvm-ar'
@@ -200,7 +200,9 @@ c_args = ['--target=aarch64-linux-ohos','--sysroot={sysroot}','-ffixed-x18','-ff
 cpp_args = ['--target=aarch64-linux-ohos','--sysroot={sysroot}','-ffixed-x18','-ffile-prefix-map={base}=vkd3d']
 c_link_args = ['--target=aarch64-linux-ohos','--sysroot={sysroot}']
 cpp_link_args = ['--target=aarch64-linux-ohos','--sysroot={sysroot}']
-""")
+"""
+    if not ini.exists() or ini.read_text() != cross:
+        ini.write_text(cross)
     config = ["--cross-file", ini]
 if not (build / "build.ninja").exists():
     run(

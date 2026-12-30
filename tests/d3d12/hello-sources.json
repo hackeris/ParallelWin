@@ -54,6 +54,24 @@
     }
   },
   {
+    "repo": "microsoft/DirectX-Graphics-Samples",
+    "ref": "6cbc15a09be3cfda26a02791e9f9321ba5e62b4e",
+    "directory": "Samples/Desktop/D3D12HelloWorld/src/HelloConstBuffers",
+    "variable": "DIRECTX_SAMPLES_SRC",
+    "files": {
+      "D3D12HelloConstBuffers.cpp": "a741662dc7a4b6cf1e82607cbd5c0d3c33f8a4a2922cde05cbae8a33a3aa0357",
+      "D3D12HelloConstBuffers.h": "d0ae513a24ca2e8d551b082747c8f4ccb4fbbe81a55426aad50e4487082c748a",
+      "DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Main.cpp": "dd6fcd1162b0a44edc9274206c3a45de30e1b19a7f13833e6baca50fb754c5be",
+      "Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "stdafx.h": "5592b8d63f77fbfbc783d562a450b3d4d223c9c888be9f428ea2e485f9d81a5b",
+      "shaders.hlsl": "52efd327baac3fe0e946aba7271f903d1e6f6c09409c84618a9587be0e10e66c"
+    }
+  },
+  {
     "repo": "microsoft/DirectX-Headers",
     "ref": "v1.600.10",
     "directory": "include/directx",

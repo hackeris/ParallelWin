@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 WORK = ROOT / "out/d3d12-build/hello"
 DEST = ROOT / "out/d3d12-hello"
-SAMPLES = ("HelloTriangle", "HelloFrameBuffering", "HelloTexture")
+SAMPLES = ("HelloTriangle", "HelloFrameBuffering", "HelloTexture", "HelloConstBuffers")
 
 
 def prepare(sample):

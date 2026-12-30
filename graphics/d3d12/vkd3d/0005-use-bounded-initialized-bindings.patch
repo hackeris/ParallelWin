@@ -1,0 +1,177 @@
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -1925,11 +1925,11 @@
+         return E_INVALIDARG;
+     }
+ 
++    /* The private renderer accepts raw addresses and initialized Texture2D
++     * or CBV descriptors. Other resource tables and null writes are rejected
++     * before shader execution. Preserve the native device feature bits. */
+     if (!physical_device_info->robustness2_features.nullDescriptor)
+-    {
+-        ERR("Null descriptor in VK_EXT_robustness2 is not supported by this implementation. This is required for correct operation.\n");
+-        return E_INVALIDARG;
+-    }
++        INFO("Using explicit resource bindings without null descriptors.\n");
+ 
+     if (vulkan_info->KHR_fragment_shading_rate)
+         physical_device_info->additional_shading_rates_supported = d3d12_device_determine_additional_shading_rates_supported(device);
+@@ -1946,11 +1946,10 @@
+         return E_INVALIDARG;
+     }
+ 
++    /* The private loader supplies the six plain-region commands using
++     * Vulkan 1.0 operations and rejects extended copy region chains. */
+     if (!vulkan_info->KHR_copy_commands2)
+-    {
+-        ERR("KHR_copy_commands2 is not supported by this implementation. This is required for correct operation.\n");
+-        return E_INVALIDARG;
+-    }
++        INFO("Using core copy commands.\n");
+ 
+     return S_OK;
+ }
+@@ -3816,6 +3815,17 @@
+ 
+     TRACE("iface %p, desc %p, riid %s, descriptor_heap %p.\n",
+             iface, desc, debugstr_guid(riid), descriptor_heap);
++
++    if (!desc || !desc->NumDescriptors)
++        return E_INVALIDARG;
++    if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++    {
++        if (desc->Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE ||
++                desc->NumDescriptors > VKD3D_PRIVATE_DESCRIPTOR_COUNT)
++            return E_INVALIDARG;
++    }
++    else if (desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
++        return E_NOTIMPL;
+ 
+     if (FAILED(hr = d3d12_descriptor_heap_create(device, desc, &object)))
+         return hr;
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -31,6 +31,9 @@
+ 
+ #include "vkd3d.h"
+ #include "vkd3d_build.h"
++
++/* Private renderer budget per shader-visible descriptor heap. */
++#define VKD3D_PRIVATE_DESCRIPTOR_COUNT 1024
+ #include "vkd3d_version.h"
+ #include "vkd3d_shader.h"
+ #include "vkd3d_threads.h"
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -426,6 +426,22 @@
+     HRESULT hr;
+ 
+     memset(info, 0, sizeof(*info));
++
++    /* Each table holds one initialized CBV or one sampled image
++     * with an immutable sampler. No direct heap indexing or unbounded arrays. */
++    if (desc->Flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
++            D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED))
++        return E_NOTIMPL;
++    for (i = 0; i < desc->NumParameters; ++i)
++    {
++        const D3D12_ROOT_PARAMETER1 *param = &desc->pParameters[i];
++        if (param->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE &&
++                (param->DescriptorTable.NumDescriptorRanges != 1 ||
++                 (param->DescriptorTable.pDescriptorRanges[0].RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
++                  param->DescriptorTable.pDescriptorRanges[0].RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) ||
++                 param->DescriptorTable.pDescriptorRanges[0].NumDescriptors != 1))
++            return E_NOTIMPL;
++    }
+ 
+     local_root_signature = !!(desc->Flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE);
+ 
+@@ -1349,6 +1365,8 @@
+      * For graphics we can generally rely on visibility mask, but not so for compute and raygen,
+      * since they use ALL visibility. */
+ 
++    if (context.vk_set > vk_device_properties->limits.maxBoundDescriptorSets)
++        return E_NOTIMPL;
+     root_signature->num_set_layouts = context.vk_set;
+ 
+     if (FAILED(hr = vkd3d_create_pipeline_layout_for_stage_mask(
+@@ -4596,8 +4614,8 @@
+     {
+         case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
+             if (vkd3d_descriptor_debug_active_qa_checks())
+-                return 1000000 + VKD3D_DESCRIPTOR_DEBUG_NUM_PAD_DESCRIPTORS;
+-            return 1000000;
++                return VKD3D_PRIVATE_DESCRIPTOR_COUNT + VKD3D_DESCRIPTOR_DEBUG_NUM_PAD_DESCRIPTORS;
++            return VKD3D_PRIVATE_DESCRIPTOR_COUNT;
+ 
+         case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
+             return 2048;
+@@ -4934,21 +4952,27 @@
+             !device_info->descriptor_indexing_features.descriptorBindingVariableDescriptorCount)
+         return 0;
+ 
+-    if (device_info->descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindSampledImages >= 1000000 &&
++    if (device_info->descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindSampledImages >= 2 * VKD3D_PRIVATE_DESCRIPTOR_COUNT &&
++            device_info->descriptor_indexing_properties.maxDescriptorSetUpdateAfterBindSampledImages >=
++                    VKD3D_PRIVATE_DESCRIPTOR_COUNT &&
+             device_info->descriptor_indexing_features.descriptorBindingSampledImageUpdateAfterBind &&
+             device_info->descriptor_indexing_features.descriptorBindingUniformTexelBufferUpdateAfterBind &&
+             device_info->descriptor_indexing_features.shaderSampledImageArrayNonUniformIndexing &&
+             device_info->descriptor_indexing_features.shaderUniformTexelBufferArrayNonUniformIndexing)
+         flags |= VKD3D_BINDLESS_SAMPLER | VKD3D_BINDLESS_SRV;
+ 
+-    if (device_info->descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindStorageImages >= 1000000 &&
++    if (device_info->descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindStorageImages >= 2 * VKD3D_PRIVATE_DESCRIPTOR_COUNT &&
++            device_info->descriptor_indexing_properties.maxDescriptorSetUpdateAfterBindStorageImages >=
++                    VKD3D_PRIVATE_DESCRIPTOR_COUNT &&
+             device_info->descriptor_indexing_features.descriptorBindingStorageImageUpdateAfterBind &&
+             device_info->descriptor_indexing_features.descriptorBindingStorageTexelBufferUpdateAfterBind &&
+             device_info->descriptor_indexing_features.shaderStorageImageArrayNonUniformIndexing &&
+             device_info->descriptor_indexing_features.shaderStorageTexelBufferArrayNonUniformIndexing)
+         flags |= VKD3D_BINDLESS_UAV;
+ 
+-    if (device_info->descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindUniformBuffers >= 1000000 &&
++    if (device_info->descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindUniformBuffers >= VKD3D_PRIVATE_DESCRIPTOR_COUNT &&
++            device_info->descriptor_indexing_properties.maxDescriptorSetUpdateAfterBindUniformBuffers >=
++                    VKD3D_PRIVATE_DESCRIPTOR_COUNT &&
+             device_info->descriptor_indexing_features.descriptorBindingUniformBufferUpdateAfterBind &&
+             device_info->descriptor_indexing_features.shaderUniformBufferArrayNonUniformIndexing)
+         flags |= VKD3D_BINDLESS_CBV;
+@@ -5048,10 +5072,8 @@
+                 VKD3D_BINDLESS_SET_EXTRA_DESCRIPTOR_HEAP_INFO_BUFFER;
+     }
+ 
+-    if (FAILED(hr = vkd3d_bindless_state_add_binding(bindless_state, device,
+-            VKD3D_BINDLESS_SET_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLER)))
+-        goto fail;
+-
++    /* With no dynamic sampler heaps, keep the hardware set available for
++     * the root signature's immutable sampler set. */
+     if (bindless_state->flags & VKD3D_BINDLESS_MUTABLE_TYPE)
+     {
+         use_raw_ssbo_binding = !!(bindless_state->flags & VKD3D_BINDLESS_MUTABLE_TYPE_RAW_SSBO);
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -5511,7 +5511,11 @@
+         return hresult_from_vk_result(vr);
+     }
+ 
+-    if (binding->vk_descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER)
++    /* The bindless layouts use PARTIALLY_BOUND. On hardware without
++     * nullDescriptor, leave unreferenced descriptors uninitialized and
++     * require an explicit resource write before each slot can be used. */
++    if (binding->vk_descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER &&
++            device->device_info.robustness2_features.nullDescriptor)
+     {
+         d3d12_descriptor_heap_zero_initialize(descriptor_heap,
+                 binding->vk_descriptor_type, *vk_descriptor_set,
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -1323,6 +1323,7 @@
+     {
+         {VK_DESCRIPTOR_TYPE_SAMPLER, 2048},
+         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024},
++        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
+         {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024},
+         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024},
+         {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1024},

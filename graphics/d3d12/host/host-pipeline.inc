@@ -1,38 +1,5 @@
-/* Only raw buffer root descriptors without tables are supported by this profile.
- * Keep this code in the isolated diagnostic renderer. Guest payloads are
- * copied by the kernel transport before we inspect them. */
-static int root_param(unsigned kind) {
-    return kind == D3D12_ROOT_PARAMETER_TYPE_SRV || kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-}
-static HRESULT serialize_root(const request *r, response *out, uint32_t *length) {
-    D3D12_ROOT_PARAMETER p[2] = {0};
-    if (r->a[0] > 2 || r->a[1] & ~D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
-        return OUT_OF_SCOPE;
-    for (unsigned i = 0; i < r->a[0]; ++i) {
-        if (!root_param(r->a[2 + i * 2]) || r->a[3 + i * 2] > 15)
-            return OUT_OF_SCOPE;
-        p[i].ParameterType = (D3D12_ROOT_PARAMETER_TYPE)r->a[2 + i * 2];
-        p[i].Descriptor.ShaderRegister = r->a[3 + i * 2];
-        p[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    }
-    D3D12_ROOT_SIGNATURE_DESC desc = {
-        .NumParameters = r->a[0], .pParameters = p, .Flags = (D3D12_ROOT_SIGNATURE_FLAGS)r->a[1]};
-    ID3DBlob *blob = NULL, *error = NULL;
-    HRESULT hr = vkd3d_serialize_root_signature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error);
-    if (SUCCEEDED(hr) && blob) {
-        SIZE_T n = ID3D10Blob_GetBufferSize(blob);
-        if (n && n <= PW12_MAX_READ) {
-            memcpy(out + 1, ID3D10Blob_GetBufferPointer(blob), n);
-            *length += (uint32_t)n;
-        } else
-            hr = E_FAIL;
-    }
-    if (error)
-        ID3D10Blob_Release(error);
-    if (blob)
-        ID3D10Blob_Release(blob);
-    return hr;
-}
+/* Guest command batches and shader blobs are copied before validation.
+ * Preflight checks IDs, resource states and descriptor slots before recording. */
 static uint32_t read_le32(const uint8_t *p) {
     uint32_t x;
     memcpy(&x, p, sizeof(x));
@@ -59,25 +26,17 @@ static int dxbc(const uint8_t *data, unsigned n, int signature) {
 static HRESULT root_create(const request *r, struct slot *s, const uint8_t *payload, unsigned bytes) {
     if (!dxbc(payload, bytes, 1) || r->a[0] > 1)
         return E_INVALIDARG;
-    ID3D12RootSignatureDeserializer *ds = NULL;
-    TRY(vkd3d_create_root_signature_deserializer(payload, bytes, &IID_ID3D12RootSignatureDeserializer,
-                                                 (void **)&ds));
-    const D3D12_ROOT_SIGNATURE_DESC *d = ID3D12RootSignatureDeserializer_GetRootSignatureDesc(ds);
-    int ok = d && d->NumParameters <= 2 && !d->NumStaticSamplers &&
-             !(d->Flags & ~D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
-    if (ok) {
-        s->param_count = d->NumParameters;
-        for (unsigned i = 0; i < d->NumParameters; ++i) {
-            const D3D12_ROOT_PARAMETER *p = d->pParameters + i;
-            if (!root_param(p->ParameterType) || p->Descriptor.RegisterSpace ||
-                p->Descriptor.ShaderRegister > 15 || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
-                ok = 0;
-            s->param_type[i] = p->ParameterType;
-        }
-    }
-    ID3D12RootSignatureDeserializer_Release(ds);
-    if (!ok)
-        return OUT_OF_SCOPE;
+    ID3D12VersionedRootSignatureDeserializer *ds = NULL;
+    TRY(vkd3d_create_versioned_root_signature_deserializer(
+        payload, bytes, &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&ds));
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *d = NULL;
+    HRESULT hr = ID3D12VersionedRootSignatureDeserializer_GetRootSignatureDescAtVersion(
+        ds, D3D_ROOT_SIGNATURE_VERSION_1_1, &d);
+    if (SUCCEEDED(hr))
+        hr = d ? validate_signature(s, &d->Desc_1_1) : E_INVALIDARG;
+    ID3D12VersionedRootSignatureDeserializer_Release(ds);
+    if (FAILED(hr))
+        return hr;
     return ID3D12Device_CreateRootSignature(device, r->a[0], payload, bytes, &IID_ID3D12RootSignature,
                                             (void **)&s->as.root);
 }
@@ -102,16 +61,17 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
         return E_INVALIDARG;
     s->root = r->a[0];
     if (s->kind == PW12_COMPUTE) {
-        if (!dxbc(payload, bytes, 0))
+        if (root->table_resource || !dxbc(payload, bytes, 0))
             return E_INVALIDARG;
         D3D12_COMPUTE_PIPELINE_STATE_DESC p = {
             .pRootSignature = root->as.root, .CS = {payload, bytes}, .NodeMask = (UINT)r->x};
         return ID3D12Device_CreateComputePipelineState(device, &p, &IID_ID3D12PipelineState,
                                                        (void **)&s->as.pso);
     }
-    if (root->param_count || !valid_color(r->a[1]) || r->a[2] > bytes || r->a[3] > bytes - r->a[2] ||
-        r->y > PW12_MAX_INPUT || r->y * sizeof(struct pw12_element) != bytes - r->a[2] - r->a[3] ||
-        !dxbc(payload, r->a[2], 0) || !dxbc(payload + r->a[2], r->a[3], 0) || r->a[4] < D3D12_CULL_MODE_NONE ||
+    if ((root->param_count && !root->table_resource) || !valid_color(r->a[1]) || r->a[2] > bytes ||
+        r->a[3] > bytes - r->a[2] || r->y > PW12_MAX_INPUT ||
+        r->y * sizeof(struct pw12_element) != bytes - r->a[2] - r->a[3] || !dxbc(payload, r->a[2], 0) ||
+        !dxbc(payload + r->a[2], r->a[3], 0) || r->a[4] < D3D12_CULL_MODE_NONE ||
         r->a[4] > D3D12_CULL_MODE_BACK || r->a[5] > 3 || r->a[7] > 15)
         return E_INVALIDARG;
     s->format = r->a[1];
@@ -156,10 +116,10 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     p.SampleDesc.Count = 1;
     return ID3D12Device_CreateGraphicsPipelineState(device, &p, &IID_ID3D12PipelineState, (void **)&s->as.pso);
 }
-static HRESULT publish_upload(const request *r, struct slot *s, const uint8_t *bytes, unsigned n) {
-    if (s->kind != PW12_UPLOAD || !n || r->x > s->w || n > s->w - r->x)
+static HRESULT publish_upload(struct slot *s, uint64_t offset, const uint8_t *bytes, unsigned n) {
+    if (s->kind != PW12_UPLOAD || !n || offset > s->w || n > s->w - offset)
         return E_INVALIDARG;
-    D3D12_RANGE empty = {0, 0}, written = {(SIZE_T)r->x, (SIZE_T)r->x + n};
+    D3D12_RANGE empty = {0, 0}, written = {(SIZE_T)offset, (SIZE_T)offset + n};
     uint8_t *dst = NULL;
     TRY(ID3D12Resource_Map(s->as.resource, 0, &empty, (void **)&dst));
     memcpy(dst + written.Begin, bytes, n);
@@ -167,7 +127,8 @@ static HRESULT publish_upload(const request *r, struct slot *s, const uint8_t *b
     return S_OK;
 }
 struct command_state {
-    struct slot *pso, *graphics, *compute, *rtv;
+    struct slot *pso, *graphics, *compute, *rtv, *view_heap, *view;
+    unsigned index;
     unsigned viewport, scissor, topology, addresses, vertex_size, vertex_stride;
     uint64_t work;
 };
@@ -184,9 +145,11 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
     case PW12_ROOT_CS:
         if (!s || s->kind != PW12_ROOT)
             return E_INVALIDARG;
-        if (c->op == PW12_ROOT_GFX)
+        if (c->op == PW12_ROOT_GFX) {
+            if (st->graphics != s)
+                st->view = NULL;
             st->graphics = s;
-        else {
+        } else {
             if (st->compute != s)
                 st->addresses = 0;
             st->compute = s;
@@ -214,8 +177,25 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             return OUT_OF_SCOPE;
         st->topology = 1;
         return S_OK;
+    case PW12_SET_HEAP:
+        if (!s || s->kind != PW12_HEAP || !s->views)
+            return E_INVALIDARG;
+        if (st->view_heap != s)
+            st->view = NULL;
+        st->view_heap = s;
+        break;
+    case PW12_SET_TABLE:
+        if (!s || s != st->view_heap || !st->graphics || !st->graphics->table_resource || c->aux >= s->w)
+            return E_INVALIDARG;
+        st->view = get(s->views[c->aux].resource, st->graphics->table_resource);
+        if (!st->view || (st->view->kind == PW12_IMAGE && !st->view->sampled))
+            return E_INVALIDARG;
+        st->index = c->aux;
+        b->pinned[st->view - slots] = 1;
+        break;
     case PW12_RTV:
-        if (!s || s->kind != PW12_IMAGE || !other || other->kind != PW12_HEAP || c->aux >= other->w)
+        if (!s || s->kind != PW12_IMAGE || s->sampled || !other || other->kind != PW12_HEAP || other->views ||
+            c->aux >= other->w)
             return E_INVALIDARG;
         st->rtv = s;
         b->pinned[other - slots] = 1;
@@ -233,6 +213,15 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             states[st->rtv - slots] != D3D12_RESOURCE_STATE_RENDER_TARGET || !st->viewport || !st->scissor ||
             !st->topology)
             return E_INVALIDARG;
+        if (st->graphics->table_resource) {
+            unsigned state = st->graphics->table_resource == PW12_IMAGE
+                                 ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                                 : D3D12_RESOURCE_STATE_GENERIC_READ;
+            if (!st->view || states[st->view - slots] != state || b->view_count >= PW12_MAX_COMMANDS)
+                return E_INVALIDARG;
+            b->views[b->view_count].heap = st->view_heap;
+            b->views[b->view_count++].index = st->index;
+        }
         if (c->a[0] > 65536 || c->a[1] > 1024)
             return OUT_OF_SCOPE;
         if (c->a[0] && st->pso->element_end &&
@@ -304,6 +293,17 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
     case PW12_TOPOLOGY:
         ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         break;
+    case PW12_SET_HEAP:
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &s->as.heap);
+        break;
+    case PW12_SET_TABLE: {
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        s->as.heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s->as.heap, &gpu);
+        gpu.ptr += (uint64_t)c->aux * ID3D12Device_GetDescriptorHandleIncrementSize(
+                                          device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, gpu);
+        break;
+    }
     case PW12_RTV: {
         ID3D12DescriptorHeap *heap = get(c->other, PW12_HEAP)->as.heap;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;

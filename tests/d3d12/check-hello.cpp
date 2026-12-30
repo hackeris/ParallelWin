@@ -44,9 +44,11 @@ constexpr Point points[] = {
     {422, 639, {255, 255, 255}},
     {578, 639, {0, 0, 0}},
 };
-#elif defined(TEST_HELLOTRIANGLE) || defined(TEST_HELLOFRAMEBUFFERING)
+#elif defined(TEST_HELLOTRIANGLE) || defined(TEST_HELLOFRAMEBUFFERING) || defined(TEST_HELLOCONSTBUFFERS)
 #if defined(TEST_HELLOFRAMEBUFFERING)
 constexpr wchar_t program[] = L"HelloFrameBuffering.exe";
+#elif defined(TEST_HELLOCONSTBUFFERS)
+constexpr wchar_t program[] = L"HelloConstBuffers.exe";
 #else
 constexpr wchar_t program[] = L"HelloTriangle.exe";
 #endif
@@ -61,14 +63,29 @@ constexpr Point points[] = {
 #error Select a sample to verify
 #endif
 
-bool inspect(HWND window, bool log) {
+bool inspect(HWND window, bool log, int& shift) {
     RECT bounds{};
     if (!GetClientRect(window, &bounds) || !bounds.right || !bounds.bottom) return false;
     HDC dc = GetDC(window);
     if (!dc) return false;
     bool ok = true;
+    shift = 0;
+#if defined(TEST_HELLOCONSTBUFFERS)
+    // The sample scrolls the triangle horizontally. Infer its center using
+    // the green/blue gradient, then check colors relative to that position.
+    ok = false;
+    const int width = bounds.right;
+    for (int x = 0; x < width; x += width / 16 + 1) {
+        const auto c = GetPixel(dc, x, bounds.bottom / 2);
+        const int r = GetRValue(c), g = GetGValue(c), b = GetBValue(c);
+        if (std::abs(r - 127) > 3 || std::abs(g + b - 128) > 3) continue;
+        shift = x - width / 2 - (g - b) * width / (8 * 255);
+        ok = std::abs(shift) < width * 3 / 8;
+        break;
+    }
+#endif
     for (const auto& point : points) {
-        const int x = point.x * bounds.right / 1000;
+        const int x = point.x * bounds.right / 1000 + (point.y == 100 ? 0 : shift);
         const int y = point.y * bounds.bottom / 1000;
         COLORREF color = GetPixel(dc, x, y);
         const int rgb[] = {GetRValue(color), GetGValue(color), GetBValue(color)};
@@ -100,18 +117,31 @@ int main() {
     const auto start = GetTickCount64();
     bool ok = false;
     unsigned matching = 0;
+    int shift = 0;
+#if defined(TEST_HELLOCONSTBUFFERS)
+    int first = 0;
+#endif
     while (GetTickCount64() - start < 15000 && WaitForSingleObject(process.hProcess, 25) == WAIT_TIMEOUT) {
         if (!sample.window) EnumWindows(find_window, reinterpret_cast<LPARAM>(&sample));
         // Require a stable window across repeated presents, then ask the
         // application to drain its work and exit through its normal message loop.
-        matching = sample.window && inspect(sample.window, false) ? matching + 1 : 0;
-        if (matching == 10) {
-            ok = true;
-            break;
-        }
+        bool matches = sample.window && inspect(sample.window, false, shift);
+#if defined(TEST_HELLOCONSTBUFFERS)
+        // A single correct frame cannot establish visibility of later CPU
+        // writes to the persistently mapped constant buffer.
+        if (!matches) continue;
+        if (!matching || shift < first) first = shift;
+        if (++matching < 10 || shift - first < 64) continue;
+        std::printf("dynamic offset moved from %d to %d px\n", first, shift);
+#else
+        matching = matches ? matching + 1 : 0;
+        if (matching < 10) continue;
+#endif
+        ok = true;
+        break;
     }
     if (sample.window) {
-        ok &= inspect(sample.window, true);
+        ok &= inspect(sample.window, true, shift);
         DWORD owner = 0;
         GetWindowThreadProcessId(sample.window, &owner);
         if (owner == sample.pid) PostMessageW(sample.window, WM_CLOSE, 0, 0);

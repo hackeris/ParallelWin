@@ -2,26 +2,28 @@
  * backend. The host registers a real vkd3d fence callback. Polling a
  * completion bitmap avoids losing a reached value if a fence is rewound. */
 static SRWLOCK event_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE event_wake = CONDITION_VARIABLE_INIT;
 static HANDLE event_handles[PW12_MAX_EVENT_SLOTS];
 static BOOL pump_running;
 static DWORD WINAPI event_pump(void *module) {
-    unsigned idle = 0;
+    BOOL timed_out = FALSE;
+    AcquireSRWLockExclusive(&event_lock);
     for (;;) {
-        AcquireSRWLockExclusive(&event_lock);
         unsigned pending = 0;
         for (unsigned i = 0; i < PW12_MAX_EVENT_SLOTS; ++i)
             pending += !!event_handles[i];
         if (!pending) {
-            if (++idle >= 16) {
+            if (timed_out) {
                 pump_running = FALSE;
                 ReleaseSRWLockExclusive(&event_lock);
                 FreeLibraryAndExitThread((HMODULE)module, 0);
             }
-            ReleaseSRWLockExclusive(&event_lock);
-            Sleep(4);
+            /* Idle between frames. New registrations wake the worker immediately,
+             * while the bounded lifetime permits DLL unloading after inactivity. */
+            timed_out = !SleepConditionVariableSRW(&event_wake, &event_lock, 64, 0);
             continue;
         }
-        idle = 0;
+        timed_out = FALSE;
         reply result;
         HRESULT hr = rpc(MAKE(PW12_FENCE_EVENTS, 1), &result);
         uint64_t mask = SUCCEEDED(hr) ? result.x : UINT64_MAX;
@@ -33,9 +35,10 @@ static DWORD WINAPI event_pump(void *module) {
                 CloseHandle(event_handles[i]);
                 event_handles[i] = NULL;
             }
-        ReleaseSRWLockExclusive(&event_lock);
+        /* A signal may have queued asynchronous GPU work. Check eventual
+         * completion even if no further Windows calls arrive. */
         if (!mask)
-            Sleep(1);
+            SleepConditionVariableSRW(&event_wake, &event_lock, 1, 0);
     }
 }
 static HRESULT register_event(obj *fence, uint64_t value, HANDLE handle) {
@@ -77,6 +80,7 @@ static HRESULT register_event(obj *fence, uint64_t value, HANDLE handle) {
         } else {
             event_handles[i] = copy;
             copy = NULL;
+            WakeConditionVariable(&event_wake);
         }
     }
 done:

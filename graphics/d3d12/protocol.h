@@ -4,6 +4,11 @@
 #include <stdint.h>
 #define PW12_QUERY 0x50573132u
 #define PW12_VERSION 1u
+/* DEVICE reply a[5] announces batched EXECUTE support. The optional
+ * recording metadata is allocator ID a[4], initial pipeline ID a[5],
+ * allocator epoch x and recording serial y. Zero serial uses the original
+ * separate RESET_LIST operation. */
+#define PW12_BATCHED_EXECUTE 1u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 #define PW12_MAX_COMMANDS 256u
@@ -13,6 +18,10 @@
 #define PW12_MAX_EVENT_SLOTS 64u
 #define PW12_MAX_RTV 128u
 #define PW12_MAX_INPUT 16u
+/* A complete 4096 x 4096 RGBA upload fits in one guest staging buffer.
+ * Transfer it in bounded messages without changing the transport ABI. */
+#define PW12_MAX_UPLOAD (PW12_MAX_DIMENSION * PW12_MAX_DIMENSION * 4u)
+#define PW12_MAX_VIEWS 1024u
 enum pw12_op {
     PW12_DEVICE = 1,
     PW12_QUEUE,
@@ -40,7 +49,9 @@ enum pw12_op {
     PW12_SERIALIZE,
     PW12_PUBLISH,
     PW12_FENCE_ARM,
-    PW12_FENCE_EVENTS
+    PW12_FENCE_EVENTS,
+    PW12_WRITE_SRV,
+    PW12_WRITE_CBV
 };
 enum pw12_command {
     PW12_CLEAR = 1,
@@ -57,8 +68,41 @@ enum pw12_command {
     PW12_DISPATCH,
     PW12_ADDRESS,
     PW12_COPY_BUFFER,
-    PW12_VERTEX_BUFFER
+    PW12_VERTEX_BUFFER,
+    PW12_SET_HEAP,
+    PW12_SET_TABLE
 };
+/* PW12_SERIALIZE may be followed by one pointer-free immutable sampler.
+ * The visibility is PIXEL and the register space is zero. */
+struct pw12_sampler {
+    uint32_t filter, address_u, address_v, address_w;
+    float mip_bias;
+    uint32_t anisotropy, comparison, border;
+    float min_lod, max_lod;
+    uint32_t shader_register;
+};
+/* An execute packet carries commands followed by a range array and the
+ * ranges' concatenated bytes. Header a[2] and a[3] store the number of ranges
+ * and total data size. This is also the local binding for a CBV. A sampled
+ * texture has both offset and size zero and never contributes a range. */
+struct pw12_range {
+    uint32_t resource, offset, size;
+};
+/* The only root SRV/UAV descriptors supported are raw addresses. For a
+ * descriptor table the immutable pixel sampler selects a Texture2D SRV,
+ * while a table without a sampler selects a vertex-visible CBV. */
+#define PW12_ROOT_FLAGS                                                                                        \
+    (D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |                                            \
+     D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |                                                \
+     D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |                                                  \
+     D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |                                                \
+     D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS |                                              \
+     D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS)
+#define PW12_CBV_ALIGNMENT 256u
+#define PW12_CBV_MAX_BYTES 65536u
+static inline int pw12_cbv_range(uint32_t offset, uint32_t size) {
+    return size && size <= PW12_CBV_MAX_BYTES && !((offset | size) & (PW12_CBV_ALIGNMENT - 1u));
+}
 struct pw12_element {
     char semantic[32];
     uint32_t index, format, offset, slot, classification, step;
@@ -90,3 +134,5 @@ PW12_STATIC_ASSERT(sizeof(struct pw12_req) == 64, "wire request");
 PW12_STATIC_ASSERT(sizeof(struct pw12_reply) == 64, "wire reply");
 PW12_STATIC_ASSERT(sizeof(struct pw12_cmd) == 64, "wire command");
 PW12_STATIC_ASSERT(sizeof(struct pw12_element) == 64, "vertex element");
+PW12_STATIC_ASSERT(sizeof(struct pw12_sampler) == 44, "static sampler");
+PW12_STATIC_ASSERT(sizeof(struct pw12_range) == 12, "upload range");
