@@ -80,6 +80,7 @@ int main() {
         for (const auto& e : available) {
             EXPECT(std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_3_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_MULTIVIEW_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
@@ -191,7 +192,7 @@ int main() {
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS);
     bool maintenance1 = false, maintenance2 = false, storageClass = false;
     bool requirements = false, dedicated = false, bind2 = false;
-    bool storage16 = false, storage8 = false, arithmetic = false;
+    bool storage16 = false, storage8 = false, arithmetic = false, multiview = false;
     bool list = false, mutableSwap = false, maintenance3 = false, templates = false, push = false;
     if (count) {
         std::vector<VkExtensionProperties> extensions(count);
@@ -241,6 +242,9 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
                 EXPECT(!push && e.specVersion == VK_KHR_PUSH_DESCRIPTOR_SPEC_VERSION);
                 push = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_MULTIVIEW_EXTENSION_NAME)) {
+                EXPECT(!multiview && e.specVersion == VK_KHR_MULTIVIEW_SPEC_VERSION);
+                multiview = true;
             } else if (!std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME)) {
                 EXPECT(!storage16 && e.specVersion == VK_KHR_16BIT_STORAGE_SPEC_VERSION);
                 storage16 = true;
@@ -428,6 +432,50 @@ int main() {
         EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     }
     LOAD(vkGetPhysicalDeviceFeatures2KHR);
+    LOAD(vkGetPhysicalDeviceProperties2KHR);
+    struct FeatureGuard {
+        VkPhysicalDeviceMultiviewFeatures f;
+        uint32_t guard;
+    } fg{{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES, nullptr, 7, 7, 7}, 0xdeadbeef};
+    auto& mv = fg.f;
+    VkPhysicalDeviceFeatures2 fv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mv};
+    vkGetPhysicalDeviceFeatures2KHR(gpu, &fv);
+    EXPECT(fv.pNext == &mv && !mv.pNext && mv.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES);
+    EXPECT(mv.multiview == multiview && !mv.multiviewGeometryShader && !mv.multiviewTessellationShader);
+    EXPECT(fg.guard == 0xdeadbeef && !std::memcmp(&fv.features, &features, sizeof(features)));
+    struct LimitsGuard {
+        VkPhysicalDeviceMultiviewProperties p;
+        uint32_t guard;
+    } lg{{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES}, 0xdeadbeef};
+    VkPhysicalDeviceProperties2 pv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &lg.p};
+    vkGetPhysicalDeviceProperties2KHR(gpu, &pv);
+    EXPECT(pv.pNext == &lg.p && !lg.p.pNext && lg.p.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES);
+    EXPECT(lg.guard == 0xdeadbeef);
+    if (multiview) EXPECT(lg.p.maxMultiviewViewCount >= 6 && lg.p.maxMultiviewInstanceIndex >= (1u << 27) - 1);
+    else EXPECT(!lg.p.maxMultiviewViewCount && !lg.p.maxMultiviewInstanceIndex);
+    std::printf("Multiview %u, views %u maxInstance %u\n", mv.multiview, lg.p.maxMultiviewViewCount,
+                lg.p.maxMultiviewInstanceIndex);
+    di.pNext = &mv;
+    di.enabledExtensionCount = 0;
+    mv.multiview = VK_TRUE;
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
+    mv.multiview = VK_FALSE;
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+    destroy(dev, nullptr);
+    const char* viewExt = VK_KHR_MULTIVIEW_EXTENSION_NAME;
+    di.enabledExtensionCount = 1;
+    di.ppEnabledExtensionNames = &viewExt;
+    if (multiview) {
+        mv.multiview = VK_TRUE;
+        for (auto* field : {&mv.multiviewGeometryShader, &mv.multiviewTessellationShader}) {
+            *field = VK_TRUE;
+            EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
+            *field = VK_FALSE;
+        }
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        destroy(dev, nullptr);
+    } else EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    di.pNext = nullptr;
     VkPhysicalDeviceShaderFloat16Int8Features math{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
     VkPhysicalDevice8BitStorageFeatures narrow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, &math};
     VkPhysicalDevice16BitStorageFeatures wide{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &narrow};

@@ -1,0 +1,718 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 30;
++constexpr u32 kProtocolVersion = 31;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -574,7 +574,9 @@
+ constexpr u32 kStorage8 = 1u << 12;
+ constexpr u32 kFloat16Int8 = 1u << 13;
+ constexpr u32 kPushDescriptor = 1u << 14;
+-constexpr u32 kProperties2Dependencies = kMaintenance3 | kStorage16 | kStorage8 | kFloat16Int8 | kPushDescriptor;
++constexpr u32 kMultiview = 1u << 15;
++constexpr u32 kProperties2Dependencies =
++    kMaintenance3 | kStorage16 | kStorage8 | kFloat16Int8 | kPushDescriptor | kMultiview;
+ 
+ // These independent feature bits follow each extension structure's
+ // VkBool32 field order. No application pNext pointers cross the wire.
+@@ -605,14 +607,18 @@
+     u32 guaranteed_slots, reserved;
+ };
+ static_assert(sizeof(Maintenance3Limits) == 16);
++struct MultiviewLimits {
++    u32 views, instance_index;
++};
+ struct PhysicalDeviceInfo {
+     u64 handle;
+     u32 extensions, point_clipping;
+     PresentSupport present;
+     Maintenance3Limits maintenance3;
+     u32 shader_features, reserved;
+-};
+-static_assert(sizeof(PhysicalDeviceInfo) == 56);
++    MultiviewLimits multiview;
++};
++static_assert(sizeof(PhysicalDeviceInfo) == 64);
+ 
+ // The kernel, never the application, requests this one-shot descriptor
+ // after CreatePresentBuffer. ControlHeader::arg carries the full buffer ID.
+@@ -966,12 +972,14 @@
+ static_assert(sizeof(GraphicsState) == 172);
+ 
+ // VkAttachmentDescription[], then each subpass and its arrays, followed
+-// by VkSubpassDependency[] and VkInputAttachmentAspectReference[].
++// by VkSubpassDependency[], VkInputAttachmentAspectReference[], and
++// optional i32 view offsets per dependency and u32 correlation masks.
+ // All references are indices, never pointers.
+ constexpr u32 kInputAspectBytes = 12;
+ struct CreateRenderPassReq {
+     u64 device;
+     u32 attachment_count, dependency_count, subpass_count, aspect_count;
++    u32 offset_count, correlation_count;
+ };
+ struct AttachmentWire {
+     u32 flags, format, samples, load, store, stencil_load, stencil_store, initial, final;
+@@ -980,12 +988,12 @@
+ struct SubpassReq {
+     // VkAttachmentReference[] for inputs, colors, resolves and depth, then
+     // u32[] for attachments preserved across this subpass.
+-    u32 input_count, color_count, has_resolve, has_depth, preserve_count, reserved;
++    u32 input_count, color_count, has_resolve, has_depth, preserve_count, view_mask;
+ };
+ struct NextSubpassReq {
+     u32 contents, reserved;
+ };
+-static_assert(sizeof(CreateRenderPassReq) == 24 && sizeof(SubpassReq) == 24 && sizeof(NextSubpassReq) == 8);
++static_assert(sizeof(CreateRenderPassReq) == 32 && sizeof(SubpassReq) == 24 && sizeof(NextSubpassReq) == 8);
+ 
+ struct CreateFramebufferReq {
+     u64 device, render_pass;
+@@ -1428,7 +1436,7 @@
+ struct CreateDeviceReq {
+     u64 physical;
+     PhysicalDeviceFeaturesPayload features;
+-    u32 extensions, shader_features, reserved;
++    u32 extensions, shader_features, multiview;
+ };
+ struct CreateDeviceReply {
+     i32 result;
+diff --git a/driver/vulkan/attachments.hpp b/driver/vulkan/attachments.hpp
+--- a/driver/vulkan/attachments.hpp
++++ b/driver/vulkan/attachments.hpp
+@@ -15,6 +15,11 @@
+     std::vector<References> refs;
+     std::vector<SubpassState> states;
+     std::vector<VkSubpassDependency> dependencies;
++
++    std::shared_ptr<PassViews> views;
++    VkRenderPassMultiviewCreateInfo multiview{};
++    std::vector<i32> offsets;
++    std::vector<u32> correlations;
+ 
+     bool maintenance2 = false;
+     VkRenderPassInputAttachmentAspectCreateInfo input_aspects{};
+@@ -63,7 +68,27 @@
+         return true;
+     }
+ 
+-    bool decode_subpass(RecordReader& arrays, u32 index) {
++    bool add_views(u32 index, u32 mask, u32 max_views) {
++        if (!mask || (max_views < 32 && (mask >> max_views))) return false;
++        if (!index) {
++            views = std::make_shared<PassViews>();
++            views->masks.resize(subpasses.size());
++            views->attachment_masks.resize(attachments.size());
++        }
++        if (!views) return false;  // Either all subpasses use multiview, or none.
++        views->masks[index] = mask;
++        auto mark = [&](VkAttachmentReference ref) {
++            if (ref.attachment != VK_ATTACHMENT_UNUSED) views->attachment_masks[ref.attachment] |= mask;
++        };
++        const auto& r = refs[index];
++        for (auto ref : r.inputs) mark(ref);
++        for (auto ref : r.colors) mark(ref);
++        for (auto ref : r.resolves) mark(ref);
++        if (states[index].has_depth) mark(r.depth);
++        return true;
++    }
++
++    bool decode_subpass(RecordReader& arrays, u32 index, u32 max_views) {
+         SubpassReq req{};
+         auto& r = refs[index];
+         if (!arrays.take(req) || req.color_count > kMaxColorAttachments || req.input_count > kMaxSlotsPerSet ||
+@@ -105,10 +130,10 @@
+         sub.pResolveAttachments = req.has_resolve ? r.resolves.data() : nullptr;
+         sub.preserveAttachmentCount = req.preserve_count;
+         sub.pPreserveAttachments = r.preserved.data();
+-        return true;
+-    }
+-
+-    bool decode(RecordReader arrays, const CreateRenderPassReq& req, bool allow_split = false) {
++        return (!req.view_mask && !views) || add_views(index, req.view_mask, max_views);
++    }
++
++    bool decode(RecordReader arrays, const CreateRenderPassReq& req, bool allow_split, u32 max_views) {
+         maintenance2 = allow_split;
+         if (req.aspect_count && !maintenance2) return false;
+         if (req.attachment_count > kMaxPassAttachments || req.attachment_count > arrays.left / kAttachmentBytes) return false;
+@@ -120,10 +145,13 @@
+         refs.resize(req.subpass_count);
+         states.resize(req.subpass_count);
+         for (u32 i = 0; i < req.subpass_count; ++i)
+-            if (!decode_subpass(arrays, i)) return false;
++            if (!decode_subpass(arrays, i, max_views)) return false;
+         static_assert(sizeof(VkInputAttachmentAspectReference) == kInputAspectBytes);
+-        if (!arrays.array(req.dependency_count, dependencies) || !arrays.array(req.aspect_count, aspects) || arrays.left)
++        if (!arrays.array(req.dependency_count, dependencies) || !arrays.array(req.aspect_count, aspects)) return false;
++        if (req.offset_count && (req.offset_count != req.dependency_count || !arrays.array(req.offset_count, offsets)))
+             return false;
++        if (req.correlation_count && (!views || !arrays.array(req.correlation_count, correlations))) return false;
++        if (arrays.left) return false;
+         if (!aspects.empty()) {
+             constexpr u32 allowed = VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+             for (const auto& a : aspects)
+@@ -134,9 +162,33 @@
+             input_aspects.pAspectReferences = aspects.data();
+             info.pNext = &input_aspects;
+         }
+-        for (const auto& d : dependencies)
++        for (u32 i = 0; i < req.dependency_count; ++i) {
++            const auto& d = dependencies[i];
++            const bool external = d.srcSubpass == VK_SUBPASS_EXTERNAL || d.dstSubpass == VK_SUBPASS_EXTERNAL;
++            const bool local = d.dependencyFlags & VK_DEPENDENCY_VIEW_LOCAL_BIT;
++            const bool self = d.srcSubpass == d.dstSubpass;
+             if ((d.srcSubpass != VK_SUBPASS_EXTERNAL && d.srcSubpass >= req.subpass_count) ||
+-                (d.dstSubpass != VK_SUBPASS_EXTERNAL && d.dstSubpass >= req.subpass_count)) return false;
++                (d.dstSubpass != VK_SUBPASS_EXTERNAL && d.dstSubpass >= req.subpass_count) ||
++                (local && (!views || external)) || (self && external) ||
++                (self && views && !local && std::popcount(views->masks[d.srcSubpass]) > 1) ||
++                (!offsets.empty() && offsets[i] && (!local || self))) return false;
++        }
++        if (views) {
++            u32 seen = 0;
++            for (auto mask : correlations) {
++                if (mask & seen) return false;
++                seen |= mask;
++            }
++            multiview.sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO;
++            multiview.pNext = info.pNext;
++            multiview.subpassCount = req.subpass_count;
++            multiview.pViewMasks = views->masks.data();
++            multiview.dependencyCount = req.offset_count;
++            multiview.pViewOffsets = offsets.data();
++            multiview.correlationMaskCount = req.correlation_count;
++            multiview.pCorrelationMasks = correlations.data();
++            info.pNext = &multiview;
++        }
+         info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+         info.dependencyCount = req.dependency_count;
+         info.pDependencies = dependencies.data();
+diff --git a/driver/vulkan/icd_attachments.hpp b/driver/vulkan/icd_attachments.hpp
+--- a/driver/vulkan/icd_attachments.hpp
++++ b/driver/vulkan/icd_attachments.hpp
+@@ -3,6 +3,17 @@
+ static_assert(sizeof(VkAttachmentDescriptionAbi) == pntvk::kAttachmentBytes);
+ static_assert(sizeof(VkAttachmentReferenceAbi) == pntvk::kAttachmentRefBytes);
+ static_assert(sizeof(VkClearValueAbi) == pntvk::kClearValueBytes);
++
++struct VkRenderPassMultiviewCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint32_t subpassCount;
++    const uint32_t* pViewMasks;
++    uint32_t dependencyCount;
++    const int32_t* pViewOffsets;
++    uint32_t correlationMaskCount;
++    const uint32_t* pCorrelationMasks;
++};
+ 
+ struct VkInputAttachmentAspectReferenceAbi {
+     uint32_t subpass, inputAttachmentIndex, aspectMask;
+@@ -33,9 +44,16 @@
+     auto* dev = static_cast<DeviceObject*>(device);
+     const auto* aspects = (dev->extensions & pntvk::kMaintenance2) ?
+         find_input<VkRenderPassInputAttachmentAspectCreateInfoAbi>(ci->pNext, kInputAspects) : nullptr;
++    const auto* views = (dev->extensions & pntvk::kMultiview) ?
++        find_input<VkRenderPassMultiviewCreateInfoAbi>(ci->pNext, 1000053000) : nullptr;
++    if (views && ((views->subpassCount && (views->subpassCount != ci->subpassCount || !views->pViewMasks)) ||
++                  (views->dependencyCount && (views->dependencyCount != ci->dependencyCount || !views->pViewOffsets)) ||
++                  (views->correlationMaskCount && !views->pCorrelationMasks))) return VK_ERROR_INITIALIZATION_FAILED;
++    const auto* masks = views && views->subpassCount ? views->pViewMasks : nullptr;
+     ObjectQuery query;
+     query.append(pntvk::CreateRenderPassReq{handle_of(device), ci->attachmentCount, ci->dependencyCount,
+-                                             ci->subpassCount, aspects ? aspects->aspectReferenceCount : 0});
++                                             ci->subpassCount, aspects ? aspects->aspectReferenceCount : 0,
++                                             views ? views->dependencyCount : 0, views ? views->correlationMaskCount : 0});
+     query.append_bytes(ci->pAttachments, uint64_t(ci->attachmentCount) * pntvk::kAttachmentBytes);
+     std::vector<DeviceObject::PassUse> uses(ci->subpassCount);
+     for (uint32_t i = 0; i < ci->subpassCount; ++i) {
+@@ -59,8 +77,10 @@
+         }
+         use.depth = sub.pDepthStencilAttachment && sub.pDepthStencilAttachment->attachment != ~0u;
+         if (use.depth && !valid(sub.pDepthStencilAttachment->attachment, true)) return VK_ERROR_FEATURE_NOT_PRESENT;
++        const uint32_t mask = masks ? masks[i] : 0;
++        if (dev->max_views < 32 && (mask >> dev->max_views)) return VK_ERROR_FEATURE_NOT_PRESENT;
+         query.append(pntvk::SubpassReq{sub.inputAttachmentCount, sub.colorAttachmentCount, resolve,
+-                                        use.depth, sub.preserveAttachmentCount, 0});
++                                        use.depth, sub.preserveAttachmentCount, mask});
+         query.append_bytes(sub.pInputAttachments, uint64_t(sub.inputAttachmentCount) * pntvk::kAttachmentRefBytes);
+         query.append_bytes(sub.pColorAttachments, uint64_t(sub.colorAttachmentCount) * pntvk::kAttachmentRefBytes);
+         if (resolve) query.append_bytes(sub.pResolveAttachments, uint64_t(sub.colorAttachmentCount) * pntvk::kAttachmentRefBytes);
+@@ -71,6 +91,10 @@
+     query.append_bytes(ci->pDependencies, uint64_t(ci->dependencyCount) * pntvk::kDependencyBytes);
+     if (aspects)
+         query.append_bytes(aspects->pAspectReferences, uint64_t(aspects->aspectReferenceCount) * pntvk::kInputAspectBytes);
++    if (views) {
++        query.append_bytes(views->pViewOffsets, uint64_t(views->dependencyCount) * sizeof(int32_t));
++        query.append_bytes(views->pCorrelationMasks, uint64_t(views->correlationMaskCount) * sizeof(uint32_t));
++    }
+     auto result = query.create(pntvk::Op::CreateRenderPass, out);
+     if (result == VK_SUCCESS) {
+         std::lock_guard lk(dev->passes_mu);
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -140,6 +140,7 @@
+ struct DeviceObject : DispatchableObject {
+     pntvk::HandleTable<DescriptorTemplate> templates;
+     DescriptorPools descriptors;
++    uint32_t max_views = 0;
+     uint32_t extensions = 0;
+     VkPhysicalDeviceFeatures enabled{};
+     // A pipeline can ignore state pointers for attachments not used by its
+@@ -170,6 +171,7 @@
+ struct PhysicalObject : DispatchableObject {
+     uint32_t point_clipping = 0;
+     pntvk::Maintenance3Limits maintenance3{};
++    pntvk::MultiviewLimits multiview{};
+     uint32_t shader_features = 0;
+     uint32_t extensions = 0;
+     pntvk::PresentSupport support{};
+@@ -535,6 +537,7 @@
+     {pntvk::kFloat16Int8, {"VK_KHR_shader_float16_int8", 1}},
+     {kTemplateExtension, {"VK_KHR_descriptor_update_template", 1}},
+     {pntvk::kPushDescriptor, {"VK_KHR_push_descriptor", 2}},
++    {pntvk::kMultiview, {"VK_KHR_multiview", 1}},
+ };
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+@@ -595,6 +598,7 @@
+             physicals[i]->remote_handle = devices[i].handle;
+             physicals[i]->extensions = supported_device_extensions(*static_cast<InstanceObject*>(instance), devices[i]);
+             physicals[i]->maintenance3 = devices[i].maintenance3;
++            physicals[i]->multiview = devices[i].multiview;
+             physicals[i]->shader_features = devices[i].shader_features;
+             physicals[i]->point_clipping = devices[i].point_clipping;
+             physicals[i]->support = devices[i].present;
+@@ -877,6 +881,7 @@
+     auto* dev = new DeviceObject{};
+     dev->remote_handle = reply.device;
+     dev->extensions = enabled;
++    if (req.multiview) dev->max_views = gpu->multiview.views;
+     dev->physical = req.physical;
+     std::memcpy(&dev->enabled, &req.features, sizeof(req.features));
+     dev->instance = instance;
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -36,6 +36,18 @@
+     void* pNext;
+     VkPhysicalDeviceMemoryProperties memoryProperties;
+ };
++
++struct VkPhysicalDeviceMultiviewFeaturesAbi {
++    uint32_t sType;
++    void* pNext;
++    VkBool32 multiview, multiviewGeometryShader, multiviewTessellationShader;
++};
++struct VkPhysicalDeviceMultiviewPropertiesAbi {
++    uint32_t sType;
++    void* pNext;
++    uint32_t maxMultiviewViewCount, maxMultiviewInstanceIndex;
++};
++constexpr uint32_t kMultiviewFeatures = 1000053001, kMultiviewProperties = 1000053002;
+ 
+ struct VkPhysicalDeviceMaintenance3PropertiesAbi {
+     uint32_t sType;
+@@ -94,6 +106,13 @@
+             if (field > 1 || (field && !(req.extensions & pntvk::kShaderDrawParameters))) return false;
+             continue;
+         }
++        if (node->sType == kMultiviewFeatures) {
++            const auto* f = reinterpret_cast<const VkPhysicalDeviceMultiviewFeaturesAbi*>(node);
++            if (f->multiview > 1 || f->multiviewGeometryShader || f->multiviewTessellationShader ||
++                (f->multiview && !(req.extensions & pntvk::kMultiview))) return false;
++            req.multiview = f->multiview;
++            continue;
++        }
+         const auto* flags = reinterpret_cast<const uint8_t*>(node) + sizeof(Header);
+         if (auto group = shader_group(node->sType)) {
+             for (; group; group &= group - 1, flags += sizeof(VkBool32)) {
+@@ -122,6 +141,10 @@
+         if (node->sType == shader_draw_parameters) {
+             VkBool32 field = pd && (static_cast<const PhysicalObject*>(pd)->extensions & pntvk::kShaderDrawParameters);
+             std::memcpy(flags, &field, sizeof(field));
++        } else if (node->sType == kMultiviewFeatures) {
++            auto* f = reinterpret_cast<VkPhysicalDeviceMultiviewFeaturesAbi*>(node);
++            f->multiview = pd && (static_cast<const PhysicalObject*>(pd)->extensions & pntvk::kMultiview);
++            f->multiviewGeometryShader = f->multiviewTessellationShader = 0;
+         } else if (auto group = shader_group(node->sType)) {
+             const auto* gpu = static_cast<const PhysicalObject*>(pd);
+             const auto available = gpu ? gpu->shader_features & pntvk::shader_types::enabled_groups(gpu->extensions) : 0;
+@@ -147,6 +170,11 @@
+             // uint32_t. Leave the following ABI padding untouched.
+             std::memcpy(reinterpret_cast<uint8_t*>(node) + sizeof(Header), &pntvk::kMaxPushDescriptors, sizeof(uint32_t));
+         }
++        if (node->sType == kMultiviewProperties && (physical->extensions & pntvk::kMultiview)) {
++            auto* limits = reinterpret_cast<VkPhysicalDeviceMultiviewPropertiesAbi*>(node);
++            limits->maxMultiviewViewCount = physical->multiview.views;
++            limits->maxMultiviewInstanceIndex = physical->multiview.instance_index;
++        }
+         if (node->sType == kMaintenance3Properties && (physical->extensions & pntvk::kMaintenance3)) {
+             auto* limits = reinterpret_cast<VkPhysicalDeviceMaintenance3PropertiesAbi*>(node);
+             limits->maxPerSetDescriptors = physical->maintenance3.guaranteed_slots;
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -23,6 +23,7 @@
+ #endif
+ 
+ #include <algorithm>
++#include <bit>
+ #include <cerrno>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -145,6 +146,7 @@
+     u32 point_clipping = 0;
+     PFN_vkGetDescriptorSetLayoutSupport layout_support = nullptr;
+     Maintenance3Limits maintenance3{};
++    MultiviewLimits multiview{};
+     u32 shader_features = 0;
+     draw_parameters::Support draw_parameters;
+     VkPhysicalDeviceMemoryProperties memory{};
+@@ -158,6 +160,7 @@
+ #include "native_present.hpp"
+ 
+ struct LogicalDeviceState {
++    u32 max_views = 0;
+     u32 extensions = 0;
+     MemoryApi memory_api;
+     PFN_vkTrimCommandPool trim_pool = nullptr;  // set only for guest VK_KHR_maintenance1
+@@ -239,6 +242,7 @@
+ };
+ 
+ struct ImageViewState {
++    u32 layers = 1;
+     std::shared_ptr<cube_array::View> shadow;
+     MemorySlice range;
+     u64 owner_device = 0;
+@@ -270,7 +274,14 @@
+     bool has_depth = false;
+ };
+ 
++// Only multiview passes allocate these. A framebuffer attachment may
++// have fewer layers when only lower views actually reference it.
++struct PassViews {
++    std::vector<u32> masks, attachment_masks;
++};
++
+ struct RenderPassState {
++    std::shared_ptr<const PassViews> views;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkRenderPass rp = VK_NULL_HANDLE;
+@@ -327,6 +338,19 @@
+     CommandInheritance inheritance{};
+     u64 active_framebuffer = 0;
+     u32 subpass = 0, subpass_count = 0, contents = 0;
++    std::shared_ptr<const PassViews> views;
++
++    // Executing secondaries and entering a multiview subpass invalidate
++    // bindings, never the accumulated resource accesses of earlier draws.
++    void discard_bindings() {
++        usage.discard_bindings();
++        if (pushes) pushes->discard();
++        parameters = {};
++    }
++
++    u32 query_slots() const {
++        return views ? u32(std::popcount(views->masks[subpass])) : 1;
++    }
+ 
+     // Reset, re-recording or freeing a secondary invalidates earlier
+     // primaries using it. Do not keep the secondary or its pool alive.
+@@ -351,6 +375,7 @@
+         present_image = present_buffer = 0;
+         children.clear();
+         pushes.reset();
++        views.reset();
+         usage.reset();
+         parameters = {};
+         clear_fragments();
+@@ -483,10 +508,15 @@
+                     VkPhysicalDeviceMaintenance3Properties limits{};
+                     limits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+                     clipping.pNext = &limits;
++                    VkPhysicalDeviceMultiviewProperties views{};
++                    views.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES;
++                    limits.pNext = &views;
+                     VkPhysicalDeviceProperties2 details{};
+                     details.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                     details.pNext = &clipping;
+                     properties(pd, &details);
++                    if (views.maxMultiviewViewCount >= 6 && views.maxMultiviewInstanceIndex >= (1u << 27) - 1)
++                        st->multiview = {views.maxMultiviewViewCount, views.maxMultiviewInstanceIndex};
+                     st->layout_support = reinterpret_cast<PFN_vkGetDescriptorSetLayoutSupport>(
+                         vkGetInstanceProcAddr(instance, "vkGetDescriptorSetLayoutSupport"));
+                     st->maintenance3.max_allocation = std::min<u64>(limits.maxMemoryAllocationSize, kMaxMemoryMapBytes);
+@@ -515,11 +545,16 @@
+                 draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+                 VkPhysicalDeviceFeatures2 info{};
+                 info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+-                info.pNext = &draw;
++                VkPhysicalDeviceMultiviewFeatures views{};
++                views.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
++                views.pNext = &draw;
++                info.pNext = &views;
+                 NativeShaderTypes types;
+                 types.query(draw, std::min(api_version, st->props.apiVersion));
+                 features2(pd, &info);
+                 st->shader_features = types.collect(st->extensions);
++                if (views.multiview && st->multiview.views) st->extensions |= kMultiview;
++                else st->multiview = {};
+                 const bool stale_base = maleoon_916(st->props) || maleoon_920(st->props);
+                 if (draw.shaderDrawParameters &&
+                     (!stale_base || st->draw_parameters.probe(instance, std::min(api_version, st->props.apiVersion),
+@@ -993,7 +1028,7 @@
+                     const auto caps = present_support(*pd);
+                     if (mutable_swapchain(*pd, caps)) pd->extensions |= kMutableSwapchain;
+                     device_info.push_back({h, pd->extensions, pd->point_clipping, caps,
+-                                           pd->maintenance3, pd->shader_features, 0});
++                                           pd->maintenance3, pd->shader_features, 0, pd->multiview});
+                 }
+             }
+             out.resize(device_info.size() * sizeof(PhysicalDeviceInfo));
+@@ -1196,7 +1231,8 @@
+             if ((req.extensions & kMutableSwapchain) && (req.extensions & kMutableDependencies) != kMutableDependencies)
+                 return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+             if (!shader_types::valid_extensions(req.extensions)) return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+-            if (req.reserved || (req.shader_features & ~(pd->shader_features & shader_types::enabled_groups(req.extensions))))
++            if (req.multiview > 1 || (req.multiview && !(req.extensions & kMultiview)) ||
++                (req.shader_features & ~(pd->shader_features & shader_types::enabled_groups(req.extensions))))
+                 return reply(VK_ERROR_FEATURE_NOT_PRESENT);
+             PhysicalDeviceFeaturesPayload available{};
+             std::memcpy(&available, &pd->features, sizeof(available));
+@@ -1241,6 +1277,13 @@
+             }
+             NativeShaderTypes types;
+             types.enable(req.shader_features, dci);
++            VkPhysicalDeviceMultiviewFeatures views{};
++            if (req.multiview) {
++                views.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
++                views.multiview = VK_TRUE;
++                views.pNext = const_cast<void*>(dci.pNext);
++                dci.pNext = &views;
++            }
+             // The native import is private and optional. An advertised
+             // but unusable extension must not prevent device creation.
+             const char* native = (req.extensions & kSwapchain) ?
+@@ -1257,6 +1300,7 @@
+             if (rc != VK_SUCCESS) return reply(rc);
+             auto st = std::make_shared<LogicalDeviceState>();
+             st->extensions = req.extensions;
++            if (req.multiview) st->max_views = pd->multiview.views;
+             if (!st->memory_api.load(dev, req.extensions)) {
+                 vkDestroyDevice(dev, nullptr);
+                 return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+@@ -1765,6 +1809,12 @@
+             st->owner_device = req.device;
+             st->device = ist->device;
+             st->view = view;
++            st->layers = req.layer_count;
++            if (req.layer_count == VK_REMAINING_ARRAY_LAYERS) {
++                const u32 end = ist->type == VK_IMAGE_TYPE_3D && req.view_type != VK_IMAGE_VIEW_TYPE_3D ?
++                    ist->mip_depth(req.base_mip_level) : ist->layers;
++                if (req.base_array_layer < end) st->layers = end - req.base_array_layer;
++            }
+             if (shadow_layers && (!req.usage || (req.usage & VK_IMAGE_USAGE_SAMPLED_BIT)))
+                 st->shadow = std::make_shared<cube_array::View>(ist->device, ivci, shadow_layers, req.usage);
+             st->range = ist->range;
+@@ -1970,7 +2020,8 @@
+             auto dev = devices.get(req.device);
+             if (!dev) return -1;
+             PassPacket packet;
+-            if (!packet.decode({in + sizeof(req), u32(in_size - sizeof(req))}, req, dev->extensions & kMaintenance2))
++            if (!packet.decode({in + sizeof(req), u32(in_size - sizeof(req))}, req,
++                               dev->extensions & kMaintenance2, dev->max_views))
+                 return -1;
+             if (dev->draw_offset) {
+                 for (auto& dep : packet.dependencies) {
+@@ -1992,6 +2043,7 @@
+             st->rp = rp;
+             st->attachment_count = req.attachment_count;
+             st->subpasses = std::move(packet.states);
++            st->views = std::move(packet.views);
+             const u64 h = render_passes.insert(std::move(st));
+             if (!h) { vkDestroyRenderPass(dev->device, rp, nullptr); return -1; }
+             out.resize(sizeof(u64));
+@@ -2014,7 +2066,7 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto rps = render_passes.get(req.render_pass);
+             if (!rps || rps->owner_device != req.device || rps->attachment_count != req.attachment_count ||
+-                !req.width || !req.height || !req.layers) return -1;
++                !req.width || !req.height || !req.layers || (rps->views && req.layers != 1)) return -1;
+             RecordReader arrays{in + sizeof(req), u32(in_size - sizeof(req))};
+             auto st = std::make_shared<FramebufferState>();
+             std::vector<VkImageView> views(req.attachment_count);
+@@ -2023,6 +2075,7 @@
+                 if (!arrays.take(h)) return -1;
+                 auto ivs = image_views.get(h);
+                 if (!ivs || ivs->owner_device != req.device) return -1;
++                if (rps->views && ivs->layers < 32 && (rps->views->attachment_masks[i] >> ivs->layers)) return -1;
+                 views[i] = ivs->view;
+                 if (ivs->range.memory) st->ranges.push_back(ivs->range);
+             }
+@@ -2320,6 +2373,7 @@
+             bi.flags = req.flags;
+             VkCommandBufferInheritanceInfo inherited{};
+             CommandInheritance context{};
++            std::shared_ptr<const PassViews> inherited_views;
+             if (st->secondary) {
+                 std::memcpy(&context, in + sizeof(req), sizeof(context));
+                 bi.pInheritanceInfo = &inherited;
+@@ -2328,6 +2382,7 @@
+                     auto pass = render_passes.get(context.render_pass);
+                     if (!pass || pass->owner_device != req.device || context.subpass >= pass->subpasses.size()) return -1;
+                     inherited.renderPass = pass->rp;
++                    inherited_views = pass->views;
+                     inherited.subpass = context.subpass;
+                     if (context.framebuffer) {
+                         auto fb = framebuffers.get(context.framebuffer);
+@@ -2340,6 +2395,10 @@
+             st->invalidate();
+             st->recording = true;
+             st->inheritance = context;
++            if (inherited_views) {
++                st->views = std::move(inherited_views);
++                st->subpass = context.subpass;
++            }
+             st->flags = req.flags;
+             return 0;
+         }
+@@ -2385,6 +2444,10 @@
+             cs->contents = req.contents;
+             cs->subpass = 0;
+             cs->subpass_count = u32(rps->subpasses.size());
++            if (rps->views) {
++                cs->views = rps->views;
++                cs->discard_bindings();
++            }
+             return 0;
+         }
+         case Op::CmdEndRenderPass: {
+@@ -2395,6 +2458,7 @@
+             if (!cs || cs->owner_device != req.device || !cs->active_framebuffer ||
+                 cs->subpass + 1 != cs->subpass_count) return -1;
+             vkCmdEndRenderPass(cs->cmd);
++            cs->views.reset();
+             cs->active_framebuffer = 0;
+             return 0;
+         }
+diff --git a/driver/vulkan/queries.hpp b/driver/vulkan/queries.hpp
+--- a/driver/vulkan/queries.hpp
++++ b/driver/vulkan/queries.hpp
+@@ -168,12 +168,15 @@
+     }
+ 
+     template<class Host>
+-    bool record(Host& host, u64 device, VkCommandBuffer cmd, CommandUsage& usage, RecordOp op, RecordReader r, bool precise) {
++    bool record(Host& host, u64 device, VkCommandBuffer cmd, CommandUsage& usage,
++                RecordOp op, RecordReader r, bool precise, u32 slots) {
+         if (op == RecordOp::CopyQueryPoolResults) return copy(host, device, cmd, usage, r);
+         QueryRecord q{};
+         if (!r.take(q) || r.left) return false;
+         auto p = pools.get(q.pool);
+-        if (!p || p->owner_device != device || !p->range(q.first, 1)) return false;
++        // Each multiview query or timestamp consumes one consecutive slot
++        // per active view. The native driver distributes results across them.
++        if (!p || p->owner_device != device || !p->range(q.first, slots)) return false;
+         switch (op) {
+         case RecordOp::BeginQuery:
+             if (p->type != VK_QUERY_TYPE_OCCLUSION ||
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -101,7 +101,7 @@
+     u32 max_draw_count;
+     draw_parameters::Binding& parameters;
+     bool manage_parameters;
+-    std::unique_ptr<DescriptorResources::PushState>& pushes;
++    CommandBufferState& active;
+ 
+     template<class T>
+     bool existing(Op op, RecordReader r) {
+@@ -324,9 +324,8 @@
+     bool execute_commands(RecordReader r) {
+         ExecuteReq q{};
+         if (!r.take(q) || !q.count || u64(q.count) * sizeof(u64) != r.left) return false;
+-        auto parent = host.command_buffers.get(batch.cmd);
+-        if (!parent || parent->secondary ||
+-            (parent->active_framebuffer && parent->contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) return false;
++        if (active.secondary ||
++            (active.active_framebuffer && active.contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) return false;
+         std::vector<VkCommandBuffer> commands(q.count);
+         for (auto& handle : commands) {
+             u64 id;
+@@ -335,37 +334,36 @@
+             if (!child || child->owner_device != batch.device || !child->secondary ||
+                 child->recording || !child->executable) return false;
+             const bool continuation = child->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+-            if (continuation != bool(parent->active_framebuffer)) return false;
++            if (continuation != bool(active.active_framebuffer)) return false;
+             // Compatible render passes may be distinct handles. A specified
+             // framebuffer, on the other hand, must be the one in use.
+-            if (continuation && (child->inheritance.subpass != parent->subpass ||
+-                (child->inheritance.framebuffer && child->inheritance.framebuffer != parent->active_framebuffer)))
++            if (continuation && (child->inheritance.subpass != active.subpass ||
++                (child->inheritance.framebuffer && child->inheritance.framebuffer != active.active_framebuffer)))
+                 return false;
+             if (!(child->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ++child->revision;
+-            parent->children.push_back({child, child->revision});
++            active.children.push_back({child, child->revision});
+             usage.include(child->usage);
+             handle = child->cmd;
+         }
+         vkCmdExecuteCommands(cmd, q.count, commands.data());
+         // Primary bindings are undefined after executing secondary commands.
+-        usage.discard_bindings();
+-        if (pushes) pushes->discard();
+-        parameters = {};
++        active.discard_bindings();
+         return true;
+     }
+ 
+     bool record(RecordOp op, RecordReader r) {
++        auto& pushes = active.pushes;
+         switch (op) {
+         case RecordOp::ExecuteCommands: return execute_commands(r);
+         case RecordOp::BeginPass: return existing<CmdBeginRenderPassReq>(Op::CmdBeginRenderPass, r);
+         case RecordOp::NextSubpass: {
+             NextSubpassReq q{};
+             if (!r.take(q) || r.left || q.contents > VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS) return false;
+-            auto parent = host.command_buffers.get(batch.cmd);
+-            if (!parent || !parent->active_framebuffer || parent->subpass + 1 >= parent->subpass_count) return false;
++            if (!active.active_framebuffer || active.subpass + 1 >= active.subpass_count) return false;
+             vkCmdNextSubpass(cmd, VkSubpassContents(q.contents));
+-            ++parent->subpass;
+-            parent->contents = q.contents;
++            ++active.subpass;
++            if (active.views) active.discard_bindings();
++            active.contents = q.contents;
+             return true;
+         }
+         case RecordOp::EndPass: return existing<DestroyResourceReq>(Op::CmdEndRenderPass, r);
+@@ -451,7 +449,8 @@
+         case RecordOp::ResetQueryPool:
+         case RecordOp::WriteTimestamp:
+         case RecordOp::CopyQueryPoolResults:
+-            return host.queries.record(host, batch.device, cmd, usage, op, r, enabled.occlusionQueryPrecise);
++            return host.queries.record(host, batch.device, cmd, usage, op, r,
++                                       enabled.occlusionQueryPrecise, active.query_slots());
+         case RecordOp::SetStencilCompareMask:
+         case RecordOp::SetStencilWriteMask:
+         case RecordOp::SetStencilReference: {
+@@ -569,7 +568,7 @@
+     Replay<Host> replay{host, batch, cs->cmd, dev->queue_family, cs->usage,
+                         dev->physical->compute() ? &dev->physical->props.limits : nullptr, dev->enabled,
+                         dev->enabled.multiDrawIndirect ? dev->physical->props.limits.maxDrawIndirectCount : 1,
+-                        cs->parameters, dev->draw_offset != 0, cs->pushes};
++                        cs->parameters, dev->draw_offset != 0, *cs};
+     if (!batch.offset && batch.total == r.left && !cs->received) return replay.run(r.data);
+     if (batch.offset != cs->received || (batch.offset && cs->fragments.size() != batch.total)) return false;
+     if (!batch.offset) cs->fragments.resize(batch.total);
