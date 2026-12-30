@@ -24,6 +24,7 @@ UPSTREAM = {
 }
 LOCAL = {
     "gl-srgb": (GL, "GL_SRGB_BLIT_OK 0/24 failed"),
+    "gl-uniform-updates": (GL, "GL_UNIFORM_UPDATES_OK"),
     "gl-clear": (GL, "GL_CLEAR_MASK_OK"),
     "gl-shader-shapes": (GL, "GL_SHADER_SHAPES_OK"),
     "gl-client-arrays": (GL, "GL_CLIENT_ARRAYS_OK"),
@@ -38,6 +39,7 @@ LOCAL = {
     "gl-primitive-restart": (GL, "GL_PRIMITIVE_RESTART_OK"),
     "gl-stage-textures": (GL, "GL_STAGE_TEXTURES_OK"),
     "gl-present": (GL, "GL_PRESENT_OK"),
+    "gl-pack-alias": (GL, "GL_PACK_ALIAS_OK"),
     "gl-finish": (GL, "GL_FINISH_OK"),
     "gl-cover": (GL, "GL_OCCLUSION_OK"),
     "gl-sparse": (GL, "GL_SPARSE_OK"),

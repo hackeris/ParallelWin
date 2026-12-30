@@ -1,0 +1,47 @@
+diff --git a/driver/glicd/texture.cpp b/driver/glicd/texture.cpp
+--- a/driver/glicd/texture.cpp
++++ b/driver/glicd/texture.cpp
+@@ -194,14 +194,36 @@
+ }
+ 
+ u_char* Context::pixels(const Store& s, GLenum target, const void* at, int w, int h, int d, int bytes, size_t* row, size_t* image) {
+-    *row = (size_t(s.row ? s.row : w) * bytes + s.alignment - 1) / s.alignment * s.alignment;
+-    *image = *row * (s.height ? s.height : h);
+-    const size_t skip = s.skip_images * *image + s.skip_rows * *row + size_t(s.skip_pixels) * bytes;
++    if (!w || !h || !d) return nullptr;
+     const auto b = bound.find(target);
+-    if (b == bound.end() || !b->second) return at ? static_cast<u_char*>(const_cast<void*>(at)) + skip : nullptr;
+-    const size_t from = reinterpret_cast<size_t>(at) + skip;
+-    if (w && h && d && from + (d - 1) * *image + (h - 1) * *row + size_t(w) * bytes > b->second->data.size()) return fail(GL_INVALID_OPERATION), nullptr;
+-    return b->second->data.data() + from;
++    Buffer* buffer = b == bound.end() ? nullptr : b->second.get();
++    if (buffer && buffer->mapped) return fail(GL_INVALID_OPERATION), nullptr;
++
++    // GL pixel-store strides, skips and the initial PBO offset are all in
++    // the same transfer. Check each step before forming the byte range.
++    auto advance = [](size_t& at, size_t count, size_t step) {
++        if (count && step > (SIZE_MAX - at) / count) return false;
++        at += count * step;
++        return true;
++    };
++    const size_t mask = s.alignment - 1;
++    *row = mask;
++    if (!advance(*row, s.row ? s.row : w, bytes)) return fail(GL_INVALID_OPERATION), nullptr;
++    *row &= ~mask;
++    *image = 0;
++    size_t from = reinterpret_cast<size_t>(at);
++    if (!advance(*image, s.height ? s.height : h, *row) || !advance(from, s.skip_images, *image) ||
++        !advance(from, s.skip_rows, *row) || !advance(from, s.skip_pixels, bytes))
++        return fail(GL_INVALID_OPERATION), nullptr;
++    if (!buffer) return at ? reinterpret_cast<u_char*>(from) : nullptr;
++
++    size_t end = from;
++    if (!advance(end, d - 1, *image) || !advance(end, h - 1, *row) || !advance(end, w, bytes) || end > buffer->data.size())
++        return fail(GL_INVALID_OPERATION), nullptr;
++    // ReadPixels and Get[Compressed]TexImage write the CPU copy. A later
++    // vertex, index or texture-buffer view may already have a GPU copy.
++    if (target == GL_PIXEL_PACK_BUFFER) buffer->touch(from, end);
++    return buffer->data.data() + from;
+ }
+ 
+ namespace {
