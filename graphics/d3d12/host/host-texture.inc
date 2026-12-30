@@ -30,7 +30,7 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
         (d->Flags & ~PW12_ROOT_FLAGS))
         return OUT_OF_SCOPE;
     uint32_t srvs = 0, cbvs = 0, samplers = 0;
-    unsigned table_words = 0;
+    unsigned binding_words = 0;
     for (unsigned i = 0; i < d->NumStaticSamplers; ++i) {
         const D3D12_STATIC_SAMPLER_DESC *sampler = d->pStaticSamplers + i;
         if (!valid_sampler(sampler))
@@ -66,7 +66,27 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
             s->table_mask |= 1u << i;
             s->table_resource[i] = texture ? PW12_IMAGE : PW12_UPLOAD;
             s->table_count[i] = range->NumDescriptors;
-            ++table_words;
+            ++binding_words;
+        } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+            if (p->Descriptor.RegisterSpace || p->Descriptor.ShaderRegister > 15 ||
+                !valid_flags(p->Descriptor.Flags, 0) ||
+                (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
+                 p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX &&
+                 p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL))
+                return OUT_OF_SCOPE;
+            /* Visibility-limited b registers may be reused by the other
+             * shader stage. Tables and inline constants are vertex-only. */
+            unsigned reg = 1u << p->Descriptor.ShaderRegister;
+            unsigned mask = p->ShaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX  ? reg
+                            : p->ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL ? reg << 16
+                                                                                   : reg | (reg << 16);
+            if (cbvs & mask)
+                return E_INVALIDARG;
+            cbvs |= mask;
+            s->cbv_mask |= 1u << i;
+            if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
+                s->graphics_only_cbv = 1;
+            binding_words += 2;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             if (s->constant_words || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX ||
                 p->Constants.RegisterSpace || p->Constants.ShaderRegister > 15 ||
@@ -85,8 +105,8 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
             ++raw;
         }
     }
-    if ((samplers && !srvs) || (raw && (s->table_mask || s->constant_words)) ||
-        s->constant_words + table_words > PW12_MAX_ROOT_WORDS)
+    if ((samplers && !srvs) || (raw && (s->table_mask || s->constant_words || s->graphics_only_cbv)) ||
+        s->constant_words + binding_words > PW12_MAX_ROOT_WORDS)
         return OUT_OF_SCOPE;
     return S_OK;
 }
@@ -151,7 +171,9 @@ static HRESULT serialize_root(const request *r, const uint8_t *payload, unsigned
         } else {
             p[i].Descriptor.ShaderRegister = p1[i].Descriptor.ShaderRegister = reg;
             p1[i].Descriptor.Flags = (D3D12_ROOT_DESCRIPTOR_FLAGS)value;
-            p[i].ShaderVisibility = p1[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            p[i].ShaderVisibility = p1[i].ShaderVisibility = type == D3D12_ROOT_PARAMETER_TYPE_CBV
+                                                                 ? (D3D12_SHADER_VISIBILITY)offset
+                                                                 : D3D12_SHADER_VISIBILITY_ALL;
         }
     }
     D3D12_ROOT_SIGNATURE_DESC1 decoded = {count, p1, samplers, samplers ? sampler : NULL, flags};

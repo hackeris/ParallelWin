@@ -19,8 +19,8 @@
 #define PW12_MAX_EVENT_SLOTS 64u
 #define PW12_MAX_RTV 128u
 #define PW12_MAX_INPUT 16u
-/* This backend supports one vertex constant block and one descriptor table
- * within the Vulkan minimum 128-byte push-constant budget. */
+/* One inline vertex block, descriptor tables and direct CBVs share the
+ * Vulkan minimum push constant budget. A GPU address costs two words. */
 #define PW12_MAX_ROOT_WORDS 32u
 /* An upload or readback staging buffer can hold a full 4096 x 4096 RGBA
  * surface. Each message is still bounded by PW12_MAX_READ payload bytes. */
@@ -109,11 +109,15 @@ enum pw12_command {
     PW12_CLEAR_DEPTH,
     PW12_BLEND_FACTOR,
     PW12_ROOT_CONSTANTS,
-    PW12_RTV_PAIR
+    PW12_RTV_PAIR,
+    /* id and offset are an upload allocation and byte offset. a[0] is
+     * the root index and a[1] selects the graphics (0) or compute (1) root. */
+    PW12_ROOT_CBV
 };
 /* PW12_SERIALIZE uses one (type, register) pair per parameter beginning
  * at a[2]. Each 32-bit lane of x holds flags or a root constant count.
- * The corresponding lane of y holds a descriptor range offset. An optional
+ * The corresponding lane of y holds a descriptor range offset, or the
+ * shader visibility for a direct constant buffer. An optional
  * immutable pixel sampler follows the header. Register space is zero. */
 /* The optional serializer suffix records the exact type and size of each
  * range when a mixed table layout or adjacent texture pair is requested.

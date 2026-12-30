@@ -192,13 +192,18 @@ static int exercise(create_fn create) {
     OK(ID3D12GraphicsCommandList_Reset(list, allocator, NULL));
     OK(ID3D12GraphicsCommandList_Close(list));
     ID3D12CommandList *empty = (ID3D12CommandList *)list;
+    /* pipeline_test has already waited for its last signal. The empty
+     * submission needs a fresh value even when new test phases are added. */
+    const UINT64 empty_done = ID3D12Fence_GetCompletedValue(fence) + 1;
+    if (!empty_done)
+        return 2;
     ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &empty);
-    OK(ID3D12CommandQueue_Signal(queue, fence, 8));
+    OK(ID3D12CommandQueue_Signal(queue, fence, empty_done));
     OK(ID3D12GraphicsCommandList_Reset(list, allocator, NULL));
     if (ID3D12CommandAllocator_Reset(allocator) != E_FAIL)
         return 2;
     OK(ID3D12GraphicsCommandList_Close(list));
-    OK(ID3D12Fence_SetEventOnCompletion(fence, 8, NULL));
+    OK(ID3D12Fence_SetEventOnCompletion(fence, empty_done, NULL));
     OK(ID3D12CommandAllocator_Reset(allocator));
     TRACE("allocator PASS recording, empty submit and reuse");
 #endif

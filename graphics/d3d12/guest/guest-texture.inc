@@ -54,9 +54,13 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
             r.a[3 + 2 * i] = p->Constants.ShaderRegister;
             r.x |= (uint64_t)p->Constants.Num32BitValues << shift;
         } else {
-            if ((p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_SRV &&
-                 p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_UAV) ||
-                p->Descriptor.RegisterSpace || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
+            if (p->Descriptor.RegisterSpace)
+                return UNSUPPORTED;
+            if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV)
+                r.y |= (uint64_t)p->ShaderVisibility << shift;
+            else if ((p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_SRV &&
+                      p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_UAV) ||
+                     p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
                 return UNSUPPORTED;
             r.a[3 + 2 * i] = p->Descriptor.ShaderRegister;
             r.x |= (uint64_t)p->Descriptor.Flags << shift;
@@ -117,6 +121,7 @@ HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *d,
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             params[i].Constants = p->Constants;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV ||
+                   p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
                    p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
             params[i].Descriptor.ShaderRegister = p->Descriptor.ShaderRegister;
             params[i].Descriptor.RegisterSpace = p->Descriptor.RegisterSpace;

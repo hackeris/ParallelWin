@@ -326,6 +326,27 @@ static void record_address(obj *list, unsigned index, uint64_t address, unsigned
     c->a[0] = index;
     c->a[1] = type;
 }
+static void record_cbv(obj *list, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address, BOOL compute) {
+    if (index >= 2 || !address || address % PW12_CBV_ALIGNMENT) {
+        list->fault = E_INVALIDARG;
+        return;
+    }
+    cmd *c = record(list, PW12_ROOT_CBV);
+    if (!c)
+        return;
+    c->id = (uint32_t)(address >> 32);
+    c->offset = (uint32_t)address;
+    c->a[0] = index;
+    c->a[1] = compute;
+}
+static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRootConstantBufferView(
+    ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
+    record_cbv(O, index, address, FALSE);
+}
+static void STDMETHODCALLTYPE GraphicsCommandList_SetComputeRootConstantBufferView(
+    ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
+    record_cbv(O, index, address, TRUE);
+}
 static void STDMETHODCALLTYPE GraphicsCommandList_SetComputeRootUnorderedAccessView(
     ID3D12GraphicsCommandList *This, UINT root_parameter_index, D3D12_GPU_VIRTUAL_ADDRESS address) {
     record_address(O, root_parameter_index, address, D3D12_ROOT_PARAMETER_TYPE_UAV);

@@ -101,7 +101,7 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
         return E_INVALIDARG;
     s->root = r->a[0];
     if (s->kind == PW12_COMPUTE) {
-        if (root->table_mask || root->constant_words || !dxbc(payload, bytes, 0))
+        if (root->table_mask || root->constant_words || root->graphics_only_cbv || !dxbc(payload, bytes, 0))
             return E_INVALIDARG;
         D3D12_COMPUTE_PIPELINE_STATE_DESC p = {
             .pRootSignature = root->as.root, .CS = {payload, bytes}, .NodeMask = (UINT)r->x};
@@ -113,8 +113,10 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
         extra += sizeof(struct pw12_blend);
     if (r->a[5] & PW12_PSO_MRT)
         extra += sizeof(struct pw12_second_color);
-    if ((root->param_count && !root->table_mask && !root->constant_words) || !valid_color(r->a[1]) ||
-        r->a[2] > bytes || r->a[3] > bytes - r->a[2] || r->y > PW12_MAX_INPUT ||
+    for (unsigned i = 0; i < root->param_count; ++i)
+        if (root_param(root->param_type[i]))
+            return OUT_OF_SCOPE;
+    if (!valid_color(r->a[1]) || r->a[2] > bytes || r->a[3] > bytes - r->a[2] || r->y > PW12_MAX_INPUT ||
         r->y * sizeof(struct pw12_element) + extra != bytes - r->a[2] - r->a[3] || !dxbc(payload, r->a[2], 0) ||
         !dxbc(payload + r->a[2], r->a[3], 0) || r->a[4] < D3D12_CULL_MODE_NONE ||
         r->a[4] > D3D12_CULL_MODE_BACK ||
@@ -216,7 +218,7 @@ struct command_state {
     int geometry_copies;
     unsigned index_offset, index_size, index_step, job_count;
     struct index_job *jobs;
-    unsigned viewport, scissor, topology, addresses, vertex_size, vertex_stride;
+    unsigned viewport, scissor, topology, addresses, cbv_mask, vertex_size, vertex_stride;
     uint64_t work, constant_mask;
 };
 static HRESULT validate_command(const command *c, struct command_state *st, struct batch *b, uint32_t *states) {
@@ -236,6 +238,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (st->graphics != s) {
                 memset(st->tables, 0, sizeof(st->tables));
                 st->constant_mask = 0;
+                st->cbv_mask = 0;
             }
             st->graphics = s;
         } else {
@@ -386,7 +389,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (states[st->dsv - slots] != expected || (st->depth_read_only && st->pso->depth_writes))
                 return E_INVALIDARG;
         }
-        if (st->constant_mask != (1ull << st->graphics->constant_words) - 1)
+        if (st->cbv_mask != st->graphics->cbv_mask ||
+            st->constant_mask != (1ull << st->graphics->constant_words) - 1)
             return E_INVALIDARG;
         for (unsigned param = 0; param < st->graphics->param_count; ++param) {
             unsigned count = st->graphics->table_count[param];
@@ -444,10 +448,26 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         }
         st->work += (uint64_t)c->a[0] * c->a[1];
         return st->work <= 1048576 ? S_OK : OUT_OF_SCOPE;
+    case PW12_ROOT_CBV: {
+        unsigned index = c->a[0];
+        struct slot *root = c->a[1] ? st->compute : st->graphics;
+        if (c->a[1] > 1 || !root || index >= root->param_count || !(root->cbv_mask & (1u << index)) || !s ||
+            c->offset >= s->w || c->offset % PW12_CBV_ALIGNMENT)
+            return E_INVALIDARG;
+        /* Root CBVs have no byte count. An upload buffer is CPU-backed.
+         * Do not admit DEFAULT data without checking the full read window. */
+        if (s->kind != PW12_UPLOAD)
+            return OUT_OF_SCOPE;
+        if (c->a[1])
+            st->addresses |= 1u << index;
+        else
+            st->cbv_mask |= 1u << index;
+        break;
+    }
     case PW12_ADDRESS: {
         unsigned index = c->a[0], kind = c->a[1];
-        if (!st->compute || index >= st->compute->param_count || kind != st->compute->param_type[index] || !s ||
-            c->offset >= s->w || (c->offset & 3u))
+        if (!st->compute || !root_param(kind) || index >= st->compute->param_count ||
+            kind != st->compute->param_type[index] || !s || c->offset >= s->w || (c->offset & 3u))
             return E_INVALIDARG;
         if (kind == D3D12_ROOT_PARAMETER_TYPE_SRV && s->kind != PW12_UPLOAD)
             return OUT_OF_SCOPE;
@@ -611,6 +631,14 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
     case PW12_DRAW:
         ID3D12GraphicsCommandList_DrawInstanced(list, c->a[0], c->a[1], c->a[2], c->a[3]);
         break;
+    case PW12_ROOT_CBV: {
+        D3D12_GPU_VIRTUAL_ADDRESS address = ID3D12Resource_GetGPUVirtualAddress(s->as.resource) + c->offset;
+        if (c->a[1])
+            ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(list, c->a[0], address);
+        else
+            ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(list, c->a[0], address);
+        break;
+    }
     case PW12_ADDRESS: {
         D3D12_GPU_VIRTUAL_ADDRESS address = ID3D12Resource_GetGPUVirtualAddress(s->as.resource) + c->offset;
         if (c->a[1] == D3D12_ROOT_PARAMETER_TYPE_SRV)

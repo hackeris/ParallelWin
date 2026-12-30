@@ -1,6 +1,6 @@
 struct draw_case {
     const char *label;
-    unsigned texture, constant, index_bits, depth, geometry, bundle;
+    unsigned texture, constant, index_bits, depth, geometry, bundle, root_cbv;
     enum blend_test blend;
 };
 static const struct draw_case draw_cases[] = {{.label = "vertex"},
@@ -10,6 +10,8 @@ static const struct draw_case draw_cases[] = {{.label = "vertex"},
                                               {.label = "texture 1.1", .texture = 2},
                                               {.label = "constant 1.0", .constant = 1},
                                               {.label = "constant 1.1", .constant = 2},
+                                              {.label = "root CBV 1.0", .constant = 1, .root_cbv = 1},
+                                              {.label = "root CBV 1.1", .constant = 2, .root_cbv = 1},
                                               {.label = "indexed16", .index_bits = 16},
                                               {.label = "indexed32", .index_bits = 32},
                                               {.label = "depth LESS", .depth = 1},
@@ -22,6 +24,8 @@ static const struct draw_case draw_cases[] = {{.label = "vertex"},
                                               {.label = "DEFAULT indexed16", .geometry = 1, .index_bits = 16},
                                               {.label = "DEFAULT indexed32", .geometry = 1, .index_bits = 32}};
 static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struct draw_case *test) {
+    if (test->root_cbv && check_cbv_visibility(dev, test->constant))
+        return 2;
     const char *label = test->label;
     int textured = test->texture, constant = test->constant, indexed = test->index_bits,
         with_depth = test->depth;
@@ -44,7 +48,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     ID3D12Resource *upload = NULL, *dest = NULL, *color[2] = {NULL, NULL};
     ID3DBlob *blob = NULL;
     if (constant) {
-        OK(constant_signature(&blob, constant));
+        OK(constant_signature(&blob, constant, test->root_cbv));
     } else if (textured) {
         OK(texture_signature(&blob, textured));
     } else {
@@ -166,7 +170,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     memcpy(data, vertices, (SIZE_T)buffer.Width);
     if (constant != 2)
         ID3D12Resource_Unmap(upload, 0, NULL);
-    if (constant && create_constant(dev, &constants, constant))
+    if (constant && create_constant(dev, &constants, constant, test->root_cbv))
         return 2;
     D3D12_VERTEX_BUFFER_VIEW vb = {ID3D12Resource_GetGPUVirtualAddress(upload), (UINT)buffer.Width,
                                    sizeof(vertices[0])};
@@ -203,7 +207,10 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
             if (test->geometry)
                 upload_geometry(list, &geometry, upload, vb.SizeInBytes, &indices, frame);
             ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
-            if (constant) {
+            if (test->root_cbv) {
+                ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(list, 0, constants.address);
+                ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
+            } else if (constant) {
                 ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &constants.heap);
                 ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, constants.handle);
             }

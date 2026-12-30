@@ -5,19 +5,22 @@ static serialize_fn serialize;
 static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12CommandAllocator *allocator,
                          ID3D12GraphicsCommandList *list, ID3D12Fence *fence, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
     unsigned errors = 0;
-    for (unsigned phase = 0; phase < 4; ++phase) {
-        const int compute = phase >= 2, dxil = phase != 0, persistent = phase == 3;
+    for (unsigned phase = 0; phase < 5; ++phase) {
+        const int compute = phase >= 2, dxil = phase != 0, persistent = phase >= 3, cbv = phase == 4;
         UINT64 value = 4 + phase;
         TRACE("test %s%s start",
-              compute ? "compute DXIL"
-              : dxil  ? "draw DXIL"
-                      : "draw DXBC",
+              cbv       ? "compute root CBV"
+              : compute ? "compute DXIL"
+              : dxil    ? "draw DXIL"
+                        : "draw DXBC",
               persistent ? " persistent" : "");
         ULONGLONG start = GetTickCount64();
         OK(ID3D12CommandAllocator_Reset(allocator));
         OK(ID3D12GraphicsCommandList_Reset(list, allocator, NULL));
         D3D12_ROOT_PARAMETER p[2] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
                                      {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV}};
+        if (cbv)
+            p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         D3D12_ROOT_SIGNATURE_DESC root_desc = {.NumParameters = compute ? 2 : 0,
                                                .pParameters = compute ? p : NULL};
         ID3DBlob *blob = NULL;
@@ -46,6 +49,8 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         if (compute) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC c = {.pRootSignature = root,
                                                    .CS = {transform_dxil, sizeof(transform_dxil)}};
+            if (cbv)
+                c.CS = (D3D12_SHADER_BYTECODE){transform_cbv_dxil, sizeof(transform_cbv_dxil)};
             OK(ID3D12Device_CreateComputePipelineState(dev, &c, &IID_ID3D12PipelineState, (void **)&pipeline));
             buf.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
@@ -64,8 +69,12 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
                 ID3D12Resource_Unmap(upload, 0, &full);
             ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
             ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
-            ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(
-                list, 0, ID3D12Resource_GetGPUVirtualAddress(upload));
+            if (cbv)
+                ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(
+                    list, 0, ID3D12Resource_GetGPUVirtualAddress(upload));
+            else
+                ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(
+                    list, 0, ID3D12Resource_GetGPUVirtualAddress(upload));
             ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(
                 list, 1, ID3D12Resource_GetGPUVirtualAddress(src));
             ID3D12GraphicsCommandList_Dispatch(list, 8, 1, 1);

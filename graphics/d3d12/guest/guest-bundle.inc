@@ -67,6 +67,10 @@ static HRESULT validate_bundle(const obj *bundle) {
             if (!graphics || !heap || c->id != heap)
                 return E_INVALIDARG;
             break;
+        case PW12_ROOT_CBV:
+            if (!(c->a[1] ? compute : graphics))
+                return E_INVALIDARG;
+            break;
         case PW12_ROOT_CONSTANTS:
             if (!graphics)
                 return E_INVALIDARG;

@@ -55,7 +55,7 @@ struct slot {
     uint32_t saved_count, saved_capacity;
     unsigned sampled;
     unsigned table_mask, table_resource[2], table_count[2];
-    unsigned constant_words, constant_index;
+    unsigned constant_words, constant_index, cbv_mask, graphics_only_cbv;
     D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
     unsigned second_format, depth_format, depth_writes;
     struct pw12_range *views;

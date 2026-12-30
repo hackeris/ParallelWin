@@ -1039,7 +1039,7 @@ static HRESULT submit_mapped(req request, const obj *list) {
                 rows = (struct pw12_rows){c->a[0], width};
         } else if (c->op == PW12_COPY_BUFFER || c->op == PW12_VERTEX_BUFFER)
             n = c->a[0];
-        else if (c->op == PW12_ADDRESS)
+        else if (c->op == PW12_ADDRESS || c->op == PW12_ROOT_CBV)
             n = UINT64_MAX;
         else
             continue;
@@ -1052,8 +1052,13 @@ static HRESULT submit_mapped(req request, const obj *list) {
         uint64_t size = v->resource.desc.Width;
         if (begin > size)
             return E_INVALIDARG;
-        if (n == UINT64_MAX)
+        if (n == UINT64_MAX) {
             n = size - begin;
+            /* A direct CBV has no explicit size. Publish at most the D3D12
+             * constant-buffer window and combine overlapping bindings. */
+            if (c->op == PW12_ROOT_CBV && n > PW12_CBV_MAX_BYTES)
+                n = PW12_CBV_MAX_BYTES;
+        }
         if (n > size - begin)
             return E_INVALIDARG;
         if (rows.pitch)

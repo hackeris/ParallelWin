@@ -13,34 +13,14 @@ for tag, suffix in [("dxbc", ""), ("dxil", "_dxil")]:
         code += (
             source[: source.index("};") + 2].replace(stage + "_code[]", tag + "_" + stage + "[]") + "\n"
         )
-subprocess.run(
-    [
-        os.environ.get("DXC", "dxc"),
-        "-T",
-        "cs_6_0",
-        "-E",
-        "main",
-        "-O3",
-        "-Qstrip_debug",
-        "-Qstrip_reflect",
-        "-Fo",
-        "transform.dxil",
-        str(Path(os.environ["PW_TESTS"]) / "transform.hlsl"),
-    ],
-    check=True,
-)
-code += (
-    "static const BYTE transform_dxil[]={"
-    + ",".join(hex(x) for x in Path("transform.dxil").read_bytes())
-    + "};\n"
-)
 graphics = [
     (program, stage, stage + "_main", program + "_" + stage)
     for program in ("vertex", "texture", "constant", "pair", "mrt")
     for stage in ("vs", "ps")
 ]
 graphics.append(("pair", "vs", "vs_constant", "pair_constant_vs"))
-for program, stage, entry, name in graphics:
+compute = [(program, "cs", "main", program + "_dxil") for program in ("transform", "transform_cbv")]
+for program, stage, entry, name in graphics + compute:
     subprocess.run(
         [
             os.environ.get("DXC", "dxc"),
