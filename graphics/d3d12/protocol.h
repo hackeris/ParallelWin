@@ -19,6 +19,7 @@
 /* IMAGE.x carries a resolved mip count for depth. DEVICE.a[6] reports
  * supported BC formats individually, independently of textureCompressionBC. */
 #define PW12_DEPTH_MIPS 16u
+#define PW12_FENCE_GROUPS 32u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 #define PW12_MAX_COMMANDS 256u
@@ -72,7 +73,9 @@ enum pw12_op {
     PW12_PUBLISH_ROWS,
     /* CPU-staged descriptors. a[0] entries target shader-visible slots. */
     PW12_WRITE_VIEWS,
-    PW12_WRITE_SAMPLERS
+    PW12_WRITE_SAMPLERS,
+    /* a[0] = event slot, a[1] = point count, a[2] = any (1) or all (0). */
+    PW12_FENCE_GROUP
 };
 enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV, PW12_HEAP_SAMPLERS };
 enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };
@@ -200,6 +203,10 @@ struct pw12_element {
     uint32_t index, format, offset, slot, classification, step;
     uint32_t reserved[2];
 };
+struct pw12_fence_point {
+    uint32_t id, reserved;
+    uint64_t value;
+};
 struct pw12_req {
     uint32_t magic, version, op, id;
     uint32_t a[8];
@@ -280,6 +287,7 @@ static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t
 #else
 #define PW12_STATIC_ASSERT _Static_assert
 #endif
+PW12_STATIC_ASSERT(sizeof(struct pw12_fence_point) == 16, "fence point");
 PW12_STATIC_ASSERT(sizeof(struct pw12_req) == 64, "wire request");
 PW12_STATIC_ASSERT(sizeof(struct pw12_reply) == 64, "wire reply");
 PW12_STATIC_ASSERT(sizeof(struct pw12_cmd) == 64, "wire command");

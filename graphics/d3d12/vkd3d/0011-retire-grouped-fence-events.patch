@@ -1,0 +1,32 @@
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -958,6 +958,29 @@
+ 
+     pthread_mutex_unlock(&fence->mutex);
+     return S_OK;
++}
++
++/* The private bridge implements Device1 ANY waits using the real fence
++ * events. Remove only our own losing callback under the same lock used for
++ * delivery before releasing its storage. The caller holds a fence reference. */
++void pw12_cancel_fence_event(ID3D12Fence *iface, HANDLE event);
++void pw12_cancel_fence_event(ID3D12Fence *iface, HANDLE event)
++{
++    struct d3d12_fence *fence = impl_from_ID3D12Fence1((d3d12_fence_iface *)iface);
++    unsigned int i;
++
++    pthread_mutex_lock(&fence->mutex);
++    for (i = 0; i < fence->event_count; i++)
++    {
++        if (fence->events[i].event == event)
++        {
++            --fence->event_count;
++            memmove(fence->events + i, fence->events + i + 1,
++                    (fence->event_count - i) * sizeof(*fence->events));
++            break;
++        }
++    }
++    pthread_mutex_unlock(&fence->mutex);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_fence_SetEventOnCompletion(d3d12_fence_iface *iface,

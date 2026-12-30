@@ -175,6 +175,26 @@ HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_S
 }
 static HRESULT STDMETHODCALLTYPE Device_CheckFeatureSupport(ID3D12Device *This, D3D12_FEATURE feature,
                                                             void *data, UINT size) {
+    if (feature == D3D12_FEATURE_SHADER_CACHE) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_SHADER_CACHE))
+            return E_INVALIDARG;
+        ((D3D12_FEATURE_DATA_SHADER_CACHE *)data)->SupportFlags = D3D12_SHADER_CACHE_SUPPORT_NONE;
+        return S_OK;
+    }
+    if (feature == D3D12_FEATURE_D3D12_OPTIONS2) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS2))
+            return E_INVALIDARG;
+        *(D3D12_FEATURE_DATA_D3D12_OPTIONS2 *)data = (D3D12_FEATURE_DATA_D3D12_OPTIONS2){
+            .ProgrammableSamplePositionsTier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED};
+        return S_OK;
+    }
+    if (feature == D3D12_FEATURE_D3D12_OPTIONS3) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS3))
+            return E_INVALIDARG;
+        *(D3D12_FEATURE_DATA_D3D12_OPTIONS3 *)data = (D3D12_FEATURE_DATA_D3D12_OPTIONS3){
+            .WriteBufferImmediateSupportFlags = D3D12_COMMAND_LIST_SUPPORT_FLAG_NONE};
+        return S_OK;
+    }
     if (feature == D3D12_FEATURE_FORMAT_SUPPORT) {
         if (!data || size != sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT))
             return E_INVALIDARG;

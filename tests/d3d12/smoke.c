@@ -25,6 +25,7 @@ static FILE *logfile;
         }                                                                                                      \
     } while (0)
 #ifdef TEST_PIPELINES
+#include "interface-test.inc"
 #include "pipeline-test.inc"
 #include "texture-test.inc"
 #include "constant-test.inc"
@@ -63,6 +64,10 @@ static int exercise(create_fn create) {
     OK(ID3D12Device_CreateCommandList(dev, 0, q.Type, allocator, NULL, &IID_ID3D12GraphicsCommandList,
                                       (void **)&list));
     OK(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence));
+#ifdef TEST_PIPELINES
+    if (interface_test(create, dev, queue, list))
+        return 2;
+#endif
     D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
     OK(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&heap));
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);

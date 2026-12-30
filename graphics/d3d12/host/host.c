@@ -97,37 +97,82 @@ static HRESULT signal_event(HANDLE event) {
 /* IDs are local to the daemon and never carry a Windows event handle.
  * Each slot remains valid until vkd3d has delivered the completion. */
 static struct slot *get(uint32_t, uint32_t);
-struct pw12_completion {
+/* Every point uses its own callback. A transient signal must stay latched
+ * even when a CPU signal rewinds the fence before Windows polls again. */
+extern void pw12_cancel_fence_event(ID3D12Fence *, HANDLE);
+struct pw12_member {
     int ready;
     ID3D12Fence *fence;
 };
+struct pw12_completion {
+    struct pw12_member single, *members;
+    unsigned count, any;
+};
 static struct pw12_completion completions[PW12_MAX_EVENT_SLOTS];
-static void release_completion(struct pw12_completion *item) {
-    if (item->fence)
-        ID3D12Fence_Release(item->fence);
-    item->fence = NULL;
+static int member_ready(const struct pw12_member *m) {
+    return __atomic_load_n(&m->ready, __ATOMIC_ACQUIRE);
 }
-static HRESULT arm_event(const request *r, response *out) {
-    struct slot *f = get(r->id, PW12_FENCE);
+static int completion_ready(const struct pw12_completion *item) {
+    for (unsigned i = 0; i < item->count; ++i)
+        if (!!member_ready(item->members + i) == !!item->any)
+            return item->any;
+    return item->count && !item->any;
+}
+static void release_completion(struct pw12_completion *item) {
+    for (unsigned i = 0; i < item->count; ++i) {
+        struct pw12_member *m = item->members + i;
+        /* A completed ANY wait must not leave a callback pointing at a
+         * recycled slot on a fence which might never be signalled. */
+        if (!member_ready(m))
+            pw12_cancel_fence_event(m->fence, (HANDLE)&m->ready);
+        ID3D12Fence_Release(m->fence);
+    }
+    if (item->members != &item->single)
+        free(item->members);
+    *item = (struct pw12_completion){0};
+}
+static HRESULT arm_event(const request *r, response *out, const uint8_t *payload, unsigned bytes) {
     unsigned index = r->a[0];
-    if (!f || index >= PW12_MAX_EVENT_SLOTS || completions[index].fence)
+    int grouped = r->op == PW12_FENCE_GROUP;
+    unsigned count = grouped ? r->a[1] : 1;
+    if (index >= PW12_MAX_EVENT_SLOTS || completions[index].count || !count || count > PW12_MAX_OBJECTS ||
+        (grouped && (r->id != 1 || r->a[2] > 1 || bytes != count * sizeof(struct pw12_fence_point))))
         return E_INVALIDARG;
     struct pw12_completion *item = completions + index;
-    __atomic_store_n(&item->ready, 0, __ATOMIC_RELEASE);
-    item->fence = f->as.fence;
-    ID3D12Fence_AddRef(item->fence);
-    HRESULT hr = ID3D12Fence_SetEventOnCompletion(item->fence, r->x, (HANDLE)&item->ready);
-    if (FAILED(hr) || __atomic_load_n(&item->ready, __ATOMIC_ACQUIRE)) {
+    item->members = count == 1 ? &item->single : calloc(count, sizeof(*item->members));
+    if (!item->members)
+        return E_OUTOFMEMORY;
+    item->any = grouped && r->a[2];
+    for (unsigned i = 0; i < count; ++i) {
+        struct pw12_fence_point point = {.id = r->id, .value = r->x};
+        if (grouped)
+            memcpy(&point, payload + i * sizeof(point), sizeof(point));
+        struct slot *f = get(point.id, PW12_FENCE);
+        if (!f || point.reserved) {
+            release_completion(item);
+            return E_INVALIDARG;
+        }
+        struct pw12_member *m = item->members + i;
+        m->fence = f->as.fence;
+        ID3D12Fence_AddRef(m->fence);
+        ++item->count;
+        HRESULT hr = ID3D12Fence_SetEventOnCompletion(m->fence, point.value, (HANDLE)&m->ready);
+        if (FAILED(hr)) {
+            release_completion(item);
+            return hr;
+        }
+    }
+    if (completion_ready(item)) {
         out->a[0] = 1;
         release_completion(item);
     }
-    return hr;
+    return S_OK;
 }
 static uint64_t ready_events(void) {
     uint64_t mask = 0;
     for (unsigned i = 0; i < PW12_MAX_EVENT_SLOTS; ++i) {
         struct pw12_completion *item = completions + i;
-        if (item->fence && __atomic_load_n(&item->ready, __ATOMIC_ACQUIRE)) {
+        if (completion_ready(item)) {
             mask |= 1ull << i;
             release_completion(item);
         }
@@ -196,7 +241,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     }
     out->id = 1;
     out->a[0] = ID3D12Device_GetNodeCount(device);
-    out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS;
+    out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS | PW12_FENCE_GROUPS;
     out->a[6] = sampled_blocks;
     if (pw12_sampler_heaps_supported(device))
         out->a[5] |= PW12_SAMPLER_HEAPS;
@@ -761,8 +806,8 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const com
         return write_samplers(r, payload, payload_bytes);
     if (r->op == PW12_WRITE_VIEWS)
         return write_views(r, payload, payload_bytes);
-    if (r->op == PW12_FENCE_ARM)
-        return arm_event(r, out);
+    if (r->op == PW12_FENCE_ARM || r->op == PW12_FENCE_GROUP)
+        return arm_event(r, out, payload, payload_bytes);
     if (r->op == PW12_FENCE_EVENTS) {
         out->x = ready_events();
         return S_OK;
@@ -836,7 +881,8 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
             n != sizeof(r) + r.a[1] * sizeof(command) + r.a[2] * sizeof(struct pw12_range) + r.a[3])
             return -1;
     } else if (r.op == PW12_ROOT || r.op == PW12_GRAPHICS || r.op == PW12_COMPUTE || r.op == PW12_PUBLISH ||
-               r.op == PW12_PUBLISH_ROWS || r.op == PW12_WRITE_VIEWS || r.op == PW12_WRITE_SAMPLERS) {
+               r.op == PW12_PUBLISH_ROWS || r.op == PW12_WRITE_VIEWS || r.op == PW12_WRITE_SAMPLERS ||
+               r.op == PW12_FENCE_GROUP) {
         if (n <= sizeof(r))
             return -1;
     } else if (r.op == PW12_SERIALIZE) {

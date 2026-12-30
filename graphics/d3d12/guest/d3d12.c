@@ -308,13 +308,15 @@ static int supports(unsigned kind, const IID *exact, REFIID wanted) {
     if (IsEqualIID(wanted, exact) || IsEqualIID(wanted, &IID_IUnknown) || IsEqualIID(wanted, &IID_ID3D12Object))
         return 1;
     if (kind == PW12_DEVICE)
-        return 0;
+        return IsEqualIID(wanted, &IID_ID3D12Device1);
     if (IsEqualIID(wanted, &IID_ID3D12DeviceChild))
         return 1;
     if (kind == PW12_ROOT)
         return 0;
     if (kind == PW12_LIST)
-        return IsEqualIID(wanted, &IID_ID3D12CommandList);
+        return IsEqualIID(wanted, &IID_ID3D12CommandList) ||
+               IsEqualIID(wanted, &IID_ID3D12GraphicsCommandList1) ||
+               IsEqualIID(wanted, &IID_ID3D12GraphicsCommandList2);
     return IsEqualIID(wanted, &IID_ID3D12Pageable);
 }
 static HRESULT query(obj *v, REFIID iid, void **result) {
@@ -455,6 +457,17 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandQueue(ID3D12Device *This,
     if (hr == S_OK)
         ((obj *)*command_queue)->queue = *desc;
     return hr;
+}
+static D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE CommandQueue_GetDesc(ID3D12CommandQueue *This,
+                                                                        D3D12_COMMAND_QUEUE_DESC *out) {
+    *out = O->queue;
+    return out;
+}
+static HRESULT STDMETHODCALLTYPE Device1_CreatePipelineLibrary(ID3D12Device1 *This, const void *blob,
+                                                               SIZE_T bytes, REFIID iid, void **out) {
+    if (out)
+        *out = NULL;
+    return UNSUPPORTED;
 }
 static HRESULT STDMETHODCALLTYPE Device_CreateCommandAllocator(ID3D12Device *This, D3D12_COMMAND_LIST_TYPE type,
                                                                REFIID riid, void **command_allocator) {
