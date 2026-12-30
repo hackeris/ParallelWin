@@ -1,0 +1,390 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 31;
++constexpr u32 kProtocolVersion = 32;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -394,6 +394,7 @@
+     BeginQuery, EndQuery, ResetQueryPool, CopyQueryPoolResults, WriteTimestamp,
+     SetStencilCompareMask, SetStencilWriteMask, SetStencilReference, ClearDepthStencil,
+     PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ResolveImage, ClearColor, FillBuffer, UpdateBuffer, PushDescriptors,
++    DrawIndirectCount, DrawIndexedIndirectCount,
+ };
+ 
+ enum class QueryAction : u32 { Create, Destroy, Read };
+@@ -575,6 +576,7 @@
+ constexpr u32 kFloat16Int8 = 1u << 13;
+ constexpr u32 kPushDescriptor = 1u << 14;
+ constexpr u32 kMultiview = 1u << 15;
++constexpr u32 kDrawIndirectCount = 1u << 16;
+ constexpr u32 kProperties2Dependencies =
+     kMaintenance3 | kStorage16 | kStorage8 | kFloat16Int8 | kPushDescriptor | kMultiview;
+ 
+@@ -934,6 +936,12 @@
+     u64 buffer, offset;
+     u32 count, stride;
+ };
++// The count is produced on the GPU. Never read it back while recording.
++struct CountedIndirectReq {
++    IndirectReq draws;
++    u64 count_buffer, count_offset;
++};
++static_assert(sizeof(CountedIndirectReq) == 40);
+ struct DynamicValues {
+     float values[4];
+ };
+diff --git a/driver/vulkan/draw_parameters.hpp b/driver/vulkan/draw_parameters.hpp
+--- a/driver/vulkan/draw_parameters.hpp
++++ b/driver/vulkan/draw_parameters.hpp
+@@ -15,18 +15,11 @@
+         return khr ? "vkGetBufferDeviceAddressKHR" : "vkGetBufferDeviceAddress";
+     }
+ 
+-    bool probe(VkInstance instance, u32 api, VkPhysicalDevice pd, u32 bytes, PFN_vkGetPhysicalDeviceFeatures2 query) {
++    bool probe(VkInstance instance, u32 api, VkPhysicalDevice pd, u32 bytes,
++               PFN_vkGetPhysicalDeviceFeatures2 query, bool has_extension) {
+         if (bytes < 128 + private_bytes) return false;
+         khr = api < VK_API_VERSION_1_2;
+-        if (khr) {
+-            u32 count = 0;
+-            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &count, nullptr) != VK_SUCCESS) return false;
+-            std::vector<VkExtensionProperties> extensions(count);
+-            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &count, extensions.data()) != VK_SUCCESS) return false;
+-            if (std::none_of(extensions.begin(), extensions.end(), [](const auto& e) {
+-                    return !std::strcmp(e.extensionName, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+-                })) return false;
+-        }
++        if (khr && !has_extension) return false;
+         if (!vkGetInstanceProcAddr(instance, function_name())) return false;
+         VkPhysicalDeviceBufferDeviceAddressFeatures address{};
+         address.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -546,6 +546,7 @@
+     {pntvk::kPushDescriptor, {"VK_KHR_push_descriptor", 2}},
+     {pntvk::kMultiview, {"VK_KHR_multiview", 1}},
+     {kRenderPass2Extension, {"VK_KHR_create_renderpass2", 1}},
++    {pntvk::kDrawIndirectCount, {"VK_KHR_draw_indirect_count", 1}},
+ };
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+@@ -2007,6 +2008,8 @@
+         if (auto fn = template_proc(name)) return fn;
+     if (dev->extensions & kRenderPass2Extension)
+         if (auto fn = render_pass2_proc(name)) return fn;
++    if (dev->extensions & pntvk::kDrawIndirectCount)
++        if (auto fn = draw_count_proc(name)) return fn;
+     return dev->support.formats ? wsi::device_proc(name) : nullptr;
+ }
+ 
+@@ -2060,6 +2063,8 @@
+             return extension_available(*instance, kTemplateExtension) ? fn : nullptr;
+         if (auto fn = render_pass2_proc(name))
+             return extension_available(*instance, kRenderPass2Extension) ? fn : nullptr;
++        if (auto fn = draw_count_proc(name))
++            return extension_available(*instance, pntvk::kDrawIndirectCount) ? fn : nullptr;
+         if (auto fn = wsi::device_proc(name))
+             return extension_available(*instance, pntvk::kSwapchain) ? fn : nullptr;
+     }
+diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
+--- a/driver/vulkan/icd_graphics.hpp
++++ b/driver/vulkan/icd_graphics.hpp
+@@ -229,3 +229,23 @@
+ void VKAPI_CALL pnt_vkCmdDrawIndexedIndirect(VkInstance cmd, uint64_t buffer, uint64_t offset, uint32_t count, uint32_t stride) {
+     record_indirect(cmd, pntvk::RecordOp::DrawIndexedIndirect, buffer, offset, count, stride);
+ }
++
++void VKAPI_CALL pnt_vkCmdDrawIndirectCountKHR(VkInstance cmd, uint64_t buffer, uint64_t offset,
++                                             uint64_t counts, uint64_t count_offset, uint32_t limit, uint32_t stride) {
++    if (cmd) static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::DrawIndirectCount,
++        pntvk::CountedIndirectReq{{buffer, offset, limit, stride}, counts, count_offset});
++}
++
++void VKAPI_CALL pnt_vkCmdDrawIndexedIndirectCountKHR(VkInstance cmd, uint64_t buffer, uint64_t offset,
++                                                    uint64_t counts, uint64_t count_offset, uint32_t limit, uint32_t stride) {
++    if (cmd) static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::DrawIndexedIndirectCount,
++        pntvk::CountedIndirectReq{{buffer, offset, limit, stride}, counts, count_offset});
++}
++
++PFN_vkVoidFunction draw_count_proc(const char* name) {
++    if (!std::strcmp(name, "vkCmdDrawIndirectCountKHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDrawIndirectCountKHR);
++    if (!std::strcmp(name, "vkCmdDrawIndexedIndirectCountKHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDrawIndexedIndirectCountKHR);
++    return nullptr;
++}
+diff --git a/driver/vulkan/image_formats.hpp b/driver/vulkan/image_formats.hpp
+--- a/driver/vulkan/image_formats.hpp
++++ b/driver/vulkan/image_formats.hpp
+@@ -5,18 +5,10 @@
+     PFN_vkGetPhysicalDeviceImageFormatProperties2 query = nullptr;
+     bool khr = false;
+ 
+-    bool load(VkInstance instance, VkPhysicalDevice pd, u32 version) {
++    bool load(VkInstance instance, u32 version, bool has_extension) {
+         if (version < VK_API_VERSION_1_1) return false;
+         khr = version < VK_API_VERSION_1_2;
+-        if (khr) {
+-            u32 count = 0;
+-            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &count, nullptr) != VK_SUCCESS) return false;
+-            std::vector<VkExtensionProperties> extensions(count);
+-            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &count, extensions.data()) != VK_SUCCESS) return false;
+-            if (std::none_of(extensions.begin(), extensions.end(), [](const auto& ext) {
+-                return !std::strcmp(ext.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+-            })) return false;
+-        }
++        if (khr && !has_extension) return false;
+         query = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
+             vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceImageFormatProperties2"));
+         return query != nullptr;
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -136,7 +136,27 @@
+ #include "image_formats.hpp"
+ #include "shader_types.hpp"
+ 
++// Query the extension names once per physical device. Reuse this list
++// for 1.1 promotion fallbacks and private presentation, including when a
++// second logical device is created. Never retain pointers into the list.
++struct NativeExtensions {
++    std::vector<VkExtensionProperties> names;
++
++    explicit NativeExtensions(VkPhysicalDevice pd) {
++        u32 n = 0;
++        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr) != VK_SUCCESS || !n) return;
++        names.resize(n);
++        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, names.data()) != VK_SUCCESS) n = 0;
++        names.resize(n);
++    }
++
++    bool has(const char* name) const {
++        return std::any_of(names.begin(), names.end(), [&](const auto& e) { return !std::strcmp(e.extensionName, name); });
++    }
++};
++
+ struct PhysicalDeviceState {
++    const char* native_present = nullptr;
+     ImageFormatApi format_api;
+     cube_array::Support shadow;
+     VkPhysicalDevice device = VK_NULL_HANDLE;
+@@ -159,7 +179,20 @@
+ #include "transfer_scratch.hpp"
+ #include "native_present.hpp"
+ 
++struct IndirectCountApi {
++    PFN_vkCmdDrawIndirectCountKHR draw = nullptr;
++    PFN_vkCmdDrawIndexedIndirectCountKHR indexed = nullptr;
++
++    bool load(VkDevice device) {
++        draw = reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(vkGetDeviceProcAddr(device, "vkCmdDrawIndirectCountKHR"));
++        indexed = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(
++            vkGetDeviceProcAddr(device, "vkCmdDrawIndexedIndirectCountKHR"));
++        return draw && indexed;
++    }
++};
++
+ struct LogicalDeviceState {
++    IndirectCountApi count_api;
+     u32 max_views = 0;
+     u32 extensions = 0;
+     MemoryApi memory_api;
+@@ -486,7 +519,20 @@
+             vkGetPhysicalDeviceProperties(pd, &st->props);
+             st->features = supported_features(pd, st->props);
+             st->extensions |= kPushDescriptor;  // Emulated on core descriptor sets in command buffers.
+-            if (st->format_api.load(instance, pd, std::min(api_version, st->props.apiVersion)))
++            const auto version = std::min(api_version, st->props.apiVersion);
++            const NativeExtensions native(pd);
++#ifdef __OHOS__
++            // Native presentation uses core external-memory and dedicated allocation structures.
++            if (version >= VK_API_VERSION_1_1 && native.has(VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME))
++                st->native_present = VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME;
++#endif
++            // A Vulkan 1.2 version alone does not guarantee drawIndirectCount.
++            // The advertised KHR extension is a feature alias and enables it.
++            if (native.has(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME) &&
++                vkGetInstanceProcAddr(instance, "vkCmdDrawIndirectCountKHR") &&
++                vkGetInstanceProcAddr(instance, "vkCmdDrawIndexedIndirectCountKHR"))
++                st->extensions |= kDrawIndirectCount;
++            if (st->format_api.load(instance, version, native.has(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)))
+                 st->extensions |= kImageFormatList;
+             if (std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_1) {
+                 // Core 1.1 accepts SPV_KHR_storage_buffer_storage_class without
+@@ -557,8 +603,8 @@
+                 else st->multiview = {};
+                 const bool stale_base = maleoon_916(st->props) || maleoon_920(st->props);
+                 if (draw.shaderDrawParameters &&
+-                    (!stale_base || st->draw_parameters.probe(instance, std::min(api_version, st->props.apiVersion),
+-                                                             pd, st->props.limits.maxPushConstantsSize, features2)))
++                    (!stale_base || st->draw_parameters.probe(instance, version, pd, st->props.limits.maxPushConstantsSize,
++                                                             features2, native.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))))
+                     st->extensions |= kShaderDrawParameters;
+             }
+             vkGetPhysicalDeviceMemoryProperties(pd, &st->memory);
+@@ -1254,7 +1300,9 @@
+             VkDevice dev = VK_NULL_HANDLE;
+             dci.pEnabledFeatures = &enabled;
+             VkPhysicalDeviceShaderDrawParametersFeatures draw{};
+-            const char* extensions[3]{};
++            const char* extensions[4]{};
++            if (req.extensions & kDrawIndirectCount)
++                extensions[dci.enabledExtensionCount++] = VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME;
+             if ((req.extensions & kImageFormatList) && pd->format_api.khr)
+                 extensions[dci.enabledExtensionCount++] = VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME;
+             VkPhysicalDeviceBufferDeviceAddressFeatures address{};
+@@ -1286,8 +1334,7 @@
+             }
+             // The native import is private and optional. An advertised
+             // but unusable extension must not prevent device creation.
+-            const char* native = (req.extensions & kSwapchain) ?
+-                NativePresentSupport::extension(pd->device, std::min(api_version, pd->props.apiVersion)) : nullptr;
++            const char* native = (req.extensions & kSwapchain) ? pd->native_present : nullptr;
+             if (native) extensions[dci.enabledExtensionCount++] = native;
+             dci.ppEnabledExtensionNames = extensions;
+             auto rc = vkCreateDevice(pd->device, &dci, nullptr, &dev);
+@@ -1301,7 +1348,8 @@
+             auto st = std::make_shared<LogicalDeviceState>();
+             st->extensions = req.extensions;
+             if (req.multiview) st->max_views = pd->multiview.views;
+-            if (!st->memory_api.load(dev, req.extensions)) {
++            if (!st->memory_api.load(dev, req.extensions) ||
++                ((req.extensions & kDrawIndirectCount) && !st->count_api.load(dev))) {
+                 vkDestroyDevice(dev, nullptr);
+                 return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+             }
+diff --git a/driver/vulkan/native_present.hpp b/driver/vulkan/native_present.hpp
+--- a/driver/vulkan/native_present.hpp
++++ b/driver/vulkan/native_present.hpp
+@@ -5,24 +5,6 @@
+ #ifdef __OHOS__
+     PFN_vkGetNativeBufferPropertiesOHOS properties = nullptr;
+ #endif
+-
+-    static const char* extension(VkPhysicalDevice pd, u32 api) {
+-#ifdef __OHOS__
+-        // Use core external-memory and dedicated allocation structures.
+-        if (api < VK_API_VERSION_1_1) return nullptr;
+-        u32 n = 0;
+-        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr) != VK_SUCCESS || !n) return nullptr;
+-        std::vector<VkExtensionProperties> available(n);
+-        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, available.data()) != VK_SUCCESS) return nullptr;
+-        for (const auto& ext : available)
+-            if (!std::strcmp(ext.extensionName, VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME))
+-                return VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME;
+-#else
+-        (void)pd;
+-        (void)api;
+-#endif
+-        return nullptr;
+-    }
+ 
+     void load(VkDevice dev) {
+ #ifdef __OHOS__
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -102,6 +102,7 @@
+     draw_parameters::Binding& parameters;
+     bool manage_parameters;
+     CommandBufferState& active;
++    const IndirectCountApi& count_api;
+ 
+     template<class T>
+     bool existing(Op op, RecordReader r) {
+@@ -321,6 +322,47 @@
+         return true;
+     }
+ 
++    bool indirect(const IndirectReq& q, bool indexed, const CountedIndirectReq* counted = nullptr) {
++        const u32 unit = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
++        if ((q.offset & 3) || ((counted || q.count > 1) && (q.stride < unit || (q.stride & 3)))) return false;
++        auto b = host.buffers.get(q.buffer);
++        if (!b || b->owner_device != batch.device) return false;
++
++        // For counted commands q.count is maxDrawCount, not the value in
++        // the GPU buffer. Only ordinary indirect draws require multiDrawIndirect.
++        VkBuffer counts = VK_NULL_HANDLE;
++        if (counted) {
++            const auto offset = counted->count_offset;
++            if (!count_api.draw || !count_api.indexed || (offset & 3)) return false;
++            auto c = host.buffers.get(counted->count_buffer);
++            if (!c || c->owner_device != batch.device || offset > c->size || sizeof(u32) > c->size - offset)
++                return false;
++            usage.reads.add(c->range.sub(offset, sizeof(u32)));
++            counts = c->buffer;
++        } else if (q.count > max_draw_count) {
++            return false;
++        }
++        if (q.count) {
++            const u64 bytes = u64(q.count - 1) * q.stride + unit;
++            if (q.offset > b->size || bytes > b->size - q.offset) return false;
++            auto args = b->range.sub(q.offset, bytes);
++            if (q.count == 1 || q.stride == unit) usage.reads.add(args);
++            else if (args.memory) usage.indirect_args.push_back({args, unit, q.stride});
++            usage.draw(indexed, true);
++            if (!parameters.indirect_draw(cmd, b->argument_address, q.offset, q.count == 1 ? unit : q.stride, indexed))
++                return false;
++        }
++        if (counted) {
++            auto draw = indexed ? count_api.indexed : count_api.draw;
++            draw(cmd, b->buffer, q.offset, counts, counted->count_offset, q.count, q.stride);
++        } else if (indexed) {
++            vkCmdDrawIndexedIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
++        } else {
++            vkCmdDrawIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
++        }
++        return true;
++    }
++
+     bool execute_commands(RecordReader r) {
+         ExecuteReq q{};
+         if (!r.take(q) || !q.count || u64(q.count) * sizeof(u64) != r.left) return false;
+@@ -478,25 +520,12 @@
+         case RecordOp::DrawIndirect:
+         case RecordOp::DrawIndexedIndirect: {
+             IndirectReq q{};
+-            if (!r.take(q) || r.left || q.count > max_draw_count || (q.offset & 3)) return false;
+-            auto b = host.buffers.get(q.buffer);
+-            if (!b || b->owner_device != batch.device) return false;
+-            const bool indexed = op == RecordOp::DrawIndexedIndirect;
+-            const u32 unit = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+-            if (q.count > 1 && (q.stride < unit || (q.stride & 3))) return false;
+-            if (q.count) {
+-                const u64 bytes = u64(q.count - 1) * q.stride + unit;
+-                if (q.offset > b->size || bytes > b->size - q.offset) return false;
+-                auto args = b->range.sub(q.offset, bytes);
+-                if (q.count == 1 || q.stride == unit) usage.reads.add(args);
+-                else if (args.memory) usage.indirect_args.push_back({args, unit, q.stride});
+-                usage.draw(indexed, true);
+-                if (!parameters.indirect_draw(cmd, b->argument_address, q.offset,
+-                                               q.count == 1 ? unit : q.stride, indexed)) return false;
+-            }
+-            if (indexed) vkCmdDrawIndexedIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
+-            else vkCmdDrawIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
+-            return true;
++            return r.take(q) && !r.left && indirect(q, op == RecordOp::DrawIndexedIndirect);
++        }
++        case RecordOp::DrawIndirectCount:
++        case RecordOp::DrawIndexedIndirectCount: {
++            CountedIndirectReq q{};
++            return r.take(q) && !r.left && indirect(q.draws, op == RecordOp::DrawIndexedIndirectCount, &q);
+         }
+         case RecordOp::SetEvent:
+         case RecordOp::ResetEvent: {
+@@ -568,7 +597,7 @@
+     Replay<Host> replay{host, batch, cs->cmd, dev->queue_family, cs->usage,
+                         dev->physical->compute() ? &dev->physical->props.limits : nullptr, dev->enabled,
+                         dev->enabled.multiDrawIndirect ? dev->physical->props.limits.maxDrawIndirectCount : 1,
+-                        cs->parameters, dev->draw_offset != 0, *cs};
++                        cs->parameters, dev->draw_offset != 0, *cs, dev->count_api};
+     if (!batch.offset && batch.total == r.left && !cs->received) return replay.run(r.data);
+     if (batch.offset != cs->received || (batch.offset && cs->fragments.size() != batch.total)) return false;
+     if (!batch.offset) cs->fragments.resize(batch.total);

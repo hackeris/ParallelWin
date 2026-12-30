@@ -15,7 +15,8 @@
 #define LOAD(fn) auto fn = reinterpret_cast<PFN_##fn>(proc(instance, #fn)); EXPECT(fn)
 #define DEVICE(fn) auto fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn)); EXPECT(fn)
 
-int main() {
+int main(int argc,char** argv) {
+    const bool requestCount=argc>1&&!std::strcmp(argv[1],"count");
     std::setbuf(stdout,nullptr);
 #ifdef _WIN32
     const auto dll=LoadLibraryW(L"vulkan-1.dll");
@@ -51,6 +52,11 @@ int main() {
         vkDestroyInstance(instance,nullptr);
         return 0;
     }
+    const char* countExt=VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME;
+    const bool counted=requestCount&&std::any_of(advertised.begin(),advertised.end(),[&](const auto& e) {
+        return !std::strcmp(e.extensionName,countExt);
+    });
+    if(requestCount)std::printf("VK_KHR_draw_indirect_count %s\n",counted?"enabled":"unavailable, using ordinary draws");
     VkPhysicalDeviceProperties gpu{};
     vkGetPhysicalDeviceProperties(pd,&gpu);
     const VkFormat format=VK_FORMAT_R8G8B8A8_UNORM;
@@ -77,8 +83,9 @@ int main() {
     enabled.multiDrawIndirect=support.multiDrawIndirect;
     enabled.drawIndirectFirstInstance=support.drawIndirectFirstInstance;
     di.pEnabledFeatures=&enabled;
-    di.enabledExtensionCount=1;
-    di.ppEnabledExtensionNames=&extension;
+    const char* namesExt[]={extension,countExt};
+    di.enabledExtensionCount=counted?2:1;
+    di.ppEnabledExtensionNames=namesExt;
     const uint32_t draws=support.multiDrawIndirect&&limits.maxDrawIndirectCount>=1001?1001:1;
     const uint32_t stride=4128;
     const uint32_t start=32,indexStart=start+draws*stride;
@@ -100,6 +107,9 @@ int main() {
     DEVICE(vkCreateGraphicsPipelines);DEVICE(vkDestroyPipeline);DEVICE(vkCmdBindPipeline);DEVICE(vkCmdPushConstants);
     DEVICE(vkCmdSetViewport);DEVICE(vkCmdSetScissor);DEVICE(vkCmdSetLineWidth);DEVICE(vkCmdSetDepthBias);
     DEVICE(vkCmdSetBlendConstants);DEVICE(vkCmdBeginRenderPass);DEVICE(vkCmdEndRenderPass);DEVICE(vkCmdClearAttachments);
+    auto drawCount=reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(vkGetDeviceProcAddr(device,"vkCmdDrawIndirectCountKHR"));
+    auto indexedCount=reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(vkGetDeviceProcAddr(device,"vkCmdDrawIndexedIndirectCountKHR"));
+    if(counted)EXPECT(drawCount&&indexedCount);
     DEVICE(vkCmdBindVertexBuffers);DEVICE(vkCmdBindIndexBuffer);DEVICE(vkCmdDrawIndirect);DEVICE(vkCmdDrawIndexedIndirect);
     VkQueue queue{};vkGetDeviceQueue(device,0,0,&queue);
     EXPECT(queue);
@@ -382,13 +392,15 @@ constexpr uint32_t frag_shader[] = {
     std::memset(constants,0,sizeof(constants));
     float tint[]{1,1,1,1};
     vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(tint),tint);
-    vkCmdDrawIndirect(cmd,args,start,draws,stride);
+    if(counted)drawCount(cmd,args,start,args,4,draws,stride);
+    else vkCmdDrawIndirect(cmd,args,start,draws,stride);
     rect={{32,0},{16,h}};
     vkCmdSetScissor(cmd,0,1,&rect);
     tint[0]=0;tint[1]=1;
     vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(tint),tint);
     std::memset(tint,0,sizeof(tint));
-    vkCmdDrawIndexedIndirect(cmd,args,indexStart,draws,sizeof(VkDrawIndexedIndirectCommand));
+    if(counted)indexedCount(cmd,args,indexStart,args,28,draws,sizeof(VkDrawIndexedIndirectCommand));
+    else vkCmdDrawIndexedIndirect(cmd,args,indexStart,draws,sizeof(VkDrawIndexedIndirectCommand));
     VkClearAttachment clear{VK_IMAGE_ASPECT_COLOR_BIT,0,{}};
     clear.clearValue.color.float32[0]=1;clear.clearValue.color.float32[3]=1;
     VkClearRect patch{{{27,26},{10,12}},0,1};
@@ -407,6 +419,14 @@ constexpr uint32_t frag_shader[] = {
     for(unsigned round=0;round<2;++round) {
         const auto slot=round?draws/3:draws-1;
         const uint32_t first=support.drawIndirectFirstInstance&&!round?7:0;
+        if(counted) {
+            // Both counts sit in the mapped prefix, outside the strided
+            // argument ranges. Resubmit the same recorded commands. The
+            // earlier high slot must stay invisible as the counts shrink.
+            const uint32_t visible=slot+1;
+            std::memcpy(address+4,&visible,sizeof(visible));
+            std::memcpy(address+28,&visible,sizeof(visible));
+        }
         VkDrawIndirectCommand draw{3,1,1,first};
         VkDrawIndexedIndirectCommand indexed{3,1,0,-1,first};
         std::memcpy(address+start+slot*stride,&draw,sizeof(draw));
@@ -427,6 +447,7 @@ constexpr uint32_t frag_shader[] = {
             }
         }
         vkUnmapMemory(device,outMemory);
+        if(counted)continue;
         std::memset(address+start+slot*stride,0,sizeof(draw));
         std::memset(address+indexStart+slot*sizeof(indexed),0,sizeof(indexed));
     }

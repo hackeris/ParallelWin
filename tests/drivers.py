@@ -135,6 +135,8 @@ def cases():
                 yield cpu, name, "template"
             if name in ("vulkan-texture", "vulkan-cube-array"):
                 yield cpu, name, "push"
+            if name in ("vulkan-drawparams", "vulkan-drawpush"):
+                yield cpu, name, "count"
             if name == "vulkan-multiview":
                 yield cpu, name, "renderpass2"
             if name == "vulkan-maintenance2":

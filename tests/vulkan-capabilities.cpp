@@ -194,7 +194,7 @@ int main() {
     }
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, "not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS);
-    bool maintenance1 = false, maintenance2 = false, storageClass = false;
+    bool maintenance1 = false, maintenance2 = false, storageClass = false, countDraws = false;
     bool requirements = false, dedicated = false, bind2 = false;
     bool storage16 = false, storage8 = false, arithmetic = false, multiview = false, pass2 = false;
     bool list = false, mutableSwap = false, maintenance3 = false, templates = false, push = false;
@@ -246,6 +246,9 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
                 EXPECT(!push && e.specVersion == VK_KHR_PUSH_DESCRIPTOR_SPEC_VERSION);
                 push = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME)) {
+                EXPECT(!countDraws && e.specVersion == VK_KHR_DRAW_INDIRECT_COUNT_SPEC_VERSION);
+                countDraws = true;
             } else if (!std::strcmp(e.extensionName, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) {
                 EXPECT(!pass2 && e.specVersion == VK_KHR_CREATE_RENDERPASS_2_SPEC_VERSION);
                 pass2 = true;
@@ -310,6 +313,11 @@ int main() {
     EXPECT(!vkGetDeviceProcAddr(dev, "vkUnknown"));
     EXPECT(bool(proc(instance, "vkGetDescriptorSetLayoutSupportKHR")) == maintenance3);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkGetDescriptorSetLayoutSupportKHR"));
+    const char* countCommands[]{"vkCmdDrawIndirectCountKHR", "vkCmdDrawIndexedIndirectCountKHR"};
+    for (auto name : countCommands) {
+        EXPECT(bool(proc(instance, name)) == countDraws);
+        EXPECT(!vkGetDeviceProcAddr(dev, name));
+    }
     EXPECT(pass2 == (maintenance2 && multiview));
     for (auto name : passCommands) {
         EXPECT(bool(proc(instance, name)) == pass2);
@@ -331,6 +339,18 @@ int main() {
     queue(dev, 0, 0, &again);
     EXPECT(first && first == again);
     destroy(dev, nullptr);
+    const char* countExt = VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME;
+    di.ppEnabledExtensionNames = &countExt;
+    di.enabledExtensionCount = 1;
+    if (countDraws) {
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        for (auto name : countCommands) EXPECT(vkGetDeviceProcAddr(dev, name));
+        for (auto name : {"vkCmdDrawIndirectCount", "vkCmdDrawIndexedIndirectCount",
+                          "vkCmdDrawIndirectCountAMD", "vkCmdDrawIndexedIndirectCountAMD"})
+            EXPECT(!vkGetDeviceProcAddr(dev, name));
+        destroy(dev, nullptr);
+    } else EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    std::printf("Draw indirect count %u\n", unsigned(countDraws));
     const char* trimExt = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
     di.ppEnabledExtensionNames = &trimExt;
     di.enabledExtensionCount = 1;
