@@ -105,7 +105,7 @@ for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
     tests/sync-cancel.cpp -lws2_32 -o "out/probes/SyncCancel-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/power-notifications.cpp -lpowrprof -o "out/probes/PowerNotifications-$arch.exe"
+    tests/power-notifications.cpp -lpowrprof -luser32 -o "out/probes/PowerNotifications-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
     tests/registry-replay.cpp -ladvapi32 -o "out/probes/RegistryReplay-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
@@ -159,7 +159,7 @@ done
 
 在构建机上执行 `source scripts/environment.sh` 和 `node tests/desktop-power.mjs`。测试使用模拟的鸿蒙事件，覆盖充放电、无电池、熄屏、省电、待机和连接恢复。空闲时应停止查询电源状态，结束会话后旧订阅应失效。
 
-在 Windows 中分别运行三个架构的 [PowerNotifications](../tests/power-notifications.cpp)。[电源回调](https://learn.microsoft.com/windows/win32/api/powersetting/nf-powersetting-powersettingregisternotification)应在注册后收到当前值。检查电源来源、电量和电池是否在位与系统查询结果一致，成功时输出 `POWER_NOTIFICATIONS_OK`。加上 `--watch` 可等待一次真实变化，例如电量下降或插拔电源。十分钟内没有变化时，探针会报告未观测到更新。
+在 Windows 中分别运行三个架构的 [PowerNotifications](../tests/power-notifications.cpp)。[电源回调](https://learn.microsoft.com/windows/win32/api/powersetting/nf-powersetting-powersettingregisternotification)应在注册后收到当前值。探针还让窗口延迟处理 `WM_POWERBROADCAST`，检查它收到的电源来源和电量是否与回调、系统查询一致。电池在位状态也应与设备相符。成功时输出 `POWER_NOTIFICATIONS_OK`。加上 `--watch` 可等待一次真实变化，例如电量下降或插拔电源。十分钟内没有变化时，探针会报告未观测到更新。
 
 在 Windows 冷启动后运行 [RpcService](../tests/rpc-service.cpp)。它只连接本地任务计划服务，不读取或创建任务。服务起初停止时应显示 `before=1 loaded=1 after=4`，表示加载 DLL 不会提前启动服务。再次连接应显示 `before=4 loaded=4 after=4`。分别在三个架构上检查 `SCHEDULER_CONNECTION_OK`，并与 Office 服务探针交替运行，确认系统事件代理启动后仍能按需启动服务。
 
