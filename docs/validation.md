@@ -89,6 +89,8 @@ for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
     tests/session-processes.cpp -o "out/probes/SessionProcesses-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
+    tests/process-info.cpp -o "out/probes/ProcessInfo-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/mutant-lifetime.cpp -o "out/probes/MutantLifetime-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/cim-process.cpp -ladvapi32 -o "out/probes/CimProcess-$arch.exe"
@@ -100,6 +102,8 @@ done
 ```
 
 [ThreadTeb](../tests/thread-teb.cpp) 对当前线程和同进程的工作线程分别进行普通读取和原子读取。对齐的 1、2、4、8 字节读取应与线程自己取得的值一致，原子读取必须拒绝越界、未对齐、长度错误和权限不足的请求。成功时输出 `ATOMIC_TEB_OK`。此项针对 64 位程序。部分 Windows 11 镜像的 WOW64 在转交内核前就会拒绝 32 位程序的原子查询。
+
+在同一目录放置三个架构的 [ProcessInfo](../tests/process-info.cpp)，从该目录分别运行 ARM64 和 x64 版本。两者都会创建暂停的 x86 子进程，核对自身与子进程的扩展基本信息、保护类型和 WoW64 状态。子进程恢复执行并正常退出后应显示 `PROCESS_INFO_OK`。
 
 分别在三个架构上运行 [SessionProcesses](../tests/session-processes.cpp) 和 [CimProcess](../tests/cim-process.cpp)。前者检查父子进程通过 Toolhelp 枚举彼此的线程、读取创建时间，验证持锁线程及子进程退出时的互斥量废弃通知，并确认退出的线程和进程从快照中消失，成功时输出 `SESSION_PROCESSES_OK`。后者通过 WMI 的 `Win32_Process` 按当前进程号查询，确认返回的唯一一行具有正确的进程号和程序名，成功时输出 `CIM_OK`。
 

@@ -1,0 +1,35 @@
+diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
+--- a/kernel/src/nt/process.cpp
++++ b/kernel/src/nt/process.cpp
+@@ -125,6 +125,13 @@
+ // Programs may ask to stay behind the others: idle 1, below normal 5. Android does not let an app go ahead of them.
+ void set_priority_class(int pid, u8 cls) {
+     for (int tid : host_thread_ids(pid)) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), cls == 1 ? kNiceIdle : cls == 5 ? kNiceBelow : 0);
++}
++
++// The extended form of ProcessBasicInformation includes the same type
++// and guest architecture as ProcessProtectionInformation and ProcessWow64Information.
++static u32 process_basic_flags(u8 protection, bool wow64) {
++    const u8 type = protection & 7;
++    return (type == 1 || type == 2 ? 1u : 0u) | (wow64 ? 2u : 0u);
+ }
+ 
+ static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32* ret) {
+@@ -146,7 +153,7 @@
+                     u64 Size;
+                     decltype(pbi) BasicInfo;
+                     u32 Flags, pad;
+-                } ext{0x40, pbi, 0, 0};
++                } ext{0x40, pbi, process_basic_flags(p.cell ? p.cell->protection : 0, runs_x86(p.image)), 0};
+                 return put_fixed(buf, len, ret, ext);
+             }
+             return put_fixed(buf, len, ret, pbi);
+@@ -263,7 +270,7 @@
+                     u64 Size;
+                     decltype(pbi) BasicInfo;
+                     u32 Flags, pad;
+-                } ext{0x40, pbi, 0, 0};
++                } ext{0x40, pbi, process_basic_flags(p.protection, g_wow), 0};
+                 return put_fixed(buf, len, ret, ext);
+             }
+             return put_fixed(buf, len, ret, pbi);
