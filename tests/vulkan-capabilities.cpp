@@ -1,0 +1,124 @@
+// Windows Vulkan ICD discovery, queue translation and unsupported-feature checks.
+// Include vulkan_core.h and vk_video from the SDK. These probes load pntvk directly.
+#define WIN32_LEAN_AND_MEAN
+#define VK_NO_PROTOTYPES
+#include <windows.h>
+#include <vulkan/vulkan_core.h>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#define EXPECT(test) do { if (!(test)) { std::printf("FAIL %d %s\n", __LINE__, #test); return 1; } } while (0)
+#define LOAD(fn) auto fn = reinterpret_cast<PFN_##fn>(proc(instance, #fn)); EXPECT(fn)
+
+int main() {
+#ifdef __x86_64__
+    HMODULE dll = LoadLibraryW(L"pntvk64.dll");
+#else
+    HMODULE dll = LoadLibraryW(L"pntvk.dll");
+#endif
+    EXPECT(dll);
+    const auto proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(dll, "vk_icdGetInstanceProcAddr"));
+    const auto physical = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(dll, "vk_icdGetPhysicalDeviceProcAddr"));
+    EXPECT(proc && physical);
+    VkInstance instance{};
+    LOAD(vkEnumerateInstanceVersion);
+    LOAD(vkEnumerateInstanceLayerProperties);
+    LOAD(vkEnumerateInstanceExtensionProperties);
+    LOAD(vkCreateInstance);
+    uint32_t version = 0, count = 1;
+    EXPECT(vkEnumerateInstanceVersion(&version) == VK_SUCCESS && version == VK_API_VERSION_1_0);
+    EXPECT(vkEnumerateInstanceLayerProperties(&count, nullptr) == VK_SUCCESS && !count);
+    EXPECT(vkEnumerateInstanceExtensionProperties("not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
+    EXPECT(vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) == VK_SUCCESS);
+    std::vector<VkExtensionProperties> exts(count);
+    EXPECT(vkEnumerateInstanceExtensionProperties(nullptr, &count, exts.data()) == VK_SUCCESS);
+    bool surface = false, win = false;
+    for (auto& e : exts) {
+        if (!std::strcmp(e.extensionName, VK_KHR_SURFACE_EXTENSION_NAME)) surface = true;
+        else if (!std::strcmp(e.extensionName, "VK_KHR_win32_surface")) win = true;
+        else EXPECT(false);
+    }
+    EXPECT(surface == win && count == (surface ? 2u : 0u));
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_0;
+    const char* unsupported = "VK_OHOS_surface";
+    VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ci.pApplicationInfo = &app;
+    ci.enabledExtensionCount = 1;
+    ci.ppEnabledExtensionNames = &unsupported;
+    EXPECT(vkCreateInstance(&ci, nullptr, &instance) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    ci.enabledExtensionCount = 0;
+    ci.enabledLayerCount = 1;
+    ci.ppEnabledLayerNames = &unsupported;
+    EXPECT(vkCreateInstance(&ci, nullptr, &instance) == VK_ERROR_LAYER_NOT_PRESENT);
+    ci.enabledLayerCount = 0;
+    EXPECT(vkCreateInstance(&ci, nullptr, &instance) == VK_SUCCESS && instance);
+    EXPECT(!physical(instance, "vkCreateInstance") && !physical(instance, "vkCreateBuffer"));
+    EXPECT(physical(instance, "vkGetPhysicalDeviceProperties") && !physical(instance, "vkUnknown"));
+    LOAD(vkDestroyInstance);
+    LOAD(vkEnumeratePhysicalDevices);
+    LOAD(vkGetPhysicalDeviceProperties);
+    LOAD(vkGetPhysicalDeviceFeatures);
+    LOAD(vkGetPhysicalDeviceQueueFamilyProperties);
+    LOAD(vkEnumerateDeviceExtensionProperties);
+    LOAD(vkCreateDevice);
+    LOAD(vkGetDeviceProcAddr);
+    VkPhysicalDevice gpu{};
+    count = 1;
+    VkResult rc = vkEnumeratePhysicalDevices(instance, &count, &gpu);
+    EXPECT((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && count == 1 && gpu);
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(gpu, &props);
+    EXPECT(props.apiVersion == version && props.deviceName[0]);
+    VkPhysicalDeviceFeatures features{};
+    std::memset(&features, 0xff, sizeof(features));
+    vkGetPhysicalDeviceFeatures(gpu, &features);
+    const VkPhysicalDeviceFeatures zero{};
+    EXPECT(!std::memcmp(&features, &zero, sizeof(zero)));
+    VkQueueFamilyProperties q{};
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
+    EXPECT(count == 1);
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, &q);
+    EXPECT(q.queueCount == 1 && q.queueFlags == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT));
+    EXPECT(!q.timestampValidBits);
+    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, "not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
+    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 1);
+    if (count) {
+        VkExtensionProperties ext{};
+        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, &ext) == VK_SUCCESS);
+        EXPECT(!std::strcmp(ext.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) && surface);
+    }
+    const float priority = 1;
+    VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qi.queueCount = 1;
+    qi.pQueuePriorities = &priority;
+    VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    di.queueCreateInfoCount = 1;
+    di.pQueueCreateInfos = &qi;
+    di.enabledExtensionCount = 1;
+    di.ppEnabledExtensionNames = &unsupported;
+    VkDevice dev{};
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    di.enabledExtensionCount = 0;
+    di.pEnabledFeatures = &features;
+    features.geometryShader = VK_TRUE;
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
+    features.geometryShader = VK_FALSE;
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateDevice"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateInstance"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateSwapchainKHR"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkUnknown"));
+    const auto queue = reinterpret_cast<PFN_vkGetDeviceQueue>(vkGetDeviceProcAddr(dev, "vkGetDeviceQueue"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(dev, "vkDestroyDevice"));
+    EXPECT(queue && destroy);
+    VkQueue first{}, again{};
+    queue(dev, 0, 0, &first);
+    queue(dev, 0, 0, &again);
+    EXPECT(first && first == again);
+    destroy(dev, nullptr);
+    vkDestroyInstance(instance, nullptr);
+    std::printf("ICD capabilities OK, win32 surface %d\n", int(surface));
+    return 0;
+}
