@@ -14,6 +14,8 @@
 #define LOAD(fn) auto fn = reinterpret_cast<PFN_##fn>(proc(instance, #fn)); EXPECT(fn)
 #define DEVICE(fn) auto fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn)); EXPECT(fn)
 
+static int draw(PFN_vkGetInstanceProcAddr proc,VkInstance instance,VkPhysicalDevice pd,bool io16);
+
 int main() {
     std::setbuf(stdout,nullptr);
     const auto dll=LoadLibraryW(L"vulkan-1.dll");
@@ -26,14 +28,28 @@ int main() {
     app.apiVersion=VK_API_VERSION_1_0;
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo=&app;
+    const char* p2=VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+    ci.enabledExtensionCount=1;ci.ppEnabledExtensionNames=&p2;
     OK(vkCreateInstance(&ci,nullptr,&instance));
-    LOAD(vkGetDeviceProcAddr);LOAD(vkCreateDevice);LOAD(vkDestroyInstance);LOAD(vkEnumeratePhysicalDevices);
-    LOAD(vkGetPhysicalDeviceFormatProperties);LOAD(vkGetPhysicalDeviceImageFormatProperties);
-    LOAD(vkGetPhysicalDeviceMemoryProperties);LOAD(vkGetPhysicalDeviceProperties);
+    LOAD(vkDestroyInstance);LOAD(vkEnumeratePhysicalDevices);
     uint32_t n=1;
     VkPhysicalDevice pd{};
     auto rc=vkEnumeratePhysicalDevices(instance,&n,&pd);
     EXPECT((rc==VK_INCOMPLETE||rc==VK_SUCCESS)&&n==1&&pd);
+    LOAD(vkGetPhysicalDeviceFeatures2KHR);
+    VkPhysicalDevice16BitStorageFeatures io{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&io};
+    vkGetPhysicalDeviceFeatures2KHR(pd,&features);
+    int result=draw(proc,instance,pd,false);
+    if(!result && io.storageInputOutput16)result=draw(proc,instance,pd,true);
+    vkDestroyInstance(instance,nullptr);
+    return result;
+}
+
+static int draw(PFN_vkGetInstanceProcAddr proc,VkInstance instance,VkPhysicalDevice pd,bool io16) {
+    LOAD(vkGetDeviceProcAddr);LOAD(vkCreateDevice);
+    LOAD(vkGetPhysicalDeviceFormatProperties);LOAD(vkGetPhysicalDeviceImageFormatProperties);
+    LOAD(vkGetPhysicalDeviceMemoryProperties);LOAD(vkGetPhysicalDeviceProperties);
     VkPhysicalDeviceProperties gpu{};
     vkGetPhysicalDeviceProperties(pd,&gpu);
     const VkFormat format=VK_FORMAT_R8G8B8A8_UNORM;
@@ -54,6 +70,14 @@ int main() {
     qi.queueCount=1;qi.pQueuePriorities=&priority;
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+    // The optional pass transports f16vec4 varyings between stages. It
+    // requires StorageInputOutput16 only, without Float16 arithmetic.
+    const char* exts[]={VK_KHR_16BIT_STORAGE_EXTENSION_NAME,VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_EXTENSION_NAME};
+    VkPhysicalDevice16BitStorageFeatures io{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    if(io16) {
+        io.storageInputOutput16=VK_TRUE;
+        di.enabledExtensionCount=2;di.ppEnabledExtensionNames=exts;di.pNext=&io;
+    }
     VkDevice device{};
     OK(vkCreateDevice(pd,&di,nullptr,&device));
     DEVICE(vkGetDeviceQueue);DEVICE(vkQueueSubmit);DEVICE(vkQueueWaitIdle);DEVICE(vkDestroyDevice);
@@ -145,6 +169,68 @@ constexpr uint32_t frag_shader[] = {
     0x00000015,0x000100fd,0x00010038,
 };
     constexpr unsigned w=64,h=64,bytes=w*h*4;
+// glslangValidator -V --target-env vulkan1.0 -g0 -S vert
+// #version 450
+// #extension GL_EXT_shader_16bit_storage : require
+// #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// layout(location=0) in vec2 position;
+// layout(location=1) in vec4 color;
+// layout(location=0) out f16vec4 vertex;
+// void main() {
+//     gl_Position=vec4(position,0.0,1.0);
+//     vertex=f16vec4(color);
+// }
+constexpr uint32_t vert_shader16[] = {
+    0x7230203,0x10000,0x8000b,0x23,0x0,0x20011,0x1,0x20011,0x1154,0x7000a,
+    0x5f565053,0x5f52484b,0x69623631,0x74735f74,0x6761726f,0x65,0x6000b,0x1,0x4c534c47,0x6474732e,
+    0x3035342e,0x0,0x3000e,0x0,0x1,0x9000f,0x0,0x4,0x6e69616d,0x0,
+    0xd,0x12,0x1e,0x20,0x30047,0xb,0x2,0x50048,0xb,0x0,
+    0xb,0x0,0x50048,0xb,0x1,0xb,0x1,0x50048,0xb,0x2,
+    0xb,0x3,0x50048,0xb,0x3,0xb,0x4,0x40047,0x12,0x1e,
+    0x0,0x40047,0x1e,0x1e,0x0,0x40047,0x20,0x1e,0x1,0x20013,
+    0x2,0x30021,0x3,0x2,0x30016,0x6,0x20,0x40017,0x7,0x6,
+    0x4,0x40015,0x8,0x20,0x0,0x4002b,0x8,0x9,0x1,0x4001c,
+    0xa,0x6,0x9,0x6001e,0xb,0x7,0x6,0xa,0xa,0x40020,
+    0xc,0x3,0xb,0x4003b,0xc,0xd,0x3,0x40015,0xe,0x20,
+    0x1,0x4002b,0xe,0xf,0x0,0x40017,0x10,0x6,0x2,0x40020,
+    0x11,0x1,0x10,0x4003b,0x11,0x12,0x1,0x4002b,0x6,0x14,
+    0x0,0x4002b,0x6,0x15,0x3f800000,0x40020,0x19,0x3,0x7,0x30016,
+    0x1b,0x10,0x40017,0x1c,0x1b,0x4,0x40020,0x1d,0x3,0x1c,
+    0x4003b,0x1d,0x1e,0x3,0x40020,0x1f,0x1,0x7,0x4003b,0x1f,
+    0x20,0x1,0x50036,0x2,0x4,0x0,0x3,0x200f8,0x5,0x4003d,
+    0x10,0x13,0x12,0x50051,0x6,0x16,0x13,0x0,0x50051,0x6,
+    0x17,0x13,0x1,0x70050,0x7,0x18,0x16,0x17,0x14,0x15,
+    0x50041,0x19,0x1a,0xd,0xf,0x3003e,0x1a,0x18,0x4003d,0x7,
+    0x21,0x20,0x40073,0x1c,0x22,0x21,0x3003e,0x1e,0x22,0x100fd,
+    0x10038,
+};
+// glslangValidator -V --target-env vulkan1.0 -g0 -S frag
+// #version 450
+// #extension GL_EXT_shader_16bit_storage : require
+// #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// layout(push_constant) uniform Constants { vec4 tint; } pc;
+// layout(location=0) in f16vec4 vertex;
+// layout(location=0) out vec4 color;
+// void main() {
+//     color=vec4(vertex)*pc.tint;
+// }
+constexpr uint32_t frag_shader16[] = {
+    0x7230203,0x10000,0x8000b,0x19,0x0,0x20011,0x1,0x20011,0x1154,0x7000a,
+    0x5f565053,0x5f52484b,0x69623631,0x74735f74,0x6761726f,0x65,0x6000b,0x1,0x4c534c47,0x6474732e,
+    0x3035342e,0x0,0x3000e,0x0,0x1,0x7000f,0x4,0x4,0x6e69616d,0x0,
+    0x9,0xd,0x30010,0x4,0x7,0x40047,0x9,0x1e,0x0,0x40047,
+    0xd,0x1e,0x0,0x30047,0x10,0x2,0x50048,0x10,0x0,0x23,
+    0x0,0x20013,0x2,0x30021,0x3,0x2,0x30016,0x6,0x20,0x40017,
+    0x7,0x6,0x4,0x40020,0x8,0x3,0x7,0x4003b,0x8,0x9,
+    0x3,0x30016,0xa,0x10,0x40017,0xb,0xa,0x4,0x40020,0xc,
+    0x1,0xb,0x4003b,0xc,0xd,0x1,0x3001e,0x10,0x7,0x40020,
+    0x11,0x9,0x10,0x4003b,0x11,0x12,0x9,0x40015,0x13,0x20,
+    0x1,0x4002b,0x13,0x14,0x0,0x40020,0x15,0x9,0x7,0x50036,
+    0x2,0x4,0x0,0x3,0x200f8,0x5,0x4003d,0xb,0xe,0xd,
+    0x40073,0x7,0xf,0xe,0x50041,0x15,0x16,0x12,0x14,0x4003d,
+    0x7,0x17,0x16,0x50085,0x7,0x18,0xf,0x17,0x3003e,0x9,
+    0x18,0x100fd,0x10038,
+};
     struct Vertex {float x,y; uint32_t color;};
     struct Payload {
         Vertex vertices[3];
@@ -206,9 +292,11 @@ constexpr uint32_t frag_shader[] = {
     OK(vkCreateFramebuffer(device,&fi,nullptr,&fb));
     VkShaderModule vert{},frag{};
     VkShaderModuleCreateInfo mod{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    mod.codeSize=sizeof(vert_shader);mod.pCode=vert_shader;
+    mod.codeSize=io16?sizeof(vert_shader16):sizeof(vert_shader);
+    mod.pCode=io16?vert_shader16:vert_shader;
     OK(vkCreateShaderModule(device,&mod,nullptr,&vert));
-    mod.codeSize=sizeof(frag_shader);mod.pCode=frag_shader;
+    mod.codeSize=io16?sizeof(frag_shader16):sizeof(frag_shader);
+    mod.pCode=io16?frag_shader16:frag_shader;
     OK(vkCreateShaderModule(device,&mod,nullptr,&frag));
     VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT,0,16};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -334,9 +422,9 @@ constexpr uint32_t frag_shader[] = {
     vkDestroyImageView(device,view,nullptr);vkDestroyImage(device,image,nullptr);
     vkDestroyBuffer(device,input,nullptr);vkDestroyBuffer(device,output,nullptr);
     vkFreeMemory(device,imgMemory,nullptr);vkFreeMemory(device,inMemory,nullptr);vkFreeMemory(device,outMemory,nullptr);
-    vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
-    std::printf("Geometry %u pixels, %u mismatches, granularity %ux%u, both indirect paths, push constants, dynamic blend and clear\n",
-                w*h,bad,granularity.width,granularity.height);
+    vkDestroyDevice(device,nullptr);
+    std::printf("%s %u pixels, %u mismatches, granularity %ux%u, both indirect paths, push constants, dynamic blend and clear\n",
+                io16?"Stage IO16":"Geometry",w*h,bad,granularity.width,granularity.height);
     EXPECT(!bad);
     return 0;
 }
