@@ -1,0 +1,282 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 15;
++constexpr u32 kProtocolVersion = 16;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -783,7 +783,7 @@
+ constexpr u32 kDependencyBytes = 28, kPushRangeBytes = 12, kVertexBindingBytes = 12, kVertexAttributeBytes = 16;
+ constexpr u32 kClearRectBytes = 24, kClearAttachmentBytes = 24;
+ constexpr u32 kAttachmentBytes = 36, kAttachmentRefBytes = 8, kClearValueBytes = 16;
+-constexpr u32 kMaxColorAttachments = 1;
++constexpr u32 kMaxColorAttachments = 8;
+ constexpr u32 kMaxPassAttachments = kMaxQueryBytes / kAttachmentBytes;
+ constexpr bool sample_bit(u32 value) {
+     return value && value <= 64 && !(value & (value - 1));
+@@ -824,6 +824,11 @@
+ };
+ static_assert(sizeof(StencilState) == 28 && sizeof(DepthStencilState) == 72);
+ constexpr u32 kDynamicStates = 0x1df;  // core 0..8, except optional depth bounds
++
++struct BlendAttachment {
++    u32 blend, src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op, write_mask;
++};
++static_assert(sizeof(BlendAttachment) == 32);
+ 
+ struct GraphicsState {
+     u32 flags, dynamic_mask;
+@@ -831,11 +836,10 @@
+     u32 primitive_restart, depth_bias;
+     float bias_constant, bias_clamp, bias_slope;
+     u32 samples, sample_mask[2], alpha_to_coverage;
+-    u32 blend, src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op;
+     float blend_constants[4];
+     DepthStencilState depth_stencil;
+ };
+-static_assert(sizeof(GraphicsState) == 168);
++static_assert(sizeof(GraphicsState) == 140);
+ 
+ // VkAttachmentDescription[], then each subpass and its arrays, followed
+ // by VkSubpassDependency[]. All references are indices, never pointers.
+@@ -863,6 +867,8 @@
+ };
+ static_assert(sizeof(CreateFramebufferReq) == 32);
+ 
++// Followed by BlendAttachment[] for the selected subpass, vertex bindings,
++// attributes, then the stage parameters. Omit disabled attachment groups.
+ struct CreateGraphicsPipelineReq {
+     u64 device;
+     u64 render_pass;
+@@ -876,12 +882,11 @@
+     u32 cull_mode;
+     u32 front_face;
+     float line_width;
+-    u32 color_write_mask;
+     u32 subpass;
+     GraphicsState state;
+     u64 cache;
+ };
+-static_assert(sizeof(CreateGraphicsPipelineReq) == 280);
++static_assert(sizeof(CreateGraphicsPipelineReq) == 248);
+ 
+ struct AllocateCmdBufReq {
+     u64 device;
+@@ -1195,7 +1200,9 @@
+     u32 sampled_color_samples, sampled_integer_samples, sampled_depth_samples, sampled_stencil_samples;
+     u32 max_sample_mask_words, timestamp_all_stages;
+     float timestamp_period;
+-    u32 reserved;
++    u32 max_color_attachments;
++    u32 max_fragment_output_attachments;
++    u32 max_fragment_combined_output_resources;
+     u32 discrete_queue_priorities;
+     float point_size_granularity;
+     float line_width_granularity;
+@@ -1206,7 +1213,7 @@
+     u64 optimal_buffer_copy_row_pitch_alignment;
+     u64 non_coherent_atom_size;
+ };
+-static_assert(sizeof(GraphicsLimitsPayload) == 184);
++static_assert(sizeof(GraphicsLimitsPayload) == 192);
+ 
+ struct DescriptorLimitsPayload {
+     u32 max_image_dimension_cube;
+@@ -1254,7 +1261,7 @@
+     DescriptorLimitsPayload descriptors;
+     ComputeLimits compute;
+ };
+-static_assert(sizeof(PhysicalDevicePropsPayload) == 648);
++static_assert(sizeof(PhysicalDevicePropsPayload) == 656);
+ 
+ struct QueueFamilyPropsPayload {
+     u32 queue_flags;
+diff --git a/driver/vulkan/icd_attachments.hpp b/driver/vulkan/icd_attachments.hpp
+--- a/driver/vulkan/icd_attachments.hpp
++++ b/driver/vulkan/icd_attachments.hpp
+@@ -41,7 +41,7 @@
+             }
+             if (source == ~0u) continue;
+             if (!valid(source, false)) return VK_ERROR_FEATURE_NOT_PRESENT;
+-            use.color = true;
++            use.colors = sub.colorAttachmentCount;
+         }
+         use.depth = sub.pDepthStencilAttachment && sub.pDepthStencilAttachment->attachment != ~0u;
+         if (use.depth && !valid(sub.pDepthStencilAttachment->attachment, true)) return VK_ERROR_FEATURE_NOT_PRESENT;
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -77,7 +77,7 @@
+ struct DeviceObject : DispatchableObject {
+     // A pipeline can ignore state pointers for attachments not used by its
+     // subpass. Keep the minimal metadata here, off the draw/record path.
+-    struct PassUse { bool color, depth; };
++    struct PassUse { uint32_t colors; bool depth; };
+     std::mutex passes_mu;
+     std::unordered_map<uint64_t, std::vector<PassUse>> passes;
+     std::atomic<bool> update_failed{false};
+@@ -560,9 +560,8 @@
+     l.optimalBufferCopyOffsetAlignment = p.graphics.optimal_buffer_copy_offset_alignment;
+     l.optimalBufferCopyRowPitchAlignment = p.graphics.optimal_buffer_copy_row_pitch_alignment;
+     l.nonCoherentAtomSize = p.graphics.non_coherent_atom_size;
+-    // Each subpass supports one color output, with an optional resolve.
+-    l.maxFragmentOutputAttachments = 1;
+-    l.maxFragmentCombinedOutputResources = 1;
++    l.maxFragmentOutputAttachments = p.graphics.max_fragment_output_attachments;
++    l.maxFragmentCombinedOutputResources = p.graphics.max_fragment_combined_output_resources;
+     l.maxDrawIndirectCount = 1;
+     l.maxViewports = 1;
+     l.maxFramebufferLayers = 1;
+@@ -570,7 +569,7 @@
+     l.framebufferDepthSampleCounts = p.graphics.framebuffer_depth_samples;
+     l.framebufferStencilSampleCounts = p.graphics.framebuffer_stencil_samples;
+     l.framebufferNoAttachmentsSampleCounts = p.graphics.framebuffer_empty_samples;
+-    l.maxColorAttachments = 1;
++    l.maxColorAttachments = p.graphics.max_color_attachments;
+     l.maxSampleMaskWords = p.graphics.max_sample_mask_words;
+     l.timestampComputeAndGraphics = p.graphics.timestamp_all_stages;
+     l.timestampPeriod = p.graphics.timestamp_period;
+diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
+--- a/driver/vulkan/icd_graphics.hpp
++++ b/driver/vulkan/icd_graphics.hpp
+@@ -60,11 +60,11 @@
+     const auto& raster = *ci.pRasterizationState;
+     const auto& samples = *ci.pMultisampleState;
+     if (use.depth && !encode_depth_stencil(state, ci.pDepthStencilState)) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    const auto* blend = use.color ? ci.pColorBlendState : nullptr;
++    const auto* blend = use.colors ? ci.pColorBlendState : nullptr;
+     if (views.viewportCount != 1 || views.scissorCount != 1 || (!(state.dynamic_mask & 1) && !views.pViewports) ||
+         (!(state.dynamic_mask & 2) && !views.pScissors) || raster.depthClampEnable || raster.rasterizerDiscardEnable ||
+         raster.polygonMode || !pntvk::sample_bit(samples.rasterizationSamples) || samples.sampleShadingEnable || samples.alphaToOneEnable ||
+-        (use.color && (!blend || blend->logicOpEnable || blend->attachmentCount != 1 || !blend->pAttachments)))
++        (use.colors && (!blend || blend->logicOpEnable || blend->attachmentCount != use.colors || !blend->pAttachments)))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+     state.primitive_restart = ci.pInputAssemblyState->primitiveRestartEnable;
+     state.depth_bias = raster.depthBiasEnable;
+@@ -78,21 +78,29 @@
+     state.sample_mask[0] = samples.pSampleMask ? samples.pSampleMask[0] : ~0u;
+     state.sample_mask[1] = samples.pSampleMask && state.samples > 32 ? samples.pSampleMask[1] : ~0u;
+     state.alpha_to_coverage = samples.alphaToCoverageEnable;
+-    const VkPipelineColorBlendAttachmentStateAbi disabled{};
+-    const auto& color = blend ? blend->pAttachments[0] : disabled;
+-    state.blend = color.blendEnable;
+-    if (state.blend) {
+-        state.src_color = color.factors[0];
+-        state.dst_color = color.factors[1];
+-        state.color_op = color.factors[2];
+-        state.src_alpha = color.factors[3];
+-        state.dst_alpha = color.factors[4];
+-        state.alpha_op = color.factors[5];
+-        // No dual-source blend feature or advanced blend operations.
+-        if (state.src_color > 14 || state.dst_color > 14 || state.src_alpha > 14 || state.dst_alpha > 14 ||
+-            state.color_op > 4 || state.alpha_op > 4) return VK_ERROR_FEATURE_NOT_PRESENT;
+-        if (!(state.dynamic_mask & 16)) std::memcpy(state.blend_constants, blend->blendConstants, sizeof(state.blend_constants));
+-    }
++    pntvk::BlendAttachment colors[pntvk::kMaxColorAttachments]{};
++    bool blending = false;
++    for (uint32_t i = 0; i < use.colors; ++i) {
++        auto& dst = colors[i];
++        const auto& src = blend->pAttachments[i];
++        dst.write_mask = src.colorWriteMask;
++        dst.blend = src.blendEnable;
++        if (dst.blend) {
++            blending = true;
++            dst.src_color = src.factors[0];
++            dst.dst_color = src.factors[1];
++            dst.color_op = src.factors[2];
++            dst.src_alpha = src.factors[3];
++            dst.dst_alpha = src.factors[4];
++            dst.alpha_op = src.factors[5];
++            // No dual-source blend feature or advanced blend operations.
++            if (dst.src_color > 14 || dst.dst_color > 14 || dst.src_alpha > 14 || dst.dst_alpha > 14 ||
++                dst.color_op > 4 || dst.alpha_op > 4) return VK_ERROR_FEATURE_NOT_PRESENT;
++        }
++        if (i && std::memcmp(&dst, &colors[0], sizeof(dst))) return VK_ERROR_FEATURE_NOT_PRESENT;
++    }
++    if (blending && !(state.dynamic_mask & 16))
++        std::memcpy(state.blend_constants, blend->blendConstants, sizeof(state.blend_constants));
+     const VkPipelineShaderStageCreateInfoAbi* vert = nullptr;
+     const VkPipelineShaderStageCreateInfoAbi* frag = nullptr;
+     for (uint32_t i = 0; i < ci.stageCount; ++i) {
+@@ -110,9 +118,10 @@
+                                               {vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth},
+                                               sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height,
+                                               ci.pInputAssemblyState->topology, raster.cullMode, raster.frontFace, width,
+-                                              color.colorWriteMask, ci.subpass, state, cache};
++                                              ci.subpass, state, cache};
+     ObjectQuery query;
+     query.append(req);
++    query.append_bytes(colors, use.colors * sizeof(colors[0]));
+     if (vertices) {
+         query.append_bytes(vertices->pVertexBindingDescriptions, uint64_t(state.binding_count) * pntvk::kVertexBindingBytes);
+         query.append_bytes(vertices->pVertexAttributeDescriptions, uint64_t(state.attribute_count) * pntvk::kVertexAttributeBytes);
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -558,6 +558,9 @@
+             p.graphics.max_vertex_input_binding_stride = limits.maxVertexInputBindingStride;
+             p.graphics.max_vertex_output_components = limits.maxVertexOutputComponents;
+             p.graphics.max_fragment_input_components = limits.maxFragmentInputComponents;
++            p.graphics.max_color_attachments = std::min(kMaxColorAttachments, limits.maxColorAttachments);
++            p.graphics.max_fragment_output_attachments = std::min(kMaxColorAttachments, limits.maxFragmentOutputAttachments);
++            p.graphics.max_fragment_combined_output_resources = limits.maxFragmentCombinedOutputResources;
+             p.graphics.sub_pixel_precision_bits = limits.subPixelPrecisionBits;
+             p.graphics.sub_texel_precision_bits = limits.subTexelPrecisionBits;
+             p.graphics.mipmap_precision_bits = limits.mipmapPrecisionBits;
+@@ -1266,6 +1269,10 @@
+             if (!dev) return -1;
+             PassPacket packet;
+             if (!packet.decode({in + sizeof(req), u32(in_size - sizeof(req))}, req)) return -1;
++            const auto& limits = dev->physical->props.limits;
++            for (const auto& sub : packet.subpasses)
++                if (sub.colorAttachmentCount > limits.maxColorAttachments ||
++                    sub.inputAttachmentCount > limits.maxPerStageDescriptorInputAttachments) return -1;
+             VkRenderPass rp = VK_NULL_HANDLE;
+             if (vkCreateRenderPass(dev->device, &packet.info, nullptr, &rp) != VK_SUCCESS || rp == VK_NULL_HANDLE) return -1;
+             auto st = std::make_shared<RenderPassState>();
+@@ -1411,6 +1418,19 @@
+             stages[1].pName = "main";
+             const auto& state = req.state;
+             RecordReader arrays{in + sizeof(req), u32(in_size - sizeof(req))};
++            VkPipelineColorBlendAttachmentState colors[kMaxColorAttachments]{};
++            BlendAttachment first{};
++            for (u32 i = 0; i < sub.color_count; ++i) {
++                BlendAttachment a{};
++                if (!arrays.take(a) || a.src_color > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE ||
++                    a.dst_color > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE || a.src_alpha > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE ||
++                    a.dst_alpha > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE || a.color_op > VK_BLEND_OP_MAX ||
++                    a.alpha_op > VK_BLEND_OP_MAX || (a.write_mask & ~15u)) return -1;
++                if (!i) first = a;
++                else if (std::memcmp(&a, &first, sizeof(a))) return -1;
++                colors[i] = {a.blend, VkBlendFactor(a.src_color), VkBlendFactor(a.dst_color), VkBlendOp(a.color_op),
++                             VkBlendFactor(a.src_alpha), VkBlendFactor(a.dst_alpha), VkBlendOp(a.alpha_op), a.write_mask};
++            }
+             std::vector<VkVertexInputBindingDescription> bindings;
+             std::vector<VkVertexInputAttributeDescription> attributes;
+             if (!arrays.array(state.binding_count, bindings) || !arrays.array(state.attribute_count, attributes) ||
+@@ -1452,19 +1472,10 @@
+             ms.rasterizationSamples = VkSampleCountFlagBits(state.samples);
+             ms.pSampleMask = state.sample_mask;
+             ms.alphaToCoverageEnable = state.alpha_to_coverage;
+-            VkPipelineColorBlendAttachmentState cba{};
+-            cba.blendEnable = state.blend;
+-            cba.srcColorBlendFactor = VkBlendFactor(state.src_color);
+-            cba.dstColorBlendFactor = VkBlendFactor(state.dst_color);
+-            cba.colorBlendOp = VkBlendOp(state.color_op);
+-            cba.srcAlphaBlendFactor = VkBlendFactor(state.src_alpha);
+-            cba.dstAlphaBlendFactor = VkBlendFactor(state.dst_alpha);
+-            cba.alphaBlendOp = VkBlendOp(state.alpha_op);
+-            cba.colorWriteMask = req.color_write_mask;
+             VkPipelineColorBlendStateCreateInfo cb{};
+             cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+             cb.attachmentCount = sub.color_count;
+-            cb.pAttachments = &cba;
++            cb.pAttachments = colors;
+             std::memcpy(cb.blendConstants, state.blend_constants, sizeof(cb.blendConstants));
+             const auto depth = decode_depth_stencil(state.depth_stencil);
+             VkDynamicState dynamic[9]{};
