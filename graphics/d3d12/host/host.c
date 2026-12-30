@@ -101,7 +101,7 @@ struct slot {
         struct pw12_samples samples;
         struct queue_order order;
     };
-    unsigned constant_words, cbv_mask, graphics_only;
+    unsigned constant_words, constant_params, cbv_mask, graphics_only;
     uint8_t constant_start[PW12_MAX_PARAMETERS], constant_size[PW12_MAX_PARAMETERS];
     VkShaderStageFlags cbv_stages[PW12_MAX_PARAMETERS];
     D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
@@ -503,7 +503,7 @@ static HRESULT device_info(const request *r, response *out) {
     out->a[4] = storage_formats;
     out->a[5] = filterable_storage;
     out->a[6] = resource_views;
-    out->a[7] = PW12_BUFFER_DENY_SRV;
+    out->a[7] = PW12_BUFFER_DENY_SRV | PW12_CS_CONSTANTS;
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {

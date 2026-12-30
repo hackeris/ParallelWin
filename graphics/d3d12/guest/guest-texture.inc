@@ -360,11 +360,12 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetComputeRootDescriptorTable(
     set_root_table(This, root_parameter_index, base, PW12_SET_COMPUTE_TABLE);
 }
 
-static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *This,
-                                                                                UINT root_parameter_index,
-                                                                                UINT constant_count,
-                                                                                const void *data,
-                                                                                UINT dst_offset) {
+static void record_constants(ID3D12GraphicsCommandList *This, UINT root_parameter_index, UINT constant_count,
+                             const void *data, UINT dst_offset, unsigned op) {
+    if (op == PW12_COMPUTE_CONSTANTS && !(O->owner->dev.extra_features & PW12_CS_CONSTANTS)) {
+        O->fault = UNSUPPORTED;
+        return;
+    }
     if (root_parameter_index >= PW12_MAX_PARAMETERS || dst_offset > PW12_MAX_ROOT_WORDS ||
         constant_count > PW12_MAX_ROOT_WORDS - dst_offset || (constant_count && !data)) {
         O->fault = E_INVALIDARG;
@@ -372,7 +373,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRoot32BitConstants(
     }
     const uint8_t *src = data;
     while (constant_count) {
-        cmd *c = record(O, PW12_ROOT_CONSTANTS);
+        cmd *c = record(O, op);
         if (!c)
             return;
         const unsigned words = sizeof(c->a) / sizeof(*c->a);
@@ -386,8 +387,22 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRoot32BitConstants(
         constant_count -= n;
     }
 }
-static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRoot32BitConstant(ID3D12GraphicsCommandList *This,
-                                                                               UINT root_parameter_index,
-                                                                               UINT data, UINT dst_offset) {
+static void STDMETHODCALLTYPE
+GraphicsCommandList_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT root_parameter_index,
+                                                  UINT constant_count, const void *data, UINT dst_offset) {
+    record_constants(This, root_parameter_index, constant_count, data, dst_offset, PW12_ROOT_CONSTANTS);
+}
+static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRoot32BitConstant(
+    ID3D12GraphicsCommandList *This, UINT root_parameter_index, UINT data, UINT dst_offset) {
     GraphicsCommandList_SetGraphicsRoot32BitConstants(This, root_parameter_index, 1, &data, dst_offset);
+}
+static void STDMETHODCALLTYPE
+GraphicsCommandList_SetComputeRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT root_parameter_index,
+                                                 UINT constant_count, const void *data, UINT dst_offset) {
+    record_constants(This, root_parameter_index, constant_count, data, dst_offset, PW12_COMPUTE_CONSTANTS);
+}
+static void STDMETHODCALLTYPE GraphicsCommandList_SetComputeRoot32BitConstant(ID3D12GraphicsCommandList *This,
+                                                                              UINT root_parameter_index,
+                                                                              UINT data, UINT dst_offset) {
+    GraphicsCommandList_SetComputeRoot32BitConstants(This, root_parameter_index, 1, &data, dst_offset);
 }

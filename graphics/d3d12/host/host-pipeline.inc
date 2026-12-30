@@ -128,7 +128,7 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
         return E_INVALIDARG;
     s->root = r->a[0];
     if (s->kind == PW12_COMPUTE) {
-        if (root->registers.table || root->constant_words || root->graphics_only || !dxbc(payload, bytes, 0))
+        if (root->registers.table || root->graphics_only || !dxbc(payload, bytes, 0))
             return E_INVALIDARG;
         D3D12_COMPUTE_PIPELINE_STATE_DESC p = {
             .pRootSignature = root->as.root, .CS = {payload, bytes}, .NodeMask = (UINT)r->x};
@@ -315,7 +315,7 @@ struct command_state {
     unsigned viewport, scissor, topology, addresses, cbv_mask, vertex_size, vertex_stride;
     int predicated;
     const command *active_query;
-    uint64_t constant_mask;
+    uint64_t constant_mask, compute_constant_mask;
     /* From promoted onward state belongs to the whole ExecuteCommandLists
      * call. Earlier fields describe bindings local to one direct list. */
     uint8_t promoted[PW12_MAX_OBJECTS];
@@ -482,6 +482,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         } else {
             if (st->compute != s) {
                 st->addresses = 0;
+                st->compute_constant_mask = 0;
                 memset(st->compute_tables, 0, sizeof(st->compute_tables));
             }
             st->compute = s;
@@ -537,15 +538,19 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             b->pinned[other - slots] = 1;
         return S_OK;
     case PW12_ROOT_CONSTANTS:
-        if (!st->graphics || c->id >= st->graphics->param_count || !c->aux ||
-            c->aux > sizeof(c->a) / sizeof(*c->a) || c->other > st->graphics->constant_size[c->id] ||
-            c->aux > st->graphics->constant_size[c->id] - c->other)
+    case PW12_COMPUTE_CONSTANTS: {
+        bool compute = c->op == PW12_COMPUTE_CONSTANTS;
+        const struct slot *root = compute ? st->compute : st->graphics;
+        if (!root || c->id >= root->param_count || !c->aux || c->aux > sizeof(c->a) / sizeof(*c->a) ||
+            c->other > root->constant_size[c->id] || c->aux > root->constant_size[c->id] - c->other)
             return E_INVALIDARG;
-        if (st->graphics->registers.table)
-            memcpy(st->constants + st->graphics->constant_start[c->id] + c->other, c->a,
-                   c->aux * sizeof(*c->a));
-        st->constant_mask |= ((1ull << c->aux) - 1) << (st->graphics->constant_start[c->id] + c->other);
+        unsigned start = root->constant_start[c->id] + c->other;
+        if (!compute && root->registers.table)
+            memcpy(st->constants + start, c->a, c->aux * sizeof(*c->a));
+        uint64_t *mask = compute ? &st->compute_constant_mask : &st->constant_mask;
+        *mask |= ((1ull << c->aux) - 1) << start;
         return S_OK;
+    }
     case PW12_SET_TABLE:
     case PW12_SET_COMPUTE_TABLE: {
         bool compute = c->op == PW12_SET_COMPUTE_TABLE;
@@ -765,12 +770,17 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
     case PW12_DISPATCH:
         if (!st->pso || st->pso->kind != PW12_COMPUTE || !st->compute ||
             get(st->pso->root, PW12_ROOT) != st->compute ||
-            (st->addresses | st->compute->table_mask) != (1u << st->compute->param_count) - 1u ||
+            (st->addresses | st->compute->table_mask | st->compute->constant_params) !=
+                (1u << st->compute->param_count) - 1u ||
+            st->compute_constant_mask !=
+                (st->compute->constant_words ? UINT64_MAX >> (64 - st->compute->constant_words) : 0) ||
             !use_constants(st->compute_buffers, st->compute->cbv_mask, st, states))
             return E_INVALIDARG;
         /* A root descriptor can be bound before a transition. Validate its
          * live access at each dispatch, including an intervening barrier. */
         for (unsigned i = 0; i < st->compute->param_count; ++i) {
+            if (st->compute->constant_params & (1u << i))
+                continue;
             if (st->compute->table_mask & (1u << i)) {
                 TRY(use_table(st, b, states, i, true));
                 continue;
@@ -939,6 +949,9 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
     }
     case PW12_ROOT_CONSTANTS:
         ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(list, c->id, c->aux, c->a, c->other);
+        break;
+    case PW12_COMPUTE_CONSTANTS:
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(list, c->id, c->aux, c->a, c->other);
         break;
     case PW12_SET_TABLE:
     case PW12_SET_COMPUTE_TABLE: {

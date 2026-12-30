@@ -67,6 +67,7 @@
  * negotiated, UPLOAD, READBACK and GEOMETRY can set DENY_SHADER_RESOURCE
  * in a[2]. Older renderers do not enforce this restriction. */
 #define PW12_BUFFER_DENY_SRV 1u
+#define PW12_CS_CONSTANTS 2u
 #define PW12_MAX_INDIRECT 1024u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
@@ -255,7 +256,9 @@ enum pw12_command {
     /* id and offset select the argument buffer. other is a signature.
      * aux and a[1] repeat its opcode and stride for upload tracking.
      * a[0] bounds the count. a[2..3] select an optional count buffer. */
-    PW12_EXECUTE_INDIRECT
+    PW12_EXECUTE_INDIRECT,
+    /* Same payload as ROOT_CONSTANTS, independent compute root state. */
+    PW12_COMPUTE_CONSTANTS
 };
 static inline unsigned pw12_argument_size(unsigned op) {
     return op == PW12_DRAW ? 16 : op == PW12_DRAW_INDEXED ? 20 : op == PW12_DISPATCH ? 12 : 0;

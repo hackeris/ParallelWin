@@ -2,6 +2,7 @@
 typedef HRESULT(WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
                                       ID3DBlob **, ID3DBlob **);
 static serialize_fn serialize;
+static int test_sparse;
 /* Compile against the same bindings as the ordinary compute test. A
  * rejected optional instruction must leave the device usable for it. */
 static int optional_shader_test(ID3D12Device *dev, ID3D12RootSignature *root) {
@@ -42,30 +43,39 @@ static void load_constants(ID3D12GraphicsCommandList *list, ID3D12Resource *loca
 static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12CommandAllocator *allocator,
                          ID3D12GraphicsCommandList *list, ID3D12Fence *fence, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
     unsigned errors = 0;
-    for (unsigned phase = 0; phase < 6; ++phase) {
-        const int compute = phase >= 2, dxil = phase != 0, persistent = phase >= 3, cbv = phase >= 4,
-                  default_cbv = phase == 5;
+    for (unsigned phase = 0; phase < (test_sparse ? 7u : 6u); ++phase) {
+        const int compute = phase >= 2, dxil = phase != 0, persistent = phase >= 3, sparse = phase == 6,
+                  cbv = phase >= 4 && !sparse, default_cbv = phase == 5;
         UINT64 value = 4 + phase;
         struct indirect_test indirect = {0};
         if (test_indirect && (phase == 1 || phase == 3 || phase == 5) &&
-            create_indirect(dev, &indirect, compute ? D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH
-                                                    : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, phase == 5))
+            create_indirect(dev, &indirect,
+                            compute ? D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH
+                                    : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+                            phase == 5))
             return 2;
         TRACE("test %s%s start",
-              default_cbv ? "compute DEFAULT CBV"
-              : cbv       ? "compute root CBV"
-              : compute   ? "compute DXIL"
-              : dxil      ? "draw DXIL"
-                          : "draw DXBC",
+              sparse        ? "compute sparse registers"
+              : default_cbv ? "compute DEFAULT CBV"
+              : cbv         ? "compute root CBV"
+              : compute     ? "compute DXIL"
+              : dxil        ? "draw DXIL"
+                            : "draw DXBC",
               persistent ? " persistent" : "");
         ULONGLONG start = GetTickCount64();
         OK(ID3D12CommandAllocator_Reset(allocator));
         OK(ID3D12GraphicsCommandList_Reset(list, allocator, NULL));
-        D3D12_ROOT_PARAMETER p[2] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
-                                     {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV}};
+        D3D12_ROOT_PARAMETER p[3] = {
+            {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
+            {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV},
+            {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {1700000000, 0, 24}}};
+        if (sparse) {
+            p[0].Descriptor = (D3D12_ROOT_DESCRIPTOR){100100000, 3};
+            p[1].Descriptor = (D3D12_ROOT_DESCRIPTOR){300000000, 7};
+        }
         if (cbv)
             p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-        D3D12_ROOT_SIGNATURE_DESC root_desc = {.NumParameters = compute ? 2 : 0,
+        D3D12_ROOT_SIGNATURE_DESC root_desc = {.NumParameters = sparse ? 3 : compute ? 2 : 0,
                                                .pParameters = compute ? p : NULL};
         ID3DBlob *blob = NULL;
         ID3D12RootSignature *root = NULL;
@@ -97,6 +107,8 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
                                                    .CS = {transform_dxil, sizeof(transform_dxil)}};
             if (cbv)
                 c.CS = (D3D12_SHADER_BYTECODE){transform_cbv_dxil, sizeof(transform_cbv_dxil)};
+            if (sparse)
+                c.CS = (D3D12_SHADER_BYTECODE){sparse_dxil, sizeof(sparse_dxil)};
             OK(ID3D12Device_CreateComputePipelineState(dev, &c, &IID_ID3D12PipelineState, (void **)&pipeline));
             buf.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
@@ -131,6 +143,14 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
              * the committed buffer, even though every upload word is nonzero. */
             if (local)
                 load_constants(list, local, upload, 0, 7 * sizeof(UINT));
+            if (sparse) {
+                UINT words[24];
+                for (unsigned i = 0; i < 24; ++i)
+                    words[i] = 0x40200000u + i * 13;
+                ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(list, 2, 23, words + 1, 1);
+                ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
+                ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(list, 2, words[0], 0);
+            }
             if (indirect.signature)
                 execute_indirect(list, &indirect, 0);
             else
@@ -223,7 +243,10 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         unsigned bad = 0;
         if (compute) {
             for (unsigned i = 0; i < 64; ++i)
-                bad += data[i] != 0x40200000u + (default_cbv && i >= 7 ? 0 : seed + i * 17) * 19u + i;
+                bad += data[i] != 0x40200000u + (default_cbv && i >= 7 ? 0 : seed + i * 17) * 19u + i +
+                                      (sparse ? i % 24 * 13 : 0);
+            if (sparse && !bad)
+                TRACE("D3D12_SPARSE_OK constants=24 threads=64 spaces=3");
         } else {
             for (unsigned y = 0; y < height; ++y)
                 for (unsigned x = 0; x < width; ++x)

@@ -6,16 +6,18 @@ static int root_param(unsigned kind) {
 static int valid_sampler(const D3D12_STATIC_SAMPLER_DESC *s) {
     return s && /* Point and linear are independent at minification, magnification and mip selection. */
            !((unsigned)s->Filter & ~(unsigned)D3D12_FILTER_MIN_MAG_MIP_LINEAR) &&
-           s->AddressU >= D3D12_TEXTURE_ADDRESS_MODE_WRAP && s->AddressU <= D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
-           s->AddressV >= D3D12_TEXTURE_ADDRESS_MODE_WRAP && s->AddressV <= D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
-           s->AddressW >= D3D12_TEXTURE_ADDRESS_MODE_WRAP && s->AddressW <= D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
+           s->AddressU >= D3D12_TEXTURE_ADDRESS_MODE_WRAP &&
+           s->AddressU <= D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
+           s->AddressV >= D3D12_TEXTURE_ADDRESS_MODE_WRAP &&
+           s->AddressV <= D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
+           s->AddressW >= D3D12_TEXTURE_ADDRESS_MODE_WRAP &&
+           s->AddressW <= D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
            /* NONE (0) is valid for non-comparison filters. */
            (unsigned)s->ComparisonFunc <= D3D12_COMPARISON_FUNC_ALWAYS &&
            s->BorderColor >= D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK &&
            s->BorderColor <= D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE && isfinite(s->MinLOD) &&
            isfinite(s->MaxLOD) && s->MinLOD <= s->MaxLOD && isfinite(s->MipLODBias) &&
-           fabsf(s->MipLODBias) <= 15.99f && s->MaxAnisotropy <= 16 && s->ShaderRegister <= 15 &&
-           !s->RegisterSpace &&
+           fabsf(s->MipLODBias) <= 15.99f && s->MaxAnisotropy <= 16 &&
            (s->ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL ||
             s->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL);
 }
@@ -27,53 +29,47 @@ static int valid_flags(uint32_t flags, int table) {
            data == D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC ||
            data == D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
 }
-/* Disjoint stages may reuse one b register, including across table,
- * direct and inline bindings. The low half tracks VS, the high half PS. */
-static uint32_t cbv_register(unsigned index, D3D12_SHADER_VISIBILITY visibility) {
-    uint32_t mask = 1u << index;
-    if (visibility == D3D12_SHADER_VISIBILITY_VERTEX)
-        return mask;
-    if (visibility == D3D12_SHADER_VISIBILITY_PIXEL)
-        return mask << 16;
-    return mask | (mask << 16);
-}
+#include "root-bindings.h"
+
 static bool atlas_sampler(unsigned filter, unsigned u, unsigned v) {
-    return filter == D3D12_FILTER_MIN_MAG_MIP_POINT &&
-           u == D3D12_TEXTURE_ADDRESS_MODE_CLAMP && v == D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    return filter == D3D12_FILTER_MIN_MAG_MIP_POINT && u == D3D12_TEXTURE_ADDRESS_MODE_CLAMP &&
+           v == D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
 }
+
 static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DESC1 *d) {
     if (d->NumParameters > PW12_MAX_PARAMETERS || (d->NumParameters && !d->pParameters) ||
         d->NumStaticSamplers > PW12_MAX_SAMPLERS || (d->NumStaticSamplers && !d->pStaticSamplers) ||
         (d->Flags & ~PW12_ROOT_FLAGS))
         return OUT_OF_SCOPE;
-    uint32_t cbvs = 0, samplers = 0, uavs = 0;
-    uint8_t textures[PW12_MAX_TEXTURES] = {0};
-    unsigned srvs = 0, sampler_table = 0;
+    struct root_binding bindings[PW12_MAX_PARAMETERS * 2 + PW12_MAX_SAMPLERS];
+    unsigned used = 0, samplers = 0, srvs = 0, sampler_table = 0;
     unsigned binding_words = 0;
     for (unsigned i = 0; i < d->NumStaticSamplers; ++i) {
         const D3D12_STATIC_SAMPLER_DESC *sampler = d->pStaticSamplers + i;
         if (!valid_sampler(sampler))
             return OUT_OF_SCOPE;
-        if (samplers & (1u << sampler->ShaderRegister))
-            return E_INVALIDARG;
-        samplers |= 1u << sampler->ShaderRegister;
+        bindings[used++] = (struct root_binding){D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, sampler->RegisterSpace,
+                                                 sampler->ShaderVisibility, sampler->ShaderRegister, 1};
+        ++samplers;
         if (sampler->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
             s->graphics_only = 1;
     }
-    unsigned raw = 0;
+    bool sparse_constants = false, raw = false;
     s->param_count = d->NumParameters;
     for (unsigned i = 0; i < d->NumParameters; ++i) {
         const D3D12_ROOT_PARAMETER1 *p = d->pParameters + i;
         s->param_type[i] = p->ParameterType;
-        if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
+        if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL) {
+            if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX &&
+                p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL)
+                return OUT_OF_SCOPE;
             s->graphics_only = 1;
+        }
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
             const D3D12_DESCRIPTOR_RANGE1 *ranges = p->DescriptorTable.pDescriptorRanges;
             unsigned n = p->DescriptorTable.NumDescriptorRanges;
             if (!ranges || !n || n > 2)
                 return OUT_OF_SCOPE;
-            /* Keep the optional CBV in the first slot so upload tracking
-             * needs just the base descriptor of each table. */
             if (n == 2 && (ranges[0].RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
                            ranges[1].RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV))
                 return OUT_OF_SCOPE;
@@ -84,48 +80,35 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
                 int cbv = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
                 int uav = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 int unbounded = texture && range->NumDescriptors == UINT32_MAX;
-                unsigned limit = uav ? PW12_MAX_UAVS : texture && !unbounded ? PW12_MAX_TEXTURES : 16;
+                unsigned limit = uav       ? PW12_MAX_UAVS
+                                 : sampler ? PW12_MAX_SAMPLERS
+                                 : cbv     ? 1u
+                                           : PW12_MAX_TEXTURES;
                 if ((!sampler && !texture && !cbv && !uav) ||
-                    (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
-                     p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL &&
-                     (!cbv || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)) ||
-                    range->RegisterSpace || !range->NumDescriptors || range->BaseShaderRegister >= limit ||
-                    (!unbounded && (range->NumDescriptors > (sampler ? PW12_MAX_SAMPLERS
-                                                             : cbv   ? 1u
-                                                                     : PW12_MAX_TEXTURES) ||
-                                    range->NumDescriptors > limit - range->BaseShaderRegister)) ||
+                    (!cbv && p->ShaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX) ||
+                    !range->NumDescriptors || (!unbounded && range->NumDescriptors > limit) ||
                     !valid_flags(range->Flags, 1) ||
                     (range->OffsetInDescriptorsFromTableStart != j &&
                      range->OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND))
                     return OUT_OF_SCOPE;
+                bindings[used++] =
+                    (struct root_binding){range->RangeType, range->RegisterSpace, p->ShaderVisibility,
+                                          range->BaseShaderRegister, range->NumDescriptors};
                 if (texture) {
-                    /* A bounded array owns its whole register interval. The
-                     * sparse unbounded case still requires a single SRV range
-                     * and a proof of its actual indices at pipeline creation. */
-                    if (s->registers.table || (unbounded && srvs))
+                    /* The DXBC dynamic index proof is the only path that
+                     * needs register numbers in the original compact map. */
+                    if (s->registers.table ||
+                        (unbounded && (srvs || range->RegisterSpace || range->BaseShaderRegister > 15)))
                         return OUT_OF_SCOPE;
                     if (unbounded) {
                         s->registers.table = 1u << i;
                         s->registers.first = range->BaseShaderRegister;
-                    } else {
-                        for (unsigned k = 0; k < range->NumDescriptors; ++k) {
-                            unsigned reg = range->BaseShaderRegister + k;
-                            if (textures[reg])
-                                return E_INVALIDARG;
-                            textures[reg] = 1;
-                        }
                     }
                     srvs += range->NumDescriptors;
-                    continue;
-                }
-                if (sampler)
+                } else if (sampler) {
                     sampler_table = i + 1;
-                uint32_t mask = cbv ? cbv_register(range->BaseShaderRegister, p->ShaderVisibility)
-                                    : ((1u << range->NumDescriptors) - 1u) << range->BaseShaderRegister;
-                uint32_t *used = sampler ? &samplers : uav ? &uavs : &cbvs;
-                if (*used & mask)
-                    return E_INVALIDARG;
-                *used |= mask;
+                    samplers += range->NumDescriptors;
+                }
             }
             s->table_mask |= 1u << i;
             if (p->ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL)
@@ -136,36 +119,17 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
             s->table_count[i] =
                 (n - 1) + (ranges[n - 1].NumDescriptors == UINT32_MAX ? 0 : ranges[n - 1].NumDescriptors);
             ++binding_words;
-        } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
-            if (p->Descriptor.RegisterSpace || p->Descriptor.ShaderRegister > 15 ||
-                !valid_flags(p->Descriptor.Flags, 0) ||
-                (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
-                 p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX &&
-                 p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL))
-                return OUT_OF_SCOPE;
-            unsigned mask = cbv_register(p->Descriptor.ShaderRegister, p->ShaderVisibility);
-            if (cbvs & mask)
-                return E_INVALIDARG;
-            cbvs |= mask;
-            s->cbv_mask |= 1u << i;
-            if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL)
-                s->cbv_stages[i] |= VK_SHADER_STAGE_VERTEX_BIT;
-            if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)
-                s->cbv_stages[i] |= VK_SHADER_STAGE_FRAGMENT_BIT;
-            binding_words += 2;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
-            if ((p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX &&
-                 p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL &&
-                 p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL) ||
-                p->Constants.RegisterSpace || p->Constants.ShaderRegister > 15 ||
-                !p->Constants.Num32BitValues ||
+            if (!p->Constants.Num32BitValues ||
                 p->Constants.Num32BitValues > PW12_MAX_ROOT_WORDS - s->constant_words)
                 return OUT_OF_SCOPE;
-            unsigned mask = cbv_register(p->Constants.ShaderRegister, p->ShaderVisibility);
-            if (cbvs & mask)
-                return E_INVALIDARG;
-            cbvs |= mask;
-            if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX) {
+            bindings[used++] =
+                (struct root_binding){D3D12_DESCRIPTOR_RANGE_TYPE_CBV, p->Constants.RegisterSpace,
+                                      p->ShaderVisibility, p->Constants.ShaderRegister, 1};
+            s->constant_params |= 1u << i;
+            if (p->Constants.RegisterSpace || p->Constants.ShaderRegister > 15)
+                sparse_constants = true;
+            else if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX) {
                 unsigned reg = p->Constants.ShaderRegister;
                 s->registers.constants[reg].start = s->constant_words;
                 s->registers.constants[reg].count = p->Constants.Num32BitValues;
@@ -174,37 +138,41 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
             s->constant_size[i] = p->Constants.Num32BitValues;
             s->constant_words += p->Constants.Num32BitValues;
         } else {
-            if (!root_param(p->ParameterType) || p->Descriptor.RegisterSpace ||
-                p->Descriptor.ShaderRegister > 15 || !valid_flags(p->Descriptor.Flags, 0) ||
-                p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
+            if (!valid_flags(p->Descriptor.Flags, 0))
                 return OUT_OF_SCOPE;
-            unsigned reg = p->Descriptor.ShaderRegister;
-            if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-                if (uavs & (1u << reg))
-                    return E_INVALIDARG;
-                uavs |= 1u << reg;
+            unsigned type = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+            if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+                s->cbv_mask |= 1u << i;
+                if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL)
+                    s->cbv_stages[i] |= VK_SHADER_STAGE_VERTEX_BIT;
+                if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)
+                    s->cbv_stages[i] |= VK_SHADER_STAGE_FRAGMENT_BIT;
             } else {
-                if (textures[reg])
-                    return E_INVALIDARG;
-                textures[reg] = 1;
+                if (!root_param(p->ParameterType) || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
+                    return OUT_OF_SCOPE;
+                type = p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                                                                         : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                raw = true;
             }
-            ++raw;
+            bindings[used++] = (struct root_binding){type, p->Descriptor.RegisterSpace, p->ShaderVisibility,
+                                                     p->Descriptor.ShaderRegister, 1};
             binding_words += 2;
         }
     }
-    if ((samplers && !srvs) || (raw && (s->registers.table || s->constant_words || s->graphics_only)) ||
+    if (!distinct_bindings(bindings, used))
+        return E_INVALIDARG;
+    if ((s->registers.table && (sparse_constants || raw)) || (raw && s->graphics_only) ||
         s->constant_words + binding_words > (s->kind == PW12_ROOT ? root_word_limit : PW12_MAX_ROOT_WORDS))
         return OUT_OF_SCOPE;
     /* Only a single texture/sampler pair is unambiguous without
      * recovering descriptor indexing from the shader. */
-    if (srvs == 1 && __builtin_popcount(samplers) == 1) {
+    if (srvs == 1 && samplers == 1) {
         if (d->NumStaticSamplers) {
             const D3D12_STATIC_SAMPLER_DESC *a = d->pStaticSamplers;
             if (atlas_sampler(a->Filter, a->AddressU, a->AddressV))
                 s->atlas_sampler = UINT32_MAX;
-        } else {
+        } else
             s->atlas_sampler = sampler_table;
-        }
     }
     return S_OK;
 }

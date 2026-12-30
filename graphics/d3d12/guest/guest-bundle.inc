@@ -77,7 +77,8 @@ static HRESULT validate_bundle(const obj *bundle) {
                 return E_INVALIDARG;
             break;
         case PW12_ROOT_CONSTANTS:
-            if (!graphics)
+        case PW12_COMPUTE_CONSTANTS:
+            if (!(c->op == PW12_ROOT_CONSTANTS ? graphics : compute))
                 return E_INVALIDARG;
             break;
         case PW12_ADDRESS:

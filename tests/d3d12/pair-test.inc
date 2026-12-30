@@ -74,13 +74,13 @@ static int pair_pipeline(ID3D12Device *dev, struct pair_pipeline *out, enum pair
         }
         D3D12_ROOT_SIGNATURE_DESC desc = {dynamic ? 4u : 3u, p, dynamic ? 0u : 2u, dynamic ? NULL : samplers};
         if (!dynamic) {
-            /* Overlapping b0 is invalid. A t1..128 interval can be
+            /* Overlapping b0 is invalid. A 129-entry interval can be
              * serialized, but exceeds the renderer's current range. */
             p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, NULL)) || blob)
                 return 2;
             p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-            ranges[0].BaseShaderRegister = 1;
+            ranges[0].NumDescriptors = 129;
             OK(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, NULL));
             ID3D12RootSignature *too_large = NULL;
             if (SUCCEEDED(ID3D12Device_CreateRootSignature(dev, 0, ID3D10Blob_GetBufferPointer(blob),
@@ -90,7 +90,7 @@ static int pair_pipeline(ID3D12Device *dev, struct pair_pipeline *out, enum pair
                 return 2;
             ID3D10Blob_Release(blob);
             blob = NULL;
-            ranges[0].BaseShaderRegister = 0;
+            ranges[0].NumDescriptors = 128;
         }
         OK(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, NULL));
     } else if (layout == SEPARATE_VIEWS) {

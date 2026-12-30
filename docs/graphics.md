@@ -147,6 +147,7 @@ python3 tests/wine-d3d11.py build
 
 - `pw12.exe` 验证设备、队列、资源和同步。`pw12-draw.exe` 进一步验证绘制、多个渲染目标、描述符复制、资源复制和命令包复用。每次运行后查看同目录的 `pw12.log`。
 - `pw12-draw.exe` 在创建设备前验证根签名的序列化、反序列化和 1.0、1.1 两种版本间的转换，成功标记为 `D3D12_ROOT_CODEC_OK`。Windows DLL 在进程内完成这些操作。宿主在 `CreateRootSignature` 时另行检查布局能否执行。
+- `pw12-draw.exe --sparse` 验证稀疏寄存器、三个寄存器空间和分段写入的计算根常量。64 个线程的结果全部匹配时输出 `D3D12_SPARSE_OK`。
 - `pw12-draw.exe --storage` 在计算队列上对 18 种标准格式逐一上传、读写两次并逐像素校验，成功标记为 `D3D12_TYPED_UAV_OK`。Typed UAV 支持单层、单级、单采样的二维纹理，每张描述符表最多绑定 8 个连续 UAV。缓冲区的根描述符仍走独立路径。只有设备和驱动都支持完整格式组时才报告 `TypedUAVLoadAdditionalFormats`。
 - `pw12-draw.exe --large-heap` 在 65,536 项资源堆的最后一个槽位运行同一组测试。驱动依据 Vulkan 的每阶段限制、各类描述符限制和总量限制选择 65,536、16,384 或 1,024 项容量。创建小堆只按申请数量分配。此测试要求设备支持最大容量。
 - `pw12-draw.exe --buffers` 对比普通缓冲区和设置了 `DENY_SHADER_RESOURCE` 的缓冲区。测试会检查上传、显存内复制、分段读回和资源描述，输出两条 `resource copies PASS`。
