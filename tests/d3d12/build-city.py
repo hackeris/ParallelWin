@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Build Microsoft's D3D12Bundles city scene and check-city.exe.
+"""Build the D3D12Bundles city scene or the D3D12DynamicIndexing variant.
+
+Use --dynamic-indexing to build the 120-material city and its matching
+window checker in out/d3d12-dynamic. The two scenes have separate assets.
 
 Offline inputs use DIRECTX_SAMPLES_SRC, DIRECTX_HEADERS_SRC,
 DIRECTXMATH_SRC and PIXEVENTS_SRC. Each points to a repository root.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -16,8 +20,13 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "graphics/d3d12/tools"))
 from fetch_source import verified_file
 
-WORK = ROOT / "out/d3d12-build/city"
-DEST = ROOT / "out/d3d12-city"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--dynamic-indexing", action="store_true")
+DYNAMIC = parser.parse_args().dynamic_indexing
+SAMPLE = "D3D12DynamicIndexing" if DYNAMIC else "D3D12Bundles"
+SCENE = "dynamic" if DYNAMIC else "city"
+WORK = ROOT / "out/d3d12-build" / SCENE
+DEST = ROOT / f"out/d3d12-{SCENE}"
 
 
 def prepare():
@@ -26,7 +35,8 @@ def prepare():
         repo = module["repo"]
         local = os.environ.get(module["variable"])
         directory = WORK / repo.split("/")[1]
-        for name, expected in module["files"].items():
+        files = module.get("dynamic_files", module["files"]) if DYNAMIC else module["files"]
+        for name, expected in files.items():
             url = f"https://raw.githubusercontent.com/{repo}/{module['ref']}/{name}"
             source = Path(local) / name if local else None
             target = verified_file(directory / name, url, expected, local=source, source=not name.endswith(".bin"))
@@ -64,9 +74,11 @@ def build():
     zig = os.environ.get("ZIG") or shutil.which("zig")
     compiler = [zig] if zig else [sys.executable, "-m", "ziglang"]
     licenses = prepare()
-    src = WORK / "DirectX-Graphics-Samples/Samples/Desktop/D3D12Bundles/src"
-    sources = ("D3D12Bundles", "DXSample", "FrameResource", "Main", "SimpleCamera", "Win32Application")
-    shaders = ("shader_mesh_simple_vert", "shader_mesh_simple_pixel", "shader_mesh_alt_pixel")
+    src = WORK / "DirectX-Graphics-Samples/Samples/Desktop" / SAMPLE / "src"
+    sources = (SAMPLE, "DXSample", "FrameResource", "Main", "SimpleCamera", "Win32Application")
+    shaders = (("shader_mesh_simple_vert", "shader_mesh_dynamic_indexing_pixel") if DYNAMIC else
+               ("shader_mesh_simple_vert", "shader_mesh_simple_pixel", "shader_mesh_alt_pixel"))
+    checker_flags = ["-DDYNAMIC_MATERIALS"] if DYNAMIC else []
     for name in shaders:
         stage = "vs" if name.endswith("vert") else "ps"
         subprocess.run([dxc, "-T", stage + "_6_0", "-E", stage.upper() + "Main",
@@ -89,9 +101,9 @@ def build():
                         "-I", src, "-I", HERE, "-include", WORK / "build.h",
                         *(src / (name + ".cpp") for name in sources), "-Wl,--subsystem,windows",
                         "-ld3d12", "-ldxgi", "-luuid", "-ldxguid", "-lgdi32", "-luser32",
-                        "-lshell32", "-ld3dcompiler_47", "-lole32", "-o", out / "D3D12Bundles.exe"],
+                        "-lshell32", "-ld3dcompiler_47", "-lole32", "-o", out / f"{SAMPLE}.exe"],
                        check=True)
-        subprocess.run([*common, "-fno-exceptions", "-fno-rtti", HERE / "check-city.cpp",
+        subprocess.run([*common, *checker_flags, "-fno-exceptions", "-fno-rtti", HERE / "check-city.cpp",
                         "-lgdi32", "-luser32", "-o", out / "check-city.exe"], check=True)
         print(out)
 

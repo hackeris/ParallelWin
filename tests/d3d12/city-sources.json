@@ -24,6 +24,27 @@
       "Samples/Desktop/D3D12Bundles/src/shader_mesh_simple_pixel.hlsl": "3064ae00c3da830edd52f2c32f82f7e2c19cfbb7a588e1fb119ad4f537d6c63f",
       "Samples/Desktop/D3D12Bundles/src/shader_mesh_simple_vert.hlsl": "5fbe77e021351d4a3ffa1d84b0f7948eb0f9ed0a715d75e57c29ae4d43fa1979",
       "Samples/Desktop/D3D12Bundles/src/stdafx.h": "1652d469640c7bb1996ceb8c7c974c6c3106dad22ea88141de55eae7c6f8b8c6"
+    },
+    "dynamic_files": {
+      "Samples/Desktop/D3D12DynamicIndexing/src/D3D12DynamicIndexing.cpp": "2488f07548e23afb12d6229a58571078b2c74f16bcb8e5401ae1921a72795788",
+      "Samples/Desktop/D3D12DynamicIndexing/src/D3D12DynamicIndexing.h": "1f969ef4137cdffb8c34aee34e46619d9df420b215fdc680cf3c1bbc02ca9c3b",
+      "Samples/Desktop/D3D12DynamicIndexing/src/DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "Samples/Desktop/D3D12DynamicIndexing/src/DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "Samples/Desktop/D3D12DynamicIndexing/src/DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Samples/Desktop/D3D12DynamicIndexing/src/FrameResource.cpp": "03445ab0e5cd86fd39acd9a35fbacb4e60f0bd524384cbefac73c019f122954d",
+      "Samples/Desktop/D3D12DynamicIndexing/src/FrameResource.h": "bb91ecbc68594f1eb3ee9615b34b2b20477a7a9d6269469046118623c74d99ee",
+      "LICENSE": "cf248820bf1178370bb4f1670a59f8748d46bc96d0f64080cd631511c6046409",
+      "Samples/Desktop/D3D12DynamicIndexing/src/Main.cpp": "0965f10f69833fe13589c48a578c1c91f575d86c19db53eb9ec8ef5ef10dbb10",
+      "Samples/Desktop/D3D12DynamicIndexing/src/SimpleCamera.cpp": "a45cd59bc12dd47791271337641f7c7ba0662c8a0da4c9af81c4d837fa33d5a1",
+      "Samples/Desktop/D3D12DynamicIndexing/src/SimpleCamera.h": "194a553b7c1274b094e2a7f9606bb170777886783a15d6999f7b5ab126ceb11a",
+      "Samples/Desktop/D3D12DynamicIndexing/src/StepTimer.h": "e87996ea1321fb3fbcfb6499b99f822e7053a03ed5d5267ffd3eab1e1ca3fc9b",
+      "Samples/Desktop/D3D12DynamicIndexing/src/Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Samples/Desktop/D3D12DynamicIndexing/src/Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "Samples/Desktop/D3D12DynamicIndexing/src/occcity.bin": "7e2ef2e708a636b4d46d3bfc8103431a0ee9d3916234a19072af8aaf09a832f2",
+      "Samples/Desktop/D3D12DynamicIndexing/src/occcity.h": "3359fa299bfc2364e690933a297ab1f89499c329e7c10bbb72bda01d527bcecc",
+      "Samples/Desktop/D3D12DynamicIndexing/src/shader_mesh_dynamic_indexing_pixel.hlsl": "d72fc9e4e5782a0c9ee2674bd31e12cefb802536f8cbba2fa792f3c0b777952a",
+      "Samples/Desktop/D3D12DynamicIndexing/src/shader_mesh_simple_vert.hlsl": "5fbe77e021351d4a3ffa1d84b0f7948eb0f9ed0a715d75e57c29ae4d43fa1979",
+      "Samples/Desktop/D3D12DynamicIndexing/src/stdafx.h": "f308d88bfffeb9bcf35a7bc9329cab1add6ba4a12f3bb89b1072f21e43e58a24"
     }
   },
   {
