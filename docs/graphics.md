@@ -1,10 +1,16 @@
 # 图形验证
 
-Direct3D 11 通过 PocketNT 的 `pntd3d.dll` 将图形命令送往鸿蒙 Vulkan 渲染进程。OpenGL 加速使用 Windows 侧 WGL 桥接 DLL 和宿主 Mesa Zink，Zink 将 OpenGL 调用转换为 Vulkan。桌面合成与图形 API 的兼容性分别验证。 [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html)
+默认模式在应用首次打开 Windows 前启动独立子进程，验证 Vulkan 绘制、缓冲区共享和像素读回。通过后启用硬件加速。探测失败或超时后使用兼容渲染，用户在设置中手动选择的模式优先。
 
-使用[包含 Zink 的签名 Release HAP](build.md#构建-zink)。没有手动设置时，平行窗在本次应用进程首次打开 Windows 前，通过独立子进程验证 Vulkan 绘制、缓冲区共享和像素读回。验证通过后开启 Direct3D 加速。随包的 Zink 还需要通过 OpenGL 绘制和读回测试。检测失败或超时后使用兼容渲染，手动设置优先。
+| Windows 接口 | 渲染路径与验证范围 |
+| --- | --- |
+| Direct3D 8、9 | 使用 Windows 自带运行库，单独核对设备创建、绘制和读回。Direct3D 8 只在提供 `SysWOW64/d3d8.dll` 的镜像上测 x86。 |
+| Direct3D 10、10.1、11 | 由 `pntd3d.dll` 向鸿蒙端 Vulkan 渲染进程提交命令。用 WARP 对照像素、查询结果和交换链行为。 |
+| Direct3D 12 | 默认使用系统运行库。应用目录内的[实验组件](#direct3d-12-实验路径)面向指定的 ARM64 和 x64 测试程序。 |
+| OpenGL | 系统 ICD `pntgl.dll` 使用 Direct3D 11。包含 [Zink](build.md#构建-zink) 的包可使用单独的 WGL 桥接，自动模式还会测试 Zink 绘制和读回。 |
+| Vulkan | Windows Vulkan 加载器通过 `pntvk.dll` 访问宿主 GPU。以设备实际报告的扩展、队列和格式能力为准。 |
 
-测试程序同目录有自带的 `opengl32.dll` 时会优先加载它。复测随包驱动应使用未放置第三方 DLL 的测试目录，并从会话日志确认实际渲染器。
+这些路径共享桌面上屏环节。测试时分别核对设备名称、离屏像素和窗口内容。应用自带的 DLL 可能改变渲染路径，验证系统驱动时请用干净的测试目录。
 
 ## 基础绘制和上屏
 
@@ -22,7 +28,7 @@ done
 | --- | --- |
 | `hardware`、`hardware-window`、`hardware-msaa` | Direct3D 11 硬件绘制、交换链、多重采样和有符号颜色解析 |
 | `warp`、`warp-window`、`warp-msaa` | Direct3D 11 软件对照 |
-| `opengl-hardware`、`opengl-textured` | Zink 上的着色器、纹理上传、索引绘制和窗口像素 |
+| `opengl-hardware`、`opengl-textured` | 着色器、纹理上传、索引绘制和窗口像素 |
 | `opengl-present`、`opengl-framebuffer` | 交换缓冲、窗口缩放、离屏绘制、多重采样及读回 |
 | `opengl-fixed-function`、`opengl-context-flags` | 兼容上下文固定管线、客户端数组，以及 Core 上下文标志 |
 
@@ -31,6 +37,31 @@ done
 ```cmd
 for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe hardware || echo FAILED %a %i)
 ```
+
+## 驱动回归
+
+在[构建环境](build.md#构建环境)中运行 `python3 tests/drivers.py build`，把 `out/driver-tests` 整个目录复制到测试 Windows，执行 `run.cmd`。将生成的 `report.txt` 复制回构建机，运行 `python3 tests/drivers.py check report.txt`。检查器核对每组程序、运行模式、退出码和预期结果，也会拒绝中断或拼接的报告。
+
+### Wine Direct3D 11 测试
+
+[测试脚本](../tests/wine-d3d11.py)从固定的 Wine 源码构建 ARM64、x64、x86 测试程序。它为原测试增加分组入口，保留测试代码和设备选择逻辑。构建机需要 Autoconf、GNU Make、Bison、Flex、Clang、LLD、LLVM 工具和 curl。让同一版本的 LLVM 工具优先出现在 `PATH` 中。
+
+```bash
+python3 tests/wine-d3d11.py build
+```
+
+可用 `--archive` 指定同一份源码包，脚本会核对 SHA-256。将 `out/wine-d3d11` 复制到测试 Windows。运行 `run.cmd` 测硬件路径，另存 `report.txt` 后运行 `warp.cmd` 测软件对照。硬件报告用 `python3 tests/wine-d3d11.py check report.txt` 检查，软件报告用 `python3 tests/wine-d3d11.py check --warp report.txt` 检查。脚本会核对加载的适配器并分架构汇总断言、失败和跳过数量。跳过项单独列出，常见原因有设备不支持某种多重采样倍数，或指定的特性级别不支持该操作。
+
+## Direct3D 12 实验路径
+
+先按[构建说明](build.md#构建-direct3d-12-实验组件)打包并安装实验 HAP，在 Windows 中启用图形加速。将 `out/d3d12/aarch64` 或 `out/d3d12/x86_64` 复制到测试目录，两种架构分开放置。保持两个 DLL、测试程序及着色器同目录，避免覆盖系统 DLL。
+
+- `pw12.exe` 验证设备、队列、资源和同步。`pw12-draw.exe` 进一步验证顶点、索引、深度、混合、纹理和常量缓冲。每次运行后查看同目录的 `pw12.log`。
+- `flip.exe` 检查窗口呈现、缓冲轮转、格式切换和尺寸改变，成功时输出 `D3D12_DXGI_OK`。
+- `python3 tests/d3d12/build-hello.py` 构建微软的 HelloTriangle、HelloTexture、HelloFrameBuffering 和 HelloConstBuffers。在 `out/d3d12-hello` 各示例的架构目录中运行 `check-hello.exe`，它会启动示例并独立检查窗口像素。离线构建可指定 `DIRECTX_SAMPLES_SRC` 和 `DIRECTX_HEADERS_SRC`。
+- `python3 tests/d3d12/build-imgui.py` 构建 Dear ImGui 的 Win32 示例和离屏测试，也可用 `IMGUI_SRC` 指定源码目录。在 `out/d3d12-imgui` 的对应架构目录中运行 `gui.exe`，检查 `gui.log`，再运行 `imgui.exe` 验证输入、拖动和颜色变化。
+
+硬件路径目前只覆盖部分命令和资源组合。样例通过不能推断完整特性级别或游戏兼容性。普通应用无需安装这些 DLL。
 
 ## 窗口合成
 

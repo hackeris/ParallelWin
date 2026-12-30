@@ -30,7 +30,7 @@ scripts/build.sh release
 | --- | --- |
 | 未签名 HAP | `out/hap/ParallelWin-release-unsigned.hap` 或 `out/hap/ParallelWin-debug-unsigned.hap` |
 | PocketNT 和镜像提取命令行工具 | `out/native/pocketnt`、`out/native/pntsetup` |
-| Windows 桌面程序及客体 DLL | `out/guest/pntshell.exe`、`out/guest/pntd3d*.dll`、`out/guest/pntsxs*.dll` 和 `out/guest/wgl*/opengl32.dll` |
+| Windows 桌面程序及客体 DLL | `out/guest/pntshell.exe`、`out/guest/pntd3d*.dll`、`out/guest/pntgl*.dll`、`out/guest/pntvk*.dll` 等 |
 
 PocketNT 原生组件始终使用 CMake Release（`-O2 -DNDEBUG`），Windows 组件使用 Zig 的 `-O2 -s`。两组优化设置独立于 HAP 模式和签名。依赖和补丁固定到仓库里的输入，Hvigor 的打包时间可能改变包文件的字节内容。
 
@@ -56,7 +56,7 @@ hdc -t "${DEVICE:?}" install -r out/hap/ParallelWin-release-signed.hap
 
 ### AppGallery 发布 APP
 
-使用发布证书及发布 Profile。`VERSION_CODE` 需大于已发布版本号，版本名称取自 [AppScope/app.json5](../AppScope/app.json5)。要随包提供 OpenGL 硬件加速，将 `ZINK_LIBS` 指向[构建后的 Zink 目录](#构建-zink)。
+使用发布证书及发布 Profile。`VERSION_CODE` 需大于已发布版本号，版本名称取自 [AppScope/app.json5](../AppScope/app.json5)。需要额外提供 Mesa Zink 时，将 `ZINK_LIBS` 指向[构建后的 Zink 目录](#构建-zink)。
 
 ```bash
 SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSION_CODE:?}" app
@@ -75,13 +75,27 @@ export ZINK_LIBS="$PWD/out/zink"
 
 [构建脚本](../scripts/build-zink.sh)固定 Mesa、libdrm 的提交并应用 [鸿蒙移植补丁](../graphics/mesa-ohos.patch)。签名脚本从 `ZINK_LIBS` 将库和许可证一并加入 HAP 或 APP。
 
+### 构建 Direct3D 12 实验组件
+
+默认构建保留 Windows 自带的 Direct3D 12。需要单独验证硬件路径时，安装 Meson、Ninja、Wine 的 `widl` 或 MinGW 的 `x86_64-w64-mingw32-widl`，准备支持 `tarfile` 安全解包的 Python。运行以下命令。
+
+```bash
+scripts/build-d3d12.sh
+export D3D12_LIBS="$PWD/out/d3d12"
+scripts/build.sh release
+```
+
+真机安装需在同一环境中[签名打包](#签名真机包和发布包)。`D3D12_LIBS` 只将鸿蒙端渲染库和许可证加入包内。Windows 端的 `d3d12.dll`、`dxgi.dll` 按架构放在测试程序旁，见[图形验证](graphics.md#direct3d-12-实验路径)。普通打包前执行 `unset D3D12_LIBS`。
+
+[依赖清单](../graphics/d3d12/vkd3d/sources.json)固定 vkd3d-proton 和子模块的 Git 提交。首次构建自动获取源码，也可用 `VKD3D_SRC` 指向包含对应提交和子模块的本地仓库。Linux x86_64 可自动下载并校验 DXC，或用 `DXC_ARCHIVE` 指定清单中的压缩包。已安装编译器时用 `DXC` 指向可执行文件，其他主机架构也使用这个选项。
+
 ## 代码结构
 
 | 路径 | 职责 |
 | --- | --- |
 | [AppScope/](../AppScope)、[entry/](../entry) | 应用配置、资源和 ArkTS 入口。`pages` 负责界面，`desktop` 负责触控、剪贴板和输入法，`windows` 负责安装介质、共享目录和客体组件 |
 | [native/](../native) | `host` 负责应用原生接口和上屏，`session` 负责 Windows 会话和系统目录，`graphics` 负责宿主渲染，`cli` 提供独立命令行入口 |
-| [graphics/](../graphics) | Windows OpenGL 桥接 DLL 和 Mesa 补丁 |
+| [graphics/](../graphics) | OpenGL 桥接 DLL、Mesa 补丁及 Direct3D 12 实验组件 |
 | [pocketnt.lock](../pocketnt.lock)、[patches/](../patches) | PocketNT 基线提交及按文件名顺序应用的鸿蒙补丁 |
 | [scripts/](../scripts)、[tests/](../tests) | 构建、打包、验证脚本及宿主和 Windows 客体探针 |
 
@@ -97,4 +111,4 @@ scripts/prepare-pocketnt.sh
 
 脚本将固定提交导出到 `out/pocketnt-source` 并逐个应用补丁，要求补丁精确匹配上下文。原生库、命令行入口和客体组件共用这份源码。[验收指南](validation.md)列出了变更后的复测范围。
 
-维护应用内下载时，在 [WindowsDownload.ets](../entry/src/main/ets/windows/WindowsDownload.ets) 同步更新镜像名称、微软下载地址、文件大小和 SHA-256，并验证下载、校验、版本选择和安装。 [PocketNT 镜像来源说明](https://github.com/everettjf/PocketNT/blob/v0.2.10/docs/windows-image.md)
+维护应用内下载时，在 [WindowsDownload.ets](../entry/src/main/ets/windows/WindowsDownload.ets) 同步更新镜像名称、微软下载地址、文件大小和 SHA-256，并验证下载、校验、版本选择和安装。 [PocketNT 镜像来源说明](https://github.com/everettjf/PocketNT/blob/v0.3.1/docs/windows-image.md)

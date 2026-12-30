@@ -21,7 +21,7 @@
 - [使用指南](docs/usage.md)涵盖镜像、中文输入、共享文件和重装。
 - [构建与发布](docs/build.md)涵盖构建工具、签名、代码目录和 PocketNT 补丁维护。
 - [验收指南](docs/validation.md)涵盖构建机冒烟测试和真机回归。
-- [图形验证](docs/graphics.md)涵盖 Direct3D 11、OpenGL 和 GPU 兼容性。
+- [图形验证](docs/graphics.md)涵盖 Direct3D、OpenGL、Vulkan 和 GPU 兼容性。
 - [Explorer 性能诊断](docs/explorer-performance.md)涵盖首窗、盘符加载和系统调用采样。
 
 ## 许可证
