@@ -157,6 +157,15 @@
  #include "compiler/nir/nir_serialize.h"
  #include "compiler/nir/nir_builtin_builder.h"
  
+@@ -92,7 +93,7 @@
+ {
+ #define PUSHCONST_MEMBER(member_idx, field)                                                                     \
+ fields[member_idx].type =                                                                                       \
+-   glsl_array_type(glsl_uint_type(), SIZEOF_FIELD(struct zink_gfx_push_constant, field) / sizeof(uint32_t), 0); \
++   glsl_array_type(glsl_uint_type(), SIZEOF_FIELD(struct zink_gfx_push_constant, field) / sizeof(uint32_t), sizeof(uint32_t)); \
+ fields[member_idx].name = ralloc_asprintf(nir, #field);                                                         \
+ fields[member_idx].offset = offsetof(struct zink_gfx_push_constant, field);
+ 
 @@ -107,6 +108,8 @@
     PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN, line_stipple_pattern);
     PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_VIEWPORT_SCALE, viewport_scale);
@@ -197,7 +206,41 @@
  
  static bool
  lower_drawid_instr(nir_builder *b, nir_intrinsic_instr *instr, void *data)
-@@ -1603,10 +1630,16 @@
+@@ -952,17 +979,11 @@
+    if (!state.pos_out)
+       return false;
+ 
+-   unsigned location = 0;
+-   nir_foreach_shader_in_variable(var, shader) {
+-     if (var->data.driver_location >= location)
+-         location = var->data.driver_location + 1;
+-   }
+-
+    state.line_coord_out =
+       nir_variable_create(shader, nir_var_shader_out, glsl_vec4_type(),
+                           "__line_coord");
+    state.line_coord_out->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+-   state.line_coord_out->data.driver_location = location;
++   state.line_coord_out->data.driver_location = shader->num_outputs;
+    state.line_coord_out->data.location = MAX2(util_last_bit64(shader->info.outputs_written), VARYING_SLOT_VAR0);
+    shader->info.outputs_written |= BITFIELD64_BIT(state.line_coord_out->data.location);
+    shader->num_outputs++;
+@@ -1016,7 +1037,14 @@
+       nir_store_var(&b, stipple_pattern, pattern, 1);
+    }
+ 
++   unsigned location = shader->num_inputs;
+    nir_lower_aaline_fs(shader, &dummy, stipple_counter, stipple_pattern);
++   nir_variable *coord = NULL;
++   nir_foreach_shader_in_variable(input, shader)
++      coord = input;
++   assert(coord);
++   coord->data.driver_location = location;
++   coord->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+    return true;
+ }
+ 
+@@ -1603,10 +1631,16 @@
   * - load it as an image
   * - overwrite the previous load
   */
@@ -215,7 +258,7 @@
     if (instr->type != nir_instr_type_intrinsic)
        return false;
     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-@@ -1616,20 +1649,19 @@
+@@ -1616,20 +1650,19 @@
     if (!var->data.fb_fetch_output)
        return false;
     b->cursor = nir_after_instr(instr);
@@ -249,7 +292,7 @@
     nir_def *sample = ms ? nir_load_sample_id(b) : nir_undef(b, 1, 32);
     nir_def *load = nir_image_deref_load(b, 4, 32, deref, nir_imm_vec4(b, 0, 0, 0, 1), sample, nir_imm_int(b, 0));
     nir_def_rewrite_uses(&intr->def, load);
-@@ -1648,7 +1680,8 @@
+@@ -1648,7 +1681,8 @@
     assert(*fbfetch);
     if (!*fbfetch)
        return false;
@@ -259,7 +302,19 @@
  }
  
  /*
-@@ -3619,6 +3652,123 @@
+@@ -2935,6 +2969,11 @@
+       }
+       if (consumer->info.stage == MESA_SHADER_FRAGMENT && screen->driver_compiler_workarounds.needs_sanitised_layer)
+          do_fixup |= clamp_layer_output(producer, consumer, &io.reserved);
++      /* Line emulation adds varyings after linking. Count only assigned
++       * locations, excluding builtins, and start both stages at the same
++       * free slot even when the fragment shader ignores some GS outputs. */
++      if (producer->info.stage == MESA_SHADER_GEOMETRY && consumer->info.stage == MESA_SHADER_FRAGMENT)
++         producer->num_outputs = consumer->num_inputs = io.reserved;
+    }
+    nir_shader_gather_info(producer, nir_shader_get_entrypoint(producer));
+    if (producer->info.io_lowered && consumer->info.io_lowered) {
+@@ -3619,6 +3658,123 @@
                                         (void*)&state);
  }
  
@@ -383,7 +438,7 @@
  static bool
  invert_point_coord_instr(nir_builder *b, nir_intrinsic_instr *intr,
                           void *data)
-@@ -3882,6 +4032,19 @@
+@@ -3882,6 +4038,19 @@
  compile_module(struct zink_screen *screen, struct zink_shader *zs, nir_shader *nir, bool can_shobj, struct zink_program *pg)
  {
     struct zink_shader_info *sinfo = &zs->sinfo;
@@ -403,7 +458,7 @@
     prune_io(nir);
  
     NIR_PASS_V(nir, nir_convert_from_ssa, true, false);
-@@ -3928,6 +4091,95 @@
+@@ -3928,6 +4097,95 @@
     return true;
  }
  
@@ -499,7 +554,7 @@
  struct zink_shader_object
  zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shader *zs,
                      nir_shader *nir, const struct zink_shader_key *key, const void *extra_data, struct zink_program *pg)
-@@ -3937,6 +4189,10 @@
+@@ -3937,6 +4195,10 @@
  
     NIR_PASS_V(nir, add_derefs);
     NIR_PASS_V(nir, nir_lower_fragcolor, nir->info.fs.color_is_dual_source ? 1 : 8);
@@ -510,7 +565,7 @@
     if (key) {
        if (key->inline_uniforms) {
           NIR_PASS_V(nir, nir_inline_uniforms,
-@@ -4097,10 +4353,18 @@
+@@ -4097,10 +4359,18 @@
           assert(extra_data);
           NIR_PASS(need_optimize, nir, lower_zs_swizzle_tex, extra_data, false);
        }
@@ -529,7 +584,7 @@
     }
     if (screen->driconf.inline_uniforms) {
        NIR_PASS_V(nir, nir_lower_io_to_scalar, nir_var_mem_global | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_shared, NULL, NULL);
-@@ -5461,7 +5725,8 @@
+@@ -5461,7 +5731,8 @@
  
  /* for a given mode, generate variables */
  static void
@@ -539,7 +594,7 @@
  {
     assert(mode == nir_var_shader_out || mode == nir_var_shader_in);
     assert(util_bitcount(mode) == 1);
-@@ -5529,6 +5794,21 @@
+@@ -5529,6 +5800,21 @@
           };
           create_io_var(nir, &ris);
           inputs_read &= ~BITFIELD64_BIT(slot);
@@ -561,7 +616,7 @@
        }
        /* the rest of the inputs can be generated normally */
        loop_io_var_mask(nir, mode, false, false, inputs_read);
-@@ -5596,6 +5876,12 @@
+@@ -5596,6 +5882,12 @@
           ris.type = nir_type_float32;
           break;
        default:
@@ -574,7 +629,7 @@
           break;
        }
        if (!max_components)
-@@ -6215,8 +6501,9 @@
+@@ -6215,8 +6507,9 @@
     NIR_PASS_V(nir, nir_opt_vectorize, NULL, NULL);
     NIR_PASS_V(nir, trivial_revectorize);
     if (nir->info.io_lowered) {
@@ -586,7 +641,7 @@
        nir_sort_variables_by_location(nir, nir_var_shader_in);
        nir_sort_variables_by_location(nir, nir_var_shader_out);
     }
-@@ -6359,6 +6646,13 @@
+@@ -6359,6 +6652,13 @@
                 else
                    zs->bindings[ztype][zs->num_bindings[ztype]].size = 1;
                 zs->num_bindings[ztype]++;
@@ -600,7 +655,7 @@
              } else if (var->data.mode == nir_var_uniform) {
                 /* this is a dead uniform */
                 var->data.mode = 0;
-@@ -6383,6 +6677,13 @@
+@@ -6383,6 +6683,13 @@
        update_so_info(zs, nir, nir->info.outputs_written, have_psiz);
     zink_shader_serialize_blob(nir, &zs->blob);
     memcpy(&zs->info, &nir->info, sizeof(nir->info));
@@ -794,16 +849,17 @@
  static struct zink_screen *
  zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev_major, int64_t dev_minor, uint64_t adapter_luid)
  {
-@@ -3391,6 +3459,9 @@
+@@ -3391,7 +3459,9 @@
        goto fail;
     }
  
+-   screen->info.feats.features.geometryShader = false;
 +#ifdef __OHOS__
 +   check_dual_source(screen);
 +#endif
-    screen->info.feats.features.geometryShader = false;
  
     if (zink_set_driver_strings(screen)) {
+       mesa_loge("ZINK: failed to set driver strings\n");
 --- a/src/gallium/drivers/zink/zink_types.h
 +++ b/src/gallium/drivers/zink/zink_types.h
 @@ -78,6 +78,8 @@
@@ -1315,7 +1371,20 @@
     else
 --- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
 +++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
-@@ -39,6 +39,7 @@
+@@ -32,6 +32,12 @@
+ 
+ #define SLOT_UNSET ((unsigned char) -1)
+ 
++struct per_vertex_block {
++   SpvId id;
++   nir_variable *members[4];
++   bool array;
++};
++
+ struct ntv_context {
+    void *mem_ctx;
+ 
+@@ -39,10 +45,12 @@
      * variables in the interface.
      */
     bool spirv_1_4_interfaces;
@@ -1323,7 +1392,130 @@
  
     bool explicit_lod; //whether to set lod=0 for texture()
  
-@@ -1135,7 +1136,10 @@
+    struct spirv_builder builder;
++   struct per_vertex_block per_vertex_in, per_vertex_out;
+    nir_shader *nir;
+ 
+    struct hash_table *glsl_types;
+@@ -602,9 +610,6 @@
+                                         element_type,
+                                         emit_uint_const(ctx, 32, glsl_get_length(type)));
+       uint32_t stride = glsl_get_explicit_stride(type);
+-      if (!stride && glsl_type_is_scalar(glsl_get_array_element(type))) {
+-         stride = MAX2(glsl_get_bit_size(glsl_get_array_element(type)) / 8, 1);
+-      }
+       if (stride)
+          spirv_builder_emit_array_stride(&ctx->builder, ret, stride);
+    } else if (glsl_type_is_struct_or_ifc(type)) {
+@@ -785,6 +790,90 @@
+    default:
+       unreachable("unknown interpolation value");
+    }
++}
++
++/* Maleoon links geometry inputs as arrays of gl_PerVertex. Standalone
++ * Position or PointSize variables can fail pipeline compilation. Keep the
++ * builtins in the same order on both sides of every pre-raster interface,
++ * including the producer of gl_in[]. Non-vertex builtins stay independent.
++ */
++static void
++emit_per_vertex_block(struct ntv_context *ctx, nir_variable_mode mode)
++{
++   static const struct {
++      gl_varying_slot slot;
++      SpvBuiltIn builtin;
++   } fields[] = {
++      {VARYING_SLOT_POS, SpvBuiltInPosition},
++      {VARYING_SLOT_PSIZ, SpvBuiltInPointSize},
++      {VARYING_SLOT_CLIP_DIST0, SpvBuiltInClipDistance},
++      {VARYING_SLOT_CULL_DIST0, SpvBuiltInCullDistance},
++   };
++   const bool input = mode == nir_var_shader_in;
++   struct per_vertex_block *block = input ? &ctx->per_vertex_in : &ctx->per_vertex_out;
++   block->array = input || ctx->stage == MESA_SHADER_TESS_CTRL;
++   SpvStorageClass storage = input ? SpvStorageClassInput : SpvStorageClassOutput;
++   SpvId types[ARRAY_SIZE(fields)];
++   uint32_t builtins[ARRAY_SIZE(fields)];
++   unsigned count = 0;
++   STATIC_ASSERT(ARRAY_SIZE(fields) == ARRAY_SIZE(block->members));
++   for (unsigned i = 0; i < ARRAY_SIZE(fields); i++) {
++      nir_foreach_variable_with_modes(var, ctx->nir, mode) {
++         if (var->data.location != fields[i].slot || var->data.patch)
++            continue;
++         const struct glsl_type *type = block->array ? glsl_get_array_element(var->type) : var->type;
++         types[count] = get_glsl_type(ctx, type);
++         builtins[count] = fields[i].builtin;
++         block->members[count++] = var;
++         break;
++      }
++   }
++   if (!count)
++      return;
++
++   SpvId type = spirv_builder_type_struct(&ctx->builder, types, count);
++   spirv_builder_emit_decoration(&ctx->builder, type, SpvDecorationBlock);
++   for (unsigned i = 0; i < count; i++) {
++      const nir_variable *var = block->members[i];
++      if (builtins[i] == SpvBuiltInClipDistance)
++         spirv_builder_emit_cap(&ctx->builder, SpvCapabilityClipDistance);
++      if (builtins[i] == SpvBuiltInCullDistance)
++         spirv_builder_emit_cap(&ctx->builder, SpvCapabilityCullDistance);
++      spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationBuiltIn, &builtins[i], 1);
++      if (var->data.invariant)
++         spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationInvariant, NULL, 0);
++      if (var->data.precision == GLSL_PRECISION_MEDIUM || var->data.precision == GLSL_PRECISION_LOW)
++         spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationRelaxedPrecision, NULL, 0);
++      if (!input && var->data.explicit_xfb_buffer && ctx->nir->xfb_info) {
++         uint32_t buffer = var->data.xfb.buffer, stride = var->data.xfb.stride, stream = var->data.stream;
++         spirv_builder_emit_member_offset(&ctx->builder, type, i, var->data.offset);
++         spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationXfbBuffer, &buffer, 1);
++         spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationXfbStride, &stride, 1);
++         if (stream)
++            spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationStream, &stream, 1);
++      }
++   }
++   if (block->array) {
++      unsigned length = glsl_get_length(block->members[0]->type);
++      type = spirv_builder_type_array(&ctx->builder, type, emit_uint_const(ctx, 32, length));
++   }
++   SpvId ptr = spirv_builder_type_pointer(&ctx->builder, storage, type);
++   block->id = spirv_builder_emit_var(&ctx->builder, ptr, storage);
++   spirv_builder_emit_name(&ctx->builder, block->id, input ? "gl_in" : "gl_PerVertex");
++   for (unsigned i = 0; i < count; i++)
++      _mesa_hash_table_insert(ctx->vars, block->members[i], (void *)(intptr_t)block->id);
++   assert(ctx->num_entry_ifaces < ARRAY_SIZE(ctx->entry_ifaces));
++   ctx->entry_ifaces[ctx->num_entry_ifaces++] = block->id;
++}
++
++static SpvId
++per_vertex_member(struct ntv_context *ctx, const struct per_vertex_block *block,
++                  const nir_variable *var)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(block->members); i++)
++      if (block->members[i] == var)
++         return emit_uint_const(ctx, 32, i);
++   unreachable("missing per-vertex member");
+ }
+ 
+ static void
+@@ -861,8 +950,14 @@
+                                                    var_type);
+    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
+                                          SpvStorageClassOutput);
+-   if (var->name)
+-      spirv_builder_emit_name(&ctx->builder, var_id, var->name);
++   if (var->name) {
++      const char *name = var->name;
++      /* The generated slot name can appear on both sides of an
++       * intermediate stage. Keep the two SPIR-V debug names distinct. */
++      if (ctx->stage >= MESA_SHADER_TESS_CTRL && ctx->stage <= MESA_SHADER_GEOMETRY)
++         name = ralloc_asprintf(ctx->mem_ctx, "out_%u_%s", var_id, name);
++      spirv_builder_emit_name(&ctx->builder, var_id, name);
++   }
+ 
+    if (var->data.precision == GLSL_PRECISION_MEDIUM || var->data.precision == GLSL_PRECISION_LOW) {
+       spirv_builder_emit_decoration(&ctx->builder, var_id,
+@@ -1135,7 +1230,10 @@
     bool is_ms;
  
     if (var->data.fb_fetch_output) {
@@ -1335,7 +1527,7 @@
     } else if (!is_sampler && !var->data.image.format) {
        if (!(var->data.access & ACCESS_NON_WRITEABLE))
           spirv_builder_emit_cap(&ctx->builder, SpvCapabilityStorageImageWriteWithoutFormat);
-@@ -1144,6 +1148,8 @@
+@@ -1144,6 +1242,8 @@
     }
  
     SpvDim dimension = type_to_dim(glsl_get_sampler_dim(type), &is_ms);
@@ -1344,7 +1536,7 @@
     if (dimension == SpvDim1D) {
        if (is_sampler)
           spirv_builder_emit_cap(&ctx->builder, SpvCapabilitySampled1D);
-@@ -1203,12 +1209,10 @@
+@@ -1203,12 +1303,10 @@
                                                emit_uint_const(ctx, 32, glsl_get_aoa_size(var->type)));
        spirv_builder_emit_array_stride(&ctx->builder, var_type, sizeof(void*));
     }
@@ -1361,10 +1553,11 @@
  
     if (mediump) {
        spirv_builder_emit_decoration(&ctx->builder, var_id,
-@@ -1218,6 +1222,15 @@
+@@ -1217,6 +1315,15 @@
+ 
     if (var->name)
        spirv_builder_emit_name(&ctx->builder, var_id, var->name);
- 
++
 +   if (tile) {
 +      spirv_builder_emit_location(&ctx->builder, var_id, var->data.index);
 +      _mesa_hash_table_insert(ctx->vars, var, (void *)(intptr_t)var_id);
@@ -1373,11 +1566,10 @@
 +         ctx->entry_ifaces[ctx->num_entry_ifaces++] = var_id;
 +      return var_id;
 +   }
-+
+ 
     if (var->data.fb_fetch_output)
        spirv_builder_emit_input_attachment_index(&ctx->builder, var_id, var->data.index);
- 
-@@ -2977,15 +2990,19 @@
+@@ -2977,15 +3084,19 @@
     const struct glsl_type *type = glsl_without_array(var->type);
     SpvId base_type = get_glsl_basetype(ctx, glsl_get_sampler_result_type(type));
     SpvId img = spirv_builder_emit_load(&ctx->builder, img_type, img_var);
@@ -1401,7 +1593,77 @@
     if (sparse)
        result = extract_sparse_load(ctx, result, dest_type, &intr->def);
  
-@@ -4416,6 +4433,10 @@
+@@ -3353,12 +3464,12 @@
+    case nir_intrinsic_emit_vertex:
+       if (ctx->nir->info.gs.vertices_out) //skip vertex emission if !vertices_out
+          spirv_builder_emit_vertex(&ctx->builder, nir_intrinsic_stream_id(intr),
+-                                   ctx->nir->info.stage == MESA_SHADER_GEOMETRY && util_bitcount(ctx->nir->info.gs.active_stream_mask) > 1);
++                                   ctx->nir->info.stage == MESA_SHADER_GEOMETRY && (ctx->nir->info.gs.active_stream_mask & ~1u));
+       break;
+ 
+    case nir_intrinsic_end_primitive:
+       spirv_builder_end_primitive(&ctx->builder, nir_intrinsic_stream_id(intr),
+-                                  ctx->nir->info.stage == MESA_SHADER_GEOMETRY && util_bitcount(ctx->nir->info.gs.active_stream_mask) > 1);
++                                  ctx->nir->info.stage == MESA_SHADER_GEOMETRY && (ctx->nir->info.gs.active_stream_mask & ~1u));
+       break;
+ 
+    case nir_intrinsic_load_helper_invocation:
+@@ -4003,6 +4114,14 @@
+    struct hash_entry *he = _mesa_hash_table_search(ctx->vars, deref->var);
+    assert(he);
+    SpvId result = (SpvId)(intptr_t)he->data;
++   /* Non-array outputs can be addressed here. For gl_in[] and gl_out[],
++    * wait for the vertex index before selecting the struct member. */
++   if (result == ctx->per_vertex_out.id && !ctx->per_vertex_out.array && !glsl_type_is_array(deref->type)) {
++      SpvId index = per_vertex_member(ctx, &ctx->per_vertex_out, deref->var);
++      SpvId type = get_glsl_type(ctx, deref->type);
++      SpvId ptr = spirv_builder_type_pointer(&ctx->builder, SpvStorageClassOutput, type);
++      result = spirv_builder_emit_access_chain(&ctx->builder, ptr, result, &index, 1);
++   }
+    store_def(ctx, deref->def.index, result, get_nir_alu_type(deref->type));
+ }
+ 
+@@ -4083,10 +4202,35 @@
+                                                storage_class,
+                                                type);
+ 
+-   SpvId result = spirv_builder_emit_access_chain(&ctx->builder,
+-                                                  ptr_type,
+-                                                  base,
+-                                                  &index, 1);
++   SpvId indices[3] = {index};
++   unsigned count = 1;
++   if (base == ctx->per_vertex_in.id || base == ctx->per_vertex_out.id) {
++      const struct per_vertex_block *block = base == ctx->per_vertex_in.id ?
++         &ctx->per_vertex_in : &ctx->per_vertex_out;
++      /* ClipDistance and CullDistance add a final subscript. Emit the whole
++       * gl_in[vertex].gl_ClipDistance[plane] path as one OpAccessChain,
++       * as the driver links the interface using the base variable. */
++      if (glsl_type_is_array(deref->type)) {
++         store_def(ctx, deref->def.index, base, get_nir_alu_type(deref->type));
++         return;
++      }
++      count = 0;
++      nir_deref_instr *parent = nir_deref_instr_parent(deref);
++      if (block->array) {
++         if (parent->deref_type == nir_deref_type_array) {
++            SpvId vertex = get_src(ctx, &parent->arr.index, &itype);
++            if (itype == nir_type_float)
++               vertex = emit_bitcast(ctx, get_uvec_type(ctx, 32, 1), vertex);
++            indices[count++] = vertex;
++         } else {
++            indices[count++] = index;
++         }
++      }
++      indices[count++] = per_vertex_member(ctx, block, var);
++      if (!block->array || parent->deref_type == nir_deref_type_array)
++         indices[count++] = index;
++   }
++   SpvId result = spirv_builder_emit_access_chain(&ctx->builder, ptr_type, base, indices, count);
+    /* uint is a bit of a lie here, it's really just an opaque type */
+    store_def(ctx, deref->def.index, result, get_nir_alu_type(deref->type));
+ }
+@@ -4416,6 +4560,10 @@
     ctx.builder.mem_ctx = ctx.mem_ctx;
     assert(spirv_version >= SPIRV_VERSION(1, 0));
     ctx.spirv_1_4_interfaces = spirv_version >= SPIRV_VERSION(1, 4);
@@ -1412,8 +1674,73 @@
  
     ctx.bindless_set_idx = sinfo->bindless_set_idx;
     ctx.glsl_types = _mesa_pointer_hash_table_create(ctx.mem_ctx);
+@@ -4458,7 +4606,10 @@
+ 
+    case MESA_SHADER_GEOMETRY:
+       spirv_builder_emit_cap(&ctx.builder, SpvCapabilityGeometry);
+-      if (s->info.gs.active_stream_mask)
++      /* Stream zero uses OpEmitVertex and OpEndPrimitive. Only explicit
++       * nonzero streams need GeometryStreams, which is optional with
++       * VK_EXT_transform_feedback even on geometry-capable hardware. */
++      if (s->info.gs.active_stream_mask & ~1u)
+          spirv_builder_emit_cap(&ctx.builder, SpvCapabilityGeometryStreams);
+       if (s->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ))
+          spirv_builder_emit_cap(&ctx.builder, SpvCapabilityGeometryPointSize);
+@@ -4575,8 +4726,15 @@
+    nir_foreach_variable_with_modes(var, s, nir_var_mem_push_const)
+       input_var_init(&ctx, var);
+ 
++   if (screen->info.props.vendorID == 0x19e5 && ctx.stage <= MESA_SHADER_GEOMETRY) {
++      if (ctx.stage != MESA_SHADER_VERTEX)
++         emit_per_vertex_block(&ctx, nir_var_shader_in);
++      emit_per_vertex_block(&ctx, nir_var_shader_out);
++   }
++
+    nir_foreach_shader_in_variable(var, s)
+-      emit_input(&ctx, var);
++      if (!ctx.per_vertex_in.id || !_mesa_hash_table_search(ctx.vars, var))
++         emit_input(&ctx, var);
+ 
+    int max_output = 0;
+    nir_foreach_shader_out_variable(var, s) {
+@@ -4586,7 +4744,8 @@
+          unsigned extent = glsl_count_attribute_slots(var->type, false);
+          max_output = MAX2(max_output, (int)var->data.driver_location + extent);
+       }
+-      emit_output(&ctx, var);
++      if (!ctx.per_vertex_out.id || !_mesa_hash_table_search(ctx.vars, var))
++         emit_output(&ctx, var);
+    }
+ 
+    uint32_t tcs_vertices_out_word = 0;
 --- a/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.c
 +++ b/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.c
+@@ -387,10 +387,10 @@
+    emit_decoration(b, target, SpvDecorationStream, args, ARRAY_SIZE(args));
+ }
+ 
+-static void
+-emit_member_decoration(struct spirv_builder *b, SpvId target, uint32_t member,
+-                       SpvDecoration decoration, const uint32_t extra_operands[],
+-                       size_t num_extra_operands)
++void
++spirv_builder_emit_member_decoration(struct spirv_builder *b, SpvId target,
++                                     uint32_t member, SpvDecoration decoration,
++                                     const uint32_t extra_operands[], size_t num_extra_operands)
+ {
+    int words = 4 + num_extra_operands;
+    spirv_buffer_prepare(&b->decorations, b->mem_ctx, words);
+@@ -408,8 +408,8 @@
+                           uint32_t member, uint32_t offset)
+ {
+    uint32_t args[] = { offset };
+-   emit_member_decoration(b, target, member, SpvDecorationOffset,
+-                          args, ARRAY_SIZE(args));
++   spirv_builder_emit_member_decoration(b, target, member, SpvDecorationOffset,
++                                        args, ARRAY_SIZE(args));
+ }
+ 
+ SpvId
 @@ -1392,7 +1392,8 @@
        sampled_type, dim, depth ? 1 : 0, arrayed ? 1 : 0, ms ? 1 : 0, sampled,
        image_format
@@ -1847,3 +2174,17 @@
     dcslci.pNext = &fci;
     /* TODO bindless */
     if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB && t != ZINK_DESCRIPTOR_BINDLESS)
+--- a/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.h
++++ b/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.h
+@@ -162,6 +162,11 @@
+                               uint32_t stride);
+ 
+ void
++spirv_builder_emit_member_decoration(struct spirv_builder *b, SpvId target,
++                                     uint32_t member, SpvDecoration decoration,
++                                     const uint32_t extra_operands[], size_t num_extra_operands);
++
++void
+ spirv_builder_emit_member_offset(struct spirv_builder *b, SpvId target,
+                                  uint32_t member, uint32_t offset);
+ 
