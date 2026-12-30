@@ -15,7 +15,8 @@
 namespace {
 using namespace pntvk;
 constexpr UINT kQueue = 2, kImage = 6;
-constexpr UINT kFlags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+constexpr UINT kFlags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                        DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
 constexpr UINT kLimit = DXGI_MAX_SWAP_CHAIN_BUFFERS;
 using Identify = HRESULT(WINAPI*)(IUnknown*, UINT, UINT*);
 using MakeFactory = HRESULT(WINAPI*)(UINT, REFIID, void**);
@@ -514,7 +515,27 @@ class Chain final : public IDXGISwapChain4 {
     HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override {
         return space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? S_OK : DXGI_ERROR_UNSUPPORTED;
     }
-    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC*) override { return DXGI_ERROR_UNSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* mode) override {
+        if (!mode || !mode->Width || !mode->Height || !IsWindow(hwnd))
+            return DXGI_ERROR_INVALID_CALL;
+        if (mode->Width > 32767 || mode->Height > 32767 ||
+            (mode->Format != DXGI_FORMAT_UNKNOWN && mode->Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+             mode->Format != DXGI_FORMAT_B8G8R8A8_UNORM))
+            return DXGI_ERROR_UNSUPPORTED;
+        // This chain stays windowed. Resize the client area and leave both
+        // the display mode and the back buffers alone. WM_SIZE may call
+        // ResizeBuffers synchronously, so never hold the chain lock here.
+        RECT rect{0, 0, static_cast<LONG>(mode->Width), static_cast<LONG>(mode->Height)};
+        DWORD style = GetWindowLongW(hwnd, GWL_STYLE), ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        BOOL menu = !(style & WS_CHILD) && GetMenu(hwnd);
+        UINT dpi = GetDpiForWindow(hwnd);
+        if (!dpi || !AdjustWindowRectExForDpi(&rect, style, menu, ex, dpi))
+            return DXGI_ERROR_INVALID_CALL;
+        if (!SetWindowPos(hwnd, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
+                          SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER))
+            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS*) override {
         return DXGI_ERROR_UNSUPPORTED;
     }

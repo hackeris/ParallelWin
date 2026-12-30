@@ -98,10 +98,25 @@ int main(int argc, char **argv) {
     sc.SwapEffect = unscaled ? DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL : DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sc.Scaling = unscaled ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH;
     sc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    if (unscaled)
+        sc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
     CHECK(factory->CreateSwapChainForHwnd(queue.ptr, hwnd, &sc, nullptr, nullptr, &first.ptr));
     CHECK(first->QueryInterface(IID_PPV_ARGS(&chain.ptr)));
     first.reset();
     if (unscaled) {
+        DXGI_SWAP_CHAIN_DESC legacy{};
+        CHECK(chain->GetDesc(&legacy));
+        REQUIRE(legacy.Windowed && legacy.Flags == sc.Flags);
+        REQUIRE(chain->SetFullscreenState(TRUE, nullptr) == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        BOOL fullscreen = TRUE;
+        CHECK(chain->GetFullscreenState(&fullscreen, nullptr));
+        REQUIRE(!fullscreen);
+        REQUIRE(FAILED(chain->ResizeTarget(nullptr)));
+        DXGI_MODE_DESC hdrMode{};
+        hdrMode.Width = 320;
+        hdrMode.Height = 240;
+        hdrMode.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        REQUIRE(chain->ResizeTarget(&hdrMode) == DXGI_ERROR_UNSUPPORTED);
         Com<IDXGISwapChain4> fourth;
         CHECK(chain->QueryInterface(IID_PPV_ARGS(&fourth.ptr)));
         CHECK(fourth->SetRotation(DXGI_MODE_ROTATION_IDENTITY));
@@ -165,7 +180,22 @@ int main(int argc, char **argv) {
         if (!bench && (frame == 4 || frame == 8)) {
             const bool bgra = frame == 4;
             const UINT w = bgra ? 653 : 800, h = bgra ? 381 : 600;
-            REQUIRE(SetWindowPos(hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+            if (unscaled) {
+                DXGI_MODE_DESC target{};
+                target.Width = w;
+                target.Height = h;
+                target.Format = bgra ? sc.Format : DXGI_FORMAT_UNKNOWN;
+                CHECK(chain->ResizeTarget(&target));
+                RECT client{};
+                REQUIRE(GetClientRect(hwnd, &client));
+                REQUIRE(client.right == static_cast<LONG>(w) && client.bottom == static_cast<LONG>(h));
+                DXGI_SWAP_CHAIN_DESC1 old{};
+                CHECK(chain->GetDesc1(&old));
+                REQUIRE(old.Width == sc.Width && old.Height == sc.Height && old.Format == sc.Format);
+                REQUIRE(old.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+                std::printf("window target %ux%u buffers unchanged\n", w, h);
+            } else
+                REQUIRE(SetWindowPos(hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
             pump();
             if (bgra)
                 CHECK(chain->ResizeBuffers(3, unscaled ? w + 128 : 0, unscaled ? h + 64 : 0,
@@ -266,6 +296,12 @@ int main(int argc, char **argv) {
                     1000.0 * present_ticks / frequency.QuadPart / (frames - warmup));
     REQUIRE(DestroyWindow(hwnd));
     REQUIRE(FAILED(chain->Present(0, DXGI_PRESENT_TEST)));
+    if (unscaled) {
+        DXGI_MODE_DESC target{};
+        target.Width = width;
+        target.Height = height;
+        REQUIRE(FAILED(chain->ResizeTarget(&target)));
+    }
     CloseHandle(ready);
     chain.reset();
     REQUIRE(!wrong);
