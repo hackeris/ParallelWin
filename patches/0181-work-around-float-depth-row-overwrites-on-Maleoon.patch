@@ -1,0 +1,178 @@
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -53,10 +53,12 @@
+ 
+ #include "mapped_memory.hpp"
+ #include "memory_use.hpp"
++#include "transfer_scratch.hpp"
+ 
+ struct LogicalDeviceState {
+     std::shared_ptr<PhysicalDeviceState> physical;
+     SubmissionState submissions;
++    TransferScratch scratch;
+     std::vector<u8> submit_packet;
+     u32 submit_size = 0;
+     VkDevice device = VK_NULL_HANDLE;
+@@ -650,6 +652,7 @@
+                 for (auto& p : command_pools.take_if(owned)) vkDestroyCommandPool(p->device, p->pool, nullptr);
+                 for (auto& pl : pipelines.take_if(owned)) vkDestroyPipeline(pl->device, pl->pipeline, nullptr);
+                 for (auto& lo : pipeline_layouts.take_if(owned)) vkDestroyPipelineLayout(lo->device, lo->layout, nullptr);
++                st->scratch.destroy(st->device);
+                 descriptors.destroy_device(dh);
+                 pipeline_objects.destroy_device(dh);
+                 for (auto& fb : framebuffers.take_if(owned)) vkDestroyFramebuffer(fb->device, fb->fb, nullptr);
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -141,6 +141,31 @@
+         return true;
+     }
+ 
++    bool read_image(const ImageState& image, VkImageLayout layout, VkBuffer dst,
++                    const std::vector<VkBufferImageCopy>& regions) {
++        if (image.format == VK_FORMAT_D32_SFLOAT || image.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++            auto dev = host.devices.get(batch.device);
++            if (!dev) return false;
++            const auto& p = dev->physical->props;
++            // On this Maleoon 916 revision, float-depth copies also overwrite
++            // bytes before bufferOffset (back to a 4 KiB boundary) and row
++            // padding. Even a page-aligned region may have non-tight rows.
++            if (p.vendorID == 0x19e5 && p.deviceID == 0x10011000 && p.driverVersion == 0x95b44066) {
++                for (const auto& region : regions) {
++                    if (region.imageSubresource.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT) {
++                        vkCmdCopyImageToBuffer(cmd, image.image, layout, dst, 1, &region);
++                    } else if (!dev->scratch.ensure(dev->device, dev->physical->memory) ||
++                               !dev->scratch.read_image(cmd, image.image, layout, dst, region, sizeof(float))) {
++                        return false;
++                    }
++                }
++                return true;
++            }
++        }
++        vkCmdCopyImageToBuffer(cmd, image.image, layout, dst, u32(regions.size()), regions.data());
++        return true;
++    }
++
+     bool transfer(RecordOp op, RecordReader r) {
+         TransferReq q{};
+         if (!r.take(q)) return false;
+@@ -169,7 +194,7 @@
+                 if (!ranges.image_copy(memory, region, image_state->format)) return false;
+             (upload ? usage.writes : usage.reads).add(image_state->range);
+             if (upload) vkCmdCopyBufferToImage(cmd, b, i, dst_layout, q.count, regions.data());
+-            else vkCmdCopyImageToBuffer(cmd, i, src_layout, b, q.count, regions.data());
++            else if (!read_image(*image_state, src_layout, b, regions)) return false;
+         } else {
+             auto src = image(q.src), dst = image(q.dst);
+             if (!src || !dst) return false;
+diff --git a/driver/vulkan/transfer_scratch.hpp b/driver/vulkan/transfer_scratch.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/transfer_scratch.hpp
+@@ -0,0 +1,105 @@
++// One native queue per logical device. Only copies requiring a driver
++// workaround allocate this buffer, and the same storage can serve repeated
++// or simultaneous submissions thanks to transfer-to-transfer dependencies.
++struct TransferScratch {
++    static constexpr u32 capacity = 1u << 20;
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++
++    void destroy(VkDevice device) {
++        if (buffer) vkDestroyBuffer(device, buffer, nullptr);
++        if (memory) vkFreeMemory(device, memory, nullptr);
++        buffer = VK_NULL_HANDLE;
++        memory = VK_NULL_HANDLE;
++    }
++
++    bool ensure(VkDevice device, const VkPhysicalDeviceMemoryProperties& memory_types) {
++        if (buffer) return true;
++        VkBufferCreateInfo ci{};
++        ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++        ci.size = capacity;
++        ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        if (vkCreateBuffer(device, &ci, nullptr, &buffer) != VK_SUCCESS) {
++            buffer = VK_NULL_HANDLE;
++            return false;
++        }
++        VkMemoryRequirements req{};
++        vkGetBufferMemoryRequirements(device, buffer, &req);
++        for (bool local : {true, false}) {
++            for (u32 i = 0; i < memory_types.memoryTypeCount; ++i) {
++                const auto flags = memory_types.memoryTypes[i].propertyFlags;
++                if (!(req.memoryTypeBits & (1u << i)) || (flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) ||
++                    local != bool(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
++                VkMemoryAllocateInfo alloc{};
++                alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++                alloc.allocationSize = req.size;
++                alloc.memoryTypeIndex = i;
++                VkDeviceMemory result = VK_NULL_HANDLE;
++                if (vkAllocateMemory(device, &alloc, nullptr, &result) != VK_SUCCESS) continue;
++                if (vkBindBufferMemory(device, buffer, result, 0) == VK_SUCCESS) {
++                    memory = result;
++                    return true;
++                }
++                vkFreeMemory(device, result, nullptr);
++            }
++        }
++        destroy(device);
++        return false;
++    }
++
++    void barrier(VkCommandBuffer cmd, VkAccessFlags next) const {
++        VkBufferMemoryBarrier dep{};
++        dep.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++        dep.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
++        dep.dstAccessMask = next;
++        dep.srcQueueFamilyIndex = dep.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        dep.buffer = buffer;
++        dep.size = VK_WHOLE_SIZE;
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             0, 0, nullptr, 1, &dep, 0, nullptr);
++    }
++
++    // Copy into tightly packed rows at offset zero, then scatter just the
++    // addressed bytes. Row padding and other buffer contents stay intact.
++    bool read_image(VkCommandBuffer cmd, VkImage image, VkImageLayout layout, VkBuffer dst,
++                    const VkBufferImageCopy& region, u32 unit) const {
++        const auto& extent = region.imageExtent;
++        const u64 row = u64(extent.width) * unit;
++        const u64 pitch = region.bufferRowLength ? u64(region.bufferRowLength) * unit : row;
++        const u64 rows = region.bufferImageHeight ? region.bufferImageHeight : extent.height;
++        if (!row || row > capacity || pitch < row || rows < extent.height || !extent.height || !extent.depth ||
++            !region.imageSubresource.layerCount) return false;
++        const u32 block = std::min<u64>(capacity / row, 4096);
++        std::vector<VkBufferCopy> spans;
++        for (u32 layer = 0; layer < region.imageSubresource.layerCount; ++layer) {
++            for (u32 z = 0; z < extent.depth; ++z) {
++                const u64 slice = u64(layer) * extent.depth + z;
++                for (u32 y = 0; y < extent.height;) {
++                    const u32 count = std::min(block, extent.height - y);
++                    VkBufferImageCopy copy{};
++                    copy.imageSubresource = region.imageSubresource;
++                    copy.imageSubresource.baseArrayLayer += layer;
++                    copy.imageSubresource.layerCount = 1;
++                    copy.imageOffset = region.imageOffset;
++                    copy.imageOffset.y += y;
++                    copy.imageOffset.z += z;
++                    copy.imageExtent = {extent.width, count, 1};
++                    barrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT);
++                    vkCmdCopyImageToBuffer(cmd, image, layout, buffer, 1, &copy);
++                    barrier(cmd, VK_ACCESS_TRANSFER_READ_BIT);
++                    const u64 offset = region.bufferOffset + (slice * rows + y) * pitch;
++                    if (row == pitch) {
++                        const VkBufferCopy span{0, offset, row * count};
++                        vkCmdCopyBuffer(cmd, buffer, dst, 1, &span);
++                    } else {
++                        spans.resize(count);
++                        for (u32 i = 0; i < count; ++i) spans[i] = {row * i, offset + pitch * i, row};
++                        vkCmdCopyBuffer(cmd, buffer, dst, count, spans.data());
++                    }
++                    y += count;
++                }
++            }
++        }
++        return true;
++    }
++};
