@@ -1,9 +1,9 @@
 /* The public root-signature structures contain host-sized pointers. Flatten
- * the supported ranges and the immutable sampler into a single message.
+ * the supported ranges and the immutable samplers into one message.
  * vkd3d-proton serializes the actual versioned DXBC on the renderer side. */
 static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_ROOT_SIGNATURE_VERSION version,
                                    ID3DBlob **out) {
-    if (!desc || desc->NumParameters > 2 || desc->NumStaticSamplers > 1 ||
+    if (!desc || desc->NumParameters > 2 || desc->NumStaticSamplers > PW12_MAX_SAMPLERS ||
         (desc->NumParameters && !desc->pParameters) || (desc->NumStaticSamplers && !desc->pStaticSamplers) ||
         (desc->Flags & ~PW12_ROOT_FLAGS))
         return E_INVALIDARG;
@@ -12,32 +12,39 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     r.a[1] = desc->Flags;
     r.a[6] = version;
     r.a[7] = desc->NumStaticSamplers;
-    struct pw12_sampler sampler = {0};
-    if (desc->NumStaticSamplers) {
+    uint8_t payload[PW12_MAX_SAMPLERS * sizeof(struct pw12_sampler) + sizeof(struct pw12_tables)];
+    unsigned bytes = 0;
+    struct pw12_tables tables = {0};
+    int extended = 0;
+    for (unsigned i = 0; i < desc->NumStaticSamplers; ++i) {
         if (!desc->NumParameters)
             return E_INVALIDARG;
-        const D3D12_STATIC_SAMPLER_DESC *s = desc->pStaticSamplers;
+        const D3D12_STATIC_SAMPLER_DESC *s = desc->pStaticSamplers + i;
         if (s->RegisterSpace || s->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL)
             return UNSUPPORTED;
-        sampler = (struct pw12_sampler){s->Filter,     s->AddressU,      s->AddressV,       s->AddressW,
-                                        s->MipLODBias, s->MaxAnisotropy, s->ComparisonFunc, s->BorderColor,
-                                        s->MinLOD,     s->MaxLOD,        s->ShaderRegister};
+        struct pw12_sampler value = {s->Filter,     s->AddressU,      s->AddressV,       s->AddressW,
+                                     s->MipLODBias, s->MaxAnisotropy, s->ComparisonFunc, s->BorderColor,
+                                     s->MinLOD,     s->MaxLOD,        s->ShaderRegister};
+        memcpy(payload + bytes, &value, sizeof(value));
+        bytes += sizeof(value);
     }
     for (unsigned i = 0; i < desc->NumParameters; i++) {
         const D3D12_ROOT_PARAMETER1 *p = desc->pParameters + i;
         r.a[2 + 2 * i] = p->ParameterType;
         unsigned shift = 32 * i;
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-            D3D12_SHADER_VISIBILITY visibility =
-                desc->NumStaticSamplers ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX;
-            D3D12_DESCRIPTOR_RANGE_TYPE type =
-                desc->NumStaticSamplers ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-            if (p->ShaderVisibility != visibility || p->DescriptorTable.NumDescriptorRanges != 1 ||
-                !p->DescriptorTable.pDescriptorRanges)
+            if (p->DescriptorTable.NumDescriptorRanges != 1 || !p->DescriptorTable.pDescriptorRanges)
                 return UNSUPPORTED;
             const D3D12_DESCRIPTOR_RANGE1 *d = p->DescriptorTable.pDescriptorRanges;
-            if (d->RangeType != type || d->NumDescriptors != 1 || d->RegisterSpace)
+            int texture = d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            if ((!texture && d->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) || d->RegisterSpace ||
+                p->ShaderVisibility !=
+                    (texture ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX) ||
+                !d->NumDescriptors || d->NumDescriptors > (texture ? PW12_MAX_TEXTURES : 1u))
                 return UNSUPPORTED;
+            tables.type[i] = d->RangeType;
+            tables.count[i] = d->NumDescriptors;
+            extended |= d->NumDescriptors != 1 || texture != (desc->NumStaticSamplers != 0);
             r.a[3 + 2 * i] = d->BaseShaderRegister;
             r.x |= (uint64_t)d->Flags << shift;
             r.y |= (uint64_t)d->OffsetInDescriptorsFromTableStart << shift;
@@ -59,8 +66,11 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     if (!blob)
         return E_OUTOFMEMORY;
     reply result;
-    HRESULT hr = send_bytes(r, desc->NumStaticSamplers ? &sampler : NULL,
-                            desc->NumStaticSamplers ? sizeof(sampler) : 0, &result, blob->data);
+    if (extended) {
+        memcpy(payload + bytes, &tables, sizeof(tables));
+        bytes += sizeof(tables);
+    }
+    HRESULT hr = send_bytes(r, bytes ? payload : NULL, bytes, &result, blob->data);
     if (FAILED(hr)) {
         free_bytes(blob);
         return hr;

@@ -25,38 +25,56 @@ static int valid_flags(uint32_t flags, int table) {
            data == D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
 }
 static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DESC1 *d) {
-    if (d->NumParameters > 2 || (d->NumParameters && !d->pParameters) || d->NumStaticSamplers > 1 ||
+    if (d->NumParameters > 2 || (d->NumParameters && !d->pParameters) ||
+        d->NumStaticSamplers > PW12_MAX_SAMPLERS || (d->NumStaticSamplers && !d->pStaticSamplers) ||
         (d->Flags & ~PW12_ROOT_FLAGS))
         return OUT_OF_SCOPE;
-    int texture = d->NumStaticSamplers != 0;
-    if (texture && !valid_sampler(d->pStaticSamplers))
-        return OUT_OF_SCOPE;
+    uint32_t srvs = 0, cbvs = 0, samplers = 0;
+    unsigned table_words = 0;
+    for (unsigned i = 0; i < d->NumStaticSamplers; ++i) {
+        const D3D12_STATIC_SAMPLER_DESC *sampler = d->pStaticSamplers + i;
+        if (!valid_sampler(sampler))
+            return OUT_OF_SCOPE;
+        if (samplers & (1u << sampler->ShaderRegister))
+            return E_INVALIDARG;
+        samplers |= 1u << sampler->ShaderRegister;
+    }
     unsigned raw = 0;
     s->param_count = d->NumParameters;
     for (unsigned i = 0; i < d->NumParameters; ++i) {
         const D3D12_ROOT_PARAMETER1 *p = d->pParameters + i;
         s->param_type[i] = p->ParameterType;
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-            D3D12_SHADER_VISIBILITY visibility =
-                texture ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX;
-            D3D12_DESCRIPTOR_RANGE_TYPE type =
-                texture ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-            if (s->table_resource || p->ShaderVisibility != visibility ||
-                p->DescriptorTable.NumDescriptorRanges != 1 || !p->DescriptorTable.pDescriptorRanges)
+            if (p->DescriptorTable.NumDescriptorRanges != 1 || !p->DescriptorTable.pDescriptorRanges)
                 return OUT_OF_SCOPE;
             const D3D12_DESCRIPTOR_RANGE1 *range = p->DescriptorTable.pDescriptorRanges;
-            if (range->RangeType != type || range->NumDescriptors != 1 || range->RegisterSpace ||
-                range->BaseShaderRegister > 15 || !valid_flags(range->Flags, 1) ||
+            int texture = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            if ((!texture && range->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) ||
+                p->ShaderVisibility !=
+                    (texture ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX) ||
+                range->RegisterSpace || !range->NumDescriptors ||
+                range->NumDescriptors > (texture ? PW12_MAX_TEXTURES : 1u) ||
+                range->BaseShaderRegister > 16 - range->NumDescriptors || !valid_flags(range->Flags, 1) ||
                 (range->OffsetInDescriptorsFromTableStart &&
                  range->OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND))
                 return OUT_OF_SCOPE;
-            s->table_resource = texture ? PW12_IMAGE : PW12_UPLOAD;
-            s->table_index = i;
+            uint32_t mask = ((1u << range->NumDescriptors) - 1u) << range->BaseShaderRegister;
+            uint32_t *used = texture ? &srvs : &cbvs;
+            if (*used & mask)
+                return E_INVALIDARG;
+            *used |= mask;
+            s->table_mask |= 1u << i;
+            s->table_resource[i] = texture ? PW12_IMAGE : PW12_UPLOAD;
+            s->table_count[i] = range->NumDescriptors;
+            ++table_words;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             if (s->constant_words || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX ||
                 p->Constants.RegisterSpace || p->Constants.ShaderRegister > 15 ||
                 !p->Constants.Num32BitValues || p->Constants.Num32BitValues > PW12_MAX_ROOT_WORDS)
                 return OUT_OF_SCOPE;
+            if (cbvs & (1u << p->Constants.ShaderRegister))
+                return E_INVALIDARG;
+            cbvs |= 1u << p->Constants.ShaderRegister;
             s->constant_words = p->Constants.Num32BitValues;
             s->constant_index = i;
         } else {
@@ -67,13 +85,9 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
             ++raw;
         }
     }
-    if ((texture && !s->table_resource) || (raw && (s->table_resource || s->constant_words)) ||
-        s->constant_words + !!s->table_resource > PW12_MAX_ROOT_WORDS)
+    if ((samplers && !srvs) || (raw && (s->table_mask || s->constant_words)) ||
+        s->constant_words + table_words > PW12_MAX_ROOT_WORDS)
         return OUT_OF_SCOPE;
-    if (s->constant_words && s->table_resource == PW12_UPLOAD &&
-        d->pParameters[s->constant_index].Constants.ShaderRegister ==
-            d->pParameters[s->table_index].DescriptorTable.pDescriptorRanges->BaseShaderRegister)
-        return E_INVALIDARG;
     return S_OK;
 }
 static HRESULT serialize_root(const request *r, const uint8_t *payload, unsigned bytes, response *out,
@@ -81,31 +95,38 @@ static HRESULT serialize_root(const request *r, const uint8_t *payload, unsigned
     const unsigned count = r->a[0], flags = r->a[1], samplers = r->a[7];
     D3D_ROOT_SIGNATURE_VERSION version =
         r->a[6] ? (D3D_ROOT_SIGNATURE_VERSION)r->a[6] : D3D_ROOT_SIGNATURE_VERSION_1_0;
-    if (count > 2 || flags & ~PW12_ROOT_FLAGS || samplers > 1 ||
-        bytes != samplers * sizeof(struct pw12_sampler) || (samplers && !count) ||
+    if (count > 2 || flags & ~PW12_ROOT_FLAGS || samplers > PW12_MAX_SAMPLERS || (samplers && !count) ||
         (version != D3D_ROOT_SIGNATURE_VERSION_1_0 && version != D3D_ROOT_SIGNATURE_VERSION_1_1))
         return OUT_OF_SCOPE;
+    struct pw12_tables tables = {0};
+    unsigned sampler_bytes = samplers * sizeof(struct pw12_sampler);
+    int extended = bytes != sampler_bytes;
+    if (extended) {
+        if (bytes != sampler_bytes + sizeof(tables))
+            return E_INVALIDARG;
+        memcpy(&tables, payload + sampler_bytes, sizeof(tables));
+    }
     D3D12_ROOT_PARAMETER p[2] = {0};
     D3D12_ROOT_PARAMETER1 p1[2] = {0};
     D3D12_DESCRIPTOR_RANGE range[2] = {0};
     D3D12_DESCRIPTOR_RANGE1 range1[2] = {0};
-    D3D12_STATIC_SAMPLER_DESC sampler = {0};
-    if (samplers) {
+    D3D12_STATIC_SAMPLER_DESC sampler[PW12_MAX_SAMPLERS] = {0};
+    for (unsigned i = 0; i < samplers; ++i) {
         struct pw12_sampler value;
-        memcpy(&value, payload, sizeof(value));
-        sampler = (D3D12_STATIC_SAMPLER_DESC){value.filter,
-                                              value.address_u,
-                                              value.address_v,
-                                              value.address_w,
-                                              value.mip_bias,
-                                              value.anisotropy,
-                                              value.comparison,
-                                              value.border,
-                                              value.min_lod,
-                                              value.max_lod,
-                                              value.shader_register,
-                                              0,
-                                              D3D12_SHADER_VISIBILITY_PIXEL};
+        memcpy(&value, payload + i * sizeof(value), sizeof(value));
+        sampler[i] = (D3D12_STATIC_SAMPLER_DESC){value.filter,
+                                                 value.address_u,
+                                                 value.address_v,
+                                                 value.address_w,
+                                                 value.mip_bias,
+                                                 value.anisotropy,
+                                                 value.comparison,
+                                                 value.border,
+                                                 value.min_lod,
+                                                 value.max_lod,
+                                                 value.shader_register,
+                                                 0,
+                                                 D3D12_SHADER_VISIBILITY_PIXEL};
     }
     for (unsigned i = 0; i < count; ++i) {
         uint32_t value = (uint32_t)(r->x >> (32 * i)), offset = (uint32_t)(r->y >> (32 * i));
@@ -113,12 +134,15 @@ static HRESULT serialize_root(const request *r, const uint8_t *payload, unsigned
         D3D12_ROOT_PARAMETER_TYPE type = (D3D12_ROOT_PARAMETER_TYPE)r->a[2 + 2 * i];
         p[i].ParameterType = p1[i].ParameterType = type;
         if (type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-            D3D12_DESCRIPTOR_RANGE_TYPE kind =
-                samplers ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-            range[i] = (D3D12_DESCRIPTOR_RANGE){kind, 1, reg, 0, offset};
-            range1[i] = (D3D12_DESCRIPTOR_RANGE1){kind, 1, reg, 0, value, offset};
-            p[i].ShaderVisibility = p1[i].ShaderVisibility =
-                samplers ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX;
+            D3D12_DESCRIPTOR_RANGE_TYPE kind = extended   ? (D3D12_DESCRIPTOR_RANGE_TYPE)tables.type[i]
+                                               : samplers ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                                                          : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+            unsigned n = extended ? tables.count[i] : 1;
+            range[i] = (D3D12_DESCRIPTOR_RANGE){kind, n, reg, 0, offset};
+            range1[i] = (D3D12_DESCRIPTOR_RANGE1){kind, n, reg, 0, value, offset};
+            p[i].ShaderVisibility = p1[i].ShaderVisibility = kind == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                                                                 ? D3D12_SHADER_VISIBILITY_PIXEL
+                                                                 : D3D12_SHADER_VISIBILITY_VERTEX;
             p[i].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE){1, range + i};
             p1[i].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE1){1, range1 + i};
         } else if (type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
@@ -130,12 +154,12 @@ static HRESULT serialize_root(const request *r, const uint8_t *payload, unsigned
             p[i].ShaderVisibility = p1[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
     }
-    D3D12_ROOT_SIGNATURE_DESC1 decoded = {count, p1, samplers, samplers ? &sampler : NULL, flags};
+    D3D12_ROOT_SIGNATURE_DESC1 decoded = {count, p1, samplers, samplers ? sampler : NULL, flags};
     struct slot check = {0};
     TRY(validate_signature(&check, &decoded));
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC d = {.Version = version};
     if (version == D3D_ROOT_SIGNATURE_VERSION_1_0)
-        d.Desc_1_0 = (D3D12_ROOT_SIGNATURE_DESC){count, p, samplers, samplers ? &sampler : NULL, flags};
+        d.Desc_1_0 = (D3D12_ROOT_SIGNATURE_DESC){count, p, samplers, samplers ? sampler : NULL, flags};
     else
         d.Desc_1_1 = decoded;
     ID3DBlob *blob = NULL, *error = NULL;
@@ -177,7 +201,8 @@ static HRESULT write_view(const request *r, struct slot *heap) {
         if (!b->queue)
             continue;
         for (unsigned j = 0; j < b->view_count; j++) {
-            if (b->views[j].heap == heap && b->views[j].index == index)
+            if (b->views[j].heap == heap && index >= b->views[j].index &&
+                index - b->views[j].index < b->views[j].count)
                 return STILL_DRAWING;
         }
     }

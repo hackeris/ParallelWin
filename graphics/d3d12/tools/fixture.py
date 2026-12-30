@@ -34,30 +34,34 @@ code += (
     + ",".join(hex(x) for x in Path("transform.dxil").read_bytes())
     + "};\n"
 )
-for program in ("vertex", "texture", "constant"):
-    for stage in ["vs", "ps"]:
-        name = program + "_" + stage
-        subprocess.run(
-            [
-                os.environ.get("DXC", "dxc"),
-                "-T",
-                stage + "_6_0",
-                "-E",
-                stage + "_main",
-                "-O3",
-                "-Qstrip_debug",
-                "-Qstrip_reflect",
-                "-Fo",
-                name + ".dxil",
-                str(Path(os.environ["PW_TESTS"]) / (program + ".hlsl")),
-            ],
-            check=True,
-        )
-        code += (
-            "static const BYTE "
-            + name
-            + "[]={"
-            + ",".join(hex(x) for x in Path(name + ".dxil").read_bytes())
-            + "};\n"
-        )
+graphics = [
+    (program, stage, stage + "_main", program + "_" + stage)
+    for program in ("vertex", "texture", "constant", "pair")
+    for stage in ("vs", "ps")
+]
+graphics.append(("pair", "vs", "vs_constant", "pair_constant_vs"))
+for program, stage, entry, name in graphics:
+    subprocess.run(
+        [
+            os.environ.get("DXC", "dxc"),
+            "-T",
+            stage + "_6_0",
+            "-E",
+            entry,
+            "-O3",
+            "-Qstrip_debug",
+            "-Qstrip_reflect",
+            "-Fo",
+            name + ".dxil",
+            str(Path(os.environ["PW_TESTS"]) / (program + ".hlsl")),
+        ],
+        check=True,
+    )
+    code += (
+        "static const BYTE "
+        + name
+        + "[]={"
+        + ",".join(hex(x) for x in Path(name + ".dxil").read_bytes())
+        + "};\n"
+    )
 Path("fixture.h").write_text(code)

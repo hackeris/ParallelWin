@@ -53,7 +53,8 @@ struct slot {
     uint32_t root, param_count, param_type[2], initial_pso, element_end;
     uint32_t saved_count, saved_capacity;
     unsigned sampled;
-    unsigned table_resource, table_index, constant_words, constant_index;
+    unsigned table_mask, table_resource[2], table_count[2];
+    unsigned constant_words, constant_index;
     D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
     unsigned depth_format, depth_writes;
     struct pw12_range *views;
@@ -72,7 +73,7 @@ struct batch {
     unsigned view_count;
     struct {
         struct slot *heap;
-        unsigned index;
+        unsigned index, count;
     } views[PW12_MAX_COMMANDS];
 };
 static struct slot slots[PW12_MAX_OBJECTS];
@@ -765,7 +766,7 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
         if (n <= sizeof(r))
             return -1;
     } else if (r.op == PW12_SERIALIZE) {
-        if (n != sizeof(r) && n != sizeof(r) + sizeof(struct pw12_sampler))
+        if (n > sizeof(r) + PW12_MAX_SAMPLERS * sizeof(struct pw12_sampler) + sizeof(struct pw12_tables))
             return -1;
     } else if (n != sizeof(r))
         return -1;

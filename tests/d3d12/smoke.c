@@ -31,6 +31,7 @@ static FILE *logfile;
 #include "index-test.inc"
 #include "geometry-test.inc"
 #include "region-test.inc"
+#include "pair-test.inc"
 #include "pitch-test.inc"
 #include "depth-test.inc"
 #include "blend-test.inc"
@@ -178,7 +179,7 @@ static int exercise(create_fn create) {
         if (rc)
             return rc;
     }
-    if (pitch_test(dev, queue))
+    if (pair_test(dev, queue) || pitch_test(dev, queue))
         return 2;
     if (region_test(dev, queue, DXGI_FORMAT_R8G8B8A8_UNORM) ||
         region_test(dev, queue, DXGI_FORMAT_B8G8R8A8_UNORM))

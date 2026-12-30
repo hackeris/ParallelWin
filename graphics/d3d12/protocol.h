@@ -105,6 +105,14 @@ enum pw12_command {
  * at a[2]. Each 32-bit lane of x holds flags or a root constant count.
  * The corresponding lane of y holds a descriptor range offset. An optional
  * immutable pixel sampler follows the header. Register space is zero. */
+/* The optional serializer suffix records the exact type and size of each
+ * range when a mixed table layout or adjacent texture pair is requested.
+ * A legacy single-view packet omits this suffix. */
+#define PW12_MAX_TEXTURES 2u
+#define PW12_MAX_SAMPLERS 2u
+struct pw12_tables {
+    uint32_t type[2], count[2];
+};
 struct pw12_sampler {
     uint32_t filter, address_u, address_v, address_w;
     float mip_bias;
@@ -126,9 +134,8 @@ struct pw12_rows {
 struct pw12_range {
     uint32_t resource, offset, size;
 };
-/* The only root SRV/UAV descriptors supported are raw addresses. For a
- * descriptor table the immutable pixel sampler selects a Texture2D SRV,
- * while a table without a sampler selects a vertex-visible CBV. */
+/* Texture tables use pixel-visible static samplers. A vertex constant
+ * buffer occupies a separate root parameter. */
 #define PW12_ROOT_FLAGS                                                                                        \
     (D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |                                            \
      D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |                                                \
@@ -220,6 +227,7 @@ PW12_STATIC_ASSERT(sizeof(struct pw12_reply) == 64, "wire reply");
 PW12_STATIC_ASSERT(sizeof(struct pw12_cmd) == 64, "wire command");
 PW12_STATIC_ASSERT(sizeof(struct pw12_element) == 64, "vertex element");
 PW12_STATIC_ASSERT(sizeof(struct pw12_sampler) == 44, "static sampler");
+PW12_STATIC_ASSERT(sizeof(struct pw12_tables) == 16, "table layout");
 PW12_STATIC_ASSERT(sizeof(struct pw12_range) == 12, "upload range");
 PW12_STATIC_ASSERT(sizeof(struct pw12_rows) == 8, "strided upload");
 PW12_STATIC_ASSERT(sizeof(struct pw12_depth) == 16, "depth state");

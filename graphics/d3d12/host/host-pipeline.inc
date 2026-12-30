@@ -101,7 +101,7 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
         return E_INVALIDARG;
     s->root = r->a[0];
     if (s->kind == PW12_COMPUTE) {
-        if (root->table_resource || root->constant_words || !dxbc(payload, bytes, 0))
+        if (root->table_mask || root->constant_words || !dxbc(payload, bytes, 0))
             return E_INVALIDARG;
         D3D12_COMPUTE_PIPELINE_STATE_DESC p = {
             .pRootSignature = root->as.root, .CS = {payload, bytes}, .NodeMask = (UINT)r->x};
@@ -111,7 +111,7 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     unsigned extra = (r->a[5] & PW12_PSO_DEPTH) ? sizeof(struct pw12_depth) : 0;
     if (r->a[5] & PW12_PSO_BLEND)
         extra += sizeof(struct pw12_blend);
-    if ((root->param_count && !root->table_resource && !root->constant_words) || !valid_color(r->a[1]) ||
+    if ((root->param_count && !root->table_mask && !root->constant_words) || !valid_color(r->a[1]) ||
         r->a[2] > bytes || r->a[3] > bytes - r->a[2] || r->y > PW12_MAX_INPUT ||
         r->y * sizeof(struct pw12_element) + extra != bytes - r->a[2] - r->a[3] || !dxbc(payload, r->a[2], 0) ||
         !dxbc(payload + r->a[2], r->a[3], 0) || r->a[4] < D3D12_CULL_MODE_NONE ||
@@ -180,8 +180,12 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
 }
 #include "host-upload.inc"
 struct command_state {
-    struct slot *pso, *graphics, *compute, *rtv, *view_heap, *view;
-    unsigned index;
+    struct slot *pso, *graphics, *compute, *rtv, *view_heap;
+    struct {
+        struct slot *view[PW12_MAX_TEXTURES];
+        unsigned index;
+        int pinned;
+    } tables[2];
     struct slot *dsv;
     unsigned depth_read_only;
     struct slot *index_buffer, *vertex_buffer;
@@ -208,7 +212,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             return E_INVALIDARG;
         if (c->op == PW12_ROOT_GFX) {
             if (st->graphics != s) {
-                st->view = NULL;
+                memset(st->tables, 0, sizeof(st->tables));
                 st->constant_mask = 0;
             }
             st->graphics = s;
@@ -244,7 +248,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (!s || s->kind != PW12_HEAP || !s->views)
             return E_INVALIDARG;
         if (st->view_heap != s)
-            st->view = NULL;
+            memset(st->tables, 0, sizeof(st->tables));
         st->view_heap = s;
         break;
     case PW12_ROOT_CONSTANTS:
@@ -254,16 +258,23 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             return E_INVALIDARG;
         st->constant_mask |= ((1ull << c->aux) - 1) << c->other;
         return S_OK;
-    case PW12_SET_TABLE:
-        if (!s || s != st->view_heap || !st->graphics || !st->graphics->table_resource || c->aux >= s->w ||
-            c->a[0] != st->graphics->table_index)
+    case PW12_SET_TABLE: {
+        unsigned param = c->a[0];
+        if (!s || s != st->view_heap || !st->graphics || param >= 2 ||
+            !(st->graphics->table_mask & (1u << param)) || c->aux >= s->w ||
+            st->graphics->table_count[param] > s->w - c->aux)
             return E_INVALIDARG;
-        st->view = get(s->views[c->aux].resource, st->graphics->table_resource);
-        if (!st->view || (st->view->kind == PW12_IMAGE && !st->view->sampled))
-            return E_INVALIDARG;
-        st->index = c->aux;
-        b->pinned[st->view - slots] = 1;
+        for (unsigned i = 0; i < st->graphics->table_count[param]; ++i) {
+            struct slot *view = get(s->views[c->aux + i].resource, st->graphics->table_resource[param]);
+            if (!view || (view->kind == PW12_IMAGE && !view->sampled))
+                return E_INVALIDARG;
+            st->tables[param].view[i] = view;
+            b->pinned[view - slots] = 1;
+        }
+        st->tables[param].index = c->aux;
+        st->tables[param].pinned = 0;
         break;
+    }
     case PW12_BLEND_FACTOR:
         for (unsigned i = 0; i < 4; ++i)
             if (!isfinite(c->rgba[i]))
@@ -341,14 +352,28 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         }
         if (st->constant_mask != (1ull << st->graphics->constant_words) - 1)
             return E_INVALIDARG;
-        if (st->graphics->table_resource) {
-            unsigned state = st->graphics->table_resource == PW12_IMAGE
+        for (unsigned param = 0; param < st->graphics->param_count; ++param) {
+            unsigned count = st->graphics->table_count[param];
+            if (!count)
+                continue;
+            unsigned state = st->graphics->table_resource[param] == PW12_IMAGE
                                  ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                                  : D3D12_RESOURCE_STATE_GENERIC_READ;
-            if (!st->view || states[st->view - slots] != state || b->view_count >= PW12_MAX_COMMANDS)
-                return E_INVALIDARG;
-            b->views[b->view_count].heap = st->view_heap;
-            b->views[b->view_count++].index = st->index;
+            for (unsigned i = 0; i < count; ++i) {
+                struct slot *view = st->tables[param].view[i];
+                if (!view || states[view - slots] != state)
+                    return E_INVALIDARG;
+            }
+            /* One reference per table binding, independent of draw count.
+             * Protect every slot in the range until queue retirement. */
+            if (!st->tables[param].pinned) {
+                if (b->view_count >= PW12_MAX_COMMANDS)
+                    return E_INVALIDARG;
+                b->views[b->view_count].heap = st->view_heap;
+                b->views[b->view_count].index = st->tables[param].index;
+                b->views[b->view_count++].count = count;
+                st->tables[param].pinned = 1;
+            }
         }
         if (c->a[0] > 65536 || c->a[1] > 1024)
             return OUT_OF_SCOPE;
