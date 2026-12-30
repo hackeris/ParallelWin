@@ -67,6 +67,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `vulkan-dual-window` 同时呈现两个窗口，销毁其中一条交换链后继续核对另一条的像素。
 - `gl-present` 对照 OpenGL 读回、窗口像素和桌面截图，并在调整窗口尺寸后重测。`gl-cover` 验证遮挡和恢复，`gl-sparse` 验证相距较远的 OpenGL 和 GDI 窗口同时更新。
 - `gl-shader-shapes` 检查着色器中的嵌套结构体、矩阵缩放和一维数组纹理的各级尺寸。不同形状的矩阵转换要保留公共区域，新增元素按单位矩阵填充。
+- `gl-integer-sampling` 验证有符号和无符号整数纹理的精确采样，包括寻址、数组层、边框、分量重排和 mip 选择。`gl-shader-expressions` 检查重载解析和动态索引写入，确保带副作用的表达式只执行一次。
 - `gl-primitive-restart` 对照 14 种图元和三种索引宽度的绘制结果。每次遇到重启索引，当前分段末尾不完整的图元都必须丢弃。测试覆盖客户端数组、索引缓冲区、单次和批量间接绘制。
 - `gl-indirect` 同时检查窗口像素和变换反馈，覆盖起始实例、索引偏移、间接批量绘制、非对齐输入、实例分频和无效命令。默认 ICD 用 GL 缓冲区已有的副本读取命令。输入能直接绑定时，同一批次共享绘制状态，按命令调用 Direct3D 11 的实例绘制。
 - `gl-finish` 在单缓冲和双缓冲窗口中分别验证同步。调用 `glFinish` 返回时，此前插入的栅栏必须已完成。`glFlush` 只需保证工作已提交。
@@ -80,6 +81,12 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `vulkan-descriptor-stream` 在两个逻辑设备上交替分配不同布局的描述符集，覆盖并发写入、描述符复制和重置后重新分配。计算着色器的 3078 个结果都应与 CPU 计算一致。
 
 需要验证 WGSL 计算、片元存储写入和 sRGB 视图时，可运行[独立的 wgpu Vulkan 测试](../tests/wgpu-vulkan/README.md)。
+
+### Blender 实体视图
+
+将 [Blender 测试脚本](../tests/blender) 中的两个文件放到同一个目录，在 Windows 中运行 `viewport.cmd "Blender 可执行文件的完整路径"`。解压的 `blender-3.6.23-windows-x64` 目录与脚本同级时可直接运行 `viewport.cmd`。
+
+脚本以出厂配置启动一个独立的 Blender 进程，禁用自动执行并关闭声音。它使用默认立方体，先显示左侧红色方块，再把它旋转、移动到右侧并改为青色。脚本检查两张视口图中的颜色和位置，成功时 `result/status.txt` 末行包含 `PW_BLENDER OK pixels True True`。核对 `INIT` 行的设备和驱动，另看 `window-1.png` 和 `window-2.png` 确认整个窗口显示正常。部分驱动不支持交换后读取前缓冲区，此时请直接检查屏幕上的窗口。
 
 ### Godot Vulkan
 

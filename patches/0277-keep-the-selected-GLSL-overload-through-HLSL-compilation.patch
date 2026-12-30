@@ -1,0 +1,39 @@
+diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
+--- a/driver/glicd/glsl.cpp
++++ b/driver/glicd/glsl.cpp
+@@ -160,7 +160,7 @@
+ 
+ private:
+     struct Symbol { Type type; string name; std::optional<long long> known; bool block = false; };
+-    struct Function { Type result; vector<Type> args; vector<bool> writes; };
++    struct Function { Type result; vector<Type> args; vector<bool> writes; string target; };
+ 
+     Shader out_;
+     vector<Token> t_;
+@@ -805,7 +805,7 @@
+                 if (a[k].t != best->args[k] && !best->writes[k] && best->args[k].number()) v = cast(a[k], best->args[k]);
+                 s += (s.empty() ? "" : ", ") + v;
+             }
+-            return made(f + "_(" + s + ")", best->result);
++            return made(best->target + "(" + s + ")", best->result);
+         }
+         if (!a.empty() && a[0].t.base == Base::Sampler) return sample(f, a);
+         if (f == "ftransform") {
+@@ -1060,8 +1060,15 @@
+         }
+         want(")");
+         auto& all = functions_[n];
+-        if (std::none_of(all.begin(), all.end(), [&](auto& o) { return o.args == f.args; })) all.push_back(f);
+-        const string head = hlsl(result) + " " + n + "_(" + s + ")";
++        // The parser already selects a GLSL signature. Do not let HLSL pick
++        // a different overload for literals or shift expressions. Prototypes
++        // and definitions of the same signature must share a target.
++        const auto found = std::find_if(all.begin(), all.end(), [&](const auto& o) { return o.args == f.args; });
++        if (found == all.end()) {
++            f.target = n + "_" + (all.empty() ? "" : to_string(all.size()));
++            all.push_back(f);
++        } else f.target = found->target;
++        const string head = hlsl(result) + " " + f.target + "(" + s + ")";
+         if (take(";")) put(head + ";\n");
+         else {
+             returns_ = result;
