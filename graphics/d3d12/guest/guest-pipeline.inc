@@ -61,15 +61,18 @@ static struct pw12_blend encode_blend(const D3D12_RENDER_TARGET_BLEND_DESC *rt) 
 static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
     ID3D12Device *This, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state) {
     if (!desc || !kind_of(desc->pRootSignature, PW12_ROOT) || !desc->VS.pShaderBytecode ||
-        !desc->PS.pShaderBytecode || !desc->VS.BytecodeLength || !desc->PS.BytecodeLength ||
+        !desc->VS.BytecodeLength ||
+        (desc->NumRenderTargets
+             ? (!desc->PS.pShaderBytecode || !desc->PS.BytecodeLength)
+             : (!(O->dev.features & PW12_DEPTH_ONLY) || desc->PS.BytecodeLength ||
+                desc->DSVFormat != DXGI_FORMAT_D32_FLOAT || !desc->DepthStencilState.DepthEnable)) ||
         desc->VS.BytecodeLength > PW12_MAX_READ ||
         desc->PS.BytecodeLength > PW12_MAX_READ - desc->VS.BytecodeLength || desc->DS.BytecodeLength ||
         desc->HS.BytecodeLength || desc->GS.BytecodeLength || desc->StreamOutput.NumEntries ||
         desc->StreamOutput.NumStrides || desc->InputLayout.NumElements > PW12_MAX_INPUT ||
         desc->IBStripCutValue || desc->PrimitiveTopologyType < D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
-        desc->PrimitiveTopologyType > D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || !desc->NumRenderTargets ||
-        desc->NumRenderTargets > 2 || desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality ||
-        desc->NodeMask > 1 ||
+        desc->PrimitiveTopologyType > D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || desc->NumRenderTargets > 2 ||
+        desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality || desc->NodeMask > 1 ||
         (desc->DSVFormat != DXGI_FORMAT_UNKNOWN && desc->DSVFormat != DXGI_FORMAT_D32_FLOAT) ||
         (desc->DepthStencilState.DepthEnable && desc->DSVFormat == DXGI_FORMAT_UNKNOWN) ||
         desc->DepthStencilState.StencilEnable || desc->BlendState.AlphaToCoverageEnable ||
@@ -84,7 +87,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
         return UNSUPPORTED;
     req r = MAKE(PW12_GRAPHICS, 0);
     r.a[0] = ((obj *)desc->pRootSignature)->id;
-    r.a[1] = desc->RTVFormats[0];
+    r.a[1] = desc->NumRenderTargets ? desc->RTVFormats[0] : DXGI_FORMAT_UNKNOWN;
     r.a[2] = (unsigned)desc->VS.BytecodeLength;
     r.a[3] = (unsigned)desc->PS.BytecodeLength;
     r.a[4] = desc->RasterizerState.CullMode;
@@ -94,7 +97,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
     if (desc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT)
         r.a[5] |= PW12_PSO_POINT;
     r.a[6] = desc->SampleMask;
-    r.a[7] = desc->BlendState.RenderTarget[0].RenderTargetWriteMask;
+    r.a[7] = desc->NumRenderTargets ? desc->BlendState.RenderTarget[0].RenderTargetWriteMask : 0;
     r.x = desc->NodeMask;
     r.y = desc->InputLayout.NumElements;
     if (r.y && (!desc->InputLayout.pInputElementDescs ||
@@ -106,11 +109,11 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
         r.a[5] |= PW12_PSO_DEPTH;
         n += sizeof(struct pw12_depth);
     }
-    if (desc->BlendState.RenderTarget[0].BlendEnable) {
+    if (desc->NumRenderTargets && desc->BlendState.RenderTarget[0].BlendEnable) {
         r.a[5] |= PW12_PSO_BLEND;
         n += sizeof(struct pw12_blend);
     }
-    if (desc->BlendState.IndependentBlendEnable)
+    if (desc->NumRenderTargets && desc->BlendState.IndependentBlendEnable)
         r.a[5] |= PW12_PSO_INDEPENDENT_BLEND;
     if (desc->NumRenderTargets == 2) {
         r.a[5] |= PW12_PSO_MRT;
@@ -122,7 +125,8 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
     if (!program)
         return E_OUTOFMEMORY;
     memcpy(program, desc->VS.pShaderBytecode, r.a[2]);
-    memcpy(program + r.a[2], desc->PS.pShaderBytecode, r.a[3]);
+    if (r.a[3])
+        memcpy(program + r.a[2], desc->PS.pShaderBytecode, r.a[3]);
     for (unsigned i = 0; i < r.y; ++i) {
         const D3D12_INPUT_ELEMENT_DESC *in = desc->InputLayout.pInputElementDescs + i;
         struct pw12_element e = {.index = in->SemanticIndex,
@@ -231,6 +235,18 @@ static void STDMETHODCALLTYPE GraphicsCommandList_IASetPrimitiveTopology(
     if (c)
         c->a[0] = primitive_topology;
 }
+static void STDMETHODCALLTYPE GraphicsCommandList_OMSetStencilRef(ID3D12GraphicsCommandList *This,
+                                                                  UINT reference) {
+    /* The reference is dynamic command-list state even when the bound
+     * pipeline disables the stencil test. Keep it across PSO changes. */
+    if (!(O->owner->dev.features & PW12_STENCIL_REFERENCE)) {
+        O->fault = UNSUPPORTED;
+        return;
+    }
+    cmd *c = record(O, PW12_STENCIL_REF);
+    if (c)
+        c->a[0] = reference;
+}
 static void STDMETHODCALLTYPE GraphicsCommandList_OMSetBlendFactor(ID3D12GraphicsCommandList *This,
                                                                    const FLOAT blend_factor[4]) {
     cmd *c = record(O, PW12_BLEND_FACTOR);
@@ -245,27 +261,31 @@ static void STDMETHODCALLTYPE GraphicsCommandList_OMSetRenderTargets(
     ID3D12GraphicsCommandList *This, UINT render_target_descriptor_count,
     const D3D12_CPU_DESCRIPTOR_HANDLE *render_target_descriptors, WINBOOL single_descriptor_handle,
     const D3D12_CPU_DESCRIPTOR_HANDLE *depth_stencil_descriptor) {
-    if (!render_target_descriptor_count && !depth_stencil_descriptor) {
-        record(O, PW12_RTV);
+    if (render_target_descriptor_count > 2 || (render_target_descriptor_count && !render_target_descriptors)) {
+        O->fault = E_INVALIDARG;
         return;
     }
-    if (!render_target_descriptor_count || render_target_descriptor_count > 2 || !render_target_descriptors) {
-        O->fault = E_INVALIDARG;
+    if (!render_target_descriptor_count && depth_stencil_descriptor &&
+        !(O->owner->dev.features & PW12_DEPTH_ONLY)) {
+        O->fault = UNSUPPORTED;
         return;
     }
     uint32_t index = 0;
-    obj *h = lookup_rtv(*render_target_descriptors, &index);
-    if (!h || !h->heap.attachments[index].target) {
-        O->fault = E_INVALIDARG;
-        return;
-    }
+    obj *h = NULL;
     cmd *c = record(O, render_target_descriptor_count == 2 ? PW12_RTV_PAIR : PW12_RTV);
     if (!c)
         return;
-    c->id = h->heap.attachments[index].target;
-    c->a[4] = h->heap.attachments[index].color_format;
-    c->other = h->id;
-    c->aux = index;
+    if (render_target_descriptor_count) {
+        h = lookup_rtv(*render_target_descriptors, &index);
+        if (!h || !h->heap.attachments[index].target) {
+            O->fault = E_INVALIDARG;
+            return;
+        }
+        c->id = h->heap.attachments[index].target;
+        c->a[4] = h->heap.attachments[index].color_format;
+        c->other = h->id;
+        c->aux = index;
+    }
     if (render_target_descriptor_count == 2) {
         /* A contiguous range supplies just one handle. Resolve the next
          * slot in that heap without reading a second handle from the app. */

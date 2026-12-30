@@ -44,7 +44,7 @@ static HRESULT descriptor_layout(struct descriptor_ranges ranges, D3D12_DESCRIPT
                     w->binding = (struct pw12_range){heap->heap.attachments[index].target,
                                                      heap->heap.attachments[index].read_only,
                                                      heap->heap.attachments[index].color_format};
-                if (!w->binding.resource)
+                if (!w->binding.resource && !(heap->heap.bindings && null_texture_view(w->binding)))
                     return E_INVALIDARG;
             } else {
                 w->heap = heap->id;

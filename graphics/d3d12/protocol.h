@@ -38,6 +38,14 @@
 /* QUEUE replies include ticks/second in x. QUERY_HEAP uses a[2] for
  * the D3D12 heap type. Zero still denotes an occlusion heap. */
 #define PW12_TIMESTAMPS 16384u
+/* A graphics pipeline with no color format and no pixel bytecode has
+ * a depth attachment only. Sampling a typeless D32 image also requires
+ * the driver to accept the combined attachment + sampled image usage. */
+#define PW12_DEPTH_ONLY 32768u
+#define PW12_SAMPLED_DEPTH 65536u
+#define PW12_STENCIL_REFERENCE 131072u
+#define PW12_LIST_GROUPS 262144u
+#define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
 #define PW12_UPLOAD_BYTES (2u << 20)
 #define PW12_MAX_BYTES 65536u
@@ -190,7 +198,12 @@ enum pw12_command {
     PW12_END_QUERY,
     PW12_RESOLVE_QUERY,
     /* id = source buffer, aux = operation. A zero ID clears predication. */
-    PW12_SET_PREDICATION
+    PW12_SET_PREDICATION,
+    PW12_STENCIL_REF,
+    /* List boundaries in one EXECUTE. The first list uses the request
+     * header as usual. Later ones carry id, allocator in other, initial
+     * PSO in aux, allocator epoch in a[0:1] and list serial in offset. */
+    PW12_NEXT_LIST
 };
 /* PW12_SERIALIZE uses one (type, register) pair per parameter beginning
  * at a[2]. Each 32-bit lane of x holds flags or a root constant count.

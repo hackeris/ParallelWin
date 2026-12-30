@@ -5,10 +5,19 @@
 static inline int opaque_color(unsigned format) {
     return format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
 }
+static inline int depth_format(unsigned format) {
+    return format == DXGI_FORMAT_D32_FLOAT || format == DXGI_FORMAT_R32_TYPELESS;
+}
 static inline int valid_color(unsigned format) {
     return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM ||
            format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
            opaque_color(format) || format == DXGI_FORMAT_R8_UNORM;
+}
+/* An explicit null Texture2D has no resource and carries its typed
+ * format. An unwritten slot is all zero and remains distinguishable. */
+static inline int null_texture_view(struct pw12_range binding) {
+    return !binding.resource && !binding.size &&
+           (valid_color(binding.offset) || binding.offset == DXGI_FORMAT_R32_FLOAT);
 }
 static inline unsigned color_view(unsigned resource, unsigned view) {
     if (!valid_color(resource))
@@ -85,7 +94,8 @@ static inline unsigned format_caps(uint64_t caps, unsigned format) {
 
 /* Both sides reject unsupported allocation requests before asking the
  * driver about an image. A zero format denotes an untyped buffer. */
-static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_t caps, unsigned blocks) {
+static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_t caps, unsigned blocks,
+                                        unsigned features) {
     if (!a->width || !a->height || !a->mips)
         return 0;
     if (!a->format)
@@ -94,6 +104,9 @@ static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_
                 (a->flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS && a->width <= PW12_MAX_READ));
     if (a->width > PW12_MAX_DIMENSION || a->height > PW12_MAX_DIMENSION)
         return 0;
+    if (a->format == DXGI_FORMAT_R32_TYPELESS)
+        return (features & PW12_SAMPLED_DEPTH) && a->mips == 1 &&
+               a->flags == D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     if (a->format == DXGI_FORMAT_D32_FLOAT)
         return (format_caps(caps, a->format) & PW12_CAP_DEPTH) &&
                (a->flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ==

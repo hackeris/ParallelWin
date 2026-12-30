@@ -117,6 +117,8 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
                 *used |= mask;
             }
             s->table_mask |= 1u << i;
+            if (p->ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL)
+                s->pixel_tables |= 1u << i;
             if (n == 2)
                 s->table_prefix |= 1u << i;
             s->table_kind[i] = ranges[n - 1].RangeType;
@@ -407,8 +409,13 @@ static struct slot *view_resource(struct pw12_range binding) {
 static HRESULT validate_view(struct slot *heap, unsigned index, struct pw12_range binding) {
     const int cbv = binding.size != 0;
     struct slot *resource = view_resource(binding);
-    if (!heap || heap->kind != PW12_HEAP || !heap->views || index >= heap->w || !resource)
+    if (!heap || heap->kind != PW12_HEAP || !heap->views || index >= heap->w)
         return E_INVALIDARG;
+    if (!resource) {
+        if (!null_texture_view(binding))
+            return E_INVALIDARG;
+        return heap->inflight ? can_change_descriptor(heap, index) : S_OK;
+    }
     if (cbv) {
         if (!pw12_cbv_range(binding.offset, binding.size) || binding.offset > resource->w ||
             binding.size > resource->w - binding.offset)
@@ -424,8 +431,15 @@ static HRESULT apply_view(struct slot *heap, unsigned index, struct pw12_range b
         return S_OK;
     const int cbv = binding.size != 0;
     struct slot *resource = view_resource(binding);
-    if (!resource)
-        return E_INVALIDARG;
+    if (!resource) {
+        /* This profile cannot execute a shader reading a null descriptor.
+         * Keep explicit nulls in metadata for inactive tables only.
+         * use_table rejects a reachable null before recording to Vulkan. */
+        if (!null_texture_view(binding))
+            return E_INVALIDARG;
+        heap->views[index] = binding;
+        return S_OK;
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE cpu;
     heap->as.heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap->as.heap, &cpu);
     cpu.ptr +=
@@ -436,7 +450,9 @@ static HRESULT apply_view(struct slot *heap, unsigned index, struct pw12_range b
             .SizeInBytes = binding.size};
         ID3D12Device_CreateConstantBufferView(device, &desc, cpu);
     } else {
-        D3D12_SHADER_RESOURCE_VIEW_DESC desc = {.Format = (DXGI_FORMAT)resource->format,
+        DXGI_FORMAT format = resource->format == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_R32_FLOAT
+                                                                          : (DXGI_FORMAT)resource->format;
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc = {.Format = format,
                                                 .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
                                                 .Shader4ComponentMapping =
                                                     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,

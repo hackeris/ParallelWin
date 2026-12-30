@@ -44,6 +44,7 @@ static FILE *logfile;
 #include "blend-test.inc"
 #include "mrt-test.inc"
 #include "bundle-test.inc"
+#include "shadow-test.inc"
 #include "vertex-test.inc"
 #endif
 static int exercise(create_fn create) {
@@ -192,6 +193,11 @@ static int exercise(create_fn create) {
         if (rc)
             return rc;
     }
+    if (test_shadow) {
+        const struct draw_case shadow = {.label = "shadow", .texture = 2, .shadow = 1};
+        if (vertex_test(dev, queue, &shadow))
+            return 2;
+    }
     if (pair_test(dev, queue, 0, 0) || pair_test(dev, queue, 1, 0) || pair_test(dev, queue, 0, 1) ||
         pair_test(dev, queue, 1, 1) || pitch_test(dev, queue) || mrt_test(dev, queue, 0, 0) ||
         mrt_test(dev, queue, 1, 0) || mrt_test(dev, queue, 0, 1) || mrt_test(dev, queue, 1, 1) ||
@@ -236,6 +242,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         test_queries |= !strcmp(argv[i], "--queries");
         test_timestamps |= !strcmp(argv[i], "--timestamps");
+        test_shadow |= !strcmp(argv[i], "--shadow");
     }
 #endif
     WCHAR path[32768];

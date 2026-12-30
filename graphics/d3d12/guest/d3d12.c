@@ -761,8 +761,9 @@ static void STDMETHODCALLTYPE Device_CreateDepthStencilView(ID3D12Device *This, 
                                                             D3D12_CPU_DESCRIPTOR_HANDLE descriptor) {
     uint32_t index;
     obj *heap = lookup_descriptor(descriptor.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, &index);
-    if (!heap || !kind_of(resource, PW12_IMAGE) ||
-        ((obj *)resource)->resource.desc.Format != DXGI_FORMAT_D32_FLOAT ||
+    if (!heap || !kind_of(resource, PW12_IMAGE) || !depth_format(((obj *)resource)->resource.desc.Format) ||
+        (((obj *)resource)->resource.desc.Format == DXGI_FORMAT_R32_TYPELESS &&
+         (!desc || desc->Format != DXGI_FORMAT_D32_FLOAT)) ||
         (desc && ((desc->Format != DXGI_FORMAT_UNKNOWN && desc->Format != DXGI_FORMAT_D32_FLOAT) ||
                   desc->ViewDimension != D3D12_DSV_DIMENSION_TEXTURE2D || desc->Texture2D.MipSlice ||
                   (desc->Flags & ~D3D12_DSV_FLAG_READ_ONLY_DEPTH)))) {
@@ -825,7 +826,7 @@ Device_GetResourceAllocationInfo(ID3D12Device *This, D3D12_RESOURCE_ALLOCATION_I
         }
         items[i] = (struct pw12_allocation){(unsigned)d->Width, d->Height, (uint16_t)d->Format,
                                             (uint16_t)levels, d->Flags};
-        if (!pw12_valid_allocation(&items[i], O->dev.typed_caps, O->dev.sampled_blocks))
+        if (!pw12_valid_allocation(&items[i], O->dev.typed_caps, O->dev.sampled_blocks, O->dev.features))
             goto done;
     }
     if (buffers)
@@ -861,18 +862,23 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         desc = &depth;
     }
     if (!heap_properties || !simple_resource(desc) || heap_flags ||
-        (optimized_clear_value && desc->Format != DXGI_FORMAT_D32_FLOAT) ||
-        heap_properties->CreationNodeMask > 1 || heap_properties->VisibleNodeMask > 1 ||
-        heap_properties->CPUPageProperty || heap_properties->MemoryPoolPreference)
+        (optimized_clear_value && !depth_format(desc->Format)) || heap_properties->CreationNodeMask > 1 ||
+        heap_properties->VisibleNodeMask > 1 || heap_properties->CPUPageProperty ||
+        heap_properties->MemoryPoolPreference)
         return UNSUPPORTED;
     req r = {0};
-    if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && desc->Format == DXGI_FORMAT_D32_FLOAT) {
+    if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && depth_format(desc->Format)) {
+        BOOL sample = desc->Format == DXGI_FORMAT_R32_TYPELESS;
+        if (sample &&
+            (!(O->dev.features & PW12_SAMPLED_DEPTH) || desc->Flags != D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            return UNSUPPORTED;
         if (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc->Width > PW12_MAX_DIMENSION ||
             desc->Height > PW12_MAX_DIMENSION || desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
             (desc->Flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) !=
                 D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL ||
             (initial_state != D3D12_RESOURCE_STATE_DEPTH_WRITE &&
-             initial_state != D3D12_RESOURCE_STATE_DEPTH_READ && initial_state != D3D12_RESOURCE_STATE_COMMON))
+             initial_state != D3D12_RESOURCE_STATE_DEPTH_READ && initial_state != D3D12_RESOURCE_STATE_COMMON &&
+             (!sample || initial_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)))
             return UNSUPPORTED;
         r.op = PW12_IMAGE;
         r.a[0] = (uint32_t)desc->Width;
@@ -883,7 +889,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         r.x = desc->MipLevels;
         r.a[5] = desc->Flags;
         if (optimized_clear_value) {
-            if (optimized_clear_value->Format != desc->Format)
+            if (optimized_clear_value->Format != DXGI_FORMAT_D32_FLOAT)
                 return E_INVALIDARG;
             r.a[6] = 1;
             memcpy(r.a + 7, &optimized_clear_value->DepthStencil.Depth, sizeof(float));
@@ -1273,14 +1279,19 @@ static HRESULT send_recording(req request, const cmd *commands, unsigned prefix,
     request.op = PW12_EXECUTE;
     return send_packet(request, commands + prefix, bytes, ranges, attached, NULL, NULL);
 }
-static HRESULT prepare_submission(req request, const obj *list, struct upload_range *ranges, uint32_t *packed) {
+static HRESULT prepare_submission(req request, const cmd *commands, unsigned features,
+                                  struct upload_range *ranges, uint32_t *packed) {
     const cmd *index_view = NULL;
     unsigned count = 0;
-    for (unsigned i = 0; i < list->list.count; i++) {
-        const cmd *c = &list->list.commands[i];
+    for (unsigned i = 0; i < request.a[1]; i++) {
+        const cmd *c = &commands[i];
         uint32_t id = c->id;
         uint64_t begin = c->offset, n;
         struct pw12_rows rows = {0};
+        if (c->op == PW12_NEXT_LIST) {
+            index_view = NULL;
+            continue;
+        }
         if (c->op == PW12_INDEX_BUFFER) {
             index_view = c->id ? c : NULL;
             continue;
@@ -1319,7 +1330,7 @@ static HRESULT prepare_submission(req request, const obj *list, struct upload_ra
             begin += (uint64_t)(box.top / unit) * c->a[0] + box.left / unit * stride;
             unsigned width = (box.right - box.left) / unit * stride, height = (box.bottom - box.top) / unit;
             n = (uint64_t)(height - 1) * c->a[0] + width;
-            if ((list->owner->dev.features & PW12_BATCHED_ROWS) && height > 1 && width < c->a[0])
+            if ((features & PW12_BATCHED_ROWS) && height > 1 && width < c->a[0])
                 rows = (struct pw12_rows){c->a[0], width};
         } else if (c->op == PW12_COPY_BUFFER || c->op == PW12_VERTEX_BUFFER)
             n = c->a[0];
@@ -1352,12 +1363,11 @@ static HRESULT prepare_submission(req request, const obj *list, struct upload_ra
         else if (n)
             add_upload(ranges, &count, v, (uint32_t)begin, (uint32_t)(begin + n));
     }
-    unsigned prefix =
-        list->list.count ? ((list->list.count - 1) / PW12_PACKET_COMMANDS) * PW12_PACKET_COMMANDS : 0;
-    if (packed && (list->owner->dev.features & PW12_PACKED_LISTS))
-        request.a[7] = pack_commands(packed, list->list.commands, list->list.count);
-    uint32_t command_bytes = request.a[7] ? request.a[7] : (list->list.count - prefix) * sizeof(cmd);
-    uint32_t remaining = (list->owner->dev.features & PW12_BATCHED_EXECUTE) ? PW12_MAX_READ - command_bytes : 0;
+    unsigned prefix = request.a[1] ? ((request.a[1] - 1) / PW12_PACKET_COMMANDS) * PW12_PACKET_COMMANDS : 0;
+    if (packed && (features & PW12_PACKED_LISTS))
+        request.a[7] = pack_commands(packed, commands, request.a[1]);
+    uint32_t command_bytes = request.a[7] ? request.a[7] : (request.a[1] - prefix) * sizeof(cmd);
+    uint32_t remaining = (features & PW12_BATCHED_EXECUTE) ? PW12_MAX_READ - command_bytes : 0;
     unsigned attached = 0;
     for (unsigned i = 0; i < count; i++) {
         struct upload_range r = ranges[i];
@@ -1382,48 +1392,80 @@ static HRESULT prepare_submission(req request, const obj *list, struct upload_ra
     static SRWLOCK recording_lock = SRWLOCK_INIT;
     if (prefix)
         AcquireSRWLockExclusive(&recording_lock);
-    HRESULT hr = request.a[7]
-                     ? send_packet(request, packed, command_bytes, ranges, attached, NULL, NULL)
-                     : send_recording(request, list->list.commands, prefix, command_bytes, ranges, attached);
+    HRESULT hr = request.a[7] ? send_packet(request, packed, command_bytes, ranges, attached, NULL, NULL)
+                              : send_recording(request, commands, prefix, command_bytes, ranges, attached);
     if (prefix)
         ReleaseSRWLockExclusive(&recording_lock);
     return hr;
 }
-static HRESULT submit_mapped(req request, const obj *list) {
+static HRESULT submit_mapped(req request, const cmd *commands, unsigned features) {
     struct upload_range local[PW12_INLINE_COMMANDS];
-    if (list->list.count <= PW12_INLINE_COMMANDS)
-        return prepare_submission(request, list, local, NULL);
+    if (request.a[1] <= PW12_INLINE_COMMANDS)
+        return prepare_submission(request, commands, features, local, NULL);
     struct upload_range *ranges =
-        HeapAlloc(GetProcessHeap(), 0, list->list.count * sizeof(*ranges) + PW12_MAX_READ);
+        HeapAlloc(GetProcessHeap(), 0, request.a[1] * sizeof(*ranges) + PW12_MAX_READ);
     if (!ranges)
         return E_OUTOFMEMORY;
-    HRESULT hr = prepare_submission(request, list, ranges, (uint32_t *)(ranges + list->list.count));
+    HRESULT hr = prepare_submission(request, commands, features, ranges, (uint32_t *)(ranges + request.a[1]));
     free_bytes(ranges);
+    return hr;
+}
+/* Coalesce uploads and command packets across lists, while retaining the
+ * individual recordings, reset generations and native queue submission. */
+static HRESULT execute_lists(obj *q, UINT n, ID3D12CommandList *const *lists) {
+    if (!n || !lists)
+        return E_INVALIDARG;
+    unsigned features = q->owner->dev.features;
+    if (n > PW12_MAX_LISTS || (n > 1 && !(features & PW12_LIST_GROUPS)))
+        return UNSUPPORTED;
+    unsigned total = n - 1;
+    for (unsigned i = 0; i < n; ++i) {
+        obj *l = (obj *)lists[i];
+        if (!kind_of(l, PW12_LIST) || l->owner != q->owner || FAILED(l->fault) || !l->list.closed ||
+            l->list.type != D3D12_COMMAND_LIST_TYPE_DIRECT || !bundle_uses_valid(l))
+            return E_INVALIDARG;
+        if (l->list.count > PW12_MAX_COMMANDS - total)
+            return UNSUPPORTED;
+        total += l->list.count;
+    }
+    const obj *first = (obj *)lists[0];
+    req r = MAKE(PW12_EXECUTE, q->id);
+    r.a[0] = first->id;
+    r.a[1] = total;
+    r.a[4] = first->list.allocator;
+    r.a[5] = first->list.initial_pso;
+    r.x = first->list.epoch;
+    r.y = first->list.serial;
+    cmd *joined = NULL;
+    if (n > 1) {
+        joined = HeapAlloc(GetProcessHeap(), 0, total * sizeof(*joined));
+        if (!joined)
+            return E_OUTOFMEMORY;
+        unsigned pos = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            const obj *l = (obj *)lists[i];
+            if (i)
+                joined[pos++] = (cmd){.op = PW12_NEXT_LIST,
+                                      .id = l->id,
+                                      .other = l->list.allocator,
+                                      .aux = l->list.initial_pso,
+                                      .a = {(uint32_t)l->list.epoch, (uint32_t)(l->list.epoch >> 32)},
+                                      .offset = l->list.serial};
+            memcpy(joined + pos, l->list.commands, l->list.count * sizeof(cmd));
+            pos += l->list.count;
+        }
+    }
+    HRESULT hr = submit_mapped(r, joined ? joined : first->list.commands, features);
+    free_bytes(joined);
+    if (SUCCEEDED(hr))
+        for (unsigned i = 0; i < n; ++i)
+            release_bundle_uses((obj *)lists[i], FALSE);
     return hr;
 }
 static void STDMETHODCALLTYPE CommandQueue_ExecuteCommandLists(ID3D12CommandQueue *This,
                                                                UINT command_list_count,
                                                                ID3D12CommandList *const *command_lists) {
-    if (!command_lists || command_list_count != 1 || !kind_of(command_lists[0], PW12_LIST)) {
-        O->fault = E_INVALIDARG;
-        return;
-    }
-    obj *l = (obj *)command_lists[0];
-    if (FAILED(l->fault) || !l->list.closed || l->list.type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-        !bundle_uses_valid(l)) {
-        O->fault = E_INVALIDARG;
-        return;
-    }
-    req r = MAKE(PW12_EXECUTE, O->id);
-    r.a[0] = l->id;
-    r.a[1] = l->list.count;
-    r.a[4] = l->list.allocator;
-    r.a[5] = l->list.initial_pso;
-    r.x = l->list.epoch;
-    r.y = l->list.serial;
-    O->fault = submit_mapped(r, l);
-    if (SUCCEEDED(O->fault))
-        release_bundle_uses(l, FALSE);
+    O->fault = execute_lists(O, command_list_count, command_lists);
 }
 #include "guest-events.inc"
 static HRESULT signal_fence(req request) {

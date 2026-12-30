@@ -213,6 +213,12 @@ static HRESULT format_support(const obj *dev, DXGI_FORMAT format, unsigned *supp
         return E_NOTIMPL;
     unsigned caps = format_caps(dev->dev.typed_caps, f);
     unsigned flags = 0;
+    if (dev->dev.features & PW12_SAMPLED_DEPTH) {
+        if (f == DXGI_FORMAT_R32_TYPELESS)
+            flags |= D3D12_FORMAT_SUPPORT1_TEXTURE2D;
+        if (f == DXGI_FORMAT_R32_FLOAT)
+            flags |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+    }
     if ((dev->dev.sampled_blocks & block) || (caps & PW12_CAP_SAMPLE))
         flags |= D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
                  D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
@@ -335,9 +341,22 @@ static void STDMETHODCALLTYPE Device_CreateShaderResourceView(ID3D12Device *This
                                                               D3D12_CPU_DESCRIPTOR_HANDLE descriptor) {
     uint32_t index;
     obj *heap = lookup_descriptor(descriptor.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &index);
-    if (!heap || !kind_of(resource, PW12_IMAGE) ||
-        ((obj *)resource)->resource.desc.Format == DXGI_FORMAT_D32_FLOAT ||
-        (desc && (desc->Format != ((obj *)resource)->resource.desc.Format ||
+    if (!heap || (resource && !kind_of(resource, PW12_IMAGE))) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    DXGI_FORMAT format = resource ? ((obj *)resource)->resource.desc.Format
+                         : desc   ? desc->Format
+                                  : DXGI_FORMAT_UNKNOWN;
+    struct pw12_range view = resource ? (struct pw12_range){.resource = ((obj *)resource)->id}
+                                      : (struct pw12_range){.offset = format};
+    if (!resource && (!(O->dev.features & PW12_DEPTH_ONLY) || !null_texture_view(view))) {
+        O->fault = UNSUPPORTED;
+        return;
+    }
+    BOOL shadow = format == DXGI_FORMAT_R32_TYPELESS;
+    if (format == DXGI_FORMAT_D32_FLOAT || (shadow && !desc) ||
+        (desc && (desc->Format != (shadow ? DXGI_FORMAT_R32_FLOAT : format) ||
                   desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
                   desc->Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING ||
                   desc->Texture2D.MostDetailedMip || desc->Texture2D.PlaneSlice ||
@@ -346,7 +365,7 @@ static void STDMETHODCALLTYPE Device_CreateShaderResourceView(ID3D12Device *This
         O->fault = E_INVALIDARG;
         return;
     }
-    write_view(O, heap, index, PW12_WRITE_SRV, (struct pw12_range){.resource = ((obj *)resource)->id});
+    write_view(O, heap, index, PW12_WRITE_SRV, view);
 }
 static BOOL encode_sampler(struct pw12_sampler *value, const D3D12_SAMPLER_DESC *desc) {
     if (!desc || ((unsigned)desc->Filter & ~(unsigned)D3D12_FILTER_MIN_MAG_MIP_LINEAR) ||

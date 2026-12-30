@@ -150,13 +150,15 @@ static int pending_transfer(const struct slot *s, unsigned begin, unsigned end) 
         const struct batch *b = batches + i;
         if (!b->retire || !b->pinned[slot])
             continue;
-        const struct slot *l = slots + b->list;
-        for (unsigned j = 0; j < l->saved_count; ++j) {
-            const command *cmd = l->saved + j;
-            if (cmd->op == PW12_COPY_BUFFER && cmd->id % PW12_OBJECT_SLOTS == slot &&
-                slots[cmd->other % PW12_OBJECT_SLOTS].kind == PW12_GEOMETRY && cmd->offset < end &&
-                cmd->offset + cmd->a[0] > begin)
-                return 1;
+        for (unsigned k = 0; k < b->list_count; ++k) {
+            const struct slot *l = slots + b->lists[k];
+            for (unsigned j = 0; j < l->saved_count; ++j) {
+                const command *cmd = l->saved + j;
+                if (cmd->op == PW12_COPY_BUFFER && cmd->id % PW12_OBJECT_SLOTS == slot &&
+                    slots[cmd->other % PW12_OBJECT_SLOTS].kind == PW12_GEOMETRY && cmd->offset < end &&
+                    cmd->offset + cmd->a[0] > begin)
+                    return 1;
+            }
         }
     }
     return 0;

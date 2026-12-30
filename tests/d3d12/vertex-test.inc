@@ -1,6 +1,6 @@
 struct draw_case {
     const char *label;
-    unsigned texture, constant, index_bits, depth, geometry, bundle, root_cbv, default_cbv;
+    unsigned texture, constant, index_bits, depth, geometry, bundle, root_cbv, default_cbv, shadow;
     enum blend_test blend;
     DXGI_FORMAT sample_format;
 };
@@ -42,6 +42,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     struct geometry_test geometry = {0};
     struct bundle_test bundle = {0};
     struct depth_test depth = {0};
+    struct shadow_test shadow = {0};
     struct index_test indices = {0};
     struct constant_test constants = {0};
     TRACE("test %s", label);
@@ -152,6 +153,12 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     if (blend)
         for (unsigned i = 0; i < 3; ++i)
             vertices[i][6] = blend == BLEND_DYNAMIC ? 0.0f : 64.0f / 255.0f;
+    if (test->shadow) {
+        if (create_shadow(dev, &shadow, image, d))
+            return 2;
+        for (unsigned i = 0; i < 3; ++i)
+            vertices[i][2] = 0.25f;
+    }
     if (with_depth) {
         depth_vertices(vertices, reversed);
         if (create_depth(dev, &depth, &image, &d, reversed))
@@ -187,7 +194,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     D3D12_VIEWPORT vp = {0, 0, w, height, 0, 1};
     D3D12_RECT sc = {1, 1, w - 1, height - 1};
     h.ptr += stride;
-    unsigned errors = 0, frames = constant || indexed || with_depth || test->geometry ? 3 : 1;
+    unsigned errors = 0, frames = constant || indexed || with_depth || test->geometry || test->shadow ? 3 : 1;
     for (unsigned frame = 0; frame < frames; frame++) {
         if (test->geometry && indexed == 32 && frame) {
             if (frame == 1) {
@@ -228,7 +235,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
             }
             if (constants.local && constant == 1)
                 load_constants(list, constants.local, constants.upload, constants.offset, 8 * sizeof(float));
-            if (textured && prepare_texture(dev, list, &texture, textured, test->sample_format))
+            if (textured && !test->shadow &&
+                prepare_texture(dev, list, &texture, textured, test->sample_format))
                 return 2;
             ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
             ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
@@ -245,6 +253,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
                     return 2;
             } else if (blend == BLEND_DYNAMIC)
                 draw_dynamic_blend(list, &sc);
+            else if (test->shadow)
+                draw_shadow(list, &shadow, pso, h, sc);
             else if (with_depth)
                 draw_depth(list, &depth, h, &sc);
             else if (test->geometry && indexed && frame == 1) {
@@ -326,8 +336,9 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
                 if (constant && x && y && x < w - 1 && y < height - 1)
                     expected = constant_color(frame, x, w);
                 if (textured && x && y && x < w - 1 && y < height - 1)
-                    expected = texel(test->sample_format, (2 * x + 1) * TEX_WIDTH / (2 * w),
-                                     (2 * y + 1) * TEX_HEIGHT / (2 * height));
+                    expected = test->shadow ? (x < w / 2 ? 0xff000040u : 0xff0000bfu)
+                                            : texel(test->sample_format, (2 * x + 1) * TEX_WIDTH / (2 * w),
+                                                    (2 * y + 1) * TEX_HEIGHT / (2 * height));
                 if (value != expected && !errors)
                     TRACE("first mismatch frame=%u x=%u y=%u value=%08x expected=%08x", frame, x, y, value,
                           expected);
@@ -349,7 +360,9 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
         release_constant(&constants);
     if (constant == 2)
         ID3D12Resource_Unmap(upload, 0, &none);
-    if (textured)
+    if (test->shadow)
+        release_shadow(&shadow);
+    else if (textured)
         release_texture(&texture);
     ID3D12CommandAllocator_Release(allocator);
     ID3D12Resource_Release(color[1]);

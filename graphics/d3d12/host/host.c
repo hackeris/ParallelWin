@@ -63,7 +63,8 @@ struct slot {
     uint32_t root, param_count, param_type[PW12_MAX_PARAMETERS], initial_pso, element_end;
     uint32_t saved_count, saved_capacity;
     unsigned sampled, topology;
-    unsigned table_mask, table_prefix, table_kind[PW12_MAX_PARAMETERS], table_count[PW12_MAX_PARAMETERS];
+    unsigned table_mask, pixel_tables, table_prefix, table_kind[PW12_MAX_PARAMETERS],
+        table_count[PW12_MAX_PARAMETERS];
     struct pw12_registers registers;
     struct pw12_samples samples;
     unsigned constant_words, cbv_mask, graphics_only_cbv;
@@ -85,10 +86,11 @@ struct slot {
 struct batch {
     uint64_t serial;
     /* Slots can move between requests when the table grows. In-flight
-     * batches pin the queue, its fence, the list and every bound heap.
+     * batches pin the queue, its fence, all lists and every bound heap.
      * Store slot indices, never pointers into the growable table. */
     ID3D12Fence *retire;
-    unsigned list;
+    unsigned list_count;
+    uint16_t lists[PW12_MAX_LISTS];
     uint8_t pinned[PW12_MAX_OBJECTS];
     unsigned view_count;
     struct {
@@ -104,6 +106,7 @@ static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
 static unsigned sampled_blocks, resource_views, root_word_limit;
 static int timestamp_queries;
+static unsigned depth_features;
 static uint64_t typed_caps;
 extern uint32_t pw12_max_resource_views(ID3D12Device *);
 static uint64_t allocated;
@@ -246,6 +249,7 @@ static bool image_usage(PFN_vkGetPhysicalDeviceImageFormatProperties images, VkP
 static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
     VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
     VkPhysicalDevice physical = vkd3d_get_vk_physical_device(device);
+    depth_features = 0;
     PFN_vkGetPhysicalDeviceFormatProperties formats =
         (PFN_vkGetPhysicalDeviceFormatProperties)gpa(instance, "vkGetPhysicalDeviceFormatProperties");
     PFN_vkGetPhysicalDeviceImageFormatProperties images =
@@ -266,6 +270,13 @@ static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
             if ((flags & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
                 image_usage(images, physical, vk, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
                 caps |= PW12_CAP_DEPTH;
+            if (caps & PW12_CAP_DEPTH) {
+                depth_features |= PW12_DEPTH_ONLY;
+                if ((flags & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+                    image_usage(images, physical, vk,
+                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
+                    depth_features |= PW12_SAMPLED_DEPTH;
+            }
         } else if (valid_color(f) && (flags & required) == required &&
                    image_usage(images, physical, vk, VK_IMAGE_USAGE_SAMPLED_BIT)) {
             caps |= PW12_CAP_SAMPLE;
@@ -350,7 +361,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
                 PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS |
-                PW12_ALLOCATION_QUERY | pw12_query_features();
+                PW12_ALLOCATION_QUERY | pw12_query_features() | depth_features | PW12_STENCIL_REFERENCE |
+                PW12_LIST_GROUPS;
     if (timestamp_queries)
         out->a[5] |= PW12_TIMESTAMPS;
     if (has_upload_transport)
@@ -473,7 +485,7 @@ static HRESULT allocation_info(const request *r, const uint8_t *payload, unsigne
     for (unsigned i = 0; i < n; ++i) {
         struct pw12_allocation a;
         memcpy(&a, payload + i * sizeof(a), sizeof(a));
-        if (!pw12_valid_allocation(&a, typed_caps, sampled_blocks)) {
+        if (!pw12_valid_allocation(&a, typed_caps, sampled_blocks, depth_features)) {
             hr = E_INVALIDARG;
             break;
         }
@@ -511,9 +523,10 @@ static HRESULT footprint(const request *r, response *out) {
     out->a[1] = fp.Footprint.RowPitch;
     return S_OK;
 }
-static int depth_state(unsigned state) {
+static int depth_state(unsigned format, unsigned state) {
     return state == D3D12_RESOURCE_STATE_COMMON || state == D3D12_RESOURCE_STATE_DEPTH_READ ||
-           state == D3D12_RESOURCE_STATE_DEPTH_WRITE;
+           state == D3D12_RESOURCE_STATE_DEPTH_WRITE ||
+           (format == DXGI_FORMAT_R32_TYPELESS && state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 static HRESULT new_resource(const request *r, struct slot *s) {
     D3D12_HEAP_PROPERTIES heap = {.CreationNodeMask = 1, .VisibleNodeMask = 1};
@@ -533,18 +546,22 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         unsigned block = compressed_block(s->format);
         if (r->a[4] > PW12_DEPTH ||
             (r->a[4] == PW12_DEPTH
-                 ? s->format != DXGI_FORMAT_D32_FLOAT
+                 ? !depth_format(s->format)
                  : !valid_color(s->format) && !(s->sampled && block && !((s->w | s->h) & 3u))))
             return E_INVALIDARG;
         unsigned required = r->a[4] == PW12_DEPTH ? PW12_CAP_DEPTH
                             : s->sampled          ? PW12_CAP_SAMPLE
                                                   : PW12_CAP_RTV;
-        if (block ? !(sampled_blocks & compressed_bit(s->format))
-                  : !(format_caps(typed_caps, s->format) & required))
+        if (s->format == DXGI_FORMAT_R32_TYPELESS) {
+            if (!(depth_features & PW12_SAMPLED_DEPTH) || r->x != 1 ||
+                r->a[5] != D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                return OUT_OF_SCOPE;
+        } else if (block ? !(sampled_blocks & compressed_bit(s->format))
+                         : !(format_caps(typed_caps, s->format) & required))
             return OUT_OF_SCOPE;
         desc = rgba(s->w, s->h, s->format);
         if (r->a[4] == PW12_DEPTH) {
-            if (!depth_state(s->state) || r->a[6] > 1 ||
+            if (!depth_state(s->format, s->state) || r->a[6] > 1 ||
                 (r->a[5] & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) !=
                     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
                 return E_INVALIDARG;
@@ -783,28 +800,63 @@ static HRESULT reset_list(struct slot *list, uint32_t allocator, uint32_t pso, u
     list->serial = serial;
     return S_OK;
 }
-static HRESULT submit_recording(const request *r, const command *cmds, struct slot *q, struct slot *l,
-                                struct slot *allocator, struct slot *initial, struct batch *b,
-                                const uint32_t *states) {
+struct recording {
+    struct slot *list, *allocator, *initial;
+    const command *commands;
+    unsigned count;
+};
+static HRESULT begin_recording(struct recording *part, struct batch *b, struct command_state *st,
+                               const command *cmds, uint32_t id, uint32_t allocator, uint32_t pso,
+                               uint64_t epoch, uint64_t serial) {
+    struct slot *l = get(id, PW12_LIST);
+    if (!l || l->inflight || b->pinned[l - slots])
+        return E_INVALIDARG;
+    if (serial)
+        TRY(reset_list(l, allocator, pso, epoch, serial));
+    else if (allocator || pso || epoch || l->serial)
+        return E_INVALIDARG;
+    struct slot *initial = pipeline(l->initial_pso);
+    struct slot *a = get(l->allocator, PW12_ALLOC);
+    /* Replaying a list after its allocator has been reset is invalid. */
+    if ((l->initial_pso && !initial) || !a || l->allocator_epoch != a->allocator_epoch)
+        return E_INVALIDARG;
+    b->pinned[l - slots] = b->pinned[a - slots] = 1;
+    if (initial)
+        b->pinned[initial - slots] = 1;
+    st->pso = initial;
+    *part = (struct recording){l, a, initial, cmds, 0};
+    return S_OK;
+}
+static HRESULT end_recording(struct recording *part, const command *end) {
+    struct slot *l = part->list;
+    part->count = end - part->commands;
+    if (l->recorded && (l->saved_count != part->count ||
+                        (l->saved_count && memcmp(l->saved, part->commands, l->saved_count * sizeof(command)))))
+        return E_INVALIDARG;
+    return S_OK;
+}
+static HRESULT record_commands(const struct recording *part) {
+    struct slot *l = part->list, *allocator = part->allocator, *initial = part->initial;
+    const command *cmds = part->commands;
     if (!l->recorded) {
-        if (l->saved_capacity < r->a[1]) {
-            uint64_t growth = (r->a[1] - l->saved_capacity) * sizeof(*cmds);
+        if (l->saved_capacity < part->count) {
+            uint64_t growth = (part->count - l->saved_capacity) * sizeof(*cmds);
             if (growth > MAX_LIVE_BYTES - allocated)
                 return E_OUTOFMEMORY;
-            command *replacement = realloc(l->saved, r->a[1] * sizeof(*cmds));
+            command *replacement = realloc(l->saved, part->count * sizeof(*cmds));
             if (!replacement)
                 return E_OUTOFMEMORY;
             l->saved = replacement;
-            l->saved_capacity = r->a[1];
+            l->saved_capacity = part->count;
             l->bytes += growth;
             allocated += growth;
         }
-        if (r->a[1])
-            memcpy(l->saved, cmds, r->a[1] * sizeof(*cmds));
-        l->saved_count = r->a[1];
+        if (part->count)
+            memcpy(l->saved, cmds, part->count * sizeof(*cmds));
+        l->saved_count = part->count;
         TRY(ID3D12GraphicsCommandList_Reset(l->as.list, allocator->as.allocator,
                                             initial ? initial->as.pso : NULL));
-        for (unsigned i = 0; i < r->a[1]; ++i) {
+        for (unsigned i = 0; i < part->count; ++i) {
             const command *c = cmds + i;
             if (c->op > PW12_COPY_TEXTURE) {
                 emit_command(l->as.list, c);
@@ -828,12 +880,23 @@ static HRESULT submit_recording(const request *r, const command *cmds, struct sl
         TRY(ID3D12GraphicsCommandList_Close(l->as.list));
         l->recorded = 1;
     }
+    return S_OK;
+}
+static HRESULT submit_recording(const request *r, const struct recording *parts, unsigned count, struct slot *q,
+                                struct batch *b, const uint32_t *states) {
+    ID3D12CommandList *lists[PW12_MAX_LISTS];
+    for (unsigned i = 0; i < count; ++i) {
+        TRY(record_commands(parts + i));
+        lists[i] = (ID3D12CommandList *)parts[i].list->as.list;
+        b->lists[i] = parts[i].list - slots;
+    }
     if (!pw_supported())
         return OUT_OF_SCOPE;
-    ID3D12CommandList *cmd = (ID3D12CommandList *)l->as.list;
-    ID3D12CommandQueue_ExecuteCommandLists(q->as.queue, 1, &cmd);
+    /* One native submission preserves the ordering and promotion/decay
+     * boundary. A single retirement fence covers every list in it. */
+    ID3D12CommandQueue_ExecuteCommandLists(q->as.queue, count, lists);
     b->retire = q->retire;
-    b->list = l - slots;
+    b->list_count = count;
     b->serial = ++q->serial;
     for (unsigned i = 0; i < slot_count; ++i)
         if (b->pinned[i]) {
@@ -842,7 +905,7 @@ static HRESULT submit_recording(const request *r, const command *cmds, struct sl
             slots[i].last_queue = r->id;
         }
     ++nr_submit;
-    nr_commands += r->a[1];
+    nr_commands += r->a[1] - (count - 1);
     HRESULT hr = ID3D12CommandQueue_Signal(q->as.queue, q->retire, b->serial);
     if (FAILED(hr))
         failed = 1;
@@ -863,23 +926,8 @@ static HRESULT stage_geometry(struct geometry_transaction *tx, const command *cm
     return j == st->job_count ? S_OK : E_INVALIDARG;
 }
 static HRESULT execute(const request *r, const command *cmds, const uint8_t *updates) {
-    struct slot *q = get(r->id, PW12_QUEUE), *l = get(r->a[0], PW12_LIST);
-    if (!q || !l || l->inflight)
-        return E_INVALIDARG;
-    if (r->y)
-        TRY(reset_list(l, r->a[4], r->a[5], r->x, r->y));
-    else if (r->a[4] || r->a[5] || r->x || l->serial)
-        return E_INVALIDARG;
-    struct slot *initial = pipeline(l->initial_pso);
-    if (l->initial_pso && !initial)
-        return E_INVALIDARG;
-    if (l->recorded && (l->saved_count != r->a[1] ||
-                        (l->saved_count && memcmp(l->saved, cmds, l->saved_count * sizeof(*cmds)))))
-        return E_INVALIDARG;
-    struct slot *allocator = get(l->allocator, PW12_ALLOC);
-    /* Reset invalidates all lists recorded with the old allocation.
-     * Replaying one would submit stale native command buffers. */
-    if (!allocator || l->allocator_epoch != allocator->allocator_epoch)
+    struct slot *q = get(r->id, PW12_QUEUE);
+    if (!q)
         return E_INVALIDARG;
     struct batch *b = NULL;
     for (unsigned i = 0; i < PW12_QUEUE_LIMIT; ++i)
@@ -893,16 +941,27 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     for (unsigned i = 0; i < slot_count; ++i)
         states[i] = slots[i].state;
     memset(b, 0, offsetof(struct batch, views));
-    b->pinned[q - slots] = b->pinned[l - slots] = b->pinned[allocator - slots] = 1;
+    b->pinned[q - slots] = 1;
     /* Only this daemon thread validates submissions. Jobs never escape
      * execute(), and each entry is fully initialized before use. */
     static struct index_job jobs[PW12_MAX_COMMANDS];
-    struct command_state st = {.pso = initial, .jobs = jobs};
-    if (initial)
-        b->pinned[initial - slots] = 1;
+    struct command_state st = {.jobs = jobs};
+    struct recording parts[PW12_MAX_LISTS];
+    unsigned count = 1;
+    TRY(begin_recording(parts, b, &st, cmds, r->a[0], r->a[4], r->a[5], r->x, r->y));
     /* Preflight the entire packet before touching any native command list. */
     for (unsigned i = 0; i < r->a[1]; ++i) {
         const command *c = cmds + i;
+        if (c->op == PW12_NEXT_LIST) {
+            if (count >= PW12_MAX_LISTS || st.active_query)
+                return E_INVALIDARG;
+            TRY(end_recording(&parts[count - 1], c));
+            memset(&st, 0, offsetof(struct command_state, promoted));
+            uint64_t epoch = c->a[0] | ((uint64_t)c->a[1] << 32);
+            TRY(begin_recording(&parts[count], b, &st, c + 1, c->id, c->other, c->aux, epoch, c->offset));
+            ++count;
+            continue;
+        }
         /* Conditional rendering covers graphics draws here. Reject other
          * predicable work if it cannot be skipped with the same semantics. */
         if (st.predicated && (c->op == PW12_CLEAR || c->op == PW12_CLEAR_DEPTH || c->op == PW12_COPY_BUFFER ||
@@ -946,8 +1005,8 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
                 if (c->a[1] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
                     c->a[1] != D3D12_RESOURCE_STATE_COPY_SOURCE)
                     return E_INVALIDARG;
-            } else if (img->format == DXGI_FORMAT_D32_FLOAT) {
-                if (!depth_state(c->a[1]))
+            } else if (depth_format(img->format)) {
+                if (!depth_state(img->format, c->a[1]))
                     return E_INVALIDARG;
             } else if (img->sampled) {
                 if (c->a[1] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
@@ -968,19 +1027,20 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     }
     if (st.active_query)
         return E_INVALIDARG;
+    TRY(end_recording(&parts[count - 1], cmds + r->a[1]));
     if (r->a[2])
         TRY(publish_ranges(updates, r->a[2], r->a[3], b, &st));
     if (!st.geometry_copies) {
         for (unsigned i = 0; i < st.job_count; ++i)
             TRY(validate_indices(jobs + i, &st.scanned));
-        TRY(submit_recording(r, cmds, q, l, allocator, initial, b, states));
+        TRY(submit_recording(r, parts, count, q, b, states));
         commit_queries(&st);
         return S_OK;
     }
     struct geometry_transaction tx = {0};
     HRESULT hr = stage_geometry(&tx, cmds, r->a[1], &st);
     if (SUCCEEDED(hr))
-        hr = submit_recording(r, cmds, q, l, allocator, initial, b, states);
+        hr = submit_recording(r, parts, count, q, b, states);
     finish_copies(&tx, SUCCEEDED(hr));
     if (SUCCEEDED(hr))
         commit_queries(&st);

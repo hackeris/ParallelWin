@@ -219,6 +219,81 @@ static void check_query_scope(uint32_t queue, uint32_t alloc, uint32_t read, uin
     drop(heap);
     puts("D3D12_QUERY_SCOPE_OK");
 }
+/* The second list sees writes and explicit barriers from the first,
+ * but cannot inherit an open query. No work from a rejected group
+ * (including the first list) may reach the device. */
+static void check_list_groups(uint32_t queue, uint32_t upload, uint32_t read) {
+    uint32_t a = create((request){.op = PW12_ALLOC});
+    uint32_t b = create((request){.op = PW12_ALLOC});
+    uint32_t seed = create((request){.op = PW12_LIST, .a = {a}});
+    uint32_t first = create((request){.op = PW12_LIST, .a = {a}});
+    uint32_t second = create((request){.op = PW12_LIST, .a = {b}});
+    uint32_t fence = create((request){.op = PW12_FENCE});
+    uint32_t buf = create((request){.op = PW12_GEOMETRY, .x = 8});
+    uint32_t queries = create((request){.op = PW12_QUERY_HEAP, .a = {1}});
+    const uint32_t words[] = {0x01020304, 0xa0b0c0d0};
+    accepted((request){.op = PW12_PUBLISH, .id = upload}, words, sizeof(words));
+    command copy = {.op = PW12_COPY_BUFFER, .id = upload, .other = read, .a = {4}};
+    request exec = {.op = PW12_EXECUTE, .id = queue, .a = {seed, 1}};
+    accepted(exec, &copy, sizeof(copy));
+    complete(queue, fence, 1);
+    exec.a[0] = first;
+    command boundary = {.op = PW12_NEXT_LIST, .id = second};
+    command invalid[] = {copy, boundary};
+    invalid[0].offset = 4;
+    invalid[1].id = first;
+    exec.a[1] = 2;
+    reject(exec, invalid, sizeof(invalid));
+    invalid[1].id = buf;
+    reject(exec, invalid, sizeof(invalid));
+    invalid[1] = boundary;
+    invalid[1].offset = 1;
+    invalid[1].other = b;
+    invalid[1].a[1] = 1; /* High half of a stale allocator epoch. */
+    reject(exec, invalid, sizeof(invalid));
+    complete(queue, fence, 2);
+    issue((request){.op = PW12_MAP, .id = read, .y = 4});
+    CHECK(length == sizeof(response) + 4 && !memcmp(result.bytes + sizeof(response), words, 4));
+
+    exec.a[1] = 3;
+    command query[] = {{.op = PW12_BEGIN_QUERY, .id = queries, .aux = 1, .a = {0, 1}},
+                       boundary,
+                       {.op = PW12_END_QUERY, .id = queries, .aux = 1, .a = {0, 1}}};
+    reject(exec, query, sizeof(query));
+    command copies[] = {{.op = PW12_COPY_BUFFER, .id = upload, .other = buf, .offset = 4, .a = {4}},
+                        boundary,
+                        {.op = PW12_COPY_BUFFER, .id = buf, .other = read, .a = {4}}};
+    /* COPY_DEST cannot decay to COMMON inside the group. */
+    reject(exec, copies, sizeof(copies));
+    command group[] = {copies[0], boundary, {.op = PW12_TRANSITION, .id = buf, .a = {0x400, 0x800}}, copies[2]};
+    exec.a[1] = 4;
+    accepted(exec, group, sizeof(group));
+    complete(queue, fence, 3);
+    issue((request){.op = PW12_MAP, .id = read, .y = 4});
+    CHECK(length == sizeof(response) + 4 && !memcmp(result.bytes + sizeof(response), words + 1, 4));
+    group[3].a[1] = 4;
+    reject(exec, group, sizeof(group)); /* Recorded serial cannot change. */
+    group[3].a[1] = 0;
+    accepted(exec, group, sizeof(group));
+    complete(queue, fence, 4);
+    response reset = issue((request){.op = PW12_RESET_ALLOC, .id = b});
+    reject(exec, group, sizeof(group));
+    group[1].other = b;
+    group[1].offset = 1;
+    group[1].a[0] = (uint32_t)reset.x;
+    group[1].a[1] = (uint32_t)(reset.x >> 32);
+    accepted(exec, group, sizeof(group));
+    complete(queue, fence, 5);
+    drop(queries);
+    drop(buf);
+    drop(fence);
+    drop(second);
+    drop(first);
+    drop(seed);
+    drop(b);
+    drop(a);
+    puts("D3D12_LIST_GROUPS_OK");
+}
 int main(int argc, char **argv) {
     const unsigned chunk = PW12_PACKET_COMMANDS;
     int legacy = argc == 2 && !strcmp(argv[1], "--legacy");
@@ -243,6 +318,8 @@ int main(int argc, char **argv) {
 
     CHECK(device.a[5] & PW12_OCCLUSION_QUERIES);
     check_query_scope(queue, alloc, read, upload, device.a[5]);
+    CHECK(device.a[5] & PW12_LIST_GROUPS);
+    check_list_groups(queue, upload, read);
 
     // A staged command list is invisible until the final EXECUTE. Exercise
     // two full chunks and one copy with its inline, mutable upload data.
