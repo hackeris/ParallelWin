@@ -1,4 +1,6 @@
 // Build with C++20 and link d3d11 and d3dcompiler_47. Pass "warp" for a software reference.
+// Cover 56 raster and declaration combinations, 40 clip/cull cases and 12 two-stream draws.
+// Check SO counts and overflow alongside visibility, captured values, color and depth.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
@@ -99,7 +101,7 @@ struct Probe {
     Com<ID3D11RenderTargetView> rtv;
     Com<ID3D11DepthStencilView> dsv;
     Com<ID3D11PixelShader> ps[2];
-    Com<ID3D11Query> occ, stats;
+    Com<ID3D11Query> occ, stats, soStats, soFull;
     Com<ID3D11Buffer> output, readback;
     using Data = std::array<float, 32>;
     UINT tests = 0, misses = 0;
@@ -160,6 +162,10 @@ struct Probe {
         if (!check(d->CreateQuery(&qd, &occ.ptr), "occlusion")) return false;
         qd.Query = D3D11_QUERY_PIPELINE_STATISTICS;
         if (!check(d->CreateQuery(&qd, &stats.ptr), "statistics")) return false;
+        qd.Query = D3D11_QUERY_SO_STATISTICS;
+        if (!check(d->CreateQuery(&qd, &soStats.ptr), "SO statistics")) return false;
+        qd.Query = D3D11_QUERY_SO_OVERFLOW_PREDICATE;
+        if (!check(d->CreateQuery(&qd, &soFull.ptr), "SO overflow")) return false;
         D3D11_RASTERIZER_DESC rs{};
         rs.FillMode = D3D11_FILL_SOLID;
         rs.CullMode = D3D11_CULL_NONE;
@@ -221,11 +227,15 @@ struct Probe {
         c->GSSetShader(gs.ptr, nullptr, 0);
         const UINT zero = 0;
         if (bound) c->SOSetTargets(1, &output.ptr, &zero);
+        c->Begin(soStats.ptr);
+        c->Begin(soFull.ptr);
         c->Begin(occ.ptr);
         if (query) c->Begin(stats.ptr);
         c->Draw(3, 0);
         if (query) c->End(stats.ptr);
         c->End(occ.ptr);
+        c->End(soStats.ptr);
+        c->End(soFull.ptr);
         c->SOSetTargets(0, nullptr, nullptr);
         c->GSSetShader(nullptr, nullptr, 0);
         c->OMSetRenderTargets(0, nullptr, nullptr);
@@ -237,6 +247,16 @@ struct Probe {
         D3D11_QUERY_DATA_PIPELINE_STATISTICS q{};
         UINT64 visible = 0;
         if (!read(c.ptr, occ.ptr, visible) || (query && !read(c.ptr, stats.ptr, q))) return false;
+        D3D11_QUERY_DATA_SO_STATISTICS stream{};
+        BOOL full = FALSE;
+        if (!read(c.ptr, soStats.ptr, stream) || !read(c.ptr, soFull.ptr, full)) return false;
+        // A declared stream still needs space with no target. With no declaration,
+        // internal position capture for pipeline statistics must leave SO counts at zero.
+        const bool declared = count != 0;
+        const bool geometry = stage != VSClip && stage != Pass;
+        const bool counted = stream.NumPrimitivesWritten == UINT(declared && bound) &&
+                             stream.PrimitivesStorageNeeded == UINT(declared) && bool(full) == (declared && !bound) &&
+                             (!query || (q.GSInvocations == UINT(geometry) && q.GSPrimitives == UINT(geometry)));
         constexpr float positions[][4]{{-1,1,.25f,1},{3,1,.25f,1},{-1,-3,.25f,1}};
         Data expected{};
         UINT at = 0;
@@ -270,9 +290,11 @@ struct Probe {
                 if (row[x] != (drawn && x>=left ? .25f : 1.f)) ++badDepth;
         }
         c->Unmap(z.ptr, 0);
-        if (!captured || visible != (drawn ? (side-left)*side : 0u) || badDepth || badColor ||
+        if (!counted || !captured || visible != (drawn ? (side-left)*side : 0u) || badDepth || badColor ||
             (query && (q.IAVertices != 3 || (pixel && bool(q.PSInvocations) != drawn)))) {
             ++misses;
+            std::printf("stream=%llu/%llu overflow=%d GS=%llu/%llu ", stream.NumPrimitivesWritten,
+                        stream.PrimitivesStorageNeeded, full, q.GSInvocations, q.GSPrimitives);
             std::printf("stage=%u layout=%u mode=%u raster=%u ps=%u bound=%u query=%u SO=%u badColor=%u badDepth=%u occ=%llu IA=%llu PS=%llu\n",
                         stage, layout, mode, raster, pixel, bound, query, captured, badColor, badDepth,
                         visible, q.IAVertices, q.PSInvocations);
@@ -333,7 +355,9 @@ struct Probe {
         UINT64 visible = 0;
         D3D11_QUERY_DATA_PIPELINE_STATISTICS q{};
         if (!read(c.ptr, occ.ptr, visible) || !read(c.ptr, stats.ptr, q)) return false;
-        bool ok = visible == (raster<2 ? needed[raster] : 0) && q.IAVertices == 3 && q.IAPrimitives == 3;
+        // The GS emits three points on stream zero and six on stream one, including overflow.
+        bool ok = visible == (raster<2 ? needed[raster] : 0) && q.IAVertices == 3 && q.IAPrimitives == 3 &&
+                  q.GSInvocations == 3 && q.GSPrimitives == needed[0] + needed[1];
         // The legacy count describes stream zero, but its predicate detects overflow on any stream.
         D3D11_QUERY_DATA_SO_STATISTICS counts[4]{};
         BOOL overflow[4]{};
@@ -365,6 +389,7 @@ struct Probe {
         c->Unmap(pixels.ptr, 0);
         if (!ok) {
             ++misses;
+            std::printf("GS=%llu/%llu ", q.GSInvocations, q.GSPrimitives);
             std::printf("raster=%u cap=%u/%u SO0=%llu/%llu,%d SO1=%llu/%llu,%d occ=%llu IA=%llu\n",
                         raster, first, second, counts[0].NumPrimitivesWritten, counts[0].PrimitivesStorageNeeded,
                         overflow[0], counts[1].NumPrimitivesWritten, counts[1].PrimitivesStorageNeeded, overflow[1],

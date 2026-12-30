@@ -1,0 +1,220 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1257,8 +1257,11 @@
+     u8* data = nullptr;
+     u64 offset = 0, available = 0;
+ };
++struct QuerySlot;
++using Slots = std::vector<std::shared_ptr<QuerySlot>>;
+ struct Measured {
+     stats::Results totals{};
++    Slots geometry;
+     CounterMemory pixels;
+     std::vector<stats::Draw> draws;
+     void reduce() {
+@@ -1298,7 +1301,6 @@
+         g_free_slots[pool].push_back({in, at});
+     }
+ };
+-using Slots = std::vector<std::shared_ptr<QuerySlot>>;
+ 
+ struct Finished {  // a query whose results are due with a submission
+     QueryType type;
+@@ -1410,7 +1412,19 @@
+         s->after.sync();
+         for (size_t i = 0; i < s->read_at.size(); ++i) sync_range(s->read_at[i], s->read_size[i], false);
+         for (const auto& t : s->depth_stencil_reads) repack_depth_stencil<false>(t);
+-        for (auto& segment : s->segments) segment->measured->reduce();
++        for (auto& segment : s->segments) {
++            auto& stats = *segment->measured;
++            // GSPrimitives includes every stream and primitives that
++            // overflowed. Read the generated count, not the stored count.
++            for (const auto& slot : stats.geometry) {
++                u64 data[2]{};
++                VK(vkGetQueryPoolResults(g_dev, slot->in, slot->at, 1, sizeof data, data, sizeof data,
++                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
++                stats.totals[4] += data[1];
++            }
++            stats.geometry.clear();
++            stats.reduce();
++        }
+         s->segments.clear();
+         s->page = {};
+         s->statistics_bytes = 0;
+@@ -2083,6 +2097,7 @@
+     StreamTargetsCmd streams{};
+     u32 fetch_slots = 0;
+     u32 distance_stages = 0;
++    u32 stream_queries = 0;
+     u32 separate_queries = 0;  // logical streams whose query overlaps occlusion
+     const std::vector<StreamPass>* passes = nullptr;
+     const StreamPass* replay = nullptr;
+@@ -2112,6 +2127,8 @@
+ std::shared_ptr<QuerySlot> g_counting[kPools];
+ bool g_restart = false;  // the queries that are open have to begin again
+ 
++constexpr u32 kGeometryQuery = 1u << 4;
++
+ void update_statistics() {
+     // On the 916 a simultaneous Xfb query suppresses the occlusion
+     // result, even if the fragment shader ran. Track overlap when the
+@@ -2124,6 +2141,11 @@
+         if (q.pool() == StreamPool)
+             streams |= q.type == QueryType::AnyStream ? 0xfu : 1u << (u32(q.type) - u32(QueryType::StreamOut));
+     }
++    // While a GS has an application stream declaration its output
++    // cannot be replaced by our private position capture. Measure it
++    // with the same Xfb query a concurrent SO_STATISTICS would use.
++    if (instrument && g_one_stream && g_stream_queries) streams |= kGeometryQuery;
++    g_ctx->stream_queries = streams;
+     g_ctx->separate_queries = occlusion && g_one_stream && !g_can.pipelineStatisticsQuery &&
+         g_props.vendorID == 0x19E5 ? streams : 0;
+     if (instrument != g_ctx->instrument) {
+@@ -3115,31 +3137,24 @@
+     if (g_ctx->queries.empty()) return;
+     end_rendering();
+     for (auto& q : g_ctx->queries) {
++        // A pipeline statistics query can use Xfb internally. Only
++        // begin the application's SO queries around its own captures.
++        if (q.pool() == StreamPool) continue;
+         if (compute && q.pool() != StatisticsPool) {
+             g_restart = true;
+             continue;
+         }
+-        // On hosts with one physical stream, charge only the matching
+-        // logical stream. Other query types count the original draw once.
++        // Replayed GS outputs have their own primitive counts.
++        // IA, shader invocations and samples count the draw once.
+         const auto* pass = g_ctx->replay;
+-        if (q.pool() == StreamPool) {
+-            const u32 selected = pass ? pass->stream : 0;
+-            if (q.type != QueryType::AnyStream && u32(q.type) != u32(QueryType::StreamOut) + selected) continue;
+-        } else if (pass && !pass->last) {
+-            continue;
+-        }
+-        if ((q.pool() == StreamPool && g_feedback == FeedbackPass::Raster) ||
+-            (q.pool() == OcclusionPool && g_feedback == FeedbackPass::Feedback)) {
++        if (pass && !pass->last && (q.pool() != StatisticsPool || !g_ctx->instrument)) continue;
++        if (q.pool() == OcclusionPool && g_feedback == FeedbackPass::Feedback) {
+             g_restart = true;
+             continue;
+         }
+         auto& s = g_counting[q.pool()];
+         if (!s) {
+             if (!g_counts[q.pool()]) continue;
+-            // Maleoon can lose the preceding stream result if the next
+-            // query begins before the capture's memory barrier. Move the
+-            // existing render_to barrier ahead of the query, once per slot.
+-            if (q.pool() == StreamPool && g_props.vendorID == 0x19E5) before_use();
+             s = std::make_shared<QuerySlot>(q.pool(), g_cmd);
+             if (s->measured) {
+                 g_now->segments.push_back(s);
+@@ -3157,6 +3172,28 @@
+         // A stream capture can end its slot independently. An overlapping
+         // occlusion query keeps its original slot and must count it once.
+         if (q.slots.empty() || q.slots.back() != s) q.slots.push_back(s);
++    }
++}
++
++void start_stream_query(Context& x) {
++    const u32 stream = x.replay ? x.replay->stream : 0;
++    const bool app = x.stream_queries & (1u << stream);
++    auto* measured = (x.stream_queries & kGeometryQuery) && g_vs[2] ? current_statistics() : nullptr;
++    if (!g_stream_queries || (!app && !measured)) return;
++    auto& slot = g_counting[StreamPool];
++    if (!slot) {
++        end_rendering();
++        // Maleoon can lose the preceding stream result if the next
++        // query begins before the capture's memory barrier.
++        if (g_props.vendorID == 0x19E5) before_use();
++        slot = std::make_shared<QuerySlot>(StreamPool, g_cmd);
++        later([slot] {});
++        vkCmdBeginQuery(g_cmd, slot->in, slot->at, 0);
++    }
++    if (measured) measured->geometry.push_back(slot);
++    if (app) for (auto& q : x.queries) {
++        if (q.type != QueryType::AnyStream && u32(q.type) != u32(QueryType::StreamOut) + stream) continue;
++        if (q.slots.empty() || q.slots.back() != slot) q.slots.push_back(slot);
+     }
+ }
+ 
+@@ -3242,6 +3279,8 @@
+     std::memset(capture.data, 0, 4);
+ }
+ 
++void close_slot(std::shared_ptr<QuerySlot>&);
++
+ bool before_draw(const Drawing& input) {
+     if (!g_ctx || !prepare_pipeline()) return false;
+     auto& x = *g_ctx;
+@@ -3249,7 +3288,15 @@
+     if (g_rec.rendering && (g_rec.input != g_pipe->input || g_rec.snorm_work != g_pipe->snorm_work))
+         end_rendering();
+     start_queries();
+-    if (x.instrument && !g_first_pass && g_feedback != FeedbackPass::Raster) record_statistics(input);
++    if (x.instrument && !g_first_pass && g_feedback != FeedbackPass::Raster && (!x.replay || x.replay->last))
++        record_statistics(input);
++    if (x.stream_queries && !g_first_pass && p_begin_xfb &&
++        !g_vs[g_vs[2] ? 2 : g_vs[4] ? 4 : 1]->key.so.empty())
++        start_stream_query(x);
++    if (capture.buffer && g_counting[StreamPool]) {
++        end_rendering();
++        close_slot(g_counting[StreamPool]);
++    }
+     begin_rendering(g_pipe->input, g_pipe->snorm_work);
+     if (g_pipe->tile_blend && (g_rec.state || g_rec.layout != g_pipe->layout))
+         vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 0, sizeof(x.factor), x.factor);
+@@ -3271,7 +3318,8 @@
+         p_bind_xfb(g_cmd, 0, 1, &capture.buffer, &at, &bytes);
+         p_begin_xfb(g_cmd, 0, 0, nullptr, nullptr);
+     }
+-    if (p_begin_xfb && so && !so->so.empty() && !g_first_pass && g_feedback != FeedbackPass::Raster) {
++    if (p_begin_xfb && so && !so->so.empty() && !g_first_pass && g_feedback != FeedbackPass::Raster &&
++        (!x.replay || !x.replay->so.empty())) {
+         VkBuffer b[4], c[4];
+         VkDeviceSize o[4], z[4], co[4];
+         u32 n = 0;
+@@ -3286,6 +3334,19 @@
+                 co[n] = x.streams.counter[i].offset;
+                 ++n;
+             }
++        if (!n && g_counting[StreamPool]) {
++            // A declared but unbound stream has zero capacity. Start
++            // the counter at the end of a private DWORD so no primitive
++            // fits, while the GPU still reports PrimitivesStorageNeeded.
++            const auto page = counter_memory(8);
++            const u32 full = 4;
++            std::memcpy(page.data, &full, sizeof full);
++            b[0] = c[0] = page.buffer;
++            co[0] = page.offset;
++            o[0] = page.offset + 4;
++            z[0] = 4;
++            n = 1;
++        }
+         if (n) {
+             p_bind_xfb(g_cmd, 0, n, b, o, z);
+             p_begin_xfb(g_cmd, 0, n, c, co);
+@@ -3318,10 +3379,8 @@
+         // Maleoon reports only the last capture in a stream query. Keep
+         // one slot per capture so finish_query sums written and needed
+         // separately, including a partially filled final buffer.
+-        if (g_counting[StreamPool] && g_props.vendorID == 0x19E5) {
++        if (g_counting[StreamPool] && (g_props.vendorID == 0x19E5 || g_ctx->instrument))
+             close_slot(g_counting[StreamPool]);
+-            g_restart = true;
+-        }
+         g_dirty = true;
+     }
+     // A subsequent blend must see a saturated, quantized destination. When
+@@ -3421,8 +3480,8 @@
+     const bool so = stream && !stream->so.empty();
+     const bool distances = (x.distance_stages & (1u << last)) && (x.instrument || so);
+     const u32 selected = x.replay ? x.replay->stream : 0;
+-    const bool overlap = (x.separate_queries & (1u << selected)) && so && x.streams.buffer[0] &&
+-                         stream->raster_stream != kNoRaster;
++    const u32 queried = (1u << selected) | (geometry ? kGeometryQuery : 0);
++    const bool overlap = (x.separate_queries & queried) && so && stream->raster_stream != kNoRaster;
+     if (!distances && !overlap) return true;
+     // A preceding ordinary draw can still own the active occlusion
+     // slot. Keep its samples and open a fresh slot on the raster pass.
