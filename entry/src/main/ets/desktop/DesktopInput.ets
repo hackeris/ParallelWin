@@ -1,5 +1,6 @@
 import { KeyCode } from '@kit.InputKit';
 import nt from 'libhondows.so';
+import { DesktopGamepads } from './DesktopGamepads';
 import { DesktopTouchpad } from './DesktopTouchpad';
 
 const virtualKeys = new Map<number, number>([
@@ -69,6 +70,7 @@ interface TouchScroll {
 }
 
 export class DesktopInput {
+  readonly gamepads: DesktopGamepads = new DesktopGamepads();
   private width: number = 1;
   private height: number = 1;
   private buttons: number = 0;
@@ -122,6 +124,7 @@ export class DesktopInput {
   }
 
   release(): void {
+    this.gamepads.release();
     this.touchpad.cancel();
     for (const key of this.heldKeys) {
       nt.key(key, false);
@@ -310,6 +313,7 @@ export class DesktopInput {
   }
 
   wheel(event: AxisEvent): void {
+    if (event.source === SourceType.JOYSTICK || event.sourceTool === SourceTool.JOYSTICK) return;
     if (this.finger !== -1 || this.touchpad.inUse()) {
       return;
     }

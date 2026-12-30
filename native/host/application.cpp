@@ -467,6 +467,32 @@ napi_value key(napi_env env, napi_callback_info info)
     return nullptr;
 }
 
+napi_value gamepad(napi_env env, napi_callback_info info)
+{
+    // PocketNT accepts a complete XInput report, or just the slot on removal.
+    napi_value args[9]{};
+    size_t argc = 9;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t fields[8]{};
+    bool valid = argc == 1 || argc == 8;
+    for (size_t i = 0; valid && i < argc; ++i) {
+        valid = napi_get_value_int32(env, args[i], &fields[i]) == napi_ok;
+    }
+    bool sent = false;
+    if (valid && fields[0] >= 0 && fields[0] < 4) {
+        std::string line = "j " + std::to_string(fields[0]);
+        if (argc == 8) {
+            line += ' ' + std::to_string(fields[1] & 0xF7FF);
+            for (int i = 2; i < 4; ++i) line += ' ' + std::to_string(std::clamp(fields[i], 0, 255));
+            for (int i = 4; i < 8; ++i) line += ' ' + std::to_string(std::clamp(fields[i], -32768, 32767));
+        }
+        sent = display::send_line(line);
+    }
+    napi_value result = nullptr;
+    napi_get_boolean(env, sent, &result);
+    return result;
+}
+
 napi_value wheel(napi_env env, napi_callback_info info)
 {
     size_t argc = 2;
@@ -518,6 +544,7 @@ napi_value setup_exports(napi_env env, napi_value exports)
         {"requestClipboard", nullptr, request_clipboard, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"clipboardRevision", nullptr, clipboard_revision, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"key", nullptr, key, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"gamepad", nullptr, gamepad, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"wheel", nullptr, wheel, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);

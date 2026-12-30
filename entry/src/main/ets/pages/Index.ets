@@ -194,6 +194,7 @@ struct Index {
     this.ime.sync('', this.getUIContext());
     this.clipboard.setActive(false);
     this.desktopInput.release();
+    this.desktopInput.gamepads.session(false);
     nt.stop();
   }
 
@@ -209,6 +210,7 @@ struct Index {
 
   onPageShow(): void {
     this.pageVisible = true;
+    void this.desktopInput.gamepads.refresh();
     if (this.opening && this.startupDeadline) this.startupDeadline = Date.now() + STARTUP_TIMEOUT_MS;
     nt.setDesktopVisible(this.fullscreen || this.opening);
     if (this.fullscreen) this.focusDesktop();
@@ -265,6 +267,8 @@ struct Index {
 
   private tick(): void {
     const state = nt.poll();
+    // Keep the same controller slots while reconnecting to a running session.
+    if (state !== 1) this.desktopInput.gamepads.session(state === 2);
     if (state === 2 && this.desktopFocusRequested && this.fullscreen && this.pageVisible && !this.shutdownPrompt &&
       !this.desktopToolsOpen) {
       try {
@@ -778,8 +782,15 @@ struct Index {
     }, 120);
   }
 
+  private acceptsGamepadInput(): boolean {
+    return this.mode === 2 && this.fullscreen && this.pageVisible && this.desktopFocused &&
+      !this.desktopToolsOpen && !this.shutdownPrompt;
+  }
+
   private handleKey(event: KeyEvent): boolean {
     if (this.mode !== 2) return false;
+    if (this.acceptsGamepadInput() && this.desktopInput.gamepads.key(event)) return true;
+    if (event.keySource === KeySource.JOYSTICK) return false;
     const authorizePaste = this.clipboardSync && this.clipboardPermissionAvailable && this.clipboardPasteAvailable &&
       !this.clipboardReadAllowed && this.fullscreen && !this.desktopToolsOpen;
     return this.desktopInput.key(event, authorizePaste);
@@ -1318,6 +1329,9 @@ struct Index {
         })
         .onAxisEvent((event: AxisEvent) => {
           if (this.mode === 2) this.desktopInput.wheel(event);
+        })
+        .onFocusAxisEvent((event: FocusAxisEvent) => {
+          if (this.acceptsGamepadInput()) this.desktopInput.gamepads.axes(event);
         })
         .onKeyEvent((event: KeyEvent): boolean => this.handleKey(event))
         .onFocus(() => {

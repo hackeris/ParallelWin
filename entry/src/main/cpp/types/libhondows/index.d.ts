@@ -22,4 +22,7 @@ export const imeEdit: (focus: string, action: string, value: string) => void;
 export const requestClipboard: (text?: string, revision?: number) => Promise<string>;
 export const clipboardRevision: () => number;
 export const key: (value: number, down?: boolean) => void;
+export function gamepad(slot: number): boolean;
+export function gamepad(slot: number, buttons: number, leftTrigger: number, rightTrigger: number,
+  leftX: number, leftY: number, rightX: number, rightY: number): boolean;
 export const wheel: (vertical: number, horizontal: number) => void;
