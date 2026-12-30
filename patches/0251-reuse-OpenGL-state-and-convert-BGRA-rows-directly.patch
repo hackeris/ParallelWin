@@ -1,0 +1,218 @@
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -99,7 +99,39 @@
+     }
+ }
+ 
++// These bindings live on the one immediate context, under Device::lock.
++// D3D holds the references while bound. Forget them on context switches,
++// internal draws or ClearState. Keep rebinding shader resources and vertex
++// buffers: target and stream output hazards can unbind them implicitly.
++template <typename T>
++struct Binding {
++    T value{};
++    bool valid = false;
++    bool changed(T next) {
++        if (valid && value == next) return false;
++        value = next;
++        return valid = true;
++    }
++};
++struct Bindings {
++    Binding<ID3D11VertexShader*> vertex;
++    Binding<ID3D11GeometryShader*> geometry;
++    Binding<ID3D11PixelShader*> pixel;
++    Binding<D3D11_PRIMITIVE_TOPOLOGY> topology;
++    Binding<ID3D11InputLayout*> layout;
++    Binding<ID3D11Buffer*> uniforms, driver;
++    Binding<ID3D11RasterizerState*> raster;
++    Binding<ID3D11DepthStencilState*> depth;
++    Binding<ID3D11BlendState*> blend;
++    UINT mask = 0, reference = 0;
++    float color[4]{};
++} bound_draw;
++
+ void state(Context& c, Device& d, const Targets& s, bool widened) {
++    if (d.last != &c) {
++        bound_draw = {};
++        d.last = &c;
++    }
+     ID3D11DeviceContext& x = *d.context.get();
+     x.OMSetRenderTargets(s.count, s.color, s.depth);
+ 
+@@ -107,18 +139,25 @@
+     memset(&b, 0, sizeof b);
+     b.AlphaToCoverageEnable = c.enabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+     auto& t = b.RenderTarget[0];
+-    t.BlendEnable = c.enabled(GL_BLEND);
++    const bool blending = c.enabled(GL_BLEND);
+     t.SrcBlend = blend_of(c.blend_src, false), t.DestBlend = blend_of(c.blend_dst, false), t.BlendOp = blend_op(c.blend_op);
+     t.SrcBlendAlpha = blend_of(c.blend_src_alpha, true), t.DestBlendAlpha = blend_of(c.blend_dst_alpha, true), t.BlendOpAlpha = blend_op(c.blend_op_alpha);
+     for (int k = 0; k < 8; ++k) {
+         if (k) b.RenderTarget[k] = t;
+-        b.RenderTarget[k].BlendEnable = c.enabled(GL_BLEND) && !c.no_blend[k];
++        b.RenderTarget[k].BlendEnable = blending && !c.no_blend[k];
+         if (c.no_blend[k] != c.no_blend[0]) b.IndependentBlendEnable = TRUE;
+         b.RenderTarget[k].RenderTargetWriteMask = 0;
+         for (int i = 0; i < 4; ++i) b.RenderTarget[k].RenderTargetWriteMask |= c.color_mask[k][i] << i;
+         if (memcmp(c.color_mask[k], c.color_mask[0], 4 * sizeof(bool))) b.IndependentBlendEnable = TRUE;
+     }
+-    x.OMSetBlendState(blends.get(b, [&](auto* p, auto** o) { d.device->CreateBlendState(p, o); }), c.blend_color, c.enabled(GL_SAMPLE_MASK) ? c.sample_mask : ~0u);
++    auto* blend = blends.get(b, [&](auto* p, auto** o) { d.device->CreateBlendState(p, o); });
++    const UINT mask = c.enabled(GL_SAMPLE_MASK) ? c.sample_mask : ~0u;
++    if (bound_draw.blend.changed(blend) || bound_draw.mask != mask ||
++        memcmp(bound_draw.color, c.blend_color, sizeof c.blend_color)) {
++        x.OMSetBlendState(blend, c.blend_color, mask);
++        bound_draw.mask = mask;
++        memcpy(bound_draw.color, c.blend_color, sizeof c.blend_color);
++    }
+ 
+     D3D11_DEPTH_STENCIL_DESC z;
+     memset(&z, 0, sizeof z);
+@@ -129,7 +168,11 @@
+     z.StencilReadMask = UINT8(c.stencil[0].mask), z.StencilWriteMask = UINT8(c.stencil[0].write);
+     auto side = [](const Context::Stencil& s) { return D3D11_DEPTH_STENCILOP_DESC{stencil_op(s.fail), stencil_op(s.depth_fail), stencil_op(s.pass), compare(s.func)}; };
+     z.FrontFace = side(c.stencil[0]), z.BackFace = side(c.stencil[1]);
+-    x.OMSetDepthStencilState(depths.get(z, [&](auto* p, auto** o) { d.device->CreateDepthStencilState(p, o); }), c.stencil[0].ref);
++    auto* depth = depths.get(z, [&](auto* p, auto** o) { d.device->CreateDepthStencilState(p, o); });
++    if (bound_draw.depth.changed(depth) || bound_draw.reference != UINT(c.stencil[0].ref)) {
++        bound_draw.reference = UINT(c.stencil[0].ref);
++        x.OMSetDepthStencilState(depth, bound_draw.reference);
++    }
+ 
+     D3D11_RASTERIZER_DESC r;
+     memset(&r, 0, sizeof r);
+@@ -140,7 +183,8 @@
+     r.DepthClipEnable = !c.enabled(GL_DEPTH_CLAMP);
+     r.ScissorEnable = TRUE;
+     r.MultisampleEnable = c.enabled(GL_MULTISAMPLE);
+-    x.RSSetState(rasters.get(r, [&](auto* p, auto** o) { d.device->CreateRasterizerState(p, o); }));
++    auto* raster = rasters.get(r, [&](auto* p, auto** o) { d.device->CreateRasterizerState(p, o); });
++    if (bound_draw.raster.changed(raster)) x.RSSetState(raster);
+ 
+     const D3D11_VIEWPORT v{float(c.viewport[0]), float(c.viewport[1]), float(c.viewport[2]), float(c.viewport[3]), float(std::min(c.depth_range[0], c.depth_range[1])),
+                            float(std::max(c.depth_range[0], c.depth_range[1]))};
+@@ -257,6 +301,28 @@
+     return &v;
+ }
+ 
++// Adjacent client arrays can share a single upload. Only copy complete,
++// tightly packed vertices, never a gap or the tail after the last field.
++// Keep the normal input slots and spell their offsets relative to the copy.
++UINT client_stride(const Context& c, int high) {
++    const auto& attrs = c.program->l.attributes;
++    if (attrs.size() < 2 || attrs.size() > 16 || high < 0) return 0;
++    UINT stride = 0, bytes = 0;
++    uintptr_t start = 0;
++    for (const auto& v : attrs) {
++        if (unsigned(v.location) >= 16 || v.type.cols != 1 || !v.type.dims.empty()) return 0;
++        const Attribute& a = c.array->a[v.location];
++        if (!a.on || a.buffer || !a.pointer || a.divisor || a.stride <= 0 || a.stride > 2048 ||
++            a.integer != (v.type.base != glsl::Base::Float) || format_of(a) == DXGI_FORMAT_UNKNOWN) return 0;
++        const auto address = reinterpret_cast<uintptr_t>(a.pointer);
++        if (!bytes) start = address, stride = UINT(a.stride);
++        if (UINT(a.stride) != stride || address - start != bytes) return 0;
++        bytes += bytes_of(a);
++        if (bytes % 4) return 0;
++    }
++    return bytes == stride && UINT(high) < INT_MAX / stride ? stride : 0;
++}
++
+ bool input(Context& c, Device& d, const Draw& w, int low, int high, const Program::PackedInput* packed, bool rebase) {
+     Program& p = *c.program;
+     ID3D11DeviceContext& x = *d.context.get();
+@@ -265,7 +331,15 @@
+     UINT strides[16] = {}, offsets[16] = {};
+     UINT n = 0;
+     std::string key;
++    key.reserve(p.l.attributes.size() * 3 * sizeof(int));
+     std::vector<u_char> made;
++    const UINT shared = rebase && !low ? client_stride(c, high) : 0;
++    int at_byte = 0;
++    if (shared) {
++        const auto* first = c.array->a[p.l.attributes.front().location].pointer;
++        at_byte = vertices.put(d, first, shared * (UINT(high) + 1), 16);
++        if (at_byte < 0) return false;
++    }
+     for (const glsl::Variable& v : p.l.attributes) {
+         int places = v.type.cols;
+         for (int k : v.type.dims) places *= k;
+@@ -277,7 +351,10 @@
+             DXGI_FORMAT f = whole ? DXGI_FORMAT_R32G32B32A32_SINT : DXGI_FORMAT_R32G32B32A32_FLOAT;
+             if (v.type.base == glsl::Base::Uint) f = DXGI_FORMAT_R32G32B32A32_UINT;
+             UINT divisor = 0;
+-            if (!a.on || (!a.buffer && !a.pointer)) {  // the same for all
++            if (shared) {
++                f = format_of(a), buffers[n] = vertices.buffer.get(), strides[n] = shared, offsets[n] = UINT(at_byte);
++                at_byte += bytes_of(a);
++            } else if (!a.on || (!a.buffer && !a.pointer)) {  // the same for all
+                 const int here = vertices.put(d, &c.attribute[at], 16, 16);
+                 if (here < 0) return false;
+                 buffers[n] = vertices.buffer.get(), offsets[n] = here;
+@@ -333,7 +410,7 @@
+     auto [i, fresh] = p.layouts.try_emplace(key);
+     const auto& code = packed ? packed->code : p.code;
+     if (fresh && n && FAILED(d.device->CreateInputLayout(e, n, code->GetBufferPointer(), code->GetBufferSize(), i->second.put()))) say("[pntgl] no input layout for the program");
+-    x.IASetInputLayout(i->second.get());
++    if (bound_draw.layout.changed(i->second.get())) x.IASetInputLayout(i->second.get());
+     if (n) x.IASetVertexBuffers(0, n, buffers, strides, offsets);
+     return !n || i->second;
+ }
+@@ -374,7 +451,8 @@
+     if (p.constants) {
+         if (p.dirty) x.UpdateSubresource(p.constants.get(), 0, nullptr, p.uniforms.data(), 0, 0);
+         ID3D11Buffer* b = p.constants.get();
+-        x.VSSetConstantBuffers(0, 1, &b), x.GSSetConstantBuffers(0, 1, &b), x.PSSetConstantBuffers(0, 1, &b);
++        if (bound_draw.uniforms.changed(b))
++            x.VSSetConstantBuffers(0, 1, &b), x.GSSetConstantBuffers(0, 1, &b), x.PSSetConstantBuffers(0, 1, &b);
+     }
+     p.dirty = false;
+     if (!p.l.blocks.empty()) {
+@@ -393,7 +471,8 @@
+         x.UpdateSubresource(driver_constants.get(), 0, nullptr, &driver_values, 0, 0);
+     }
+     ID3D11Buffer* b = driver_constants.get();
+-    x.VSSetConstantBuffers(13, 1, &b), x.GSSetConstantBuffers(13, 1, &b), x.PSSetConstantBuffers(13, 1, &b);
++    if (bound_draw.driver.changed(b))
++        x.VSSetConstantBuffers(13, 1, &b), x.GSSetConstantBuffers(13, 1, &b), x.PSSetConstantBuffers(13, 1, &b);
+ }
+ 
+ // The pictures the program looks at, for all of its shaders. True: some have their parts in another order.
+@@ -610,10 +689,12 @@
+     }
+ 
+     const bool captures = c->feedback.on && c->feedback.program == c->program;
+-    x.VSSetShader(packed ? packed->shader.get() : shaders->vertex.get(), nullptr, 0);
+-    x.GSSetShader(captures ? capturing(d, p, swizzled) : widen != kNothing ? widening(d, p, widen) : shaders->geometry.get(), nullptr, 0);
+-    x.PSSetShader(shaders->fragment.get(), nullptr, 0);
+-    x.IASetPrimitiveTopology(how);
++    auto* vs = packed ? packed->shader.get() : shaders->vertex.get();
++    auto* gs = captures ? capturing(d, p, swizzled) : widen != kNothing ? widening(d, p, widen) : shaders->geometry.get();
++    if (bound_draw.vertex.changed(vs)) x.VSSetShader(vs, nullptr, 0);
++    if (bound_draw.geometry.changed(gs)) x.GSSetShader(gs, nullptr, 0);
++    if (bound_draw.pixel.changed(shaders->fragment.get())) x.PSSetShader(shaders->fragment.get(), nullptr, 0);
++    if (bound_draw.topology.changed(how)) x.IASetPrimitiveTopology(how);
+     constants(*c, d, values);
+     if (!input(*c, d, w, low, high, packed, copied)) return;
+     if (batch && !build && !copied && list.empty() && !restarts && !strip &&
+diff --git a/driver/glicd/pixels.cpp b/driver/glicd/pixels.cpp
+--- a/driver/glicd/pixels.cpp
++++ b/driver/glicd/pixels.cpp
+@@ -271,6 +271,16 @@
+     const bool as_it_is = base == GL_RGBA || base == b.format || base == GL_DEPTH_COMPONENT;
+     if (a.format == b.format && a.type == b.type && as_it_is) return void(memcpy(to, from, size_t(n) * step));
+     if (a.type == GL_UNSIGNED_BYTE && b.type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB)) {
++        // A common Windows readback asks for BGRA from the RGBA window.
++        // Swap the outer color bytes directly, also for unaligned rows.
++        if ((a.format == GL_RGBA && b.format == GL_BGRA) || (a.format == GL_BGRA && b.format == GL_RGBA)) {
++            const u_int alpha = base == GL_RGB ? 0xFF000000u : 0;
++            for (int i = 0; i < n; ++i, from += 4, to += 4) {
++                const u_int rgba = get<u_int>(from);
++                put(to, (rgba & 0xFF00FF00u) | ((rgba & 255) << 16) | ((rgba >> 16) & 255) | alpha);
++            }
++            return;
++        }
+         const bool turned = a.format == GL_BGRA || a.format == GL_BGR;
+         if (b.format == GL_RGBA && (turned || a.format == GL_RGBA || a.format == GL_RGB)) {
+             const int r = turned ? 2 : 0, alpha = step == 4 && base == GL_RGBA ? 0 : 255;
