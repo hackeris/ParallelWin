@@ -46,7 +46,7 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
         d->NumStaticSamplers > PW12_MAX_SAMPLERS || (d->NumStaticSamplers && !d->pStaticSamplers) ||
         (d->Flags & ~PW12_ROOT_FLAGS))
         return OUT_OF_SCOPE;
-    uint32_t cbvs = 0, samplers = 0;
+    uint32_t cbvs = 0, samplers = 0, uavs = 0;
     uint8_t textures[PW12_MAX_TEXTURES] = {0};
     unsigned srvs = 0, sampler_table = 0;
     unsigned binding_words = 0;
@@ -57,12 +57,16 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
         if (samplers & (1u << sampler->ShaderRegister))
             return E_INVALIDARG;
         samplers |= 1u << sampler->ShaderRegister;
+        if (sampler->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
+            s->graphics_only = 1;
     }
     unsigned raw = 0;
     s->param_count = d->NumParameters;
     for (unsigned i = 0; i < d->NumParameters; ++i) {
         const D3D12_ROOT_PARAMETER1 *p = d->pParameters + i;
         s->param_type[i] = p->ParameterType;
+        if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
+            s->graphics_only = 1;
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
             const D3D12_DESCRIPTOR_RANGE1 *ranges = p->DescriptorTable.pDescriptorRanges;
             unsigned n = p->DescriptorTable.NumDescriptorRanges;
@@ -78,9 +82,10 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
                 int sampler = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
                 int texture = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                 int cbv = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+                int uav = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 int unbounded = texture && range->NumDescriptors == UINT32_MAX;
-                unsigned limit = texture && !unbounded ? PW12_MAX_TEXTURES : 16;
-                if ((!sampler && !texture && !cbv) ||
+                unsigned limit = uav ? PW12_MAX_UAVS : texture && !unbounded ? PW12_MAX_TEXTURES : 16;
+                if ((!sampler && !texture && !cbv && !uav) ||
                     (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
                      p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL &&
                      (!cbv || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)) ||
@@ -117,7 +122,7 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
                     sampler_table = i + 1;
                 uint32_t mask = cbv ? cbv_register(range->BaseShaderRegister, p->ShaderVisibility)
                                     : ((1u << range->NumDescriptors) - 1u) << range->BaseShaderRegister;
-                uint32_t *used = sampler ? &samplers : &cbvs;
+                uint32_t *used = sampler ? &samplers : uav ? &uavs : &cbvs;
                 if (*used & mask)
                     return E_INVALIDARG;
                 *used |= mask;
@@ -147,8 +152,6 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
                 s->cbv_stages[i] |= VK_SHADER_STAGE_VERTEX_BIT;
             if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)
                 s->cbv_stages[i] |= VK_SHADER_STAGE_FRAGMENT_BIT;
-            if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
-                s->graphics_only_cbv = 1;
             binding_words += 2;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             if ((p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX &&
@@ -175,10 +178,21 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
                 p->Descriptor.ShaderRegister > 15 || !valid_flags(p->Descriptor.Flags, 0) ||
                 p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
                 return OUT_OF_SCOPE;
+            unsigned reg = p->Descriptor.ShaderRegister;
+            if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+                if (uavs & (1u << reg))
+                    return E_INVALIDARG;
+                uavs |= 1u << reg;
+            } else {
+                if (textures[reg])
+                    return E_INVALIDARG;
+                textures[reg] = 1;
+            }
             ++raw;
+            binding_words += 2;
         }
     }
-    if ((samplers && !srvs) || (raw && (s->table_mask || s->constant_words || s->graphics_only_cbv)) ||
+    if ((samplers && !srvs) || (raw && (s->registers.table || s->constant_words || s->graphics_only)) ||
         s->constant_words + binding_words > (s->kind == PW12_ROOT ? root_word_limit : PW12_MAX_ROOT_WORDS))
         return OUT_OF_SCOPE;
     /* Only a single texture/sampler pair is unambiguous without
@@ -437,6 +451,9 @@ static HRESULT validate_view(struct slot *heap, unsigned index, struct pw12_rang
         if (!pw12_cbv_range(binding.offset, binding.size) || binding.offset > resource->w ||
             binding.size > resource->w - binding.offset)
             return E_INVALIDARG;
+    } else if (pw12_is_uav(binding)) {
+        if (resource->image_kind != PW12_STORAGE)
+            return E_INVALIDARG;
     } else if (resource->format == DXGI_FORMAT_D32_FLOAT || binding.offset || binding.size)
         return E_INVALIDARG;
     if (!heap->inflight || !memcmp(heap->views + index, &binding, sizeof(binding)))
@@ -466,6 +483,10 @@ static HRESULT apply_view(struct slot *heap, unsigned index, struct pw12_range b
             .BufferLocation = ID3D12Resource_GetGPUVirtualAddress(resource->as.resource) + binding.offset,
             .SizeInBytes = binding.size};
         ID3D12Device_CreateConstantBufferView(device, &desc, cpu);
+    } else if (pw12_is_uav(binding)) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {.Format = (DXGI_FORMAT)resource->format,
+                                                 .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+        ID3D12Device_CreateUnorderedAccessView(device, resource->as.resource, NULL, &desc, cpu);
     } else {
         DXGI_FORMAT format = resource->format == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_R32_FLOAT
                                                                           : (DXGI_FORMAT)resource->format;
@@ -484,7 +505,7 @@ static HRESULT apply_view(struct slot *heap, unsigned index, struct pw12_range b
 
 static HRESULT write_view(const request *r, struct slot *heap) {
     struct pw12_range binding = {r->a[1], r->a[2], r->a[3]};
-    if ((r->op == PW12_WRITE_CBV) != (binding.size != 0))
+    if ((r->op == PW12_WRITE_CBV) != (binding.size != 0) || (r->op == PW12_WRITE_UAV) != pw12_is_uav(binding))
         return E_INVALIDARG;
     TRY(validate_view(heap, r->a[0], binding));
     return apply_view(heap, r->a[0], binding);
@@ -511,7 +532,7 @@ static HRESULT write_views(const request *r, const uint8_t *data, unsigned bytes
 /* Single-plane color textures admit implicit COPY and shader reads,
  * but depth-stencil allocations always need explicit transitions. */
 static int image_use(struct slot *img, uint32_t *states, uint8_t *promoted, uint32_t access) {
-    if (depth_format(img->format))
+    if (depth_format(img->format) || access == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
         return states[img - slots] == access;
     return implicit_use(img, states, promoted, access);
 }
@@ -522,7 +543,7 @@ static HRESULT validate_texture_copy(const command *c, struct slot *img, struct 
     struct slot *other = get(c->other, (flags & PW12_COPY_IMAGE) ? PW12_IMAGE
                                        : destination             ? PW12_UPLOAD
                                                                  : PW12_READBACK);
-    if (!other || c->aux != copy_layout(img->format) || (!valid_color(img->format) && !c->aux) ||
+    if (!other || c->aux != copy_layout(img->format) || !copyable_format(img->format) ||
         !image_use(img, states, promoted,
                    destination ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
         ((flags & PW12_COPY_IMAGE) &&

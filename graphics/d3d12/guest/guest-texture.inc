@@ -54,23 +54,25 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
             }
             int texture = d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
                           d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-            if ((!texture && d->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) || d->RegisterSpace ||
+            int uav = d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            if ((!texture && !uav && d->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) || d->RegisterSpace ||
                 (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
                  p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL &&
-                 (texture || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)) ||
+                 (texture || uav || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)) ||
                 !d->NumDescriptors ||
                 (d->NumDescriptors > (d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? PW12_MAX_TEXTURES
+                                      : uav                                           ? PW12_MAX_UAVS
                                       : texture                                       ? PW12_MAX_SAMPLERS
                                                                                       : 1u) &&
                  !(d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && d->NumDescriptors == UINT32_MAX)))
                 return UNSUPPORTED;
             if (p->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL)
                 visibility.all_tables |= 1u << i;
-            else if (!texture && p->ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL)
+            else if (!texture && !uav && p->ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL)
                 visibility.pixel_cbv_tables |= 1u << i;
             arg.type = d->RangeType;
             arg.count = d->NumDescriptors;
-            extended |= d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            extended |= uav || d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             extended |= d->NumDescriptors != 1 || texture != (desc->NumStaticSamplers != 0);
             arg.reg = d->BaseShaderRegister;
             arg.value = d->Flags;
@@ -232,6 +234,13 @@ static HRESULT format_support(const obj *dev, DXGI_FORMAT format, unsigned *supp
         flags |= D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
     if (f == DXGI_FORMAT_R16_UINT || f == DXGI_FORMAT_R32_UINT)
         flags |= D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
+    unsigned bit = storage_bit(f);
+    if (dev->dev.storage_formats & bit) {
+        flags |= D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                 D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+        if (dev->dev.filterable_storage & bit)
+            flags |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    }
     *support = flags;
     return S_OK;
 }
@@ -268,10 +277,10 @@ static HRESULT STDMETHODCALLTYPE Device_CheckFeatureSupport(ID3D12Device *This, 
         if (!data || size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS))
             return E_INVALIDARG;
         /* Use the lowest binding and heap tiers. Resource kinds, formats
-         * and table sizes still go through the bridge's individual checks.
-         * Buffer UAVs alone cannot satisfy TypedUAVLoadAdditionalFormats. */
+         * and table sizes still go through the bridge's individual checks. */
         *(D3D12_FEATURE_DATA_D3D12_OPTIONS *)data = (D3D12_FEATURE_DATA_D3D12_OPTIONS){
             .ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_1,
+            .TypedUAVLoadAdditionalFormats = O->dev.storage_formats == PW12_STORAGE_ALL,
             .ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_1};
         return S_OK;
     }
@@ -308,7 +317,9 @@ static HRESULT STDMETHODCALLTYPE Device_CheckFeatureSupport(ID3D12Device *This, 
         unsigned support;
         TRY(format_support(O, f->Format, &support));
         f->Support1 = (D3D12_FORMAT_SUPPORT1)support;
-        f->Support2 = D3D12_FORMAT_SUPPORT2_NONE;
+        f->Support2 = support & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW
+                          ? D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE
+                          : D3D12_FORMAT_SUPPORT2_NONE;
         return S_OK;
     }
     if (feature == D3D12_FEATURE_FORMAT_INFO) {
@@ -411,6 +422,23 @@ static void STDMETHODCALLTYPE Device_CreateShaderResourceView(ID3D12Device *This
     }
     write_view(O, heap, index, PW12_WRITE_SRV, view);
 }
+static void STDMETHODCALLTYPE Device_CreateUnorderedAccessView(ID3D12Device *This, ID3D12Resource *resource,
+                                                               ID3D12Resource *counter_resource,
+                                                               const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc,
+                                                               D3D12_CPU_DESCRIPTOR_HANDLE descriptor) {
+    uint32_t index;
+    obj *heap = lookup_descriptor(descriptor.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &index);
+    obj *img = (obj *)resource;
+    if (counter_resource || !heap || !kind_of(img, PW12_IMAGE) ||
+        img->resource.desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ||
+        (desc && (desc->ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D ||
+                  (desc->Format && desc->Format != img->resource.desc.Format) ||
+                  desc->Texture2D.MipSlice || desc->Texture2D.PlaneSlice))) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    write_view(O, heap, index, PW12_WRITE_UAV, (struct pw12_range){img->id, PW12_UAV_OFFSET, 0});
+}
 static BOOL encode_sampler(struct pw12_sampler *value, const D3D12_SAMPLER_DESC *desc) {
     if (!desc || ((unsigned)desc->Filter & ~(unsigned)D3D12_FILTER_MIN_MAG_MIP_LINEAR) ||
         desc->AddressU < D3D12_TEXTURE_ADDRESS_MODE_WRAP ||
@@ -512,8 +540,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetDescriptorHeaps(ID3D12Graph
         O->list.heaps_set = TRUE;
     }
 }
-static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRootDescriptorTable(
-    ID3D12GraphicsCommandList *This, UINT root_parameter_index, D3D12_GPU_DESCRIPTOR_HANDLE base) {
+static void set_root_table(ID3D12GraphicsCommandList *This, UINT root_parameter_index,
+                           D3D12_GPU_DESCRIPTOR_HANDLE base, unsigned op) {
     uint32_t index;
     obj *heap = lookup_descriptor(base.ptr, GPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &index);
     if (!heap)
@@ -522,12 +550,20 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRootDescriptorTable
         O->fault = E_INVALIDARG;
         return;
     }
-    cmd *c = record(O, PW12_SET_TABLE);
+    cmd *c = record(O, op);
     if (c) {
         c->id = heap->id;
         c->aux = index;
         c->a[0] = root_parameter_index;
     }
+}
+static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRootDescriptorTable(
+    ID3D12GraphicsCommandList *This, UINT root_parameter_index, D3D12_GPU_DESCRIPTOR_HANDLE base) {
+    set_root_table(This, root_parameter_index, base, PW12_SET_TABLE);
+}
+static void STDMETHODCALLTYPE GraphicsCommandList_SetComputeRootDescriptorTable(
+    ID3D12GraphicsCommandList *This, UINT root_parameter_index, D3D12_GPU_DESCRIPTOR_HANDLE base) {
+    set_root_table(This, root_parameter_index, base, PW12_SET_COMPUTE_TABLE);
 }
 
 static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *This,

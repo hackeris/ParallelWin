@@ -74,6 +74,50 @@ static void complete(uint32_t queue, uint32_t fence, unsigned value) {
 static void accepted(request r, const void *data, uint32_t size) {
     CHECK(!process(r, data, size) && !result.header.hr);
 }
+static void check_storage(response caps) {
+    enum { rgba = 28, srgb = 29, r32 = 41, uav = 8, copy_src = 0x800 };
+    CHECK(!(caps.a[5] & ~caps.a[4]));
+    CHECK(caps.a[4] == ((1u << 18) - 1u) || !(caps.a[4] & ~7u));
+    /* Compressed blocks and uncompressed pixels with the same byte count
+     * have very different row requirements. A 4x4 BC1 occupies 8 bytes. */
+    command copy = {.op = PW12_COPY_TEXTURE, .aux = 8, .a = {256}};
+    CHECK(pw12_valid_copy(&copy, 4, 4, 8, 0));
+    copy.aux |= PW12_COPY_TEXEL;
+    CHECK(!pw12_valid_copy(&copy, 4, 4, 8, 0));
+    CHECK(!pw12_valid_copy(&copy, 4, 4, 799, 0));
+    CHECK(pw12_valid_copy(&copy, 4, 4, 800, 0));
+    copy.aux = PW12_COPY_TEXEL | 3;
+    CHECK(!pw12_valid_copy(&copy, 4, 4, 1024, 0));
+    reject((request){.op = PW12_IMAGE, .id = 1, .a = {4, 4, srgb, uav, PW12_STORAGE}}, NULL, 0);
+    reject((request){.op = PW12_IMAGE, .id = 1, .a = {4, 4, rgba, uav, PW12_SAMPLED}}, NULL, 0);
+    if (!(caps.a[4] & 1))
+        return;
+    uint32_t tex = create((request){.op = PW12_IMAGE, .a = {4, 4, r32, uav, PW12_STORAGE}});
+    uint32_t plain = create((request){.op = PW12_IMAGE, .a = {4, 4, rgba, copy_src, PW12_SAMPLED}});
+    uint32_t heap = create((request){.op = PW12_HEAP, .a = {0, 4, PW12_HEAP_VIEWS}});
+    request write = {.op = PW12_WRITE_UAV, .id = heap, .a = {2, tex, PW12_UAV_OFFSET}};
+    issue(write);
+    write.op = PW12_WRITE_SRV;
+    reject(write, NULL, 0);
+    write.a[2] = 0;
+    issue(write);
+    write.op = PW12_WRITE_UAV;
+    reject(write, NULL, 0);
+    write.a[2] = PW12_UAV_OFFSET;
+    write.a[1] = plain;
+    reject(write, NULL, 0);
+    struct pw12_view_write views[] = {{heap, 0, {tex, PW12_UAV_OFFSET, 0}},
+                                      {heap, 1, {plain, PW12_UAV_OFFSET, 0}}};
+    request batch = {.op = PW12_WRITE_VIEWS, .id = 1, .a = {2}};
+    reject(batch, views, sizeof(views));
+    views[1].binding.offset = 0;
+    accepted(batch, views, sizeof(views));
+    drop(tex);
+    reject(batch, views, sizeof(views));
+    drop(plain);
+    drop(heap);
+    puts("D3D12_TYPED_VIEWS_OK");
+}
 /* Exhaust only CPU fences; leave GPU memory and queue state alone. A
  * failed construction must release its candidate, and recycling a live
  * object's index must never make its old public ID valid again. */
@@ -488,6 +532,7 @@ int main(int argc, char **argv) {
     CHECK((!caps.a[1] && !caps.a[2] && !caps.a[3]) ||
           (caps.a[0] == 0x60 && caps.a[1] && caps.a[1] <= caps.a[2]));
     reject((request){.op = PW12_DEVICE_INFO, .id = 0}, NULL, 0);
+    check_storage(caps);
     uint32_t queue = create((request){.op = PW12_QUEUE});
     uint32_t alloc = create((request){.op = PW12_ALLOC});
     uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});

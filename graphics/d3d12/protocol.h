@@ -155,9 +155,11 @@ enum pw12_op {
     /* Queue id waits for fence a[0] to reach x, without a CPU wait.
      * PW12_BUFFER can supply an explicit initial state in a[0] when a[1]=1. */
     PW12_WAIT,
-    /* id = device. Reply a[0] shader model, a[1..3] wave min/max/total.
-     * The bridge filters the runtime's caps to the operations it can relay. */
-    PW12_DEVICE_INFO
+    /* id = device. Reply a[0] shader model, a[1..3] wave min/max/total,
+     * a[4] typed UAV format bits and a[5] their linear-filterable subset.
+     * Empty format bits keep the original sampled-image-only protocol. */
+    PW12_DEVICE_INFO,
+    PW12_WRITE_UAV
 };
 /* The supported resource subset uses 2D textures or untyped buffers
  * (format=0). Single sample, no arrays. The wire-only high bit in
@@ -169,7 +171,7 @@ struct pw12_allocation {
     uint32_t flags;
 };
 enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV, PW12_HEAP_SAMPLERS };
-enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };
+enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH, PW12_STORAGE };
 /* Optional pipeline state follows the input layout. Graphics request
  * a[5] already uses bits 0 and 1 for rasterizer settings. */
 #define PW12_PSO_DEPTH (1u << 2)
@@ -234,7 +236,9 @@ enum pw12_command {
     /* Optional placed texture to deactivate in other, activated ID in id. */
     PW12_ALIAS_BARRIER,
     /* Optional resource ID, zero covers all UAVs. */
-    PW12_UAV_BARRIER
+    PW12_UAV_BARRIER,
+    /* Same payload as SET_TABLE, with independent compute root bindings. */
+    PW12_SET_COMPUTE_TABLE
 };
 /* PW12_SERIALIZE uses one (type, register) pair per parameter beginning
  * at a[2]. Each 32-bit lane of x holds flags or a root constant count.
@@ -251,6 +255,7 @@ enum pw12_command {
 /* Maximum number of SRV t registers per graphics stage. */
 #define PW12_MAX_TEXTURES 128u
 #define PW12_MAX_SAMPLERS 2u
+#define PW12_MAX_UAVS 8u
 /* The first two parameters use the original fixed header. Longer roots
  * append each extra parameter after the view and visibility records. */
 struct pw12_parameter {
@@ -302,6 +307,12 @@ struct pw12_rows {
 struct pw12_range {
     uint32_t resource, offset, size;
 };
+/* Non-null single-level texture descriptors have size zero. Offset zero
+ * selects an SRV, this reserved value selects a UAV. No buffer uses it. */
+#define PW12_UAV_OFFSET UINT32_MAX
+static inline int pw12_is_uav(struct pw12_range view) {
+    return view.resource && !view.size && view.offset == PW12_UAV_OFFSET;
+}
 struct pw12_view_write {
     uint32_t heap, index;
     struct pw12_range binding;
@@ -366,13 +377,15 @@ struct pw12_cmd {
 };
 /* Shared guest/daemon validation. The second resource is either a raw
  * upload/readback allocation (other_width bytes) or a source color image.
- * aux is zero for 4-byte colors, one for R8 or the bytes per 4x4 block for BC.
- * The daemon verifies it against the actual resource format. */
+ * aux is zero for 4-byte colors, one for 8-bit or the bytes per 4x4 block
+ * for BC. Other texel sizes carry an explicit per-pixel flag to keep 8
+ * and 16 byte pixels distinct from compressed blocks. */
+#define PW12_COPY_TEXEL 0x100u
 static inline unsigned pw12_copy_unit(unsigned layout) {
-    return layout > 1 ? 4 : 1;
+    return layout == 8 || layout == 16 ? 4 : 1;
 }
 static inline unsigned pw12_copy_stride(unsigned layout) {
-    return layout ? layout : 4;
+    return layout ? layout & ~PW12_COPY_TEXEL : 4;
 }
 static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t h, uint32_t other_width,
                                   uint32_t other_height) {
@@ -380,7 +393,8 @@ static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t
     uint32_t sw = w, sh = h, dw = w, dh = h;
     unsigned unit = pw12_copy_unit(c->aux);
     if ((flags & ~(PW12_COPY_UPLOAD | PW12_COPY_REGION | PW12_COPY_IMAGE)) ||
-        (c->aux > 1 && c->aux != 8 && c->aux != 16))
+        (c->aux > 1 && c->aux != 8 && c->aux != 16 && c->aux != (PW12_COPY_TEXEL | 2u) &&
+         c->aux != (PW12_COPY_TEXEL | 8u) && c->aux != (PW12_COPY_TEXEL | 16u)))
         return 0;
     if (flags & PW12_COPY_IMAGE) {
         if (!region || (flags & PW12_COPY_UPLOAD) || c->id == c->other || c->offset || pitch || c->a[2] ||

@@ -45,8 +45,10 @@ static int capability_test(ID3D12Device *dev) {
 }
 
 /* Public queries must identify the same typed uses exercised by the
- * draw tests. Optional formats and multisampling remain unavailable. */
+ * draw tests. The old protocol supports no typed UAV images. */
 static int format_test(ID3D12Device *dev) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options;
+    OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
     const unsigned sample = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
                             D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
     const unsigned color = sample | D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE;
@@ -72,9 +74,32 @@ static int format_test(ID3D12Device *dev) {
     for (unsigned i = 0; i < n; ++i) {
         D3D12_FEATURE_DATA_FORMAT_SUPPORT fmt = {cases[i].format, ~0u, ~0u};
         OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FORMAT_SUPPORT, &fmt, sizeof(fmt)));
-        if (fmt.Format != cases[i].format || fmt.Support1 != cases[i].expected || fmt.Support2) {
-            TRACE("format mismatch %u got=%x/%x expected=%x/0", fmt.Format, fmt.Support1, fmt.Support2,
-                  cases[i].expected);
+        unsigned expected = cases[i].expected, extra = 0;
+        if (options.TypedUAVLoadAdditionalFormats || cases[i].format == DXGI_FORMAT_R32_UINT) {
+            switch (cases[i].format) {
+            case DXGI_FORMAT_R32_UINT:
+                if (!options.TypedUAVLoadAdditionalFormats &&
+                    !(fmt.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW))
+                    break;
+                /* fall through */
+            case DXGI_FORMAT_R16_UINT:
+            case DXGI_FORMAT_R8G8B8A8_UNORM:
+            case DXGI_FORMAT_R8_UNORM:
+            case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            case DXGI_FORMAT_R32G32B32A32_FLOAT:
+                expected |= D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                            D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+                if (fmt.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || fmt.Format == DXGI_FORMAT_R32G32B32A32_FLOAT)
+                    expected |= fmt.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+                extra = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+                break;
+            default:
+                break;
+            }
+        }
+        if (fmt.Format != cases[i].format || fmt.Support1 != expected || fmt.Support2 != extra) {
+            TRACE("format mismatch %u got=%x/%x expected=%x/%x", fmt.Format, fmt.Support1, fmt.Support2,
+                  expected, extra);
             return 2;
         }
         if (fmt.Support1) {

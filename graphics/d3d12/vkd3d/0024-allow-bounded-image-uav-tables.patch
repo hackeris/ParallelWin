@@ -1,0 +1,10 @@
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -452,6 +452,7 @@
+                 (range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ?
+                  (range->NumDescriptors > 128 && range->NumDescriptors != UINT_MAX) :
+                  range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER ? range->NumDescriptors > 2 :
++                 range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? range->NumDescriptors > 8 :
+                  range->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || range->NumDescriptors != 1))
+             return E_NOTIMPL;
+     }

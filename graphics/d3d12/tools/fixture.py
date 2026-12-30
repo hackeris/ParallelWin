@@ -22,6 +22,8 @@ graphics.append(("pair", "vs", "vs_constant", "pair_constant_vs"))
 graphics.extend(("material", stage, stage + "_main", "material_" + stage) for stage in ("vs", "ps"))
 compute = [(program, "cs", "main", program + "_dxil") for program in ("transform", "transform_cbv")]
 compute.extend(("optional", "cs", op + "_main", op + "_dxil") for op in ("wave", "int64"))
+compute.extend(("storage", "cs", "main_" + t, "storage_" + t)
+               for t in ("float", "float4", "uint", "uint4", "int", "int4"))
 for program, stage, entry, name in graphics + compute:
     subprocess.run(
         [

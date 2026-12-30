@@ -35,6 +35,7 @@ static FILE *logfile;
 #include "constant-test.inc"
 #include "index-test.inc"
 #include "region-test.inc"
+#include "storage-test.inc"
 #include "block-test.inc"
 #include "geometry-test.inc"
 #include "copy-test.inc"
@@ -189,6 +190,8 @@ static int exercise(create_fn create) {
     int pipeline_rc = pipeline_test(dev, queue, allocator, list, fence, rtv);
     if (pipeline_rc)
         return pipeline_rc;
+    if (test_storage && storage_test(dev))
+        return 2;
     for (unsigned i = 0; i < sizeof(draw_cases) / sizeof(*draw_cases); ++i) {
         int rc = vertex_test(dev, queue, draw_cases + i);
         if (rc)
@@ -247,6 +250,7 @@ int main(int argc, char **argv) {
         test_timestamps |= !strcmp(argv[i], "--timestamps");
         test_shadow |= !strcmp(argv[i], "--shadow");
         test_placed |= !strcmp(argv[i], "--placed");
+        test_storage |= !strcmp(argv[i], "--storage");
         test_atlas |= !strcmp(argv[i], "--atlas");
     }
 #endif

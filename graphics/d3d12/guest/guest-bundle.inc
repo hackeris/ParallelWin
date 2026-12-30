@@ -30,6 +30,8 @@ static BOOL bundle_permits(unsigned op) {
     case PW12_COPY_TEXTURE:
     case PW12_COPY_BUFFER:
     case PW12_TRANSITION:
+    case PW12_UAV_BARRIER:
+    case PW12_ALIAS_BARRIER:
     case PW12_VIEWPORT:
     case PW12_SCISSOR:
     case PW12_RTV:
@@ -65,7 +67,9 @@ static HRESULT validate_bundle(const obj *bundle) {
             sampler_heap = c->other;
             break;
         case PW12_SET_TABLE:
-            if (!graphics || !c->id || (c->id != heap && c->id != sampler_heap))
+        case PW12_SET_COMPUTE_TABLE:
+            if (!(c->op == PW12_SET_TABLE ? graphics : compute) || !c->id ||
+                (c->id != heap && c->id != sampler_heap))
                 return E_INVALIDARG;
             break;
         case PW12_ROOT_CBV:

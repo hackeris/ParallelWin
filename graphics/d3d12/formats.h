@@ -59,8 +59,38 @@ static inline unsigned compressed_block(unsigned format) {
         return 0;
     }
 }
+/* Stable order in DEVICE_INFO. R32 is the core typed load set. The other
+ * fifteen formats must all work before reporting additional typed loads. */
+static const struct {
+    unsigned format, bytes;
+} pw12_storage_formats[] = {
+    {DXGI_FORMAT_R32_FLOAT, 4},             {DXGI_FORMAT_R32_UINT, 4},             {DXGI_FORMAT_R32_SINT, 4},
+    {DXGI_FORMAT_R32G32B32A32_FLOAT, 16},   {DXGI_FORMAT_R32G32B32A32_UINT, 16},   {DXGI_FORMAT_R32G32B32A32_SINT, 16},
+    {DXGI_FORMAT_R16G16B16A16_FLOAT, 8},    {DXGI_FORMAT_R16G16B16A16_UINT, 8},    {DXGI_FORMAT_R16G16B16A16_SINT, 8},
+    {DXGI_FORMAT_R8G8B8A8_UNORM, 4},        {DXGI_FORMAT_R8G8B8A8_UINT, 4},        {DXGI_FORMAT_R8G8B8A8_SINT, 4},
+    {DXGI_FORMAT_R16_FLOAT, 2},             {DXGI_FORMAT_R16_UINT, 2},             {DXGI_FORMAT_R16_SINT, 2},
+    {DXGI_FORMAT_R8_UNORM, 1},              {DXGI_FORMAT_R8_UINT, 1},              {DXGI_FORMAT_R8_SINT, 1}};
+#define PW12_STORAGE_COUNT (sizeof(pw12_storage_formats) / sizeof(*pw12_storage_formats))
+#define PW12_STORAGE_ALL ((1u << PW12_STORAGE_COUNT) - 1u)
+#define PW12_STORAGE_BASE 7u
+PW12_STATIC_ASSERT(PW12_STORAGE_COUNT == 18, "core and additional typed loads");
+static inline unsigned storage_bit(unsigned format) {
+    for (unsigned i = 0; i < PW12_STORAGE_COUNT; ++i)
+        if (pw12_storage_formats[i].format == format)
+            return 1u << i;
+    return 0;
+}
 static inline unsigned copy_layout(unsigned format) {
-    return format == DXGI_FORMAT_R8_UNORM ? 1u : compressed_block(format);
+    if (valid_color(format))
+        return format == DXGI_FORMAT_R8_UNORM ? 1u : 0;
+    unsigned bit = storage_bit(format);
+    if (!bit)
+        return compressed_block(format);
+    unsigned bytes = pw12_storage_formats[__builtin_ctz(bit)].bytes;
+    return bytes == 4 ? 0 : bytes == 1 ? 1 : PW12_COPY_TEXEL | bytes;
+}
+static inline int copyable_format(unsigned format) {
+    return valid_color(format) || compressed_block(format) || storage_bit(format);
 }
 static inline unsigned compressed_bit(unsigned format) {
     return compressed_block(format) ? 1u << (format - DXGI_FORMAT_BC1_UNORM) : 0;
@@ -108,8 +138,6 @@ static inline int pw12_image_extent(uint64_t width, unsigned height, unsigned fo
             pw12_atlas_axis(width, height, features) != PW12_LINEAR);
 }
 
-/* Both sides reject unsupported allocation requests before asking the
- * driver about an image. A zero format denotes an untyped buffer. */
 /* The uncompressed, single-sample 2D formats accepted for small
  * placement occupy 32x32 (32 bpp) or 64x64 (8 bpp) texels per 4 KiB
  * tile. The top mip must fit in at most 16 such tiles. The physical
@@ -120,8 +148,10 @@ static inline int pw12_small_texture(unsigned format, unsigned w, unsigned h) {
     unsigned tile = format == DXGI_FORMAT_R8_UNORM ? 64 : 32;
     return ((w + tile - 1) / tile) * ((h + tile - 1) / tile) <= 16;
 }
+/* Both sides reject unsupported allocation requests before asking the
+ * driver about an image. A zero format denotes an untyped buffer. */
 static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_t caps, unsigned blocks,
-                                        unsigned features) {
+                                        unsigned features, unsigned storage) {
     if (!a->width || !a->height || !a->mips)
         return 0;
     if (!a->format)
@@ -140,11 +170,13 @@ static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_
                a->mips <= full_mip_count(a->width, a->height);
     if (a->mips != 1)
         return 0;
+    if (a->flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        return storage & storage_bit(a->format);
     if (a->flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
         return format_caps(caps, a->format) & PW12_CAP_RTV;
     if (a->flags)
         return 0;
     if (compressed_bit(a->format))
         return (compressed_bit(a->format) & blocks) && !((a->width | a->height) & 3u);
-    return format_caps(caps, a->format) & PW12_CAP_SAMPLE;
+    return (format_caps(caps, a->format) & PW12_CAP_SAMPLE) || (storage & storage_bit(a->format));
 }
