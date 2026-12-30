@@ -2,7 +2,6 @@
 """Build application-local Windows components and public COM tests."""
 
 import argparse
-import hashlib
 import json
 import os
 import platform
@@ -11,8 +10,9 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import urllib.request
 from pathlib import Path
+
+from fetch_source import verified_file
 
 tools = Path(__file__).resolve().parent
 module = tools.parent
@@ -67,16 +67,8 @@ def find_dxc():
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         sys.exit("Set DXC to a local DirectX Shader Compiler executable.")
     data = json.loads((module / "vkd3d/sources.json").read_text())["dxc-linux-x86_64"]
-    package = Path(env["DXC_ARCHIVE"]) if "DXC_ARCHIVE" in env else work / "dxc.tar.gz"
-    if not package.is_file() and "DXC_ARCHIVE" not in env:
-        temp = work / "compiler-download.part"
-        with urllib.request.urlopen(data["url"], timeout=120) as source, temp.open("wb") as target:
-            shutil.copyfileobj(source, target)
-        if hashlib.sha256(temp.read_bytes()).hexdigest() != data["sha256"]:
-            sys.exit("DXC download does not match the expected release hash.")
-        temp.replace(package)
-    if hashlib.sha256(package.read_bytes()).hexdigest() != data["sha256"]:
-        sys.exit("DXC archive does not match the expected release hash.")
+    local = Path(env["DXC_ARCHIVE"]) if env.get("DXC_ARCHIVE") else None
+    package = verified_file(local or work / "dxc.tar.gz", data["url"], data["sha256"], local=local)
     compiler = work / "compiler"
     with tarfile.open(package, mode="r:gz") as src:
         src.extractall(compiler, filter="data")

@@ -2,16 +2,17 @@
 """Build unmodified Microsoft D3D12 samples for the application-local driver."""
 import argparse
 from pathlib import Path
-import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
-import urllib.request
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "graphics/d3d12/tools"))
+from fetch_source import verified_file
+
 WORK = ROOT / "out/d3d12-build/hello"
 DEST = ROOT / "out/d3d12-hello"
 SAMPLES = ("HelloTriangle", "HelloFrameBuffering", "HelloTexture", "HelloConstBuffers")
@@ -27,19 +28,9 @@ def prepare(sample):
             continue
         for name, expected in module["files"].items():
             path = work / ("include/d3dx12" if name == "d3dx12.h" else "") / name
-            path.parent.mkdir(exist_ok=True, parents=True)
-            if local:
-                data = (Path(local) / folder / name).read_bytes()
-            elif path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == expected:
-                continue
-            else:
-                url = f"https://raw.githubusercontent.com/{module['repo']}/{module['ref']}/{folder}/{name}"
-                with urllib.request.urlopen(url, timeout=60) as response:
-                    data = response.read()
-            data = data.replace(b"\r\n", b"\n")
-            if hashlib.sha256(data).hexdigest() != expected:
-                sys.exit(f"Unexpected source for {name}, check the revision in hello-sources.json")
-            path.write_bytes(data)
+            url = f"https://raw.githubusercontent.com/{module['repo']}/{module['ref']}/{folder}/{name}"
+            source = Path(local) / folder / name if local else None
+            verified_file(path, url, expected, local=source, source=True)
 
     # The upstream solution uses case-insensitive SDK header names.
     (work / "D3Dcompiler.h").write_text("#include <d3dcompiler.h>\n")

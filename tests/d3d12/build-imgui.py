@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Build Dear ImGui's unmodified Win32 DX12 example and a pixel test of its renderer."""
-import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-import urllib.request
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "graphics/d3d12/tools"))
+from fetch_source import verified_file
+
 WORK = ROOT / "out/d3d12-build/imgui"
 DEST = ROOT / "out/d3d12-imgui"
 
@@ -21,19 +22,9 @@ def prepare():
     manifest = json.loads((HERE / "imgui-sources.json").read_text())
     for name, expected in manifest["files"].items():
         target = WORK / name
-        if local:
-            data = (Path(local) / name).read_bytes()
-        elif target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == expected:
-            continue
-        else:
-            url = f"https://raw.githubusercontent.com/{manifest['repository']}/{manifest['revision']}/{name}"
-            with urllib.request.urlopen(url, timeout=60) as response:
-                data = response.read()
-        data = data.replace(b"\r\n", b"\n")
-        if hashlib.sha256(data).hexdigest() != expected:
-            sys.exit(f"Unexpected {name}, check IMGUI_SRC against imgui-sources.json")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        url = f"https://raw.githubusercontent.com/{manifest['repository']}/{manifest['revision']}/{name}"
+        source = Path(local) / name if local else None
+        verified_file(target, url, expected, local=source, source=True)
 
 
 def build():
