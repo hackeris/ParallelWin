@@ -136,10 +136,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ExecuteBundle(ID3D12GraphicsCo
     }
     unsigned n = bundle->list.count;
     uint32_t pso = bundle->list.initial_pso;
-    if (n + (pso != 0) > PW12_MAX_COMMANDS - O->list.count) {
-        O->fault = UNSUPPORTED;
+    if (FAILED(O->fault) || FAILED(O->fault = reserve_commands(O, n + (pso != 0))))
         return;
-    }
     struct bundle_use *use = O->list.uses;
     while (use && use->bundle != bundle)
         use = use->next;

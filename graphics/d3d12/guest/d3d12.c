@@ -80,7 +80,7 @@ struct obj {
         } resource;
         struct {
             cmd *commands;
-            uint32_t count;
+            uint32_t count, capacity;
             BOOL closed;
             obj *recording_allocator, *bundle_allocator;
             struct bundle_use *uses;
@@ -345,6 +345,25 @@ static void init_child(obj *v, obj *dev, void *table, const IID *exact, uint32_t
     v->iid = exact;
     retain(dev);
 }
+/* Keep small lists cheap. A large parent may grow when a bundle gets
+ * spliced in, but no command spans allocations or refers to their address. */
+static HRESULT reserve_commands(obj *list, unsigned extra) {
+    unsigned limit = (list->owner->dev.features & PW12_LONG_LISTS) ? PW12_MAX_COMMANDS : PW12_INLINE_COMMANDS;
+    if (extra > limit - list->list.count)
+        return UNSUPPORTED;
+    unsigned needed = list->list.count + extra;
+    if (needed <= list->list.capacity)
+        return S_OK;
+    unsigned capacity = list->list.capacity;
+    while (capacity < needed)
+        capacity *= 2;
+    cmd *commands = HeapReAlloc(GetProcessHeap(), 0, list->list.commands, capacity * sizeof(*commands));
+    if (!commands)
+        return E_OUTOFMEMORY;
+    list->list.commands = commands;
+    list->list.capacity = capacity;
+    return S_OK;
+}
 #include "guest-bundle.inc"
 static HRESULT object_bytes(obj *dev, req r, void *table, const IID *exact, REFIID wanted, void **out,
                             const void *bytes, uint32_t n) {
@@ -526,7 +545,8 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandList(ID3D12Device *This, UI
         }
         retain(owner);
         v->list.recording_allocator = owner;
-        v->list.commands = alloc_bytes(PW12_MAX_COMMANDS * sizeof(cmd));
+        v->list.capacity = PW12_INLINE_COMMANDS;
+        v->list.commands = alloc_bytes(v->list.capacity * sizeof(cmd));
         if (!v->list.commands) {
             release(v);
             *command_list = NULL;
@@ -929,10 +949,11 @@ static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Reset(ID3D12GraphicsCommand
 static cmd *record(obj *list, unsigned op) {
     if (list->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE && !bundle_permits(op))
         return NULL;
-    if (list->list.closed || list->list.count >= PW12_MAX_COMMANDS || FAILED(list->fault)) {
-        list->fault = E_INVALIDARG;
+    if (FAILED(list->fault))
         return NULL;
-    }
+    list->fault = list->list.closed ? E_INVALIDARG : reserve_commands(list, 1);
+    if (FAILED(list->fault))
+        return NULL;
     cmd *c = &list->list.commands[list->list.count++];
     *c = (cmd){.op = op};
     return c;
@@ -1097,8 +1118,17 @@ static void add_upload(struct upload_range *ranges, unsigned *count, obj *resour
     }
     ranges[(*count)++] = (struct upload_range){.resource = resource, .begin = begin, .end = end};
 }
-static HRESULT submit_mapped(req request, const obj *list) {
-    struct upload_range ranges[PW12_MAX_COMMANDS];
+static HRESULT send_recording(req request, const cmd *commands, unsigned prefix, uint32_t bytes,
+                              const struct upload_range *ranges, unsigned attached) {
+    while (request.a[6] < prefix) {
+        request.op = PW12_RECORD_CHUNK;
+        TRY(send_bytes(request, commands + request.a[6], PW12_PACKET_COMMANDS * sizeof(cmd), NULL, NULL));
+        request.a[6] += PW12_PACKET_COMMANDS;
+    }
+    request.op = PW12_EXECUTE;
+    return send_packet(request, commands + prefix, bytes, ranges, attached, NULL, NULL);
+}
+static HRESULT prepare_submission(req request, const obj *list, struct upload_range *ranges) {
     const cmd *index_view = NULL;
     unsigned count = 0;
     for (unsigned i = 0; i < list->list.count; i++) {
@@ -1175,14 +1205,17 @@ static HRESULT submit_mapped(req request, const obj *list) {
         else if (n)
             add_upload(ranges, &count, v, (uint32_t)begin, (uint32_t)(begin + n));
     }
-    uint32_t command_bytes = list->list.count * sizeof(cmd);
+    unsigned prefix =
+        list->list.count ? ((list->list.count - 1) / PW12_PACKET_COMMANDS) * PW12_PACKET_COMMANDS : 0;
+    uint32_t command_bytes = (list->list.count - prefix) * sizeof(cmd);
     uint32_t remaining = (list->owner->dev.features & PW12_BATCHED_EXECUTE) ? PW12_MAX_READ - command_bytes : 0;
     unsigned attached = 0;
     for (unsigned i = 0; i < count; i++) {
         struct upload_range r = ranges[i];
         /* Send large updates in full packets and append small updates and
          * the final fragment to ExecuteCommandLists in the same round trip. */
-        while (r.begin < r.end && sizeof(struct pw12_range) + range_payload(&r) > remaining) {
+        while (r.begin < r.end && (attached == PW12_INLINE_COMMANDS ||
+                                   sizeof(struct pw12_range) + range_payload(&r) > remaining)) {
             if (r.rows.pitch) {
                 /* Fragment on a whole row, leaving row padding untouched. */
                 uint32_t bytes = range_payload(&r) - sizeof(r.rows);
@@ -1204,7 +1237,26 @@ static HRESULT submit_mapped(req request, const obj *list) {
             ranges[attached++] = r;
         }
     }
-    return send_packet(request, list->list.commands, command_bytes, ranges, attached, NULL, NULL);
+    /* Only the daemon's one incomplete recording needs serialization.
+     * Short lists, other queues and fence operations can still make progress. */
+    static SRWLOCK recording_lock = SRWLOCK_INIT;
+    if (prefix)
+        AcquireSRWLockExclusive(&recording_lock);
+    HRESULT hr = send_recording(request, list->list.commands, prefix, command_bytes, ranges, attached);
+    if (prefix)
+        ReleaseSRWLockExclusive(&recording_lock);
+    return hr;
+}
+static HRESULT submit_mapped(req request, const obj *list) {
+    struct upload_range local[PW12_INLINE_COMMANDS];
+    if (list->list.count <= PW12_INLINE_COMMANDS)
+        return prepare_submission(request, list, local);
+    struct upload_range *ranges = HeapAlloc(GetProcessHeap(), 0, list->list.count * sizeof(*ranges));
+    if (!ranges)
+        return E_OUTOFMEMORY;
+    HRESULT hr = prepare_submission(request, list, ranges);
+    free_bytes(ranges);
+    return hr;
 }
 static void STDMETHODCALLTYPE CommandQueue_ExecuteCommandLists(ID3D12CommandQueue *This,
                                                                UINT command_list_count,

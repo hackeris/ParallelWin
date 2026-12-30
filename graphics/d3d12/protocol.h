@@ -20,9 +20,15 @@
  * supported BC formats individually, independently of textureCompressionBC. */
 #define PW12_DEPTH_MIPS 16u
 #define PW12_FENCE_GROUPS 32u
+#define PW12_LONG_LISTS 64u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
-#define PW12_MAX_COMMANDS 256u
+/* A small list and its inline upload ranges travel in the original
+ * packet. A longer list keeps its recording, binding and state semantics
+ * across fragments. Only EXECUTE submits to the GPU. */
+#define PW12_INLINE_COMMANDS 256u
+#define PW12_MAX_COMMANDS 8192u
+#define PW12_PACKET_COMMANDS (PW12_MAX_READ / sizeof(struct pw12_cmd))
 /* DEVICE.a[1] requests a slot count, DEVICE.x confirms it. The daemon
  * keeps legacy guests within their 192-slot table. The remaining slots
  * in each namespace are reserved for CPU-only staging heaps. */
@@ -85,7 +91,11 @@ enum pw12_op {
     PW12_WRITE_VIEWS,
     PW12_WRITE_SAMPLERS,
     /* a[0] = event slot, a[1] = point count, a[2] = any (1) or all (0). */
-    PW12_FENCE_GROUP
+    PW12_FENCE_GROUP,
+    /* Same recording metadata as EXECUTE. a[1] is the original list
+     * length and a[6] the command offset, both in commands. Only the
+     * final EXECUTE packet can attach upload ranges. */
+    PW12_RECORD_CHUNK
 };
 enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV, PW12_HEAP_SAMPLERS };
 enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };

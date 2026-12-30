@@ -260,7 +260,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->id = 1;
     out->x = object_limit == PW12_MAX_OBJECTS ? PW12_OBJECT_SLOTS : PW12_LEGACY_SLOTS;
     out->a[0] = ID3D12Device_GetNodeCount(device);
-    out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS | PW12_FENCE_GROUPS;
+    out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
+                PW12_FENCE_GROUPS | PW12_LONG_LISTS;
     out->a[6] = sampled_blocks;
     out->a[7] = resource_views;
     if (pw12_sampler_heaps_supported(device))
@@ -327,7 +328,7 @@ static void collect(void) {
                 if (!--s->inflight && s->released)
                     discard(s);
             }
-        memset(b, 0, sizeof(*b));
+        memset(b, 0, offsetof(struct batch, views));
     }
 }
 static int dimensions(unsigned w, unsigned h) {
@@ -563,7 +564,7 @@ static HRESULT publish_ranges(const uint8_t *data, unsigned count, unsigned byte
         struct pw12_rows rows;
         uint32_t offset, size;
         const uint8_t *bytes;
-    } updates[PW12_MAX_COMMANDS];
+    } updates[PW12_INLINE_COMMANDS];
     const uint8_t *headers = data;
     data += count * sizeof(struct pw12_range);
     for (unsigned i = 0; i < count; ++i) {
@@ -627,11 +628,16 @@ static HRESULT submit_recording(const request *r, const command *cmds, struct sl
                                 const uint32_t *states) {
     if (!l->recorded) {
         if (l->saved_capacity < r->a[1]) {
+            uint64_t growth = (r->a[1] - l->saved_capacity) * sizeof(*cmds);
+            if (growth > MAX_LIVE_BYTES - allocated)
+                return E_OUTOFMEMORY;
             command *replacement = realloc(l->saved, r->a[1] * sizeof(*cmds));
             if (!replacement)
                 return E_OUTOFMEMORY;
             l->saved = replacement;
             l->saved_capacity = r->a[1];
+            l->bytes += growth;
+            allocated += growth;
         }
         if (r->a[1])
             memcpy(l->saved, cmds, r->a[1] * sizeof(*cmds));
@@ -726,9 +732,11 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     uint32_t states[PW12_MAX_OBJECTS];
     for (unsigned i = 0; i < object_limit; ++i)
         states[i] = slots[i].state;
-    memset(b, 0, sizeof(*b));
+    memset(b, 0, offsetof(struct batch, views));
     b->pinned[q - slots] = b->pinned[l - slots] = b->pinned[allocator - slots] = 1;
-    struct index_job jobs[PW12_MAX_COMMANDS];
+    /* Only this daemon thread validates submissions. Jobs never escape
+     * execute(), and each entry is fully initialized before use. */
+    static struct index_job jobs[PW12_MAX_COMMANDS];
     struct command_state st = {.pso = initial, .jobs = jobs};
     if (initial)
         b->pinned[initial - slots] = 1;
@@ -805,8 +813,41 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     finish_copies(&tx, SUCCEEDED(hr));
     return hr;
 }
-static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const command *cmds,
-                      const uint8_t *payload, unsigned payload_bytes, response *out, uint32_t *size) {
+/* Reassemble the CPU recording before touching an allocator, changing
+ * image states or submitting any work. Prefix chunks cannot hold references
+ * to native objects, and neither a released ID nor another recording can
+ * consume them. Short lists have separate scratch storage and can interleave.
+ * The private daemon dispatches requests serially. */
+static HRESULT record_chunk(const request *r, const uint8_t *payload) {
+    static command incoming[PW12_MAX_COMMANDS], single[PW12_PACKET_COMMANDS];
+    static request head;
+    static unsigned written;
+    const int final = r->op == PW12_EXECUTE;
+    unsigned offset = r->a[6], n = final ? r->a[1] - offset : PW12_PACKET_COMMANDS;
+    command *commands = incoming;
+    if (final && !offset)
+        commands = single;
+    else if (!offset) {
+        written = 0;
+        if (!get(r->id, PW12_QUEUE) || !get(r->a[0], PW12_LIST))
+            return E_INVALIDARG;
+        head = *r;
+    } else if (offset != written || r->id != head.id || r->a[0] != head.a[0] || r->a[1] != head.a[1] ||
+               r->a[4] != head.a[4] || r->a[5] != head.a[5] || r->x != head.x || r->y != head.y) {
+        written = 0;
+        return E_INVALIDARG;
+    }
+    memcpy(commands + offset, payload, n * sizeof(command));
+    if (!final) {
+        written = offset + n;
+        return S_OK;
+    }
+    if (offset)
+        written = 0;
+    return execute(r, commands, payload + n * sizeof(command));
+}
+static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const uint8_t *payload,
+                      unsigned payload_bytes, response *out, uint32_t *size) {
     if (failed)
         return LOST;
     collect();
@@ -832,8 +873,8 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const com
         return footprint(r, out);
     if (r->op == PW12_GET_REMOVAL && r->id == 1)
         return ID3D12Device_GetDeviceRemovedReason(device);
-    if (r->op == PW12_EXECUTE)
-        return execute(r, cmds, payload + r->a[1] * sizeof(*cmds));
+    if (r->op == PW12_EXECUTE || r->op == PW12_RECORD_CHUNK)
+        return record_chunk(r, payload);
     if (r->op == PW12_WRITE_SAMPLERS)
         return write_samplers(r, payload, payload_bytes);
     if (r->op == PW12_WRITE_VIEWS)
@@ -908,9 +949,17 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
     memcpy(&r, input, sizeof(r));
     if (r.magic != PW12_QUERY || r.version != PW12_VERSION)
         return -1;
-    if (r.op == PW12_EXECUTE) {
-        if (r.a[1] > PW12_MAX_COMMANDS || r.a[2] > r.a[1] || r.a[3] > PW12_MAX_READ || (!r.a[2] && r.a[3]) ||
-            n != sizeof(r) + r.a[1] * sizeof(command) + r.a[2] * sizeof(struct pw12_range) + r.a[3])
+    if (r.op == PW12_EXECUTE || r.op == PW12_RECORD_CHUNK) {
+        if (r.a[1] > PW12_MAX_COMMANDS || r.a[6] > r.a[1] || r.a[6] % PW12_PACKET_COMMANDS || r.a[7])
+            return -1;
+        unsigned left = r.a[1] - r.a[6];
+        if (r.op == PW12_RECORD_CHUNK) {
+            if (left <= PW12_PACKET_COMMANDS || r.a[2] || r.a[3] ||
+                n != sizeof(r) + PW12_PACKET_COMMANDS * sizeof(command))
+                return -1;
+        } else if ((!left && r.a[6]) || left > PW12_PACKET_COMMANDS || r.a[2] > r.a[1] ||
+                   r.a[2] > PW12_INLINE_COMMANDS || r.a[3] > PW12_MAX_READ || (!r.a[2] && r.a[3]) ||
+                   n != sizeof(r) + left * sizeof(command) + r.a[2] * sizeof(struct pw12_range) + r.a[3])
             return -1;
     } else if (r.op == PW12_ROOT || r.op == PW12_GRAPHICS || r.op == PW12_COMPUTE || r.op == PW12_PUBLISH ||
                r.op == PW12_PUBLISH_ROWS || r.op == PW12_WRITE_VIEWS || r.op == PW12_WRITE_SAMPLERS ||
@@ -926,10 +975,7 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
     *out = (response){.magic = PW12_QUERY, .version = PW12_VERSION};
     *length = sizeof(*out);
     ++nr_dispatch;
-    command cmd[PW12_MAX_COMMANDS];
-    if (r.op == PW12_EXECUTE)
-        memcpy(cmd, (const uint8_t *)input + sizeof(r), r.a[1] * sizeof(*cmd));
-    out->hr = handle(gpa, &r, cmd, (const uint8_t *)input + sizeof(r), n - sizeof(r), out, length);
+    out->hr = handle(gpa, &r, (const uint8_t *)input + sizeof(r), n - sizeof(r), out, length);
     if (FAILED(out->hr))
         fprintf(stderr, "[pw12] op=%u hr=%08x\n", r.op, (unsigned)out->hr);
     return 0;
