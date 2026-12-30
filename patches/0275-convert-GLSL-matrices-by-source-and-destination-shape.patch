@@ -1,0 +1,63 @@
+diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
+--- a/driver/glicd/glsl.cpp
++++ b/driver/glicd/glsl.cpp
+@@ -151,5 +151,9 @@
+                 for (const auto& m : i->members)
+                     if (m.type.base == Base::Struct) out_.structs[m.type.of].used = true;
+-        out_.body = std::move(text_);
++        if (conversions_.empty()) out_.body = std::move(text_);
++        else {
++            for (const auto& entry : conversions_) out_.body += entry.second;
++            out_.body += text_;
++        }
+         return std::move(out_);
+     }
+@@ -163,4 +167,5 @@
+     size_t at_ = 0;
+     string text_;
++    std::map<string, string> conversions_;
+     vector<std::map<string, Symbol>> scopes_;
+     std::map<string, vector<Function>> functions_;
+@@ -665,5 +670,24 @@
+                     return made("(" + hlsl(t) + "(" + s + ") * " + x.s + ")", t);
+                 }
+-                if (x.t.matrix()) return made("resize" + to_string(t.cols) + "x" + to_string(t.rows) + "(" + x.s + ")", t);
++                if (x.t.matrix()) {
++                    // GLSL columns are HLSL rows. A narrowing cast keeps the
++                    // shared rectangle. Fill any new cells from the identity.
++                    if (x.t == t) return x;
++                    if (x.t.cols >= t.cols && x.t.rows >= t.rows) return made(cast(x, t), t);
++                    // Use an exact signature and evaluate the source just once.
++                    const string name = "resize_" + hlsl(x.t) + "_to_" + hlsl(t);
++                    auto& fn = conversions_[name];
++                    if (fn.empty()) {
++                        fn = hlsl(t) + " " + name + "(" + hlsl(x.t) + " m) { return " + hlsl(t) + "(";
++                        for (int c = 0; c < t.cols; ++c)
++                            for (int r = 0; r < t.rows; ++r) {
++                                if (c || r) fn += ", ";
++                                if (c < x.t.cols && r < x.t.rows) fn += "m[" + to_string(c) + "][" + to_string(r) + "]";
++                                else fn += c == r ? "1" : "0";
++                            }
++                        fn += "); }\n";
++                    }
++                    return made(name + "(" + x.s + ")", t);
++                }
+             } else {
+                 if (x.t == t) return x;
+@@ -1207,16 +1231,4 @@
+     return r / (s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0);
+ }
+-float2x2 resize2x2(float2x2 m) { return m; }
+-float2x2 resize2x2(float3x3 m) { return (float2x2)m; }
+-float2x2 resize2x2(float4x4 m) { return (float2x2)m; }
+-float3x3 resize3x3(float2x2 m) { return float3x3(m[0], 0, m[1], 0, 0, 0, 1); }
+-float3x3 resize3x3(float3x3 m) { return m; }
+-float3x3 resize3x3(float4x3 m) { return (float3x3)m; }
+-float3x3 resize3x3(float4x4 m) { return (float3x3)m; }
+-float4x4 resize4x4(float2x2 m) { return float4x4(m[0], 0, 0, m[1], 0, 0, 0, 0, 1, 0, 0, 0, 0, 1); }
+-float4x4 resize4x4(float3x3 m) { return float4x4(m[0], 0, m[1], 0, m[2], 0, 0, 0, 0, 1); }
+-float4x4 resize4x4(float4x3 m) { return float4x4(m[0], 0, m[1], 0, m[2], 0, m[3], 1); }
+-float4x4 resize4x4(float4x4 m) { return m; }
+-float4x3 resize4x3(float4x4 m) { return (float4x3)m; }
+ #define SIZES(T) \
+ int size1D(Texture1D<T> t, int l) { uint w, n; t.GetDimensions(l, w, n); return w; } \

@@ -25,6 +25,7 @@ UPSTREAM = {
 LOCAL = {
     "gl-srgb": (GL, "GL_SRGB_BLIT_OK 0/24 failed"),
     "gl-clear": (GL, "GL_CLEAR_MASK_OK"),
+    "gl-shader-shapes": (GL, "GL_SHADER_SHAPES_OK"),
     "gl-client-arrays": (GL, "GL_CLIENT_ARRAYS_OK"),
     "gl-clear-extra": (GL, "GL_CLEAR_EXTRA_OK"),
     "gl-clear-query": (GL, "GL_CLEAR_QUERY_OK"),

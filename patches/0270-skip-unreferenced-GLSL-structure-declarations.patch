@@ -1,0 +1,78 @@
+diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
+--- a/driver/glicd/glsl.cpp
++++ b/driver/glicd/glsl.cpp
+@@ -144,6 +144,12 @@
+         } catch (Oops& e) {
+             out_.error = "ERROR: 0:" + to_string(tok().line) + ": " + e.what + "\n";
+         }
++        // A member type is declared before its containing type. Follow
++        // dependencies once in reverse order, including nested structures.
++        for (auto i = out_.structs.rbegin(); i != out_.structs.rend(); ++i)
++            if (i->used)
++                for (const auto& m : i->members)
++                    if (m.type.base == Base::Struct) out_.structs[m.type.of].used = true;
+         out_.body = std::move(text_);
+         return std::move(out_);
+     }
+@@ -342,7 +348,7 @@
+         }
+         t->dims.insert(t->dims.begin(), d.begin(), d.end());  // what is after the name is outside of what is after the type
+     }
+-    Type type() {
++    Type type(bool member = false) {
+         Type t;
+         if (is("struct")) t = structure();
+         else {
+@@ -354,14 +360,18 @@
+             }
+         }
+         sizes(&t);
++        // Standalone type declarations do not require an HLSL declaration.
++        // Uniform and interface blocks are roots, as are variables, function
++        // signatures and constructors. Plain structure members are edges.
++        if (!member && t.base == Base::Struct && !is(";")) out_.structs[t.of].used = true;
+         return t;
+     }
+-    vector<Member> members(bool row_major) {
++    vector<Member> members(bool row_major, bool structure_member = false) {
+         vector<Member> all;
+         want("{");
+         while (!take("}")) {
+             const Qualifiers q = qualifiers();
+-            const Type t = type();
++            const Type t = type(structure_member);
+             do {
+                 Member m;
+                 m.name = name(), m.type = t, m.row_major = q.row_major || row_major;
+@@ -386,7 +396,8 @@
+         want("struct");
+         Struct s;
+         s.name = tok().kind == Token::Name ? name() : "unnamed" + to_string(out_.structs.size());
+-        s.members = members(false);
++        s.used = false;
++        s.members = members(false, true);
+         bool plain_data = true;
+         for (auto& m : s.members) plain_data &= m.type.base != Base::Sampler;
+         if (!plain_data) throw Oops{"'" + s.name + "' : samplers in structures are not supported"};
+@@ -1355,6 +1366,9 @@
+     auto beginning = [&](const Shader& s) {
+         string t = string(no_gradients ? "#define NO_GRADIENTS\n" : "") + kHelpers;
+         for (const Struct& x : s.structs) {
++            // Shared GLSL headers can declare unused types whose members
++            // exceed SM5 array limits. Never shrink a live type or its layout.
++            if (!x.used) continue;
+             t += "struct " + x.name + "_ {\n" + fields(s.structs, x.members, x.size) + "};\n";
+             string a, b;
+             for (const Member& m : x.members) {
+diff --git a/driver/glicd/glsl.hpp b/driver/glicd/glsl.hpp
+--- a/driver/glicd/glsl.hpp
++++ b/driver/glicd/glsl.hpp
+@@ -29,7 +29,7 @@
+ };
+ 
+ struct Member { std::string name; Type type; bool row_major = false; int offset = 0; };
+-struct Struct { std::string name; std::vector<Member> members; int size = 0; };
++struct Struct { std::string name; std::vector<Member> members; int size = 0; bool used = true; };
+ 
+ struct Variable {
+     std::string name;          // as in GLSL

@@ -66,6 +66,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `vulkan-storage-class` 验证 `VK_KHR_storage_buffer_storage_class` 的协商、存储缓冲区长度及原子操作。宿主支持该功能时，Windows 应用可通过 Vulkan 1.0 设备扩展使用它。
 - `vulkan-dual-window` 同时呈现两个窗口，销毁其中一条交换链后继续核对另一条的像素。
 - `gl-present` 对照 OpenGL 读回、窗口像素和桌面截图，并在调整窗口尺寸后重测。`gl-cover` 验证遮挡和恢复，`gl-sparse` 验证相距较远的 OpenGL 和 GDI 窗口同时更新。
+- `gl-shader-shapes` 检查着色器中的嵌套结构体、矩阵缩放和一维数组纹理的各级尺寸。不同形状的矩阵转换要保留公共区域，新增元素按单位矩阵填充。
 - `gl-primitive-restart` 对照 14 种图元和三种索引宽度的绘制结果。每次遇到重启索引，当前分段末尾不完整的图元都必须丢弃。测试覆盖客户端数组、索引缓冲区、单次和批量间接绘制。
 - `gl-indirect` 同时检查窗口像素和变换反馈，覆盖起始实例、索引偏移、间接批量绘制、非对齐输入、实例分频和无效命令。默认 ICD 用 GL 缓冲区已有的副本读取命令。输入能直接绑定时，同一批次共享绘制状态，按命令调用 Direct3D 11 的实例绘制。
 - `gl-finish` 在单缓冲和双缓冲窗口中分别验证同步。调用 `glFinish` 返回时，此前插入的栅栏必须已完成。`glFlush` 只需保证工作已提交。
@@ -74,6 +75,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `d3d11-shared` 用两台逻辑设备交替写入同一纹理，分别检查 NT 句柄和旧式共享句柄。持锁设备销毁后，等待方应收到 `WAIT_ABANDONED`。`gdi-memory` 检查 DXGI 返回的内存 DC 及其选入的位图。
 - `d3d11-pass-overlap` 交替绘制多个目标，检查提前提交已完成的渲染工作时，查询结果、最终像素和提交完成信号是否仍然正确。
 - `vulkan-clip` 检查着色器裁剪距离，`vulkan-maintenance1` 检查负高度视口、绕序和命令池回收。`vulkan-cube-shadow` 检查立方体阴影纹理的比较参考值。
+- `vulkan-drawparams` 和 `vulkan-drawpush` 的计数模式由 GPU 生成绘制命令和数量。支持该能力时检查 `VK_KHR_draw_indirect_count enabled`、图像和实例编号。也可以在 wgpu 测试中使用 `--draw-count` 对照批量与逐条提交的开销。
 - `vulkan-descriptor-stream` 在两个逻辑设备上交替分配不同布局的描述符集，覆盖并发写入、描述符复制和重置后重新分配。计算着色器的 3078 个结果都应与 CPU 计算一致。
 
 需要验证 WGSL 计算、片元存储写入和 sRGB 视图时，可运行[独立的 wgpu Vulkan 测试](../tests/wgpu-vulkan/README.md)。

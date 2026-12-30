@@ -1,0 +1,11 @@
+diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
+--- a/driver/glicd/glsl.cpp
++++ b/driver/glicd/glsl.cpp
+@@ -1220,6 +1220,7 @@
+ float4x3 resize4x3(float4x4 m) { return (float4x3)m; }
+ #define SIZES(T) \
+ int size1D(Texture1D<T> t, int l) { uint w, n; t.GetDimensions(l, w, n); return w; } \
++int2 size1DArray(Texture1DArray<T> t, int l) { uint w, d, n; t.GetDimensions(l, w, d, n); return int2(w, d); } \
+ int2 size2D(Texture2D<T> t, int l) { uint w, h, n; t.GetDimensions(l, w, h, n); return int2(w, h); } \
+ int2 size2D(Texture2D<T> t) { return size2D(t, 0); } \
+ int2 sizeCube(TextureCube<T> t, int l) { uint w, h, n; t.GetDimensions(l, w, h, n); return int2(w, h); } \
