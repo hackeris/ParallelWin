@@ -50,6 +50,12 @@ static HRESULT root_create(const request *r, struct slot *s, const uint8_t *payl
     ID3D12VersionedRootSignatureDeserializer_Release(ds);
     if (FAILED(hr))
         return hr;
+    /* Older guests only publish the first mapped constant buffer. Reject
+     * signatures that would read stale data with such a guest. */
+    if (!(r->a[1] & PW12_TABLE_CBVS))
+        for (unsigned i = 0; i < s->param_count; ++i)
+            if (s->layout.cbvs[i] & ~1u)
+                return OUT_OF_SCOPE;
     return ID3D12Device_CreateRootSignature(device, r->a[0], payload, bytes, &IID_ID3D12RootSignature,
                                             (void **)&s->as.root);
 }
@@ -299,7 +305,6 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
 struct command_state {
     struct slot *pso, *graphics, *compute, *rtv, *second, *view_heap, *sampler_heap;
     struct table_state {
-        struct slot *constant;
         unsigned index, last, image_serial;
         enum pw12_axis axis;
         int bound, pinned;
@@ -370,7 +375,7 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
         return S_OK;
     struct table_state *table = compute ? &st->compute_tables[param] : &st->tables[param];
     unsigned count = root->table_count[param];
-    int sampler = root->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    int sampler = !!(root->sampler_tables & (1u << param));
     struct slot *heap = sampler ? st->sampler_heap : st->view_heap;
     if (!table->bound || !heap)
         return E_INVALIDARG;
@@ -378,18 +383,23 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
         return OUT_OF_SCOPE;
     if (table->axis)
         st->draw_axis = table->axis;
-    if (table->constant &&
-        !implicit_use(table->constant, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
-        return E_INVALIDARG;
+    unsigned cbvs = root->layout.cbvs[param], uavs = root->table_uavs[param];
+    for (unsigned bits = cbvs; bits; bits &= bits - 1) {
+        struct slot *buffer = view_resource(heap->views[table->index + __builtin_ctz(bits)]);
+        if (!buffer || !implicit_use(buffer, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+            return E_INVALIDARG;
+    }
     /* No descriptor writes can interleave a serialized recording. Check
      * every bounded image at first use and again after image barriers.
      * Changing just a material index or CBV never rescans the SRV array. */
     if (!sampler && (!table->pinned || table->image_serial != st->image_serial)) {
-        uint32_t access = root->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_UAV
-                              ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                              : compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                        : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        for (unsigned i = table->constant != NULL; i < count; ++i) {
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned bit = i < PW12_MASK_SLOTS ? 1u << i : 0;
+            if (cbvs & bit)
+                continue;
+            uint32_t access = (uavs & bit) ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                              : compute   ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                          : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             struct slot *view = view_resource(heap->views[table->index + i]);
             if (!view || view->kind != PW12_IMAGE || !image_use(view, states, st->promoted, access))
                 return E_INVALIDARG;
@@ -559,8 +569,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (!s || !root || param >= root->param_count || !(root->table_mask & (1u << param)) ||
             c->aux >= s->w || root->table_count[param] > s->w - c->aux)
             return E_INVALIDARG;
-        int sampler = root->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-        int uav = root->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        int sampler = !!(root->sampler_tables & (1u << param));
         if (s != (sampler ? st->sampler_heap : st->view_heap))
             return E_INVALIDARG;
         struct table_state *table = compute ? &st->compute_tables[param] : &st->tables[param];
@@ -573,16 +582,15 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             }
             struct pw12_range binding = s->views[c->aux + i];
             struct slot *view = view_resource(binding);
-            int cbv = root->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
-                      (!i && (root->table_prefix & (1u << param)));
+            unsigned bit = i < PW12_MASK_SLOTS ? 1u << i : 0;
+            int cbv = !!(root->layout.cbvs[param] & bit);
+            int uav = !!(root->table_uavs[param] & bit);
             if (!cbv && !uav && null_texture_view(binding))
                 continue;
             if (!view || cbv != constant_resource(view) || uav != pw12_is_uav(binding) ||
                 (view->kind == PW12_IMAGE && view->format == DXGI_FORMAT_D32_FLOAT))
                 return E_INVALIDARG;
-            if (cbv)
-                table->constant = view;
-            else if (view->axis)
+            if (!cbv && view->axis)
                 table->axis = view->axis;
             b->pinned[view - slots] = 1;
         }

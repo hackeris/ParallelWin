@@ -7,6 +7,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateRootSignature(ID3D12Device *This, 
         return E_INVALIDARG;
     req r = MAKE(PW12_ROOT, 0);
     r.a[0] = node_mask;
+    r.a[1] = O->dev.extra_features & PW12_TABLE_CBVS;
     return object_bytes(O, r, &table_RootSignature, &IID_ID3D12RootSignature, riid, root_signature, bytecode,
                         (uint32_t)bytecode_length);
 }
@@ -157,8 +158,10 @@ static void record_root(obj *list, ID3D12RootSignature *root, unsigned op) {
         return;
     }
     cmd *c = record(list, op);
-    if (c)
+    if (c) {
         c->id = ((obj *)root)->id;
+        memcpy(c->a, &((obj *)root)->layout, sizeof(struct pw12_table_layout));
+    }
 }
 static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRootSignature(
     ID3D12GraphicsCommandList *This, ID3D12RootSignature *root_signature) {

@@ -57,6 +57,7 @@ struct obj {
     _Atomic HRESULT fault;
     WCHAR *name;
     union {
+        struct pw12_table_layout layout;
         struct {
             UINT nodes, strides[4], features, sampled_blocks, resource_views;
             uint64_t typed_caps;
@@ -428,6 +429,8 @@ static HRESULT object_bytes(obj *dev, req r, void *table, const IID *exact, REFI
         return out ? E_OUTOFMEMORY : S_FALSE;
     }
     init_child(v, dev, table, exact, r.op, res.id);
+    if (r.op == PW12_ROOT && (r.a[1] & PW12_TABLE_CBVS))
+        memcpy(&v->layout, res.a, sizeof(v->layout));
     if (r.op == PW12_QUEUE && (dev->dev.features & PW12_TIMESTAMPS))
         v->queue.frequency = res.x;
     *out = v;
@@ -1535,12 +1538,44 @@ static HRESULT send_recording(req request, const cmd *commands, unsigned prefix,
     request.op = PW12_EXECUTE;
     return send_packet(request, commands + prefix, bytes, ranges, attached, NULL, NULL);
 }
+/* Tables contain heap references, not snapshots. Resolve their descriptors
+ * at execution, including after a bundle has been spliced into a direct list.
+ * The original single-slot path already publishes a CBV at offset zero. */
+struct table_roots {
+    const cmd *graphics, *compute;
+};
+static unsigned extra_cbvs(struct table_roots *roots, const cmd *c) {
+    switch (c->op) {
+    case PW12_NEXT_LIST:
+        *roots = (struct table_roots){0};
+        break;
+    case PW12_ROOT_GFX:
+        roots->graphics = c;
+        break;
+    case PW12_ROOT_CS:
+        roots->compute = c;
+        break;
+    case PW12_SET_TABLE:
+    case PW12_SET_COMPUTE_TABLE: {
+        const cmd *root = c->op == PW12_SET_TABLE ? roots->graphics : roots->compute;
+        if (root && c->a[0] < PW12_MAX_PARAMETERS) {
+            uint16_t bits;
+            memcpy(&bits, (const uint8_t *)root->a + c->a[0] * sizeof(bits), sizeof(bits));
+            return bits & ~1u;
+        }
+        break;
+    }
+    }
+    return 0;
+}
 static HRESULT prepare_submission(req request, const cmd *commands, unsigned features,
                                   struct upload_range *ranges, uint32_t *packed) {
     const cmd *index_view = NULL;
+    struct table_roots roots = {0};
     unsigned count = 0, indirect = 0;
     for (unsigned i = 0; i < request.a[1]; i++) {
         const cmd *c = &commands[i];
+        unsigned extra = extra_cbvs(&roots, c);
         uint32_t id = c->id;
         uint64_t begin = c->offset, n;
         struct pw12_rows rows = {0};
@@ -1586,6 +1621,13 @@ static HRESULT prepare_submission(req request, const cmd *commands, unsigned fea
             if (!heap->heap.bindings)
                 return E_INVALIDARG;
             const struct pw12_range *binding = heap->heap.bindings + c->aux;
+            for (; extra; extra &= extra - 1) {
+                unsigned slot = __builtin_ctz(extra);
+                if (slot >= heap->heap.desc.NumDescriptors - c->aux || !binding[slot].size)
+                    return E_INVALIDARG;
+                TRY(add_mapped_buffer(ranges, &count, binding[slot].resource, binding[slot].offset,
+                                      binding[slot].size));
+            }
             if (!binding->size)
                 continue;
             id = binding->resource;
@@ -1674,12 +1716,22 @@ static HRESULT prepare_submission(req request, const cmd *commands, unsigned fea
     return hr;
 }
 static HRESULT submit_mapped(req request, const cmd *commands, unsigned features) {
-    /* One range per command, plus a count and index view per indirect
-     * command. Only populated entries are serialized. */
+    /* Avoid a counting pass when even a table full of CBVs per command
+     * would fit on the stack. For larger lists count only possible reads. */
     struct upload_range local[PW12_INLINE_COMMANDS * 3];
-    if (request.a[1] <= PW12_INLINE_COMMANDS)
+    const unsigned n = request.a[1], limit = sizeof(local) / sizeof(local[0]);
+    unsigned capacity = n * PW12_MASK_SLOTS;
+    if (capacity > limit) {
+        struct table_roots roots = {0};
+        capacity = n;
+        for (unsigned i = 0; i < n; ++i) {
+            capacity += __builtin_popcount(extra_cbvs(&roots, commands + i));
+            if (commands[i].op == PW12_EXECUTE_INDIRECT)
+                capacity += 2;
+        }
+    }
+    if (n <= PW12_INLINE_COMMANDS && capacity <= limit)
         return prepare_submission(request, commands, features, local, NULL);
-    unsigned capacity = request.a[1] + 2u * (request.a[1] < PW12_MAX_INDIRECT ? request.a[1] : PW12_MAX_INDIRECT);
     struct upload_range *ranges = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*ranges) + PW12_MAX_READ);
     if (!ranges)
         return E_OUTOFMEMORY;

@@ -76,6 +76,9 @@
 /* A single RGBA8 image can be a sampled, storage and color attachment.
  * Color targets may include a typed pw12_color_clear after the request. */
 #define PW12_COLOR_UAV 16u
+/* PW12_ROOT a[1] opts into a uint16_t CBV mask per parameter in reply.a.
+ * Guests without this bit can only upload a CBV in the first slot. */
+#define PW12_TABLE_CBVS 32u
 #define PW12_MAX_INDIRECT 1024u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
@@ -300,7 +303,12 @@ static inline int pw12_argument_range(uint64_t size, uint64_t offset, unsigned s
 /* The first two root parameters are in the header. The remaining
  * records are explicitly counted. Keep space for layouts combining
  * constants, separate image planes and different sampler tables. */
-#define PW12_MAX_PARAMETERS 8u
+#define PW12_MAX_PARAMETERS 12u
+#define PW12_MAX_TABLE_RANGES 16u
+/* CBV and UAV positions have a bit each. A contiguous SRV tail can
+ * extend beyond the mask. Sampler tables use a separate descriptor heap. */
+#define PW12_MASK_SLOTS 16u
+#define PW12_TABLE_SAMPLERS 16u
 /* Maximum number of SRV t registers per graphics stage. */
 #define PW12_MAX_TEXTURES 128u
 #define PW12_MAX_SAMPLERS 2u
@@ -401,6 +409,9 @@ struct pw12_reply {
     uint32_t a[8];
     uint64_t x, y;
 };
+struct pw12_table_layout {
+    uint16_t cbvs[PW12_MAX_PARAMETERS];
+};
 /* COPY_TEXTURE uses a[0] = pitch, a[1] = flags, a[2..3] = footprint
  * height and width, a[4..5] = destination x and y. For image-to-image
  * copies id is the destination and other is the source. A nonzero REGION
@@ -495,6 +506,8 @@ PW12_STATIC_ASSERT(sizeof(struct pw12_req) == 64, "wire request");
 PW12_STATIC_ASSERT(sizeof(struct pw12_color_clear) == 20, "wire color clear");
 PW12_STATIC_ASSERT(sizeof(struct pw12_reply) == 64, "wire reply");
 PW12_STATIC_ASSERT(sizeof(struct pw12_cmd) == 64, "wire command");
+PW12_STATIC_ASSERT(sizeof(struct pw12_table_layout) <= sizeof(((struct pw12_cmd *)0)->a), "root command layout");
+PW12_STATIC_ASSERT(sizeof(struct pw12_table_layout) <= sizeof(((struct pw12_reply *)0)->a), "root reply layout");
 PW12_STATIC_ASSERT(sizeof(struct pw12_element) == 64, "vertex element");
 PW12_STATIC_ASSERT(sizeof(struct pw12_sampler) == 44, "static sampler");
 PW12_STATIC_ASSERT(sizeof(struct pw12_tables) == 16, "table layout");

@@ -5,6 +5,7 @@ enum pair_layout {
     ADJACENT_VIEWS,
     MIXED_VIEWS,
     JOINED_VIEWS,
+    INTERLEAVED_VIEWS,
     ROOT_MATERIAL,
     TABLE_MATERIAL,
     PAIR_LAYOUTS
@@ -53,6 +54,23 @@ static int pair_pipeline(ID3D12Device *dev, struct pair_pipeline *out, enum pair
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc = {.Version = D3D_ROOT_SIGNATURE_VERSION_1_1,
                                                     .Desc_1_1 = {2, p}};
         OK(serialize_versioned(&desc, &blob, NULL));
+    } else if (layout == INTERLEAVED_VIEWS) {
+        /* The non-leading CBV has a private upload range, so none of the
+         * other strips can accidentally make its contents visible. */
+        D3D12_DESCRIPTOR_RANGE ranges[] = {
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 2},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2, 0, 0, 0},
+        };
+        D3D12_ROOT_PARAMETER p[] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                                     .DescriptorTable = {3, ranges},
+                                     .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL},
+                                    {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                                     .DescriptorTable = {1, ranges + 3},
+                                     .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL}};
+        D3D12_ROOT_SIGNATURE_DESC desc = {dynamic ? 2u : 1u, p, dynamic ? 0u : 2u, dynamic ? NULL : samplers};
+        OK(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, NULL));
     } else if (layout == ROOT_MATERIAL || layout == TABLE_MATERIAL) {
         /* b0 is a vertex CBV and either a one-word root constant or a
          * different pixel CBV. The heap ends at the last slot of t0..127. */
@@ -150,7 +168,7 @@ static int pair_pipeline(ID3D12Device *dev, struct pair_pipeline *out, enum pair
     ID3D10Blob_Release(blob);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {
         .pRootSignature = out->root, .VS = {pair_vs, sizeof(pair_vs)}, .PS = {pair_ps, sizeof(pair_ps)}};
-    if (layout == MIXED_VIEWS || layout == JOINED_VIEWS)
+    if (layout == MIXED_VIEWS || layout == JOINED_VIEWS || layout == INTERLEAVED_VIEWS)
         d.VS = (D3D12_SHADER_BYTECODE){pair_constant_vs, sizeof(pair_constant_vs)};
     if (layout == ROOT_MATERIAL || layout == TABLE_MATERIAL) {
         d.VS = (D3D12_SHADER_BYTECODE){material_vs, sizeof(material_vs)};
@@ -302,7 +320,7 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged, i
                                             D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource,
                                             (void **)&target));
     d = (D3D12_RESOURCE_DESC){.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
-                              .Width = 1536,
+                              .Width = 2048,
                               .Height = 1,
                               .DepthOrArraySize = 1,
                               .MipLevels = 1,
@@ -363,6 +381,10 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged, i
     }
     cb.BufferLocation += 256;
     ID3D12Device_CreateConstantBufferView(dev, &cb, (D3D12_CPU_DESCRIPTOR_HANDLE){cpu.ptr + 13 * step});
+    cb.BufferLocation += 512;
+    ID3D12Device_CreateShaderResourceView(dev, images[0], &srv, (D3D12_CPU_DESCRIPTOR_HANDLE){cpu.ptr + 14 * step});
+    ID3D12Device_CreateConstantBufferView(dev, &cb, (D3D12_CPU_DESCRIPTOR_HANDLE){cpu.ptr + 15 * step});
+    ID3D12Device_CreateShaderResourceView(dev, images[1], &srv, (D3D12_CPU_DESCRIPTOR_HANDLE){cpu.ptr + 16 * step});
     for (unsigned i = 896; i < 1022; ++i)
         ID3D12Device_CreateShaderResourceView(dev, images[0], &srv,
                                               (D3D12_CPU_DESCRIPTOR_HANDLE){cpu.ptr + i * step});
@@ -380,11 +402,11 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged, i
         OK(ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_BUNDLE, bundle_allocator, NULL,
                                           &IID_ID3D12GraphicsCommandList, (void **)&bundle));
     }
-    /* The middle strip uses four layouts and must follow the current
+    /* The middle strip uses five layouts and must follow the current
      * vertex CBV. Signed clip coordinates may exceed both edges. */
-    const enum pair_layout layouts[] = {SEPARATE_VIEWS, ADJACENT_VIEWS, MIXED_VIEWS,   JOINED_VIEWS,
-                                        ROOT_MATERIAL,  TABLE_MATERIAL, SEPARATE_VIEWS};
-    const LONG x[] = {-8192, 8, 16, 18, 20, 22, 24, 8192};
+    const enum pair_layout layouts[] = {SEPARATE_VIEWS, ADJACENT_VIEWS, MIXED_VIEWS,    JOINED_VIEWS,
+                                        ROOT_MATERIAL,  TABLE_MATERIAL, INTERLEAVED_VIEWS, SEPARATE_VIEWS};
+    const LONG x[] = {-8192, 8, 16, 17, 18, 20, 22, 24, 8192};
     for (unsigned i = 0; i < sizeof(layouts) / sizeof(layouts[0]); ++i) {
         enum pair_layout layout = layouts[i];
         D3D12_RECT rect = {x[i], INT32_MIN, x[i + 1], INT32_MAX};
@@ -398,7 +420,8 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged, i
         ID3D12GraphicsCommandList_SetPipelineState(draw, pipelines[layout].pso);
         ID3D12GraphicsCommandList_SetGraphicsRootSignature(draw, pipelines[layout].root);
         int material = layout == ROOT_MATERIAL || layout == TABLE_MATERIAL;
-        UINT slot = layout == SEPARATE_VIEWS ? 0 : layout == JOINED_VIEWS ? 10 : material ? 896 : 1022;
+        UINT slot = layout == SEPARATE_VIEWS ? 0 : layout == JOINED_VIEWS ? 10
+                    : layout == INTERLEAVED_VIEWS ? 14 : material ? 896 : 1022;
         D3D12_GPU_DESCRIPTOR_HANDLE base = {gpu.ptr + slot * step};
         ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(draw, 0, base);
         if (layout == SEPARATE_VIEWS || layout == MIXED_VIEWS || material) {
@@ -419,9 +442,7 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged, i
                                         dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
             ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(
                 draw,
-                material                                               ? 3
-                : (layout == ADJACENT_VIEWS || layout == JOINED_VIEWS) ? 1
-                                                                       : 2,
+                material ? 3 : (layout == SEPARATE_VIEWS || layout == MIXED_VIEWS) ? 2 : 1,
                 table);
             /* Heap order is irrelevant. Rebinding the same pair preserves tables. */
             ID3D12GraphicsCommandList_SetDescriptorHeaps(draw, 2, heaps);
@@ -447,6 +468,8 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged, i
         memcpy(data + 256, uv, sizeof(uv));
         memcpy(data + 260, uv, sizeof(uv));
         data[320] = 127;
+        memcpy(data + 448, uv, sizeof(uv));
+        memcpy(data + 452, uv, sizeof(uv));
         ID3D12CommandList *cmd = (ID3D12CommandList *)list;
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
         OK(ID3D12CommandQueue_Signal(queue, fence, frame + 1));
@@ -491,7 +514,7 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged, i
     ID3D12Resource_Release(target);
     ID3D12Resource_Release(read);
     ID3D12Resource_Release(upload);
-    TRACE("texture pair %s pixels=1024 errors=%u staged=%d dynamic=%d joined=1 stage_b0=2 material=127",
+    TRACE("texture pair %s pixels=1024 errors=%u staged=%d dynamic=%d joined=1 stage_b0=2 material=127 interleaved=1",
           errors ? "FAIL" : "PASS", errors, staged, dynamic);
     return errors ? 2 : 0;
 }

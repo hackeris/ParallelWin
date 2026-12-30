@@ -41,7 +41,7 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
         d->NumStaticSamplers > PW12_MAX_SAMPLERS || (d->NumStaticSamplers && !d->pStaticSamplers) ||
         (d->Flags & ~PW12_ROOT_FLAGS))
         return OUT_OF_SCOPE;
-    struct root_binding bindings[PW12_MAX_PARAMETERS * 2 + PW12_MAX_SAMPLERS];
+    struct root_binding bindings[PW12_MAX_PARAMETERS * PW12_MAX_TABLE_RANGES + PW12_MAX_SAMPLERS];
     unsigned used = 0, samplers = 0, srvs = 0, sampler_table = 0;
     unsigned binding_words = 0;
     for (unsigned i = 0; i < d->NumStaticSamplers; ++i) {
@@ -68,56 +68,65 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
             const D3D12_DESCRIPTOR_RANGE1 *ranges = p->DescriptorTable.pDescriptorRanges;
             unsigned n = p->DescriptorTable.NumDescriptorRanges;
-            if (!ranges || !n || n > 2)
+            if (!ranges || !n || n > PW12_MAX_TABLE_RANGES)
                 return OUT_OF_SCOPE;
-            if (n == 2 && (ranges[0].RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
-                           ranges[1].RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV))
-                return OUT_OF_SCOPE;
+            bool sampler = ranges[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            unsigned offset = 0, uavs = 0, textures = 0;
             for (unsigned j = 0; j < n; ++j) {
                 const D3D12_DESCRIPTOR_RANGE1 *range = ranges + j;
-                int sampler = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-                int texture = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-                int cbv = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-                int uav = range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-                int unbounded = texture && range->NumDescriptors == UINT32_MAX;
-                unsigned limit = uav       ? PW12_MAX_UAVS
-                                 : sampler ? PW12_MAX_SAMPLERS
-                                 : cbv     ? 1u
-                                           : PW12_MAX_TEXTURES;
-                if ((!sampler && !texture && !cbv && !uav) ||
-                    (!cbv && p->ShaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX) ||
-                    !range->NumDescriptors || (!unbounded && range->NumDescriptors > limit) ||
+                unsigned type = range->RangeType, count = range->NumDescriptors;
+                if (!count || type > D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER ||
+                    sampler != (type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) ||
+                    (p->ShaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX &&
+                     type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) ||
                     !valid_flags(range->Flags, 1) ||
-                    (range->OffsetInDescriptorsFromTableStart != j &&
+                    (range->OffsetInDescriptorsFromTableStart != offset &&
                      range->OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND))
                     return OUT_OF_SCOPE;
-                bindings[used++] =
-                    (struct root_binding){range->RangeType, range->RegisterSpace, p->ShaderVisibility,
-                                          range->BaseShaderRegister, range->NumDescriptors};
-                if (texture) {
-                    /* The DXBC dynamic index proof is the only path that
-                     * needs register numbers in the original compact map. */
-                    if (s->registers.table ||
-                        (unbounded && (srvs || range->RegisterSpace || range->BaseShaderRegister > 15)))
+                bindings[used++] = (struct root_binding){type, range->RegisterSpace, p->ShaderVisibility,
+                                                          range->BaseShaderRegister, count};
+                if (type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) {
+                    /* Only an unbounded table needs the dynamic DXBC index
+                     * proof. Its index is relative to the bounded prefix. */
+                    if (s->registers.table)
                         return OUT_OF_SCOPE;
-                    if (unbounded) {
+                    if (count == UINT32_MAX) {
+                        if (j + 1 != n || srvs || range->RegisterSpace || range->BaseShaderRegister > 15)
+                            return OUT_OF_SCOPE;
                         s->registers.table = 1u << i;
                         s->registers.first = range->BaseShaderRegister;
+                        srvs = UINT32_MAX;
+                        break;
                     }
-                    srvs += range->NumDescriptors;
+                    if (count > PW12_MAX_TEXTURES - textures)
+                        return OUT_OF_SCOPE;
+                    textures += count;
+                    srvs += count;
                 } else if (sampler) {
+                    if (count > PW12_TABLE_SAMPLERS - offset)
+                        return OUT_OF_SCOPE;
                     sampler_table = i + 1;
-                    samplers += range->NumDescriptors;
+                    samplers += count;
+                } else {
+                    if (offset >= PW12_MASK_SLOTS || count > PW12_MASK_SLOTS - offset)
+                        return OUT_OF_SCOPE;
+                    unsigned bits = ((1u << count) - 1u) << offset;
+                    if (type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+                        if (count > PW12_MAX_UAVS - uavs)
+                            return OUT_OF_SCOPE;
+                        uavs += count;
+                        s->table_uavs[i] |= bits;
+                    } else
+                        s->layout.cbvs[i] |= bits;
                 }
+                offset += count;
             }
             s->table_mask |= 1u << i;
             if (p->ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL)
                 s->pixel_tables |= 1u << i;
-            if (n == 2)
-                s->table_prefix |= 1u << i;
-            s->table_kind[i] = ranges[n - 1].RangeType;
-            s->table_count[i] =
-                (n - 1) + (ranges[n - 1].NumDescriptors == UINT32_MAX ? 0 : ranges[n - 1].NumDescriptors);
+            if (sampler)
+                s->sampler_tables |= 1u << i;
+            s->table_count[i] = offset;
             ++binding_words;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             if (!p->Constants.Num32BitValues ||

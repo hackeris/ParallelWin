@@ -94,8 +94,9 @@ struct slot {
     unsigned atlas_sampler;
     struct atlas_pipelines *atlases;
     bool recorded_atlas, deny_srv;
-    unsigned table_mask, pixel_tables, table_prefix, table_kind[PW12_MAX_PARAMETERS],
-        table_count[PW12_MAX_PARAMETERS];
+    unsigned table_mask, pixel_tables, sampler_tables;
+    struct pw12_table_layout layout;
+    uint16_t table_uavs[PW12_MAX_PARAMETERS], table_count[PW12_MAX_PARAMETERS];
     struct pw12_registers registers;
     union {
         struct pw12_samples samples;
@@ -517,7 +518,7 @@ static HRESULT device_info(const request *r, response *out) {
     out->a[5] = filterable_storage;
     out->a[6] = resource_views;
     out->a[7] = PW12_BUFFER_DENY_SRV | PW12_CS_CONSTANTS | PW12_LARGE_UAV_BUFFERS | PW12_TYPELESS_SRV |
-                target_features;
+                PW12_TABLE_CBVS | target_features;
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {
@@ -1447,6 +1448,8 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const uin
         if (!s)
             return E_OUTOFMEMORY;
         HRESULT hr = create_child(r, s, payload, payload_bytes);
+        if (SUCCEEDED(hr) && r->op == PW12_ROOT && (r->a[1] & PW12_TABLE_CBVS))
+            memcpy(out->a, &s->layout, sizeof(s->layout));
         if (SUCCEEDED(hr) && r->op == PW12_QUEUE && s->command_type != D3D12_COMMAND_LIST_TYPE_COPY &&
             timestamp_queries) {
             UINT64 frequency;
