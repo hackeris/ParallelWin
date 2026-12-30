@@ -142,6 +142,12 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
                                                 .pfn_vkGetInstanceProcAddr = pw_begin(stderr, gpa)};
         struct vkd3d_device_create_info dc = {.minimum_feature_level = D3D_FEATURE_LEVEL_11_0,
                                               .instance_create_info = &ic};
+#ifdef __OHOS__
+        /* vkd3d accepts optional extensions only when the driver provides them. */
+        static const char *const external[] = {"VK_OHOS_external_memory"};
+        dc.optional_device_extensions = external;
+        dc.optional_device_extension_count = 1;
+#endif
         HRESULT hr = vkd3d_create_device(&dc, &IID_ID3D12Device, (void **)&device);
         if (FAILED(hr) || !device)
             return FAILED(hr) ? hr : E_FAIL;
@@ -806,6 +812,15 @@ HRESULT pw12_present_objects(uint32_t qid, uint32_t imgid, ID3D12Device **dev, I
     *image = img->as.resource;
     return S_OK;
 }
+/* Private, in-process handoff. Neither handle is ever serialized for the guest. */
+ABI HRESULT ParallelWinD3D12GetDeviceV1(VkPhysicalDevice *physical, VkDevice *logical) {
+    if (!physical || !logical || !device)
+        return E_INVALIDARG;
+    *physical = vkd3d_get_vk_physical_device(device);
+    *logical = vkd3d_get_vk_device(device);
+    return *physical && *logical ? S_OK : E_FAIL;
+}
+
 extern void pw12_present_shutdown(void) __attribute__((weak));
 ABI void ParallelWinD3D12ShutdownV1(void) {
     if (!started)

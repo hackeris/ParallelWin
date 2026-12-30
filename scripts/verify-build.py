@@ -30,10 +30,14 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         data = hap.read(d3d12_host)
         verify_arm64(data, 3, d3d12_host)
         exports = subprocess.check_output([readelf, "--dyn-syms", "--wide", "-"], input=data).decode()
+        defined = {line.split()[-1] for line in exports.splitlines() if "GLOBAL" in line and "UND" not in line}
         for symbol in ("ParallelWinD3D12ProcessV1", "ParallelWinD3D12ShutdownV1", "ParallelWinD3D12PresentV1"):
-            if not any(line.endswith(" " + symbol) and "GLOBAL" in line and "UND" not in line
-                       for line in exports.splitlines()):
+            if symbol not in defined:
                 raise SystemExit(f"Missing D3D12 host entry point: {symbol}")
+        # Legacy hosts use readback. New hosts must expose both halves of the shared path.
+        shared = {"ParallelWinD3D12GetDeviceV1", "ParallelWinD3D12PresentSharedV1"}
+        if shared & defined and not shared <= defined:
+            raise SystemExit("Incomplete D3D12 shared presentation exports")
         notices = Path(d3d12) / "licenses"
         for name in ("sources.json", "vkd3d-proton/COPYING", "vkd3d-proton/LICENSE"):
             if not (notices / name).is_file():

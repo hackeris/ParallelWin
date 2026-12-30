@@ -43,8 +43,10 @@ void pump() {
         DispatchMessageW(&msg);
     }
 }
-int main() {
+int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
+    REQUIRE(argc == 1 || bench);
     std::puts("D3D12 DXGI flip test");
     SetProcessDPIAware();
     WNDCLASSW wc{};
@@ -52,8 +54,10 @@ int main() {
     wc.lpfnWndProc = DefWindowProcW;
     wc.lpszClassName = L"ParallelWin.DXGIFLip";
     REQUIRE(RegisterClassW(&wc));
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"D3D12", WS_VISIBLE | WS_POPUP, 116, 126, 321, 239, nullptr,
-                                nullptr, wc.hInstance, nullptr);
+    // Keep the row width off the D3D12 footprint alignment in both modes.
+    const UINT width = bench ? 1281 : 321, height = bench ? 721 : 239;
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"D3D12", WS_VISIBLE | WS_POPUP, 116, 126, width, height,
+                                nullptr, nullptr, wc.hInstance, nullptr);
     REQUIRE(hwnd != nullptr);
     pump();
     Com<IDXGIFactory4> factory;
@@ -96,7 +100,7 @@ int main() {
     first.reset();
     CHECK(chain->GetDesc1(&sc));
     std::printf("swap chain %ux%u, %u buffers\n", sc.Width, sc.Height, sc.BufferCount);
-    REQUIRE(sc.Width == 321 && sc.Height == 239 && sc.BufferCount == 2);
+    REQUIRE(sc.Width == width && sc.Height == height && sc.BufferCount == 2);
     HANDLE ready = chain->GetFrameLatencyWaitableObject();
     REQUIRE(ready != nullptr);
     Com<ID3D12Device> same;
@@ -107,7 +111,12 @@ int main() {
     CHECK(chain->GetParent(IID_PPV_ARGS(&parent.ptr)));
     REQUIRE(parent.ptr == factory.ptr);
     parent.reset();
-    constexpr UINT frames = 12;
+    constexpr UINT warmup = 4;
+    const UINT frames = bench ? warmup + 160 : 12;
+    LARGE_INTEGER frequency{}, before{}, after{};
+    LONGLONG present_ticks = 0;
+    if (bench)
+        REQUIRE(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0);
     unsigned wrong = 0;
     UINT n = 0;
     const ULONGLONG start = GetTickCount64();
@@ -116,7 +125,7 @@ int main() {
             CHECK(allocator->Reset());
             CHECK(list->Reset(allocator.ptr, nullptr));
         }
-        if (frame == 4 || frame == 8) {
+        if (!bench && (frame == 4 || frame == 8)) {
             const bool bgra = frame == 4;
             const UINT w = bgra ? 653 : 800, h = bgra ? 381 : 600;
             REQUIRE(SetWindowPos(hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
@@ -158,10 +167,16 @@ int main() {
         ID3D12CommandList* work[] = {list.ptr};
         queue->ExecuteCommandLists(1, work);
         DXGI_PRESENT_PARAMETERS options{};
+        if (bench)
+            REQUIRE(QueryPerformanceCounter(&before));
         if (frame % 2)
-            CHECK(chain->Present1(1, 0, &options));
+            CHECK(chain->Present1(bench ? 0 : 1, 0, &options));
         else
             CHECK(chain->Present(0, 0));
+        if (bench && frame >= warmup) {
+            REQUIRE(QueryPerformanceCounter(&after));
+            present_ticks += after.QuadPart - before.QuadPart;
+        }
         CHECK(queue->Signal(fence.ptr, frame + 1));
         const auto begin = GetTickCount64();
         while (fence->GetCompletedValue() < frame + 1 && GetTickCount64() - begin < 2000)
@@ -179,8 +194,9 @@ int main() {
         for (auto c : actual)
             if (c != expected)
                 wrong++;
-        std::printf("frame %u index=%u color=%06lx/%06lx/%06lx expected=%06lx\n", frame, n, actual[0], actual[1],
-                    actual[2], expected);
+        if (!bench || wrong || frame < 2 || frame + 1 == frames)
+            std::printf("frame %u index=%u color=%06lx/%06lx/%06lx expected=%06lx\n", frame, n, actual[0], actual[1],
+                        actual[2], expected);
         n = (n + 1) % sc.BufferCount;
         REQUIRE(chain->GetCurrentBackBufferIndex() == n);
         UINT count = 0;
@@ -189,6 +205,9 @@ int main() {
     }
     std::printf("frames=%u samples=%u mismatches=%u ms=%llu\n", frames, 3 * frames, wrong,
                 GetTickCount64() - start);
+    if (bench)
+        std::printf("D3D12_PRESENT %ux%u n=%u mean_ms=%.3f\n", width, height, frames - warmup,
+                    1000.0 * present_ticks / frequency.QuadPart / (frames - warmup));
     REQUIRE(DestroyWindow(hwnd));
     REQUIRE(FAILED(chain->Present(0, DXGI_PRESENT_TEST)));
     CloseHandle(ready);

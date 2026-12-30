@@ -1,0 +1,301 @@
+diff --git a/driver/common/vk_dxgi.hpp b/driver/common/vk_dxgi.hpp
+--- a/driver/common/vk_dxgi.hpp
++++ b/driver/common/vk_dxgi.hpp
+@@ -5,6 +5,10 @@
+ 
+ namespace pntvk {
+ constexpr u32 kDXGIPresent = 0x50573150;
++// Used only by win32k and the daemon. A shared target is negotiated before
++// submitting any GPU work. The guest still issues the original Present.
++constexpr u32 kDXGISharedPresent = 0x50573153;
++constexpr u32 kDXGIFrameFd = 0x20000001u;  // exact flags, arg = width << 32 | height
+ struct DXGIPresent {
+     u64 hwnd;
+     u32 queue, image, width, height, format, interval;
+diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
+--- a/kernel/src/win32k/vulkan.cpp
++++ b/kernel/src/win32k/vulkan.cpp
+@@ -31,6 +31,7 @@
+ #include <deque>
+ #include <cstring>
+ #include <ctime>
++#include <memory>
+ #include <mutex>
+ #include <unordered_map>
+ #include <vector>
+@@ -69,7 +70,7 @@
+     ~NativeFrame() { munmap(pixels, bytes()); }
+     size_t bytes() const { return size_t(width) * height * 4; }
+ 
+-    void sync() const {
++    void sync([[maybe_unused]] size_t count) const {
+ #if defined(__aarch64__)
+         // The dedicated cached allocation isn't necessarily CPU coherent.
+         // Clean once before first GPU use. Thereafter win32k only reads it,
+@@ -78,13 +79,19 @@
+         asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+         const uintptr_t line = 4u << ((ctr >> 16) & 15);
+         const auto base = reinterpret_cast<uintptr_t>(pixels);
+-        for (uintptr_t p = base & ~(line - 1); p < base + bytes(); p += line)
++        for (uintptr_t p = base & ~(line - 1); p < base + count; p += line)
+             asm volatile("dc civac, %0" :: "r"(p) : "memory");
+         asm volatile("dsb sy" ::: "memory");
+ #endif
+     }
+ };
+ std::unordered_map<u64, NativeFrame> g_native_frames;
++#ifdef PW12_TEST
++// DXGI waits for the fence and consumes the source before releasing
++// g_vk_mu. One growable, tightly packed allocation serves every swapchain.
++std::unique_ptr<NativeFrame> g_dxgi_frame;
++size_t g_dxgi_failed_size = 0;
++#endif
+ 
+ i32 publish_locked(const PresentFrameReq& frame, Window* w, bool stretch, const void* pixels);
+ 
+@@ -206,6 +213,10 @@
+ void mark_lost_locked() {
+     g_present.shutdown();
+     g_native_frames.clear();
++#ifdef PW12_TEST
++    g_dxgi_frame.reset();
++    g_dxgi_failed_size = 0;
++#endif
+     g_frame.reset();
+     if (g_frame.fd >= 0) {
+         ::close(g_frame.fd);
+@@ -316,10 +327,8 @@
+ // Take the one-shot FD over the existing private socket. A missing FD or
+ // mmap failure lets the ICD destroy the buffer and use the cached fallback.
+ // A short control exchange loses framing and requires reconnecting instead.
+-bool map_present_locked(const CreatePresentBufferReq& req, CreatePresentBufferReply& out) {
+-    out.mapped = 0;
+-    if (!out.buffer || out.reserved) return true;
+-    ControlHeader control{ControlKind::MapMemoryFd, 0, 0, kPresentBufferFd, out.buffer};
++bool receive_frame_locked(u32 flags, u64 handle, size_t bytes, void*& pixels) {
++    ControlHeader control{ControlKind::MapMemoryFd, 0, 0, flags, handle};
+     ssize_t sent;
+     do sent = send(g_vk_sock, &control, sizeof(control), MSG_NOSIGNAL);
+     while (sent < 0 && errno == EINTR);
+@@ -327,19 +336,52 @@
+     u32 id = 0;
+     std::vector<int> fds;
+     const auto got = recv_fds(g_vk_sock, &id, sizeof(id), fds);
+-    const size_t bytes = size_t(req.width) * req.height * 4;
+-    void* pixels = MAP_FAILED;
++    pixels = MAP_FAILED;
+     if (got == sizeof(id) && id == 1 && fds.size() == 1)
+         pixels = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds.front(), 0);
+     for (int fd : fds) ::close(fd);
+-    if (got != sizeof(id)) return false;
++    return got == sizeof(id);
++}
++
++#ifdef PW12_TEST
++bool prepare_dxgi_locked(const PresentFrameReq& frame, const NativeFrame*& native) {
++    const size_t bytes = frame.bytes();
++    if (g_dxgi_frame && bytes <= g_dxgi_frame->bytes()) {
++        native = g_dxgi_frame.get();
++        return true;
++    }
++    if (bytes == g_dxgi_failed_size) return true;
++    const u64 size = (u64(frame.width) << 32) | frame.height;
++    void* pixels;
++    if (!receive_frame_locked(kDXGIFrameFd, size, bytes, pixels)) return false;
++    g_dxgi_frame.reset();
++    if (pixels == MAP_FAILED) {
++        g_dxgi_failed_size = bytes;
++        return true;
++    }
++    g_dxgi_failed_size = 0;
++    const CreatePresentBufferReq req{0, frame.width, frame.height};
++    g_dxgi_frame = std::make_unique<NativeFrame>(req, pixels);
++    native = g_dxgi_frame.get();
++    native->sync(bytes);
++    PN_INFO("[vulkan] shared DXGI present %ux%u", frame.width, frame.height);
++    return true;
++}
++#endif
++
++bool map_present_locked(const CreatePresentBufferReq& req, CreatePresentBufferReply& out) {
++    out.mapped = 0;
++    if (!out.buffer || out.reserved) return true;
++    const size_t bytes = size_t(req.width) * req.height * 4;
++    void* pixels;
++    if (!receive_frame_locked(kPresentBufferFd, out.buffer, bytes, pixels)) return false;
+     if (pixels != MAP_FAILED) {
+         auto [it, inserted] = g_native_frames.try_emplace(out.buffer, req, pixels);
+         if (!inserted) {
+             munmap(pixels, bytes);
+             return false;
+         }
+-        it->second.sync();
++        it->second.sync(bytes);
+         out.mapped = 1;
+         PN_INFO("[vulkan] shared present %ux%u", req.width, req.height);
+     }
+@@ -348,7 +390,7 @@
+ 
+ NTSTATUS vk_map_memory_fd(Escape& e) {
+     // Presentation buffers must never be mapped into the guest address space.
+-    if (e.b == kPresentBufferFd) return st::INVALID_PARAMETER;
++    if (e.b == kPresentBufferFd || e.b == kDXGIFrameFd) return st::INVALID_PARAMETER;
+     std::lock_guard lk(g_vk_mu);
+     const u64 size = e.p;
+     if (g_vk_sock < 0 || !size || size > kMaxMemoryMapBytes || (size & 0xFFFull) != 0) return st::INVALID_PARAMETER;
+@@ -451,6 +493,7 @@
+     std::memcpy(send_buf.data(), &hdr, sizeof(hdr));
+     if (qb->in_size) std::memcpy(send_buf.data() + sizeof(hdr), gp<const void>(qb->in_ptr), qb->in_size);
+ 
++    if (hdr.op == kDXGISharedPresent) return st::INVALID_PARAMETER;
+     const Op op = static_cast<Op>(hdr.op);
+     CreatePresentBufferReq create{};
+     if (op == Op::CreatePresentBuffer) {
+@@ -500,13 +543,25 @@
+     }
+ 
+     const NativeFrame* native = nullptr;
++#ifdef PW12_TEST
++    if (dxgi) {
++        if (!prepare_dxgi_locked(frame, native)) {
++            mark_lost_locked();
++            return st::UNSUCCESSFUL;
++        }
++        if (native) {
++            hdr.op = kDXGISharedPresent;
++            std::memcpy(send_buf.data(), &hdr, sizeof(hdr));
++        }
++    }
++#endif
+     if (frame.native_buffer) {
+         const auto it = g_native_frames.find(frame.native_buffer);
+         if (dxgi || frame.memory || it == g_native_frames.end()) return st::INVALID_PARAMETER;
+         native = &it->second;
+         if (frame.device != native->device || frame.width != native->width || frame.height != native->height)
+             return st::INVALID_PARAMETER;
+-    } else if (dxgi || op == Op::PresentFrame) {
++    } else if (!native && (dxgi || op == Op::PresentFrame)) {
+         if (!g_frame.reserve(frame, false)) {
+             *gp<i32>(qb->out_ptr) = dxgi ? i32(0x8007000eu) : -1;
+             qb->bytes_written = sizeof(i32);
+@@ -545,7 +600,7 @@
+         i32 result;
+         std::memcpy(&result, recv_buf.data() + sizeof(reply), sizeof(result));
+         if (!result) {
+-            if (native) native->sync();
++            if (native) native->sync(frame.bytes());
+             result = publish_frame(frame, dxgi, interval, native ? native->pixels : g_frame.data);
+             if (dxgi && result == kOutOfDate) result = 0x087a0001;  // DXGI_STATUS_OCCLUDED
+             if (dxgi && result == kSurfaceLost) result = i32(0x887a0001u);  // DXGI_ERROR_INVALID_CALL
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -432,17 +432,64 @@
+     using D3D12Present = i32 (*)(u32, u32, u32, u32, u32, void*, u32);
+     D3D12Present d3d12_present = nullptr;
+ 
+-    i32 present_dxgi(const u8* in, u32 bytes, std::vector<u8>& out) {
++    using D3D12GetDevice = i32 (*)(VkPhysicalDevice*, VkDevice*);
++    using D3D12PresentShared = i32 (*)(u32, u32, u32, u32, u32, VkBuffer, u32);
++    D3D12GetDevice d3d12_get_device = nullptr;
++    D3D12PresentShared d3d12_present_shared = nullptr;
++    std::unique_ptr<NativePresentBuffer> dxgi_frame;
++    bool dxgi_lost = false;
++
++    bool create_dxgi_target(u64 dims, u32& id, int& fd) {
++        const CreatePresentBufferReq request{0, u32(dims >> 32), u32(dims)};
++        if (!request.width || request.width > 4096 || !request.height || request.height > 4096 ||
++            !d3d12_get_device || !d3d12_present_shared || dxgi_lost) return false;
++        // All calls on this channel are serialized, and the previous
++        // Present waited for its fence before returning.
++        dxgi_frame.reset();
++        VkPhysicalDevice physical{};
++        VkDevice logical{};
++        if (d3d12_get_device(&physical, &logical) != 0) return false;
++        NativePresentSupport support;
++        support.load(logical);
++        if (!support.properties) return false;
++        VkPhysicalDeviceMemoryProperties types{};
++        vkGetPhysicalDeviceMemoryProperties(physical, &types);
++        auto target = std::make_unique<NativePresentBuffer>();
++        if (!target->create(support, logical, types, request)) return false;
++        id = 1;
++        fd = target->fd;
++        target->fd = -1;
++        dxgi_frame = std::move(target);
++        return true;
++    }
++
++    i32 present_dxgi(const u8* in, u32 bytes, std::vector<u8>& out, bool shared) {
+         if (!d3d12_present || bytes != sizeof(DXGIPresent)) return -1;
+         DXGIPresent request;
+         std::memcpy(&request, in, sizeof(request));
+         if (!request.valid()) return -1;
+         const auto desc = request.frame();
+-        // win32k has reserved the same mapping before sending the query.
+-        const i32 status = frame.reserve(desc, true)
+-            ? d3d12_present(request.queue, request.image, request.width, request.height,
+-                            request.format, frame.data, desc.bytes())
+-            : i32(0x8007000eu);  // E_OUTOFMEMORY
++        i32 status;
++        if (shared) {
++            if (!dxgi_frame || !d3d12_present_shared ||
++                desc.bytes() > u64(dxgi_frame->width) * dxgi_frame->height * 4) return -1;
++            status = d3d12_present_shared(request.queue, request.image, request.width, request.height,
++                                          request.format, dxgi_frame->buffer, desc.bytes());
++            if (status == i32(0x887a0005u)) {  // DXGI_ERROR_DEVICE_REMOVED
++                // A failed fence may still own this allocation. Leave it
++                // to the dying driver instead of destroying an in-flight buffer.
++                dxgi_lost = true;
++                (void)dxgi_frame.release();
++            }
++        } else {
++            // Includes an older backend or an import/mapping failure. Never
++            // retry on this path once a native Present has been submitted.
++            dxgi_frame.reset();
++            status = frame.reserve(desc, true)
++                ? d3d12_present(request.queue, request.image, request.width, request.height,
++                                request.format, frame.data, desc.bytes())
++                : i32(0x8007000eu);
++        }
+         out.resize(sizeof(status));
+         std::memcpy(out.data(), &status, sizeof(status));
+         return 0;
+@@ -458,6 +505,9 @@
+                 return -1;
+             }
+             d3d12_present = reinterpret_cast<D3D12Present>(dlsym(d3d12_library, "ParallelWinD3D12PresentV1"));
++            d3d12_get_device = reinterpret_cast<D3D12GetDevice>(dlsym(d3d12_library, "ParallelWinD3D12GetDeviceV1"));
++            d3d12_present_shared = reinterpret_cast<D3D12PresentShared>(
++                dlsym(d3d12_library, "ParallelWinD3D12PresentSharedV1"));
+             d3d12_process = reinterpret_cast<D3D12Process>(dlsym(d3d12_library, "ParallelWinD3D12ProcessV1"));
+         }
+         if (!d3d12_process) return -1;
+@@ -475,6 +525,7 @@
+     ~VulkanDaemon() override {
+ #if defined(__OHOS__) && defined(PW12_TEST)
+         if (d3d12_library) {
++            dxgi_frame.reset();  // the imported VkBuffer belongs to the vkd3d device
+             auto shutdown = reinterpret_cast<void (*)()>(dlsym(d3d12_library, "ParallelWinD3D12ShutdownV1"));
+             if (shutdown) shutdown();
+         }
+@@ -661,7 +712,8 @@
+     i32 on_query(Op op, const u8* in, u32 in_size, std::vector<u8>& out) override {
+         out.clear();
+ #if defined(__OHOS__) && defined(PW12_TEST)
+-        if (static_cast<u32>(op) == kDXGIPresent) return present_dxgi(in, in_size, out);
++        if (static_cast<u32>(op) == kDXGIPresent) return present_dxgi(in, in_size, out, false);
++        if (static_cast<u32>(op) == kDXGISharedPresent) return present_dxgi(in, in_size, out, true);
+         if (static_cast<u32>(op) == 0x50573132u) return d3d12_query(in, in_size, out);
+ #endif
+         switch (op) {
+@@ -2244,6 +2296,9 @@
+     }
+ 
+     bool on_map_memory(u32 flags, u64 size, u32& out_id, int& out_fd) override {
++#if defined(__OHOS__) && defined(PW12_TEST)
++        if (flags == kDXGIFrameFd) return create_dxgi_target(size, out_id, out_fd);
++#endif
+         if (flags == kPresentBufferFd) {
+             // arg is the generation-keyed buffer handle for this operation.
+             auto b = buffers.get(size);

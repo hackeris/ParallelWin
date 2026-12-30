@@ -12,6 +12,8 @@
 extern HRESULT pw12_present_objects(uint32_t, uint32_t, ID3D12Device **, ID3D12CommandQueue **,
                                     ID3D12Resource **);
 
+extern void pw12_record_present_copy(ID3D12GraphicsCommandList *, ID3D12Resource *, VkBuffer);
+
 #define DEVICE_REMOVED ((HRESULT)0x887a0005u)
 #define CHECK(call)                                                                                            \
     do {                                                                                                       \
@@ -85,18 +87,22 @@ static HRESULT begin_copy(ID3D12Device *device, uint64_t bytes) {
 }
 
 static HRESULT copy_pixels(ID3D12CommandQueue *queue, ID3D12Resource *image,
-                           const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layout) {
+                           const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layout, VkBuffer native) {
     D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                       .Transition = {.pResource = image,
                                                      .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                                      .StateBefore = D3D12_RESOURCE_STATE_PRESENT,
                                                      .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
-    D3D12_TEXTURE_COPY_LOCATION src = {.pResource = image, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = workspace.readback,
-                                       .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                       .PlacedFootprint = *layout};
     ID3D12GraphicsCommandList_ResourceBarrier(workspace.list, 1, &barrier);
-    ID3D12GraphicsCommandList_CopyTextureRegion(workspace.list, &dst, 0, 0, 0, &src, NULL);
+    if (native) {
+        pw12_record_present_copy(workspace.list, image, native);
+    } else {
+        D3D12_TEXTURE_COPY_LOCATION src = {.pResource = image, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = workspace.readback,
+                                          .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                          .PlacedFootprint = *layout};
+        ID3D12GraphicsCommandList_CopyTextureRegion(workspace.list, &dst, 0, 0, 0, &src, NULL);
+    }
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     ID3D12GraphicsCommandList_ResourceBarrier(workspace.list, 1, &barrier);
@@ -116,10 +122,8 @@ static HRESULT copy_pixels(ID3D12CommandQueue *queue, ID3D12Resource *image,
     return S_OK;
 }
 
-__attribute__((visibility("default"))) HRESULT ParallelWinD3D12PresentV1(uint32_t qid, uint32_t imageid,
-                                                                         uint32_t w, uint32_t h,
-                                                                         uint32_t format, void *pixels,
-                                                                         uint32_t size) {
+static HRESULT present(uint32_t qid, uint32_t imageid, uint32_t w, uint32_t h, uint32_t format,
+                       void *pixels, VkBuffer native, uint32_t size) {
     ID3D12Device *device;
     ID3D12CommandQueue *queue;
     ID3D12Resource *image;
@@ -132,7 +136,7 @@ __attribute__((visibility("default"))) HRESULT ParallelWinD3D12PresentV1(uint32_
                                                 : DXGI_FORMAT_UNKNOWN;
     if (workspace.lost)
         return DEVICE_REMOVED;
-    if (!w || !h || w > 4096 || h > 4096 || !pixels || size != w * h * 4 || expected == DXGI_FORMAT_UNKNOWN)
+    if (!w || !h || w > 4096 || h > 4096 || (!pixels && !native) || size != w * h * 4 || expected == DXGI_FORMAT_UNKNOWN)
         return E_INVALIDARG;
     CHECK(pw12_present_objects(qid, imageid, &device, &queue, &image));
     image->lpVtbl->GetDesc(image, &desc);
@@ -140,13 +144,20 @@ __attribute__((visibility("default"))) HRESULT ParallelWinD3D12PresentV1(uint32_
         desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.Width != w ||
         desc.Height != h)
         return E_INVALIDARG;
+    if (native) {
+        /* The daemon supplied a private, tightly packed transfer target, so
+         * do not allocate, map or unpad a D3D12 readback heap. */
+        CHECK(begin_copy(device, 0));
+        HRESULT hr = copy_pixels(queue, image, NULL, native);
+        return workspace.lost ? DEVICE_REMOVED : hr;
+    }
     ID3D12Device_GetCopyableFootprints(device, &desc, 0, 1, 0, &layout, &rows, &row_bytes, &bytes);
     const uint32_t pitch = layout.Footprint.RowPitch;
     if (rows != h || row_bytes != 4 * w || pitch < row_bytes || layout.Offset ||
         bytes < (uint64_t)pitch * (h - 1) + row_bytes || bytes > (64ull << 20))
         return E_INVALIDARG;
     CHECK(begin_copy(device, bytes));
-    CHECK(copy_pixels(queue, image, &layout));
+    CHECK(copy_pixels(queue, image, &layout, VK_NULL_HANDLE));
     void *mapped = NULL;
     const D3D12_RANGE read = {0, (SIZE_T)bytes}, written = {0, 0};
     CHECK(ID3D12Resource_Map(workspace.readback, 0, &read, &mapped));
@@ -157,4 +168,14 @@ __attribute__((visibility("default"))) HRESULT ParallelWinD3D12PresentV1(uint32_
             memcpy((uint8_t *)pixels + y * row_bytes, (const uint8_t *)mapped + y * pitch, row_bytes);
     ID3D12Resource_Unmap(workspace.readback, 0, &written);
     return S_OK;
+}
+
+__attribute__((visibility("default"))) HRESULT ParallelWinD3D12PresentV1(
+    uint32_t qid, uint32_t imageid, uint32_t w, uint32_t h, uint32_t format, void *pixels, uint32_t size) {
+    return present(qid, imageid, w, h, format, pixels, VK_NULL_HANDLE, size);
+}
+
+__attribute__((visibility("default"))) HRESULT ParallelWinD3D12PresentSharedV1(
+    uint32_t qid, uint32_t imageid, uint32_t w, uint32_t h, uint32_t format, VkBuffer buffer, uint32_t size) {
+    return present(qid, imageid, w, h, format, NULL, buffer, size);
 }
