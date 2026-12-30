@@ -1,0 +1,405 @@
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -75,6 +75,7 @@
+     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
+     u8 out[8] = {};             // pixel shader: the same for each render target
+     bool count_pixels = false, capture_position = false;
++    bool feedback_only = false;  // preserve the distance registers but omit raster built-ins
+     bool gs_xfb_block = false;  // use a per-vertex Position block on geometry output
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+@@ -91,7 +92,7 @@
+     bool operator==(const Key& o) const {
+         if (shadow_cubes != o.shadow_cubes) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+-        if (gs_xfb_block != o.gs_xfb_block) return false;
++        if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
+         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass) return false;
+         if (so != o.so) return false;
+@@ -127,6 +128,8 @@
+ // Past the end of a typed buffer some GPUs read an alpha of one: shaders look for themselves then.
+ void check_buffers();
+ void pack_cube_reference();
++void block_distances();
++bool writes_distances(const u32* code, u32 words);
+ // How many texels fit in one view of a typed buffer: 2 to the power of this.
+ void texels_in_view(u32 log2);
+ // For a GPU where a pixel cannot be dropped and go on for its neighbours' sake: it ends there.
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -9,6 +9,7 @@
+ namespace {
+ 
+ bool g_pack_cube_reference = false;
++bool g_block_distances = false;
+ bool g_check_buffers = false, g_kill = false, g_work = false, g_no_clip = false, g_no_cull = false;
+ u32 g_view_bits = 27;
+ 
+@@ -821,46 +822,56 @@
+         return m_.op(OpVectorShuffle, vec, {rgb, a, 0, 1, 2, 7});
+     }
+ 
+-    // On Maleoon 916, a geometry shader with Xfb and a standalone
+-    // Position misroutes the other outputs. The rasterizer can receive
+-    // no triangles even when the stream count is correct. Give Position
+-    // its own per-vertex block and keep the ordinary varyings at their
+-    // existing locations. Clip and cull distances retain their own paths.
+-    u32 gs_vertex_ = 0, gs_block_ = 0;
++    // On Maleoon, clip and cull distances must be members of the
++    // per-vertex interface. Keep each built-in's array length. Distances
++    // emulated in the fragment shader stay in their original locations.
++    u32 vertex_output_ = 0, vertex_type_ = 0;
++    void vertex_block(u32 clip, u32 cull) {
++        if (vertex_output_) return;
++        const auto pos = m_.f32(4);
++        if (clip && cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, clip, cull});
++        else if (clip || cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, clip ? clip : cull});
++        else vertex_type_ = m_.own_type(OpTypeStruct, {pos});
++        m_.decorate(vertex_type_, Block);
++        m_.decorate_member(vertex_type_, 0, BuiltIn, {BPosition});
++        if (clip) m_.decorate_member(vertex_type_, 1, BuiltIn, {BClipDistance});
++        if (cull) m_.decorate_member(vertex_type_, clip ? 2 : 1, BuiltIn, {BCullDistance});
++        vertex_output_ = m_.global(Output, vertex_type_);
++    }
+     u32 position_var() {
+-        if (!key_.gs_xfb_block) return builtin(BPosition, Output, m_.f32(4));
+-        if (!gs_vertex_) {
+-            gs_block_ = m_.own_type(OpTypeStruct, {m_.f32(4)});
+-            m_.decorate(gs_block_, Block);
+-            m_.decorate_member(gs_block_, 0, BuiltIn, {BPosition});
+-            gs_vertex_ = m_.global(Output, gs_block_);
+-        }
+-        return gs_vertex_;
++        if (key_.gs_xfb_block && !vertex_output_) vertex_block(0, 0);
++        return vertex_output_ ? vertex_output_ : builtin(BPosition, Output, m_.f32(4));
+     }
+     u32 position_target() {
+         const u32 v = position_var();
+-        if (!gs_block_) return v;
++        if (!vertex_type_) return v;
+         return m_.op(OpAccessChain, m_.pointer(Output, m_.f32(4)), {v, m_.cu(0)});
+     }
+     void xfb_offset(u32 v, u32 at) {
+         // XfbBuffer and XfbStride apply to the block. Offset selects
+         // the captured member, never the whole block and member together.
+-        if (v == gs_vertex_) m_.decorate_member(gs_block_, 0, Offset, {at});
++        if (v == vertex_output_) m_.decorate_member(vertex_type_, 0, Offset, {at});
+         else m_.decorate(v, Offset, {at});
+     }
+     bool declared_so_ = false;
+     void store_outputs() {
++        if (stage_ == Stage::Hull) return;
++        u32 clip_n = 0, cull_n = 0, clip = 0, cull = 0;
++        for (const auto& [i, r] : out_)
++            for (const auto& s : r.system) {
++                if (s.name == N_CLIP) clip_n += count(s.mask);
++                if (s.name == N_CULL) cull_n += count(s.mask);
++            }
++        if (!key_.feedback_only && g_block_distances && !vertex_output_ && ((!g_no_clip && clip_n) || (!g_no_cull && cull_n))) {
++            vertex_block(!g_no_clip && clip_n ? m_.array(m_.f32(), clip_n) : 0,
++                         !g_no_cull && cull_n ? m_.array(m_.f32(), cull_n) : 0);
++        }
+         if (key_.gs_xfb_block && !declared_so_) {
+             // The DXBC output declarations identify the register carrying
+             // Position. They are complete by the first emit.
+             declare_stream_out();
+             declared_so_ = true;
+         }
+-        if (stage_ == Stage::Hull) return;
+-        u32 clip_n = 0, cull_n = 0, clip = 0, cull = 0;
+-        for (auto& [i, r] : out_)
+-            for (auto& s : r.system) (s.name == N_CLIP ? clip_n : s.name == N_CULL ? cull_n : clip) += s.name == N_CLIP || s.name == N_CULL ? count(s.mask) : 0;
+-        clip = 0;
+         for (auto& register_entry : out_) {
+             const auto i = register_entry.first;
+             auto& r = register_entry.second;
+@@ -900,9 +911,12 @@
+                 case N_CLIP:
+                 case N_CULL: {
+                     bool is_clip = s.name == N_CLIP;
+-                    if (is_clip ? g_no_clip : g_no_cull) break;
++                    if (key_.feedback_only || (is_clip ? g_no_clip : g_no_cull)) break;
+                     m_.cap(is_clip ? 32 : 33);
+-                    u32 var = builtin(is_clip ? BClipDistance : BCullDistance, Output, m_.array(m_.f32(), is_clip ? clip_n : cull_n));
++                    const auto type = m_.array(m_.f32(), is_clip ? clip_n : cull_n);
++                    const auto member = is_clip || g_no_clip || !clip_n ? 1 : 2;
++                    u32 var = vertex_output_ ? m_.op(OpAccessChain, m_.pointer(Output, type), {vertex_output_, m_.cu(member)})
++                                         : builtin(is_clip ? BClipDistance : BCullDistance, Output, type);
+                     u32& at = is_clip ? clip : cull;
+                     for (u32 c = 0; c < 4; ++c)
+                         if (s.mask >> c & 1) m_.put(OpStore, {m_.op(OpAccessChain, m_.pointer(Output, m_.f32()), {var, m_.cu(at++)}), part(whole(), c, F)});
+@@ -927,8 +941,15 @@
+         if (key_.so.empty()) return;
+         m_.cap(53);  // TransformFeedback
+         m_.mode(11);  // Xfb
++        // The 916 driver can overwrite Position if a component output
++        // is declared after the per-vertex Xfb block. Declare the block
++        // last, retaining every application-specified offset and stride.
++        const StreamOut* position = nullptr;
+         u32 used = 0;
+-        u32 at = 16;
++        // The application can itself use high locations. For extra
++        // geometry outputs, reserve every link declared in the DXBC,
++        // including ones first written after an earlier EmitVertex.
++        u32 at = key_.gs_xfb_block ? 1 : 16;
+         for (auto& s : key_.so) {
+             if (s.reg == 0xFF) continue;
+             u32 v = 0;
+@@ -938,12 +959,22 @@
+                 s.reg < 32 && !(used & (1u << s.reg)) && out_.contains(s.reg)) {
+                 auto& r = output(s.reg);
+                 if (r.system.empty()) v = r.link;
+-                else if (r.system.size() == 1 && r.system[0].name == N_POSITION)
+-                    v = position_var();
++                else if (r.system.size() == 1 && r.system[0].name == N_POSITION) {
++                    position = &s;
++                    used |= 1u << s.reg;
++                    continue;
++                }
+                 if (v) used |= 1u << s.reg;
+             }
+             if (!v) {
+                 v = m_.global(Output, m_.f32(s.count));
++                if (key_.gs_xfb_block) {
++                    while (out_.contains(at)) {
++                        const auto& reg = out_.at(at);
++                        if (!reg.link && !reg.plain && !reg.system.empty() && !key_.link_all && !g_no_clip) break;
++                        ++at;
++                    }
++                }
+                 m_.decorate(v, Location, {at++});
+                 so_.push_back({v, s});
+             }
+@@ -951,6 +982,12 @@
+             m_.decorate(v, XfbStride, {key_.so_stride[s.slot]});
+             xfb_offset(v, s.offset);
+             if (s.stream) m_.decorate(v, Stream, {s.stream});
++        }
++        if (position) {
++            const auto v = position_var();
++            m_.decorate(v, XfbBuffer, {position->slot});
++            m_.decorate(v, XfbStride, {key_.so_stride[position->slot]});
++            xfb_offset(v, position->offset);
+         }
+     }
+ 
+@@ -2558,6 +2595,24 @@
+ void write_older() { g_spirv = 0x00010400; }
+ void check_buffers() { g_check_buffers = true; }
+ void pack_cube_reference() { g_pack_cube_reference = true; }
++void block_distances() { g_block_distances = true; }
++
++bool writes_distances(const u32* code, u32 words) {
++    if (!g_block_distances || words < 2) return false;
++    const auto end = std::min(words, code[1]);
++    for (u32 at = 2; at < end;) {
++        const u32 op = code[at] & 0x7ff;
++        if (op == CUSTOMDATA && end - at < 2) return false;
++        const u32 n = op == CUSTOMDATA ? code[at + 1] : (code[at] >> 24) & 0x7f;
++        if (!n || n > end - at) return false;
++        if (op == DCL_OUTPUT_SIV || op == DCL_OUTPUT_SGV) {
++            const u32 name = code[at + n - 1] & 0xffff;
++            if (name == N_CLIP || name == N_CULL) return true;
++        }
++        at += n;
++    }
++    return false;
++}
+ void texels_in_view(u32 log2) { g_view_bits = log2; }
+ void kill_pixels() { g_kill = true; }
+ void clip_in_pixels(bool clip, bool cull) { g_no_clip = clip, g_no_cull = cull; }
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -538,7 +538,10 @@
+     }
+ #ifdef __OHOS__
+     init_multisample_caps(tell);
+-    if (g_props.vendorID == 0x19E5) dxbc::pack_cube_reference();
++    if (g_props.vendorID == 0x19E5) {
++        dxbc::pack_cube_reference();
++        dxbc::block_distances();
++    }
+     // Maleoon 916 reads and writes imported OH_NativeBuffer memory, but
+     // buffer atomics can return zero without updating it or lose the device.
+     // Keep atomics on regular Vulkan allocations on this family of drivers.
+@@ -1083,6 +1086,7 @@
+     u32 so_stride[4] = {};
+     u32 raster_stream = 0;
+     dxbc::Stage stage;
++    bool distances = false;
+     std::vector<std::unique_ptr<Variant>> variants;
+     bool failed = false;
+ };
+@@ -1966,6 +1970,7 @@
+     ViewportsCmd viewports{};
+     ScissorsCmd scissors{};
+     StreamTargetsCmd streams{};
++    u32 distance_stages = 0;
+ };
+ std::unordered_map<u32, std::unique_ptr<Context>> g_contexts;
+ Context* g_ctx;
+@@ -2612,6 +2617,8 @@
+ // second colour comes out as its first, then the first colour is added. Whether that gives the same here. (A count of
+ // pixels that is under way counts these twice.)
+ bool g_first_pass = false;
++enum class FeedbackPass { Combined, Feedback, Raster };
++FeedbackPass g_feedback = FeedbackPass::Combined;
+ bool two_passes() {
+     if (g_can.dualSrcBlend) return false;
+     auto& x = *g_ctx;
+@@ -2662,6 +2669,7 @@
+         reported = true;
+         return false;
+     }
++    if (g_feedback == FeedbackPass::Feedback) k.raster_stream = kNoRaster;
+     if (k.raster_stream == kNoRaster) sh[0] = nullptr;
+     if (sh[2] && sh[2]->stage != dxbc::Stage::Geometry) sh[2] = nullptr;
+     bool tess = sh[3] && sh[4] && x.topology >= 33;
+@@ -2755,17 +2763,18 @@
+     // The DDI object number can be reused after destroying a declaration.
+     // Pass-through SO variants live on the preceding shader, so compare
+     // the components and strides of the live declaration before lookup.
+-    if (so) {
++    if (so && g_feedback != FeedbackPass::Raster) {
+         auto& last = key[last_stage];
+         last.so = so->so;
+         memcpy(last.so_stride, so->so_stride, sizeof last.so_stride);
+     }
+     if (x.instrument && !g_first_pass) {
+         key[0].count_pixels = g_can.fragmentStoresAndAtomics;
+-        key[last_stage].capture_position = p_begin_xfb && !so;
++        key[last_stage].capture_position = p_begin_xfb && !so && g_feedback != FeedbackPass::Raster;
+     }
+ #ifdef __OHOS__
+-    key[2].gs_xfb_block = sh[2] && (so || key[2].capture_position) && g_props.vendorID == 0x19E5;
++    key[2].gs_xfb_block = sh[2] && (!key[2].so.empty() || key[2].capture_position) && g_props.vendorID == 0x19E5;
++    if (g_feedback == FeedbackPass::Feedback) key[last_stage].feedback_only = true;
+ #endif
+     key[3].patch = tess ? u8(x.topology - 32) : 0;
+     for (u32 i : {1, 2, 3, 4, 0}) {  // the pixel shader last: it may have to clip
+@@ -2908,6 +2917,10 @@
+     end_rendering();
+     for (auto& q : g_ctx->queries) {
+         if (compute && q.pool() != StatisticsPool) {
++            g_restart = true;
++            continue;
++        }
++        if (q.pool() == StreamPool && g_feedback == FeedbackPass::Raster) {
+             g_restart = true;
+             continue;
+         }
+@@ -3027,7 +3040,7 @@
+     if (g_rec.rendering && (g_rec.input != g_pipe->input || g_rec.snorm_work != g_pipe->snorm_work))
+         end_rendering();
+     start_queries();
+-    if (x.instrument && !g_first_pass) record_statistics(input);
++    if (x.instrument && !g_first_pass && g_feedback != FeedbackPass::Raster) record_statistics(input);
+     begin_rendering(g_pipe->input, g_pipe->snorm_work);
+     if (g_pipe->tile_blend && (g_rec.state || g_rec.layout != g_pipe->layout))
+         vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 0, sizeof(x.factor), x.factor);
+@@ -3049,7 +3062,7 @@
+         p_bind_xfb(g_cmd, 0, 1, &capture.buffer, &at, &bytes);
+         p_begin_xfb(g_cmd, 0, 0, nullptr, nullptr);
+     }
+-    if (p_begin_xfb && so && !so->so.empty() && !g_first_pass) {
++    if (p_begin_xfb && so && !so->so.empty() && !g_first_pass && g_feedback != FeedbackPass::Raster) {
+         VkBuffer b[4], c[4];
+         VkDeviceSize o[4], z[4], co[4];
+         u32 n = 0;
+@@ -3153,6 +3166,37 @@
+     return any;
+ }
+ 
++// The 916 driver can lose the device if a shader with distance
++// built-ins also runs with Xfb. The SO declaration still needs the
++// original register values before clipping. Only on devices without
++// pre-raster storage writes, capture them once with rasterization off,
++// then use the normal clipping pipeline with no transform feedback.
++template <typename F>
++bool separate_feedback(F& issue, const Drawing& input) {
++    auto& x = *g_ctx;
++    auto* gs = g_shaders.get(x.stage[2].shader);
++    const bool geometry = gs && gs->stage == dxbc::Stage::Geometry;
++    const bool tess = x.stage[3].shader && x.stage[4].shader && x.topology >= 33;
++    const u32 last = geometry ? 2 : tess ? 4 : 1;
++    const Shader* stream = gs;
++    if (!(x.distance_stages & (1u << last)) ||
++        (!x.instrument && (!stream || stream->so.empty()))) return true;
++    g_first_pass = false;
++    g_feedback = FeedbackPass::Feedback;
++    g_rec.pipeline_dirty = true;
++    if (before_draw(input)) {
++        issue();
++        after_draw();
++    }
++    g_rec.pipeline_dirty = true;
++    if (stream && stream->raster_stream == kNoRaster) {
++        g_feedback = FeedbackPass::Combined;
++        return false;
++    }
++    g_feedback = FeedbackPass::Raster;
++    return true;
++}
++
+ // Everything around a draw, whose commands f gives.
+ template <typename F>
+ void draw(F f, u32 first = 0, u32 count = 0, bool list = false, const Drawing& input = {}) {
+@@ -3162,16 +3206,22 @@
+         g_rec.pipeline_dirty = true;
+     }
+     bool stepped = step_instances(first, count);
+-    g_passes = two_passes() ? 2 : 1;
+-    for (u32 i = 0; i < g_passes; ++i) {
+-        g_first_pass = g_passes == 2 && i == 0;
++    if (!g_ctx->distance_stages || separate_feedback(f, input)) {
++        g_passes = two_passes() ? 2 : 1;
++        for (u32 i = 0; i < g_passes; ++i) {
++            g_first_pass = g_passes == 2 && i == 0;
++            if (g_passes == 2) g_rec.pipeline_dirty = true;
++            if (!before_draw(input)) break;
++            f();
++            after_draw();
++        }
+         if (g_passes == 2) g_rec.pipeline_dirty = true;
+-        if (!before_draw(input)) break;
+-        f();
+-        after_draw();
+-    }
+-    if (g_passes == 2) g_rec.pipeline_dirty = true;
+-    g_passes = 1;
++        g_passes = 1;
++        if (g_feedback == FeedbackPass::Raster) {
++            g_feedback = FeedbackPass::Combined;
++            g_rec.pipeline_dirty = true;
++        }
++    }
+     if (stepped) {
+         std::fill_n(g_stepped, 33, Stepped{});
+         g_rec.vertices = true;
+@@ -4203,6 +4253,9 @@
+         memcpy(s->so_stride, k.so_stride, sizeof k.so_stride);
+         s->raster_stream = k.raster_stream;
+         s->stage = dxbc::Stage(s->code[0] >> 16);
++        if (s->stage == dxbc::Stage::Vertex || s->stage == dxbc::Stage::Geometry || s->stage == dxbc::Stage::Domain)
++            s->distances = !g_can.vertexPipelineStoresAndAtomics && !g_can.pipelineStatisticsQuery &&
++                dxbc::writes_distances(s->code.data(), u32(s->code.size()));
+         g_shaders[k.id] = s;
+         break;
+     }
+@@ -4333,6 +4386,12 @@
+     case Op::Shader: {
+         auto& k = as<ObjectCmd>(c);
+         x.stage[k.value].shader = k.id;
++        if (k.value == 1 || k.value == 2 || k.value == 4) {
++            const auto* s = g_shaders.get(k.id);
++            const auto bit = 1u << k.value;
++            if (s && s->distances) x.distance_stages |= bit;
++            else x.distance_stages &= ~bit;
++        }
+         g_rec.pipeline_dirty = true;
+         break;
+     }

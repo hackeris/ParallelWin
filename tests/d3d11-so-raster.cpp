@@ -54,17 +54,47 @@ void gsPosition(triangle V input[3], inout TriangleStream<P> output) {
 void gsLinked(triangle V input[3], inout TriangleStream<V> output) {
     [unroll] for (uint i=0; i<3; ++i) output.Append(input[i]);
 }
+cbuffer Mode : register(b0) { float4 control; };
+struct D { float4 p : SV_Position; float4 t : TEXCOORD0; float clip : SV_ClipDistance0; float cull : SV_CullDistance0; };
+D distances(V v) {
+    D o;
+    o.p = v.p; o.t = v.t;
+    o.clip = control.z*v.p.x + control.w;
+    o.cull = control.x*v.p.x + control.y;
+    return o;
+}
+D vsDistances(uint id : SV_VertexID) { return distances(vs(id)); }
+[maxvertexcount(3)]
+void gsDistances(triangle V input[3], inout TriangleStream<D> output) {
+    [unroll] for (uint i=0; i<3; ++i) output.Append(distances(input[i]));
+}
+P vsPoint(uint id : SV_VertexID) {
+    P v;
+    v.p = float4(-.9375+id*.125, .9375, .25, 1);
+    return v;
+}
+[maxvertexcount(3)]
+void gsPoints(point P input[1], inout PointStream<P> top, inout PointStream<P> bottom) {
+    P v = input[0];
+    top.Append(v);
+    v.p.y -= .5;
+    bottom.Append(v);
+    v.p.y -= .5;
+    bottom.Append(v);
+}
 float4 ps() : SV_Target { return float4(1,0,0,1); }
 float4 psLinked(V input) : SV_Target { return float4(input.t.z-7.25,0,0,1); }
 )";
 
 struct Probe {
-    enum Stage { Pass, Position, Linked };
-    enum Declaration { None, XYZW, Tex, YZ, TexZW, Both, Reversed, Mixed };
+    enum Stage { Pass, Position, Linked, VSClip, GSClip, Points };
+    enum Declaration { None, XYZW, Tex, YZ, TexZW, Both, Reversed, Mixed, Distances };
     static constexpr UINT side = 16;
     Com<ID3D11Device> d;
     Com<ID3D11DeviceContext> c;
-    Com<ID3DBlob> code[3];
+    Com<ID3DBlob> code[6];
+    Com<ID3D11VertexShader> vs, clipVS, pointVS;
+    Com<ID3D11Buffer> settings;
     Com<ID3D11Texture2D> color, depth, pixels, z;
     Com<ID3D11RenderTargetView> rtv;
     Com<ID3D11DepthStencilView> dsv;
@@ -86,10 +116,18 @@ struct Probe {
             return check(hr, name);
         };
         if (!compile("vs", "vs_5_0", code[Pass]) || !compile("gsPosition", "gs_5_0", code[Position]) ||
-            !compile("gsLinked", "gs_5_0", code[Linked])) return false;
-        Com<ID3D11VertexShader> vs;
-        auto& v = code[Pass];
-        if (!check(d->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &vs.ptr), "VS")) return false;
+            !compile("gsLinked", "gs_5_0", code[Linked]) || !compile("vsDistances", "vs_5_0", code[VSClip]) ||
+            !compile("gsDistances", "gs_5_0", code[GSClip]) || !compile("gsPoints", "gs_5_0", code[Points])) return false;
+        auto vertex = [&](Com<ID3DBlob>& v, Com<ID3D11VertexShader>& target) {
+            return check(d->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &target.ptr), "VS");
+        };
+        Com<ID3DBlob> point;
+        if (!compile("vsPoint", "vs_5_0", point) || !vertex(point, pointVS) ||
+            !vertex(code[Pass], vs) || !vertex(code[VSClip], clipVS)) return false;
+        D3D11_BUFFER_DESC args{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (!check(d->CreateBuffer(&args, nullptr, &settings.ptr), "mode")) return false;
+        c->VSSetConstantBuffers(0, 1, &settings.ptr);
+        c->GSSetConstantBuffers(0, 1, &settings.ptr);
         for (UINT i=0; i<2; ++i) {
             Com<ID3DBlob> b;
             if (!compile(i ? "psLinked" : "ps", "ps_5_0", b) ||
@@ -132,15 +170,22 @@ struct Probe {
         const D3D11_VIEWPORT vp{0, 0, float(side), float(side), 0, 1};
         c->RSSetViewports(1, &vp);
         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        c->VSSetShader(vs.ptr, nullptr, 0);
         return true;
     }
 
-    bool draw(Stage stage, Declaration layout, bool raster, bool pixel, bool bound, bool query) {
+    bool draw(Stage stage, Declaration layout, bool raster, bool pixel, bool bound, bool query, UINT mode=0) {
         ++tests;
-        D3D11_SO_DECLARATION_ENTRY elements[]{{0,"SV_Position",0,0,4,0}, {0,"TEXCOORD",0,0,4,0}};
+        // One fully visible, one culled, a partially negative cull plane (still visible),
+        // a half-screen clip and a rejected primitive crossing the clip plane.
+        constexpr float controls[][4]{{0,1,0,1},{0,-1,0,1},{1,0,0,1},{1,0,1,0},{0,-1,1,0}};
+        const auto& ctrl = controls[mode];
+        if (stage == VSClip || stage == GSClip) c->UpdateSubresource(settings.ptr, 0, nullptr, ctrl, 0, 0);
+        c->VSSetShader(stage == VSClip ? clipVS.ptr : vs.ptr, nullptr, 0);
+        D3D11_SO_DECLARATION_ENTRY elements[]{{0,"SV_Position",0,0,4,0}, {0,"TEXCOORD",0,0,4,0},
+                                              {0,"SV_ClipDistance",0,0,1,0}, {0,"SV_CullDistance",0,0,1,0}};
         UINT count = 1;
         switch (layout) {
+        case Distances: count = 4; break;
         case None: count = 0; break;
         case XYZW: break;
         case Tex: elements[0] = elements[1]; break;
@@ -164,7 +209,7 @@ struct Probe {
         if (count) {
             if (!check(d->CreateGeometryShaderWithStreamOutput(bytes, n, elements, count, &stride, 1,
                        raster ? 0 : D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &gs.ptr), "SO")) return false;
-        } else if (!check(d->CreateGeometryShader(bytes, n, nullptr, &gs.ptr), "GS")) return false;
+        } else if (stage != VSClip && !check(d->CreateGeometryShader(bytes, n, nullptr, &gs.ptr), "GS")) return false;
 
         const Data empty{};
         c->UpdateSubresource(output.ptr, 0, nullptr, empty.data(), 0, 0);
@@ -199,7 +244,9 @@ struct Probe {
             auto& e = elements[j];
             for (UINT i=0; i<e.ComponentCount; ++i) {
                 const auto f = e.StartComponent + i;
-                expected[at++] = p[f] + (e.SemanticName[0] == 'T' ? float(2u << f) : 0.f);
+                if (j == 2) expected[at++] = ctrl[2]*p[0] + ctrl[3];
+                else if (j == 3) expected[at++] = ctrl[0]*p[0] + ctrl[1];
+                else expected[at++] = p[f] + (e.SemanticName[0] == 'T' ? float(2u << f) : 0.f);
             }
         }
         D3D11_MAPPED_SUBRESOURCE m{};
@@ -207,18 +254,121 @@ struct Probe {
         const bool captured = !std::memcmp(m.pData, expected.data(), sizeof(expected));
         c->Unmap(readback.ptr, 0);
         if (!check(c->Map(pixels.ptr, 0, D3D11_MAP_READ, 0, &m), "map color")) return false;
-        const UINT rgba = *static_cast<const UINT*>(m.pData);
+        const bool drawn = raster && mode != 1 && mode != 4;
+        const UINT left = mode == 3 ? side/2 : 0;
+        UINT badColor = 0, badDepth = 0;
+        if (pixel) for (UINT y=0; y<side; ++y) {
+            const auto* row = reinterpret_cast<const UINT*>(static_cast<const unsigned char*>(m.pData) + y*m.RowPitch);
+            for (UINT x=0; x<side; ++x)
+                if (row[x] != (drawn && x>=left ? 0xff0000ffu : 0xffff0000u)) ++badColor;
+        }
         c->Unmap(pixels.ptr, 0);
         if (!check(c->Map(z.ptr, 0, D3D11_MAP_READ, 0, &m), "map depth")) return false;
-        const float depthValue = *static_cast<const float*>(m.pData);
+        for (UINT y=0; y<side; ++y) {
+            const auto* row = reinterpret_cast<const float*>(static_cast<const unsigned char*>(m.pData) + y*m.RowPitch);
+            for (UINT x=0; x<side; ++x)
+                if (row[x] != (drawn && x>=left ? .25f : 1.f)) ++badDepth;
+        }
         c->Unmap(z.ptr, 0);
-        if (!captured || visible != (raster ? side*side : 0u) || depthValue != (raster ? .25f : 1.f) ||
-            (pixel && rgba != (raster ? 0xff0000ffu : 0xffff0000u)) ||
-            (query && (q.IAVertices != 3 || (pixel && bool(q.PSInvocations) != raster)))) {
+        if (!captured || visible != (drawn ? (side-left)*side : 0u) || badDepth || badColor ||
+            (query && (q.IAVertices != 3 || (pixel && bool(q.PSInvocations) != drawn)))) {
             ++misses;
-            std::printf("stage=%u layout=%u raster=%u ps=%u bound=%u query=%u SO=%u rgba=%08x depth=%.2f occ=%llu IA=%llu PS=%llu\n",
-                        stage, layout, raster, pixel, bound, query, captured, rgba, depthValue,
+            std::printf("stage=%u layout=%u mode=%u raster=%u ps=%u bound=%u query=%u SO=%u badColor=%u badDepth=%u occ=%llu IA=%llu PS=%llu\n",
+                        stage, layout, mode, raster, pixel, bound, query, captured, badColor, badDepth,
                         visible, q.IAVertices, q.PSInvocations);
+        }
+        return true;
+    }
+
+    bool points(UINT raster, UINT first, UINT second) {
+        ++tests;
+        const D3D11_SO_DECLARATION_ENTRY layout[]{{0,"SV_Position",0,0,4,0}, {1,"SV_Position",0,0,4,1}};
+        const UINT strides[]{16,16}, capacities[]{first,second}, needed[]{3,6}, zero[]{0,0};
+        auto& b = code[Points];
+        Com<ID3D11GeometryShader> gs;
+        if (!check(d->CreateGeometryShaderWithStreamOutput(b->GetBufferPointer(), b->GetBufferSize(), layout, 2,
+                   strides, 2, raster<2 ? raster : D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &gs.ptr), "point streams")) return false;
+        Com<ID3D11Buffer> targets[2], data[2];
+        for (UINT i=0; i<2; ++i) {
+            D3D11_BUFFER_DESC bd{capacities[i]*16, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0};
+            if (!check(d->CreateBuffer(&bd, nullptr, &targets[i].ptr), "point output")) return false;
+            bd.Usage = D3D11_USAGE_STAGING;
+            bd.BindFlags = 0;
+            bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (!check(d->CreateBuffer(&bd, nullptr, &data[i].ptr), "point readback")) return false;
+        }
+        constexpr D3D11_QUERY kinds[]{D3D11_QUERY_SO_STATISTICS_STREAM0, D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0,
+                                      D3D11_QUERY_SO_STATISTICS_STREAM1, D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1,
+                                      D3D11_QUERY_SO_STATISTICS, D3D11_QUERY_SO_OVERFLOW_PREDICATE,
+                                      D3D11_QUERY_SO_STATISTICS_STREAM2, D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3};
+        Com<ID3D11Query> queries[8];
+        for (UINT i=0; i<8; ++i) {
+            D3D11_QUERY_DESC desc{kinds[i],0};
+            if (!check(d->CreateQuery(&desc, &queries[i].ptr), "point query")) return false;
+        }
+        const FLOAT blue[]{0,0,1,1};
+        c->ClearRenderTargetView(rtv.ptr, blue);
+        c->OMSetRenderTargets(1, &rtv.ptr, nullptr);
+        c->VSSetShader(pointVS.ptr, nullptr, 0);
+        c->GSSetShader(gs.ptr, nullptr, 0);
+        c->PSSetShader(ps[0].ptr, nullptr, 0);
+        ID3D11Buffer* outputBuffers[]{targets[0].ptr, targets[1].ptr};
+        c->SOSetTargets(2, outputBuffers, zero);
+        if (first == 3) c->Begin(occ.ptr);
+        for (auto& q : queries) c->Begin(q.ptr);
+        if (first != 3) c->Begin(occ.ptr);
+        c->Begin(stats.ptr);
+        c->Draw(3, 0);
+        c->End(stats.ptr);
+        if (first != 3) c->End(occ.ptr);
+        for (auto& q : queries) c->End(q.ptr);
+        if (first == 3) c->End(occ.ptr);
+        c->SOSetTargets(0, nullptr, nullptr);
+        c->GSSetShader(nullptr, nullptr, 0);
+        c->OMSetRenderTargets(0, nullptr, nullptr);
+        for (UINT i=0; i<2; ++i) c->CopyResource(data[i].ptr, targets[i].ptr);
+        c->CopyResource(pixels.ptr, color.ptr);
+        c->Flush();
+
+        UINT64 visible = 0;
+        D3D11_QUERY_DATA_PIPELINE_STATISTICS q{};
+        if (!read(c.ptr, occ.ptr, visible) || !read(c.ptr, stats.ptr, q)) return false;
+        bool ok = visible == (raster<2 ? needed[raster] : 0) && q.IAVertices == 3 && q.IAPrimitives == 3;
+        // The legacy count describes stream zero, but its predicate detects overflow on any stream.
+        D3D11_QUERY_DATA_SO_STATISTICS counts[4]{};
+        BOOL overflow[4]{};
+        for (UINT i=0; i<4; ++i) {
+            if (!read(c.ptr, queries[2*i].ptr, counts[i]) || !read(c.ptr, queries[2*i+1].ptr, overflow[i])) return false;
+            const UINT written = i == 3 ? 0 : capacities[i%2];
+            const UINT required = i == 3 ? 0 : needed[i%2];
+            ok &= counts[i].NumPrimitivesWritten == written && counts[i].PrimitivesStorageNeeded == required;
+            ok &= bool(overflow[i]) == (i == 2 ? first<3 || second<6 : written<required);
+        }
+        D3D11_MAPPED_SUBRESOURCE m{};
+        for (UINT i=0; i<2; ++i) {
+            if (!check(c->Map(data[i].ptr, 0, D3D11_MAP_READ, 0, &m), "map points")) return false;
+            for (UINT j=0; j<capacities[i]; ++j) {
+                const UINT id = i ? j/2 : j, row = i ? 1 + j%2 : 0;
+                const float expected[]{-.9375f+id*.125f, .9375f-row*.5f, .25f, 1.f};
+                ok &= !std::memcmp(static_cast<const float*>(m.pData)+4*j, expected, sizeof(expected));
+            }
+            c->Unmap(data[i].ptr, 0);
+        }
+        if (!check(c->Map(pixels.ptr, 0, D3D11_MAP_READ, 0, &m), "map point pixels")) return false;
+        for (UINT y=0; y<side; ++y) {
+            const auto* row = reinterpret_cast<const UINT*>(static_cast<const unsigned char*>(m.pData) + y*m.RowPitch);
+            for (UINT x=0; x<side; ++x) {
+                const bool red = x<3 && (raster == 0 ? y == 0 : raster == 1 && (y == 4 || y == 8));
+                ok &= row[x] == (red ? 0xff0000ffu : 0xffff0000u);
+            }
+        }
+        c->Unmap(pixels.ptr, 0);
+        if (!ok) {
+            ++misses;
+            std::printf("raster=%u cap=%u/%u SO0=%llu/%llu,%d SO1=%llu/%llu,%d occ=%llu IA=%llu\n",
+                        raster, first, second, counts[0].NumPrimitivesWritten, counts[0].PrimitivesStorageNeeded,
+                        overflow[0], counts[1].NumPrimitivesWritten, counts[1].PrimitivesStorageNeeded, overflow[1],
+                        visible, q.IAVertices);
         }
         return true;
     }
@@ -237,6 +387,14 @@ struct Probe {
         // A new declaration can reuse a DDI number while the vertex shader's variants remain cached.
         for (auto stage : {Pass, Linked}) for (auto layout : {XYZW, Tex, YZ, TexZW, Both, Reversed, Mixed, XYZW})
             if (!draw(stage, layout, false, true, true, false)) return false;
+        // Capture before clipping even when Position is followed by scalar SO entries.
+        for (auto stage : {VSClip, GSClip}) for (UINT mode=0; mode<5; ++mode)
+            for (bool query : {false,true}) for (bool bound : {false,true})
+                if (!draw(stage, bound ? Distances : None, true, true, bound, query, mode)) return false;
+        // A stream may overflow without suppressing another stream or the selected raster output.
+        c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+        for (UINT raster : {2u,0u,1u}) for (UINT first : {3u,2u}) for (UINT second : {6u,4u})
+            if (!points(raster, first, second)) return false;
         std::printf("D3D11 stream raster tests=%u misses=%u\n", tests, misses);
         return misses == 0;
     }

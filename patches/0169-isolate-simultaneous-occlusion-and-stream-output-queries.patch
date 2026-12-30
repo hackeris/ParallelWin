@@ -1,0 +1,85 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -2018,6 +2018,7 @@
+     ScissorsCmd scissors{};
+     StreamTargetsCmd streams{};
+     u32 distance_stages = 0;
++    u32 separate_queries = 0;  // logical streams whose query overlaps occlusion
+     const std::vector<StreamPass>* passes = nullptr;
+     const StreamPass* replay = nullptr;
+ };
+@@ -2047,9 +2048,19 @@
+ bool g_restart = false;  // the queries that are open have to begin again
+ 
+ void update_statistics() {
+-    const bool instrument = !g_can.pipelineStatisticsQuery &&
+-        std::any_of(g_ctx->queries.begin(), g_ctx->queries.end(),
+-                    [](auto& q) { return q.pool() == StatisticsPool; });
++    // On the 916 a simultaneous Xfb query suppresses the occlusion
++    // result, even if the fragment shader ran. Track overlap when the
++    // active queries change, not in the normal draw path.
++    bool occlusion = false, instrument = false;
++    u32 streams = 0;
++    for (const auto& q : g_ctx->queries) {
++        if (q.pool() == OcclusionPool) occlusion = true;
++        if (q.pool() == StatisticsPool) instrument = !g_can.pipelineStatisticsQuery;
++        if (q.pool() == StreamPool)
++            streams |= q.type == QueryType::AnyStream ? 0xfu : 1u << (u32(q.type) - u32(QueryType::StreamOut));
++    }
++    g_ctx->separate_queries = occlusion && g_one_stream && !g_can.pipelineStatisticsQuery &&
++        g_props.vendorID == 0x19E5 ? streams : 0;
+     if (instrument != g_ctx->instrument) {
+         g_ctx->instrument = instrument;
+         g_rec.pipeline_dirty = true;
+@@ -2825,7 +2836,8 @@
+     }
+ #ifdef __OHOS__
+     key[2].gs_xfb_block = sh[2] && (!key[2].so.empty() || key[2].capture_position) && g_props.vendorID == 0x19E5;
+-    if (g_feedback == FeedbackPass::Feedback) key[last_stage].feedback_only = true;
++    if (g_feedback == FeedbackPass::Feedback && (x.distance_stages & (1u << last_stage)))
++        key[last_stage].feedback_only = true;
+ #endif
+     if (sh[2] && g_one_stream) {
+         key[2].gs_stream = x.replay ? x.replay->stream : 0;
+@@ -2984,7 +2996,8 @@
+         } else if (pass && !pass->last) {
+             continue;
+         }
+-        if (q.pool() == StreamPool && g_feedback == FeedbackPass::Raster) {
++        if ((q.pool() == StreamPool && g_feedback == FeedbackPass::Raster) ||
++            (q.pool() == OcclusionPool && g_feedback == FeedbackPass::Feedback)) {
+             g_restart = true;
+             continue;
+         }
+@@ -3273,8 +3286,19 @@
+     const bool tess = x.stage[3].shader && x.stage[4].shader && x.topology >= 33;
+     const u32 last = geometry ? 2 : tess ? 4 : 1;
+     const StreamLayout* stream = x.replay ? static_cast<const StreamLayout*>(x.replay) : gs;
+-    if (!(x.distance_stages & (1u << last)) ||
+-        (!x.instrument && (!stream || stream->so.empty()))) return true;
++    const bool so = stream && !stream->so.empty();
++    const bool distances = (x.distance_stages & (1u << last)) && (x.instrument || so);
++    const u32 selected = x.replay ? x.replay->stream : 0;
++    const bool overlap = (x.separate_queries & (1u << selected)) && so && x.streams.buffer[0] &&
++                         stream->raster_stream != kNoRaster;
++    if (!distances && !overlap) return true;
++    // A preceding ordinary draw can still own the active occlusion
++    // slot. Keep its samples and open a fresh slot on the raster pass.
++    if (g_counting[OcclusionPool]) {
++        end_rendering();
++        close_slot(g_counting[OcclusionPool]);
++        g_restart = true;
++    }
+     g_first_pass = false;
+     g_feedback = FeedbackPass::Feedback;
+     g_rec.pipeline_dirty = true;
+@@ -3301,7 +3325,7 @@
+     }
+     bool stepped = step_instances(first, count);
+     auto issue = [&] {
+-        if (g_ctx->distance_stages && !separate_feedback(f, input)) return;
++        if ((g_ctx->distance_stages | g_ctx->separate_queries) && !separate_feedback(f, input)) return;
+         g_passes = two_passes() ? 2 : 1;
+         for (u32 i = 0; i < g_passes; ++i) {
+             g_first_pass = g_passes == 2 && i == 0;

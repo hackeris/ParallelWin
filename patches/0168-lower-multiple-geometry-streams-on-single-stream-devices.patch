@@ -1,0 +1,410 @@
+diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
+--- a/driver/common/protocol.hpp
++++ b/driver/common/protocol.hpp
+@@ -146,7 +146,9 @@
+ struct QueryCmd : Command { u32 id, type; Place result; };  // CreateQuery and EndQuery say where the result goes
+ struct CopyCountCmd : Command { u32 to, offset; Place counter; };
+ 
+-enum class QueryType : u32 { Occlusion, OcclusionAny, Timestamp, Statistics, StreamOut };
++enum class QueryType : u32 {
++    Occlusion, OcclusionAny, Timestamp, Statistics, StreamOut, StreamOut1, StreamOut2, StreamOut3, AnyStream
++};
+ 
+ // A query's result in its arena.
+ struct QueryResult {
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -1080,7 +1080,8 @@
+ 
+ // ---- queries ----
+ 
+-enum { QEvent, QOcclusion, QTimestamp, QDisjoint, QStatistics, QOcclusionAny, QStreamStatistics, QStreamOverflow, QStatistics11 };
++enum { QEvent, QOcclusion, QTimestamp, QDisjoint, QStatistics, QOcclusionAny, QStreamStatistics, QStreamOverflow, QStatistics11,
++       QStream0, QStream1, QStream2, QStream3, QOverflow0, QOverflow1, QOverflow2, QOverflow3 };
+ struct QueryArgs { UINT kind, misc; };
+ SIZE_T WINAPI size_query(Handle, const void*) { return sizeof(Query); }
+ void WINAPI create_query(Handle h, const QueryArgs* a, Handle to, Handle) {
+@@ -1090,12 +1091,14 @@
+     q.kind = a->kind;
+     q.id = u.c.new_id(Queries);
+ }
+-bool counts_stream(const Query& q) { return q.kind == QStreamStatistics || q.kind == QStreamOverflow || q.kind == 9 || q.kind == 13; }  // of stream 0
++bool counts_stream(const Query& q) { return q.kind == QStreamStatistics || q.kind == QStreamOverflow || (q.kind >= QStream0 && q.kind <= QOverflow3); }
+ bool pipeline_stats(const Query& q) { return q.kind == QStatistics || q.kind == QStatistics11; }
+ bool measured(const Query& q) { return pipeline_stats(q) || counts_stream(q) || q.kind == QOcclusion || q.kind == QOcclusionAny || q.kind == QTimestamp; }
+ QueryType type_of(const Query& q) {
+     if (pipeline_stats(q)) return QueryType::Statistics;
+-    if (counts_stream(q)) return QueryType::StreamOut;
++    if (q.kind == QStreamOverflow) return QueryType::AnyStream;
++    if (q.kind == QStreamStatistics) return QueryType::StreamOut;
++    if (counts_stream(q)) return QueryType(u32(QueryType::StreamOut) + (q.kind - QStream0) % 4);
+     if (q.kind == QTimestamp) return QueryType::Timestamp;
+     return q.kind == QOcclusionAny ? QueryType::OcclusionAny : QueryType::Occlusion;
+ }
+@@ -1149,9 +1152,9 @@
+     case QDisjoint: v[0] = u.c.header().timestamp_frequency, n = 16; break;
+     case QStatistics: n = 64; break;
+     case QStatistics11: n = 88; break;
+-    case QStreamOverflow: case 13: v[0] = v[1] > v[0], n = 4; break;
+-    case 14: case 15: case 16: n = 4; break;
+-    case QStreamStatistics: case 9: case 10: case 11: case 12: n = 16; break;
++    case QStreamOverflow: case QOverflow0: case QOverflow1: case QOverflow2: case QOverflow3:
++        v[0] = v[1] > v[0], n = 4; break;
++    case QStreamStatistics: case QStream0: case QStream1: case QStream2: case QStream3: n = 16; break;
+     }
+     if (data) memcpy(data, v, min_u(n, size));
+     return true;
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -77,6 +77,8 @@
+     bool count_pixels = false, capture_position = false;
+     bool feedback_only = false;  // preserve the distance registers but omit raster built-ins
+     bool gs_xfb_block = false;  // use a per-vertex Position block on geometry output
++    u8 gs_stream = 0xff;         // lower only this output stream to stream zero
++    bool gs_point_size = false;
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
+@@ -93,6 +95,7 @@
+         if (shadow_cubes != o.shadow_cubes) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+         if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
++        if (gs_stream != o.gs_stream || gs_point_size != o.gs_point_size) return false;
+         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass) return false;
+         if (so != o.so) return false;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -826,16 +826,25 @@
+     // per-vertex interface. Keep each built-in's array length. Distances
+     // emulated in the fragment shader stay in their original locations.
+     u32 vertex_output_ = 0, vertex_type_ = 0;
++    // A standalone PointSize may alias Position on the 916.
++    bool block_point() const { return g_block_distances && key_.gs_point_size && gs_out_ == 1; }
+     void vertex_block(u32 clip, u32 cull) {
+         if (vertex_output_) return;
+         const auto pos = m_.f32(4);
+-        if (clip && cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, clip, cull});
++        if (block_point()) {
++            const auto point = m_.f32();
++            if (clip && cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, point, clip, cull});
++            else if (clip || cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, point, clip ? clip : cull});
++            else vertex_type_ = m_.own_type(OpTypeStruct, {pos, point});
++            m_.decorate_member(vertex_type_, 1, BuiltIn, {BPointSize});
++        } else if (clip && cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, clip, cull});
+         else if (clip || cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, clip ? clip : cull});
+         else vertex_type_ = m_.own_type(OpTypeStruct, {pos});
+         m_.decorate(vertex_type_, Block);
+         m_.decorate_member(vertex_type_, 0, BuiltIn, {BPosition});
+-        if (clip) m_.decorate_member(vertex_type_, 1, BuiltIn, {BClipDistance});
+-        if (cull) m_.decorate_member(vertex_type_, clip ? 2 : 1, BuiltIn, {BCullDistance});
++        u32 member = block_point() ? 2 : 1;
++        if (clip) m_.decorate_member(vertex_type_, member++, BuiltIn, {BClipDistance});
++        if (cull) m_.decorate_member(vertex_type_, member, BuiltIn, {BCullDistance});
+         vertex_output_ = m_.global(Output, vertex_type_);
+     }
+     u32 position_var() {
+@@ -853,6 +862,7 @@
+         if (v == vertex_output_) m_.decorate_member(vertex_type_, 0, Offset, {at});
+         else m_.decorate(v, Offset, {at});
+     }
++    u32 declaration_stream_ = 0;
+     bool declared_so_ = false;
+     void store_outputs() {
+         if (stage_ == Stage::Hull) return;
+@@ -871,6 +881,13 @@
+             // Position. They are complete by the first emit.
+             declare_stream_out();
+             declared_so_ = true;
++        }
++        if (key_.gs_point_size && gs_out_ == 1) {
++            m_.cap(24);  // GeometryPointSize
++            if (block_point() && !vertex_output_) vertex_block(0, 0);
++            const u32 point = block_point() ? m_.op(OpAccessChain, m_.pointer(Output, m_.f32()), {vertex_output_, m_.cu(1)})
++                                            : builtin(BPointSize, Output, m_.f32());
++            m_.put(OpStore, {point, m_.cf(1.f)});
+         }
+         for (auto& register_entry : out_) {
+             const auto i = register_entry.first;
+@@ -914,7 +931,7 @@
+                     if (key_.feedback_only || (is_clip ? g_no_clip : g_no_cull)) break;
+                     m_.cap(is_clip ? 32 : 33);
+                     const auto type = m_.array(m_.f32(), is_clip ? clip_n : cull_n);
+-                    const auto member = is_clip || g_no_clip || !clip_n ? 1 : 2;
++                    const u32 member = (is_clip || g_no_clip || !clip_n ? 1 : 2) + u32(block_point());
+                     u32 var = vertex_output_ ? m_.op(OpAccessChain, m_.pointer(Output, type), {vertex_output_, m_.cu(member)})
+                                          : builtin(is_clip ? BClipDistance : BCullDistance, Output, type);
+                     u32& at = is_clip ? clip : cull;
+@@ -1331,7 +1348,11 @@
+         case DCL_INPUT_PS_SIV: declare_input(op, token); break;
+         case DCL_OUTPUT:
+         case DCL_OUTPUT_SGV:
+-        case DCL_OUTPUT_SIV: declare_output(op); break;
++        case DCL_OUTPUT_SIV:
++            // Streams can alias output register numbers. Only declarations
++            // from the stream being emitted describe the Vulkan interface.
++            if (key_.gs_stream == 0xff || key_.gs_stream == declaration_stream_) declare_output(op);
++            break;
+         case DCL_GS_INPUT: {
+             u32 p = token >> 11 & 0x3F;
+             gs_in_ = p;
+@@ -1355,8 +1376,8 @@
+         case DCL_HS_FORK_INSTANCES:
+         case DCL_HS_JOIN_INSTANCES: phase_instances_ = code_[at_]; break;
+         case DCL_INDEX_RANGE:
+-        case DCL_HS_MAX_TESSFACTOR:
+-        case DCL_STREAM: break;
++        case DCL_HS_MAX_TESSFACTOR: break;
++        case DCL_STREAM: declaration_stream_ = operand().idx[0].imm; break;
+         case DCL_FUNCTION_BODY:
+         case DCL_FUNCTION_TABLE:
+         case DCL_INTERFACE: fail("shader interfaces");
+@@ -1649,6 +1670,10 @@
+         case CUT_STREAM:
+         case EMITTHENCUT_STREAM: {
+             u32 s = operand().idx[0].imm;
++            if (key_.gs_stream != 0xff) {
++                if (s != key_.gs_stream) return true;
++                s = 0;
++            }
+             if (op != CUT_STREAM) store_outputs();
+             if (s) m_.cap(54);  // GeometryStreams
+             if (op != CUT_STREAM) s ? m_.put(OpEmitStreamVertex, {m_.cu(s)}) : m_.put(OpEmitVertex, {});
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -111,6 +111,7 @@
+ VkPhysicalDeviceMemoryProperties g_memory;
+ bool g_custom_border = false, g_stream_queries = false;
+ u32 g_raster_streams = 1;
++bool g_one_stream = false;
+ constexpr u32 kNoRaster = ~0u;  // D3D11_SO_NO_RASTERIZED_STREAM
+ VkPhysicalDeviceProperties g_props;
+ u32 g_view_bits;  // a view of a typed buffer holds 2 to the power of this texels
+@@ -429,6 +430,12 @@
+         VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &xp};
+         vkGetPhysicalDeviceProperties2(g_physical, &pp);
+         g_stream_queries = xp.transformFeedbackQueries;
++#ifdef __OHOS__
++        // D3D11 geometry streams can be replayed independently on a
++        // single-stream device if the pre-raster stages have no UAV writes.
++        g_one_stream = !f.features.vertexPipelineStoresAndAtomics &&
++            (!xfb.geometryStreams || !xp.transformFeedbackRasterizationStreamSelect || xp.maxTransformFeedbackStreams < 4);
++#endif
+         if (xfb.geometryStreams && xp.transformFeedbackRasterizationStreamSelect)
+             g_raster_streams = xp.maxTransformFeedbackStreams;
+         draws_streamed = xp.transformFeedbackDraw && !lacks("streamed");
+@@ -1080,15 +1087,55 @@
+     std::vector<dxbc::Slot> constants;  // in the order of their bindings
+     bool reads_texture[128] = {}, reads_sampler[16] = {};
+ };
+-struct Shader {
+-    std::vector<u32> code;
++struct StreamLayout {
+     std::vector<dxbc::StreamOut> so;
+     u32 so_stride[4] = {};
+     u32 raster_stream = 0;
++};
++struct StreamPass : StreamLayout {
++    u32 stream = 0;
++    u32 slot_count = 0;
++    u32 slots[4] = {};
++    bool last = false;
++};
++struct Shader : StreamLayout {
++    std::vector<u32> code;
+     dxbc::Stage stage;
+     bool distances = false;
+     std::vector<std::unique_ptr<Variant>> variants;
+     bool failed = false;
++    std::vector<StreamPass> passes;
++
++    void split_streams() {
++        if (!g_one_stream || stage != dxbc::Stage::Geometry) return;
++        u32 mask = raster_stream < 4 ? 1u << raster_stream : 0;
++        for (auto& e : so) if (e.stream < 4) mask |= 1u << e.stream;
++        if (mask <= 1) return;
++        // Replay the rasterized stream last, so pixel shader side effects
++        // cannot alter another stream's inputs. D3D11 multistream GSs
++        // produce independent point lists, each with its own SO counters.
++        auto add = [&](u32 stream) {
++            auto& p = passes.emplace_back();
++            p.stream = stream;
++            p.raster_stream = stream == raster_stream ? 0 : kNoRaster;
++            for (u32 slot = 0; slot < 4; ++slot) {
++                const auto before = p.so.size();
++                for (auto e : so) {
++                    if (e.stream != stream || e.slot != slot) continue;
++                    e.stream = 0;
++                    e.slot = u8(p.slot_count);
++                    p.so.push_back(e);
++                }
++                if (p.so.size() != before) {
++                    p.so_stride[p.slot_count] = so_stride[slot];
++                    p.slots[p.slot_count++] = slot;
++                }
++            }
++        };
++        for (u32 i = 0; i < 4; ++i) if (i != raster_stream && (mask & (1u << i))) add(i);
++        if (raster_stream < 4) add(raster_stream);
++        passes.back().last = true;
++    }
+ };
+ struct InputLayout {
+     std::vector<LayoutElement> elements;
+@@ -1953,7 +2000,7 @@
+     Slots slots;
+     PoolKind pool() const {
+         if (type == QueryType::Statistics) return StatisticsPool;
+-        return type == QueryType::StreamOut ? StreamPool : OcclusionPool;
++        return type >= QueryType::StreamOut ? StreamPool : OcclusionPool;
+     }
+ };
+ struct Context {
+@@ -1971,6 +2018,8 @@
+     ScissorsCmd scissors{};
+     StreamTargetsCmd streams{};
+     u32 distance_stages = 0;
++    const std::vector<StreamPass>* passes = nullptr;
++    const StreamPass* replay = nullptr;
+ };
+ std::unordered_map<u32, std::unique_ptr<Context>> g_contexts;
+ Context* g_ctx;
+@@ -2624,6 +2673,7 @@
+     auto& x = *g_ctx;
+     // The second pass emulates pixel blending. Replaying a discard draw
+     // would duplicate work and the side effects of pre-raster shaders.
++    if (x.replay && x.replay->raster_stream == kNoRaster) return false;
+     if (auto* gs = g_shaders.get(x.stage[2].shader); gs && gs->raster_stream == kNoRaster) return false;
+     if (tile_blend(x)) return false;
+     auto* blend = g_blends.get(x.blend);
+@@ -2659,10 +2709,11 @@
+     for (u32 i = 0; i < 5; ++i) sh[i] = g_shaders.get(x.stage[i].shader);
+     if (!sh[1]) return false;
+     // Stream output comes with a geometry shader, or with what is only a copy of the shader before it.
+-    const Shader* so = sh[2] && !sh[2]->so.empty() ? sh[2] : nullptr;
++    const StreamLayout* stream = x.replay ? static_cast<const StreamLayout*>(x.replay) : sh[2];
++    const auto* so = stream && !stream->so.empty() ? stream : nullptr;
+     // Take the stream from the declaration before eliding a pass-through
+     // geometry shader. Rasterization is independent of the SO target binds.
+-    k.raster_stream = sh[2] ? sh[2]->raster_stream : 0;
++    k.raster_stream = stream ? stream->raster_stream : 0;
+     if (k.raster_stream != kNoRaster && k.raster_stream >= g_raster_streams) {
+         static bool reported = false;
+         if (!reported) log("[gpu] cannot rasterize geometry stream %u on this device", k.raster_stream);
+@@ -2776,6 +2827,10 @@
+     key[2].gs_xfb_block = sh[2] && (!key[2].so.empty() || key[2].capture_position) && g_props.vendorID == 0x19E5;
+     if (g_feedback == FeedbackPass::Feedback) key[last_stage].feedback_only = true;
+ #endif
++    if (sh[2] && g_one_stream) {
++        key[2].gs_stream = x.replay ? x.replay->stream : 0;
++        key[2].gs_point_size = g_can.shaderTessellationAndGeometryPointSize;
++    }
+     key[3].patch = tess ? u8(x.topology - 32) : 0;
+     for (u32 i : {1, 2, 3, 4, 0}) {  // the pixel shader last: it may have to clip
+         g_vs[i] = nullptr;
+@@ -2918,6 +2973,15 @@
+     for (auto& q : g_ctx->queries) {
+         if (compute && q.pool() != StatisticsPool) {
+             g_restart = true;
++            continue;
++        }
++        // On hosts with one physical stream, charge only the matching
++        // logical stream. Other query types count the original draw once.
++        const auto* pass = g_ctx->replay;
++        if (q.pool() == StreamPool) {
++            const u32 selected = pass ? pass->stream : 0;
++            if (q.type != QueryType::AnyStream && u32(q.type) != u32(QueryType::StreamOut) + selected) continue;
++        } else if (pass && !pass->last) {
+             continue;
+         }
+         if (q.pool() == StreamPool && g_feedback == FeedbackPass::Raster) {
+@@ -3166,6 +3230,36 @@
+     return any;
+ }
+ 
++void split_queries();
++
++template <typename F>
++void replay_streams(F& issue) {
++    auto& x = *g_ctx;
++    const auto saved = x.streams;
++    const auto boundary = [&] {
++        if (x.queries.empty()) return;
++        end_rendering();
++        split_queries();
++    };
++    for (auto& pass : *x.passes) {
++        boundary();
++        x.replay = &pass;
++        x.streams = {};
++        for (u32 i = 0; i < pass.slot_count; ++i) {
++            const u32 slot = pass.slots[i];
++            x.streams.buffer[i] = saved.buffer[slot];
++            x.streams.offset[i] = saved.offset[slot];
++            x.streams.counter[i] = saved.counter[slot];
++        }
++        g_rec.pipeline_dirty = true;
++        issue();
++    }
++    boundary();
++    x.streams = saved;
++    x.replay = nullptr;
++    g_rec.pipeline_dirty = true;
++}
++
+ // The 916 driver can lose the device if a shader with distance
+ // built-ins also runs with Xfb. The SO declaration still needs the
+ // original register values before clipping. Only on devices without
+@@ -3178,7 +3272,7 @@
+     const bool geometry = gs && gs->stage == dxbc::Stage::Geometry;
+     const bool tess = x.stage[3].shader && x.stage[4].shader && x.topology >= 33;
+     const u32 last = geometry ? 2 : tess ? 4 : 1;
+-    const Shader* stream = gs;
++    const StreamLayout* stream = x.replay ? static_cast<const StreamLayout*>(x.replay) : gs;
+     if (!(x.distance_stages & (1u << last)) ||
+         (!x.instrument && (!stream || stream->so.empty()))) return true;
+     g_first_pass = false;
+@@ -3206,7 +3300,8 @@
+         g_rec.pipeline_dirty = true;
+     }
+     bool stepped = step_instances(first, count);
+-    if (!g_ctx->distance_stages || separate_feedback(f, input)) {
++    auto issue = [&] {
++        if (g_ctx->distance_stages && !separate_feedback(f, input)) return;
+         g_passes = two_passes() ? 2 : 1;
+         for (u32 i = 0; i < g_passes; ++i) {
+             g_first_pass = g_passes == 2 && i == 0;
+@@ -3221,7 +3316,9 @@
+             g_feedback = FeedbackPass::Combined;
+             g_rec.pipeline_dirty = true;
+         }
+-    }
++    };
++    if (g_ctx->passes) replay_streams(issue);
++    else issue();
+     if (stepped) {
+         std::fill_n(g_stepped, 33, Stepped{});
+         g_rec.vertices = true;
+@@ -4256,6 +4353,7 @@
+         if (s->stage == dxbc::Stage::Vertex || s->stage == dxbc::Stage::Geometry || s->stage == dxbc::Stage::Domain)
+             s->distances = !g_can.vertexPipelineStoresAndAtomics && !g_can.pipelineStatisticsQuery &&
+                 dxbc::writes_distances(s->code.data(), u32(s->code.size()));
++        s->split_streams();
+         g_shaders[k.id] = s;
+         break;
+     }
+@@ -4391,6 +4489,10 @@
+             const auto bit = 1u << k.value;
+             if (s && s->distances) x.distance_stages |= bit;
+             else x.distance_stages &= ~bit;
++        }
++        if (k.value == 2) {
++            const Shader* gs = g_shaders.get(k.id);
++            x.passes = gs && !gs->passes.empty() ? &gs->passes : nullptr;
+         }
+         g_rec.pipeline_dirty = true;
+         break;
