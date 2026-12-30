@@ -1,0 +1,257 @@
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -33,26 +33,34 @@
+     UINT kind;
+     UINT size = 0, at = 0;
+     Com<ID3D11Buffer> buffer;
+-    // Where the bytes now are, or -1.
+-    int put(Device& d, const void* data, UINT n, UINT align) {
+-        if (n > INT_MAX) return -1;
+-        at = (at + align - 1) / align * align;
++    // Place the whole draw before mapping. Overwriting the start of
++    // a stream with WRITE_DISCARD invalidates all previous offsets.
++    template<class Write>
++    int write(Device& d, UINT n, UINT align, UINT minimum, Write fill) {
++        auto aligned = [align](UINT value) { return (value + align - 1) / align * align; };
++        minimum = aligned(minimum);
++        if (minimum > INT_MAX || n > INT_MAX - minimum) return -1;
++        const UINT required = minimum + n;
++        UINT start = aligned(std::max(at, minimum));
+         D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
+-        if (!buffer || at > size || n > size - at || at > INT_MAX) {
+-            how = D3D11_MAP_WRITE_DISCARD, at = 0;
+-            if (n > size || !buffer) {
+-                size = std::max<UINT>(n * 2, 1 << 20);
++        if (!buffer || start > size || n > size - start) {
++            how = D3D11_MAP_WRITE_DISCARD, start = minimum;
++            if (required > size || !buffer) {
++                size = std::max<UINT>(required <= INT_MAX / 2 ? 2 * required : required, 1 << 20);
+                 const D3D11_BUFFER_DESC b{size, D3D11_USAGE_DYNAMIC, kind, D3D11_CPU_ACCESS_WRITE, 0, 0};
+                 if (FAILED(d.device->CreateBuffer(&b, nullptr, buffer.put()))) return size = 0, -1;
+             }
+         }
+         D3D11_MAPPED_SUBRESOURCE m;
+         if (FAILED(d.context->Map(buffer.get(), 0, how, 0, &m))) return -1;
+-        memcpy(static_cast<u_char*>(m.pData) + at, data, n);
++        fill(static_cast<u_char*>(m.pData) + start);
+         d.context->Unmap(buffer.get(), 0);
+-        const int here = int(at);
+-        at += n;
+-        return here;
++        at = start + n;
++        return int(start);
++    }
++    int put(Device& d, const void* data, size_t bytes, UINT align) {
++        if (bytes > INT_MAX) return -1;
++        return write(d, UINT(bytes), align, 0, [&](u_char* p) { memcpy(p, data, bytes); });
+     }
+ };
+ Stream vertices{D3D11_BIND_VERTEX_BUFFER}, indices{D3D11_BIND_INDEX_BUFFER};
+@@ -320,8 +328,63 @@
+         bytes += bytes_of(a);
+         if (bytes % 4) return 0;
+     }
+-    return bytes == stride && UINT(high) < INT_MAX / stride ? stride : 0;
+-}
++    if (bytes != stride || UINT(high) >= INT_MAX / stride) return 0;
++    return (UINT(high) + 1) * stride <= UINTPTR_MAX - start ? stride : 0;
++}
++
++// A draw can mix native buffers, disabled attributes, client arrays and
++// attributes that require conversion. First describe all CPU copies, then
++// write them directly into a single mapping. No pointer survives input().
++struct VertexUploads {
++    struct Field {
++        const u_char* data;
++        const Attribute* conversion;
++        UINT stride, width, step, count, valid, begin, skip;
++    } fields[16];
++    UINT bytes = 0, minimum = 0, slots = 0;
++
++    bool add(UINT slot, const u_char* data, const Attribute* conversion, UINT stride, UINT width,
++             UINT step, UINT first, UINT count, UINT valid) {
++        const UINT begin = (bytes + 15) & ~15u;
++        const auto skip = 1ull * first * step;
++        const auto end = begin + 1ull * count * step;
++        if (end > INT_MAX || skip > INT_MAX) return false;
++        // Preserve the original vertex indices. If the first copied vertex
++        // is nonzero, leave enough space to back up its D3D binding.
++        if (skip > begin) minimum = std::max(minimum, UINT(skip) - begin);
++        fields[slot] = {data, conversion, stride, width, step, count, valid, begin, UINT(skip)};
++        bytes = UINT(end);
++        slots |= 1u << slot;
++        return true;
++    }
++
++    bool submit(Device& d, ID3D11Buffer** buffers, UINT* offsets) {
++        if (!slots) return true;
++        const int start = vertices.write(d, bytes, 16, minimum, [&](u_char* out) {
++            for (UINT mask = slots; mask; mask &= mask - 1) {
++                const auto& f = fields[std::countr_zero(mask)];
++                auto* dst = out + f.begin;
++                if (f.valid && !f.conversion && f.stride == f.step && f.width == f.step) {
++                    memcpy(dst, f.data, f.valid * f.step);
++                } else {
++                    for (UINT j = 0; j < f.valid; ++j) {
++                        const auto* src = f.data + size_t(j) * f.stride;
++                        if (f.conversion) convert(*f.conversion, src, dst + j * f.step);
++                        else memcpy(dst + j * f.step, src, f.width);
++                    }
++                }
++                if (f.valid < f.count) memset(dst + f.valid * f.step, 0, (f.count - f.valid) * f.step);
++            }
++        });
++        if (start < 0) return false;
++        for (UINT mask = slots; mask; mask &= mask - 1) {
++            const UINT i = std::countr_zero(mask);
++            buffers[i] = vertices.buffer.get();
++            offsets[i] = UINT(start) + fields[i].begin - fields[i].skip;
++        }
++        return true;
++    }
++};
+ 
+ bool input(Context& c, Device& d, const Draw& w, int low, int high, const Program::PackedInput* packed, bool rebase) {
+     Program& p = *c.program;
+@@ -332,34 +395,36 @@
+     UINT n = 0;
+     std::string key;
+     key.reserve(p.l.attributes.size() * 3 * sizeof(int));
+-    std::vector<u_char> made;
++    VertexUploads uploads;
+     const UINT shared = rebase && !low ? client_stride(c, high) : 0;
+-    int at_byte = 0;
++    UINT at_byte = 0;
+     if (shared) {
+         const auto* first = c.array->a[p.l.attributes.front().location].pointer;
+-        at_byte = vertices.put(d, first, shared * (UINT(high) + 1), 16);
+-        if (at_byte < 0) return false;
++        const int location = vertices.put(d, first, shared * (UINT(high) + 1), 16);
++        if (location < 0) return c.fail(GL_OUT_OF_MEMORY), false;
++        at_byte = UINT(location);
+     }
+     for (const glsl::Variable& v : p.l.attributes) {
+         int places = v.type.cols;
+         for (int k : v.type.dims) places *= k;
+         for (int k = 0; k < places && n < 16; ++k, ++n) {
+             const int at = v.location + k;
+-            if (at >= 16) return false;
++            if (unsigned(at) >= 16) return false;
+             const Attribute& a = c.array->a[at];
+             const bool whole = v.type.base != glsl::Base::Float;
+             DXGI_FORMAT f = whole ? DXGI_FORMAT_R32G32B32A32_SINT : DXGI_FORMAT_R32G32B32A32_FLOAT;
+             if (v.type.base == glsl::Base::Uint) f = DXGI_FORMAT_R32G32B32A32_UINT;
+             UINT divisor = 0;
+             if (shared) {
+-                f = format_of(a), buffers[n] = vertices.buffer.get(), strides[n] = shared, offsets[n] = UINT(at_byte);
++                f = format_of(a), buffers[n] = vertices.buffer.get(), strides[n] = shared, offsets[n] = at_byte;
+                 at_byte += bytes_of(a);
+             } else if (!a.on || (!a.buffer && !a.pointer)) {  // the same for all
+-                const int here = vertices.put(d, &c.attribute[at], 16, 16);
+-                if (here < 0) return false;
+-                buffers[n] = vertices.buffer.get(), offsets[n] = here;
++                if (!uploads.add(n, reinterpret_cast<const u_char*>(&c.attribute[at]), nullptr, 16, 16, 16, 0, 1, 1))
++                    return c.fail(GL_OUT_OF_MEMORY), false;
+             } else {
+                 divisor = a.divisor;
++                if ((a.size != GL_BGRA && (a.size < 1 || a.size > 4)) || a.stride < 0)
++                    return c.fail(GL_INVALID_OPERATION), false;
+                 const int size = bytes_of(a);
+                 const UINT stride = a.stride ? a.stride : size;
+                 const DXGI_FORMAT own = packed && (packed->mask & (1u << at)) ? DXGI_FORMAT_R32_UINT : format_of(a);
+@@ -369,37 +434,30 @@
+                 const unsigned long long skip = rebase && divisor ? 1ull * w.base_instance * stride : 0;
+                 if (skip > SIZE_MAX - original) return c.fail(GL_INVALID_OPERATION), false;
+                 const size_t offset = original + size_t(skip);
+-                if (skip && a.buffer && offset > a.buffer->data.size()) return c.fail(GL_INVALID_OPERATION), false;
++                if (a.buffer && (offset > UINT_MAX || (skip && offset > a.buffer->data.size())))
++                    return c.fail(GL_INVALID_OPERATION), false;
+                 const UINT align = std::min(size, 4);
+                 if (a.buffer && own != DXGI_FORMAT_UNKNOWN && a.integer == whole && offset % align == 0 && stride % align == 0 && stride <= 2048) {
+                     f = own, buffers[n] = a.buffer->on_gpu(d), strides[n] = stride, offsets[n] = UINT(offset);
+                     if (!buffers[n]) return false;
+-                } else if (!a.buffer && !divisor && own != DXGI_FORMAT_UNKNOWN && a.integer == whole) {  // as it is, but close together
+-                    const UINT step = UINT(size + 3) & ~3u;
+-                    if (low < 0 || high < low || UINT(high - low) >= INT_MAX / step)
+-                        return c.fail(GL_OUT_OF_MEMORY), false;
+-                    made.resize(size_t(high - low + 1) * step);
+-                    const u_char* p = a.pointer + ptrdiff_t(low) * stride;
+-                    for (u_char *q = made.data(), *end = q + made.size(); q != end; q += step, p += stride) memcpy(q, p, size);
+-                    const int here = vertices.put(d, made.data(), UINT(made.size()), 16);
+-                    if (here < 0) return false;
+-                    f = own, buffers[n] = vertices.buffer.get(), strides[n] = step, offsets[n] = UINT(here) - UINT(low) * step;
+                 } else {
+                     const int from = divisor ? 0 : low, to = divisor ? int(UINT(w.instances - 1) / divisor) : high;
+-                    if (from < 0 || to < from || to >= INT_MAX / 16) return c.fail(GL_OUT_OF_MEMORY), false;
+-                    if (a.buffer && offset > a.buffer->data.size()) return c.fail(GL_INVALID_OPERATION), false;
+-                    made.assign(size_t(to - from + 1) * 16, 0);
+-                    const u_char* base = a.buffer ? a.buffer->data.data() + offset : a.pointer + size_t(skip);
+-                    for (int i = from; i <= to; ++i) {
+-                        if (i < 0 || (a.buffer && offset + 1ull * i * stride + size > a.buffer->data.size())) continue;
+-                        convert(a, base + size_t(i) * stride, made.data() + size_t(i - from) * 16);
+-                    }
+-                    const UINT skip = UINT(from) * 16;  // vertex `from` is the first that is there
+-                    std::vector<u_char> room;
+-                    if (skip) room.assign(skip, 0), room.insert(room.end(), made.begin(), made.end()), made.swap(room);
+-                    const int here = vertices.put(d, made.data(), UINT(made.size()), 16);
+-                    if (here < 0) return false;
+-                    buffers[n] = vertices.buffer.get(), strides[n] = 16, offsets[n] = here;
++                    if (from < 0 || to < from) return c.fail(GL_INVALID_OPERATION), false;
++                    const UINT count = UINT(to - from) + 1;
++                    const bool raw = !a.buffer && !divisor && own != DXGI_FORMAT_UNKNOWN && a.integer == whole;
++                    const UINT step = raw ? (UINT(size) + 3) & ~3u : 16;
++                    const size_t limit = a.buffer ? a.buffer->data.size() : SIZE_MAX;
++                    if (offset > limit) return c.fail(GL_INVALID_OPERATION), false;
++                    const auto start = 1ull * from * stride;
++                    const size_t room = start < limit - offset ? limit - offset - size_t(start) : 0;
++                    const UINT valid = room < UINT(size) ? 0 : UINT(std::min<size_t>(count, 1 + (room - size) / stride));
++                    if (!a.buffer && valid < count) return c.fail(GL_INVALID_OPERATION), false;
++                    const auto* src = !valid ? nullptr : a.buffer ? a.buffer->data.data() + offset + size_t(start)
++                                                                : a.pointer + size_t(skip) + size_t(start);
++                    if (!uploads.add(n, src, raw ? nullptr : &a, stride, UINT(size), step, UINT(from), count, valid))
++                        return c.fail(GL_OUT_OF_MEMORY), false;
++                    if (raw) f = own;
++                    strides[n] = step;
+                 }
+             }
+             e[n] = {"ATTR", UINT(at), f, n, 0, divisor ? D3D11_INPUT_PER_INSTANCE_DATA : D3D11_INPUT_PER_VERTEX_DATA, divisor};
+@@ -407,6 +465,7 @@
+             key.append(reinterpret_cast<const char*>(say), sizeof say);
+         }
+     }
++    if (!uploads.submit(d, buffers, offsets)) return c.fail(GL_OUT_OF_MEMORY), false;
+     auto [i, fresh] = p.layouts.try_emplace(key);
+     const auto& code = packed ? packed->code : p.code;
+     if (fresh && n && FAILED(d.device->CreateInputLayout(e, n, code->GetBufferPointer(), code->GetBufferSize(), i->second.put()))) say("[pntgl] no input layout for the program");
+@@ -572,15 +631,16 @@
+     const u_char* from = nullptr;
+     if (w.type) {
+         const size_t offset = reinterpret_cast<size_t>(w.at);
+-        if (elements && (elements->mapped || offset > elements->data.size() ||
+-            size_t(w.count) > (elements->data.size() - offset) / size)) return c->fail(GL_INVALID_OPERATION);
++        const size_t limit = elements ? elements->data.size() : SIZE_MAX;
++        if ((elements && elements->mapped) || offset > limit || size_t(w.count) > (limit - offset) / size)
++            return c->fail(GL_INVALID_OPERATION);
+         from = elements ? elements->data.data() + offset : static_cast<const u_char*>(w.at);
+         if (!from) return;
+     }
+     const bool restarts = w.type && (c->enabled(GL_PRIMITIVE_RESTART) || c->enabled(GL_PRIMITIVE_RESTART_FIXED_INDEX));
+     const u_int all_ones = size == 1 ? 0xFF : size == 2 ? 0xFFFF : ~0u;
+     const u_int restart = c->enabled(GL_PRIMITIVE_RESTART_FIXED_INDEX) ? all_ones : c->restart;
+-    auto index = [&](int i) -> u_int { return !from ? u_int(i) : size == 1 ? from[i] : size == 2 ? read<u_short>(from + i * 2) : read<u_int>(from + i * 4); };
++    auto index = [&](size_t i) -> u_int { return !from ? u_int(i) : size == 1 ? from[i] : size == 2 ? read<u_short>(from + i * 2) : read<u_int>(from + i * 4); };
+ 
+     D3D11_PRIMITIVE_TOPOLOGY how;
+     bool strip = false, build = false;
+@@ -723,8 +783,8 @@
+     if (captures && !begin_capture(*c, d)) return c->fail(GL_INVALID_OPERATION);
+     struct Captured { ID3D11DeviceContext& x; bool on; ~Captured() { if (on) x.SOSetTargets(0, nullptr, nullptr); } } captured{x, captures};
+     if (!list.empty()) {
+-        const int at = indices.put(d, list.data(), UINT(list.size() * 4), 4);
+-        if (at < 0) return;
++        const int at = indices.put(d, list.data(), list.size() * sizeof(u_int), 4);
++        if (at < 0) return c->fail(GL_OUT_OF_MEMORY);
+         x.IASetIndexBuffer(indices.buffer.get(), DXGI_FORMAT_R32_UINT, at);
+         x.DrawIndexedInstanced(UINT(list.size()), w.instances, 0, build && !from ? w.first : w.base, first_instance);
+     } else if (from) {
