@@ -1,0 +1,377 @@
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -833,6 +833,13 @@
+                     one(builtin_uint(BLayer));
+                     break;
+                 case N_VIEWPORT:
++                    // A flat register already contains the index. With no
++                    // producer Direct3D always selects viewport zero.
++                    if (key_.viewport_input == 2) continue;
++                    if (key_.viewport_input == 1) {
++                        one(m_.cu(0));
++                        break;
++                    }
+                     m_.cap(57);  // MultiViewport
+                     one(builtin_uint(BViewportIndex));
+                     break;
+@@ -1010,6 +1017,59 @@
+         if (v == vertex_output_) m_.decorate_member(vertex_type_, 0, Offset, {at});
+         else m_.decorate(v, Offset, {at});
+     }
++    u32 viewport_table_ = 0, viewport_reg_ = 0, viewport_component_ = 0;
++
++    // Transform vertices into one physical viewport. The logical clipping
++    // rectangle must still be applied in the original homogeneous space.
++    // In particular, a triangle overhanging one view must not draw into
++    // its neighbour. Keep the original registers for stream output.
++    u32 viewport_position(u32 pos, u32 clip_n) {
++        const u32 vec = m_.f32(4), f = m_.f32();
++        if (!viewport_table_) {
++            const u32 a = m_.own_type(OpTypeArray, {vec, m_.cu(3 * 16)});
++            m_.decorate(a, ArrayStride, {16});
++            const u32 block = m_.own_type(OpTypeStruct, {a});
++            m_.decorate(block, Block);
++            m_.decorate_member(block, 0, Offset, {0});
++            viewport_table_ = m_.global(Uniform, block);
++            slot(Kind::Viewports, Buffer, 0, kViewports, viewport_table_);
++        }
++        u32 reg = out_.at(viewport_reg_).var;
++        if (out_array_) reg = m_.op(OpAccessChain, m_.pointer(Private, vec), {out_array_, m_.cu(viewport_reg_)});
++        const u32 index = m_.op(OpBitcast, m_.uint(), {get_component(reg, Private, viewport_component_)});
++        const u32 in_range = m_.op(OpULessThan, m_.bool_(), {index, m_.cu(16)});
++        const u32 safe = m_.op(OpSelect, m_.uint(), {in_range, index, m_.cu(0)});
++        const u32 base = m_.op(OpIMul, m_.uint(), {safe, m_.cu(3)});
++        const auto row = [&](u32 i) {
++            const u32 at = i ? m_.op(OpIAdd, m_.uint(), {base, m_.cu(i)}) : base;
++            const u32 p = m_.op(OpAccessChain, m_.pointer(Uniform, vec), {viewport_table_, m_.cu(0), at});
++            return m_.op(OpLoad, vec, {p});
++        };
++        const u32 scale = row(0), bias = row(1), rect = row(2);
++        const u32 x = part(pos, 0, F), y = part(pos, 1, F), z = part(pos, 2, F), w = part(pos, 3, F);
++        const u32 edge = m_.op(OpVectorTimesScalar, vec, {rect, w});
++        const u32 type = m_.array(f, clip_n);
++        const u32 array = vertex_output_
++            ? m_.op(OpAccessChain, m_.pointer(Output, type), {vertex_output_, m_.cu(1 + u32(block_point()))})
++            : builtin(BClipDistance, Output, type);
++        m_.cap(32); // ClipDistance
++        u32 first = clip_n - (key_.viewport_depth_clip ? 6u : 4u);
++        const auto clip = [&](u32 distance) {
++            const u32 p = m_.op(OpAccessChain, m_.pointer(Output, f), {array, m_.cu(first++)});
++            m_.put(OpStore, {p, distance});
++        };
++        clip(m_.op(OpFSub, f, {x, part(edge, 0, F)}));
++        clip(m_.op(OpFSub, f, {part(edge, 1, F), x}));
++        clip(m_.op(OpFSub, f, {y, part(edge, 2, F)}));
++        clip(m_.op(OpFSub, f, {part(edge, 3, F), y}));
++        if (key_.viewport_depth_clip) {
++            clip(z);
++            clip(m_.op(OpFSub, f, {w, z}));
++        }
++        const u32 scaled = m_.op(OpFMul, vec, {pos, scale});
++        return m_.op(OpFAdd, vec, {scaled, m_.op(OpVectorTimesScalar, vec, {bias, w})});
++    }
++
+     u32 declaration_stream_ = 0;
+     bool declared_so_ = false;
+     void store_outputs() {
+@@ -1020,6 +1080,10 @@
+                 if (s.name == N_CLIP) clip_n += count(s.mask);
+                 if (s.name == N_CULL) cull_n += count(s.mask);
+             }
++        if (info_.remaps_viewport) {
++            clip_n += key_.viewport_depth_clip ? 6u : 4u;
++            if (clip_n + cull_n > key_.viewport_planes) fail("viewport remap exceeds the clip distance limit");
++        }
+         if (!key_.feedback_only && g_block_distances && !vertex_output_ && ((!g_no_clip && clip_n) || (!g_no_cull && cull_n))) {
+             vertex_block(!g_no_clip && clip_n ? m_.array(m_.f32(), clip_n) : 0,
+                          !g_no_cull && cull_n ? m_.array(m_.f32(), cull_n) : 0);
+@@ -1063,9 +1127,12 @@
+             }
+             for (auto& s : r.system) {
+                 switch (s.name) {
+-                case N_POSITION: m_.put(OpStore, {position_target(), whole()}); break;
++                case N_POSITION:
++                    m_.put(OpStore, {position_target(), info_.remaps_viewport ? viewport_position(whole(), clip_n) : whole()});
++                    break;
+                 case N_LAYER:
+                 case N_VIEWPORT: {
++                    if (s.name == N_VIEWPORT && (key_.viewport_planes || key_.link_all)) break;
+                     if (stage_ != Stage::Geometry) {
+                         m_.ext("SPV_EXT_shader_viewport_index_layer");
+                         m_.cap(5254);
+@@ -1551,6 +1618,10 @@
+             if (op != DCL_INPUT && op != DCL_INPUT_PS) {
+                 u32 name = code_[at_] & 0xFFFF;
+                 if (!arrayed_input()) r.system.push_back({name, o.mask});
++                if (stage_ == Stage::Pixel && name == N_VIEWPORT && key_.viewport_input == 2) {
++                    r.plain = true;
++                    r.mode = 1; // constant interpolation
++                }
+                 if (stage_ == Stage::Vertex && name != N_VERTEX_ID && name != N_INSTANCE_ID) r.system.pop_back();
+             } else if (stage_ == Stage::Pixel) r.plain = true;
+             if (index_in_ && !arrayed_input() && !in_array_) in_array_ = m_.global(Private, m_.array(m_.f32(4), 32));
+@@ -1575,8 +1646,16 @@
+             if (i >= 32) fail("an output register over 31");
+             bool pc = stage_ == Stage::Hull && phase_ != HS_CONTROL_POINT_PHASE;
+             Reg& r = (pc ? pc_ : out_)[i];
+-            if (op != DCL_OUTPUT) r.system.push_back({code_[at_] & 0xFFFF, o.mask});
+-            else if (stage_ != Stage::Pixel) r.plain = true;
++            if (op != DCL_OUTPUT) {
++                const u32 name = code_[at_] & 0xFFFF;
++                r.system.push_back({name, o.mask});
++                if (name == N_VIEWPORT && key_.viewport_planes && !key_.feedback_only) {
++                    info_.remaps_viewport = true;
++                    viewport_reg_ = i;
++                    viewport_component_ = u32(__builtin_ctz(o.mask));
++                    r.plain = true;
++                }
++            } else if (stage_ != Stage::Pixel) r.plain = true;
+             if (!pc && index_out_ && !out_array_ && stage_ != Stage::Hull) out_array_ = m_.global(Private, m_.array(m_.f32(4), 32));
+             break;
+         }
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -12,7 +12,7 @@
+ using u32 = uint32_t;
+ 
+ enum class Stage : u8 { Pixel = 0, Vertex = 1, Geometry = 2, Hull = 3, Domain = 4, Compute = 5 };
+-enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics, Arguments, Instance };
++enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics, Arguments, Instance, Viewports };
+ // As the bytecode numbers them (D3D10_SB_RESOURCE_DIMENSION).
+ enum Dim : u8 { Unknown, Buffer, Tex1D, Tex2D, Tex2DMS, Tex3D, Cube, Tex1DArray, Tex2DArray, Tex2DMSArray, CubeArray };
+ 
+@@ -29,6 +29,7 @@
+ 
+ constexpr u32 kShadowCubes = kStatistics + 1;
+ constexpr u32 kArguments = kShadowCubes + 128, kInstances = kArguments + 1;
++constexpr u32 kViewports = kInstances + 32;
+ constexpr u32 kCubeFaces = ~0u;  // use a single view of the individual faces
+ 
+ struct Slot {
+@@ -84,6 +85,11 @@
+     bool count_pixels = false, capture_position = false;
+     bool feedback_only = false;  // preserve the distance registers but omit raster built-ins
+     bool gs_xfb_block = false;  // use a per-vertex Position block on geometry output
++    // Raster stage: clip budget for viewport remapping, zero for native.
++    u8 viewport_planes = 0;
++    // Pixel stage: native, implicit zero, or a flat link from the producer.
++    u8 viewport_input = 0;
++    bool viewport_depth_clip = true;
+     u8 gs_stream = 0xff;         // lower only this output stream to stream zero
+     bool gs_point_size = false;
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+@@ -106,6 +112,8 @@
+         if (shadow_cubes != o.shadow_cubes || alpha_in_red != o.alpha_in_red) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+         if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
++        if (viewport_planes != o.viewport_planes || viewport_input != o.viewport_input ||
++            viewport_depth_clip != o.viewport_depth_clip) return false;
+         if (gs_stream != o.gs_stream || gs_point_size != o.gs_point_size) return false;
+         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
+         if (second_rgb != o.second_rgb || second_alpha != o.second_alpha || second_unorm != o.second_unorm) return false;
+@@ -122,6 +130,7 @@
+ 
+ struct Info {
+     Stage stage = Stage::Pixel;
++    bool remaps_viewport = false;
+     bool reads_raster_samples = false;
+     std::vector<Slot> slots;
+     std::vector<u32> cube_slots;  // array resources used for shadow comparisons
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1348,8 +1348,17 @@
+ template<bool upload>
+ void repack_depth_stencil(const DepthStencilTransfer& t);
+ 
++struct ViewportTransform {
++    float scale[4], bias[4], clip[4];
++};
++static_assert(sizeof(ViewportTransform) == 48);
++using ViewportTable = std::array<ViewportTransform, 16>;
++
+ struct Submission {
+     CacheRanges before, after;
++    VkDescriptorBufferInfo view_table{};
++    u8* view_data = nullptr;
++    u32 view_used = 0;
+     VkCommandPool pool = {};
+     VkCommandBuffer cmd = {};
+     VkFence fence = {};
+@@ -1472,6 +1481,9 @@
+     }
+     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+     VK(vkBeginCommandBuffer(s->cmd, &bi));
++    s->view_table = {};
++    s->view_data = nullptr;
++    s->view_used = 0;
+     g_now = s;
+     g_cmd = s->cmd;
+ }
+@@ -1483,7 +1495,8 @@
+             constexpr u32 n = 1024;
+             VkDescriptorPoolSize z[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, n * 4}, {VK_DESCRIPTOR_TYPE_SAMPLER, n * 4}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n * 6},
+                                         {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, n}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n * 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n},
+-                                        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, n}, {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, n}};
++                                        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, n}, {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, n},
++                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n}};
+             VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, n, u32(std::size(z)), z};
+             VkDescriptorPool p;
+             VK(vkCreateDescriptorPool(g_dev, &pi, nullptr, &p));
+@@ -1517,6 +1530,7 @@
+     using dxbc::Kind;
+     switch (k) {
+     case Kind::InputAttachment: return VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
++    case Kind::Viewports: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+     case Kind::Constants: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+     case Kind::Sampler: return VK_DESCRIPTOR_TYPE_SAMPLER;
+     case Kind::Texture: return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+@@ -2092,6 +2106,8 @@
+ 
+ // What the command buffer has. Everything is set again when `g_fresh` says so.
+ struct Recorded {
++    u32 viewport_stage = 0;
++    VkExtent2D render_size{};
+     u32 snorm_work = 0;
+     bool rendering = false, input = false;
+     bool fresh = true;       // nothing is set in this command buffer
+@@ -2198,6 +2214,10 @@
+         if (depth->image->aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) r.pStencilAttachment = &s;
+     }
+     if (w == ~0u) w = none.width, h = none.height, layers = 1;
++    if (w != g_rec.render_size.width || h != g_rec.render_size.height) {
++        g_rec.render_size = {w, h};
++        if (g_rec.viewport_stage) g_rec.state = true;
++    }
+     std::erase_if(g_clears, [&](auto& c) {
+         if (c.view == depth) return true;
+         for (u32 i = 0; i < n; ++i)
+@@ -2654,6 +2674,9 @@
+                     d.pBufferInfo = &bi.back();
+                     break;
+                 }
++                case dxbc::Kind::Viewports:
++                    d.pBufferInfo = &g_now->view_table;
++                    break;
+                 case dxbc::Kind::Statistics: {
+                     const auto& counter = g_counting[StatisticsPool]->measured->pixels;
+                     bi.push_back({counter.buffer, counter.offset, 8});
+@@ -2975,11 +2998,21 @@
+         key[2].gs_stream = x.replay ? x.replay->stream : 0;
+         key[2].gs_point_size = g_can.shaderTessellationAndGeometryPointSize;
+     }
++    // The legacy render pass fixes viewportCount at one. Some Maleoon
++    // drivers also report multiple viewports, but reject the corresponding
++    // SPIR-V capability. Only shaders actually writing an index use the table.
++    const bool one_view = g_old || !g_can.multiViewport || g_props.limits.maxViewports < 16 ||
++                          (g_props.vendorID == 0x19e5 && g_props.deviceID == 0x10011000);
++    if (one_view && g_can.shaderClipDistance) {
++        key[last_stage].viewport_planes = std::min({8u, g_props.limits.maxClipDistances, g_props.limits.maxCombinedClipAndCullDistances});
++        key[last_stage].viewport_depth_clip = k.clip;
++    }
+     key[3].patch = tess ? u8(x.topology - 32) : 0;
+     for (u32 i : {1, 2, 3, 4, 0}) {  // the pixel shader last: it may have to clip
+         g_vs[i] = nullptr;
+         if (!sh[i]) continue;
+         if (i == 3 && g_vs[1]) key[3].pass = g_vs[1]->info.outputs;
++        if (i == 0 && one_view) key[i].viewport_input = g_vs[last_stage]->info.remaps_viewport ? 2 : 1;
+         if (i == 0 && !g_can.shaderClipDistance) memcpy(key[0].clip, g_vs[sh[2] ? 2 : tess ? 4 : 1]->info.clip, sizeof key[0].clip);
+         key[i].texels = x.stage[i].texels;
+         key[i].borders = x.stage[i].borders;
+@@ -2991,6 +3024,57 @@
+     g_pipe = &it->second;
+     g_rec.pipeline_dirty = false;
+     return g_pipe->pipeline != VK_NULL_HANDLE;
++}
++
++std::pair<VkBuffer, void*> scratch(u64 size, VkBufferUsageFlags usage);
++
++// Allocate immutable tables in submission-sized batches. A range is never
++// overwritten while a recorded draw may still reference it.
++void bind_viewport_table(const ViewportTable& table) {
++    constexpr u32 entries = 64;
++    auto& a = *g_now;
++    const u64 align = g_props.limits.minUniformBufferOffsetAlignment;
++    const u64 stride = (sizeof table + align - 1) & ~(align - 1);
++    if (a.view_data && !memcmp(a.view_data + a.view_table.offset, &table, sizeof table)) return;
++    if (!a.view_data || a.view_used == entries) {
++        auto [b, map] = scratch(stride * entries, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
++        a.view_table = {b, 0, sizeof table};
++        a.view_data = static_cast<u8*>(map);
++        a.view_used = 0;
++    }
++    a.view_table.offset = stride * a.view_used++;
++    memcpy(a.view_data + a.view_table.offset, &table, sizeof table);
++    g_ctx->stage[g_rec.viewport_stage].dirty = true;
++}
++
++void remap_viewports(u32 n, VkViewport* v, VkRect2D* r) {
++    const auto size = g_rec.render_size;
++    const float width = float(std::max(1u, size.width)), height = float(std::max(1u, size.height));
++    ViewportTable table{};
++    for (u32 i = 0; i < table.size(); ++i) {
++        auto& row = table[i];
++        row.clip[0] = 1.f;
++        row.clip[1] = -1.f; // empty index or scissor rejects every primitive
++        if (i >= n || !r[i].extent.width || !r[i].extent.height) continue;
++        const auto& a = v[i];
++        const float left = a.x, top = a.y + a.height;
++        const float w = a.width, h = -a.height;
++        row.scale[0] = w / width;
++        row.scale[1] = h / height;
++        row.scale[2] = a.maxDepth - a.minDepth;
++        row.scale[3] = 1;
++        row.bias[0] = (2 * left + w) / width - 1;
++        row.bias[1] = 1 - (2 * top + h) / height;
++        row.bias[2] = a.minDepth;
++        const float x = float(r[i].offset.x) - left, y = float(r[i].offset.y) - top;
++        row.clip[0] = std::max(-1.f, 2 * x / w - 1);
++        row.clip[1] = std::min(1.f, 2 * (x + float(r[i].extent.width)) / w - 1);
++        row.clip[2] = std::max(-1.f, 1 - 2 * (y + float(r[i].extent.height)) / h);
++        row.clip[3] = std::min(1.f, 1 - 2 * y / h);
++    }
++    bind_viewport_table(table);
++    v[0] = {0, height, width, -height, 0, 1};
++    r[0] = {{0, 0}, size};
+ }
+ 
+ void set_state() {
+@@ -3014,6 +3098,10 @@
+         there = there && right > l && bottom > t;
+         r[i] = there ? VkRect2D{{l, t}, {u32(right - l), u32(bottom - t)}} : VkRect2D{};
+     }
++    if (g_rec.viewport_stage) {
++        remap_viewports(n, v, r);
++        n = 1;
++    } else if (!g_can.multiViewport) n = 1;
+     vkCmdSetBlendConstants(g_cmd, x.factor);
+     if (g_old) {
+         vkCmdSetViewport(g_cmd, 0, 1, v);
+@@ -3079,7 +3167,6 @@
+ }
+ 
+ bool g_streaming = false;
+-std::pair<VkBuffer, void*> scratch(u64 size, VkBufferUsageFlags usage);
+ 
+ // Suballocate only during an active query. A page is owned by one Vulkan
+ // submission so overlapping queries never wait for each other on the CPU.
+@@ -3260,9 +3347,16 @@
+             for (u32 i = 0; i < 5; ++i) x.stage[i].bound = false;
+         g_rec.layout = g_pipe->layout;
+     }
++    const u32 last = g_vs[2] ? 2 : g_vs[4] ? 4 : 1;
++    const u32 stage = g_vs[last] && g_vs[last]->info.remaps_viewport ? last : 0;
++    if (g_rec.viewport_stage != stage) {
++        g_rec.viewport_stage = stage;
++        if (stage) x.stage[stage].dirty = true;
++        g_rec.state = true;
++    }
++    if (g_rec.state) set_state();
+     for (u32 i = 0; i < 5; ++i)
+         if (g_vs[i]) bind_stage(x.stage[i], g_vs[i], g_pipe->layout, set_of(i), VK_PIPELINE_BIND_POINT_GRAPHICS, x.targets.uav, x.targets.uav_start, x.targets.uav_count);
+-    if (g_rec.state) set_state();
+     if (g_rec.vertices) set_vertices();
+     Shader* so = g_shaders.get(x.stage[2].shader);
+     g_streaming = false;
