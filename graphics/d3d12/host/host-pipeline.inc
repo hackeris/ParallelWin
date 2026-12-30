@@ -173,6 +173,8 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
         for (unsigned i = 0; i < r->y; ++i) {
             struct pw12_element *e = elements + i;
             unsigned n = vertex_size(e->format);
+            if (n && !(format_caps(typed_caps, e->format) & PW12_CAP_VERTEX))
+                return OUT_OF_SCOPE;
             if (!n || !e->semantic[0] || !memchr(e->semantic, 0, sizeof(e->semantic)) || e->slot || e->step ||
                 e->classification != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA || e->index > 31)
                 return OUT_OF_SCOPE;
@@ -204,6 +206,15 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     s->topology = p.PrimitiveTopologyType;
     p.NumRenderTargets = s->second_format ? 2 : 1;
     p.RTVFormats[0] = (DXGI_FORMAT)s->format;
+    for (unsigned i = 0; i < p.NumRenderTargets; ++i) {
+        unsigned required = PW12_CAP_RTV;
+        if (p.BlendState.RenderTarget[i].BlendEnable)
+            required |= PW12_CAP_BLEND;
+        if ((format_caps(typed_caps, p.RTVFormats[i]) & required) != required)
+            return OUT_OF_SCOPE;
+    }
+    if (p.DSVFormat && !(format_caps(typed_caps, p.DSVFormat) & PW12_CAP_DEPTH))
+        return OUT_OF_SCOPE;
     p.SampleDesc.Count = 1;
     TRY(ID3D12Device_CreateGraphicsPipelineState(device, &p, &IID_ID3D12PipelineState, (void **)&s->as.pso));
     /* A shared signature may declare b0 even when a particular pipeline

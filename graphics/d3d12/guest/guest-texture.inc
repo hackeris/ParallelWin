@@ -177,6 +177,33 @@ HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_S
         return E_INVALIDARG;
     return serialize_signature(&d->Desc_1_1, d->Version, out);
 }
+/* Match only operations accepted by both ends of the bridge. The
+ * immutable table in the device reply also avoids an RPC per query. */
+static HRESULT format_support(const obj *dev, DXGI_FORMAT format, unsigned *support) {
+    unsigned f = format;
+    if (f > DXGI_FORMAT_B4G4R4A4_UNORM && (f < DXGI_FORMAT_P208 || f > DXGI_FORMAT_V408))
+        return E_INVALIDARG;
+    unsigned block = compressed_bit(f);
+    if (!block && !(dev->dev.features & PW12_FORMAT_CAPS))
+        return E_NOTIMPL;
+    unsigned caps = format_caps(dev->dev.typed_caps, f);
+    unsigned flags = 0;
+    if ((dev->dev.sampled_blocks & block) || (caps & PW12_CAP_SAMPLE))
+        flags |= D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
+                 D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+    if (caps & PW12_CAP_RTV)
+        flags |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+    if (caps & PW12_CAP_BLEND)
+        flags |= D3D12_FORMAT_SUPPORT1_BLENDABLE;
+    if (caps & PW12_CAP_DEPTH)
+        flags |= D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL;
+    if (caps & PW12_CAP_VERTEX)
+        flags |= D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
+    if (f == DXGI_FORMAT_R16_UINT || f == DXGI_FORMAT_R32_UINT)
+        flags |= D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
+    *support = flags;
+    return S_OK;
+}
 static HRESULT STDMETHODCALLTYPE Device_CheckFeatureSupport(ID3D12Device *This, D3D12_FEATURE feature,
                                                             void *data, UINT size) {
     if (feature == D3D12_FEATURE_SHADER_CACHE) {
@@ -203,14 +230,37 @@ static HRESULT STDMETHODCALLTYPE Device_CheckFeatureSupport(ID3D12Device *This, 
         if (!data || size != sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT))
             return E_INVALIDARG;
         D3D12_FEATURE_DATA_FORMAT_SUPPORT *f = data;
-        unsigned bit = compressed_bit(f->Format);
-        if (!bit)
-            return E_NOTIMPL;
-        f->Support1 = (O->dev.sampled_blocks & bit)
-                          ? D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
-                                D3D12_FORMAT_SUPPORT1_SHADER_LOAD
-                          : 0;
-        f->Support2 = 0;
+        unsigned support;
+        TRY(format_support(O, f->Format, &support));
+        f->Support1 = (D3D12_FORMAT_SUPPORT1)support;
+        f->Support2 = D3D12_FORMAT_SUPPORT2_NONE;
+        return S_OK;
+    }
+    if (feature == D3D12_FEATURE_FORMAT_INFO) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_FORMAT_INFO))
+            return E_INVALIDARG;
+        D3D12_FEATURE_DATA_FORMAT_INFO *info = data;
+        unsigned support;
+        TRY(format_support(O, info->Format, &support));
+        if (info->Format != DXGI_FORMAT_UNKNOWN && !support)
+            return E_INVALIDARG;
+        info->PlaneCount = 1;
+        return S_OK;
+    }
+    if (feature == D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS))
+            return E_INVALIDARG;
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS *levels = data;
+        levels->NumQualityLevels = 0;
+        if (!levels->SampleCount)
+            return E_FAIL;
+        if (levels->Flags & ~D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE)
+            return E_INVALIDARG;
+        unsigned support;
+        TRY(format_support(O, levels->Format, &support));
+        if (levels->SampleCount == 1 && !levels->Flags &&
+            (levels->Format == DXGI_FORMAT_UNKNOWN || (support & D3D12_FORMAT_SUPPORT1_TEXTURE2D)))
+            levels->NumQualityLevels = 1;
         return S_OK;
     }
     if (feature != D3D12_FEATURE_ROOT_SIGNATURE)

@@ -56,6 +56,7 @@ struct obj {
     union {
         struct {
             UINT nodes, strides[4], features, sampled_blocks, resource_views;
+            uint64_t typed_caps;
         } dev;
         D3D12_COMMAND_QUEUE_DESC queue;
         struct {
@@ -450,6 +451,7 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
                     object_slots = ret.x == PW12_OBJECT_SLOTS ? PW12_OBJECT_SLOTS : PW12_LEGACY_SLOTS;
                     object_limit = ret.x == PW12_OBJECT_SLOTS ? PW12_MAX_OBJECTS : PW12_LEGACY_OBJECTS;
                     v->dev.sampled_blocks = ret.a[6];
+                    v->dev.typed_caps = ret.y;
                     v->dev.resource_views = ret.a[7] && ret.a[7] <= PW12_MAX_HEAP ? ret.a[7] : PW12_MAX_VIEWS;
                     memcpy(v->dev.strides, ret.a + 1, sizeof(v->dev.strides));
                     *out = active_device = v;

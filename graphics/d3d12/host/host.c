@@ -87,6 +87,7 @@ static unsigned object_limit = PW12_LEGACY_OBJECTS;
 static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
 static unsigned sampled_blocks, resource_views, root_word_limit;
+static uint64_t typed_caps;
 extern uint32_t pw12_max_resource_views(ID3D12Device *);
 static uint64_t allocated;
 static int failed, started;
@@ -182,10 +183,18 @@ static uint64_t ready_events(void) {
     }
     return mask;
 }
-/* Some devices support BC1 through BC3 without supporting the full BC
- * family. Check both sampling and transfer paths for each typed format.
- * No Vulkan feature bit or format property is changed here. */
-static unsigned query_blocks(PFN_vkGetInstanceProcAddr gpa) {
+static bool image_usage(PFN_vkGetPhysicalDeviceImageFormatProperties images, VkPhysicalDevice physical,
+                        VkFormat vk, VkImageUsageFlags usage) {
+    VkImageFormatProperties image;
+    usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return images(physical, vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &image) == VK_SUCCESS &&
+           image.maxExtent.width >= PW12_MAX_DIMENSION && image.maxExtent.height >= PW12_MAX_DIMENSION &&
+           (image.sampleCounts & VK_SAMPLE_COUNT_1_BIT);
+}
+/* Probe the actual image combinations and tiling used by committed
+ * resources. Do not inherit broader device flags for 1D, 3D, typed UAVs,
+ * MSAA or mips that the bridge cannot create and bind. */
+static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
     VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
     VkPhysicalDevice physical = vkd3d_get_vk_physical_device(device);
     PFN_vkGetPhysicalDeviceFormatProperties formats =
@@ -193,12 +202,39 @@ static unsigned query_blocks(PFN_vkGetInstanceProcAddr gpa) {
     PFN_vkGetPhysicalDeviceImageFormatProperties images =
         (PFN_vkGetPhysicalDeviceImageFormatProperties)gpa(instance, "vkGetPhysicalDeviceImageFormatProperties");
     if (!formats || !images)
-        return 0;
-    unsigned mask = 0;
+        return;
     const VkFormatFeatureFlags required =
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    const VkImageUsageFlags usage =
-        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    for (unsigned i = 0; i < PW12_FORMAT_COUNT; ++i) {
+        unsigned f = pw12_formats[i], caps = 0;
+        VkFormat vk = f == DXGI_FORMAT_D32_FLOAT ? VK_FORMAT_D32_SFLOAT : vkd3d_get_vk_format((DXGI_FORMAT)f);
+        if (vk == VK_FORMAT_UNDEFINED)
+            continue;
+        VkFormatProperties props;
+        formats(physical, vk, &props);
+        VkFormatFeatureFlags flags = props.optimalTilingFeatures;
+        if (f == DXGI_FORMAT_D32_FLOAT) {
+            if ((flags & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+                image_usage(images, physical, vk, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                caps |= PW12_CAP_DEPTH;
+        } else if (valid_color(f) && (flags & required) == required &&
+                   image_usage(images, physical, vk, VK_IMAGE_USAGE_SAMPLED_BIT)) {
+            caps |= PW12_CAP_SAMPLE;
+            if ((flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+                image_usage(images, physical, vk,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+                caps |= PW12_CAP_RTV;
+                if (flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)
+                    caps |= PW12_CAP_BLEND;
+            }
+        }
+        if ((!valid_color(f) || f == DXGI_FORMAT_R8G8B8A8_UNORM) && f != DXGI_FORMAT_D32_FLOAT &&
+            (props.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT))
+            caps |= PW12_CAP_VERTEX;
+        typed_caps |= (uint64_t)caps << (5 * i);
+    }
+    /* Some devices expose BC1 through BC3 while textureCompressionBC is
+     * false. Test each typed format instead of the whole BC family. */
     for (unsigned f = DXGI_FORMAT_BC1_UNORM; f <= DXGI_FORMAT_BC3_UNORM_SRGB; ++f) {
         if (!compressed_bit(f))
             continue;
@@ -206,15 +242,11 @@ static unsigned query_blocks(PFN_vkGetInstanceProcAddr gpa) {
         if (vk == VK_FORMAT_UNDEFINED)
             continue;
         VkFormatProperties props;
-        VkImageFormatProperties image;
         formats(physical, vk, &props);
         if ((props.optimalTilingFeatures & required) == required &&
-            images(physical, vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &image) == VK_SUCCESS &&
-            image.maxExtent.width >= PW12_MAX_DIMENSION && image.maxExtent.height >= PW12_MAX_DIMENSION &&
-            (image.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
-            mask |= compressed_bit(f);
+            image_usage(images, physical, vk, VK_IMAGE_USAGE_SAMPLED_BIT))
+            sampled_blocks |= compressed_bit(f);
     }
-    return mask;
 }
 static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, response *out) {
     /* This diagnostic bridge exposes only the validated FL11_0 request.
@@ -242,7 +274,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
             return OUT_OF_SCOPE;
         if (r->a[1] == PW12_OBJECT_SLOTS)
             object_limit = PW12_MAX_OBJECTS;
-        sampled_blocks = query_blocks(gpa);
+        query_formats(gpa);
         VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
         PFN_vkGetPhysicalDeviceProperties properties =
             (PFN_vkGetPhysicalDeviceProperties)gpa(instance, "vkGetPhysicalDeviceProperties");
@@ -261,7 +293,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->x = object_limit == PW12_MAX_OBJECTS ? PW12_OBJECT_SLOTS : PW12_LEGACY_SLOTS;
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
-                PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS;
+                PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS;
+    out->y = typed_caps;
     out->a[6] = sampled_blocks;
     out->a[7] = resource_views;
     if (pw12_sampler_heaps_supported(device))
@@ -384,7 +417,11 @@ static HRESULT new_resource(const request *r, struct slot *s) {
                  ? s->format != DXGI_FORMAT_D32_FLOAT
                  : !valid_color(s->format) && !(s->sampled && block && !((s->w | s->h) & 3u))))
             return E_INVALIDARG;
-        if (block && !(sampled_blocks & compressed_bit(s->format)))
+        unsigned required = r->a[4] == PW12_DEPTH ? PW12_CAP_DEPTH
+                            : s->sampled          ? PW12_CAP_SAMPLE
+                                                  : PW12_CAP_RTV;
+        if (block ? !(sampled_blocks & compressed_bit(s->format))
+                  : !(format_caps(typed_caps, s->format) & required))
             return OUT_OF_SCOPE;
         desc = rgba(s->w, s->h, s->format);
         if (r->a[4] == PW12_DEPTH) {

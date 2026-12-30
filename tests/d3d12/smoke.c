@@ -26,6 +26,7 @@ static FILE *logfile;
     } while (0)
 #ifdef TEST_PIPELINES
 #include "interface-test.inc"
+#include "format-test.inc"
 #include "pipeline-test.inc"
 #include "texture-test.inc"
 #include "constant-test.inc"
@@ -65,7 +66,7 @@ static int exercise(create_fn create) {
                                       (void **)&list));
     OK(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence));
 #ifdef TEST_PIPELINES
-    if (interface_test(create, dev, queue, list))
+    if (interface_test(create, dev, queue, list) || format_test(dev))
         return 2;
 #endif
     D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};

@@ -24,6 +24,9 @@
 /* EXECUTE.a[7] reports the optional packed byte count. It is mutually
  * exclusive with fragments and excludes the inline upload ranges. */
 #define PW12_PACKED_LISTS 128u
+/* DEVICE.y caches per-format Vulkan capabilities. The layout and the
+ * bridge's actual subset of formats are shared in formats.h. */
+#define PW12_FORMAT_CAPS 256u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 /* A small list and its inline upload ranges travel in the original

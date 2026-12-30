@@ -1,0 +1,60 @@
+/* Public queries must identify the same typed uses exercised by the
+ * draw tests. Optional formats and multisampling remain unavailable. */
+static int format_test(ID3D12Device *dev) {
+    const unsigned sample = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                            D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    const unsigned color = sample | D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE;
+    const unsigned vertex = D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
+    const unsigned index = D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
+    const struct {
+        DXGI_FORMAT format;
+        unsigned expected;
+    } cases[] = {{DXGI_FORMAT_R8G8B8A8_UNORM, color | vertex},
+                 {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, color},
+                 {DXGI_FORMAT_B8G8R8A8_UNORM, color},
+                 {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, color},
+                 {DXGI_FORMAT_D32_FLOAT, D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL},
+                 {DXGI_FORMAT_R32G32B32_FLOAT, vertex},
+                 {DXGI_FORMAT_R32G32B32A32_FLOAT, vertex},
+                 {DXGI_FORMAT_R16_UINT, index},
+                 {DXGI_FORMAT_R32_UINT, index},
+                 {DXGI_FORMAT_R16G16B16A16_FLOAT, 0}};
+    unsigned n = sizeof(cases) / sizeof(*cases);
+    for (unsigned i = 0; i < n; ++i) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fmt = {cases[i].format, ~0u, ~0u};
+        OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FORMAT_SUPPORT, &fmt, sizeof(fmt)));
+        if (fmt.Format != cases[i].format || fmt.Support1 != cases[i].expected || fmt.Support2) {
+            TRACE("format mismatch %u got=%x/%x expected=%x/0", fmt.Format, fmt.Support1, fmt.Support2,
+                  cases[i].expected);
+            return 2;
+        }
+        if (fmt.Support1) {
+            D3D12_FEATURE_DATA_FORMAT_INFO info = {.Format = fmt.Format};
+            OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info)));
+            if (info.Format != fmt.Format || info.PlaneCount != 1)
+                return 2;
+        }
+        for (UINT count = 1; count <= 8; count *= 2) {
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q = {
+                .Format = fmt.Format, .SampleCount = count, .NumQualityLevels = ~0u};
+            OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q)));
+            if (q.NumQualityLevels != (count == 1 && !!(fmt.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D)))
+                return 2;
+        }
+    }
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT invalid = {.Format = DXGI_FORMAT_FORCE_UINT};
+    if (ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FORMAT_SUPPORT, &invalid, sizeof(invalid)) !=
+        E_INVALIDARG)
+        return 2;
+    invalid.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FORMAT_SUPPORT, &invalid, sizeof(invalid) - 1) !=
+        E_INVALIDARG)
+        return 2;
+    D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q = {.Format = invalid.Format, .NumQualityLevels = ~0u};
+    if (SUCCEEDED(
+            ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) ||
+        q.NumQualityLevels)
+        return 2;
+    TRACE("format queries PASS typed=%u sample_counts=%u planes=1", n, n * 4);
+    return 0;
+}

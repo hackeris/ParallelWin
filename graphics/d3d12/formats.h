@@ -50,3 +50,23 @@ static inline unsigned full_mip_count(unsigned width, unsigned height) {
         ++levels;
     return levels;
 }
+
+/* Five capability bits per typed format in this fixed wire order. BC
+ * support is reported separately so old clients can still use it. */
+#define PW12_CAP_SAMPLE 1u
+#define PW12_CAP_RTV 2u
+#define PW12_CAP_BLEND 4u
+#define PW12_CAP_DEPTH 8u
+#define PW12_CAP_VERTEX 16u
+static const unsigned pw12_formats[] = {
+    DXGI_FORMAT_R8G8B8A8_UNORM,      DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT,           DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32G32_FLOAT,        DXGI_FORMAT_R32G32B32_FLOAT,     DXGI_FORMAT_R32G32B32A32_FLOAT};
+#define PW12_FORMAT_COUNT (sizeof(pw12_formats) / sizeof(*pw12_formats))
+PW12_STATIC_ASSERT(PW12_FORMAT_COUNT * 5 <= 64, "format capabilities");
+static inline unsigned format_caps(uint64_t caps, unsigned format) {
+    for (unsigned i = 0; i < PW12_FORMAT_COUNT; ++i)
+        if (pw12_formats[i] == format)
+            return (unsigned)(caps >> (5 * i)) & 31u;
+    return 0;
+}
