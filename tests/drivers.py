@@ -86,6 +86,7 @@ LOCAL = {
     "vulkan-submit": ((), "Submit 4100 batches, cross-packet semaphore and persistent readback OK"),
     "vulkan-cache": ((), "Cache 4096 pixels, 0 mismatches"),
     "vulkan-compute": ((), "Compute 6144 results, 0 mismatches"),
+    "vulkan-descriptor-stream": ((), "Descriptor stream 6156 sets, 3078 results, 0 mismatches"),
     "vulkan-storage-class": ((), "Storage class 6144 results, 0 mismatches, descriptor lengths and atomics OK"),
     "vulkan-memory2": ((), "Memory2 dedicated transfers 8192 pixels, 0 mismatches"),
     "vulkan-bind2": ((), "Bind2 4097 buffers, 2 aliased images, 0 mismatches"),

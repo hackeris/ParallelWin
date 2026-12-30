@@ -1,0 +1,468 @@
+diff --git a/driver/vulkan/icd_client.cpp b/driver/vulkan/icd_client.cpp
+--- a/driver/vulkan/icd_client.cpp
++++ b/driver/vulkan/icd_client.cpp
+@@ -22,6 +22,7 @@
+ }
+ 
+ void IcdClient::disconnect() {
++    flush_writes();
+     if (escape_) {
+         Escape e{};
+         e.magic = Escape::kMagic;
+@@ -32,7 +33,60 @@
+     ring_ = {};
+ }
+ 
++// vkUpdateDescriptorSets consumes the caller's pointers immediately. Only
++// serialized writes remain here. Copies, frees, layout destruction,
++// command recording and submission all drain them first.
++void IcdClient::flush_writes_locked() {
++    if (writes_.empty()) return;
++    std::memcpy(writes_.data(), &pending_, sizeof(pending_));
++    DescriptorReply reply{};
++    u32 n = 0;
++    if (!query_now(Op::Descriptors, writes_.data(), u32(writes_.size()), &reply, sizeof(reply), &n) ||
++        n != sizeof(reply) || reply.result != 0) writes_failed_->store(true);
++    writes_.clear();
++    writes_failed_ = nullptr;
++    has_writes_.store(false, std::memory_order_release);
++}
++
++void IcdClient::flush_writes() {
++    if (!has_writes_.load(std::memory_order_acquire)) return;
++    std::lock_guard guard(writes_mu_);
++    flush_writes_locked();
++}
++
++bool IcdClient::write_descriptors(const DescriptorReq& req, const std::vector<u8>& data,
++                                  const std::shared_ptr<std::atomic<bool>>& failed) {
++    if (!connected() || !req.device || req.op != DescriptorOp::Update || !req.count || req.extra ||
++        data.size() <= sizeof(req) || data.size() > kMaxQueryBytes) return false;
++    std::lock_guard guard(writes_mu_);
++    if (!writes_.empty() && (pending_.device != req.device ||
++        data.size() - sizeof(req) > kMaxQueryBytes - writes_.size())) flush_writes_locked();
++    if (failed->load()) return false;
++    if (writes_.empty()) {
++        pending_ = req;
++        writes_failed_ = failed;
++        writes_.resize(sizeof(req));
++    } else {
++        pending_.count += req.count;
++    }
++    writes_.insert(writes_.end(), data.begin() + sizeof(req), data.end());
++    has_writes_.store(true, std::memory_order_release);
++    return true;
++}
++
+ bool IcdClient::query(Op op, const void* in, u32 in_size, void* out, u32 out_size, u32* bytes_written) {
++    if (has_writes_.load(std::memory_order_acquire)) {
++        // Allocating new sets cannot read, invalidate or reuse an existing
++        // set. Keep accumulating its writes even across a refill.
++        DescriptorReq descriptor{};
++        if (op == Op::Descriptors && in && in_size >= sizeof(descriptor))
++            std::memcpy(&descriptor, in, sizeof(descriptor));
++        if (descriptor.op != DescriptorOp::Allocate) flush_writes();
++    }
++    return query_now(op, in, in_size, out, out_size, bytes_written);
++}
++
++bool IcdClient::query_now(Op op, const void* in, u32 in_size, void* out, u32 out_size, u32* bytes_written) {
+     if (!connected() || !escape_) return false;
+     if (in_size > kMaxQueryBytes || out_size > kMaxQueryBytes) return false;
+     QueryBuffer qb{};
+diff --git a/driver/vulkan/icd_client.hpp b/driver/vulkan/icd_client.hpp
+--- a/driver/vulkan/icd_client.hpp
++++ b/driver/vulkan/icd_client.hpp
+@@ -2,7 +2,10 @@
+ // kernel's PNVK escape handler (kernel/src/win32k/vulkan.cpp) and the shared command ring.
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdint>
++#include <memory>
++#include <mutex>
+ #include <functional>
+ #include <vector>
+ 
+@@ -26,6 +29,9 @@
+ 
+     u32 protocol_version() const { return header_ ? header_->version : 0; }
+     u32 api_version() const { return header_ ? header_->api_version : 0; }
++
++    bool write_descriptors(const DescriptorReq& req, const std::vector<u8>& data, const std::shared_ptr<std::atomic<bool>>& failed);
++    void flush_writes();
+ 
+     // Synchronous control-socket query forwarded by the kernel to the pntvk daemon.
+     bool query(Op op, const void* in, u32 in_size, void* out, u32 out_size, u32* bytes_written = nullptr);
+@@ -104,6 +110,13 @@
+     const RingView& ring() const { return ring_; }
+ 
+ private:
++    bool query_now(Op, const void*, u32, void*, u32, u32*);
++    void flush_writes_locked();
++    std::mutex writes_mu_;
++    std::atomic<bool> has_writes_{false};
++    std::shared_ptr<std::atomic<bool>> writes_failed_;
++    DescriptorReq pending_{};
++    std::vector<u8> writes_;
+     EscapeFn escape_;
+     Header* header_ = nullptr;
+     RingView ring_{};
+diff --git a/driver/vulkan/icd_descriptor_pool.hpp b/driver/vulkan/icd_descriptor_pool.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_descriptor_pool.hpp
+@@ -0,0 +1,49 @@
++// For large reset-only pools keep one small batch of real native sets.
++// Their private capacity is separate from the application's budget. A
++// change of layout never consumes a public slot or requires a vkFree on
++// a pool that must remain free of fragmentation until reset.
++struct DescriptorBudget {
++    static constexpr uint32_t types = 11;  // Core Vulkan 1.0, sampler through input attachment.
++    uint32_t sets = 0;
++    uint32_t slots[types]{};
++
++    bool add(uint32_t type, uint32_t n) {
++        if (type >= types || n > UINT32_MAX - slots[type]) return false;
++        slots[type] += n;
++        return true;
++    }
++
++    uint32_t fits(const DescriptorBudget& cost) const {
++        uint32_t n = cost.sets ? sets / cost.sets : 0;
++        for (uint32_t i = 0; i < types; ++i) {
++            if (cost.slots[i]) n = std::min(n, slots[i] / cost.slots[i]);
++        }
++        return n;
++    }
++
++    void consume(const DescriptorBudget& cost) {
++        sets -= cost.sets;
++        for (uint32_t i = 0; i < types; ++i) slots[i] -= cost.slots[i];
++    }
++};
++
++struct DescriptorStock {
++    static constexpr uint32_t limit = 64;
++    DescriptorBudget capacity, remaining, extra;
++    uint64_t layout = 0;
++    uint64_t ready[limit]{};
++    uint32_t available = 0, batch = 1;
++
++    void reset() {
++        // Retain only the layout ID and demand estimate across frames.
++        // The host invalidates all handles at reset, including unused ones.
++        remaining = capacity;
++        available = 0;
++    }
++};
++
++struct DescriptorPools {
++    std::mutex mutex;
++    std::unordered_map<uint64_t, DescriptorBudget> layouts;
++    std::unordered_map<uint64_t, DescriptorStock> pools;
++};
+diff --git a/driver/vulkan/icd_descriptors.hpp b/driver/vulkan/icd_descriptors.hpp
+--- a/driver/vulkan/icd_descriptors.hpp
++++ b/driver/vulkan/icd_descriptors.hpp
+@@ -146,7 +146,19 @@
+         if (immutable) query.append_bytes(b.pImmutableSamplers, uint64_t(b.descriptorCount) * sizeof(uint64_t));
+         if (query.status != VK_SUCCESS) return query.status;
+     }
+-    return query.submit(out, 1);
++    const auto rc = query.submit(out, 1);
++    if (rc == VK_SUCCESS) {
++        DescriptorBudget budget{};
++        budget.sets = 1;
++        for (uint32_t i = 0; i < ci->bindingCount; ++i) {
++            const auto& item = ci->pBindings[i];
++            if (item.descriptorCount) budget.add(item.descriptorType, item.descriptorCount);
++        }
++        auto& cache = static_cast<DeviceObject*>(device)->descriptors;
++        std::lock_guard guard(cache.mutex);
++        cache.layouts.emplace(*out, budget);
++    }
++    return rc;
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkCreateDescriptorPool(VkInstance device, const VkDescriptorPoolCreateInfoAbi* ci,
+@@ -155,20 +167,130 @@
+     *out = 0;
+     if (ci->flags & ~1u) return VK_ERROR_FEATURE_NOT_PRESENT;
+     DescriptorQuery query(device, pntvk::DescriptorOp::CreatePool);
+-    query.header.flags = ci->flags;  // VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
++    query.header.flags = ci->flags;
+     query.header.extra = ci->maxSets;
+     query.header.count = ci->poolSizeCount;
+     static_assert(sizeof(VkDescriptorPoolSizeAbi) == 8);
+     query.append_bytes(ci->pPoolSizes, uint64_t(ci->poolSizeCount) * sizeof(VkDescriptorPoolSizeAbi));
+-    return query.submit(out, 1);
++    if (query.status != VK_SUCCESS || ci->flags || ci->maxSets < 32 ||
++        ci->maxSets > UINT32_MAX - DescriptorStock::limit) return query.submit(out, 1);
++
++    DescriptorStock stock{};
++    stock.capacity.sets = ci->maxSets;
++    stock.extra.sets = std::min(ci->maxSets / 8, DescriptorStock::limit);
++    for (uint32_t i = 0; i < ci->poolSizeCount; ++i) {
++        const auto& item = ci->pPoolSizes[i];
++        if (!stock.capacity.add(item.type, item.descriptorCount)) return query.submit(out, 1);
++    }
++    for (uint32_t i = 0; i < DescriptorBudget::types; ++i) {
++        const auto n = stock.capacity.slots[i];
++        if (n > UINT32_MAX - DescriptorStock::limit) return query.submit(out, 1);
++        stock.extra.slots[i] = std::min(n / 8, DescriptorStock::limit);
++    }
++    auto enlarged = query;
++    enlarged.header.extra += stock.extra.sets;
++    enlarged.header.count = 0;
++    enlarged.bytes.resize(sizeof(enlarged.header));
++    for (uint32_t i = 0; i < DescriptorBudget::types; ++i) {
++        if (!stock.capacity.slots[i]) continue;
++        enlarged.append(VkDescriptorPoolSizeAbi{i, stock.capacity.slots[i] + stock.extra.slots[i]});
++        ++enlarged.header.count;
++    }
++    const VkResult rc = enlarged.submit(out, 1);
++    if (rc == VK_ERROR_DEVICE_LOST) return rc;
++    if (rc != VK_SUCCESS) return query.submit(out, 1);
++    stock.reset();
++    auto& cache = static_cast<DeviceObject*>(device)->descriptors;
++    std::lock_guard guard(cache.mutex);
++    cache.pools.emplace(*out, stock);
++    return VK_SUCCESS;
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkAllocateDescriptorSets(VkInstance device, const VkDescriptorSetAllocateInfoAbi* ai, uint64_t* out) {
+     if (!device || !ai || !out || !ai->descriptorPool || !ai->descriptorSetCount) return VK_ERROR_INITIALIZATION_FAILED;
+-    DescriptorQuery query(device, pntvk::DescriptorOp::Allocate, ai->descriptorPool);
+-    query.header.count = ai->descriptorSetCount;
+-    query.append_bytes(ai->pSetLayouts, uint64_t(ai->descriptorSetCount) * sizeof(uint64_t));
+-    return query.submit(out, ai->descriptorSetCount);
++    // A failed allocation must not expose partial results. Keep one public
++    // request atomic even for pools which do not permit individual frees.
++    if (!ai->pSetLayouts || ai->descriptorSetCount >
++        (pntvk::kMaxQueryBytes - sizeof(pntvk::DescriptorReq)) / sizeof(uint64_t)) {
++        std::fill_n(out, ai->descriptorSetCount, uint64_t(0));
++        return ai->pSetLayouts ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_INITIALIZATION_FAILED;
++    }
++    auto allocate = [&](const uint64_t* layouts, uint32_t n, uint64_t* result) {
++        DescriptorQuery query(device, pntvk::DescriptorOp::Allocate, ai->descriptorPool);
++        query.header.count = n;
++        query.append_bytes(layouts, uint64_t(n) * sizeof(uint64_t));
++        return query.submit(result, n);
++    };
++
++    auto* dev = static_cast<DeviceObject*>(device);
++    auto& cache = dev->descriptors;
++    const uint64_t layout = ai->pSetLayouts[0];
++    // The caller externally synchronizes the pool. Its node stays stable
++    // through rehash while other threads create or use unrelated pools.
++    DescriptorStock* stock = nullptr;
++    DescriptorBudget cost{};
++    cost.sets = ai->descriptorSetCount;
++    {
++        std::lock_guard guard(cache.mutex);
++        auto it = cache.pools.find(ai->descriptorPool);
++        if (it != cache.pools.end()) {
++            stock = &it->second;
++            for (uint32_t i = 0; i < cost.sets; ++i) {
++                auto spec = cache.layouts.find(ai->pSetLayouts[i]);
++                if (spec == cache.layouts.end()) {
++                    std::fill_n(out, cost.sets, uint64_t(0));
++                    return VK_ERROR_INITIALIZATION_FAILED;
++                }
++                for (uint32_t k = 0; k < DescriptorBudget::types; ++k)
++                    cost.slots[k] += spec->second.slots[k];
++            }
++        }
++    }
++    if (!stock) return allocate(ai->pSetLayouts, cost.sets, out);
++    const uint32_t remaining = stock->remaining.fits(cost);
++    if (!remaining) {
++        std::fill_n(out, cost.sets, uint64_t(0));
++        constexpr VkResult out_of_pool_memory = -1000069000;  // VK_ERROR_OUT_OF_POOL_MEMORY_KHR
++        constexpr VkResult out_of_device_memory = -2;
++        return dev->extensions & pntvk::kMaintenance1 ? out_of_pool_memory : out_of_device_memory;
++    }
++    if (cost.sets == 1) {
++        if (stock->available && stock->layout == layout) {
++            auto* c = get_client();
++            if (!c || !c->connected() || dev->update_failed->load()) {
++                *out = 0;
++                return VK_ERROR_DEVICE_LOST;
++            }
++            *out = stock->ready[--stock->available];
++            stock->remaining.consume(cost);
++            return VK_SUCCESS;
++        }
++        if (!stock->available) {
++            if (stock->layout != layout) stock->batch = 1;
++            else stock->batch = std::min(stock->batch * 2, DescriptorStock::limit);
++            stock->layout = layout;
++            const auto n = std::min({stock->batch, remaining, 1 + stock->extra.fits(cost)});
++            if (n > 1) {
++                uint64_t layouts[DescriptorStock::limit];
++                std::fill_n(layouts, n, layout);
++                const auto rc = allocate(layouts, n, stock->ready);
++                if (rc == VK_SUCCESS) {
++                    stock->available = n - 1;
++                    *out = stock->ready[n - 1];
++                    stock->remaining.consume(cost);
++                    return VK_SUCCESS;
++                }
++                if (rc == VK_ERROR_DEVICE_LOST) {
++                    *out = 0;
++                    return rc;
++                }
++                stock->batch = 1;
++            }
++        }
++    }
++    const auto rc = allocate(ai->pSetLayouts, cost.sets, out);
++    if (rc == VK_SUCCESS) stock->remaining.consume(cost);
++    return rc;
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkFreeDescriptorSets(VkInstance device, uint64_t pool, uint32_t count, const uint64_t* sets) {
+@@ -180,7 +302,14 @@
+ 
+ VkResult VKAPI_CALL pnt_vkResetDescriptorPool(VkInstance device, uint64_t pool, VkFlags flags) {
+     if (flags) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    return DescriptorQuery(device, pntvk::DescriptorOp::ResetPool, pool).submit();
++    const auto rc = DescriptorQuery(device, pntvk::DescriptorOp::ResetPool, pool).submit();
++    if (rc == VK_SUCCESS) {
++        auto& cache = static_cast<DeviceObject*>(device)->descriptors;
++        std::lock_guard guard(cache.mutex);
++        auto it = cache.pools.find(pool);
++        if (it != cache.pools.end()) it->second.reset();
++    }
++    return rc;
+ }
+ 
+ void VKAPI_CALL pnt_vkDestroySampler(VkInstance device, uint64_t sampler, const void*) {
+@@ -190,10 +319,18 @@
+     if (view) DescriptorQuery(device, pntvk::DescriptorOp::DestroyBufferView, view).submit();
+ }
+ void VKAPI_CALL pnt_vkDestroyDescriptorSetLayout(VkInstance device, uint64_t layout, const void*) {
+-    if (layout) DescriptorQuery(device, pntvk::DescriptorOp::DestroyLayout, layout).submit();
++    if (!device || !layout) return;
++    DescriptorQuery(device, pntvk::DescriptorOp::DestroyLayout, layout).submit();
++    auto& cache = static_cast<DeviceObject*>(device)->descriptors;
++    std::lock_guard guard(cache.mutex);
++    cache.layouts.erase(layout);
+ }
+ void VKAPI_CALL pnt_vkDestroyDescriptorPool(VkInstance device, uint64_t pool, const void*) {
+-    if (pool) DescriptorQuery(device, pntvk::DescriptorOp::DestroyPool, pool).submit();
++    if (!device || !pool) return;
++    DescriptorQuery(device, pntvk::DescriptorOp::DestroyPool, pool).submit();
++    auto& cache = static_cast<DeviceObject*>(device)->descriptors;
++    std::lock_guard guard(cache.mutex);
++    cache.pools.erase(pool);
+ }
+ 
+ bool update_descriptor_sets(VkInstance device, uint32_t writeCount, const VkWriteDescriptorSetAbi* writes,
+@@ -203,7 +340,11 @@
+     DescriptorQuery query(device, DescriptorOp::Update);
+     auto flush = [&]() {
+         if (!query.header.count && !query.header.extra) return true;
+-        if (query.submit() != VK_SUCCESS) return false;
++        if (!query.header.extra) {
++            auto* c = get_client();
++            if (query.status != VK_SUCCESS || !c || !c->write_descriptors(query.header, query.bytes,
++                    static_cast<DeviceObject*>(device)->update_failed)) return false;
++        } else if (query.submit() != VK_SUCCESS) return false;
+         query.bytes.resize(sizeof(query.header));
+         query.header.count = query.header.extra = 0;
+         return true;
+@@ -256,7 +397,7 @@
+     // A void operation cannot return a transport error. Do not submit any
+     // further work with stale or partially updated descriptors on this device.
+     if (!update_descriptor_sets(device, writeCount, writes, copyCount, copies))
+-        static_cast<DeviceObject*>(device)->update_failed.store(true);
++        static_cast<DeviceObject*>(device)->update_failed->store(true);
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdBindDescriptorSets(VkInstance cmd, uint32_t bindPoint, uint64_t layout, uint32_t first,
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -134,7 +134,10 @@
+ };
+ static_assert(sizeof(VkPhysicalDeviceFeatures) == sizeof(pntvk::PhysicalDeviceFeaturesPayload));
+ 
++#include "icd_descriptor_pool.hpp"
++
+ struct DeviceObject : DispatchableObject {
++    DescriptorPools descriptors;
+     uint32_t extensions = 0;
+     VkPhysicalDeviceFeatures enabled{};
+     // A pipeline can ignore state pointers for attachments not used by its
+@@ -142,7 +145,7 @@
+     struct PassUse { uint32_t colors; bool depth; };
+     std::mutex passes_mu;
+     std::unordered_map<uint64_t, std::vector<PassUse>> passes;
+-    std::atomic<bool> update_failed{false};
++    std::shared_ptr<std::atomic<bool>> update_failed = std::make_shared<std::atomic<bool>>(false);
+     std::mutex views_mu;
+     std::unordered_map<uint64_t, void*> views;
+ 
+@@ -1124,7 +1127,7 @@
+     const pntvk::ResetCommandPoolReq req{dev->remote_handle, pool, 0, 0};
+     auto* c = get_client();
+     if (!c || !c->query(pntvk::Op::TrimCommandPool, &req, sizeof(req), nullptr, 0))
+-        dev->update_failed = true;
++        dev->update_failed->store(true);
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkDeviceWaitIdle(VkInstance device) {
+@@ -1132,7 +1135,7 @@
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    return c->device_wait_idle(dev->remote_handle) && !static_cast<DeviceObject*>(device)->update_failed.load()
++    return c->device_wait_idle(dev->remote_handle) && !static_cast<DeviceObject*>(device)->update_failed->load()
+                ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+ }
+ 
+@@ -1156,7 +1159,7 @@
+     if (!queue) return VK_ERROR_INITIALIZATION_FAILED;
+     auto* q = static_cast<DispatchableObject*>(queue);
+     auto* c = get_client();
+-    if (!c || c->is_lost() || !q->queue_owner || q->queue_owner->update_failed.load()) return VK_ERROR_DEVICE_LOST;
++    if (!c || c->is_lost() || !q->queue_owner || q->queue_owner->update_failed->load()) return VK_ERROR_DEVICE_LOST;
+     // vkQueueBindSparse requires VK_QUEUE_SPARSE_BINDING_BIT even for
+     // semaphore-only batches. No bridge queue exposes that capability.
+     // Reject before consuming waits, signaling a fence or reading bindings.
+@@ -1168,7 +1171,7 @@
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    return c->queue_wait_idle(dev->remote_handle) && !dev->queue_owner->update_failed.load()
++    return c->queue_wait_idle(dev->remote_handle) && !dev->queue_owner->update_failed->load()
+                ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+ }
+ 
+diff --git a/driver/vulkan/icd_maps.hpp b/driver/vulkan/icd_maps.hpp
+--- a/driver/vulkan/icd_maps.hpp
++++ b/driver/vulkan/icd_maps.hpp
+@@ -60,7 +60,7 @@
+     if (!dev->close_view(memory)) return;
+     ObjectQuery query;
+     query.append(pntvk::DestroyResourceReq{dev->remote_handle, memory});
+-    if (query.send(pntvk::Op::UnmapAllocation, nullptr, 0) != VK_SUCCESS) dev->update_failed.store(true);
++    if (query.send(pntvk::Op::UnmapAllocation, nullptr, 0) != VK_SUCCESS) dev->update_failed->store(true);
+ }
+ 
+ VkResult sync_mapped(VkInstance device, uint32_t count, const VkMappedMemoryRangeAbi* ranges, bool flush) {
+diff --git a/driver/vulkan/icd_submit.hpp b/driver/vulkan/icd_submit.hpp
+--- a/driver/vulkan/icd_submit.hpp
++++ b/driver/vulkan/icd_submit.hpp
+@@ -5,7 +5,8 @@
+     if (!queue || (count && !submits)) return VK_ERROR_INITIALIZATION_FAILED;
+     auto* q = static_cast<DispatchableObject*>(queue);
+     auto* c = get_client();
+-    if (!c || !q->queue_owner || q->queue_owner->update_failed.load()) return VK_ERROR_DEVICE_LOST;
++    if (c) c->flush_writes();
++    if (!c || !q->queue_owner || q->queue_owner->update_failed->load()) return VK_ERROR_DEVICE_LOST;
+     if (submission_size(count, 0, 0, 0) > kMaxCommandBytes) return VK_ERROR_OUT_OF_HOST_MEMORY;
+     u64 waits = 0, commands = 0, signals = 0;
+     for (u32 i = 0; i < count; ++i) {
