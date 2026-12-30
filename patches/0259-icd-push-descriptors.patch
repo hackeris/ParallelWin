@@ -1,0 +1,1025 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 29;
++constexpr u32 kProtocolVersion = 30;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -312,6 +312,9 @@
+ // between writes, without splitting one write across consecutive bindings.
+ constexpr u32 kMaxBoundSets = 32;
+ constexpr u32 kMaxSlotsPerSet = 2048;
++// Guaranteed by the command buffer's private descriptor arena. Never
++// expose the native limit when guest descriptors may require extra slots.
++constexpr u32 kMaxPushDescriptors = 32;
+ enum class DescriptorOp : u32 {
+     CreateSampler, DestroySampler, CreateBufferView, DestroyBufferView,
+     CreateLayout, DestroyLayout, CreatePool, DestroyPool, ResetPool, Allocate, Free, Update, QueryLayout,
+@@ -351,6 +354,11 @@
+     u64 source, target;
+     u32 src_binding, src_element, dst_binding, dst_element, count, reserved;
+ };
++struct DescriptorPush {
++    u64 layout;
++    u32 set, bind_point, count, reserved;  // followed by inline writes
++};
++static_assert(sizeof(DescriptorPush) == 24);
+ struct DescriptorBind {
+     u64 layout;
+     u32 first, count, offsets, bind_point;
+@@ -385,7 +393,7 @@
+     SetEvent, ResetEvent, WaitEvents,
+     BeginQuery, EndQuery, ResetQueryPool, CopyQueryPoolResults, WriteTimestamp,
+     SetStencilCompareMask, SetStencilWriteMask, SetStencilReference, ClearDepthStencil,
+-    PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ResolveImage, ClearColor, FillBuffer, UpdateBuffer,
++    PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ResolveImage, ClearColor, FillBuffer, UpdateBuffer, PushDescriptors,
+ };
+ 
+ enum class QueryAction : u32 { Create, Destroy, Read };
+@@ -565,7 +573,8 @@
+ constexpr u32 kStorage16 = 1u << 11;
+ constexpr u32 kStorage8 = 1u << 12;
+ constexpr u32 kFloat16Int8 = 1u << 13;
+-constexpr u32 kProperties2Dependencies = kMaintenance3 | kStorage16 | kStorage8 | kFloat16Int8;
++constexpr u32 kPushDescriptor = 1u << 14;
++constexpr u32 kProperties2Dependencies = kMaintenance3 | kStorage16 | kStorage8 | kFloat16Int8 | kPushDescriptor;
+ 
+ // These independent feature bits follow each extension structure's
+ // VkBool32 field order. No application pNext pointers cross the wire.
+diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
+--- a/driver/vulkan/descriptors.hpp
++++ b/driver/vulkan/descriptors.hpp
+@@ -8,6 +8,7 @@
+         T object;
+     };
+ 
++    struct Sampler : Object<VkSampler> { SamplerWire definition; };
+     struct TexelView : Object<VkBufferView> {
+         MemorySlice range;
+     };
+@@ -21,6 +22,26 @@
+         std::vector<Binding> bindings;
+         std::vector<u32> dynamic;
+         u32 slots = 0;
++        bool push = false;
++        std::map<u32, std::vector<SamplerWire>> sampler_keys;
++
++        // Compatible layouts need not share a handle or creation order.
++        bool matches(const Layout& rhs) const {
++            if (this == &rhs) return true;
++            if (push != rhs.push || slots != rhs.slots || bindings.size() != rhs.bindings.size() ||
++                sampler_keys.size() != rhs.sampler_keys.size()) return false;
++            for (size_t i = 0; i < bindings.size(); ++i) {
++                const auto& a = bindings[i];
++                const auto& b = rhs.bindings[i];
++                if (a.binding != b.binding || a.type != b.type || a.count != b.count || a.stages != b.stages) return false;
++            }
++            for (const auto& [binding, list] : sampler_keys) {
++                auto it = rhs.sampler_keys.find(binding);
++                if (it == rhs.sampler_keys.end() || it->second.size() != list.size() ||
++                    std::memcmp(list.data(), it->second.data(), list.size() * sizeof(SamplerWire))) return false;
++            }
++            return true;
++        }
+ 
+         void index(const VkPhysicalDeviceFeatures& enabled) {
+             // Classify each binding once. Regular sampled images and layouts
+@@ -127,7 +148,7 @@
+         return sampler;
+     }
+ 
+-    HandleTable<Object<VkSampler>> samplers;
++    HandleTable<Sampler> samplers;
+     HandleTable<TexelView> views;
+     HandleTable<Layout> layouts;
+     HandleTable<Pool> pools;
+@@ -148,8 +169,14 @@
+     std::vector<VkBufferView> texels;
+     std::vector<u32> offsets;
+ 
++    struct Increment {
++        std::shared_ptr<Set> target;
++        const Set* previous;
++        u64 defined;
++    };
++
+     template<class Host>
+-    bool update(Host& host, VkDevice device, const DescriptorReq& req, RecordReader r) {
++    bool update(Host& host, VkDevice device, const DescriptorReq& req, RecordReader r, Increment* push = nullptr) {
+         if (u64(req.count) * sizeof(DescriptorWrite) + u64(req.extra) * sizeof(DescriptorCopy) > r.left) return false;
+         writes.clear();
+         copies.clear();
+@@ -159,14 +186,22 @@
+         buffers.clear();
+         texels.clear();
+         const auto capacity = r.left / sizeof(DescriptorValue);
++        u64 changed = 0;
+         for (auto& w : writes) {
+             DescriptorWrite wire{};
+             if (!r.take(wire) || !wire.count || wire.count > r.left / sizeof(DescriptorValue) ||
+                 !supported_descriptor(wire.type)) return false;
+-            auto set = owned(sets, wire.set, req.device);
++            auto set = push ? push->target : owned(sets, wire.set, req.device);
+             if (!set) return false;
+             const u32 first = set->layout->start(wire.binding, wire.element, wire.count);
+             if (first == UINT32_MAX) return false;
++            if (push) {
++                if (wire.set || wire.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
++                    wire.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
++                    (wire.type == VK_DESCRIPTOR_TYPE_SAMPLER && set->layout->has_sampler(wire.binding))) return false;
++                static_assert(kMaxPushDescriptors < 64);
++                changed |= ((u64(1) << wire.count) - 1) << first;
++            }
+             if (set->shadow) set->shadow->invalidate();
+             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+             w.dstSet = set->object;
+@@ -261,10 +296,13 @@
+             c.descriptorCount = wire.count;
+         }
+         if (r.left) return false;
+-        vkUpdateDescriptorSets(device, req.count, writes.data(), req.extra, copies.data());
++        if (push) inherit(*push, changed);
++        if (req.count || !copies.empty())
++            vkUpdateDescriptorSets(device, req.count, writes.data(), u32(copies.size()), copies.data());
+         return true;
+     }
+ 
++    void inherit(Increment& push, u64 changed);
+     static i32 reply(std::vector<u8>& out, VkResult result, u64 handle = 0, u32 count = 0) {
+         const DescriptorReply response{result, 0};
+         out.assign(sizeof(response) + count * sizeof(u64), 0);
+@@ -274,12 +312,14 @@
+     }
+ 
+     i32 layout_request(VkDevice device, const DescriptorReq& req, RecordReader r, std::vector<u8>& out,
+-                       const VkPhysicalDeviceFeatures& enabled, const cube_array::Support* shadow,
++                       const VkPhysicalDeviceFeatures& enabled, bool allow_push, const cube_array::Support* shadow,
+                        PFN_vkGetDescriptorSetLayoutSupport query) {
+         const bool check = req.op == DescriptorOp::QueryLayout;
++        if (req.flags && (!allow_push || req.flags != VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)) return -1;
+         if (check && !query) return reply(out, VK_ERROR_EXTENSION_NOT_PRESENT);
+         if (req.count > r.left / sizeof(LayoutBindingWire)) return -1;
+         auto st = std::make_shared<Layout>();
++        st->push = req.flags != 0;
+         st->owner_device = req.device;
+         st->device = device;
+         std::vector<VkDescriptorSetLayoutBinding> bindings(req.count);
+@@ -290,6 +330,8 @@
+             if (!r.take(wire) || wire.count > kMaxSlotsPerSet - slots ||
+                 (wire.count && !supported_descriptor(wire.type))) return -1;
+             slots += wire.count;
++            if (st->push && (slots > kMaxPushDescriptors || wire.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
++                             wire.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)) return -1;
+             b.binding = wire.binding;
+             b.descriptorType = VkDescriptorType(wire.type);
+             b.descriptorCount = wire.count;
+@@ -306,6 +348,7 @@
+                     auto sampler = owned(samplers, handle, req.device);
+                     if (!sampler) return -1;
+                     immutable.push_back(sampler->object);
++                    if (allow_push) st->sampler_keys[b.binding].push_back(sampler->definition);
+                 }
+                 b.pImmutableSamplers = immutable.data() + start;
+             }
+@@ -348,6 +391,7 @@
+         for (u32 i = 0; i < req.count; ++i) {
+             u64 handle = 0;
+             if (!r.take(handle) || !(sources[i] = owned(layouts, handle, req.device))) return -1;
++            if (sources[i]->push) return -1;
+             native[i] = sources[i]->object;
+             has_variable_count |= bool(sources[i]->shadow);
+         }
+@@ -410,13 +454,15 @@
+     }
+ 
+ public:
+-    VkDescriptorSetLayout layout(u64 handle, u64 device, cube_array::Layouts& shadow, u32 index) {
++    struct PushState;
++    struct PushPlan;
++    std::shared_ptr<Layout> layout(u64 handle, u64 device, cube_array::Layouts& shadow, u32 index) {
+         auto st = owned(layouts, handle, device);
+         if (st && st->shadow) {
+             shadow.resize(index + 1);
+             shadow[index] = st->shadow;
+         }
+-        return st ? st->object : VK_NULL_HANDLE;
++        return st;
+     }
+ 
+     bool bind(VkCommandBuffer cmd, VkPipelineLayout layout, u64 device, const DescriptorBind& req, RecordReader r,
+@@ -438,6 +484,11 @@
+             bound[i] = std::move(set);
+         }
+         if (dynamic_count != req.offsets || !r.array(req.offsets, offsets) || r.left) return false;
++        return bind_resolved(cmd, layout, req, usage, native, bound);
++    }
++
++    bool bind_resolved(VkCommandBuffer cmd, VkPipelineLayout layout, const DescriptorBind& req, CommandUsage& usage,
++                       const VkDescriptorSet* native, const std::shared_ptr<Set>* bound) {
+         // Vulkan 1.0 sets cannot be updated after binding without invalidating
+         // the command buffer. Capture the ranges now, but charge them on draw.
+         auto& descriptors = usage.descriptors[req.bind_point];
+@@ -514,7 +565,8 @@
+             ci.maxLod = wire.max_lod;
+             ci.borderColor = VkBorderColor(wire.border);
+             ci.unnormalizedCoordinates = wire.unnormalized;
+-            auto st = std::make_shared<Object<VkSampler>>();
++            auto st = std::make_shared<Sampler>();
++            st->definition = wire;
+             st->owner_device = req.device;
+             st->device = device;
+             auto rc = vkCreateSampler(device, &ci, nullptr, &st->object);
+@@ -540,7 +592,7 @@
+         }
+         case DescriptorOp::QueryLayout:
+         case DescriptorOp::CreateLayout:
+-            return layout_request(device, req, r, out, owner->enabled,
++            return layout_request(device, req, r, out, owner->enabled, owner->extensions & kPushDescriptor,
+                                   owner->enabled.imageCubeArray && owner->physical->shadow ? &owner->physical->shadow : nullptr,
+                                   (owner->extensions & kMaintenance3) ? owner->physical->layout_support : nullptr);
+         case DescriptorOp::CreatePool: {
+@@ -583,7 +635,9 @@
+         case DescriptorOp::DestroyLayout: {
+             auto st = owned(layouts, req.object, req.device);
+             if (!st || r.left) return -1;
+-            if (!st->shadow) {
++            // A recorded push may allocate its first native snapshot after
++            // the public layout handle was destroyed by the application.
++            if (!st->shadow && !st->push) {
+                 vkDestroyDescriptorSetLayout(device, st->object, nullptr);
+                 st->object = VK_NULL_HANDLE;
+             }
+diff --git a/driver/vulkan/icd_descriptor_pool.hpp b/driver/vulkan/icd_descriptor_pool.hpp
+--- a/driver/vulkan/icd_descriptor_pool.hpp
++++ b/driver/vulkan/icd_descriptor_pool.hpp
+@@ -43,10 +43,29 @@
+ };
+ 
+ struct DescriptorLayout : DescriptorBudget {
++    bool push = false;
+     std::vector<uint32_t> immutable;
+ };
+ 
++// Keep only the fields needed to skip ignored caller pointers, even
++// after destruction of the original descriptor set layout.
++struct PushLayoutInfo {
++    uint32_t index = pntvk::kMaxBoundSets;
++    std::vector<uint32_t> immutable;
++    bool fixed(uint32_t binding) const {
++        return std::find(immutable.begin(), immutable.end(), binding) != immutable.end();
++    }
++};
++
+ struct DescriptorPools {
++    std::unordered_map<uint64_t, std::shared_ptr<PushLayoutInfo>> pushes;
++
++    std::shared_ptr<PushLayoutInfo> push_layout(uint64_t handle, uint32_t set) {
++        std::lock_guard lock(mutex);
++        auto it = pushes.find(handle);
++        return it != pushes.end() && it->second->index == set ? it->second : nullptr;
++    }
++
+     std::mutex mutex;
+     std::unordered_map<uint64_t, DescriptorLayout> layouts;
+     std::unordered_map<uint64_t, DescriptorStock> pools;
+diff --git a/driver/vulkan/icd_descriptor_template.hpp b/driver/vulkan/icd_descriptor_template.hpp
+--- a/driver/vulkan/icd_descriptor_template.hpp
++++ b/driver/vulkan/icd_descriptor_template.hpp
+@@ -26,6 +26,19 @@
+         bool immutable;
+     };
+     std::vector<Entry> entries;
++    uint32_t bind_point = 0;
++    uint32_t push_set = pntvk::kMaxBoundSets;
++
++    bool expand(DescriptorUpdates& writes, uint64_t set, const void* data) const {
++        for (const auto& entry : entries) {
++            const auto& e = entry.spec;
++            if (writes.cmd && entry.immutable && e.descriptorType == 0) continue;
++            const auto* first = static_cast<const uint8_t*>(data) + e.offset;
++            if (!writes.write({set, e.dstBinding, e.dstArrayElement, e.descriptorType, e.descriptorCount},
++                              first, e.stride, entry.immutable)) return false;
++        }
++        return writes.flush();
++    }
+ };
+ 
+ VkResult VKAPI_CALL pnt_vkCreateDescriptorUpdateTemplateKHR(VkInstance device,
+@@ -34,19 +47,27 @@
+     *out = 0;
+     auto* dev = static_cast<DeviceObject*>(device);
+     if (!(dev->extensions & kTemplateExtension)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+-    if (ci->flags || ci->templateType) return VK_ERROR_FEATURE_NOT_PRESENT;  // No push descriptors.
+-    if (!ci->descriptorSetLayout || !ci->entryCount || !ci->entries)
+-        return VK_ERROR_INITIALIZATION_FAILED;
+-    // Snapshot only the immutable sampler bindings used while expanding writes.
++    const bool push = ci->templateType == 1;
++    if (ci->flags || (ci->templateType && !push)) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (!ci->entryCount || !ci->entries) return VK_ERROR_INITIALIZATION_FAILED;
++    auto update = std::make_shared<DescriptorTemplate>();
++    // For a push template descriptorSetLayout is ignored. Do not retain
++    // either handle: callers can provide an equivalent layout at recording.
+     std::vector<uint32_t> immutable;
+-    {
+-        auto& cache = dev->descriptors;
++    auto& cache = dev->descriptors;
++    if (push) {
++        if (!(dev->extensions & pntvk::kPushDescriptor)) return VK_ERROR_EXTENSION_NOT_PRESENT;
++        auto meta = cache.push_layout(ci->pipelineLayout, ci->set);
++        if (!meta || ci->pipelineBindPoint > 1) return VK_ERROR_INITIALIZATION_FAILED;
++        update->bind_point = ci->pipelineBindPoint;
++        update->push_set = ci->set;
++        immutable = meta->immutable;
++    } else {
+         std::lock_guard guard(cache.mutex);
+         auto it = cache.layouts.find(ci->descriptorSetLayout);
+-        if (it == cache.layouts.end()) return VK_ERROR_INITIALIZATION_FAILED;
++        if (it == cache.layouts.end() || it->second.push) return VK_ERROR_INITIALIZATION_FAILED;
+         immutable = it->second.immutable;
+     }
+-    auto update = std::make_shared<DescriptorTemplate>();
+     update->entries.reserve(ci->entryCount);
+     for (uint32_t i = 0; i < ci->entryCount; ++i) {
+         const auto& item = ci->entries[i];
+@@ -71,21 +92,42 @@
+     if (!device) return;
+     auto* dev = static_cast<DeviceObject*>(device);
+     const auto update = dev->templates.get(handle);
+-    if (update && data && set) {
++    if (update && data && set && update->push_set == pntvk::kMaxBoundSets) {
+         DescriptorUpdates writes(device);
+-        bool ok = true;
+-        for (const auto& entry : update->entries) {
+-            const auto& e = entry.spec;
+-            const auto* first = static_cast<const uint8_t*>(data) + e.offset;
+-            if (!writes.write({set, e.dstBinding, e.dstArrayElement, e.descriptorType, e.descriptorCount},
+-                              first, e.stride, entry.immutable)) {
+-                ok = false;
+-                break;
+-            }
+-        }
+-        if (ok && writes.flush()) return;
++        if (update->expand(writes, set, data)) return;
+     }
+     dev->update_failed->store(true);
++}
++
++void VKAPI_CALL pnt_vkCmdPushDescriptorSetKHR(VkInstance cmd, uint32_t bind, uint64_t layout, uint32_t set,
++                                               uint32_t count, const VkWriteDescriptorSetAbi* info) {
++    if (!cmd) return;
++    auto* obj = static_cast<CommandObject*>(cmd);
++    auto meta = obj->device->descriptors.push_layout(layout, set);
++    if (!meta || bind > 1 || (count && !info)) return obj->fail(VK_ERROR_INITIALIZATION_FAILED);
++    DescriptorUpdates writes(obj, bind, layout, set);
++    for (uint32_t i = 0; i < count; ++i)
++        if (!writes.write(info[i], meta.get())) return obj->fail(VK_ERROR_INITIALIZATION_FAILED);
++    if (!writes.flush()) obj->fail(VK_ERROR_INITIALIZATION_FAILED);
++}
++
++void VKAPI_CALL pnt_vkCmdPushDescriptorSetWithTemplateKHR(VkInstance cmd, uint64_t handle, uint64_t layout,
++                                                           uint32_t set, const void* data) {
++    if (!cmd) return;
++    auto* obj = static_cast<CommandObject*>(cmd);
++    auto update = obj->device->templates.get(handle);
++    if (!update || !data || set >= pntvk::kMaxBoundSets || update->push_set != set)
++        return obj->fail(VK_ERROR_INITIALIZATION_FAILED);
++    DescriptorUpdates writes(obj, update->bind_point, layout, set);
++    if (!update->expand(writes, 0, data)) obj->fail(VK_ERROR_INITIALIZATION_FAILED);
++}
++
++PFN_vkVoidFunction push_proc(const char* name, bool templates) {
++    if (!std::strcmp(name, "vkCmdPushDescriptorSetKHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPushDescriptorSetKHR);
++    if (templates && !std::strcmp(name, "vkCmdPushDescriptorSetWithTemplateKHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPushDescriptorSetWithTemplateKHR);
++    return nullptr;
+ }
+ 
+ PFN_vkVoidFunction template_proc(const char* name) {
+diff --git a/driver/vulkan/icd_descriptors.hpp b/driver/vulkan/icd_descriptors.hpp
+--- a/driver/vulkan/icd_descriptors.hpp
++++ b/driver/vulkan/icd_descriptors.hpp
+@@ -138,13 +138,18 @@
+ VkResult layout_request(VkInstance device, const VkDescriptorSetLayoutCreateInfoAbi* ci, uint64_t* out) {
+     using namespace pntvk;
+     if (!device || !ci || (ci->bindingCount && !ci->pBindings)) return VK_ERROR_INITIALIZATION_FAILED;
+-    if (ci->flags) return VK_ERROR_FEATURE_NOT_PRESENT;
++    const bool push = ci->flags == 1;  // VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR
++    if (ci->flags && (!push || !(static_cast<DeviceObject*>(device)->extensions & kPushDescriptor)))
++        return VK_ERROR_FEATURE_NOT_PRESENT;
+     DescriptorQuery query(device, out ? DescriptorOp::CreateLayout : DescriptorOp::QueryLayout);
++    query.header.flags = ci->flags;
+     uint32_t slots = 0;
+     for (uint32_t i = 0; i < ci->bindingCount; ++i) {
+         const auto& b = ci->pBindings[i];
+         if (!b.descriptorCount) continue;
+         if (!supported_descriptor(b.descriptorType)) return VK_ERROR_FEATURE_NOT_PRESENT;
++        if (push && (b.descriptorType == 8 || b.descriptorType == 9 || b.descriptorCount > kMaxPushDescriptors - slots))
++            return VK_ERROR_FEATURE_NOT_PRESENT;
+         if (b.descriptorCount > kMaxSlotsPerSet - slots) return VK_ERROR_OUT_OF_HOST_MEMORY;
+         slots += b.descriptorCount;
+         ++query.header.count;
+@@ -171,6 +176,7 @@
+     if (rc == VK_SUCCESS) {
+         DescriptorLayout budget{};
+         budget.sets = 1;
++        budget.push = ci->flags != 0;
+         for (uint32_t i = 0; i < ci->bindingCount; ++i) {
+             const auto& item = ci->pBindings[i];
+             if (item.descriptorCount) budget.add(item.descriptorType, item.descriptorCount);
+@@ -360,13 +366,28 @@
+ // records can have arbitrary byte offsets and a zero or padded stride.
+ struct DescriptorUpdates : DescriptorQuery {
+     DeviceObject* const owner;
++    CommandObject* cmd = nullptr;
++    pntvk::DescriptorPush push{};
+ 
+     explicit DescriptorUpdates(VkInstance device)
+         : DescriptorQuery(device, pntvk::DescriptorOp::Update), owner(static_cast<DeviceObject*>(device)) {}
+ 
++    DescriptorUpdates(CommandObject* obj, uint32_t bind, uint64_t layout, uint32_t set)
++        : DescriptorUpdates(obj->device) {
++        cmd = obj;
++        push = {layout, set, bind, 0, 0};
++    }
++
+     bool flush() {
+-        if (!header.count && !header.extra) return true;
+-        if (!header.extra) {
++        if (!cmd && !header.count && !header.extra) return true;
++        if (cmd) {
++            if (status != VK_SUCCESS || header.extra) return false;
++            push.count = header.count;
++            const auto n = bytes.size() - sizeof(header);
++            auto* out = cmd->append(pntvk::RecordOp::PushDescriptors, push, n);
++            if (!out) return false;
++            std::memcpy(out, bytes.data() + sizeof(header), n);
++        } else if (!header.extra) {
+             auto* c = get_client();
+             if (status != VK_SUCCESS || !c || !c->write_descriptors(header, bytes, owner->update_failed))
+                 return false;
+@@ -378,7 +399,11 @@
+ 
+     bool write(pntvk::DescriptorWrite w, const void* first, size_t stride, bool immutable = false) {
+         using namespace pntvk;
+-        if (!first || !supported_descriptor(w.type) || !w.count || w.count > kMaxSlotsPerSet) return false;
++        // An immutable sampler-only push ignores pImageInfo completely.
++        // Allocation of the private set installs its immutable sampler.
++        if (cmd && immutable && w.type == 0) return true;
++        if (!first || !supported_descriptor(w.type) || !w.count || w.count > (cmd ? kMaxPushDescriptors : kMaxSlotsPerSet))
++            return false;
+         const size_t size = sizeof(w) + w.count * sizeof(DescriptorValue);
+         if (size > kMaxQueryBytes - bytes.size() && !flush()) return false;
+         ++header.count;
+@@ -407,6 +432,18 @@
+         }
+         return status == VK_SUCCESS;
+     }
++
++    bool write(const VkWriteDescriptorSetAbi& w, const PushLayoutInfo* layout = nullptr) {
++        const pntvk::DescriptorWrite item{layout ? 0 : w.dstSet, w.dstBinding, w.dstArrayElement,
++                                          w.descriptorType, w.descriptorCount};
++        if (item.type <= 3 || item.type == 10) {
++            const bool fixed = layout && item.type <= 1 && layout->fixed(w.dstBinding);
++            if (fixed && item.type == 0) return true;
++            return write(item, w.pImageInfo, sizeof(VkDescriptorImageInfoAbi), fixed);
++        }
++        if (item.type <= 5) return write(item, w.pTexelBufferView, sizeof(uint64_t));
++        return write(item, w.pBufferInfo, sizeof(VkDescriptorBufferInfoAbi));
++    }
+ };
+ 
+ bool update_descriptor_sets(VkInstance device, uint32_t writeCount, const VkWriteDescriptorSetAbi* writes,
+@@ -415,15 +452,8 @@
+     if ((writeCount && !writes) || (copyCount && !copies)) return false;
+     DescriptorUpdates query(device);
+     // Vulkan orders writes before copies, even across packet boundaries.
+-    for (uint32_t i = 0; i < writeCount; ++i) {
+-        const auto& w = writes[i];
+-        const DescriptorWrite item{w.dstSet, w.dstBinding, w.dstArrayElement, w.descriptorType, w.descriptorCount};
+-        if (item.type <= 3 || item.type == 10) {
+-            if (!query.write(item, w.pImageInfo, sizeof(VkDescriptorImageInfoAbi))) return false;
+-        } else if (item.type <= 5) {
+-            if (!query.write(item, w.pTexelBufferView, sizeof(uint64_t))) return false;
+-        } else if (!query.write(item, w.pBufferInfo, sizeof(VkDescriptorBufferInfoAbi))) return false;
+-    }
++    for (uint32_t i = 0; i < writeCount; ++i)
++        if (!query.write(writes[i])) return false;
+     for (uint32_t i = 0; i < copyCount; ++i) {
+         const auto& c = copies[i];
+         if (sizeof(DescriptorCopy) > kMaxQueryBytes - query.bytes.size() && !query.flush()) return false;
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -534,6 +534,7 @@
+     {pntvk::kStorage8, {"VK_KHR_8bit_storage", 1}},
+     {pntvk::kFloat16Int8, {"VK_KHR_shader_float16_int8", 1}},
+     {kTemplateExtension, {"VK_KHR_descriptor_update_template", 1}},
++    {pntvk::kPushDescriptor, {"VK_KHR_push_descriptor", 2}},
+ };
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+@@ -1452,15 +1453,40 @@
+     query.append(pntvk::PipelineLayoutReq{handle_of(device), ci->setLayoutCount, ci->pushConstantRangeCount});
+     query.append_bytes(ci->pSetLayouts, uint64_t(ci->setLayoutCount) * sizeof(uint64_t));
+     query.append_bytes(ci->pPushConstantRanges, uint64_t(ci->pushConstantRangeCount) * pntvk::kPushRangeBytes);
+-    return query.create(pntvk::Op::CreatePipelineLayout, pLayout);
++    auto* dev = static_cast<DeviceObject*>(device);
++    std::shared_ptr<PushLayoutInfo> push;
++    if (dev->extensions & pntvk::kPushDescriptor) {
++        if (ci->setLayoutCount && !ci->pSetLayouts) return VK_ERROR_INITIALIZATION_FAILED;
++        auto& cache = dev->descriptors;
++        std::lock_guard lock(cache.mutex);
++        for (uint32_t i = 0; i < ci->setLayoutCount; ++i) {
++            auto it = cache.layouts.find(ci->pSetLayouts[i]);
++            if (it == cache.layouts.end()) return VK_ERROR_INITIALIZATION_FAILED;
++            if (!it->second.push) continue;
++            if (push) return VK_ERROR_FEATURE_NOT_PRESENT;
++            push = std::make_shared<PushLayoutInfo>();
++            push->index = i;
++            push->immutable = it->second.immutable;
++        }
++    }
++    const auto rc = query.create(pntvk::Op::CreatePipelineLayout, pLayout);
++    if (rc == VK_SUCCESS && push) {
++        auto& cache = dev->descriptors;
++        std::lock_guard lock(cache.mutex);
++        cache.pushes.emplace(*pLayout, std::move(push));
++    }
++    return rc;
+ }
+ 
+ void VKAPI_CALL pnt_vkDestroyPipelineLayout(VkInstance device, uint64_t layout, const void*) {
+     if (!device || !layout) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-        (void)c->destroy_pipeline_layout(dev->remote_handle, layout);
+-    }
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (dev->extensions & pntvk::kPushDescriptor) {
++        auto& cache = dev->descriptors;
++        std::lock_guard lock(cache.mutex);
++        cache.pushes.erase(layout);
++    }
++    if (auto* c = get_client()) (void)c->destroy_pipeline_layout(dev->remote_handle, layout);
+ }
+ 
+ void VKAPI_CALL pnt_vkDestroyPipeline(VkInstance device, uint64_t pipeline, const void*) {
+@@ -1482,6 +1508,7 @@
+         auto obj = std::make_shared<CommandObject>();
+         obj->client = c;
+         obj->owner_device = dev->remote_handle;
++        obj->device = dev;
+         obj->pool = ai->commandPool;
+         obj->depth_bias_clamp = dev->enabled.depthBiasClamp;
+         obj->precise = dev->enabled.occlusionQueryPrecise;
+@@ -1956,6 +1983,8 @@
+         if (auto fn = memory_requirements_proc(name)) return fn;
+     if (dev->extensions & pntvk::kBindMemory2)
+         if (auto fn = memory_binding_proc(name)) return fn;
++    if (dev->extensions & pntvk::kPushDescriptor)
++        if (auto fn = push_proc(name, (dev->extensions & kTemplateExtension) != 0)) return fn;
+     if (dev->extensions & kTemplateExtension)
+         if (auto fn = template_proc(name)) return fn;
+     return dev->support.formats ? wsi::device_proc(name) : nullptr;
+@@ -2005,6 +2034,8 @@
+             return extension_available(*instance, pntvk::kMemoryRequirements2) ? fn : nullptr;
+         if (auto fn = memory_binding_proc(name))
+             return extension_available(*instance, pntvk::kBindMemory2) ? fn : nullptr;
++        if (auto fn = push_proc(name, true))
++            return extension_available(*instance, pntvk::kPushDescriptor) ? fn : nullptr;
+         if (auto fn = template_proc(name))
+             return extension_available(*instance, kTemplateExtension) ? fn : nullptr;
+         if (auto fn = wsi::device_proc(name))
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -142,6 +142,11 @@
+     if (!physical) return;
+     using feature_chain::Header;
+     for (auto* node = static_cast<Header*>(out->pNext); node; node = static_cast<Header*>(node->pNext)) {
++        if (node->sType == 1000080000 && (physical->extensions & pntvk::kPushDescriptor)) {
++            // VkPhysicalDevicePushDescriptorPropertiesKHR ends in a single
++            // uint32_t. Leave the following ABI padding untouched.
++            std::memcpy(reinterpret_cast<uint8_t*>(node) + sizeof(Header), &pntvk::kMaxPushDescriptors, sizeof(uint32_t));
++        }
+         if (node->sType == kMaintenance3Properties && (physical->extensions & pntvk::kMaintenance3)) {
+             auto* limits = reinterpret_cast<VkPhysicalDeviceMaintenance3PropertiesAbi*>(node);
+             limits->maxPerSetDescriptors = physical->maintenance3.guaranteed_slots;
+diff --git a/driver/vulkan/icd_recording.hpp b/driver/vulkan/icd_recording.hpp
+--- a/driver/vulkan/icd_recording.hpp
++++ b/driver/vulkan/icd_recording.hpp
+@@ -1,6 +1,7 @@
+ // The command buffer, not the calling thread, owns pending records. Never
+ // retain caller pointers after a vkCmd* call, including pData and barriers.
+ struct CommandObject : DispatchableObject {
++    DeviceObject* device = nullptr;
+     uint64_t pool = 0;
+     bool secondary = false, depth_bias_clamp = false, precise = false, multi_draw = false;
+     pntvk::IcdClient* client = nullptr;
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -278,7 +278,12 @@
+     VkFramebuffer fb = VK_NULL_HANDLE;
+ };
+ 
++#include "record_reader.hpp"
++#include "descriptors.hpp"
++#include "push_descriptors.hpp"
++
+ struct PipelineLayoutState {
++    std::shared_ptr<DescriptorResources::PushPlan> push_plan;
+     cube_array::Layouts shadow;
+     draw_parameters::Layout parameters;
+     ~PipelineLayoutState() {
+@@ -302,6 +307,7 @@
+ };
+ 
+ struct CommandBufferState {
++    std::unique_ptr<DescriptorResources::PushState> pushes;
+     u64 present_image = 0, present_buffer = 0;
+     draw_parameters::Binding parameters;
+     CommandUsage usage;
+@@ -337,6 +343,7 @@
+         ++revision;
+         present_image = present_buffer = 0;
+         children.clear();
++        pushes.reset();
+         usage.reset();
+         parameters = {};
+         clear_fragments();
+@@ -358,7 +365,6 @@
+ #include "memory_binding.hpp"
+ #include "recording.hpp"
+ #include "attachments.hpp"
+-#include "descriptors.hpp"
+ #include "events.hpp"
+ #include "submission.hpp"
+ #include "pipeline_cache.hpp"
+@@ -447,6 +453,7 @@
+             st->device = pd;
+             vkGetPhysicalDeviceProperties(pd, &st->props);
+             st->features = supported_features(pd, st->props);
++            st->extensions |= kPushDescriptor;  // Emulated on core descriptor sets in command buffers.
+             if (st->format_api.load(instance, pd, std::min(api_version, st->props.apiVersion)))
+                 st->extensions |= kImageFormatList;
+             if (std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_1) {
+@@ -2048,16 +2055,21 @@
+             PipelineLayoutReq req{};
+             std::vector<VkPushConstantRange> ranges;
+             if (!arrays.take(req) || req.set_count > kMaxBoundSets) return -1;
++            const u64 dh = req.device;
++            auto dev = devices.get(dh);
++            if (!dev) return -1;
+             auto st = std::make_shared<PipelineLayoutState>();
++            if (dev->extensions & kPushDescriptor) st->push_plan = std::make_shared<DescriptorResources::PushPlan>();
+             VkDescriptorSetLayout sets[kMaxBoundSets]{};
+             for (u32 i = 0; i < req.set_count; ++i) {
+                 u64 handle = 0;
+-                if (!arrays.take(handle) || !(sets[i] = descriptors.layout(handle, req.device, st->shadow, i))) return -1;
++                if (!arrays.take(handle)) return -1;
++                auto source = descriptors.layout(handle, req.device, st->shadow, i);
++                if (!source || (st->push_plan && !st->push_plan->add(source))) return -1;
++                sets[i] = source->object;
+             }
+             if (!arrays.array(req.push_count, ranges) || arrays.left) return -1;
+-            const u64 dh = req.device;
+-            auto dev = devices.get(dh);
+-            if (!dev) return -1;
++            if (st->push_plan) st->push_plan->constants = ranges;
+             if (!st->parameters.prepare(dev->draw_offset, ranges)) return -1;
+             VkPipelineLayoutCreateInfo lci{};
+             lci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+diff --git a/driver/vulkan/push_descriptors.hpp b/driver/vulkan/push_descriptors.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/push_descriptors.hpp
+@@ -0,0 +1,202 @@
++// VK_KHR_push_descriptor on ordinary Vulkan 1.0 descriptor sets. Each push
++// records a distinct immutable snapshot. Native pools belong to the command
++// buffer, so reset/re-record/free and secondary command buffers have exactly
++// the same retirement boundary as their draws. This also lets push layouts
++// share the cube-array workaround and mapped-memory tracking with normal sets.
++struct DescriptorResources::PushPlan {
++    std::vector<std::shared_ptr<Layout>> layouts;
++    std::vector<VkPushConstantRange> constants;
++    u32 index = kMaxBoundSets;
++
++    bool add(const std::shared_ptr<Layout>& layout) {
++        if (layout->push) {
++            if (index != kMaxBoundSets) return false;
++            index = u32(layouts.size());
++        }
++        layouts.push_back(layout);
++        return true;
++    }
++
++    bool compatible(const PushPlan& other, u32 last) const {
++        if (this == &other) return true;
++        if (last >= layouts.size() || last >= other.layouts.size() || constants.size() != other.constants.size()) return false;
++        for (u32 i = 0; i <= last; ++i)
++            if (!layouts[i]->matches(*other.layouts[i])) return false;
++        for (const auto& range : constants) {
++            if (std::none_of(other.constants.begin(), other.constants.end(), [&](const auto& r) {
++                return r.stageFlags == range.stageFlags && r.offset == range.offset && r.size == range.size;
++            })) return false;
++        }
++        return true;
++    }
++};
++
++// Copies follow writes in vkUpdateDescriptorSets. Never copy over a new
++// write, copy an uninitialized slot, or target an immutable sampler binding.
++inline void DescriptorResources::inherit(Increment& push, u64 changed) {
++    const u64 keep = push.defined & ~changed;
++    push.defined |= changed;
++    if (!keep || !push.previous) return;
++    auto& dst = *push.target;
++    for (const auto& b : dst.layout->bindings) {
++        for (u32 i = 0; i < b.count;) {
++            if (!(keep & (u64(1) << (b.first + i)))) { ++i; continue; }
++            const u32 start = i;
++            while (i < b.count && (keep & (u64(1) << (b.first + i)))) ++i;
++            dst.copy(b.first + start, *push.previous, b.first + start, i - start);
++            VkCopyDescriptorSet c{};
++            c.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
++            c.srcSet = push.previous->object;
++            c.dstSet = dst.object;
++            c.srcBinding = c.dstBinding = b.binding;
++            c.srcArrayElement = c.dstArrayElement = start;
++            c.descriptorCount = i - start;
++            copies.push_back(c);
++        }
++    }
++}
++
++struct DescriptorResources::PushState {
++    struct Batch {
++        static constexpr u32 capacity = 32;
++        std::shared_ptr<Layout> layout;
++        std::vector<VkDescriptorPool> pools;
++        VkDescriptorSet pending[capacity]{};
++        u32 available = 0;
++
++        ~Batch() {
++            for (auto pool : pools) vkDestroyDescriptorPool(layout->device, pool, nullptr);
++        }
++
++        bool grow(u32 count) {
++            u32 slots[VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT + 1]{};
++            for (const auto& b : layout->bindings) slots[b.type] += b.count * count;
++            VkDescriptorPoolSize sizes[VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT + 1]{};
++            VkDescriptorPoolCreateInfo ci{};
++            ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
++            ci.maxSets = count;
++            ci.pPoolSizes = sizes;
++            for (u32 i = 0; i <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT; ++i)
++                if (slots[i]) sizes[ci.poolSizeCount++] = {VkDescriptorType(i), slots[i]};
++            VkDescriptorPool pool{};
++            if (vkCreateDescriptorPool(layout->device, &ci, nullptr, &pool) != VK_SUCCESS) return false;
++            VkDescriptorSetLayout sources[capacity];
++            std::fill_n(sources, count, layout->object);
++            VkDescriptorSetAllocateInfo ai{};
++            ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++            ai.descriptorPool = pool;
++            ai.descriptorSetCount = count;
++            ai.pSetLayouts = sources;
++            // As with public sets, allocate the optional alias binding only
++            // when an actual cube array is present at bind time.
++            u32 none[capacity]{};
++            VkDescriptorSetVariableDescriptorCountAllocateInfo variable{};
++            if (layout->shadow) {
++                variable.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
++                variable.descriptorSetCount = count;
++                variable.pDescriptorCounts = none;
++                ai.pNext = &variable;
++            }
++            if (vkAllocateDescriptorSets(layout->device, &ai, pending) != VK_SUCCESS) {
++                vkDestroyDescriptorPool(layout->device, pool, nullptr);
++                return false;
++            }
++            pools.push_back(pool);
++            available = count;
++            return true;
++        }
++
++        VkDescriptorSet take(const std::shared_ptr<Layout>& source) {
++            if (!layout) layout = source;
++            if (!available && !grow(pools.empty() ? 4 : capacity) && !grow(1)) return VK_NULL_HANDLE;
++            return pending[--available];
++        }
++    };
++
++    struct Bank {
++        std::shared_ptr<PushPlan> plan;
++        std::shared_ptr<Set> current;
++        u64 defined = 0;
++        u64 bound = 0;
++
++        void clear() {
++            plan.reset();
++            current.reset();
++            defined = 0;
++        }
++    };
++
++    std::map<Layout*, Batch> batches;
++    // The cube alias has its own descriptor pool. Retain it across further
++    // pushes even when the ordinary set's CPU metadata becomes unnecessary.
++    std::vector<std::unique_ptr<cube_array::Snapshot>> aliases;
++    Bank banks[2];
++
++    void retire(Bank& bank) {
++        if (bank.current && bank.current->shadow && bank.current->shadow->pool)
++            aliases.emplace_back(std::move(bank.current->shadow));
++        bank.clear();
++    }
++
++    void discard() {
++        for (auto& bank : banks) {
++            retire(bank);
++            bank.bound = 0;
++        }
++    }
++
++    bool bind(const PushPlan& next, const DescriptorBind& req, CommandUsage& usage) {
++        if (req.bind_point > VK_PIPELINE_BIND_POINT_COMPUTE || !req.count || req.first >= kMaxBoundSets ||
++            req.count > kMaxBoundSets - req.first) return false;
++        auto& bank = banks[req.bind_point];
++        // Binding a higher set preserves a compatible lower one. Rebinding
++        // a lower set disturbs higher sets if the previous binding for that
++        // lower index came from an incompatible layout.
++        for (u32 i = req.first; i < req.first + req.count; ++i) {
++            if (next.index == i) return false;
++            const auto bit = u64(1) << i;
++            if (bank.plan) {
++                const u32 old = bank.plan->index;
++                if (i == old || ((i > old || (bank.bound & bit)) && !bank.plan->compatible(next, std::min(i, old)))) {
++                    usage.descriptors[req.bind_point][old] = {};
++                    retire(bank);
++                }
++            }
++            bank.bound |= bit;
++        }
++        return true;
++    }
++
++    template<class Host>
++    bool push(Host& host, DescriptorResources& resources, VkCommandBuffer cmd, VkPipelineLayout layout,
++              const std::shared_ptr<PushPlan>& plan, const DescriptorPush& req, RecordReader r, CommandUsage& usage) {
++        if (req.set >= plan->layouts.size() || req.set != plan->index) return false;
++        auto& bank = banks[req.bind_point];
++        if (bank.plan && !bank.plan->compatible(*plan, req.set)) {
++            usage.descriptors[req.bind_point][bank.plan->index] = {};
++            retire(bank);
++        }
++        const auto& source = plan->layouts[req.set];
++        auto set = std::make_shared<Set>();
++        set->owner_device = source->owner_device;
++        set->device = source->device;
++        set->layout = source;
++        set->ranges.resize(source->slots);
++        set->object = batches[source.get()].take(source);
++        if (!set->object) return false;
++        DescriptorReq update{set->owner_device, 0, DescriptorOp::Update, req.count, 0, 0};
++        Increment delta{set, bank.current.get(), bank.defined};
++        if (!resources.update(host, set->device, update, r, &delta)) return false;
++        auto native = set->object;
++        if (set->shadow && !set->shadow->bind(set->device, *source->shadow, source->object, native))
++            return false;
++        DescriptorBind bind{req.layout, req.set, 1, 0, req.bind_point};
++        if (!resources.bind_resolved(cmd, layout, bind, usage, &native, &set)) return false;
++        retire(bank);
++        bank.plan = plan;
++        bank.current = std::move(set);
++        bank.defined = delta.defined;
++        bank.bound |= u64(1) << req.set;
++        return true;
++    }
++};
+diff --git a/driver/vulkan/record_reader.hpp b/driver/vulkan/record_reader.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/record_reader.hpp
+@@ -0,0 +1,29 @@
++struct RecordReader {
++    const u8* data;
++    u32 left;
++
++    template<class T>
++    bool take(T& out) {
++        if (left < sizeof(out)) return false;
++        std::memcpy(&out, data, sizeof(out));
++        data += sizeof(out);
++        left -= sizeof(out);
++        return true;
++    }
++
++    template<class T>
++    bool array(u32 n, std::vector<T>& out) {
++        const u64 bytes = u64(n) * sizeof(T);
++        if (bytes > left) return false;
++        out.resize(n);
++        if (bytes) std::memcpy(out.data(), data, bytes);
++        data += bytes;
++        left -= bytes;
++        return true;
++    }
++
++    template<class T>
++    bool regions(u32 n, std::vector<T>& out) {
++        return n && array(n, out) && !left;
++    }
++};
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -16,36 +16,6 @@
+     // The host presentation engine consumes a normal transfer source.
+     return layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VkImageLayout(layout);
+ }
+-
+-struct RecordReader {
+-    const u8* data;
+-    u32 left;
+-
+-    template<class T>
+-    bool take(T& out) {
+-        if (left < sizeof(out)) return false;
+-        std::memcpy(&out, data, sizeof(out));
+-        data += sizeof(out);
+-        left -= sizeof(out);
+-        return true;
+-    }
+-
+-    template<class T>
+-    bool array(u32 n, std::vector<T>& out) {
+-        const u64 bytes = u64(n) * sizeof(T);
+-        if (bytes > left) return false;
+-        out.resize(n);
+-        if (bytes) std::memcpy(out.data(), data, bytes);
+-        data += bytes;
+-        left -= bytes;
+-        return true;
+-    }
+-
+-    template<class T>
+-    bool regions(u32 n, std::vector<T>& out) {
+-        return n && array(n, out) && !left;
+-    }
+-};
+ 
+ // On Maleoon 916, array copies in both directions honor bufferRowLength
+ // but advance by imageExtent.height instead of bufferImageHeight. Encode
+@@ -131,6 +101,7 @@
+     u32 max_draw_count;
+     draw_parameters::Binding& parameters;
+     bool manage_parameters;
++    std::unique_ptr<DescriptorResources::PushState>& pushes;
+ 
+     template<class T>
+     bool existing(Op op, RecordReader r) {
+@@ -378,6 +349,7 @@
+         vkCmdExecuteCommands(cmd, q.count, commands.data());
+         // Primary bindings are undefined after executing secondary commands.
+         usage.discard_bindings();
++        if (pushes) pushes->discard();
+         parameters = {};
+         return true;
+     }
+@@ -429,7 +401,20 @@
+             auto layout = host.pipeline_layouts.get(q.layout);
+             if (!layout || layout->owner_device != batch.device || q.first > layout->set_count ||
+                 q.count > layout->set_count - q.first) return false;
++            if (layout->push_plan) {
++                if (!pushes) pushes = std::make_unique<DescriptorResources::PushState>();
++                if (!pushes->bind(*layout->push_plan, q, usage)) return false;
++            }
+             return host.descriptors.bind(cmd, layout->layout, batch.device, q, r, usage);
++        }
++        case RecordOp::PushDescriptors: {
++            DescriptorPush q{};
++            if (!r.take(q) || q.reserved || q.bind_point > VK_PIPELINE_BIND_POINT_COMPUTE ||
++                (q.bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && !compute)) return false;
++            auto layout = host.pipeline_layouts.get(q.layout);
++            if (!layout || layout->owner_device != batch.device || !layout->push_plan) return false;
++            if (!pushes) pushes = std::make_unique<DescriptorResources::PushState>();
++            return pushes->push(host, host.descriptors, cmd, layout->layout, layout->push_plan, q, r, usage);
+         }
+         case RecordOp::PushConstants: {
+             PushConstantsReq q{};
+@@ -584,7 +569,7 @@
+     Replay<Host> replay{host, batch, cs->cmd, dev->queue_family, cs->usage,
+                         dev->physical->compute() ? &dev->physical->props.limits : nullptr, dev->enabled,
+                         dev->enabled.multiDrawIndirect ? dev->physical->props.limits.maxDrawIndirectCount : 1,
+-                        cs->parameters, dev->draw_offset != 0};
++                        cs->parameters, dev->draw_offset != 0, cs->pushes};
+     if (!batch.offset && batch.total == r.left && !cs->received) return replay.run(r.data);
+     if (batch.offset != cs->received || (batch.offset && cs->fragments.size() != batch.total)) return false;
+     if (!batch.offset) cs->fragments.resize(batch.total);

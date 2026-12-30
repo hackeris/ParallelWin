@@ -16,6 +16,7 @@
 #define DEVICE(fn) auto fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn)); EXPECT(fn)
 
 int main(int argc, char** argv) {
+    const bool usePush = argc == 2 && !std::strcmp(argv[1], "push");
     const bool useTemplate = argc == 2 && !std::strcmp(argv[1], "template");
     std::setbuf(stdout,nullptr);
     const auto dll=LoadLibraryW(L"vulkan-1.dll");
@@ -28,6 +29,11 @@ int main(int argc, char** argv) {
     app.apiVersion=VK_API_VERSION_1_0;
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo=&app;
+    const char* p2 = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+    if (usePush) {
+        ci.enabledExtensionCount = 1;
+        ci.ppEnabledExtensionNames = &p2;
+    }
     OK(vkCreateInstance(&ci,nullptr,&instance));
     LOAD(vkGetDeviceProcAddr);LOAD(vkCreateDevice);LOAD(vkDestroyInstance);LOAD(vkEnumeratePhysicalDevices);
     LOAD(vkGetPhysicalDeviceFormatProperties);LOAD(vkGetPhysicalDeviceImageFormatProperties);
@@ -60,6 +66,11 @@ int main(int argc, char** argv) {
     if (useTemplate) {
         di.enabledExtensionCount = 1;
         di.ppEnabledExtensionNames = &extension;
+    }
+    const char* pushExt = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+    if (usePush) {
+        di.enabledExtensionCount = 1;
+        di.ppEnabledExtensionNames = &pushExt;
     }
     VkDevice device{};
     OK(vkCreateDevice(pd,&di,nullptr,&device));
@@ -300,38 +311,41 @@ constexpr uint32_t frag_shader[] = {
     OK(vkCreateSampler(device,&samplerInfo,nullptr,&sampler));
     const VkDescriptorSetLayoutBinding bindings[]={
         {0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,&sampler},
-        {1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
+        {1,usePush ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
         {2,VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
         {3,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}
     };
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    if (usePush) sl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     sl.bindingCount=4;sl.pBindings=bindings;
     VkDescriptorSetLayout setLayout{};
     OK(vkCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout));
-    VkDescriptorPoolSize sizes[]={
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,4},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,2},
-    };
-    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.flags=VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dp.maxSets=2;dp.poolSizeCount=3;dp.pPoolSizes=sizes;
     VkDescriptorPool descriptorPool{};
-    OK(vkCreateDescriptorPool(device,&dp,nullptr,&descriptorPool));
-    VkDescriptorSetLayout allocationLayouts[2]{setLayout,setLayout};
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool=descriptorPool;ai.descriptorSetCount=2;ai.pSetLayouts=allocationLayouts;
-    VkDescriptorSet oldSets[2]{};
-    OK(vkAllocateDescriptorSets(device,&ai,oldSets));
-    OK(vkFreeDescriptorSets(device,descriptorPool,1,oldSets));
-    OK(vkResetDescriptorPool(device,descriptorPool,0));
     VkDescriptorSet sets[2]{};
-    OK(vkAllocateDescriptorSets(device,&ai,sets));
-    EXPECT(sets[0]&&sets[1]&&sets[0]!=sets[1]);
-    for(auto s:sets)for(auto old:oldSets)EXPECT(s!=old);
+    if (!usePush) {
+        VkDescriptorPoolSize sizes[]={
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,4},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,2},
+        };
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.flags=VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        dp.maxSets=2;dp.poolSizeCount=3;dp.pPoolSizes=sizes;
+        OK(vkCreateDescriptorPool(device,&dp,nullptr,&descriptorPool));
+        VkDescriptorSetLayout allocationLayouts[2]{setLayout,setLayout};
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool=descriptorPool;ai.descriptorSetCount=2;ai.pSetLayouts=allocationLayouts;
+        VkDescriptorSet oldSets[2]{};
+        OK(vkAllocateDescriptorSets(device,&ai,oldSets));
+        OK(vkFreeDescriptorSets(device,descriptorPool,1,oldSets));
+        OK(vkResetDescriptorPool(device,descriptorPool,0));
+        OK(vkAllocateDescriptorSets(device,&ai,sets));
+        EXPECT(sets[0]&&sets[1]&&sets[0]!=sets[1]);
+        for(auto s:sets)for(auto old:oldSets)EXPECT(s!=old);
+    }
     VkDescriptorImageInfo immutable{VK_NULL_HANDLE,sampledView,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo ordinary{sampler,sampledView,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorBufferInfo uniform{params,0,16};
+    VkDescriptorBufferInfo uniform{params,usePush ? dynamicOffset : 0,16};
     VkWriteDescriptorSet writes[4]{};
     VkCopyDescriptorSet copies[4]{};
     for(unsigned i=0;i<4;++i){
@@ -374,12 +388,12 @@ constexpr uint32_t frag_shader[] = {
         vkUpdateDescriptorSetWithTemplateKHR(device, sets[0], handle, &data);
         vkDestroyDescriptorUpdateTemplateKHR(device, handle, nullptr);
         vkUpdateDescriptorSets(device, 0, nullptr, 4, copies);
-    } else {
+    } else if (!usePush) {
         std::vector<VkWriteDescriptorSet> many(1500,writes[1]);
         many.insert(many.end(),writes,writes+4);
         vkUpdateDescriptorSets(device,uint32_t(many.size()),many.data(),4,copies);
     }
-    OK(vkFreeDescriptorSets(device,descriptorPool,1,sets));
+    if (!usePush) OK(vkFreeDescriptorSets(device,descriptorPool,1,sets));
     VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT,0,16};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layoutInfo.setLayoutCount=1;layoutInfo.pSetLayouts=&setLayout;
@@ -475,10 +489,17 @@ constexpr uint32_t frag_shader[] = {
     vkCmdSetBlendConstants(cmd,constants);
     std::memset(constants,0,sizeof(constants));
     float tint[]{1,1,1,1};
-    uint32_t dynamicCopy=dynamicOffset;
-    VkDescriptorSet bound=sets[1];
-    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&bound,1,&dynamicCopy);
-    dynamicCopy=0;bound=VK_NULL_HANDLE;
+    if (usePush) {
+        DEVICE(vkCmdPushDescriptorSetKHR);
+        vkCmdPushDescriptorSetKHR(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,2,writes);
+        vkCmdPushDescriptorSetKHR(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,2,writes+2);
+        immutable={};ordinary={};uniform={};
+    } else {
+        uint32_t dynamicCopy=dynamicOffset;
+        VkDescriptorSet bound=sets[1];
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&bound,1,&dynamicCopy);
+        dynamicCopy=0;bound=VK_NULL_HANDLE;
+    }
     vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(tint),tint);
     vkCmdDrawIndirect(cmd,input,offsetof(Payload,draw),1,sizeof(VkDrawIndirectCommand));
     vkCmdEndRenderPass(cmd);
@@ -509,7 +530,7 @@ constexpr uint32_t frag_shader[] = {
     vkDestroyCommandPool(device,pool,nullptr);
     vkDestroyPipeline(device,pipelines[0],nullptr);vkDestroyPipelineLayout(device,layout,nullptr);
     vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
-    vkDestroyDescriptorPool(device,descriptorPool,nullptr);
+    if (!usePush) vkDestroyDescriptorPool(device,descriptorPool,nullptr);
     vkDestroySampler(device,sampler,nullptr);
     vkDestroyBufferView(device,texel,nullptr);vkDestroyBuffer(device,params,nullptr);
     vkDestroyImageView(device,sampledView,nullptr);vkDestroyImage(device,texture,nullptr);
@@ -519,8 +540,9 @@ constexpr uint32_t frag_shader[] = {
     vkDestroyBuffer(device,input,nullptr);vkDestroyBuffer(device,output,nullptr);
     vkFreeMemory(device,imgMemory,nullptr);vkFreeMemory(device,inMemory,nullptr);vkFreeMemory(device,outMemory,nullptr);
     vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
-    std::printf("Texture %u pixels, %u mismatches, granularity %ux%u, immutable sampler, dynamic UBO, texel view, 1504 writes and 4 copies\n",
-                w*h,bad,granularity.width,granularity.height);
+    std::printf("Texture %u pixels, %u mismatches, granularity %ux%u, immutable sampler, texel view, %s\n",
+                w*h,bad,granularity.width,granularity.height,
+                usePush ? "incremental push and UBO" : "dynamic UBO, 1504 writes and 4 copies");
     EXPECT(!bad);
     return 0;
 }

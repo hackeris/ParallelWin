@@ -61,6 +61,8 @@ int main() {
     EXPECT(physical(instance, "vkGetPhysicalDeviceProperties") && !physical(instance, "vkUnknown"));
     EXPECT(!physical(instance, "vkGetPhysicalDeviceFeatures2KHR"));
     EXPECT(!proc(instance, "vkGetPhysicalDeviceProperties2KHR"));
+    EXPECT(!proc(instance, "vkCmdPushDescriptorSetKHR"));
+    EXPECT(!proc(instance, "vkCmdPushDescriptorSetWithTemplateKHR"));
     {
         // Extensions with disabled instance dependencies must stay hidden.
         EXPECT(!proc(instance, "vkGetDescriptorSetLayoutSupportKHR"));
@@ -77,6 +79,7 @@ int main() {
         EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, available.data()) == VK_SUCCESS);
         for (const auto& e : available) {
             EXPECT(std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_3_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
@@ -183,7 +186,7 @@ int main() {
     bool maintenance1 = false, maintenance2 = false, storageClass = false;
     bool requirements = false, dedicated = false, bind2 = false;
     bool storage16 = false, storage8 = false, arithmetic = false;
-    bool list = false, mutableSwap = false, maintenance3 = false, templates = false;
+    bool list = false, mutableSwap = false, maintenance3 = false, templates = false, push = false;
     if (count) {
         std::vector<VkExtensionProperties> extensions(count);
         uint32_t partial = count - 1;
@@ -229,6 +232,9 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME)) {
                 EXPECT(!templates && e.specVersion == VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION);
                 templates = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+                EXPECT(!push && e.specVersion == VK_KHR_PUSH_DESCRIPTOR_SPEC_VERSION);
+                push = true;
             } else if (!std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME)) {
                 EXPECT(!storage16 && e.specVersion == VK_KHR_16BIT_STORAGE_SPEC_VERSION);
                 storage16 = true;
@@ -269,7 +275,11 @@ int main() {
                 features.vertexPipelineStoresAndAtomics, features.fragmentStoresAndAtomics);
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateDevice"));
-    EXPECT(templates);
+    EXPECT(templates && push);
+    for (const char* name : {"vkCmdPushDescriptorSetKHR", "vkCmdPushDescriptorSetWithTemplateKHR"}) {
+        EXPECT(proc(instance, name));
+        EXPECT(!vkGetDeviceProcAddr(dev, name));
+    }
     for (const char* name : {"vkCreateDescriptorUpdateTemplateKHR", "vkDestroyDescriptorUpdateTemplateKHR",
                              "vkUpdateDescriptorSetWithTemplateKHR"}) {
         EXPECT(proc(instance, name));
@@ -380,6 +390,16 @@ int main() {
     EXPECT(!vkGetDeviceProcAddr(dev, "vkUpdateDescriptorSetWithTemplate"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetWithTemplateKHR"));
     destroy(dev, nullptr);
+    const char* pushExts[]{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, update};
+    di.ppEnabledExtensionNames = pushExts;
+    for (uint32_t count : {1u, 2u}) {
+        di.enabledExtensionCount = count;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        EXPECT(vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR"));
+        EXPECT(bool(vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetWithTemplateKHR")) == (count == 2));
+        destroy(dev, nullptr);
+    }
+    di.enabledExtensionCount = 1;
     const char* layoutExt = VK_KHR_MAINTENANCE_3_EXTENSION_NAME;
     di.ppEnabledExtensionNames = &layoutExt;
     if (maintenance3) {

@@ -56,6 +56,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `paint-frame` 在 `WM_NCPAINT` 中再次查询、绘制、刷新或更新客户区，检查窗口边框与客户区的绘制顺序，以及回调中新增的更新区域。
 - `paint-reentry` 在 `WM_ERASEBKGND` 回调中查询更新区域，检查同一区域不会重复擦除、回调中的新请求仍然生效，以及窗口拒绝擦除时 `BeginPaint` 返回的 `fErase`。
 - `vulkan-maintenance3` 核对描述符数量限制和布局支持。`vulkan-texture template` 和 `vulkan-descriptor-stream` 检查通过模板更新的资源。Windows 端按模板偏移和步长读取应用数据，沿用普通描述符的批量传输路径。
+- `vulkan-push` 检查命令缓冲区内直接更新的描述符和模板，核对 1542 个计算结果。`vulkan-texture push` 和 `vulkan-cube-array push` 还检查增量写入、不可变采样器与立方体阴影纹理。
 - `vulkan-storage-formats`、`vulkan-shader-types` 和 `vulkan-geometry` 检查图像格式、8 位和 16 位存储、算术与着色器阶段间传输。每项能力按宿主实际支持情况分别启用。
 - `vulkan-cube-array` 检查立方体数组、阴影比较、分离采样器和动态下标。已确认存在深度比较问题的 Maleoon 916 驱动只在支持描述符索引且容量足够时公开此能力。阴影比较使用同一图像的立方体视图，普通采样和尺寸查询保留数组视图。
 - `vulkan-memory2` 验证 `VK_KHR_get_memory_requirements2` 与 `VK_KHR_dedicated_allocation`。对照缓冲区和图像的大小、对齐与内存类型，检查专用分配后两轮传输的 8192 个像素。

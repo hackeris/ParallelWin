@@ -91,6 +91,7 @@ LOCAL = {
     "vulkan-cache": ((), "Cache 4096 pixels, 0 mismatches"),
     "vulkan-compute": ((), "Compute 6144 results, 0 mismatches"),
     "vulkan-descriptor-stream": ((), "Descriptor stream 6156 sets, 3078 results, 0 mismatches"),
+    "vulkan-push": ((), "Push descriptor templates 1542 results, 0 mismatches"),
     "vulkan-storage-class": ((), "Storage class 6144 results, 0 mismatches, descriptor lengths and atomics OK"),
     "vulkan-memory2": ((), "Memory2 dedicated transfers 8192 pixels, 0 mismatches"),
     "vulkan-bind2": ((), "Bind2 4097 buffers, 2 aliased images, 0 mismatches"),
@@ -129,6 +130,8 @@ def cases():
                 yield cpu, name, "mutable"
             if name == "vulkan-texture":
                 yield cpu, name, "template"
+            if name in ("vulkan-texture", "vulkan-cube-array"):
+                yield cpu, name, "push"
             if name == "vulkan-maintenance2":
                 yield cpu, name, "formats"
 

@@ -16,7 +16,8 @@
 #define LOAD(fn) auto fn = reinterpret_cast<PFN_##fn>(proc(instance, #fn)); EXPECT(fn)
 #define DEVICE(fn) auto fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn)); EXPECT(fn)
 
-int main() {
+int main(int argc, char** argv) {
+    const bool usePush = argc == 2 && !std::strcmp(argv[1], "push");
     std::setbuf(stdout,nullptr);
 #ifdef _WIN32
     const auto dll=LoadLibraryW(L"vulkan-1.dll");
@@ -33,6 +34,11 @@ int main() {
     app.apiVersion=VK_API_VERSION_1_0;
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo=&app;
+    const char* p2 = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+    if (usePush) {
+        ci.enabledExtensionCount = 1;
+        ci.ppEnabledExtensionNames = &p2;
+    }
     OK(vkCreateInstance(&ci,nullptr,&instance));
     LOAD(vkGetDeviceProcAddr);LOAD(vkCreateDevice);LOAD(vkDestroyInstance);LOAD(vkEnumeratePhysicalDevices);
     LOAD(vkGetPhysicalDeviceFormatProperties);LOAD(vkGetPhysicalDeviceImageFormatProperties);
@@ -49,6 +55,11 @@ int main() {
     qi.queueCount=1;qi.pQueuePriorities=&priority;
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+    const char* pushExt = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+    if (usePush) {
+        di.enabledExtensionCount = 1;
+        di.ppEnabledExtensionNames = &pushExt;
+    }
     VkDevice device{};
     LOAD(vkGetPhysicalDeviceFeatures);
     VkPhysicalDeviceFeatures available{},enable{};
@@ -446,6 +457,7 @@ constexpr uint32_t frag_shader[] = {
     OK(vkCreateDescriptorSetLayout(device,&dsl,nullptr,&setLayout));
     VkDescriptorSetLayout secondLayout{};
     dsl.bindingCount=5;
+    if (usePush) dsl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     OK(vkCreateDescriptorSetLayout(device,&dsl,nullptr,&secondLayout));
     VkDescriptorPool descPool{};
     const VkDescriptorPoolSize sizes[]={{combined,6},{sampled,2},{single,3}};
@@ -454,7 +466,7 @@ constexpr uint32_t frag_shader[] = {
     OK(vkCreateDescriptorPool(device,&dp,nullptr,&descPool));
     VkDescriptorSetAllocateInfo ds{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     const VkDescriptorSetLayout layouts[]={setLayout,secondLayout};
-    ds.descriptorPool=descPool;ds.descriptorSetCount=2;ds.pSetLayouts=layouts;
+    ds.descriptorPool=descPool;ds.descriptorSetCount=usePush?1:2;ds.pSetLayouts=layouts;
     VkDescriptorSet sets[2]{};
     OK(vkAllocateDescriptorSets(device,&ds,sets));
     const auto read=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -464,12 +476,14 @@ constexpr uint32_t frag_shader[] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,sets[0],1,0,2,combined,descriptors},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,sets[0],4,0,1,sampled,descriptors+2},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,sets[0],9,0,1,combined,descriptors+3}};
+    // The second set is either copied as a regular set or incrementally
+    // pushed with reversed cube-array descriptors at command recording.
     const VkCopyDescriptorSet copies[]={
         {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,sets[0],1,0,sets[1],1,1,1},
         {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,sets[0],1,1,sets[1],1,0,1},
         {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,sets[0],4,0,sets[1],4,0,1},
         {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,sets[0],9,0,sets[1],9,0,1}};
-    vkUpdateDescriptorSets(device,3,updates,4,copies);
+    vkUpdateDescriptorSets(device,3,updates,usePush?0:4,copies);
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layoutInfo.setLayoutCount=2;layoutInfo.pSetLayouts=layouts;
     const VkPushConstantRange push{fs,0,8};
@@ -523,9 +537,9 @@ constexpr uint32_t frag_shader[] = {
         if(round&&!pick) {
             std::swap(descriptors[0],descriptors[1]);
             descriptors[2].imageView=cubeView[1-swapped];
-            vkUpdateDescriptorSets(device,3,updates,4,copies);
+            vkUpdateDescriptorSets(device,3,updates,usePush?0:4,copies);
         }
-        if(round==10) {
+        if(!usePush && round==10) {
             // The last update is complete. The original layout handles
             // need not survive binding, resubmission or descriptor teardown.
             vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
@@ -556,7 +570,20 @@ constexpr uint32_t frag_shader[] = {
         render.renderPass=pass;render.framebuffer=fb;render.renderArea.extent={w,h};render.clearValueCount=1;render.pClearValues=&bg;
         vkCmdBeginRenderPass(cmd,&render,VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,2,sets,0,nullptr);
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,usePush?1:2,sets,0,nullptr);
+        if (usePush) {
+            DEVICE(vkCmdPushDescriptorSetKHR);
+            const VkWriteDescriptorSet ps[]={
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,VK_NULL_HANDLE,7,0,1,single,descriptors+3},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,VK_NULL_HANDLE,11,0,1,single,descriptors+3},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,VK_NULL_HANDLE,1,0,1,combined,descriptors+1},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,VK_NULL_HANDLE,1,1,1,combined,descriptors},
+                updates[1],updates[2]};
+            // All-immutable call, followed by incremental alias population.
+            vkCmdPushDescriptorSetKHR(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,1,2,ps);
+            vkCmdPushDescriptorSetKHR(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,1,1,ps+2);
+            vkCmdPushDescriptorSetKHR(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,1,3,ps+3);
+        }
         vkCmdPushConstants(cmd,layout,fs,0,8,input);
         vkCmdDraw(cmd,3,1,0,0);
         vkCmdEndRenderPass(cmd);
@@ -623,6 +650,10 @@ constexpr uint32_t frag_shader[] = {
     vkDestroyCommandPool(device,pool,nullptr);
     vkDestroyPipeline(device,pipeline,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);
     vkDestroyDescriptorPool(device,descPool,nullptr);
+    if (usePush) {
+        vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
+        vkDestroyDescriptorSetLayout(device,secondLayout,nullptr);
+    }
     vkDestroySampler(device,sampler,nullptr);vkDestroySampler(device,plain,nullptr);
     for(auto item:cubeView)vkDestroyImageView(device,item,nullptr);
     vkDestroyImage(device,cube,nullptr);vkFreeMemory(device,cubeMemory,nullptr);
