@@ -65,6 +65,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `vulkan-storage-class` 验证 `VK_KHR_storage_buffer_storage_class` 的协商、存储缓冲区长度及原子操作。宿主支持该功能时，Windows 应用可通过 Vulkan 1.0 设备扩展使用它。
 - `vulkan-dual-window` 同时呈现两个窗口，销毁其中一条交换链后继续核对另一条的像素。
 - `gl-present` 对照 OpenGL 读回、窗口像素和桌面截图，并在调整窗口尺寸后重测。`gl-cover` 验证遮挡和恢复，`gl-sparse` 验证相距较远的 OpenGL 和 GDI 窗口同时更新。
+- `gl-primitive-restart` 对照 14 种图元和三种索引宽度的绘制结果。每次遇到重启索引，当前分段末尾不完整的图元都必须丢弃。测试覆盖客户端数组、索引缓冲区、单次和批量间接绘制。
 - `gl-indirect` 同时检查窗口像素和变换反馈，覆盖起始实例、索引偏移、间接批量绘制、非对齐输入、实例分频和无效命令。默认 ICD 用 GL 缓冲区已有的副本读取命令。输入能直接绑定时，同一批次共享绘制状态，按命令调用 Direct3D 11 的实例绘制。
 - `gl-finish` 在单缓冲和双缓冲窗口中分别验证同步。调用 `glFinish` 返回时，此前插入的栅栏必须已完成。`glFlush` 只需保证工作已提交。
 - `gl-client-arrays` 使用分开存放的位置和颜色数组，检查单次绘制的数据超过上传缓冲区容量时，前面上传的属性仍然有效。

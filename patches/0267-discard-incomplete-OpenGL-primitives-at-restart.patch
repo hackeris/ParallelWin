@@ -1,0 +1,47 @@
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -739,12 +739,38 @@
+         bool rewrite = size == 1 || !elements || reinterpret_cast<size_t>(w.at) % size || (restarts && restart != all_ones);
+         if (!rewrite && strip && !restarts && size == 2)
+             for (int i = 0; i < w.count && !rewrite; ++i) rewrite = index(i) == 0xFFFF;
+-        if (rewrite || (restarts && !strip)) {
++        if (rewrite || (restarts && (!strip || w.mode == GL_QUAD_STRIP))) {
+             list.reserve(w.count);
+-            for (int i = 0; i < w.count; ++i) {
+-                const u_int v = index(i);
+-                if (restarts && v == restart) { if (strip) list.push_back(~0u); }
+-                else list.push_back(v);
++            if (!restarts) {
++                for (int i = 0; i < w.count; ++i) list.push_back(index(i));
++            } else if (strip && w.mode != GL_QUAD_STRIP) {
++                for (int i = 0; i < w.count; ++i) {
++                    const u_int v = index(i);
++                    list.push_back(v == restart ? ~0u : v);
++                }
++            } else {
++                // Restart ends a sequence before the base vertex is added.
++                // Drop its incomplete tail so it cannot join the next one.
++                // A quad strip needs two pairs, then one pair per quad.
++                const unsigned group = w.mode == GL_POINTS ? 1 : w.mode == GL_TRIANGLES ? 3 :
++                    w.mode == GL_LINES_ADJACENCY ? 4 : w.mode == GL_TRIANGLES_ADJACENCY ? 6 : 2;
++                size_t begin = 0;
++                for (int i = 0;; ++i) {
++                    if (i < w.count) {
++                        const u_int v = index(i);
++                        if (v != restart) {
++                            list.push_back(v);
++                            continue;
++                        }
++                    }
++                    const size_t n = list.size() - begin;
++                    const size_t complete = strip && n < 4 ? 0 : n - n % group;
++                    list.resize(begin + complete);
++                    if (i == w.count) break;
++                    if (strip && complete) list.push_back(~0u);
++                    begin = list.size();
++                }
++                if (list.empty()) return;
+             }
+         }
+     }
