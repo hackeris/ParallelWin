@@ -1,0 +1,398 @@
+diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
+--- a/kernel/src/win32k/dc.cpp
++++ b/kernel/src/win32k/dc.cpp
+@@ -116,6 +116,7 @@
+         if (size.x == width && size.y == height) {
+             ensure_surface(top);
+             external = top->surf;
++            direct = &display().direct.window_pixels;
+             return;
+         }
+     }
+@@ -152,6 +153,7 @@
+                 d->surface->width = size.x;
+                 d->surface->height = size.y;
+                 d->surface->external = t->surf;
++                d->surface->direct = &display().direct.window_pixels;
+                 d->surface->deferred_window = deferred;
+             }
+             d->top_x = t->rect().left;
+diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
+--- a/kernel/src/win32k/draw.cpp
++++ b/kernel/src/win32k/draw.cpp
+@@ -264,6 +264,7 @@
+     d.surface->width = t->surf_w;
+     d.surface->height = t->surf_h;
+     d.surface->external = t->surf;
++    d.surface->direct = &display().direct.window_pixels;
+     d.hwnd = w->hwnd;
+     d.top_x = t->rect().left;
+     d.top_y = t->rect().top;
+@@ -505,6 +506,8 @@
+     bool same = to.width() == from.width();
+     Window* shown = window(dst.hwnd);
+     u32 opaque = shown && shown->top()->glass ? 0xFF000000 : 0;
++    if (shown && same && !opaque && to.height() == from.height() && frame.dib_bits &&
++        !frame.shadow && !frame.bottom_up && put_client(dst, *shown, at, frame, from, rgba)) return;
+     std::vector<i32> column;  // the source column of each destination column
+     if (!same) {
+         column.resize(at.width());
+diff --git a/kernel/src/win32k/drawncaret.cpp b/kernel/src/win32k/drawncaret.cpp
+--- a/kernel/src/win32k/drawncaret.cpp
++++ b/kernel/src/win32k/drawncaret.cpp
+@@ -102,6 +102,7 @@
+ 
+ DrawnCaret::DrawnCaret() : s_(new State) {}
+ DrawnCaret::~DrawnCaret() { delete s_; }
++bool DrawnCaret::tracking() const { return s_->looking || s_->found; }
+ 
+ void DrawnCaret::before(const u32* px, i32 w, i32 h, u64 view, const Rect& dirty) {
+     State& s = *s_;
+diff --git a/kernel/src/win32k/dwm.cpp b/kernel/src/win32k/dwm.cpp
+--- a/kernel/src/win32k/dwm.cpp
++++ b/kernel/src/win32k/dwm.cpp
+@@ -66,6 +66,7 @@
+         if (!w->visible() || !w->surf || at.x < r.left || at.x >= r.right || at.y < r.top || at.y >= r.bottom) continue;
+         i32 x = at.x - r.left, y = at.y - r.top;
+         if (x >= w->surf_w || y >= w->surf_h) return false;
++        restore_client(w->surf);
+         u32 now = w->surf[size_t(y) * w->surf_w + x];
+         bool changed = now != last || of != w->hwnd;
+         if (changed) logf("[watch] window %llx: %08x to %08x", static_cast<unsigned long long>(w->hwnd), last, now);
+diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
+--- a/kernel/src/win32k/gdi.hpp
++++ b/kernel/src/win32k/gdi.hpp
+@@ -36,6 +36,8 @@
+     bool stock = false;
+ };
+ 
++void restore_client(u32* pixels);
++
+ // Pixels are 32-bit BGRX, top-down, whatever the bitmap's nominal format.
+ struct Bitmap : GdiObject {
+     Bitmap() : GdiObject(GDI_BITMAP) {}
+@@ -43,6 +45,7 @@
+     u16 bpp = 32, planes = 1;
+     std::vector<u32> pixels;
+     u32* external = nullptr;  // pixels kept elsewhere: a window's surface
++    u32* const* direct = nullptr;  // only for the actual window backing, never a DIB
+     u64 deferred_window = 0;  // hidden window that has no backing pixels yet
+     // A DIB section: its pixels are the program's memory. 32-bit ones are drawn on in place;
+     // others through `pixels`, read (load) before and written back (store) after.
+@@ -58,6 +61,7 @@
+     void attach_window_pixels();
+     u32* bits() {
+         if (deferred_window) attach_window_pixels();
++        if (direct && *direct == external) restore_client(external);
+         return external ? external : pixels.data();
+     }
+     u32* row(i32 y) {
+diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
+--- a/kernel/src/win32k/host.cpp
++++ b/kernel/src/win32k/host.cpp
+@@ -472,6 +472,169 @@
+     return parts;
+ }
+ 
++// kFrameFd is the existing session framebuffer. The compositor already
++// maps it; presentation and GDI processes need their own addresses.
++static u8* desktop_map() {
++    if (g_frame) return g_frame;
++    static void* mapping = mmap(nullptr, kFrameSize, PROT_READ | PROT_WRITE, MAP_SHARED, kFrameFd, 0);
++    return mapping == MAP_FAILED ? nullptr : static_cast<u8*>(mapping);
++}
++
++bool same_rect(const Rect& a, const Rect& b) {
++    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
++}
++
++// Keep the rounded corners, resize border and maximized edge samples
++// in the normal compositor. Nothing in the remaining rectangle may be
++// painted over or blended, even by the shadow of a window above it.
++Rect direct_rect(Window& w) {
++    const auto& d = display();
++    const Rect c = w.client();
++    if (!d.direct.allowed || d.views || d.front || !w.top_level() || !w.visible() || !w.surf ||
++        w.destroying || w.dead || (w.style() & WS_MINIMIZE) || w.own_picture || w.overlays ||
++        w.glass || w.has_shape || w.layered || w.view_w || see_through(&w) || mirrored(&w) ||
++        ((w.style() & WS_CAPTION) != WS_CAPTION && w.blank_until != 1) ||
++        c.empty() || c.left < 0 || c.top < 0 || c.right > d.w || c.bottom > d.h) return {};
++    if (session_has(SLOT_INPUT) && input_state().click != d.direct.click) return {};
++    Rect caret;
++    if (session_has(SLOT_CARET) && caret_position(caret) && !intersect(caret, c).empty()) return {};
++    Window* p = desktop()->first_child();
++    for (; p && p != &w; p = p->next()) {
++        if (!p->visible() || !p->surf || p->destroying) continue;
++        if (!intersect(shadow_bounds(p->rect()), c).empty()) return {};
++        for (int side : {0, 1})
++            if (!intersect(beside_maximized(p, side), c).empty()) return {};
++    }
++    if (!p) return {};
++    // Keep full rows in one place. The ordinary frame extends one
++    // pixel beyond the client. Non-standard borders and the source
++    // columns for maximized margins stay with the window.
++    Rect r = c;
++    if (const auto b = visible_frame(&w); !b.empty()) {
++        if (c.left <= b.left || c.right >= b.right) return {};
++        const i32 radius = std::max(1, dp(8));
++        r.top = std::max(c.top, b.top + radius);
++        r.bottom = std::min(c.bottom, b.bottom - radius);
++    } else if (!beside_maximized(&w, 0).empty() || !beside_maximized(&w, 1).empty()) {
++        return {};
++    }
++    return r;
++}
++
++bool holds_client(const Window& w, const DirectClient& saved, const Rect& r) {
++    return saved.hwnd == w.hwnd && saved.window_pixels == w.surf &&
++           saved.desktop_stride == screen_w() && saved.window_stride == w.surf_w &&
++           same_rect(saved.screen, r) && same_rect(saved.local, offset(r, -w.rect().left, -w.rect().top));
++}
++
++}  // namespace
++
++void restore_client(u32* pixels) {
++    auto& saved = display().direct;
++    if (!pixels || pixels != saved.window_pixels) return;
++    const u8* map = desktop_map();
++    const size_t bytes = size_t(saved.local.width()) * 4;
++    for (int i = 0; i < saved.local.height(); ++i) {
++        auto* to = pixels + size_t(saved.local.top + i) * saved.window_stride + saved.local.left;
++        const auto offset = kFrameHeader + (size_t(saved.screen.top + i) * saved.desktop_stride + saved.screen.left) * 4;
++        if (map) {
++            std::memcpy(to, map + offset, bytes);
++            continue;
++        }
++        // A process short of address space can still read another
++        // process's presentation without mapping the whole desktop.
++        for (size_t done = 0; done < bytes;) {
++            auto n = pread(kFrameFd, reinterpret_cast<u8*>(to) + done, bytes - done, offset + done);
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) break;
++            done += size_t(n);
++        }
++    }
++    saved.window_pixels = nullptr;
++}
++
++bool put_client(Dc& dst, Window& w, const Rect& at, Bitmap& src, const Rect& from, bool rgba) {
++#ifndef __OHOS__
++    return false;
++#else
++    auto& d = display();
++    auto& saved = d.direct;
++    if (!saved.allowed || !user_lock_held() || !d.dirty.empty() || d.reading || now_ms() < d.not_before ||
++        d.w <= 0 || d.h <= 0 || d.w > kScreenMost || d.h > kScreenMost ||
++        dst.top_x != w.rect().left || dst.top_y != w.rect().top || !dst.hwnd ||
++        src.dib_stride < size_t(from.right) * 4 ||
++        at.left < 0 || at.top < 0 || at.right > w.surf_w || at.bottom > w.surf_h ||
++        dst.surface->external != w.surf || !same_rect(offset(at, w.rect().left, w.rect().top), w.client()) ||
++        dst.clips.size() != 1 || !same_rect(intersect(dst.clips.front(), at), at)) return false;
++    const Rect r = direct_rect(w);
++    if (r.empty() || i64(r.width()) * r.height() < 128 * 128) return false;
++    if (saved.window_pixels && !holds_client(w, saved, r)) restore_client(saved.window_pixels);
++    auto* map = desktop_map();
++    if (!map) return false;
++    auto* header = reinterpret_cast<FrameHeader*>(map);
++    // The compositor publishes the sequence after releasing USER. Do
++    // not join that write, even though its pixel work has finished.
++    if ((__atomic_load_n(&header->damage.epoch, __ATOMIC_ACQUIRE) & 1) ||
++        __atomic_load_n(&header->width, __ATOMIC_RELAXED) != u32(d.w) ||
++        __atomic_load_n(&header->height, __ATOMIC_RELAXED) != u32(d.h) ||
++        __atomic_load_n(&header->stride, __ATOMIC_RELAXED) != u32(d.w * 4)) return false;
++
++    // The compositor owns publication, including finalizing the epoch.
++    // Record the damage first so a dying producer cannot strand odd pixels.
++    touched(dst, at);
++    saved.pending = true;
++    // A producer can exit while copying guest memory. In that case
++    // leave the compositor its normal backing, never a torn loan.
++    saved.window_pixels = nullptr;
++    __atomic_fetch_or(&header->damage.epoch, 1, __ATOMIC_ACQ_REL);
++    saved.hwnd = w.hwnd;
++    saved.screen = r;
++    saved.local = offset(r, -w.rect().left, -w.rect().top);
++    saved.window_stride = w.surf_w;
++    saved.desktop_stride = d.w;
++
++    auto* screen = reinterpret_cast<u32*>(map + kFrameHeader);
++    const i32 width = at.width();
++    const size_t bytes = size_t(width) * 4;
++    auto rows = [&](i32 first, i32 last, u32* output, i32 stride) {
++        if (first >= last) return;
++        const i32 y = first - at.top + from.top;
++        if (!rgba && width == stride && src.dib_stride == bytes) {
++            std::memcpy(output, src.row(y) + from.left, bytes * (last - first));
++            return;
++        }
++        for (i32 i = 0; i < last - first; ++i) {
++            auto* to = output + size_t(i) * stride;
++            const auto* row = src.row(y + i) + from.left;
++            if (rgba) swap_rb_row(to, row, width, 0);
++            else std::memcpy(to, row, bytes);
++        }
++    };
++    if (saved.local.top > at.top)
++        rows(at.top, saved.local.top, w.surf + size_t(at.top) * w.surf_w + at.left, w.surf_w);
++    rows(saved.local.top, saved.local.bottom, screen + size_t(r.top) * d.w + r.left, d.w);
++    if (saved.local.bottom < at.bottom)
++        rows(saved.local.bottom, at.bottom, w.surf + size_t(saved.local.bottom) * w.surf_w + at.left, w.surf_w);
++    __atomic_store_n(&saved.window_pixels, w.surf, __ATOMIC_RELEASE);
++    return true;
++#endif
++}
++
++namespace {
++
++// Recheck in the compositor. Z-order, view, geometry or a caret can
++// change between the producer releasing USER and the desktop consuming it.
++void keep_client(Rects& left) {
++    auto& saved = display().direct;
++    if (!saved.window_pixels) return;
++    auto* w = window(saved.hwnd);
++    if (g_to.view || !w || !holds_client(*w, saved, direct_rect(*w))) {
++        restore_client(saved.window_pixels);
++        return;
++    }
++    subtract(left, saved.screen);
++}
++
+ // Keep the usual one-pass z-order walk. Only the initial list changes.
+ void compose(const Rect& dirty, const pnt_desktop::FrameDamage* parts = nullptr) {
+     Rects left;
+@@ -484,6 +647,7 @@
+     } else {
+         left.push_back(dirty);
+     }
++    keep_client(left);
+     struct Later { Window* w; Rects r; Rect frame; };
+     std::vector<Later> later;
+     if (ready()) {
+@@ -966,7 +1130,8 @@
+             UserGuard g;
+             arrange(all);
+             if (g_waits && now_ms() >= g_waits) g_waits = 0, damage(Rect{0, 0, screen_w(), screen_h()});
+-            if (now_ms() >= display().not_before) {
++            auto& direct = display().direct;
++            if (direct.pending || now_ms() >= display().not_before) {
+                 std::swap(dirty, display().dirty);
+                 if (unseen.empty() && display().parts.count > 1) parts = display().parts;
+                 display().parts.count = 0;
+@@ -1001,7 +1166,7 @@
+                     }
+                 }
+             }
+-            if (seen_by_nobody && !display().reading) {
++            if (seen_by_nobody && !direct.pending && !display().reading) {
+                 unseen = unite(unseen, dirty);
+                 dirty = Rect{};
+             } else {
+@@ -1018,12 +1183,17 @@
+                     if (parts.count) parts = separate_damage(parts, dirty, work);
+                 } else parts.count = 0;
+ #ifdef __OHOS__
+-                __atomic_fetch_add(&h->damage.epoch, 1, __ATOMIC_ACQ_REL);
++                // An accepted client began this epoch under USER. Setting
++                // the low bit again is safe even if its producer has exited.
++                direct.pending = false;
++                __atomic_fetch_or(&h->damage.epoch, 1, __ATOMIC_ACQ_REL);
+ #endif
+                 if (drawn) drawn->before(g_to.pixels, g_w, g_h, 0, dirty);
+                 compose(dirty, &parts);
+                 if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
+             }
++            direct.allowed = !path && drawn && !seen_by_nobody && ready() && !drawn->tracking();
++            if (direct.allowed && !dirty.empty() && session_has(SLOT_INPUT)) direct.click = input_state().click;
+         }
+         for (auto& c : all)
+             for (auto& l : own[c.get()]) say(*c, l);
+diff --git a/kernel/src/win32k/misc.cpp b/kernel/src/win32k/misc.cpp
+--- a/kernel/src/win32k/misc.cpp
++++ b/kernel/src/win32k/misc.cpp
+@@ -641,6 +641,7 @@
+     if (w->dead) return 0;
+     if (auto src = c.arg(4) ? dc_get(c.arg(4)) : nullptr; src && src->surface) {
+         ensure_surface(w);
++        restore_client(w->surf);
+         const i32 fx = c.arg(5) ? gp<i32>(c.arg(5))[0] : 0, fy = c.arg(5) ? gp<i32>(c.arg(5))[1] : 0;
+         const Rect part = on_surface(*src, Rect{fx, fy, fx + cx, fy + cy});
+         const i32 sx = part.left, sy = part.top;
+diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
+--- a/kernel/src/win32k/paint.cpp
++++ b/kernel/src/win32k/paint.cpp
+@@ -463,6 +463,7 @@
+     ensure_surface(t);
+     i32 ox = t->rect().left, oy = t->rect().top;
+     if (!ok.empty() && !t->own_picture) {
++        restore_client(t->surf);
+         Rect b = intersect(bounds(ok), offset(Rect{0, 0, t->surf_w, t->surf_h}, ox, oy));
+         std::vector<u32> copy(size_t(b.width()) * b.height());
+         // Read the source before changing any destination. Clip once, keeping
+diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
+--- a/kernel/src/win32k/window.cpp
++++ b/kernel/src/win32k/window.cpp
+@@ -220,7 +220,10 @@
+     handle_free(h);
+     scroll_forget(h);
+     w->cls->windows--;
+-    if (w->surf) shm_free(reinterpret_cast<u64>(w->surf));
++    if (w->surf) {
++        display().direct.forget(w->surf);
++        shm_free(reinterpret_cast<u64>(w->surf));
++    }
+     w->surf = nullptr;
+     if (w->over) shm_free(reinterpret_cast<u64>(w->over));
+     w->over = nullptr;
+@@ -434,6 +437,7 @@
+ void ensure_surface(Window* t) {
+     const auto [cx, cy] = window_surface_size(t);
+     if (t->surf && t->surf_w == cx && t->surf_h == cy) return;
++    if (t->surf) restore_client(t->surf);
+     const bool trace = startup_counting();
+     char detail[96]{};
+     if (trace) std::snprintf(detail, sizeof(detail), "hwnd=0x%llx %dx%d->%dx%d %s",
+@@ -1440,6 +1444,7 @@
+     unlink(w);
+     link(w, p, nullptr);
+     if (w->surf) {
++        display().direct.forget(w->surf);
+         shm_free(reinterpret_cast<u64>(w->surf));
+         w->surf = nullptr;
+     }
+diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -552,7 +552,25 @@
+     std::atomic<u64> until{0};
+ };
+ 
++// The client rectangle below is opaque, unobstructed and already in the
++// shared desktop. Keep one copy there while consecutive complete Presents
++// replace it. Every process can restore the ordinary window backing from
++// kFrameFd before using it. All fields belong to the USER lock.
++struct DirectClient {
++    u64 hwnd = 0, click = 0;
++    u32* window_pixels = nullptr;
++    Rect screen, local;
++    i32 desktop_stride = 0, window_stride = 0;
++    bool allowed = false, pending = false;
++    void forget(u32* pixels) {
++        if (window_pixels == pixels) window_pixels = nullptr;
++    }
++};
++
++bool put_client(Dc& dst, Window& w, const Rect& at, Bitmap& src, const Rect& from, bool rgba);
++
+ struct Display {
++    DirectClient direct;
+     i32 w = 0, h = 0;  // the screen
+     u32 dpi = 96;      // of the whole session: every program is told that it draws at it
+     u32 mode_pid = 0;  // the program that wanted a screen of another size, which w and h are then
+@@ -597,6 +615,7 @@
+     DrawnCaret(const DrawnCaret&) = delete;
+     // Around composing the dirty part of the desktop (view 0) or of a view. after(): whether it has news.
+     void before(const u32* px, i32 w, i32 h, u64 view, const Rect& dirty);
++    bool tracking() const;
+     bool after(const u32* px, i32 stride);
+     bool position(const u32* px, i32 stride, i32 height, Rect& at, Rect& in);
+ private:
