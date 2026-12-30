@@ -1,0 +1,61 @@
+[
+  {
+    "repo": "microsoft/DirectX-Graphics-Samples",
+    "ref": "6cbc15a09be3cfda26a02791e9f9321ba5e62b4e",
+    "variable": "DIRECTX_SAMPLES_SRC",
+    "files": {
+      "Samples/Desktop/D3D12Bundles/src/D3D12Bundles.cpp": "6c1537546489969ea400b79816d387a72d80f66377a8f3c5cdae31e488baa682",
+      "Samples/Desktop/D3D12Bundles/src/D3D12Bundles.h": "880bd6b4ae3993acaa03577178463777b2b4fdab887f6b97e2c3f007d322cc6b",
+      "Samples/Desktop/D3D12Bundles/src/DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "Samples/Desktop/D3D12Bundles/src/DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "Samples/Desktop/D3D12Bundles/src/DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Samples/Desktop/D3D12Bundles/src/FrameResource.cpp": "bf85c7a3d800400676329a21b98ab879bb4e4f61951309b44ef4cd522617b6e4",
+      "Samples/Desktop/D3D12Bundles/src/FrameResource.h": "d0ca0e07a2e4f3b44b359275fccac94aad3845ff15485860c15d9d3d2d0c0497",
+      "LICENSE": "cf248820bf1178370bb4f1670a59f8748d46bc96d0f64080cd631511c6046409",
+      "Samples/Desktop/D3D12Bundles/src/Main.cpp": "e73298993e5da27a842017684c0dc381f3c4a76bf0d51d5151f099d4e07a581a",
+      "Samples/Desktop/D3D12Bundles/src/SimpleCamera.cpp": "a45cd59bc12dd47791271337641f7c7ba0662c8a0da4c9af81c4d837fa33d5a1",
+      "Samples/Desktop/D3D12Bundles/src/SimpleCamera.h": "194a553b7c1274b094e2a7f9606bb170777886783a15d6999f7b5ab126ceb11a",
+      "Samples/Desktop/D3D12Bundles/src/StepTimer.h": "e87996ea1321fb3fbcfb6499b99f822e7053a03ed5d5267ffd3eab1e1ca3fc9b",
+      "Samples/Desktop/D3D12Bundles/src/Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Samples/Desktop/D3D12Bundles/src/Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "Samples/Desktop/D3D12Bundles/src/occcity.bin": "7e2ef2e708a636b4d46d3bfc8103431a0ee9d3916234a19072af8aaf09a832f2",
+      "Samples/Desktop/D3D12Bundles/src/occcity.h": "3359fa299bfc2364e690933a297ab1f89499c329e7c10bbb72bda01d527bcecc",
+      "Samples/Desktop/D3D12Bundles/src/shader_mesh_alt_pixel.hlsl": "622ae6d0020da6560ea3cbac89dcc052cb1e0d6bc74c4105559824405866c8f3",
+      "Samples/Desktop/D3D12Bundles/src/shader_mesh_simple_pixel.hlsl": "3064ae00c3da830edd52f2c32f82f7e2c19cfbb7a588e1fb119ad4f537d6c63f",
+      "Samples/Desktop/D3D12Bundles/src/shader_mesh_simple_vert.hlsl": "5fbe77e021351d4a3ffa1d84b0f7948eb0f9ed0a715d75e57c29ae4d43fa1979",
+      "Samples/Desktop/D3D12Bundles/src/stdafx.h": "1652d469640c7bb1996ceb8c7c974c6c3106dad22ea88141de55eae7c6f8b8c6"
+    }
+  },
+  {
+    "repo": "microsoft/DirectX-Headers",
+    "ref": "bdeac0ec9d18f3bc6be623d7159813433fc80a24",
+    "variable": "DIRECTX_HEADERS_SRC",
+    "files": {
+      "LICENSE": "fd532481d828e13a0b13ccb598e02338a3617740675a862ee6bdc1541b68e93d",
+      "include/directx/d3dx12.h": "ed39e65680e7fbf65510226b5e334a1f697a3f798602c2fd59a0be2547454530"
+    }
+  },
+  {
+    "repo": "microsoft/DirectXMath",
+    "ref": "d837578297c6c93849573858182350ede04987dc",
+    "variable": "DIRECTXMATH_SRC",
+    "files": {
+      "Inc/DirectXMath.h": "c603b458fa3c079bb4274b8a2dd6a11394df303ebe23ec879bc11ca2507fb3d7",
+      "Inc/DirectXMathConvert.inl": "eb77f0b0cd66fc7473d2615a4931dc6521614e4b7eafa66d3442e7aacffe3351",
+      "Inc/DirectXMathMatrix.inl": "73116706cccc344995d055d0307f9895ffc133e17f9484b067a05cd16c824db1",
+      "Inc/DirectXMathMisc.inl": "0c79b710ff605f18b6023d640505410de30c4c27d9b247508091a7446b8e50ac",
+      "Inc/DirectXMathVector.inl": "735e0ec7de8a76109bc3fed99454ba7ce0926e3f6f0fd61f7dc0c58839350a00",
+      "LICENSE": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+    }
+  },
+  {
+    "repo": "microsoft/PixEvents",
+    "ref": "b0caa735f8510f4ff60c29ef1c88101620defc5e",
+    "variable": "PIXEVENTS_SRC",
+    "files": {
+      "LICENSE.txt": "fd532481d828e13a0b13ccb598e02338a3617740675a862ee6bdc1541b68e93d",
+      "include/pix3.h": "a2bdbc94d1ff972a1ebece16272b8922283b8aa3fa075de9763a03b296b025e1",
+      "include/pix3_win.h": "018882dfa3be633d84b5212bb976a3f6210eb90e7a62de5e1389f1a2a73f7a9f"
+    }
+  }
+]

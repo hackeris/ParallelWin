@@ -84,6 +84,7 @@ struct batch {
 static struct slot slots[PW12_MAX_OBJECTS];
 static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
+static unsigned sampled_blocks;
 static uint64_t allocated;
 static int failed, started;
 static unsigned nr_dispatch, nr_submit, nr_commands;
@@ -133,6 +134,40 @@ static uint64_t ready_events(void) {
     }
     return mask;
 }
+/* Some devices support BC1 through BC3 without supporting the full BC
+ * family. Check both sampling and transfer paths for each typed format.
+ * No Vulkan feature bit or format property is changed here. */
+static unsigned query_blocks(PFN_vkGetInstanceProcAddr gpa) {
+    VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
+    VkPhysicalDevice physical = vkd3d_get_vk_physical_device(device);
+    PFN_vkGetPhysicalDeviceFormatProperties formats =
+        (PFN_vkGetPhysicalDeviceFormatProperties)gpa(instance, "vkGetPhysicalDeviceFormatProperties");
+    PFN_vkGetPhysicalDeviceImageFormatProperties images =
+        (PFN_vkGetPhysicalDeviceImageFormatProperties)gpa(instance, "vkGetPhysicalDeviceImageFormatProperties");
+    if (!formats || !images)
+        return 0;
+    unsigned mask = 0;
+    const VkFormatFeatureFlags required =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    for (unsigned f = DXGI_FORMAT_BC1_UNORM; f <= DXGI_FORMAT_BC3_UNORM_SRGB; ++f) {
+        if (!compressed_bit(f))
+            continue;
+        VkFormat vk = vkd3d_get_vk_format((DXGI_FORMAT)f);
+        if (vk == VK_FORMAT_UNDEFINED)
+            continue;
+        VkFormatProperties props;
+        VkImageFormatProperties image;
+        formats(physical, vk, &props);
+        if ((props.optimalTilingFeatures & required) == required &&
+            images(physical, vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &image) == VK_SUCCESS &&
+            image.maxExtent.width >= PW12_MAX_DIMENSION && image.maxExtent.height >= PW12_MAX_DIMENSION &&
+            (image.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+            mask |= compressed_bit(f);
+    }
+    return mask;
+}
 static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, response *out) {
     /* This diagnostic bridge exposes only the validated FL11_0 request.
      * Other levels and custom adapters fail before creating any objects. */
@@ -157,10 +192,12 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
             return FAILED(hr) ? hr : E_FAIL;
         if (!pw_supported())
             return OUT_OF_SCOPE;
+        sampled_blocks = query_blocks(gpa);
     }
     out->id = 1;
     out->a[0] = ID3D12Device_GetNodeCount(device);
-    out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV;
+    out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS;
+    out->a[6] = sampled_blocks;
     if (pw12_sampler_heaps_supported(device))
         out->a[5] |= PW12_SAMPLER_HEAPS;
     for (unsigned i = 0; i < 4; ++i)
@@ -244,7 +281,7 @@ static HRESULT footprint(const request *r, response *out) {
     if (!dimensions(r->a[0], r->a[1]) || r->x > PW12_MAX_UPLOAD || (r->x & 511))
         return E_INVALIDARG;
     unsigned format = r->a[2] ? r->a[2] : DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (!valid_color(format))
+    if (!valid_color(format) && !(r->a[4] && compressed_block(format) && !((r->a[0] | r->a[1]) & 3u)))
         return E_INVALIDARG;
     D3D12_RESOURCE_DESC d = rgba(r->a[0], r->a[1], format);
     if (r->a[4])
@@ -272,10 +309,15 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         s->format = r->a[2] ? r->a[2] : DXGI_FORMAT_R8G8B8A8_UNORM;
         s->state = r->a[2] ? r->a[3] : D3D12_RESOURCE_STATE_RENDER_TARGET;
-        if (r->a[4] > PW12_DEPTH ||
-            (r->a[4] == PW12_DEPTH ? s->format != DXGI_FORMAT_D32_FLOAT : !valid_color(s->format)))
-            return E_INVALIDARG;
         s->sampled = r->a[4] == PW12_SAMPLED;
+        unsigned block = compressed_block(s->format);
+        if (r->a[4] > PW12_DEPTH ||
+            (r->a[4] == PW12_DEPTH
+                 ? s->format != DXGI_FORMAT_D32_FLOAT
+                 : !valid_color(s->format) && !(s->sampled && block && !((s->w | s->h) & 3u))))
+            return E_INVALIDARG;
+        if (block && !(sampled_blocks & compressed_bit(s->format)))
+            return OUT_OF_SCOPE;
         desc = rgba(s->w, s->h, s->format);
         if (r->a[4] == PW12_DEPTH) {
             if (!depth_state(s->state) || r->a[6] > 1 ||
@@ -283,6 +325,9 @@ static HRESULT new_resource(const request *r, struct slot *s) {
                     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
                 return E_INVALIDARG;
             desc.Flags = (D3D12_RESOURCE_FLAGS)r->a[5];
+            if (r->x > full_mip_count(s->w, s->h))
+                return E_INVALIDARG;
+            desc.MipLevels = r->x ? (UINT16)r->x : 1;
             if (r->a[6]) {
                 clear.Format = DXGI_FORMAT_D32_FLOAT;
                 memcpy(&clear.DepthStencil.Depth, r->a + 7, sizeof(float));
@@ -300,7 +345,12 @@ static HRESULT new_resource(const request *r, struct slot *s) {
             if (s->sampled)
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
         }
-        bytes = ((uint64_t)s->w * s->h * 4u + 65535) & ~65535ull;
+        bytes = 0;
+        for (unsigned i = 0; i < desc.MipLevels; ++i) {
+            unsigned w = s->w >> i, h = s->h >> i;
+            bytes += block ? (uint64_t)(w / 4) * (h / 4) * block : (uint64_t)(w ? w : 1) * (h ? h : 1) * 4u;
+        }
+        bytes = (bytes + 65535) & ~65535ull;
     } else {
         int geometry = s->kind == PW12_GEOMETRY;
         if (!r->x || r->x > (s->kind == PW12_BUFFER ? PW12_MAX_READ : PW12_MAX_UPLOAD))

@@ -52,7 +52,7 @@ struct obj {
     WCHAR *name;
     union {
         struct {
-            UINT nodes, strides[4], features;
+            UINT nodes, strides[4], features, sampled_blocks;
         } dev;
         D3D12_COMMAND_QUEUE_DESC queue;
         struct {
@@ -419,6 +419,7 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
                     v->refs = 1;
                     v->dev.nodes = ret.a[0];
                     v->dev.features = ret.a[5];
+                    v->dev.sampled_blocks = ret.a[6];
                     memcpy(v->dev.strides, ret.a + 1, sizeof(v->dev.strides));
                     *out = active_device = v;
                 }
@@ -659,19 +660,36 @@ static void STDMETHODCALLTYPE Device_CreateDepthStencilView(ID3D12Device *This, 
     heap->heap.read_only[index] = desc && (desc->Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH);
 }
 static BOOL simple_resource(const D3D12_RESOURCE_DESC *d) {
-    return d && d->Width && d->Height && !d->Alignment && d->DepthOrArraySize == 1 && d->MipLevels == 1 &&
+    return d && d->Width && d->Height && !d->Alignment && d->DepthOrArraySize == 1 &&
+           (d->MipLevels == 1 ||
+            (d->Format == DXGI_FORMAT_D32_FLOAT && d->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)) &&
            d->SampleDesc.Count == 1 && !d->SampleDesc.Quality;
 }
 static BOOL valid_image(const D3D12_RESOURCE_DESC *d) {
     return simple_resource(d) && d->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
            d->Width <= PW12_MAX_DIMENSION && d->Height <= PW12_MAX_DIMENSION &&
-           d->Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && valid_color(d->Format) &&
+           d->Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+           (valid_color(d->Format) ||
+            (!d->Flags && compressed_block(d->Format) && !((d->Width | d->Height) & 3u))) &&
            (d->Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET || d->Flags == D3D12_RESOURCE_FLAG_NONE);
 }
 static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
     ID3D12Device *This, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
     const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,
     const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID riid, void **resource) {
+    D3D12_RESOURCE_DESC depth;
+    if (desc && desc->Format == DXGI_FORMAT_D32_FLOAT &&
+        desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc->Width <= PW12_MAX_DIMENSION &&
+        desc->Height <= PW12_MAX_DIMENSION && desc->MipLevels != 1) {
+        unsigned levels = full_mip_count((unsigned)desc->Width, desc->Height);
+        if (desc->MipLevels > levels)
+            return E_INVALIDARG;
+        if (!(O->dev.features & PW12_DEPTH_MIPS))
+            return UNSUPPORTED;
+        depth = *desc;
+        depth.MipLevels = desc->MipLevels ? desc->MipLevels : (UINT16)levels;
+        desc = &depth;
+    }
     if (!heap_properties || !simple_resource(desc) || heap_flags ||
         (optimized_clear_value && desc->Format != DXGI_FORMAT_D32_FLOAT) ||
         heap_properties->CreationNodeMask > 1 || heap_properties->VisibleNodeMask > 1 ||
@@ -692,6 +710,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         r.a[2] = desc->Format;
         r.a[3] = initial_state;
         r.a[4] = PW12_DEPTH;
+        r.x = desc->MipLevels;
         r.a[5] = desc->Flags;
         if (optimized_clear_value) {
             if (optimized_clear_value->Format != desc->Format)
@@ -701,6 +720,8 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         }
     } else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && valid_image(desc)) {
         BOOL sampled = desc->Flags == D3D12_RESOURCE_FLAG_NONE;
+        if (compressed_block(desc->Format) && !(O->dev.sampled_blocks & compressed_bit(desc->Format)))
+            return UNSUPPORTED;
         if (initial_state != D3D12_RESOURCE_STATE_COPY_DEST &&
             initial_state != D3D12_RESOURCE_STATE_COPY_SOURCE &&
             (sampled ? initial_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
@@ -754,7 +775,27 @@ static void STDMETHODCALLTYPE Device_GetCopyableFootprints(ID3D12Device *This, c
                                                            UINT64 *total_bytes) {
     if (total_bytes)
         *total_bytes = UINT64_MAX;
-    if (!valid_image(desc) || first_sub_resource || sub_resource_count != 1)
+    if (first_sub_resource || sub_resource_count != 1)
+        return;
+    /* A buffer is a single row. TotalBytes excludes pitch padding on the
+     * last row and BaseOffset only changes the placed location. */
+    if (simple_resource(desc) && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        desc->Width <= PW12_MAX_UPLOAD && desc->Height == 1 && desc->Format == DXGI_FORMAT_UNKNOWN &&
+        desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) {
+        if (layouts)
+            *layouts =
+                (D3D12_PLACED_SUBRESOURCE_FOOTPRINT){.Offset = base_offset,
+                                                     .Footprint = {DXGI_FORMAT_UNKNOWN, (UINT)desc->Width, 1, 1,
+                                                                   (UINT)((desc->Width + 255) & ~255ull)}};
+        if (row_count)
+            *row_count = 1;
+        if (row_size)
+            *row_size = desc->Width;
+        if (total_bytes)
+            *total_bytes = desc->Width;
+        return;
+    }
+    if (!valid_image(desc))
         return;
     req r = MAKE(PW12_FOOTPRINT, O->id);
     r.a[0] = (uint32_t)desc->Width;
@@ -922,6 +963,13 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ResourceBarrier(ID3D12Graphics
             O->fault = E_INVALIDARG;
             return;
         }
+        /* State tracking covers a whole resource. A mip chain can only
+         * be transitioned as a unit until subresource states are tracked. */
+        if (b->Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES &&
+            ((obj *)b->Transition.pResource)->resource.desc.MipLevels > 1) {
+            O->fault = UNSUPPORTED;
+            return;
+        }
         cmd *c = record(O, PW12_TRANSITION);
         if (!c)
             return;
@@ -955,7 +1003,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyTextureRegion(ID3D12Graphi
     const obj *img = (obj *)image->pResource, *second = (obj *)other->pResource;
     const D3D12_RESOURCE_DESC *d = &img->resource.desc, *o = &second->resource.desc;
     cmd copy = {.op = PW12_COPY_TEXTURE, .id = img->id, .other = second->id};
-    if (!valid_color(d->Format)) {
+    copy.aux = compressed_block(d->Format);
+    if (!valid_color(d->Format) && !copy.aux) {
         O->fault = UNSUPPORTED;
         return;
     }
@@ -1061,8 +1110,9 @@ static HRESULT submit_mapped(req request, const obj *list) {
             id = c->other;
             struct pw12_box box =
                 (c->a[1] & PW12_COPY_REGION) ? c->box : (struct pw12_box){0, 0, c->a[3], c->a[2]};
-            begin += (uint64_t)box.top * c->a[0] + box.left * 4u;
-            unsigned width = (box.right - box.left) * 4u, height = box.bottom - box.top;
+            unsigned unit = c->aux ? 4 : 1, stride = c->aux ? c->aux : 4;
+            begin += (uint64_t)(box.top / unit) * c->a[0] + box.left / unit * stride;
+            unsigned width = (box.right - box.left) / unit * stride, height = (box.bottom - box.top) / unit;
             n = (uint64_t)(height - 1) * c->a[0] + width;
             if ((list->owner->dev.features & PW12_BATCHED_ROWS) && height > 1 && width < c->a[0])
                 rows = (struct pw12_rows){c->a[0], width};

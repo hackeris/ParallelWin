@@ -30,6 +30,7 @@ static FILE *logfile;
 #include "constant-test.inc"
 #include "index-test.inc"
 #include "region-test.inc"
+#include "block-test.inc"
 #include "geometry-test.inc"
 #include "copy-test.inc"
 #include "pair-test.inc"
@@ -187,7 +188,7 @@ static int exercise(create_fn create) {
         mrt_test(dev, queue, 1) || copy_test(dev, queue))
         return 2;
     if (region_test(dev, queue, DXGI_FORMAT_R8G8B8A8_UNORM) ||
-        region_test(dev, queue, DXGI_FORMAT_B8G8R8A8_UNORM))
+        region_test(dev, queue, DXGI_FORMAT_B8G8R8A8_UNORM) || block_test(dev, queue))
         return 2;
     OK(ID3D12CommandAllocator_Reset(allocator));
     OK(ID3D12GraphicsCommandList_Reset(list, allocator, NULL));

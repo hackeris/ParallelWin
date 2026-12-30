@@ -24,3 +24,29 @@ static inline unsigned color_view(unsigned resource, unsigned view) {
         return DXGI_FORMAT_UNKNOWN;
     }
 }
+
+/* Each BC1 block covers 4x4 texels in 8 bytes. BC2/3 use 16 bytes.
+ * Only sampled textures with a single, block-aligned level are supported. */
+static inline unsigned compressed_block(unsigned format) {
+    switch (format) {
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+        return 8;
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+        return 16;
+    default:
+        return 0;
+    }
+}
+static inline unsigned compressed_bit(unsigned format) {
+    return compressed_block(format) ? 1u << (format - DXGI_FORMAT_BC1_UNORM) : 0;
+}
+static inline unsigned full_mip_count(unsigned width, unsigned height) {
+    unsigned levels = 0;
+    for (unsigned size = width > height ? width : height; size; size >>= 1)
+        ++levels;
+    return levels;
+}

@@ -175,6 +175,20 @@ HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_S
 }
 static HRESULT STDMETHODCALLTYPE Device_CheckFeatureSupport(ID3D12Device *This, D3D12_FEATURE feature,
                                                             void *data, UINT size) {
+    if (feature == D3D12_FEATURE_FORMAT_SUPPORT) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT))
+            return E_INVALIDARG;
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT *f = data;
+        unsigned bit = compressed_bit(f->Format);
+        if (!bit)
+            return E_NOTIMPL;
+        f->Support1 = (O->dev.sampled_blocks & bit)
+                          ? D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
+                                D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+                          : 0;
+        f->Support2 = 0;
+        return S_OK;
+    }
     if (feature != D3D12_FEATURE_ROOT_SIGNATURE)
         return E_NOTIMPL;
     if (!data || size != sizeof(D3D12_FEATURE_DATA_ROOT_SIGNATURE))

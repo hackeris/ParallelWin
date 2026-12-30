@@ -16,6 +16,9 @@
 /* SET_HEAP selects a resource heap in id and a sampler heap in other.
  * The two heap types are independent and either field may be zero. */
 #define PW12_SAMPLER_HEAPS 8u
+/* IMAGE.x carries a resolved mip count for depth. DEVICE.a[6] reports
+ * supported BC formats individually, independently of textureCompressionBC. */
+#define PW12_DEPTH_MIPS 16u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 #define PW12_MAX_COMMANDS 256u
@@ -233,12 +236,14 @@ struct pw12_cmd {
 };
 /* Shared guest/daemon validation. The second resource is either a raw
  * upload/readback allocation (other_width bytes) or a source color image.
- * Only uncompressed, single-sample 32-bit RGBA/BGRA surfaces reach here. */
+ * aux is zero for RGBA/BGRA and the bytes per 4x4 block for BC.
+ * The daemon verifies it against the actual resource format. */
 static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t h, uint32_t other_width,
                                   uint32_t other_height) {
     uint32_t pitch = c->a[0], flags = c->a[1], region = flags & PW12_COPY_REGION;
     uint32_t sw = w, sh = h, dw = w, dh = h;
-    if ((flags & ~(PW12_COPY_UPLOAD | PW12_COPY_REGION | PW12_COPY_IMAGE)) || c->aux)
+    if ((flags & ~(PW12_COPY_UPLOAD | PW12_COPY_REGION | PW12_COPY_IMAGE)) ||
+        (c->aux && c->aux != 8 && c->aux != 16))
         return 0;
     if (flags & PW12_COPY_IMAGE) {
         if (!region || (flags & PW12_COPY_UPLOAD) || c->id == c->other || c->offset || pitch || c->a[2] ||
@@ -248,9 +253,11 @@ static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t
         sh = other_height;
     } else {
         uint32_t fw = region ? c->a[3] : w, fh = region ? c->a[2] : h;
-        if (!fw || fw > PW12_MAX_DIMENSION || !fh || fh > PW12_MAX_DIMENSION || (c->offset & 511) ||
-            c->offset > other_width || (pitch & 255) || pitch < fw * 4u || pitch > PW12_MAX_UPLOAD ||
-            (uint64_t)(fh - 1) * pitch + fw * 4u > other_width - c->offset)
+        if (!fw || fw > PW12_MAX_DIMENSION || !fh || fh > PW12_MAX_DIMENSION || (c->aux && ((fw | fh) & 3u)))
+            return 0;
+        uint32_t row = c->aux ? fw / 4u * c->aux : fw * 4u, rows = c->aux ? fh / 4u : fh;
+        if ((c->offset & 511) || c->offset > other_width || (pitch & 255) || pitch < row ||
+            pitch > PW12_MAX_UPLOAD || (uint64_t)(rows - 1) * pitch + row > other_width - c->offset)
             return 0;
         if (flags & PW12_COPY_UPLOAD) {
             sw = fw;
@@ -263,6 +270,8 @@ static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t
     if (!region)
         return !c->a[4] && !c->a[5] && (!c->a[2] || c->a[2] == h) && (!c->a[3] || c->a[3] == w);
     const struct pw12_box *b = &c->box;
+    if (c->aux && ((b->left | b->top | b->right | b->bottom | c->a[4] | c->a[5]) & 3u))
+        return 0;
     return b->left < b->right && b->top < b->bottom && b->right <= sw && b->bottom <= sh && c->a[4] <= dw &&
            c->a[5] <= dh && b->right - b->left <= dw - c->a[4] && b->bottom - b->top <= dh - c->a[5];
 }

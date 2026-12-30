@@ -16,6 +16,8 @@ static int create_depth(ID3D12Device *dev, struct depth_test *depth, const D3D12
     D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC desc = *image;
     desc.Format = DXGI_FORMAT_D32_FLOAT;
+    if (reversed)
+        desc.MipLevels = 0;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     if (reversed)
         desc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
@@ -24,6 +26,12 @@ static int create_depth(ID3D12Device *dev, struct depth_test *depth, const D3D12
     OK(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &desc,
                                             D3D12_RESOURCE_STATE_DEPTH_WRITE, reversed ? NULL : &optimized,
                                             &IID_ID3D12Resource, (void **)&depth->image));
+    UINT levels = 1;
+    if (reversed)
+        for (UINT64 x = desc.Width > desc.Height ? desc.Width : desc.Height; x > 1; x >>= 1)
+            ++levels;
+    if (ID3D12Resource_GetDesc(depth->image).MipLevels != levels)
+        return 2;
     depth->read_only = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(depth->heap);
     depth->writable.ptr = depth->read_only.ptr + ID3D12Device_GetDescriptorHandleIncrementSize(dev, hd.Type);
     D3D12_DEPTH_STENCIL_VIEW_DESC view = {.Format = DXGI_FORMAT_D32_FLOAT,
