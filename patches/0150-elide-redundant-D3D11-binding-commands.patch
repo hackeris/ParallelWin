@@ -1,0 +1,171 @@
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -137,6 +137,20 @@
+     Resource* vertices;      // in slot 0, for DrawAuto
+     UINT vertex_stride, vertex_offset;
+ 
++    // Plain bindings sent to this context, under the client lock. Zero
++    // matches the initial GPU context. Forget object numbers on destruction
++    // so a new object with a recycled number always gets bound.
++    u32 target[8], depth_view;
++    bool targets_known;
++    ViewportsCmd viewports;
++    ScissorsCmd scissors;
++    struct Stage {
++        u32 textures[128], samplers[16], constants[16], offset[16];
++    } sent[6];
++    template <size_t N> static void forget(u32 (&slots)[N], u32 id) {
++        for (auto& slot : slots) if (slot == id) slot = ~0u;
++    }
++
+     void error(HRESULT e) { reinterpret_cast<void (WINAPI*)(Handle, HRESULT)>(callbacks[0])(core, e); }
+ };
+ 
+@@ -410,6 +424,8 @@
+         for (auto& s : u.d.streams)
+             if (s == &r) s = nullptr;
+         if (u.d.vertices == &r) u.d.vertices = nullptr;
++        if (r.buffer && r.id)
++            for (auto& s : u.d.sent) Device::forget(s.constants, r.id);
+         u.c.give(r.written);
+         if (auto* o = r.id && !r.buffer ? g_shares.find(r.id) : nullptr) {
+             shared = true;
+@@ -677,6 +693,9 @@
+ void WINAPI destroy_view(Handle h, Handle o) {
+     Use u(h);
+     auto& v = *static_cast<ViewObject*>(o.p);
++    for (auto& s : u.d.sent) Device::forget(s.textures, v.id);
++    if (v.id == u.d.depth_view) u.d.targets_known = false;
++    for (auto id : u.d.target) if (id == v.id) u.d.targets_known = false;
+     u.object(Op::DestroyView, v.id);
+     u.c.free_id(Views, v.id);
+     u.c.give(v.counter);
+@@ -690,6 +709,8 @@
+     Use u(h);
+     u32 id = static_cast<Numbered*>(o.p)->id;
+     u.object(O, id);
++    if (T == Samplers)
++        for (auto& s : u.d.sent) Device::forget(s.samplers, id);
+     if (T != Layouts) u.c.free_id(T, id);
+ }
+ u32 id_of(Handle h) { return h.p ? static_cast<Numbered*>(h.p)->id : 0; }
+@@ -795,31 +816,46 @@
+ void WINAPI set_shader_ifaces(Handle h, Handle o, UINT, const UINT*, const void*) { set_shader<S>(h, o); }
+ 
+ template <Op O, StageNumber S>
++void bind_slots(Handle h, UINT start, UINT n, const Handle* o, const UINT* first) {
++    if (!n) return;
++    Use u(h);
++    auto& s = u.d.sent[S];
++    auto* slots = O == Op::Textures ? s.textures : O == Op::Samplers ? s.samplers : s.constants;
++    constexpr UINT limit = O == Op::Textures ? 128 : 16;
++    if (start >= limit || n > limit - start) return u.d.error(E_INVALIDARG);
++    auto offset = [&](UINT i) -> u32 {
++        if (!first) return 0;
++        auto* r = static_cast<Resource*>(o[i].p);
++        return r && first[i] * 16 < r->bytes ? first[i] * 16 : 0;
++    };
++    auto same = [&](UINT i) {
++        return slots[start + i] == id_of(o[i]) && (O != Op::Constants || s.offset[start + i] == offset(i));
++    };
++    UINT left = 0;
++    while (left < n && same(left)) ++left;
++    if (left == n) return;
++    while (n > left + 1 && same(n - 1)) --n;
++    auto& k = u.add<BindCmd>(O, (n - left) * (first ? 8 : 4));
++    k.stage = S, k.start = start + left, k.count = n - left, k.parts = first != nullptr;
++    auto* p = reinterpret_cast<u32*>(&k + 1);
++    for (UINT i = left; i < n; ++i) {
++        p[i - left] = slots[start + i] = id_of(o[i]);
++        if (O == Op::Constants) {
++            s.offset[start + i] = offset(i);
++            if (first) p[k.count + i - left] = s.offset[start + i];
++        }
++    }
++    u.c.push();
++}
++template <Op O, StageNumber S>
+ void WINAPI set_slots(Handle h, UINT start, UINT n, const Handle* o) {
+-    if (!n) return;
+-    Use u(h);
+-    auto& k = u.add<BindCmd>(O, n * 4);
+-    k.stage = S, k.start = start, k.count = n, k.parts = 0;
+-    auto* p = reinterpret_cast<u32*>(&k + 1);
+-    for (UINT i = 0; i < n; ++i) p[i] = id_of(o[i]);
+-    u.c.push();
++    bind_slots<O, S>(h, start, n, o, nullptr);
+ }
+ 
+ // Of each buffer the part from first[i] on, in constants of 16 bytes. What lies behind count[i] can still be read.
+ template <StageNumber S>
+ void WINAPI set_constants(Handle h, UINT start, UINT n, const Handle* o, const UINT* first, const UINT* count) {
+-    if (!first || !count) return set_slots<Op::Constants, S>(h, start, n, o);
+-    if (!n) return;
+-    Use u(h);
+-    auto& k = u.add<BindCmd>(Op::Constants, n * 8);
+-    k.stage = S, k.start = start, k.count = n, k.parts = 1;
+-    auto* p = reinterpret_cast<u32*>(&k + 1);
+-    for (UINT i = 0; i < n; ++i) {
+-        auto* r = static_cast<Resource*>(o[i].p);
+-        p[i] = id_of(o[i]);
+-        p[n + i] = r && first[i] * 16 < r->bytes ? first[i] * 16 : 0;
+-    }
+-    u.c.push();
++    bind_slots<Op::Constants, S>(h, start, n, o, count ? first : nullptr);
+ }
+ 
+ void WINAPI set_layout(Handle h, Handle o) { Use(h).object(Op::Layout, id_of(o)); }
+@@ -851,24 +887,46 @@
+ }
+ void WINAPI set_viewports(Handle h, UINT n, UINT, const float (*v)[6]) {
+     Use u(h);
++    auto& last = u.d.viewports;
++    n = min_u(n, 16);
++    const size_t bytes = n * sizeof last.v[0];
++    if (n == last.count && (!bytes || !memcmp(last.v, v, bytes))) return;
+     auto& k = u.add<ViewportsCmd>(Op::Viewports);
+-    k.count = min_u(n, 16);
+-    memcpy(k.v, v, k.count * sizeof k.v[0]);
++    k.count = last.count = n;
++    if (bytes) {
++        memcpy(last.v, v, bytes);
++        memcpy(k.v, last.v, bytes);
++    }
+     u.c.push();
+ }
+ void WINAPI set_scissors(Handle h, UINT n, UINT, const RECT* r) {
+     Use u(h);
++    auto& last = u.d.scissors;
++    n = min_u(n, 16);
++    const size_t bytes = n * sizeof last.r[0];
++    if (n == last.count && (!bytes || !memcmp(last.r, r, bytes))) return;
+     auto& k = u.add<ScissorsCmd>(Op::Scissors);
+-    k.count = min_u(n, 16);
+-    memcpy(k.r, r, k.count * sizeof k.r[0]);
++    k.count = last.count = n;
++    if (bytes) {
++        memcpy(last.r, r, bytes);
++        memcpy(k.r, last.r, bytes);
++    }
+     u.c.push();
+ }
+ void WINAPI set_targets(Handle h, const Handle* t, UINT n, UINT, Handle depth, const Handle* uav, const UINT* counts, UINT uav_start, UINT uav_count, UINT, UINT) {
+     Use u(h);
++    // Always send UAV commands, including the first unbind. Binding a
++    // UAV may reset its hidden counter even when its object is unchanged.
++    auto& d = u.d;
++    u32 ids[8] = {};
++    for (UINT i = 0; i < n && i < 8; ++i) ids[i] = id_of(t[i]);
++    if (!uav_count && d.targets_known && d.depth_view == id_of(depth) && !memcmp(d.target, ids, sizeof ids)) return;
++    d.targets_known = !uav_count;
++    memcpy(d.target, ids, sizeof ids);
+     auto& k = u.add<TargetsCmd>(Op::Targets);
+     memset(k.target, 0, sizeof k - sizeof(Command));
+-    for (UINT i = 0; i < n && i < 8; ++i) k.target[i] = id_of(t[i]);
+-    k.depth = id_of(depth);
++    memcpy(k.target, ids, sizeof ids);
++    k.depth = d.depth_view = id_of(depth);
+     k.uav_start = uav_start, k.uav_count = min_u(uav_count, 64);
+     for (UINT i = 0; i < k.uav_count; ++i) {
+         k.uav[i] = id_of(uav[i]);

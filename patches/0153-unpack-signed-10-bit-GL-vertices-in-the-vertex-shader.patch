@@ -1,0 +1,176 @@
+diff --git a/driver/glicd/glsl.hpp b/driver/glicd/glsl.hpp
+--- a/driver/glicd/glsl.hpp
++++ b/driver/glicd/glsl.hpp
+@@ -72,6 +72,7 @@
+     int corners = 0;                      // that the geometry shader takes
+     std::vector<Captured> captured;
+     std::vector<Variable> outputs;        // of the fragment shader, with their place
++    unsigned snorm_inputs = 0;            // vec4 attributes that can instead accept signed 10:10:10:2 bits
+     std::vector<Variable> attributes;     // with their location; the semantic is ATTR<location>
+     std::vector<Place> uniforms;
+     std::vector<Leaf> leaves;             // of the uniforms, then of the blocks (block: their place in `blocks`)
+diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
+--- a/driver/glicd/glsl.cpp
++++ b/driver/glicd/glsl.cpp
+@@ -1487,12 +1487,27 @@
+         one.cols = 1, one.dims.clear();
+         for (int k = 0; k < n; ++k) {
+             const string a = "a" + to_string(i.location + k);
++            const bool can_unpack = n == 1 && i.location < 16 && one.base == Base::Float && one.rows == 4;
++            const string packed = "#ifdef PNT_SNORM_" + to_string(i.location + k) + "\n";
++            if (can_unpack) {
++                l.snorm_inputs |= 1u << i.location;
++                t += packed + "    uint " + a + " : ATTR" + to_string(i.location) + ";\n#else\n";
++            }
+             t += "    " + plain(v.structs, one) + " " + a + " : ATTR" + to_string(i.location + k) + ";\n";
++            if (can_unpack) t += "#endif\n";
+             const string to = Parser::key(i.name);
+             string where;
+             if (!i.type.dims.empty()) where = "[" + to_string(k / i.type.cols) + "]" + (i.type.cols > 1 ? "[" + to_string(k % i.type.cols) + "]" : "");
+             else if (i.type.cols > 1) where = "[" + to_string(k) + "]";
++            if (can_unpack) {
++                // GL_INT_2_10_10_10_REV. Keep the original bits in the VBO
++                // and sign-extend each field before SNORM conversion.
++                load += packed + "    { int4 raw = asint(i." + a + ");\n"
++                    "      int4 value = (raw << int4(22,12,2,0)) >> int4(22,22,22,30);\n"
++                    "      " + to + where + " = max(-1.0, float4(value) / float4(511,511,511,1)); }\n#else\n";
++            }
+             load += "    " + to + where + " = i." + a + ";\n";
++            if (can_unpack) load += "#endif\n";
+         }
+         l.attributes.push_back(i);
+     }
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -135,6 +135,12 @@
+     Com<ID3D11Buffer> constants;
+     Com<ID3DBlob> code;                   // of the vertex shader, for the layouts
+     std::map<std::string, Com<ID3D11InputLayout>> layouts;
++    struct PackedInput {
++        UINT mask = 0;
++        Com<ID3D11VertexShader> shader;
++        Com<ID3DBlob> code;
++    };
++    std::map<UINT, PackedInput> packed;
+     std::vector<std::pair<int, int>> old;  // leaves with OpenGL's own values, and which
+     u_int old_seen = 0;
+     const void* old_from = nullptr;
+diff --git a/driver/glicd/program.cpp b/driver/glicd/program.cpp
+--- a/driver/glicd/program.cpp
++++ b/driver/glicd/program.cpp
+@@ -156,7 +156,7 @@
+     Lock l(d);
+     for (auto& s : p.shaders) s = {};
+     for (auto& w : p.wide) w.reset();
+-    p.code.reset(), p.layouts.clear(), p.log.clear();
++    p.code.reset(), p.layouts.clear(), p.packed.clear(), p.log.clear();
+     if (!shaders_of(d, p, false)) return say("[pntgl] a program: %s", p.log.c_str()), false;
+     p.constants.reset();
+     if (p.l.uniform_bytes) {
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -233,7 +233,29 @@
+ 
+ namespace {
+ 
+-bool input(Context& c, Device& d, const Draw& w, int low, int high) {
++// D3D11 has no signed, normalized 10:10:10:2 input format. A scalar
++// R32_UINT input and a specialized vertex shader avoid expanding the VBO
++// every draw. Limit variants per linked program and use the CPU conversion
++// for unusual layouts or if the optional shader cannot be made.
++const Program::PackedInput* packed_input(Device& d, Program& p, bool swizzled, UINT mask) {
++    const UINT key = mask | (UINT(swizzled) << 16) | (UINT(p.no_gradients) << 17);
++    if (auto it = p.packed.find(key); it != p.packed.end()) return it->second.shader ? &it->second : nullptr;
++    if (p.packed.size() >= 8) return nullptr;
++    auto& v = p.packed[key];
++    v.mask = mask;
++    std::string source, errors;
++    if (swizzled) source += "#define SWIZZLED\n";
++    if (p.no_gradients) source += "#define NO_GRADIENTS\n";
++    for (unsigned i = 0; i < 16; ++i)
++        if (mask & (1u << i)) source += "#define PNT_SNORM_" + std::to_string(i) + "\n";
++    auto code = compile(source + p.l.vertex, "main", "vs_5_0", &errors);
++    if (!code || FAILED(d.device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, v.shader.put())))
++        return nullptr;
++    v.code = std::move(code);
++    return &v;
++}
++
++bool input(Context& c, Device& d, const Draw& w, int low, int high, const Program::PackedInput* packed) {
+     Program& p = *c.program;
+     ID3D11DeviceContext& x = *d.context.get();
+     D3D11_INPUT_ELEMENT_DESC e[16];
+@@ -261,7 +283,7 @@
+                 divisor = a.divisor;
+                 const int size = bytes_of(a);
+                 const UINT stride = a.stride ? a.stride : size;
+-                const DXGI_FORMAT own = format_of(a);
++                const DXGI_FORMAT own = packed && (packed->mask & (1u << at)) ? DXGI_FORMAT_R32_UINT : format_of(a);
+                 const size_t offset = reinterpret_cast<size_t>(a.pointer);
+                 const UINT align = std::min(size, 4);
+                 if (a.buffer && own != DXGI_FORMAT_UNKNOWN && a.integer == whole && offset % align == 0 && stride % align == 0 && stride <= 2048) {
+@@ -297,7 +319,8 @@
+         }
+     }
+     auto [i, fresh] = p.layouts.try_emplace(key);
+-    if (fresh && n && FAILED(d.device->CreateInputLayout(e, n, p.code->GetBufferPointer(), p.code->GetBufferSize(), i->second.put()))) say("[pntgl] no input layout for the program");
++    const auto& code = packed ? packed->code : p.code;
++    if (fresh && n && FAILED(d.device->CreateInputLayout(e, n, code->GetBufferPointer(), code->GetBufferSize(), i->second.put()))) say("[pntgl] no input layout for the program");
+     x.IASetInputLayout(i->second.get());
+     if (n) x.IASetVertexBuffers(0, n, buffers, strides, offsets);
+     return !n || i->second;
+@@ -499,18 +522,19 @@
+     // Which vertices, for arrays that have to be copied.
+     int low = w.first, high = w.first + w.count - 1;
+     bool copied = false;
++    UINT packed_mask = 0;
+     for (const glsl::Variable& v : c->program->l.attributes) {
+-        const Attribute& a = c->array->a[std::clamp(v.location, 0, 15)];
++        const int location = std::clamp(v.location, 0, 15);
++        const Attribute& a = c->array->a[location];
++        if ((c->program->l.snorm_inputs & (1u << location)) && a.on && a.buffer && a.size == 4 &&
++            a.type == GL_INT_2_10_10_10_REV && a.normalized && !a.integer && a.stride <= 2048 &&
++            !(a.stride % 4) && !(reinterpret_cast<size_t>(a.pointer) % 4)) {
++            packed_mask |= 1u << location;
++            continue;
++        }
+         copied = copied || (a.on && (!a.buffer || format_of(a) == DXGI_FORMAT_UNKNOWN || a.stride % 4 || reinterpret_cast<size_t>(a.pointer) % 4 || a.stride > 2048 ||
+                                      a.integer != (v.type.base != glsl::Base::Float) || v.type.cols > 1));
+     }
+-    if (from && copied) {
+-        low = INT_MAX, high = 0;
+-        for (int i = 0; i < w.count; ++i)
+-            if (const u_int v = index(i); !(restarts && v == restart)) low = std::min(low, int(v) + w.base), high = std::max(high, int(v) + w.base);
+-        if (low > high) return;
+-    }
+-
+     Program& p = *c->program;
+     Widen widen = kNothing;  // pixels that Direct3D would leave out
+     const bool own_size = c->enabled(GL_PROGRAM_POINT_SIZE) && p.l.sized;
+@@ -525,13 +549,22 @@
+     const bool swizzled = pictures(*c, d, &values);
+     const Program::Shaders* shaders = shaders_of(d, p, swizzled);
+     if (!shaders) return say("[pntgl] a program with turned textures: %s", p.log.c_str()), c->fail(GL_INVALID_OPERATION);
++    const auto* packed = packed_mask ? packed_input(d, p, swizzled, packed_mask) : nullptr;
++    if (packed_mask && !packed) copied = true;
++    if (from && copied) {
++        low = INT_MAX, high = 0;
++        for (int i = 0; i < w.count; ++i)
++            if (const u_int v = index(i); !(restarts && v == restart)) low = std::min(low, int(v) + w.base), high = std::max(high, int(v) + w.base);
++        if (low > high) return;
++    }
++
+     const bool captures = c->feedback.on && c->feedback.program == c->program;
+-    x.VSSetShader(shaders->vertex.get(), nullptr, 0);
++    x.VSSetShader(packed ? packed->shader.get() : shaders->vertex.get(), nullptr, 0);
+     x.GSSetShader(captures ? capturing(d, p, swizzled) : widen != kNothing ? widening(d, p, widen) : shaders->geometry.get(), nullptr, 0);
+     x.PSSetShader(shaders->fragment.get(), nullptr, 0);
+     x.IASetPrimitiveTopology(how);
+     constants(*c, d, values);
+-    if (!input(*c, d, w, low, high)) return;
++    if (!input(*c, d, w, low, high, packed)) return;
+     if (captures && !begin_capture(*c, d)) return c->fail(GL_INVALID_OPERATION);
+     struct Captured { ID3D11DeviceContext& x; bool on; ~Captured() { if (on) x.SOSetTargets(0, nullptr, nullptr); } } captured{x, captures};
+     if (!list.empty()) {

@@ -1,0 +1,83 @@
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -48,6 +48,13 @@
+     Com<ID3D11DeviceContext> context;
+     Com<ID3D11DeviceContext1> context1;  // null: before 11.1
+     Com<IDXGIFactory> factory;
++    // b1..b12, one per power-of-two size from 16 B to 64 KiB. Even if every
++    // size is used, the mirrors and the D3D buffers each total under 1.5 MiB.
++    struct UniformBlock {
++        Com<ID3D11Buffer> gpu;
++        std::vector<u_char> bytes;
++        size_t used = 0;
++    } blocks[12][13];
+     std::string name;                    // of the GPU
+     const void* last = nullptr;          // the context whose state is set
+     Com<ID3D11VertexShader> over_all;    // a triangle over everything
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -303,6 +303,36 @@
+     return !n || i->second;
+ }
+ 
++// Direct3D constant buffers must be separate resources. Reuse a bounded
++// set under the device lock, without retaining GL objects or mapped pointers.
++ID3D11Buffer* uniform_block(Context& c, Device& d, size_t slot, size_t want, const Range& r) {
++    if (!r.buffer || !want || want > 65536 || r.offset >= r.buffer->data.size()) return nullptr;
++    const size_t available = r.buffer->data.size() - r.offset;
++    const size_t used = std::min(want, r.size ? std::min(r.size, available) : available);
++    const auto* src = r.buffer->data.data() + r.offset;
++    UINT size = 16, bucket = 0;
++    while (size < want) size *= 2, ++bucket;
++    auto& b = d.blocks[slot][bucket];
++
++    // Another context, a map, a copy or feedback may have changed the bytes
++    // without a new binding, and a vertex upload can consume the dirty range.
++    if (b.gpu && used == b.used && !memcmp(b.bytes.data(), src, used)) return b.gpu.get();
++    if (!b.gpu) b.bytes.resize(size);
++    memcpy(b.bytes.data(), src, used);
++    if (used < b.used) memset(b.bytes.data() + used, 0, b.used - used);
++    b.used = used;
++    if (!b.gpu) {
++        const D3D11_BUFFER_DESC desc{size, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
++        const D3D11_SUBRESOURCE_DATA data{b.bytes.data(), 0, 0};
++        if (FAILED(d.device->CreateBuffer(&desc, &data, b.gpu.put()))) c.fail(GL_OUT_OF_MEMORY);
++    } else {
++        // A whole-buffer update lets the UMD rename the backing slice while
++        // earlier draws are still using the old contents.
++        d.context->UpdateSubresource(b.gpu.get(), 0, nullptr, b.bytes.data(), 0, 0);
++    }
++    return b.gpu.get();
++}
++
+ void constants(Context& c, Device& d, const Values& values) {
+     ID3D11DeviceContext& x = *d.context.get();
+     Program& p = *c.program;
+@@ -312,19 +342,12 @@
+         x.VSSetConstantBuffers(0, 1, &b), x.GSSetConstantBuffers(0, 1, &b), x.PSSetConstantBuffers(0, 1, &b);
+     }
+     p.dirty = false;
+-    for (size_t i = 0; i < p.l.blocks.size(); ++i) {
+-        const Range& r = c.uniform_ranges[p.block_binding[i]];
+-        if (!r.buffer) continue;
+-        // A constant buffer can be nothing else for Direct3D, so the part gets one of its own.
+-        const size_t want = size_t(p.l.blocks[i].size), have = r.offset < r.buffer->data.size() ? r.buffer->data.size() - r.offset : 0;
+-        std::vector<u_char> bytes((want + 15) / 16 * 16);
+-        memcpy(bytes.data(), r.buffer->data.data() + r.offset, std::min(want, have));
+-        const D3D11_BUFFER_DESC desc{UINT(bytes.size()), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+-        const D3D11_SUBRESOURCE_DATA data{bytes.data(), 0, 0};
+-        Com<ID3D11Buffer> b;
+-        if (FAILED(d.device->CreateBuffer(&desc, &data, b.put()))) continue;
+-        ID3D11Buffer* raw = b.get();
+-        x.VSSetConstantBuffers(UINT(i) + 1, 1, &raw), x.GSSetConstantBuffers(UINT(i) + 1, 1, &raw), x.PSSetConstantBuffers(UINT(i) + 1, 1, &raw);
++    if (!p.l.blocks.empty()) {
++        ID3D11Buffer* buffers[12];  // the linker reserves b0 and b13
++        const auto n = UINT(p.l.blocks.size());
++        for (UINT i = 0; i < n; ++i)
++            buffers[i] = uniform_block(c, d, i, p.l.blocks[i].size, c.uniform_ranges[p.block_binding[i]]);
++        x.VSSetConstantBuffers(1, n, buffers), x.GSSetConstantBuffers(1, n, buffers), x.PSSetConstantBuffers(1, n, buffers);
+     }
+     if (!driver_constants) {
+         const D3D11_BUFFER_DESC b{sizeof(Values), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
