@@ -91,6 +91,8 @@ for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/process-info.cpp -o "out/probes/ProcessInfo-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
+    tests/rpc-service.cpp -lole32 -ladvapi32 -o "out/probes/RpcService-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/mutant-lifetime.cpp -o "out/probes/MutantLifetime-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/cim-process.cpp -ladvapi32 -o "out/probes/CimProcess-$arch.exe"
@@ -102,6 +104,8 @@ done
 ```
 
 [ThreadTeb](../tests/thread-teb.cpp) 对当前线程和同进程的工作线程分别进行普通读取和原子读取。对齐的 1、2、4、8 字节读取应与线程自己取得的值一致，原子读取必须拒绝越界、未对齐、长度错误和权限不足的请求。成功时输出 `ATOMIC_TEB_OK`。此项针对 64 位程序。部分 Windows 11 镜像的 WOW64 在转交内核前就会拒绝 32 位程序的原子查询。
+
+在 Windows 冷启动后运行 [RpcService](../tests/rpc-service.cpp)。它只连接本地任务计划服务，不读取或创建任务。服务起初停止时应显示 `before=1 loaded=1 after=4`，表示加载 DLL 不会提前启动服务。再次连接应显示 `before=4 loaded=4 after=4`。分别在三个架构上检查 `SCHEDULER_CONNECTION_OK`，并与 Office 服务探针交替运行，确认系统事件代理启动后仍能按需启动服务。
 
 在同一目录放置三个架构的 [ProcessInfo](../tests/process-info.cpp)，从该目录分别运行 ARM64 和 x64 版本。两者都会创建暂停的 x86 子进程，核对自身与子进程的扩展基本信息、保护类型和 WoW64 状态。子进程恢复执行并正常退出后应显示 `PROCESS_INFO_OK`。
 
