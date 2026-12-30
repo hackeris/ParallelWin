@@ -1,0 +1,33 @@
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -1780,6 +1780,17 @@
+             return s;
+         }
+     }
++    // FSCTL_IS_VOLUME_MOUNTED accepts any file or directory on the volume.
++    // Fixed and shared drive mappings live for this session, independently
++    // of whether Explorer lists them. Only optical media can be ejected.
++    if (c.arg32(5) == 0x90028) {
++        if (f->dev != Device::Disk || f->host_path.empty()) return st::INVALID_DEVICE_REQUEST;
++        const Volume* v = volume_of(f->host_path);
++        if (!v) return st::INVALID_DEVICE_REQUEST;
++        if (v->optical && !disc_info()) return 0xC0000013;  // STATUS_NO_MEDIA_IN_DEVICE
++        complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, 0);
++        return st::SUCCESS;
++    }
+     if (const Volume* v = whole_volume(*f)) {
+         s = volume_fsctl(c, f, *v);
+         if (s != st::INVALID_DEVICE_REQUEST) return s;
+diff --git a/kernel/src/nt/volume.cpp b/kernel/src/nt/volume.cpp
+--- a/kernel/src/nt/volume.cpp
++++ b/kernel/src/nt/volume.cpp
+@@ -264,7 +264,7 @@
+     const u64 in = c.arg(6);
+     const u32 in_len = c.arg32(7);
+     switch (c.arg32(5)) {
+-        case 0x90018: case 0x9001C: case 0x90020: case 0x90028:  // FSCTL_LOCK_, _UNLOCK_, _DISMOUNT_VOLUME, _IS_VOLUME_MOUNTED
++        case 0x90018: case 0x9001C: case 0x90020:  // FSCTL_LOCK_, _UNLOCK_, _DISMOUNT_VOLUME
+             return finish(c, 0);
+         case 0x90078:  // FSCTL_IS_VOLUME_DIRTY: Android looks after the disk. For administrators only.
+             if (effective_token()->limited) return st::ACCESS_DENIED;
