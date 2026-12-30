@@ -1,0 +1,98 @@
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -98,6 +98,7 @@
+     bool list_offsets = false;  // keep SV_VertexID and SV_InstanceID relative to the original draw
+     u32 snorm8 = 0;            // color outputs packed as signed RGBA bytes into UNORM attachments
+     TileBlend tile_blend{};     // pixel shader: blend against the current color attachment
++    bool rotate_unit_quad = false;
+     u8 patch = 0;               // hull shader: control points that come in
+     u8 clip[32] = {};           // pixel shader: the clip distances in each register, for GPUs that do not clip with them
+     u32 pass = 0;               // hull shader: the registers that come in, for one that only passes its control points on
+@@ -117,6 +118,7 @@
+         if (so != o.so) return false;
+         if (!so.empty())
+             for (int i = 0; i < 4; ++i) if (so_stride[i] != o.so_stride[i]) return false;
++        if (rotate_unit_quad != o.rotate_unit_quad) return false;
+         if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
+         for (int i = 0; i < 8; ++i) if (out[i] != o.out[i]) return false;
+@@ -133,6 +135,7 @@
+     u32 inputs = 0, outputs = 0;  // registers, one bit each
+     u8 clip[32] = {};             // the components of each output register that are clip distances
+     u32 gs_input = 0;             // vertices of an input primitive
++    bool unit_quad_possible = false;  // hull shader can produce a quad of two triangles
+     u32 control_points = 0;       // hull shader: output control points
+     bool writes_depth = false, has_discard = false;
+     u32 gs_instances = 0, output_arity = 0, max_vertices = 0;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -779,6 +779,31 @@
+         const auto vec = m_.f32(4);
+         const auto result = m_.op(OpCompositeConstruct, vec, {values[0], values[1], values[2], values[3]});
+         return valid ? m_.op(OpSelect, vec, {m_.op(OpCompositeConstruct, m_.bool_(4), {valid, valid, valid, valid}), result, m_.null(vec)}) : result;
++    }
++
++    // The Maleoon tessellator bisects a four-corner quad along the
++    // other diagonal. Rotate the domain by a quarter turn to preserve
++    // winding, including when a GS consumes the two triangles. A patch
++    // with additional vertices must keep its original coordinates.
++    u32 unit_quad_coordinates(u32 coord) {
++        u32 unit = 0;
++        const u32 f = m_.f32(), one = m_.cf(1);
++        for (auto side : {BTessLevelOuter, BTessLevelInner}) {
++            const u32 n = side == BTessLevelOuter ? 4 : 2;
++            const u32 type = m_.array(f, n);
++            const u32 levels = builtin(side, Input, type);
++            m_.decorate(levels, Patch);
++            const u32 values = m_.op(OpLoad, type, {levels});
++            for (u32 i = 0; i < n; ++i) {
++                const u32 level = m_.op(OpCompositeExtract, f, {values, i});
++                const u32 single = m_.op(OpFOrdGreaterThanEqual, m_.bool_(), {one, level});
++                unit = unit ? m_.op(OpLogicalAnd, m_.bool_(), {unit, single}) : single;
++            }
++        }
++        const u32 u = part(coord, 0, F), v = part(coord, 1, F);
++        const u32 x = m_.op(OpSelect, f, {unit, v, u});
++        const u32 y = m_.op(OpSelect, f, {unit, m_.op(OpFSub, f, {one, u}), v});
++        return m_.op(OpCompositeConstruct, m_.f32(3), {x, y, part(coord, 2, F)});
+     }
+ 
+     void load_inputs() {
+@@ -875,7 +900,10 @@
+         for (auto& [t, var] : special_) {
+             u32 b = t == INPUT_THREAD_ID ? BGlobalInvocationId : t == INPUT_THREAD_GROUP_ID ? BWorkgroupId : t == INPUT_THREAD_ID_IN_GROUP ? BLocalInvocationId : BTessCoord;
+             u32 v;
+-            if (b == BTessCoord) v = m_.op(OpLoad, m_.f32(3), {builtin(b, Input, m_.f32(3))});
++            if (b == BTessCoord) {
++                v = m_.op(OpLoad, m_.f32(3), {builtin(b, Input, m_.f32(3))});
++                if (key_.rotate_unit_quad && tess_domain_ == 3) v = unit_quad_coordinates(v);
++            }
+             else v = m_.op(OpBitcast, m_.f32(3), {m_.op(OpLoad, m_.uint(3), {builtin(b, Input, m_.uint(3))})});
+             m_.put(OpStore, {var, m_.op(OpCompositeConstruct, m_.f32(4), {v, m_.cf(0)})});
+         }
+@@ -1350,6 +1378,8 @@
+             m_.mode(tess_part_ == 3 ? 2 : tess_part_ == 4 ? 3 : 1);
+             m_.mode(tess_out_ == 3 ? 4 : 5);  // clockwise triangles: with y down it is the same winding
+             if (tess_out_ == 1) m_.mode(10);
++            // Fractional-even spacing never has a one-segment edge.
++            info_.unit_quad_possible = tess_domain_ == 3 && tess_part_ != 3 && tess_out_ >= 3;
+             info_.control_points = out_points_;
+         }
+     }
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -3022,6 +3022,11 @@
+         key[i].borders = x.stage[i].borders;
+         k.stage[i] = g_vs[i] = variant(*sh[i], key[i], x.stage[i].textures, x.stage[i].samplers);
+         if (!k.stage[i]) return false;
++#ifdef __OHOS__
++        if (i == 3 && g_vs[i]->info.unit_quad_possible && g_props.vendorID == 0x19E5 &&
++            (g_props.deviceID == 0x10011000 || (g_props.deviceID == 0x20001000 && g_props.driverVersion == 0xb910b669)))
++            key[4].rotate_unit_quad = true;
++#endif
+     }
+     auto [it, fresh] = g_pipelines.try_emplace(k);
+     if (fresh) it->second = make_pipeline(k);

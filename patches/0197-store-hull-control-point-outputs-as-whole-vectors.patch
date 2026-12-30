@@ -1,0 +1,34 @@
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -420,7 +420,11 @@
+                 return p;
+             }
+             Reg& r = output(o.idx[0].imm);
+-            if (stage_ == Stage::Hull) chain(r.link, Output, {invocation()});
++            if (stage_ == Stage::Hull && g_block_distances) {
++                if (!r.var) r.var = m_.global(Private, m_.f32(4), m_.null(m_.f32(4)));
++                p.pointer = r.var;
++                p.storage = Private;
++            } else if (stage_ == Stage::Hull) chain(r.link, Output, {invocation()});
+             else p.pointer = r.var, p.storage = r.storage;
+             return p;
+         }
+@@ -1297,6 +1301,17 @@
+                 control = true;
+                 m_.op(OpFunctionCall, v, {p.fn});
+             }
++        if (control && g_block_distances) {
++            // Commit each HS output as a full control-point vector. A
++            // component store into the varying array can lose the point
++            // index on Maleoon and broadcast one value across the patch.
++            const u32 me = invocation();
++            for (auto& [i, r] : out_) {
++                if (!r.var) continue;
++                const u32 dst = m_.op(OpAccessChain, m_.pointer(Output, m_.f32(4)), {r.link, me});
++                m_.put(OpStore, {dst, m_.op(OpLoad, m_.f32(4), {r.var})});
++            }
++        }
+         if (!control)  // the control points go through as they are, and the bytecode does not say which registers they have
+             for (u32 i = 0; i < 32; ++i) {
+                 if (!(key_.pass >> i & 1)) continue;

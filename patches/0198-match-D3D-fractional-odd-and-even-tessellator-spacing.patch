@@ -1,0 +1,20 @@
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -1390,11 +1390,14 @@
+         }
+         // Partitioning, winding and output primitive belong to the hull shader in Direct3D; Vulkan takes them from either stage.
+         if (stage_ == Stage::Hull) {
+-            m_.mode(tess_part_ == 3 ? 2 : tess_part_ == 4 ? 3 : 1);
++            // D3D encodes fractional odd before even. SPIR-V enumerates
++            // SpacingFractionalEven (2) before SpacingFractionalOdd (3).
++            const bool odd = tess_part_ == 3, even = tess_part_ == 4;
++            m_.mode(even ? 2 : odd ? 3 : 1);
+             m_.mode(tess_out_ == 3 ? 4 : 5);  // clockwise triangles: with y down it is the same winding
+             if (tess_out_ == 1) m_.mode(10);
+             // Fractional-even spacing never has a one-segment edge.
+-            info_.unit_quad_possible = tess_domain_ == 3 && tess_part_ != 3 && tess_out_ >= 3;
++            info_.unit_quad_possible = tess_domain_ == 3 && !even && tess_out_ >= 3;
+             info_.control_points = out_points_;
+         }
+     }

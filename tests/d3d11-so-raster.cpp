@@ -1,5 +1,6 @@
 // Build with C++20 and link d3d11 and d3dcompiler_47. Pass "warp" for a software reference.
-// Cover 56 raster and declaration combinations, 40 clip/cull cases and 12 two-stream draws.
+// Cover 56 raster and declaration combinations, 40 clip/cull cases,
+// 16 partial or uneven two-buffer bindings and 12 two-stream draws.
 // Check SO counts and overflow alongside visibility, captured values, color and depth.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -302,6 +303,64 @@ struct Probe {
         return true;
     }
 
+    bool sparse_slots() {
+        // A missing output makes the whole stream full. When both outputs
+        // are supplied the shorter range limits how many points both store.
+        const D3D11_SO_DECLARATION_ENTRY fields[]{{0,"SV_Position",0,0,4,0}, {0,"TEXCOORD",0,0,4,1}};
+        const UINT strides[]{16,16};
+        Com<ID3D11GeometryShader> so;
+        auto& b = code[Pass];
+        if (!check(d->CreateGeometryShaderWithStreamOutput(b->GetBufferPointer(), b->GetBufferSize(), fields, 2,
+                   strides, 2, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so.ptr), "two targets")) return false;
+        D3D11_BUFFER_DESC bd{sizeof(Data), D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0};
+        Com<ID3D11Buffer> second;
+        if (!check(d->CreateBuffer(&bd, nullptr, &second.ptr), "second target")) return false;
+        c->VSSetShader(vs.ptr, nullptr, 0);
+        c->GSSetShader(so.ptr, nullptr, 0);
+        for (UINT mask : {3u,2u,1u,0u}) for (UINT x : {0u,6u}) for (UINT y : {0u,7u}) {
+            ++tests;
+            const Data empty{};
+            c->UpdateSubresource(output.ptr, 0, nullptr, empty.data(), 0, 0);
+            c->UpdateSubresource(second.ptr, 0, nullptr, empty.data(), 0, 0);
+            ID3D11Buffer* buffers[]{mask & 1 ? output.ptr : nullptr, mask & 2 ? second.ptr : nullptr};
+            const UINT starts[]{x*16,y*16};
+            c->SOSetTargets(2, buffers, starts);
+            c->Begin(soStats.ptr);
+            c->Begin(soFull.ptr);
+            c->Draw(3, 0);
+            c->End(soFull.ptr);
+            c->End(soStats.ptr);
+            c->SOSetTargets(0, nullptr, nullptr);
+            c->Flush();
+            D3D11_QUERY_DATA_SO_STATISTICS stats{};
+            BOOL full = FALSE;
+            if (!read(c.ptr, soStats.ptr, stats) || !read(c.ptr, soFull.ptr, full)) return false;
+            const UINT written = mask != 3 ? 0 : y ? 1 : x ? 2 : 3;
+            bool ok = stats.NumPrimitivesWritten == written && stats.PrimitivesStorageNeeded == 3 &&
+                      bool(full) == (written != 3);
+            for (UINT slot=0; slot<2; ++slot) {
+                Data expected{};
+                for (UINT j=0; j<written; ++j) {
+                    const float position[]{j==1 ? 3.f : -1.f, j==2 ? -3.f : 1.f, .25f, 1.f};
+                    for (UINT k=0; k<4; ++k)
+                        expected[4*((slot ? y : x) + j)+k] = position[k] + (slot ? float(2u<<k) : 0);
+                }
+                c->CopyResource(readback.ptr, slot ? second.ptr : output.ptr);
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (!check(c->Map(readback.ptr, 0, D3D11_MAP_READ, 0, &mapped), "slot readback")) return false;
+                ok &= !std::memcmp(mapped.pData, expected.data(), sizeof(expected));
+                c->Unmap(readback.ptr, 0);
+            }
+            if (!ok) {
+                ++misses;
+                std::printf("bound=%u offsets=%u/%u expected=%u SO=%llu/%llu overflow=%d\n",
+                            mask, x, y, written, stats.NumPrimitivesWritten, stats.PrimitivesStorageNeeded, full);
+            }
+        }
+        c->GSSetShader(nullptr, nullptr, 0);
+        return true;
+    }
+
     bool points(UINT raster, UINT first, UINT second) {
         ++tests;
         const D3D11_SO_DECLARATION_ENTRY layout[]{{0,"SV_Position",0,0,4,0}, {1,"SV_Position",0,0,4,1}};
@@ -418,6 +477,7 @@ struct Probe {
                 if (!draw(stage, bound ? Distances : None, true, true, bound, query, mode)) return false;
         // A stream may overflow without suppressing another stream or the selected raster output.
         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+        if (!sparse_slots()) return false;
         for (UINT raster : {2u,0u,1u}) for (UINT first : {3u,2u}) for (UINT second : {6u,4u})
             if (!points(raster, first, second)) return false;
         std::printf("D3D11 stream raster tests=%u misses=%u\n", tests, misses);

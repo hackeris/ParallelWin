@@ -1,0 +1,143 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1124,6 +1124,15 @@
+     std::vector<dxbc::StreamOut> so;
+     u32 so_stride[4] = {};
+     u32 raster_stream = 0;
++    u8 targets[4] = {};  // required output slots for each stream
++    u8 target_count = 0;
++
++    void add_output(dxbc::StreamOut e) {
++        if (e.stream >= 4 || e.slot >= 4) return;
++        so.push_back(e);
++        targets[e.stream] |= 1u << e.slot;
++        target_count = std::max(target_count, u8(e.slot + 1));
++    }
+ };
+ struct StreamPass : StreamLayout {
+     u32 stream = 0;
+@@ -1157,7 +1166,7 @@
+                     if (e.stream != stream || e.slot != slot) continue;
+                     e.stream = 0;
+                     e.slot = u8(p.slot_count);
+-                    p.so.push_back(e);
++                    p.add_output(e);
+                 }
+                 if (p.so.size() != before) {
+                     p.so_stride[p.slot_count] = so_stride[slot];
+@@ -3138,6 +3147,12 @@
+     return q ? q->measured.get() : nullptr;
+ }
+ 
++struct StreamCounters {
++    VkBuffer buffer[4];
++    VkDeviceSize offset[4];
++    u32 count;
++} g_stream_counters;
++
+ // At the first draw: a query with nothing in it makes PowerVR lose the device.
+ void start_queries(bool compute = false) {
+     if (!g_restart) return;
+@@ -3328,38 +3343,47 @@
+     }
+     if (p_begin_xfb && so && !so->so.empty() && !g_first_pass && g_feedback != FeedbackPass::Raster &&
+         (!x.replay || !x.replay->so.empty())) {
+-        VkBuffer b[4], c[4];
+-        VkDeviceSize o[4], z[4], co[4];
+-        u32 n = 0;
+-        for (u32 i = 0; i < 4; ++i)
+-            if (Buffer* q = use_buffer(x.streams.buffer[i], true)) {
+-                track(x.streams.counter[i], 4, true);
+-                if (n != i) break;
+-                b[n] = q->vk();
+-                o[n] = q->at.offset;
+-                z[n] = q->size;
+-                c[n] = g_arenas[x.streams.counter[i].arena].buffer;
+-                co[n] = x.streams.counter[i].offset;
+-                ++n;
++        const StreamLayout& layout = x.replay ? static_cast<const StreamLayout&>(*x.replay) : *so;
++        const u32 n = layout.target_count;
++        u32 bound = 0, active = 0;
++        for (u32 i = 0; i < n; ++i)
++            if (x.streams.counter[i].arena && g_buffers.get(x.streams.buffer[i])) bound |= 1u << i;
++        // One missing target gives the entire stream zero capacity. A
++        // different stream with a complete set of slots can still write.
++        for (u32 mask : layout.targets)
++            if ((bound & mask) == mask) active |= mask;
++        if (!active && !g_counting[StreamPool]) return true;
++        VkBuffer b[4];
++        VkDeviceSize o[4], z[4];
++        auto& counters = g_stream_counters;
++        counters.count = n;
++        CounterMemory dummy;
++        for (u32 i = 0; i < n; ++i) {
++            if (active & (1u << i)) {
++                Buffer* q = use_buffer(x.streams.buffer[i], true);
++                const auto counter = x.streams.counter[i];
++                track(counter, 4, true);
++                b[i] = q->vk();
++                o[i] = q->at.offset;
++                z[i] = q->size;
++                counters.buffer[i] = g_arenas[counter.arena].buffer;
++                counters.offset[i] = counter.offset;
++            } else {
++                // Supply all declared Xfb bindings. A full private DWORD
++                // retains the generated count without advancing any of
++                // the application's cursors, including on an append.
++                if (!dummy.data) dummy = counter_memory(8 * n);
++                const u32 full = 4;
++                std::memcpy(dummy.data + 8 * i, &full, sizeof full);
++                b[i] = counters.buffer[i] = dummy.buffer;
++                counters.offset[i] = dummy.offset + 8 * i;
++                o[i] = counters.offset[i] + 4;
++                z[i] = 4;
+             }
+-        if (!n && g_counting[StreamPool]) {
+-            // A declared but unbound stream has zero capacity. Start
+-            // the counter at the end of a private DWORD so no primitive
+-            // fits, while the GPU still reports PrimitivesStorageNeeded.
+-            const auto page = counter_memory(8);
+-            const u32 full = 4;
+-            std::memcpy(page.data, &full, sizeof full);
+-            b[0] = c[0] = page.buffer;
+-            co[0] = page.offset;
+-            o[0] = page.offset + 4;
+-            z[0] = 4;
+-            n = 1;
+-        }
+-        if (n) {
+-            p_bind_xfb(g_cmd, 0, n, b, o, z);
+-            p_begin_xfb(g_cmd, 0, n, c, co);
+-            g_streaming = true;
+-        }
++        }
++        p_bind_xfb(g_cmd, 0, n, b, o, z);
++        p_begin_xfb(g_cmd, 0, n, counters.buffer, counters.offset);
++        g_streaming = true;
+     }
+     return true;
+ }
+@@ -3378,11 +3402,8 @@
+         g_dirty = true;
+     }
+     if (g_streaming) {
+-        VkBuffer c[4];
+-        VkDeviceSize co[4];
+-        u32 n = 0;
+-        for (; n < 4 && g_buffers.get(g_ctx->streams.buffer[n]); ++n) c[n] = g_arenas[g_ctx->streams.counter[n].arena].buffer, co[n] = g_ctx->streams.counter[n].offset;
+-        p_end_xfb(g_cmd, 0, n, c, co);
++        const auto& counters = g_stream_counters;
++        p_end_xfb(g_cmd, 0, counters.count, counters.buffer, counters.offset);
+         end_rendering();  // the next draw may go on where this one stopped
+         // Maleoon reports only the last capture in a stream query. Keep
+         // one slot per capture so finish_query sums written and needed
+@@ -4625,7 +4646,7 @@
+         auto* code = reinterpret_cast<const u32*>(&k + 1);
+         s->code.assign(code, code + k.words);
+         auto* so = reinterpret_cast<const StreamEntry*>(code + k.words);
+-        for (u32 i = 0; i < k.so_count; ++i) s->so.push_back({so[i].stream, so[i].reg, so[i].first, so[i].count, so[i].slot, so[i].offset});
++        for (u32 i = 0; i < k.so_count; ++i) s->add_output({so[i].stream, so[i].reg, so[i].first, so[i].count, so[i].slot, so[i].offset});
+         memcpy(s->so_stride, k.so_stride, sizeof k.so_stride);
+         s->raster_stream = k.raster_stream;
+         s->stage = dxbc::Stage(s->code[0] >> 16);

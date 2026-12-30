@@ -1,0 +1,182 @@
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -69,11 +69,13 @@
+ };
+ struct SteppedInput {
+     u32 slot, format, stride, step, offset, bytes, padding;
++    bool per_vertex = false;
+     bool operator==(const SteppedInput&) const = default;
+ };
+ struct Key {
+     u32 first_instance = 0;  // word within the aligned argument view, zero for a direct draw
+     u32 opaque_inputs = 0;   // B8G8R8X8 vertex inputs with implicit alpha
++    u32 zero_inputs = 0;     // missing attributes without a spare native binding
+     std::map<u32, SteppedInput> stepped;
+     std::map<u32, ColorComparison> color_comparisons;  // (resource << 4) | sampler
+     std::map<u32, u32> shadow_cubes;  // SRV slot -> cube count or kCubeFaces
+@@ -103,7 +105,7 @@
+     std::vector<StreamOut> so;
+     u32 so_stride[4] = {};
+     bool operator==(const Key& o) const {
+-        if (opaque_inputs != o.opaque_inputs) return false;
++        if (opaque_inputs != o.opaque_inputs || zero_inputs != o.zero_inputs) return false;
+         if (first_instance != o.first_instance || stepped != o.stepped) return false;
+         if (shadow_cubes != o.shadow_cubes || alpha_in_red != o.alpha_in_red) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -570,7 +570,7 @@
+         if (r.var || r.link) return r;
+         T t = stage_ == Stage::Vertex && i < 32 ? T(key_.in[i] == 1 ? U : key_.in[i] == 2 ? I : F) : F;
+         r.link_type = t;
+-        if (key_.stepped.contains(i)) {
++        if ((key_.zero_inputs & (1u << (i & 31))) || key_.stepped.contains(i)) {
+             r.var = m_.global(Private, m_.f32(4));
+             return r;
+         }
+@@ -675,8 +675,9 @@
+         return first_instance_;
+     }
+ 
+-    // Fetch only attributes whose divisor cannot be represented by the
+-    // host. The first instance is added *after* dividing the relative ID.
++    // Fetch attributes that exceed the host's divisor, location or
++    // binding limits. VertexIndex already includes the signed BaseVertex.
++    // For a nonunit divisor add the base *after* dividing the relative ID.
+     // Use aligned storage-buffer words even for byte and half-word inputs.
+     u32 stepped_attribute(u32 reg, const SteppedInput& e) {
+         if (!e.bytes) return m_.null(m_.f32(4));
+@@ -686,7 +687,8 @@
+             slot(Kind::Instance, Buffer, e.slot, kInstances, buffer);
+         }
+         const auto u = m_.uint(), f = m_.f32();
+-        if (!first_instance_) {
++        const bool direct = e.per_vertex || e.step == 1;
++        if (!direct && !first_instance_) {
+             if (key_.first_instance) draw_parameter(false);
+             else {
+                 m_.cap(4427);  // DrawParameters
+@@ -700,7 +702,10 @@
+         }
+         const u32 first = first_instance_;
+         u32 index = first;
+-        if (e.step) {
++        if (direct) {
++            const u32 id = builtin(e.per_vertex ? BVertexIndex : BInstanceIndex, Input, m_.sint());
++            index = m_.op(OpBitcast, u, {m_.op(OpLoad, m_.sint(), {id})});
++        } else if (e.step) {
+             const auto instance = m_.op(OpBitcast, u, {m_.op(OpLoad, m_.sint(), {builtin(BInstanceIndex, Input, m_.sint())})});
+             const auto relative = m_.op(OpISub, u, {instance, first});
+             index = m_.op(OpIAdd, u, {first, m_.op(OpUDiv, u, {relative, m_.cu(e.step)})});
+@@ -712,7 +717,7 @@
+             const auto room = m_.op(OpISub, u, {bytes, m_.cu(e.offset + e.bytes + e.padding)});
+             const auto last = m_.op(OpUDiv, u, {room, m_.cu(e.stride)});
+             valid = m_.op(OpULessThanEqual, m_.bool_(), {index, last});
+-            if (e.step) valid = m_.op(OpLogicalAnd, m_.bool_(), {valid, m_.op(OpUGreaterThanEqual, m_.bool_(), {index, first})});
++            if (!direct && e.step) valid = m_.op(OpLogicalAnd, m_.bool_(), {valid, m_.op(OpUGreaterThanEqual, m_.bool_(), {index, first})});
+             const auto safe = m_.op(OpSelect, u, {valid, index, m_.cu(0)});
+             address = m_.op(OpIAdd, u, {address, m_.op(OpIMul, u, {safe, m_.cu(e.stride)})});
+         }
+@@ -789,7 +794,8 @@
+         }
+         for (auto& [i, r] : in_) {
+             if (arrayed_input()) break;
+-            if (!key_.stepped.empty()) {
++            if (key_.zero_inputs & (1u << (i & 31))) m_.put(OpStore, {r.var, m_.null(m_.f32(4))});
++            else if (!key_.stepped.empty()) {
+                 const auto e = key_.stepped.find(i);
+                 if (e != key_.stepped.end()) m_.put(OpStore, {r.var, stepped_attribute(i, e->second)});
+             }
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1171,7 +1171,8 @@
+     }
+ };
+ struct InputLayout {
+-    u32 fetch_slots = 0;  // per-instance inputs requiring shader fetch on this device
++    u32 fetch_slots = 0, fetch_regs = 0;  // buffers and attributes requiring shader fetch
++    u32 zero_inputs = 0;
+     std::vector<LayoutElement> elements;
+     std::vector<u32> slots;  // Direct3D has 32 of them, the GPU may have only 16 bindings: those that are used, in a row
+     u32 binding(u32 slot) const {
+@@ -2932,25 +2933,27 @@
+     k.topology = x.topology;
+     k.layout = x.layout;
+     if (g_old) bake(k.baked);
+-    if (auto* l = g_layouts.get(x.layout))
++    if (auto* l = g_layouts.get(x.layout)) {
++        key[1].zero_inputs = l->zero_inputs;
+         for (auto& e : l->elements)
+             if (e.reg < 32) {
+                 key[1].in[e.reg] = format_of(e.format).type;
+                 if (e.format == 88) key[1].opaque_inputs |= 1u << e.reg;
+             }
++    } else key[1].zero_inputs = ~0u;
+     if (g_indirect.args)
+         key[1].first_instance = (input_prefix(*g_indirect.args, g_indirect.offset) + g_indirect.bytes) / 4 - 1;
+     if (x.fetch_slots) {
+         if (auto* layout = g_layouts.get(x.layout)) {
+             for (const auto& e : layout->elements) {
+-                if (e.reg >= 32 || e.slot >= 32 || !(x.fetch_slots & (1u << e.slot))) continue;
++                if (e.reg >= 32 || e.slot >= 32 || !(layout->fetch_regs & (1u << e.reg))) continue;
+                 const auto& v = x.vertex[e.slot];
+                 const auto* b = g_buffers.get(v.buffer);
+                 const u32 bytes = format_of(e.format).bytes;
+                 auto& a = key[1].stepped[e.reg];
+                 if (!b || !bytes || bytes > 16 || u64(v.offset) + e.offset + bytes > b->size) continue;
+                 const u32 prefix = input_prefix(*b, v.offset);
+-                a = {e.slot, e.format, v.stride, e.step, prefix + e.offset, bytes, (0u - b->size) & 3};
++                a = {e.slot, e.format, v.stride, e.step, prefix + e.offset, bytes, (0u - b->size) & 3, !e.per_instance};
+             }
+         }
+     }
+@@ -3060,12 +3063,14 @@
+     u32 n = 0;
+     if (auto* l = g_layouts.get(x.layout))
+         for (u32 slot : l->slots) {
++            if (n == g_props.limits.maxVertexInputBindings) break;
+             auto& v = x.vertex[slot & 31];
+             Buffer* q = use_buffer(v.buffer);
+             if (g_stepped[n].buffer) {
+                 b[n] = g_stepped[n].buffer, o[n] = 0, stride[n] = v.stride, ++n;
+                 continue;
+             }
++            if (q && v.offset >= q->size) q = nullptr;
+             b[n] = q ? q->vk() : g_zeros;
+             o[n] = q ? q->at.offset + v.offset : 0;
+             stride[n++] = q ? v.stride : 0;
+@@ -4584,14 +4589,29 @@
+         auto l = std::make_shared<InputLayout>();
+         auto* e = reinterpret_cast<const LayoutElement*>(&k + 1);
+         l->elements.assign(e, e + k.count);
++        u32 declared = 0;
++        const auto& limits = g_props.limits;
+         for (auto& x : l->elements) {
+             if (l->binding(x.slot) == l->slots.size()) l->slots.push_back(x.slot);
+ #ifdef __OHOS__
+-            if (x.per_instance && x.slot < 32 &&
+-                (x.step > g_divisor_limit || (x.step == 0 && !g_zero_divisor)))
++            if (x.slot >= 32 || x.reg >= 32) continue;
++            declared |= 1u << x.reg;
++            // D3D11 accepts 32 attributes and bindings. Keep those the
++            // host can fetch natively, even if they share a buffer with
++            // an attribute above the last supported location.
++            if (x.reg >= limits.maxVertexInputAttributes || l->binding(x.slot) >= limits.maxVertexInputBindings ||
++                x.offset > limits.maxVertexInputAttributeOffset ||
++                (x.per_instance && (x.step > g_divisor_limit || (!x.step && !g_zero_divisor)))) {
+                 l->fetch_slots |= 1u << x.slot;
++                l->fetch_regs |= 1u << x.reg;
++            }
+ #endif
+         }
++#ifdef __OHOS__
++        if (l->slots.size() >= limits.maxVertexInputBindings) l->zero_inputs = ~declared;
++        else if (limits.maxVertexInputAttributes < 32)
++            l->zero_inputs = ~declared & (~0u << limits.maxVertexInputAttributes);
++#endif
+         g_layouts[k.id] = l;
+         break;
+     }
