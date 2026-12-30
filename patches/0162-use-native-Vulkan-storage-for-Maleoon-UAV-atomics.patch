@@ -1,0 +1,370 @@
+diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
+--- a/driver/common/protocol.hpp
++++ b/driver/common/protocol.hpp
+@@ -21,6 +21,8 @@
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kArenaTail = 65536;        // the end of an arena stays free: constants are bound 64 KB at a time
+ constexpr u32 kPerFormatSamples = 1;
++constexpr u32 kLocalUavBuffers = 1;        // Header::buffer_caps
++constexpr u32 kLocalBuffer = 1u << 31;    // BufferCmd::bind: at is initial data only, or absent to clear
+ constexpr u32 kDxgiFormats = 192;
+ constexpr u8 kSampleCounts = 2 | 4 | 8;
+ 
+@@ -43,6 +45,7 @@
+     u8 formats[kDxgiFormats]; // Features of each DXGI format
+     u32 sample_caps_version;
+     MultisampleCaps samples[kDxgiFormats];
++    u32 buffer_caps;        // appended in the header page; older renderers leave this zero
+ };
+ static_assert(sizeof(Header) <= kHeader);
+ enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, Decoded = 64, Filtered = 128 };
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -343,13 +343,23 @@
+     if (r.buffer) {
+         r.bytes = r.width;
+         r.id = u.c.new_id(Buffers);
+-        r.memory = u.c.take((r.bytes + 15) & ~15u, r.staging ? Readback : Upload);
+-        if (!r.memory) return u.d.error(E_OUTOFMEMORY);
+-        if (a->data) memcpy(u.c.at(r.memory), a->data[0].memory, r.bytes);
+-        else memset(u.c.at(r.memory), 0, r.bytes);
++        // Default GPU-writeable buffers have no direct CPU mapping. The
++        // renderer can keep them in its own memory, just like a texture.
++        const bool local = (u.c.header().buffer_caps & kLocalUavBuffers) &&
++                           (r.bind & 0x80) && !a->usage && !a->map;
++        if (!local || a->data) {
++            r.memory = u.c.take((r.bytes + 15) & ~15u, r.staging ? Readback : Upload);
++            if (!r.memory) return u.d.error(E_OUTOFMEMORY);
++            if (a->data) memcpy(u.c.at(r.memory), a->data[0].memory, r.bytes);
++            else memset(u.c.at(r.memory), 0, r.bytes);
++        }
+         auto& k = u.add<BufferCmd>(Op::CreateBuffer);
+         k.id = r.id, k.size_bytes = r.bytes, k.at = r.memory.place(), k.bind = r.bind, k.stride = r.stride;
++        if (local) k.bind |= kLocalBuffer;
+         u.c.push();
++        // give() defers reuse until the GPU has consumed the upload.
++        // UpdateSubresource on these resources uses CopyBuffer, not a rename.
++        if (local) u.c.give(r.memory), r.memory = {};
+         return;
+     }
+     if (r.dimension == kCube) r.layers = max_u(r.layers, 6);
+@@ -459,6 +469,7 @@
+ void WINAPI map(Handle h, Handle o, UINT sub, UINT type, UINT flags, Mapped* m) {
+     Use u(h);
+     auto& r = *static_cast<Resource*>(o.p);
++    if (r.buffer && !r.memory) return u.d.error(E_INVALIDARG);
+     if (type == 4 || (!r.staging && type != 5)) {  // WRITE_DISCARD: another piece of memory
+         if (!r.staging) {
+             Slice s = u.c.take(r.buffer ? (r.bytes + 15) & ~15u : r.linear_size() + 16, Upload);
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -534,6 +534,10 @@
+     }
+ #ifdef __OHOS__
+     init_multisample_caps(tell);
++    // Maleoon 916 reads and writes imported OH_NativeBuffer memory, but
++    // buffer atomics can return zero without updating it or lose the device.
++    // Keep atomics on regular Vulkan allocations on this family of drivers.
++    g_header->buffer_caps = g_props.vendorID == 0x19E5 ? kLocalUavBuffers : 0;
+ #else
+     auto s = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
+     g_header->max_samples = s & 0xE;
+@@ -1025,12 +1029,28 @@
+     u32 depth(u32 mip) const { return std::max(1u, is.depth >> mip); }
+     VkExtent3D extent(u32 mip) const { return {width(mip), height(mip), depth(mip)}; }
+ };
++// Owned by the same fence-retired objects as the views and buffers using
++// them. No per-dispatch copies: a buffer has one address for all its roles.
++struct LocalBuffer {
++    VkBuffer buffer{};
++    Piece memory;
++    ~LocalBuffer() {
++        if (buffer) vkDestroyBuffer(g_dev, buffer, nullptr);
++        give_memory(memory);
++    }
++};
+ struct Buffer {
+     Place at;
+     u32 size = 0, bind = 0, stride = 0;
++    std::shared_ptr<LocalBuffer> local;
++    VkBuffer vk() const { return local ? local->buffer : g_arenas[at.arena].buffer; }
+ };
++// CopyStructureCount identifies a hidden counter by its original arena
++// location. The view still owns that token until DestroyView.
++std::map<std::pair<u32, u32>, VkBuffer> g_local_counters;
+ struct View {
+     ViewCmd is{};
++    std::shared_ptr<LocalBuffer> counter;
+     dxbc::Texels in;
+     VkImageView view = {};
+     std::vector<VkBufferView> texels;
+@@ -1310,7 +1330,7 @@
+ 
+ Buffer* use_buffer(u32 id, bool written = false) {
+     Buffer* b = g_buffers.get(id);
+-    if (b) track(b->at, b->size, written);
++    if (b && !b->local) track(b->at, b->size, written);
+     return b;
+ }
+ 
+@@ -2191,9 +2211,53 @@
+     return v.snorm_view != VK_NULL_HANDLE;
+ }
+ 
++std::shared_ptr<LocalBuffer> make_local_buffer(u32 size, u32 bind, Place upload) {
++    auto b = std::make_shared<LocalBuffer>();
++    VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++    if (bind) {
++        usage |= VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
++        if (bind & 1) usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
++        if (bind & 2) usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
++        if ((bind & 0x10) && p_begin_xfb) usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT;
++    }
++    const VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, (u64(size) + 3) & ~3ull, usage};
++    VK(vkCreateBuffer(g_dev, &info, nullptr, &b->buffer));
++    VkMemoryRequirements required{};
++    vkGetBufferMemoryRequirements(g_dev, b->buffer, &required);
++    b->memory = take_memory(required);
++    VK(vkBindBufferMemory(g_dev, b->buffer, g_blocks[b->memory.block].memory, b->memory.offset));
++
++    // Both allocations are fresh. The upload is immutable until the
++    // submission retires. Only subsequent commands need a barrier.
++    end_rendering();
++    if (upload.arena) {
++        track(upload, size);
++        sync_range(upload, size, true);
++        const VkBufferCopy copy{upload.offset, 0, size};
++        vkCmdCopyBuffer(g_cmd, g_arenas[upload.arena].buffer, b->buffer, 1, &copy);
++    } else vkCmdFillBuffer(g_cmd, b->buffer, 0, VK_WHOLE_SIZE, 0);
++    g_dirty = true;
++    return b;
++}
++
++void set_counter(const View& v, u32 value) {
++    outside();
++    if (v.counter) vkCmdUpdateBuffer(g_cmd, v.counter->buffer, 0, 4, &value);
++    else {
++        const auto at = v.is.counter;
++        track(at, 4, true);
++        vkCmdUpdateBuffer(g_cmd, g_arenas[at.arena].buffer, at.offset, 4, &value);
++    }
++    g_dirty = true;
++}
++
+ void create_view(const ViewCmd& c) {
+     auto v = std::make_shared<View>();
+     v->is = c;
++    if (c.counter.arena && (g_header->buffer_caps & kLocalUavBuffers)) {
++        v->counter = make_local_buffer(4, 0, {});
++        g_local_counters[{c.counter.arena, c.counter.offset}] = v->counter->buffer;
++    }
+     Format f = format_of(c.format);
+     v->type = f.type;
+     v->format = f.color;
+@@ -2231,7 +2295,7 @@
+     u64 at = b->at.offset + u64(v.is.first - v.in.prefix) * bytes, left = u64(std::max(1u, v.is.count)) + v.in.prefix;
+     for (VkBufferView& x : v.texels) {
+         const u64 n = std::min(left, most);
+-        VkBufferViewCreateInfo i{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, g_arenas[b->at.arena].buffer, v.format, at, n * bytes};
++        VkBufferViewCreateInfo i{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, b->vk(), v.format, at, n * bytes};
+         if (VkResult r = vkCreateBufferView(g_dev, &i, nullptr, &x)) {
+             log("[gpu] a buffer view of format %u cannot be made (%d)", v.is.format, r);
+             x = {};
+@@ -2312,7 +2376,7 @@
+     bool same = !s.dirty && s.set_for == v;
+     for (auto& c : v->constants) {
+         Buffer* b = use_buffer(s.constants[c.slot]);
+-        buffers[n] = b ? g_arenas[b->at.arena].buffer : VkBuffer{};
++        buffers[n] = b ? b->vk() : VkBuffer{};
+         offsets[n] = b ? b->at.offset + s.constants_at[c.slot] : 0;
+         if (same && buffers[n] != s.set_buffers[n]) same = false;
+         ++n;
+@@ -2329,10 +2393,12 @@
+             u32 cb = 0;
+             for (auto& x : v->info.slots) {
+                 VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.set, x.binding, 0, 1, descriptor_type(x.kind)};
+-                auto buffer = [&](Place at, u64 offset, u64 size) {
+-                    track({at.arena, u32(at.offset + offset)}, size, x.kind != dxbc::Kind::RawBuffer);
+-                    bi.push_back({g_arenas[at.arena].buffer, at.offset + offset, size});
+-                    if (!at.arena) bi.back() = {g_nothing[x.kind != dxbc::Kind::RawBuffer].buffer, 0, VK_WHOLE_SIZE};
++                auto buffer = [&](Place at, u64 offset, u64 size, const LocalBuffer* local = nullptr) {
++                    if (local) bi.push_back({local->buffer, offset, size});
++                    else if (at.arena) {
++                        track({at.arena, u32(at.offset + offset)}, size, x.kind != dxbc::Kind::RawBuffer);
++                        bi.push_back({g_arenas[at.arena].buffer, at.offset + offset, size});
++                    } else bi.push_back({g_nothing[x.kind != dxbc::Kind::RawBuffer].buffer, 0, VK_WHOLE_SIZE});
+                     d.pBufferInfo = &bi.back();
+                 };
+                 View* view = nullptr;
+@@ -2382,11 +2448,13 @@
+                 case dxbc::Kind::RwBuffer: {
+                     Buffer* b = view && view->is.dimension == dxbc::Buffer ? g_buffers.get(view->is.resource) : nullptr;
+                     u32 unit = !b ? 0 : (view->is.flags & 1) ? 4 : b->stride ? b->stride : 4;
+-                    if (b) buffer(b->at, u64(view->is.first) * unit, std::max<u64>(4, u64(view->is.count) * unit));
++                    if (b) buffer(b->at, u64(view->is.first) * unit, std::max<u64>(4, u64(view->is.count) * unit), b->local.get());
+                     else buffer({}, 0, 0);
+                     break;
+                 }
+-                case dxbc::Kind::Counter: buffer(view ? view->is.counter : Place{}, 0, 4); break;
++                case dxbc::Kind::Counter:
++                    buffer(view ? view->is.counter : Place{}, 0, 4, view ? view->counter.get() : nullptr);
++                    break;
+                 case dxbc::Kind::Statistics: {
+                     const auto& counter = g_counting[StatisticsPool]->measured->pixels;
+                     bi.push_back({counter.buffer, counter.offset, 8});
+@@ -2706,7 +2774,7 @@
+                 b[n] = g_stepped[n].buffer, o[n] = 0, stride[n] = v.stride, ++n;
+                 continue;
+             }
+-            b[n] = q ? g_arenas[q->at.arena].buffer : g_zeros;
++            b[n] = q ? q->vk() : g_zeros;
+             o[n] = q ? q->at.offset + v.offset : 0;
+             stride[n++] = q ? v.stride : 0;
+         }
+@@ -2717,7 +2785,7 @@
+         vkCmdBindVertexBuffers2(g_cmd, 0, n, b, o, nullptr, stride);
+     }
+     if (Buffer* q = use_buffer(x.index))
+-        vkCmdBindIndexBuffer(g_cmd, g_arenas[q->at.arena].buffer, q->at.offset + x.index_offset, x.index_format == 42 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
++        vkCmdBindIndexBuffer(g_cmd, q->vk(), q->at.offset + x.index_offset, x.index_format == 42 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+     g_rec.vertices = false;
+ }
+ 
+@@ -2832,7 +2900,7 @@
+             if (begin < end && end - begin <= 8u << 20) {
+                 // Copy commands start at a DWORD even for a 16-bit index.
+                 const u64 aligned = begin & ~3ULL;
+-                const auto* data = statistic_input(g_arenas[b->at.arena].buffer, b->at.offset + aligned,
++                const auto* data = statistic_input(b->vk(), b->at.offset + aligned,
+                                                    ((end + 3) & ~3ULL) - aligned);
+                 d.indices = reinterpret_cast<const u8*>(data) + (begin - aligned);
+                 d.index_size = size, d.index_bytes = end - begin;
+@@ -2908,7 +2976,7 @@
+             if (Buffer* q = use_buffer(x.streams.buffer[i], true)) {
+                 track(x.streams.counter[i], 4, true);
+                 if (n != i) break;
+-                b[n] = g_arenas[q->at.arena].buffer;
++                b[n] = q->vk();
+                 o[n] = q->at.offset;
+                 z[n] = q->size;
+                 c[n] = g_arenas[x.streams.counter[i].arena].buffer;
+@@ -2997,7 +3065,7 @@
+         if (!any) outside();
+         any = true;
+         VkBuffer b = scratch(u64(first + count) * v.stride, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT).first;
+-        vkCmdCopyBuffer(g_cmd, g_arenas[q->at.arena].buffer, b, u32(r.size()), r.data());
++        vkCmdCopyBuffer(g_cmd, q->vk(), b, u32(r.size()), r.data());
+         g_stepped[at].buffer = b;
+     }
+     if (any) g_dirty = g_rec.vertices = true;
+@@ -3820,7 +3888,7 @@
+     const u32 unit = raw ? 4 : structured ? b->stride : f.bytes;
+     const u64 first = u64(view.first) * unit, size = u64(view.count) * unit;
+     if (!size || first > b->size || size > b->size - first) return;
+-    const VkBuffer dst = g_arenas[b->at.arena].buffer;
++    const VkBuffer dst = b->vk();
+     const u64 offset = b->at.offset + first;
+     const bool aligned = !((offset | size) & 3);
+     // Raw and structured clears repeat the first DWORD, even across a
+@@ -4004,7 +4072,11 @@
+     case Op::CreateBuffer: {
+         auto& k = as<BufferCmd>(c);
+         auto b = std::make_shared<Buffer>();
+-        *b = {k.at, k.size_bytes, k.bind, k.stride};
++        *b = {k.at, k.size_bytes, k.bind & ~kLocalBuffer, k.stride, {}};
++        if (k.bind & kLocalBuffer) {
++            b->local = make_local_buffer(k.size_bytes, b->bind, k.at);
++            b->at = {};  // local storage starts at byte zero and has no CPU cache range
++        }
+         g_buffers[k.id] = b;
+         break;
+     }
+@@ -4026,6 +4098,7 @@
+         if (auto v = g_views[id]) {
+             if (v->signed8) end_rendering();
+             g_views[id] = nullptr;
++            if (v->counter) g_local_counters.erase({v->is.counter.arena, v->is.counter.offset});
+             later([v] {
+                 if (v->view) vkDestroyImageView(g_dev, v->view, nullptr);
+                 if (v->snorm_view) vkDestroyImageView(g_dev, v->snorm_view, nullptr);
+@@ -4141,7 +4214,7 @@
+         sync_range(src, k.bytes, true);
+         sync_range(dst, k.bytes, true);
+         VkBufferCopy r{src.offset, dst.offset, k.bytes};
+-        vkCmdCopyBuffer(g_cmd, g_arenas[src.arena].buffer, g_arenas[dst.arena].buffer, 1, &r);
++        vkCmdCopyBuffer(g_cmd, from ? from->vk() : g_arenas[src.arena].buffer, to->vk(), 1, &r);
+         if (g_arenas[dst.arena].cached) g_now->read_at.push_back(dst), g_now->read_size.push_back(k.bytes);
+         g_dirty = true;
+         break;
+@@ -4247,12 +4320,8 @@
+         }
+         x.targets = k;
+         for (u32 i = 0; i < k.uav_count; ++i)
+-            if (View* v = g_views.get(k.uav[i]); v && v->is.counter.arena && k.counts[i] != ~0u) {
+-                track(v->is.counter, 4, true);
+-                outside();
+-                vkCmdUpdateBuffer(g_cmd, g_arenas[v->is.counter.arena].buffer, v->is.counter.offset, 4, &k.counts[i]);
+-                g_dirty = true;
+-            }
++            if (View* v = g_views.get(k.uav[i]); v && v->is.counter.arena && k.counts[i] != ~0u)
++                set_counter(*v, k.counts[i]);
+         g_rec.pipeline_dirty = g_rec.state = true;
+         break;
+     }
+@@ -4261,12 +4330,8 @@
+         x.compute = k;
+         x.stage[5].dirty = true;
+         for (u32 i = 0; i < k.count; ++i)
+-            if (View* v = g_views.get(k.uav[i]); v && v->is.counter.arena && k.counts[i] != ~0u) {
+-                track(v->is.counter, 4, true);
+-                outside();
+-                vkCmdUpdateBuffer(g_cmd, g_arenas[v->is.counter.arena].buffer, v->is.counter.offset, 4, &k.counts[i]);
+-                g_dirty = true;
+-            }
++            if (View* v = g_views.get(k.uav[i]); v && v->is.counter.arena && k.counts[i] != ~0u)
++                set_counter(*v, k.counts[i]);
+         break;
+     }
+     case Op::Viewports: x.viewports = as<ViewportsCmd>(c); g_rec.state = true; break;
+@@ -4359,7 +4424,7 @@
+         Buffer* b = use_buffer(k.buffer);
+         if (g_dirty) end_rendering();
+         if (!b) break;
+-        VkBuffer q = g_arenas[b->at.arena].buffer;
++        VkBuffer q = b->vk();
+         draw([&] {
+             if (k.indexed) vkCmdDrawIndexedIndirect(g_cmd, q, b->at.offset + k.offset, 1, 20);
+             else vkCmdDrawIndirect(g_cmd, q, b->at.offset + k.offset, 1, 16);
+@@ -4393,8 +4458,8 @@
+     case Op::DispatchIndirect: {
+         auto& k = as<IndirectCmd>(c);
+         Buffer* b = use_buffer(k.buffer);
+-        if (b && before_dispatch(nullptr, g_arenas[b->at.arena].buffer, u64(b->at.offset) + k.offset)) {
+-            vkCmdDispatchIndirect(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + k.offset);
++        if (b && before_dispatch(nullptr, b->vk(), u64(b->at.offset) + k.offset)) {
++            vkCmdDispatchIndirect(g_cmd, b->vk(), b->at.offset + k.offset);
+             g_dirty = true;
+         }
+         break;
+@@ -4404,10 +4469,15 @@
+         Buffer* b = g_buffers.get(k.to);
+         if (!b || !k.counter.arena) break;
+         outside();
+-        track(k.counter, 4);
+-        track({b->at.arena, b->at.offset + k.offset}, 4, true);
+-        VkBufferCopy r{k.counter.offset, b->at.offset + k.offset, 4};
+-        vkCmdCopyBuffer(g_cmd, g_arenas[k.counter.arena].buffer, g_arenas[b->at.arena].buffer, 1, &r);
++        if (!b->local) track({b->at.arena, b->at.offset + k.offset}, 4, true);
++        const auto local = g_local_counters.find({k.counter.arena, k.counter.offset});
++        VkBufferCopy r{0, b->at.offset + k.offset, 4};
++        if (local != g_local_counters.end()) vkCmdCopyBuffer(g_cmd, local->second, b->vk(), 1, &r);
++        else {
++            track(k.counter, 4);
++            r.srcOffset = k.counter.offset;
++            vkCmdCopyBuffer(g_cmd, g_arenas[k.counter.arena].buffer, b->vk(), 1, &r);
++        }
+         g_dirty = true;
+         break;
+     }
