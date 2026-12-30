@@ -78,6 +78,12 @@ int main() {
     EXPECT(!physical(instance, "vkGetPhysicalDeviceFeatures2KHR"));
     EXPECT(!proc(instance, "vkGetPhysicalDeviceProperties2KHR"));
     EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    const char* groupCommands[]{"vkGetDeviceGroupPeerMemoryFeaturesKHR", "vkCmdSetDeviceMaskKHR", "vkCmdDispatchBaseKHR"};
+    const char* groupPresentation[]{"vkGetDeviceGroupSurfacePresentModesKHR", "vkGetDeviceGroupPresentCapabilitiesKHR"};
+    for (auto name : groupCommands) EXPECT(!proc(instance, name));
+    for (auto name : groupPresentation) EXPECT(!proc(instance, name));
+    EXPECT(!proc(instance, "vkAcquireNextImage2KHR"));
+    EXPECT(!proc(instance, "vkGetPhysicalDevicePresentRectanglesKHR"));
     for (auto name : externalCommands) EXPECT(!proc(instance, name) && !physical(instance, name));
     EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroups"));
     EXPECT(!proc(instance, "vkCmdPushDescriptorSetKHR"));
@@ -107,6 +113,7 @@ int main() {
             EXPECT(std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_DEVICE_GROUP_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME));
         }
@@ -153,7 +160,7 @@ int main() {
     LOAD(vkEnumeratePhysicalDeviceGroupsKHR);
     EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroups"));
     EXPECT(!physical(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
-    EXPECT(!proc(instance, "vkCmdDispatchBaseKHR"));
+    EXPECT(!proc(instance, "vkCmdDispatchBase"));
     EXPECT(vkEnumeratePhysicalDeviceGroupsKHR(instance, &count, nullptr) == VK_SUCCESS && count);
     struct GuardedGroup {
         VkPhysicalDeviceGroupProperties value;
@@ -261,6 +268,7 @@ int main() {
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS);
     bool maintenance1 = false, maintenance2 = false, storageClass = false, countDraws = false;
     bool requirements = false, dedicated = false, bind2 = false;
+    bool groupDevice = false, swap = false;
     bool storage16 = false, storage8 = false, arithmetic = false, multiview = false, pass2 = false;
     bool list = false, mutableSwap = false, maintenance3 = false, templates = false, push = false;
     if (count) {
@@ -269,12 +277,15 @@ int main() {
         EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &partial, extensions.data()) == VK_INCOMPLETE);
         EXPECT(partial + 1 == count);
         EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, extensions.data()) == VK_SUCCESS);
-        bool swap = false, draw = false;
+        bool draw = false;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& e = extensions[i];
             if (!std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
                 EXPECT(!swap && surface);
                 swap = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_DEVICE_GROUP_EXTENSION_NAME)) {
+                EXPECT(!groupDevice && e.specVersion == VK_KHR_DEVICE_GROUP_SPEC_VERSION);
+                groupDevice = true;
             } else if (!std::strcmp(e.extensionName, VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME)) {
                 EXPECT(!draw && e.specVersion == VK_KHR_SHADER_DRAW_PARAMETERS_SPEC_VERSION);
                 draw = true;
@@ -402,6 +413,18 @@ int main() {
     EXPECT(!vkGetDeviceProcAddr(dev, "vkUnknown"));
     EXPECT(bool(proc(instance, "vkGetDescriptorSetLayoutSupportKHR")) == maintenance3);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkGetDescriptorSetLayoutSupportKHR"));
+    for (auto name : groupCommands) {
+        EXPECT(bool(proc(instance, name)) == groupDevice);
+        EXPECT(!vkGetDeviceProcAddr(dev, name));
+    }
+    for (auto name : groupPresentation) {
+        EXPECT(bool(proc(instance, name)) == (groupDevice && surface));
+        EXPECT(!vkGetDeviceProcAddr(dev, name));
+    }
+    EXPECT(bool(proc(instance, "vkAcquireNextImage2KHR")) == (groupDevice && swap));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkAcquireNextImage2KHR"));
+    EXPECT(bool(proc(instance, "vkGetPhysicalDevicePresentRectanglesKHR")) == (groupDevice && surface));
+    EXPECT(bool(physical(instance, "vkGetPhysicalDevicePresentRectanglesKHR")) == (groupDevice && surface));
     const char* countCommands[]{"vkCmdDrawIndirectCountKHR", "vkCmdDrawIndexedIndirectCountKHR"};
     for (auto name : countCommands) {
         EXPECT(bool(proc(instance, name)) == countDraws);
@@ -428,6 +451,23 @@ int main() {
     queue(dev, 0, 0, &again);
     EXPECT(first && first == again);
     destroy(dev, nullptr);
+    const char* groupExtensions[]{VK_KHR_DEVICE_GROUP_EXTENSION_NAME, VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    di.ppEnabledExtensionNames = groupExtensions;
+    di.enabledExtensionCount = 1;
+    if (groupDevice) {
+        EXPECT(bind2);
+        for (; di.enabledExtensionCount <= (swap ? 2u : 1u); ++di.enabledExtensionCount) {
+            EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+            for (auto name : groupCommands) EXPECT(vkGetDeviceProcAddr(dev, name));
+            for (auto name : groupPresentation) EXPECT(bool(vkGetDeviceProcAddr(dev, name)) == surface);
+            EXPECT(bool(vkGetDeviceProcAddr(dev, "vkAcquireNextImage2KHR")) == (di.enabledExtensionCount == 2));
+            for (auto name : {"vkGetDeviceGroupPeerMemoryFeatures", "vkCmdSetDeviceMask", "vkCmdDispatchBase",
+                              "vkGetPhysicalDevicePresentRectanglesKHR", "vkBindImageMemory2KHR"})
+                EXPECT(!vkGetDeviceProcAddr(dev, name));
+            destroy(dev, nullptr);
+        }
+    } else EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    std::printf("Device group commands %u, WSI %u\n", unsigned(groupDevice), unsigned(groupDevice && swap));
     const char* countExt = VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME;
     di.ppEnabledExtensionNames = &countExt;
     di.enabledExtensionCount = 1;
@@ -669,8 +709,8 @@ int main() {
     di.pNext = nullptr;
     di.enabledExtensionCount = 1;
     EXPECT(!mutableSwap || (maintenance2 && list));
-    const char* swap = VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME;
-    di.ppEnabledExtensionNames = &swap;
+    const char* mutableName = VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME;
+    di.ppEnabledExtensionNames = &mutableName;
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     std::printf("Image format list %u mutable swapchain %u\n", unsigned(list), unsigned(mutableSwap));
     vkDestroyInstance(instance, nullptr);

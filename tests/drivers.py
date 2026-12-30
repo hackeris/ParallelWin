@@ -75,6 +75,7 @@ LOCAL = {
     "vulkan-capabilities": (WIN, "ICD capabilities OK, win32 surface 1"),
     "vulkan-external": ((), "External capabilities verified, stable IDs and 40 handle queries OK"),
     "vulkan-layered": ((), "Layered framebuffer 256 layers, 0 mismatches"),
+    "vulkan-device-group": ((), "Device group dispatch 6144 results, 0 mismatches"),
     "vulkan-dispatch": (WIN, "Device names with no ICD target: loader GIPA 0, GDPA 0"),
     "vulkan-features": ((), "four targets, clear index 2, 16384 pixels, 0 mismatches"),
     "vulkan-properties": ((), "Properties loader Vulkan 1.0 request, 7 queries"),
@@ -143,6 +144,7 @@ def cases():
                 yield cpu, name, "loader"
                 yield cpu, name, "transfer"
                 yield cpu, name, "mutable"
+                yield cpu, name, "group"
             if name == "vulkan-texture":
                 yield cpu, name, "template"
             if name in ("vulkan-texture", "vulkan-cube-array"):

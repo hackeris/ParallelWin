@@ -34,7 +34,8 @@ static void pump() {
 int main(int argc, char** argv) {
     const bool transfer = argc == 2 && !std::strcmp(argv[1], "transfer");
     const bool useMutable = argc == 2 && !std::strcmp(argv[1], "mutable");
-    const bool loader = transfer || useMutable || (argc == 2 && !std::strcmp(argv[1], "loader"));
+    const bool group = argc == 2 && !std::strcmp(argv[1], "group");
+    const bool loader = group || transfer || useMutable || (argc == 2 && !std::strcmp(argv[1], "loader"));
     std::setbuf(stdout, nullptr);
 #ifdef __x86_64__
     constexpr auto driver = L"pntvk64.dll";
@@ -54,12 +55,12 @@ int main(int argc, char** argv) {
     EXPECT(vkEnumerateInstanceExtensionProperties(nullptr, &count, &ext) == VK_INCOMPLETE && count == 1);
     if (!loader) EXPECT(!proc(instance, "vkCreateWin32SurfaceKHR") && !proc(instance, "vkCreateSwapchainKHR"));
 
-    const char* exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_win32_surface"};
+    const char* exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_win32_surface", VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME};
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_0;
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &app;
-    ci.enabledExtensionCount = 2;
+    ci.enabledExtensionCount = group ? 3 : 2;
     ci.ppEnabledExtensionNames = exts;
     OK(vkCreateInstance(&ci, nullptr, &instance));
     EXPECT(proc(instance, "vkCreateSwapchainKHR") && proc(instance, "vkQueuePresentKHR"));
@@ -127,8 +128,9 @@ int main(int argc, char** argv) {
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
-    di.enabledExtensionCount = useMutable ? 4 : 1;
-    di.ppEnabledExtensionNames = swapExt;
+    const char* groupExt[]{VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_DEVICE_GROUP_EXTENSION_NAME, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME};
+    di.enabledExtensionCount = group ? 3 : useMutable ? 4 : 1;
+    di.ppEnabledExtensionNames = group ? groupExt : swapExt;
     VkDevice device{};
     OK(vkCreateDevice(gpu, &di, nullptr, &device));
 
@@ -141,6 +143,33 @@ int main(int argc, char** argv) {
     DEVICE(vkGetSwapchainImagesKHR);
     DEVICE(vkAcquireNextImageKHR);
     DEVICE(vkQueuePresentKHR);
+    DEVICE(vkCreateImage);
+    DEVICE(vkDestroyImage);
+    PFN_vkGetPhysicalDevicePresentRectanglesKHR rectangles{};
+    PFN_vkAcquireNextImage2KHR acquire2{};
+    PFN_vkBindImageMemory2KHR bind2{};
+    constexpr uint32_t mask = 1, indexZero = 0;
+    constexpr auto local = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+    if (group) {
+        LOAD(vkGetPhysicalDevicePresentRectanglesKHR);
+        DEVICE(vkGetDeviceGroupPresentCapabilitiesKHR);
+        DEVICE(vkGetDeviceGroupSurfacePresentModesKHR);
+        DEVICE(vkAcquireNextImage2KHR);
+        DEVICE(vkBindImageMemory2KHR);
+        rectangles = vkGetPhysicalDevicePresentRectanglesKHR;
+        acquire2 = vkAcquireNextImage2KHR;
+        bind2 = vkBindImageMemory2KHR;
+        VkDeviceGroupPresentCapabilitiesKHR caps{};
+        std::memset(caps.presentMask, 0xa5, sizeof(caps.presentMask));
+        caps.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_CAPABILITIES_KHR;
+        OK(vkGetDeviceGroupPresentCapabilitiesKHR(device, &caps));
+        EXPECT(caps.sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_CAPABILITIES_KHR && !caps.pNext);
+        EXPECT(caps.modes == local && caps.presentMask[0] == mask);
+        for (unsigned i = 1; i < VK_MAX_DEVICE_GROUP_SIZE; ++i) EXPECT(!caps.presentMask[i]);
+        VkDeviceGroupPresentModeFlagsKHR modes{};
+        OK(vkGetDeviceGroupSurfacePresentModesKHR(device, surface, &modes));
+        EXPECT(modes == local);
+    }
     DEVICE(vkCreateFence);
     DEVICE(vkWaitForFences);
     DEVICE(vkResetFences);
@@ -190,6 +219,19 @@ int main(int argc, char** argv) {
         EXPECT(size.width && size.height && (caps.supportedUsageFlags & usage));
         std::printf("WSI %ux%u format=%u\n",size.width,size.height,unsigned(fmt.format));
         VkSwapchainCreateInfoKHR sc{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        VkDeviceGroupSwapchainCreateInfoKHR groupCreate{VK_STRUCTURE_TYPE_DEVICE_GROUP_SWAPCHAIN_CREATE_INFO_KHR};
+        if (group) {
+            uint32_t regions = 0;
+            VkRect2D full{};
+            EXPECT(rectangles(gpu, surface, &regions, &full) == VK_INCOMPLETE && !regions);
+            OK(rectangles(gpu, surface, &regions, nullptr));
+            EXPECT(regions == 1);
+            OK(rectangles(gpu, surface, &regions, &full));
+            EXPECT(regions == 1 && !full.offset.x && !full.offset.y);
+            EXPECT(full.extent.width == size.width && full.extent.height == size.height);
+            groupCreate.modes = local;
+            sc.pNext = &groupCreate;
+        }
         sc.surface = surface;
         sc.minImageCount = caps.minImageCount + (generation % 2);
         sc.imageFormat = fmt.format;
@@ -252,14 +294,46 @@ int main(int argc, char** argv) {
         for (unsigned frame = 0; frame < 4; ++frame) {
             uint32_t index = UINT32_MAX;
             const bool useFence = frame == 2;
-            OK(vkAcquireNextImageKHR(device, chain, 1000000000, useFence ? VK_NULL_HANDLE : ready, useFence ? acq : VK_NULL_HANDLE, &index));
+            VkAcquireNextImageInfoKHR acquire{VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR};
+            acquire.swapchain = chain;
+            acquire.timeout = 1000000000;
+            acquire.deviceMask = mask;
+            if (useFence) acquire.fence = acq;
+            else acquire.semaphore = ready;
+            if (group) OK(acquire2(device, &acquire, &index));
+            else OK(vkAcquireNextImageKHR(device, chain, acquire.timeout, acquire.semaphore, acquire.fence, &index));
             EXPECT(index < n);
             if (useFence) {
                 OK(vkWaitForFences(device, 1, &acq, VK_TRUE, 1000000000));
                 OK(vkResetFences(device, 1, &acq));
             }
             VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            vi.image = images[index];
+            VkImage alias{};
+            if (group && frame != 2) {
+                // Render through a distinct VkImage with the same backing.
+                // Presentation must still use the original swapchain index.
+                VkImageSwapchainCreateInfoKHR target{VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR};
+                target.swapchain = chain;
+                VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &target};
+                image.imageType = VK_IMAGE_TYPE_2D;
+                image.format = sc.imageFormat;
+                image.extent = {size.width, size.height, 1};
+                image.mipLevels = image.arrayLayers = 1;
+                image.samples = VK_SAMPLE_COUNT_1_BIT;
+                image.usage = sc.imageUsage;
+                OK(vkCreateImage(device, &image, nullptr, &alias));
+                EXPECT(alias && alias != images[index]);
+                VkBindImageMemoryDeviceGroupInfo groupBind{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO};
+                groupBind.deviceIndexCount = 1;
+                groupBind.pDeviceIndices = &indexZero;
+                VkBindImageMemorySwapchainInfoKHR data{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR, &groupBind};
+                data.swapchain = chain;
+                data.imageIndex = index;
+                VkBindImageMemoryInfo bind{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, &data};
+                bind.image = alias;
+                OK(bind2(device, 1, &bind));
+            }
+            vi.image = alias ? alias : images[index];
             vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vi.format = viewFormat;
             VkImageViewUsageCreateInfo restriction{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
@@ -310,6 +384,15 @@ int main(int argc, char** argv) {
                 bi.renderPass = pass;
                 bi.framebuffer = buffer;
                 bi.renderArea.extent = size;
+                const VkRect2D full{{0, 0}, size};
+                VkDeviceGroupRenderPassBeginInfo area{VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO};
+                if (group) {
+                    area.deviceMask = mask;
+                    area.deviceRenderAreaCount = 1;
+                    area.pDeviceRenderAreas = &full;
+                    bi.pNext = &area;
+                    bi.renderArea.extent = {1, 1};  // ignored in favor of the per-device area
+                }
                 bi.clearValueCount = 1;
                 bi.pClearValues = &clear;
                 vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
@@ -325,6 +408,14 @@ int main(int argc, char** argv) {
             submit.pCommandBuffers = &cmd;
             submit.signalSemaphoreCount = 1;
             submit.pSignalSemaphores = &done;
+            VkDeviceGroupSubmitInfo batch{VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO};
+            if (group) {
+                batch.commandBufferCount = batch.signalSemaphoreCount = 1;
+                batch.waitSemaphoreCount = submit.waitSemaphoreCount;
+                batch.pSignalSemaphoreDeviceIndices = batch.pWaitSemaphoreDeviceIndices = &indexZero;
+                batch.pCommandBufferDeviceMasks = &mask;
+                submit.pNext = &batch;
+            }
             OK(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE));
 
             if (frame == 3) {
@@ -347,6 +438,13 @@ int main(int argc, char** argv) {
             pi.pSwapchains = &chain;
             pi.pImageIndices = &index;
             pi.pResults = &presented;
+            VkDeviceGroupPresentInfoKHR groupPresent{VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR};
+            if (group) {
+                groupPresent.swapchainCount = 1;
+                groupPresent.pDeviceMasks = &mask;
+                groupPresent.mode = local;
+                pi.pNext = &groupPresent;
+            }
             rc = vkQueuePresentKHR(queue, &pi);
             EXPECT(rc == presented);
             // The PocketNT FIFO drains window writes on either idle barrier.
@@ -355,7 +453,9 @@ int main(int argc, char** argv) {
             else OK(vkDeviceWaitIdle(device));
             if (frame == 3) {
                 EXPECT(rc == VK_ERROR_OUT_OF_DATE_KHR);
-                EXPECT(vkAcquireNextImageKHR(device, chain, 0, ready, VK_NULL_HANDLE, &index) == VK_ERROR_OUT_OF_DATE_KHR);
+                acquire.timeout = 0;
+                if (group) EXPECT(acquire2(device, &acquire, &index) == VK_ERROR_OUT_OF_DATE_KHR);
+                else EXPECT(vkAcquireNextImageKHR(device, chain, 0, ready, VK_NULL_HANDLE, &index) == VK_ERROR_OUT_OF_DATE_KHR);
             } else {
                 OK(rc);
                 // A quarter-intensity clear distinguishes a real alternate
@@ -378,6 +478,7 @@ int main(int argc, char** argv) {
             vkFreeCommandBuffers(device, pool, 1, &cmd);
             if (buffer) vkDestroyFramebuffer(device, buffer, nullptr);
             if (view) vkDestroyImageView(device, view, nullptr);
+            if (alias) vkDestroyImage(device, alias, nullptr);
             if (replacement) {
                 vkDestroySwapchainKHR(device, chain, nullptr);
                 chain = replacement;
@@ -393,6 +494,11 @@ int main(int argc, char** argv) {
             pump();
             OK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface, &caps));
             EXPECT(!caps.currentExtent.width && !caps.currentExtent.height);
+            if (group) {
+                uint32_t regions = UINT32_MAX;
+                OK(rectangles(gpu, surface, &regions, nullptr));
+                EXPECT(!regions);
+            }
             ShowWindow(hwnd, SW_RESTORE);
             pump();
         }
@@ -400,6 +506,11 @@ int main(int argc, char** argv) {
     EXPECT(DestroyWindow(hwnd));
     VkSurfaceCapabilitiesKHR finalCaps{};
     EXPECT(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface, &finalCaps) == VK_ERROR_SURFACE_LOST_KHR);
+    if (group) {
+        uint32_t regions{};
+        EXPECT(rectangles(gpu, surface, &regions, nullptr) == VK_ERROR_SURFACE_LOST_KHR);
+        std::puts("WSI device group, aliased images, render areas and AcquireNextImage2 OK");
+    }
     vkDestroySwapchainKHR(device, chain, nullptr);
     vkDestroyCommandPool(device, pool, nullptr);
     vkDestroySemaphore(device, ready, nullptr);
