@@ -7,6 +7,8 @@ import nt from 'libhondows.so';
 import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync } from '../desktop/DesktopClipboard';
 import { DesktopIme } from '../desktop/DesktopIme';
 import { DesktopInput } from '../desktop/DesktopInput';
+import { DesktopKeyboard } from '../desktop/DesktopKeyboard';
+import { DesktopTools } from '../desktop/DesktopTools';
 import { GraphicsMode, graphicsPreference, hasBundledZink, hasWow64, installGraphicsDrivers, installSystemComponents,
   resolveGraphics, saveGraphicsSetting } from '../windows/GuestComponents';
 import { ImageDownloadState, WINDOWS_ESD_BYTES, WINDOWS_ESD_LABEL, WindowsDownload } from '../windows/WindowsDownload';
@@ -15,17 +17,10 @@ import { appDownload, authorizedFolder, exchangeFiles, exportFile, importFile, s
 import { editionLabel, WindowsEdition, windowsEditions } from '../windows/WindowsImages';
 
 const DESKTOP_FOCUS: string = 'windows-desktop';
-const TOOL_SIZE: number = 44;
 const CURSOR_SIZE: number = 15;
 const STARTUP_TIMEOUT_MS: number = 45_000;
 const SHUTDOWN_RETRY_MS: number = 10_000;
 const WINDOWS_ESD_GB: string = (WINDOWS_ESD_BYTES / 1e9).toFixed(2);
-const TOOL_MARGIN: number = 8;
-const TOOL_BACKGROUND: string = '#CC20242B';
-const PANEL_BACKGROUND: string = '#EE20242B';
-const TOOL_TEXT: string = '#F5F7FA';
-const TOOL_SELECTED: string = '#C0F2E1';
-
 enum DownloadAction {
   Restore, Refresh, Start, Pause, Discard
 }
@@ -94,11 +89,7 @@ struct Index {
   @State private shareNeedsAuthorization: boolean = false;
   @State private drawWidth: number = 1;
   @State private drawHeight: number = 1;
-  @State private toolOffsetX: number = 0;
-  @State private toolOffsetY: number = 0;
-  @State private toolsHeight: number = TOOL_SIZE;
-  private dragToolX: number = 0;
-  private dragToolY: number = 0;
+  @State private desktopKeyboardOpen: boolean = false;
   private resizeTimer: number = -1;
   private restoreWindow: boolean = false;
   private home: string = '';
@@ -199,6 +190,8 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.desktopToolsOpen = false;
+    this.desktopKeyboardOpen = false;
     this.pageVisible = false;
     nt.setDesktopVisible(false);
     this.stopDesktopFrames();
@@ -243,7 +236,11 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.fullscreen) {
-      this.setDesktopToolsOpen(!this.desktopToolsOpen);
+      if (this.desktopKeyboardOpen && !this.desktopToolsOpen) {
+        this.setDesktopKeyboard(false);
+      } else {
+        this.setDesktopToolsOpen(!this.desktopToolsOpen);
+      }
       return true;
     }
     return false;
@@ -280,7 +277,8 @@ struct Index {
     }
     this.clipboard.setActive(this.clipboardSync && state === 2 && this.fullscreen && this.pageVisible);
     if (!this.clipboardBusy) this.clipboard.poll();
-    if (state === 2 && this.fullscreen && this.pageVisible && this.desktopFocused && !this.desktopToolsOpen) {
+    if (state === 2 && this.fullscreen && this.pageVisible && this.desktopFocused &&
+      !this.desktopToolsOpen && !this.desktopKeyboardOpen && !this.shutdownPrompt) {
       this.ime.sync(nt.textFocus(), this.getUIContext());
     } else {
       this.ime.sync('', this.getUIContext());
@@ -652,9 +650,7 @@ struct Index {
       this.desktopInput.setTouchpad(false);
     }
     this.desktopToolsOpen = false;
-    this.toolOffsetX = 0;
-    this.toolOffsetY = 0;
-    this.toolsHeight = TOOL_SIZE;
+    this.desktopKeyboardOpen = false;
     this.getUIContext().setKeyboardAvoidMode(fullscreen ? KeyboardAvoidMode.NONE : KeyboardAvoidMode.OFFSET);
     const context = this.context();
     this.windowChange = this.windowChange.then(async () => {
@@ -692,40 +688,25 @@ struct Index {
   private setDesktopToolsOpen(open: boolean): void {
     this.desktopToolsOpen = open;
     if (open) {
+      this.ime.sync('', this.getUIContext());
       this.desktopInput.release();
     } else {
       this.focusDesktop();
     }
   }
 
-  private clampToolPosition(position: number, viewport: number, size: number): number {
-    return Math.min(Math.max(TOOL_MARGIN, position), Math.max(TOOL_MARGIN, viewport - size - TOOL_MARGIN));
+  private setDesktopKeyboard(visible: boolean): void {
+    this.desktopKeyboardOpen = visible;
+    this.setDesktopToolsOpen(false);
+    if (visible) this.ime.sync('', this.getUIContext());
   }
 
-  private toolX(): number {
-    return this.clampToolPosition((this.drawWidth - TOOL_SIZE) / 2 + this.toolOffsetX, this.drawWidth, TOOL_SIZE);
-  }
-
-  private toolY(): number {
-    return this.clampToolPosition(TOOL_MARGIN + this.toolOffsetY, this.drawHeight, TOOL_SIZE);
-  }
-
-  private toolbarWidth(): number {
-    return Math.max(1, Math.min(244, this.drawWidth - TOOL_MARGIN * 2));
-  }
-
-  private toolbarY(): number {
-    const below = this.toolY() + TOOL_SIZE + TOOL_MARGIN;
-    const above = this.toolY() - this.toolsHeight - TOOL_MARGIN;
-    const y = below + this.toolsHeight <= this.drawHeight - TOOL_MARGIN || above < TOOL_MARGIN ? below : above;
-    return this.clampToolPosition(y, this.drawHeight, this.toolsHeight);
-  }
-
-  private dragTool(event: GestureEvent): void {
-    const x = this.clampToolPosition(this.dragToolX + event.offsetX, this.drawWidth, TOOL_SIZE);
-    const y = this.clampToolPosition(this.dragToolY + event.offsetY, this.drawHeight, TOOL_SIZE);
-    this.toolOffsetX = x - (this.drawWidth - TOOL_SIZE) / 2;
-    this.toolOffsetY = y - TOOL_MARGIN;
+  private stroke(code: number, modifiers: number): void {
+    if (this.mode !== 2 || !this.fullscreen || !this.pageVisible || this.shutdownPrompt || !this.desktopKeyboardOpen) {
+      return;
+    }
+    this.setDesktopToolsOpen(false);
+    this.desktopInput.stroke(code, modifiers, this.authorizePaste());
   }
 
   private canFinishPaste(epoch: number, focus: string, revision: number): boolean {
@@ -791,9 +772,12 @@ struct Index {
     if (this.mode !== 2) return false;
     if (this.acceptsGamepadInput() && this.desktopInput.gamepads.key(event)) return true;
     if (event.keySource === KeySource.JOYSTICK) return false;
-    const authorizePaste = this.clipboardSync && this.clipboardPermissionAvailable && this.clipboardPasteAvailable &&
+    return this.desktopInput.key(event, this.authorizePaste());
+  }
+
+  private authorizePaste(): boolean {
+    return this.clipboardSync && this.clipboardPermissionAvailable && this.clipboardPasteAvailable &&
       !this.clipboardReadAllowed && this.fullscreen && !this.desktopToolsOpen;
-    return this.desktopInput.key(event, authorizePaste);
   }
 
   private async refreshFiles(): Promise<void> {
@@ -941,7 +925,7 @@ struct Index {
   }
 
   private async confirmClosingWindows(): Promise<void> {
-    this.setDesktopToolsOpen(false);
+    this.setDesktopKeyboard(false);
     const action = this.getUIContext().getPromptAction();
     const recovery = this.shutdownRecovery;
     const buttons: promptAction.Button[] = [{ text: '取消', color: '#455E74' }, { text: '关闭 Windows', color: '#9D302F' }];
@@ -1270,42 +1254,6 @@ struct Index {
   }
 
   @Builder
-  private DesktopToolButton(label: string, selected: boolean, action: () => void) {
-    Button(label, { type: ButtonType.Normal }).height(TOOL_SIZE).padding({ left: 10, right: 10 })
-      .borderRadius(9).fontSize(14).fontColor(selected ? TOOL_SELECTED : TOOL_TEXT)
-      .backgroundColor(selected ? '#344E55' : Color.Transparent).enabled(this.mode === 2).onClick(action);
-  }
-
-  @Builder
-  private DesktopTools() {
-    if (this.drawWidth > 1) {
-      if (this.desktopToolsOpen) {
-        Blank().width('100%').height('100%').onClick(() => this.setDesktopToolsOpen(false));
-        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
-          this.DesktopToolButton('触控板', this.touchpadMode, () => this.toggleTouchpad());
-          this.DesktopToolButton('关闭', false, () => void this.closeWindows());
-        }.width(this.toolbarWidth()).padding(4).backgroundColor(PANEL_BACKGROUND).borderRadius(12)
-          .position({
-            x: this.clampToolPosition(this.toolX() + (TOOL_SIZE - this.toolbarWidth()) / 2, this.drawWidth, this.toolbarWidth()),
-            y: this.toolbarY()
-          }).onAreaChange((_old: Area, area: Area) => this.toolsHeight = Number(area.height));
-      }
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph(this.desktopToolsOpen ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
-          .fontSize(18).fontColor([TOOL_TEXT]);
-      }.width(TOOL_SIZE).height(TOOL_SIZE).id('desktop-tools').backgroundColor(TOOL_BACKGROUND)
-        .accessibilityGroup(true).accessibilityText('桌面工具').accessibilityDescription('桌面工具')
-        .position({ x: this.toolX(), y: this.toolY() })
-        .onClick(() => this.setDesktopToolsOpen(!this.desktopToolsOpen))
-        .gesture(PanGesture({ distance: 5 }).onActionStart((event: GestureEvent) => {
-          this.dragToolX = this.toolX();
-          this.dragToolY = this.toolY();
-          this.dragTool(event);
-        }).onActionUpdate((event: GestureEvent) => this.dragTool(event)));
-    }
-  }
-
-  @Builder
   private TouchpadCursor() {
     Circle().width(CURSOR_SIZE).height(CURSOR_SIZE).fill('#9BEBDD').stroke('#153D3E').strokeWidth(2)
       .position({
@@ -1345,7 +1293,23 @@ struct Index {
         });
       if (this.fullscreen) {
         if (this.touchpadMode && this.cursorVisible) this.TouchpadCursor();
-        this.DesktopTools();
+        if (this.desktopKeyboardOpen && this.mode === 2) {
+          DesktopKeyboard({
+            areaWidth: this.drawWidth, areaHeight: this.drawHeight,
+            onStroke: (code: number, mask: number) => this.stroke(code, mask),
+            onClose: () => this.setDesktopKeyboard(false)
+          })
+        }
+        if (this.mode === 2 && this.drawWidth > 1) {
+          DesktopTools({
+            areaWidth: this.drawWidth, areaHeight: this.drawHeight,
+            open: this.desktopToolsOpen, keyboard: this.desktopKeyboardOpen, touchpad: this.touchpadMode,
+            onOpen: (open: boolean) => this.setDesktopToolsOpen(open),
+            onTouchpad: () => this.toggleTouchpad(),
+            onKeyboard: () => this.setDesktopKeyboard(!this.desktopKeyboardOpen),
+            onStop: () => void this.closeWindows()
+          })
+        }
       } else {
         this.WorkspacePage();
       }

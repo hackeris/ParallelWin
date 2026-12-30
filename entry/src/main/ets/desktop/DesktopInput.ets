@@ -1,6 +1,7 @@
 import { KeyCode } from '@kit.InputKit';
 import nt from 'libhondows.so';
 import { DesktopGamepads } from './DesktopGamepads';
+import { strokeModifiers } from './DesktopKeys';
 import { DesktopTouchpad } from './DesktopTouchpad';
 
 const virtualKeys = new Map<number, number>([
@@ -328,6 +329,28 @@ export class DesktopInput {
     this.sendPointer(event.x, event.y);
     const step = Math.max(1, event.scrollStep ?? 1);
     this.sendScroll(-event.getVerticalAxisValue() / step, event.getHorizontalAxisValue() / step);
+  }
+
+  stroke(code: number, modifiers: number, authorizePaste: boolean): void {
+    const extra = strokeModifiers(modifiers, this.heldKeys);
+    if (authorizePaste && code === 0x56) {
+      const held = new Set<number>(this.heldKeys);
+      for (const key of extra) held.add(key);
+      if (windowsPasteShortcut(code, held)) {
+        this.requestPasteAuthorization();
+        return;
+      }
+    }
+    for (const key of extra) nt.key(key, true);
+    try {
+      if (this.heldKeys.has(code)) {
+        nt.key(code, true);
+      } else {
+        nt.key(code);
+      }
+    } finally {
+      for (let i = extra.length - 1; i >= 0; --i) nt.key(extra[i], false);
+    }
   }
 
   key(event: KeyEvent, authorizePaste: boolean): boolean {
