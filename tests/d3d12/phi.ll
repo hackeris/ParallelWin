@@ -1,5 +1,6 @@
 ; Exercise DXIL produced by front ends which keep a dead predecessor.
-; Only entry and loop are reachable. The live back edge must survive.
+; The live back edge must survive. A second loop reaches the same result
+; through two latches, with different values on the two incoming edges.
 target triple = "dxil-ms-dx"
 
 %dx.types.Handle = type { i8* }
@@ -16,14 +17,35 @@ loop:
   %counter = phi i32 [ 0, %entry ], [ %next, %loop ], [ 99, %dead ]
   %next = add i32 %counter, 1
   %again = icmp ule i32 %next, %id
-  br i1 %again, label %loop, label %done
+  br i1 %again, label %loop, label %start
 
 dead:
   br label %loop
 
+start:
+  br label %count
+
+count:
+  %value = phi i32 [ 0, %start ], [ %by_one, %one ], [ %by_two, %two ]
+  %end = icmp uge i32 %value, %next
+  br i1 %end, label %done, label %step
+
+step:
+  %left = sub i32 %next, %value
+  %pair = icmp uge i32 %left, 2
+  br i1 %pair, label %two, label %one
+
+one:
+  %by_one = add i32 %value, 1
+  br label %count
+
+two:
+  %by_two = add i32 %value, 2
+  br label %count
+
 done:
   call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %output, i32 %offset, i32 undef,
-                                   i32 %next, i32 undef, i32 undef, i32 undef, i8 1)
+                                   i32 %value, i32 undef, i32 undef, i32 undef, i8 1)
   ret void
 }
 

@@ -171,7 +171,7 @@ godot.exe --path godot --rendering-driver d3d12 --rendering-method mobile --audi
 - `pw12-draw.exe` 在创建设备前验证根签名的序列化、反序列化和 1.0、1.1 两种版本间的转换，成功标记为 `D3D12_ROOT_CODEC_OK`。Windows DLL 在进程内完成这些操作。宿主在 `CreateRootSignature` 时另行检查布局能否执行。
 - 实验驱动最多接收 12 个根参数，每张描述符表最多包含 16 段连续范围。CBV 和 UAV 可与 SRV 混排，CBV 和 UAV 必须位于表的前 16 个槽位。采样器使用独立的表。`pw12-draw.exe` 在两次提交间修改映射的常量缓冲区，检查按 SRV、CBV、SRV 顺序绑定时静态和动态采样器的输出。旧版 Windows DLL 只会上传首个槽位的 CBV，宿主会拒绝需要其他 CBV 位置的根签名。
 - `pw12-draw.exe --sparse` 验证稀疏寄存器、三个寄存器空间和分段写入的计算根常量。64 个线程的结果全部匹配时输出 `D3D12_SPARSE_OK`。
-- Linux 上构建 D3D12 后，可运行 `tests/d3d12/build-phi.sh`。脚本使用随 DXC 提供的汇编器生成 `phi.dxil`，也可通过 `DXC_SDK` 指定开发包目录。将该文件与测试程序放在同一工作目录，执行 `pw12-draw.exe --phi`。测试核对包含不可达前驱的循环在 GPU 上执行 1 到 64 次的结果，成功时输出 `D3D12_PHI_OK`。
+- Linux 上构建 D3D12 后，可运行 `tests/d3d12/build-phi.sh`。脚本使用随 DXC 提供的汇编器生成 `phi.dxil`，也可通过 `DXC_SDK` 指定开发包目录。将该文件与测试程序放在同一工作目录，执行 `pw12-draw.exe --phi`。第一个循环的 PHI 指令保留一个不可达的前驱。第二个循环有两条路径返回循环头，每条路径传入不同的值。测试在 GPU 上核对 64 个线程的结果，成功时输出 `D3D12_PHI_OK`。
 - `pw12-draw.exe --storage` 在计算队列上对 18 种标准格式逐一上传、读写两次并逐像素校验，成功标记为 `D3D12_TYPED_UAV_OK`。Typed UAV 支持单层、单级、单采样的二维纹理，每张描述符表最多绑定 8 个连续 UAV。缓冲区的根描述符仍走独立路径。只有设备和驱动都支持完整格式组时才报告 `TypedUAVLoadAdditionalFormats`。
 - `pw12-draw.exe --color-uav` 在同一张 RGBA8 无类型纹理上用 RTV 清屏，再用 UAV 连续读写两次。分别验证独立分配和放置在指定堆偏移的纹理，每个像素都应读回 RGBA 值 `16,32,64,128`。成功标记为 `D3D12_COLOR_UAV_OK`。此路径要求 GPU 支持同时用于采样、存储和颜色附件的可变格式图像。
 - `pw12-draw.exe --large-heap` 在 65,536 项资源堆的最后一个槽位运行 `--storage` 的 18 种格式测试。驱动依据 Vulkan 的每阶段限制、各类描述符限制和总量限制选择 65,536、16,384 或 1,024 项容量。创建小堆只按申请数量分配。此测试要求设备支持最大容量。

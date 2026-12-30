@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Assemble a loop whose unreachable predecessor survives into DXIL.
+# Keep both the dead PHI input and the two live edges of the second loop.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=out/d3d12-build
@@ -14,6 +14,7 @@ LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     "$work/assemble" tests/d3d12/phi.ll "$work/phi.dxil"
 "$sdk/bin/dxc" -dumpbin "$work/phi.dxil" > "$work/phi.txt"
 grep -q 'phi i32 .*%dead' "$work/phi.txt"
+grep -q 'phi i32 .*%by_one, %one.*%by_two, %two' "$work/phi.txt"
 for arch in aarch64 x86_64; do
     cp "$work/phi.dxil" "out/d3d12/$arch/"
 done
