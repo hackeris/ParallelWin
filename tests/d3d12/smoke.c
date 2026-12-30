@@ -30,6 +30,7 @@ static FILE *logfile;
 #include "format-test.inc"
 #include "allocation-test.inc"
 #include "query-test.inc"
+#include "indirect-test.inc"
 #include "pipeline-test.inc"
 #include "texture-test.inc"
 #include "constant-test.inc"
@@ -192,6 +193,12 @@ static int exercise(create_fn create) {
         return pipeline_rc;
     if (test_storage && storage_test(dev))
         return 2;
+    if (test_indirect) {
+        const struct draw_case indexed = {.label = "indirect indexed16", .index_bits = 16, .indirect = 1};
+        if (vertex_test(dev, queue, &indexed))
+            return 2;
+        TRACE("D3D12_INDIRECT_OK draw dispatch DEFAULT indexed replay counted=%d", test_indirect_count);
+    }
     for (unsigned i = 0; i < sizeof(draw_cases) / sizeof(*draw_cases); ++i) {
         int rc = vertex_test(dev, queue, draw_cases + i);
         if (rc)
@@ -247,6 +254,8 @@ int main(int argc, char **argv) {
 #ifdef TEST_PIPELINES
     for (int i = 1; i < argc; ++i) {
         test_queries |= !strcmp(argv[i], "--queries");
+        test_indirect_count |= !strcmp(argv[i], "--indirect-count");
+        test_indirect |= test_indirect_count || !strcmp(argv[i], "--indirect");
         test_timestamps |= !strcmp(argv[i], "--timestamps");
         test_shadow |= !strcmp(argv[i], "--shadow");
         test_placed |= !strcmp(argv[i], "--placed");

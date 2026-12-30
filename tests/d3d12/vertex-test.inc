@@ -1,6 +1,6 @@
 struct draw_case {
     const char *label;
-    unsigned texture, constant, index_bits, depth, geometry, bundle, root_cbv, default_cbv, shadow;
+    unsigned texture, constant, index_bits, depth, geometry, bundle, root_cbv, default_cbv, shadow, indirect;
     enum blend_test blend;
     DXGI_FORMAT sample_format;
 };
@@ -40,6 +40,9 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     int reversed = with_depth == 2;
     enum blend_test blend = test->blend;
     struct geometry_test geometry = {0};
+    struct indirect_test indirect = {0};
+    if (test->indirect && create_indirect(dev, &indirect, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 0))
+        return 2;
     struct bundle_test bundle = {0};
     struct depth_test depth = {0};
     struct shadow_test shadow = {0};
@@ -257,7 +260,11 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
                 draw_shadow(list, &shadow, pso, h, sc);
             else if (with_depth)
                 draw_depth(list, &depth, h, &sc);
-            else if (test->geometry && indexed && frame == 1) {
+            else if (test->indirect) {
+                ID3D12GraphicsCommandList_IASetIndexBuffer(list, &indices.view);
+                execute_indirect(list, &indirect, test_indirect_count);
+                ID3D12GraphicsCommandList_IASetIndexBuffer(list, NULL);
+            } else if (test->geometry && indexed && frame == 1) {
                 /* Splitting the draw changes the two index windows. The
                  * previous frame's cached bounds cannot hide stale data. */
                 ID3D12GraphicsCommandList_IASetIndexBuffer(list, &indices.view);
@@ -289,6 +296,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
             OK(ID3D12GraphicsCommandList_Close(list));
         }
         UINT64 fence_value = frame + 1;
+        if (test->indirect)
+            write_indexed_indirect(&indirect, indices.base, frame);
         OK(ID3D12Fence_SetEventOnCompletion(fence, fence_value, event));
         if (WaitForSingleObject(event, 0) != WAIT_TIMEOUT) {
             TRACE("FAIL premature event");
@@ -326,9 +335,11 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
             for (unsigned x = 0; x < w; ++x) {
                 uint32_t value = ((const uint32_t *)data)[y * (dst.PlacedFootprint.Footprint.RowPitch / 4) + x];
                 uint32_t expected = (!x || !y || x == w - 1 || y == height - 1) ? 0xffff0000u : 0xff00ffffu;
-                if (indexed == 32 && frame == (test->geometry ? 2u : 1u) && x && y && x < w - 1 &&
-                    y < height - 1)
+                if ((indexed == 32 || test->indirect) && frame == (test->geometry ? 2u : 1u) && x && y &&
+                    x < w - 1 && y < height - 1)
                     expected = 0xffffff00u;
+                if (test->indirect && test_indirect_count && frame == 2)
+                    expected = 0xffff0000u;
                 if (with_depth && x >= w / 2 && y && x < w - 1 && y < height - 1)
                     expected = 0xff00ff00u;
                 if (blend && x && y && x < w - 1 && y < height - 1)
@@ -356,6 +367,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
         release_depth(&depth);
     if (indexed)
         release_indices(&indices);
+    if (test->indirect)
+        release_indirect(&indirect);
     if (constant)
         release_constant(&constants);
     if (constant == 2)

@@ -324,7 +324,7 @@ struct command_state {
     uint8_t query_changed[PW12_MAX_OBJECTS];
     unsigned job_count;
     struct index_job *jobs;
-    unsigned scanned;
+    unsigned scanned, indirect;
     uint64_t vertices, work;
 };
 static HRESULT prepare_atlas_draw(struct command_state *st) {
@@ -434,10 +434,15 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
     return S_OK;
 }
 #include "host-query.inc"
+#include "host-indirect.inc"
 static HRESULT validate_command(const command *c, struct command_state *st, struct batch *b, uint32_t *states) {
     struct slot *s = get(c->id, 0);
     struct slot *other = get(c->other, 0);
-    switch (c->op) {
+    bool indirect = c->op == PW12_EXECUTE_INDIRECT;
+    if (indirect)
+        TRY(check_indirect(c, s, other, st, b, states));
+    unsigned action = indirect ? c->aux : c->op;
+    switch (action) {
     case PW12_UAV_BARRIER:
         if (!c->id)
             return S_OK;
@@ -685,8 +690,6 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             TRY(use_table(st, b, states, __builtin_ctz(mask), false));
         if (st->draw_axis)
             TRY(prepare_atlas_draw(st));
-        if (c->a[0] > 65536 || c->a[1] > 1024)
-            return OUT_OF_SCOPE;
         struct index_job job = {.draw = c,
                                 .vertex = st->vertex_buffer,
                                 .vertex_start = st->vertex_offset,
@@ -699,15 +702,25 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
                 return E_INVALIDARG;
             job.vertices = 1 + (st->vertex_size - job.element_end) / job.stride;
         }
-        if (c->op == PW12_DRAW_INDEXED) {
-            if (!st->index_buffer || !c->a[0] || !c->a[1] ||
-                (uint64_t)c->a[2] + c->a[0] > st->index_size / st->index_step ||
+        if (action == PW12_DRAW_INDEXED) {
+            if (!st->index_buffer ||
                 !implicit_use(st->index_buffer, states, st->promoted, D3D12_RESOURCE_STATE_INDEX_BUFFER))
                 return E_INVALIDARG;
             job.buffer = st->index_buffer;
-            job.begin = st->index_offset + c->a[2] * st->index_step;
-            job.count = c->a[0];
+            job.begin = st->index_offset;
             job.step = st->index_step;
+            job.count = st->index_size / job.step;
+        }
+        if (indirect) {
+            st->jobs[st->job_count++] = job;
+            return S_OK;
+        }
+        TRY(charge_draw(st, c->a));
+        if (job.buffer) {
+            if (!c->a[0] || !c->a[1] || (uint64_t)c->a[2] + c->a[0] > job.count)
+                return E_INVALIDARG;
+            job.begin += c->a[2] * job.step;
+            job.count = c->a[0];
             job.base = (int32_t)c->a[3];
             if (job.element_end || job.buffer->kind == PW12_GEOMETRY)
                 st->jobs[st->job_count++] = job;
@@ -717,10 +730,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (job.vertex->kind == PW12_GEOMETRY)
                 st->jobs[st->job_count++] = job;
         }
-        /* Repeated meshes share the validation cache. Bound total geometry
-         * independently from the CPU scan limit and compute dispatches. */
-        st->vertices += (uint64_t)c->a[0] * c->a[1];
-        return st->vertices <= (1u << 22) ? S_OK : OUT_OF_SCOPE;
+        return S_OK;
     case PW12_ROOT_CBV: {
         unsigned index = c->a[0];
         struct slot *root = c->a[1] ? st->compute : st->graphics;
@@ -776,10 +786,11 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (!implicit_use(buf, states, st->promoted, access))
                 return E_INVALIDARG;
         }
-        if (c->a[0] > 512 || c->a[1] > 512 || c->a[2] > 512)
-            return OUT_OF_SCOPE;
-        st->work += (uint64_t)c->a[0] * c->a[1] * c->a[2] * 1024u;
-        return st->work <= 1048576 ? S_OK : OUT_OF_SCOPE;
+        if (indirect) {
+            st->jobs[st->job_count++] = (struct index_job){.draw = c};
+            return S_OK;
+        }
+        return charge_dispatch(st, c->a);
     case PW12_COPY_BUFFER:
         if (!s || !other || !c->a[0] || c->offset > s->w || c->a[0] > s->w - c->offset || c->a[1] > other->w ||
             c->a[0] > other->w - c->a[1])
@@ -855,6 +866,9 @@ static D3D12_CPU_DESCRIPTOR_HANDLE depth_handle(struct slot *image, uint32_t hea
 static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
     struct slot *s = get(c->id, 0);
     switch (c->op) {
+    case PW12_EXECUTE_INDIRECT:
+        emit_indirect(list, c, s);
+        break;
     case PW12_UAV_BARRIER: {
         D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
                                           .UAV = {.pResource = s ? s->as.resource : NULL}};

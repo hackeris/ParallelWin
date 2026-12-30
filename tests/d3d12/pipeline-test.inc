@@ -46,6 +46,11 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         const int compute = phase >= 2, dxil = phase != 0, persistent = phase >= 3, cbv = phase >= 4,
                   default_cbv = phase == 5;
         UINT64 value = 4 + phase;
+        struct indirect_test indirect = {0};
+        if (test_indirect && (phase == 1 || phase == 3 || phase == 5) &&
+            create_indirect(dev, &indirect, compute ? D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH
+                                                    : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, phase == 5))
+            return 2;
         TRACE("test %s%s start",
               default_cbv ? "compute DEFAULT CBV"
               : cbv       ? "compute root CBV"
@@ -126,7 +131,10 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
              * the committed buffer, even though every upload word is nonzero. */
             if (local)
                 load_constants(list, local, upload, 0, 7 * sizeof(UINT));
-            ID3D12GraphicsCommandList_Dispatch(list, 8, 1, 1);
+            if (indirect.signature)
+                execute_indirect(list, &indirect, 0);
+            else
+                ID3D12GraphicsCommandList_Dispatch(list, 8, 1, 1);
         } else {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {.pRootSignature = root};
             d.VS = dxil ? (D3D12_SHADER_BYTECODE){dxil_vs, sizeof(dxil_vs)}
@@ -167,7 +175,10 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
             ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
             ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, NULL);
             ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+            if (indirect.signature)
+                execute_indirect(list, &indirect, 0);
+            else
+                ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
         }
         props.Type = D3D12_HEAP_TYPE_READBACK;
         buf.Width = bytes;
@@ -191,6 +202,8 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
             ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &source, NULL);
         }
         OK(ID3D12GraphicsCommandList_Close(list));
+        if (indirect.signature)
+            write_indirect(&indirect, compute);
         ID3D12CommandList *cmd = (ID3D12CommandList *)list;
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
         OK(ID3D12CommandQueue_Signal(queue, fence, value));
@@ -220,6 +233,8 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         TRACE("phase=%u count=%u first=%08x errors=%u ms=%llu", phase, compute ? 64 : width * height, data[0],
               bad, (unsigned long long)(GetTickCount64() - start));
         ID3D12Resource_Unmap(dest, 0, &empty);
+        if (indirect.signature)
+            release_indirect(&indirect);
         if (phase == 1 && test_queries &&
             query_test(dev, queue, allocator, list, pipeline, root, src, rtv, &dst))
             return 2;

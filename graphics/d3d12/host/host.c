@@ -29,6 +29,9 @@ extern int pw_finish(void);
 extern int pw_supported(void);
 extern _Bool pw12_sampler_heaps_supported(ID3D12Device *iface);
 extern int pw_independent_blend(void);
+extern int pw12_first_instance(void);
+extern unsigned pw12_multi_draw(void);
+extern int pw12_draw_count(void);
 extern uint32_t pw12_query_features(void);
 #define ABI __attribute__((visibility("default")))
 #define TRY(call)                                                                                              \
@@ -73,6 +76,7 @@ struct slot {
         ID3D12Heap *memory_heap;
         ID3D12RootSignature *root;
         ID3D12PipelineState *pso;
+        ID3D12CommandSignature *signature;
     } as;
     uint32_t generation, kind;
     D3D12_COMMAND_LIST_TYPE command_type, last_type;
@@ -83,6 +87,7 @@ struct slot {
     uint64_t allocator_epoch;
     uint64_t bytes, serial;
     uint32_t root, param_count, param_type[PW12_MAX_PARAMETERS], initial_pso, element_end;
+    unsigned indirect_op, indirect_stride;
     uint32_t saved_count, saved_capacity;
     unsigned image_kind, topology;
     enum pw12_axis axis;
@@ -136,6 +141,7 @@ static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
 static unsigned sampled_blocks, resource_views, root_word_limit;
 static int timestamp_queries;
+static unsigned max_draw_count;
 static unsigned image_features;
 static uint64_t typed_caps;
 static uint32_t storage_formats, filterable_storage;
@@ -445,6 +451,9 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
             return OUT_OF_SCOPE;
         VkPhysicalDeviceProperties limits;
         properties(vkd3d_get_vk_physical_device(device), &limits);
+        max_draw_count = pw12_multi_draw() && limits.limits.maxDrawIndirectCount
+                             ? limits.limits.maxDrawIndirectCount
+                             : 1u;
         /* vkd3d maps DIRECT to a graphics queue. Only expose timestamp
          * heaps when every graphics queue supports vkCmdWriteTimestamp. */
         timestamp_queries = limits.limits.timestampComputeAndGraphics && limits.limits.timestampPeriod > 0;
@@ -466,7 +475,9 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
                 PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS |
                 PW12_ALLOCATION_QUERY | pw12_query_features() | image_features | PW12_STENCIL_REFERENCE |
                 PW12_LIST_GROUPS | PW12_COPY_QUEUES | PW12_PLACED_TEXTURES | PW12_ASYNC_QUEUES |
-                PW12_DEVICE_CAPS;
+                PW12_DEVICE_CAPS | PW12_INDIRECT;
+    if (pw12_draw_count())
+        out->a[5] |= PW12_INDIRECT_COUNT;
     if (timestamp_queries)
         out->a[5] |= PW12_TIMESTAMPS;
     if (has_upload_transport)
@@ -864,6 +875,8 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
                                         (void **)&s->as.fence);
     case PW12_ROOT:
         return root_create(r, s, payload, bytes);
+    case PW12_SIGNATURE:
+        return bytes ? E_INVALIDARG : create_signature(r, s);
     case PW12_GRAPHICS:
     case PW12_COMPUTE:
         return pipeline_create(r, s, payload, bytes, PW12_LINEAR);
@@ -1061,7 +1074,7 @@ static HRESULT record_commands(const struct recording *part) {
                     if (c->op == PW12_PSO) {
                         pso = pipeline(c->id);
                         active = PW12_LINEAR;
-                    } else if ((c->op == PW12_DRAW || c->op == PW12_DRAW_INDEXED) && active != part->axes[i]) {
+                    } else if (pw12_draw_command(c) && active != part->axes[i]) {
                         active = part->axes[i];
                         ID3D12GraphicsCommandList_SetPipelineState(
                             l->as.list, active ? pso->atlases->variants[active - 1] : pso->as.pso);
@@ -1136,7 +1149,7 @@ static HRESULT stage_geometry(struct geometry_transaction *tx, const command *cm
         if (c->op == PW12_COPY_BUFFER || c->op == PW12_RESOLVE_QUERY)
             TRY(stage_copy(tx, c));
         if (j < st->job_count && st->jobs[j].draw == c) {
-            TRY(validate_indices(st->jobs + j, &st->scanned));
+            TRY(validate_job(st->jobs + j, st));
             ++j;
         }
     }
@@ -1189,6 +1202,7 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
             return E_INVALIDARG;
         if (q->command_type == D3D12_COMMAND_LIST_TYPE_COMPUTE &&
             (!pw12_compute_command(c->op) || (c->op == PW12_PSO && !get(c->id, PW12_COMPUTE)) ||
+             (c->op == PW12_EXECUTE_INDIRECT && c->aux != PW12_DISPATCH) ||
              (c->op == PW12_ROOT_CBV && !c->a[1]) ||
              ((c->op == PW12_END_QUERY || c->op == PW12_RESOLVE_QUERY) &&
               c->aux != D3D12_QUERY_TYPE_TIMESTAMP) ||
@@ -1197,11 +1211,12 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
         /* Conditional rendering covers graphics draws here. Reject other
          * predicable work if it cannot be skipped with the same semantics. */
         if (st.predicated && (c->op == PW12_CLEAR || c->op == PW12_CLEAR_DEPTH || c->op == PW12_COPY_BUFFER ||
-                              c->op == PW12_COPY_TEXTURE || c->op == PW12_DISPATCH))
+                              c->op == PW12_COPY_TEXTURE || c->op == PW12_DISPATCH ||
+                              c->op == PW12_EXECUTE_INDIRECT))
             return OUT_OF_SCOPE;
         if (c->op > PW12_COPY_TEXTURE) {
             TRY(validate_command(c, &st, b, states));
-            if ((c->op == PW12_DRAW || c->op == PW12_DRAW_INDEXED) && st.draw_axis) {
+            if (pw12_draw_command(c) && st.draw_axis) {
                 axes[i] = st.draw_axis;
                 parts[count - 1].axes = axes + (parts[count - 1].commands - cmds);
             }
@@ -1272,7 +1287,7 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
         TRY(publish_ranges(updates, r->a[2], r->a[3], b, &st));
     if (!st.geometry_copies) {
         for (unsigned i = 0; i < st.job_count; ++i)
-            TRY(validate_indices(jobs + i, &st.scanned));
+            TRY(validate_job(jobs + i, &st));
         TRY(submit_recording(r, parts, count, q, b, states, st.promoted));
         commit_queries(&st);
         return S_OK;
@@ -1366,7 +1381,8 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const uin
     if (r->op == PW12_DEVICE_INFO)
         return device_info(r, out);
     if ((r->op >= PW12_QUEUE && r->op <= PW12_HEAP) || (r->op >= PW12_ROOT && r->op <= PW12_BUFFER) ||
-        r->op == PW12_GEOMETRY || r->op == PW12_QUERY_HEAP || r->op == PW12_MEMORY_HEAP) {
+        r->op == PW12_GEOMETRY || r->op == PW12_QUERY_HEAP || r->op == PW12_MEMORY_HEAP ||
+        r->op == PW12_SIGNATURE) {
         struct slot *s = reserve(r->op, &out->id);
         if (!s)
             return E_OUTOFMEMORY;

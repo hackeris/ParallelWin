@@ -12,6 +12,7 @@ guest = (
     + (folder / "guest-pipeline.inc").read_text()
     + (folder / "guest-events.inc").read_text()
     + (folder / "guest-query.inc").read_text()
+    + (folder / "guest-indirect.inc").read_text()
     + (folder / "guest-texture.inc").read_text()
     + (folder / "guest-descriptors.inc").read_text()
     + (folder / "guest-bundle.inc").read_text()

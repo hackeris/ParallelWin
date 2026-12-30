@@ -71,6 +71,9 @@ struct obj {
             D3D12_QUERY_HEAP_TYPE type;
         } queries;
         struct {
+            UINT op, stride;
+        } signature;
+        struct {
             volatile LONG recording;
             _Atomic uint64_t epoch;
             D3D12_COMMAND_LIST_TYPE type;
@@ -1421,6 +1424,20 @@ static void add_upload(struct upload_range *ranges, unsigned *count, obj *resour
     }
     ranges[(*count)++] = (struct upload_range){.resource = resource, .begin = begin, .end = end};
 }
+static HRESULT add_mapped_buffer(struct upload_range *ranges, unsigned *count, unsigned id, uint64_t offset,
+                                 unsigned size) {
+    unsigned slot = id % object_slots;
+    if (slot >= object_limit)
+        return E_INVALIDARG;
+    obj *v = mapped_buffers[slot];
+    if (!v || v->id != id || v->kind != PW12_UPLOAD)
+        return S_OK;
+    if (offset > v->resource.desc.Width || size > v->resource.desc.Width - offset)
+        return E_INVALIDARG;
+    if (size)
+        add_upload(ranges, count, v, offset, offset + size);
+    return S_OK;
+}
 /* The command fields are 16 DWORDs. A sprite typically needs only three.
  * Encode the opcode and the presence of words 1..15 in a single DWORD,
  * followed by the nonzero words, preserving float and 64-bit bit patterns.
@@ -1457,7 +1474,7 @@ static HRESULT send_recording(req request, const cmd *commands, unsigned prefix,
 static HRESULT prepare_submission(req request, const cmd *commands, unsigned features,
                                   struct upload_range *ranges, uint32_t *packed) {
     const cmd *index_view = NULL;
-    unsigned count = 0;
+    unsigned count = 0, indirect = 0;
     for (unsigned i = 0; i < request.a[1]; i++) {
         const cmd *c = &commands[i];
         uint32_t id = c->id;
@@ -1471,7 +1488,21 @@ static HRESULT prepare_submission(req request, const cmd *commands, unsigned fea
             index_view = c->id ? c : NULL;
             continue;
         }
-        if (c->op == PW12_DRAW_INDEXED) {
+        if (c->op == PW12_EXECUTE_INDIRECT) {
+            if (!c->a[0] || c->a[0] > PW12_MAX_INDIRECT - indirect)
+                return UNSUPPORTED;
+            indirect += c->a[0];
+            if (c->a[2])
+                TRY(add_mapped_buffer(ranges, &count, c->a[2], c->a[3], 4));
+            if (c->aux == PW12_DRAW_INDEXED) {
+                if (!index_view)
+                    return E_INVALIDARG;
+                /* The starting index lives in the argument buffer. Only
+                 * persistently mapped UPLOAD views need publishing here. */
+                TRY(add_mapped_buffer(ranges, &count, index_view->id, index_view->offset, index_view->a[0]));
+            }
+            n = (uint64_t)c->a[0] * c->a[1];
+        } else if (c->op == PW12_DRAW_INDEXED) {
             if (!index_view)
                 return E_INVALIDARG;
             const unsigned step = index_view->a[1] == DXGI_FORMAT_R16_UINT ? 2 : 4;
@@ -1574,14 +1605,16 @@ static HRESULT prepare_submission(req request, const cmd *commands, unsigned fea
     return hr;
 }
 static HRESULT submit_mapped(req request, const cmd *commands, unsigned features) {
-    struct upload_range local[PW12_INLINE_COMMANDS];
+    /* One range per command, plus a count and index view per indirect
+     * command. Only populated entries are serialized. */
+    struct upload_range local[PW12_INLINE_COMMANDS * 3];
     if (request.a[1] <= PW12_INLINE_COMMANDS)
         return prepare_submission(request, commands, features, local, NULL);
-    struct upload_range *ranges =
-        HeapAlloc(GetProcessHeap(), 0, request.a[1] * sizeof(*ranges) + PW12_MAX_READ);
+    unsigned capacity = request.a[1] + 2u * (request.a[1] < PW12_MAX_INDIRECT ? request.a[1] : PW12_MAX_INDIRECT);
+    struct upload_range *ranges = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*ranges) + PW12_MAX_READ);
     if (!ranges)
         return E_OUTOFMEMORY;
-    HRESULT hr = prepare_submission(request, commands, features, ranges, (uint32_t *)(ranges + request.a[1]));
+    HRESULT hr = prepare_submission(request, commands, features, ranges, (uint32_t *)(ranges + capacity));
     free_bytes(ranges);
     return hr;
 }
@@ -1784,6 +1817,7 @@ HRESULT WINAPI ParallelWinD3D12ObjectV1(IUnknown *object, UINT kind, UINT *id) {
     return S_OK;
 }
 #include "guest-query.inc"
+#include "guest-indirect.inc"
 #include "guest-pipeline.inc"
 #include "guest-texture.inc"
 #include "guest-descriptors.inc"

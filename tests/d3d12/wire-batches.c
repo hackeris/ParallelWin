@@ -74,6 +74,28 @@ static void complete(uint32_t queue, uint32_t fence, unsigned value) {
 static void accepted(request r, const void *data, uint32_t size) {
     CHECK(!process(r, data, size) && !result.header.hr);
 }
+static void check_signatures(uint32_t features) {
+    CHECK(features & PW12_INDIRECT);
+    CHECK(pw12_argument_range(60, 12, 24, 2));
+    CHECK(!pw12_argument_range(59, 12, 24, 2));
+    CHECK(!pw12_argument_range(64, 13, 24, 2));
+    CHECK(!pw12_argument_range(64, UINT64_MAX - 3, 24, 2));
+    CHECK(!pw12_argument_range(UINT64_MAX, 0, 24, PW12_MAX_INDIRECT + 1));
+    const unsigned action[] = {PW12_DRAW, PW12_DRAW_INDEXED, PW12_DISPATCH};
+    const unsigned bytes[] = {16, 20, 12};
+    for (unsigned i = 0; i < 3; ++i) {
+        request r = {.op = PW12_SIGNATURE, .id = 1, .a = {action[i], bytes[i], 0}};
+        drop(create(r));
+        r.a[1] -= 4;
+        reject(r, NULL, 0);
+        r.a[1] += 5;
+        reject(r, NULL, 0);
+        r.a[1] = 24;
+        r.a[2] = 2;
+        reject(r, NULL, 0);
+    }
+    reject((request){.op = PW12_SIGNATURE, .id = 1, .a = {PW12_CLEAR, 24}}, NULL, 0);
+}
 static void check_storage(response caps) {
     enum { rgba = 28, srgb = 29, r32 = 41, uav = 8, copy_src = 0x800 };
     CHECK(!(caps.a[5] & ~caps.a[4]));
@@ -537,6 +559,7 @@ int main(int argc, char **argv) {
           (caps.a[0] == 0x60 && caps.a[1] && caps.a[1] <= caps.a[2]));
     reject((request){.op = PW12_DEVICE_INFO, .id = 0}, NULL, 0);
     check_storage(caps);
+    check_signatures(device.a[5]);
     uint32_t queue = create((request){.op = PW12_QUEUE});
     uint32_t alloc = create((request){.op = PW12_ALLOC});
     uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});

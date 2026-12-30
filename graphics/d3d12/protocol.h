@@ -59,6 +59,11 @@
 /* Allows a single PW12_DEVICE_INFO request at device creation. Cache the
  * resulting caps locally, including when the application queries in a loop. */
 #define PW12_DEVICE_CAPS 33554432u
+/* Single draw, indexed draw or dispatch signatures with no root edits.
+ * Draw counts require native support in the renderer as well. */
+#define PW12_INDIRECT 67108864u
+#define PW12_INDIRECT_COUNT 134217728u
+#define PW12_MAX_INDIRECT 1024u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
 #define PW12_UPLOAD_BYTES (2u << 20)
@@ -161,7 +166,9 @@ enum pw12_op {
      * and a[6] the optional extended resource descriptor count.
      * Empty format bits keep the original sampled-image-only protocol. */
     PW12_DEVICE_INFO,
-    PW12_WRITE_UAV
+    PW12_WRITE_UAV,
+    /* a[0] direct opcode, a[1] byte stride, a[2] node mask. */
+    PW12_SIGNATURE
 };
 /* The supported resource subset uses 2D textures or untyped buffers
  * (format=0). Single sample, no arrays. The wire-only high bit in
@@ -240,8 +247,23 @@ enum pw12_command {
     /* Optional resource ID, zero covers all UAVs. */
     PW12_UAV_BARRIER,
     /* Same payload as SET_TABLE, with independent compute root bindings. */
-    PW12_SET_COMPUTE_TABLE
+    PW12_SET_COMPUTE_TABLE,
+    /* id and offset select the argument buffer. other is a signature.
+     * aux and a[1] repeat its opcode and stride for upload tracking.
+     * a[0] bounds the count. a[2..3] select an optional count buffer. */
+    PW12_EXECUTE_INDIRECT
 };
+static inline unsigned pw12_argument_size(unsigned op) {
+    return op == PW12_DRAW ? 16 : op == PW12_DRAW_INDEXED ? 20 : op == PW12_DISPATCH ? 12 : 0;
+}
+static inline int pw12_valid_signature(unsigned op, unsigned stride) {
+    unsigned size = pw12_argument_size(op);
+    return size && stride >= size && stride <= PW12_MAX_UPLOAD && !(stride & 3);
+}
+static inline int pw12_argument_range(uint64_t size, uint64_t offset, unsigned stride, unsigned count) {
+    return !(offset & 3) && offset <= size && count <= PW12_MAX_INDIRECT &&
+           (uint64_t)stride * count <= size - offset;
+}
 /* PW12_SERIALIZE uses one (type, register) pair per parameter beginning
  * at a[2]. Each 32-bit lane of x holds flags or a root constant count.
  * The corresponding lane of y holds a descriptor range offset, or the
@@ -377,6 +399,10 @@ struct pw12_cmd {
     };
     uint64_t offset;
 };
+static inline int pw12_draw_command(const struct pw12_cmd *c) {
+    unsigned op = c->op == PW12_EXECUTE_INDIRECT ? c->aux : c->op;
+    return op == PW12_DRAW || op == PW12_DRAW_INDEXED;
+}
 /* Shared guest/daemon validation. The second resource is either a raw
  * upload/readback allocation (other_width bytes) or a source color image.
  * aux is zero for 4-byte colors, one for 8-bit or the bytes per 4x4 block

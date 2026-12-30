@@ -7,6 +7,7 @@ names = [
     "Device",
     "CommandQueue",
     "CommandAllocator",
+    "CommandSignature",
     "GraphicsCommandList",
     "Fence",
     "Resource",

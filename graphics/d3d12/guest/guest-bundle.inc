@@ -93,6 +93,10 @@ static HRESULT validate_bundle(const obj *bundle) {
             if (!pso)
                 return E_INVALIDARG;
             break;
+        case PW12_EXECUTE_INDIRECT:
+            if (!pso || c->a[2] || (pw12_draw_command(c) && !topology))
+                return E_INVALIDARG;
+            break;
         default:
             break;
         }

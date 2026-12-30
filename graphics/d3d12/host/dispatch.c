@@ -32,8 +32,17 @@ static void reject(const char *why) {
 }
 #define I(fn) ((PFN_##fn)gpa(instance, #fn))
 #define D(fn) ((PFN_##fn)dpa(gpu, #fn))
-static bool native_copy, native_null, conditional, address;
+static bool native_copy, native_null, conditional, address, indirect_count;
 static VkPhysicalDeviceFeatures enabled;
+int pw12_first_instance(void) {
+    return enabled.drawIndirectFirstInstance;
+}
+unsigned pw12_multi_draw(void) {
+    return enabled.multiDrawIndirect;
+}
+int pw12_draw_count(void) {
+    return indirect_count;
+}
 uint32_t pw12_query_features(void) {
     uint32_t features = PW12_OCCLUSION_QUERIES;
     if (enabled.occlusionQueryPrecise)
@@ -67,10 +76,13 @@ static VkResult VKAPI_CALL p_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceC
         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT)
             native_null = ((const VkPhysicalDeviceRobustness2FeaturesEXT *)p)->nullDescriptor;
     }
-    native_copy = false;
-    for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i)
+    native_copy = indirect_count = false;
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
         if (!strcmp(ci->ppEnabledExtensionNames[i], VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME))
             native_copy = true;
+        if (!strcmp(ci->ppEnabledExtensionNames[i], VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME))
+            indirect_count = true;
+    }
     return r;
 }
 static VkResult VKAPI_CALL p_vkAllocateDescriptorSets(VkDevice dev, const VkDescriptorSetAllocateInfo *ai,
