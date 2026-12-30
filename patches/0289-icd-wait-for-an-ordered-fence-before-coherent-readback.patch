@@ -1,0 +1,87 @@
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -303,6 +303,17 @@
+ 
+ struct FenceState {
+     u64 serial = 0;
++    bool initially_signaled = false;
++
++    // An unsubmitted fence is either signaled at creation or cannot
++    // signal until a new submission arrives. Reset removes either state.
++    u64 wait_order() const { return serial ? serial : initially_signaled ? 0 : UINT64_MAX; }
++
++    void reset() {
++        serial = 0;
++        initially_signaled = false;
++    }
++
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkFence fence = VK_NULL_HANDLE;
+@@ -1941,6 +1952,7 @@
+             st->owner_device = req.device;
+             st->device = dev->device;
+             st->fence = f;
++            st->initially_signaled = (req.flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
+             const u64 h = fences.insert(std::move(st));
+             if (!h) {
+                 vkDestroyFence(dev->device, f, nullptr);
+@@ -1995,7 +2007,7 @@
+             auto st = fences.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
+             if (vkResetFences(st->device, 1, &st->fence) != VK_SUCCESS) return -1;
+-            st->serial = 0;
++            st->reset();
+             return 0;
+         }
+         case Op::CreateSemaphore: {
+diff --git a/driver/vulkan/submission.hpp b/driver/vulkan/submission.hpp
+--- a/driver/vulkan/submission.hpp
++++ b/driver/vulkan/submission.hpp
+@@ -116,27 +116,35 @@
+         if (!dev) return VK_ERROR_INITIALIZATION_FAILED;
+         fences.resize(q.count);
+         fence_states.resize(q.count);
++        const bool any = q.mode == kWaitAny;
++        u32 first = 0;
+         for (u32 i = 0; i < q.count; ++i) {
+             u64 id = 0;
+             if (!r.take(id)) return VK_ERROR_INITIALIZATION_FAILED;
+             auto f = host.fences.get(id);
+             if (!f || f->owner_device != q.device) return VK_ERROR_INITIALIZATION_FAILED;
+             fences[i] = f->fence;
++            if (any && i && f->wait_order() < fence_states[first]->wait_order()) first = i;
+             fence_states[i] = std::move(f);
+         }
+         const bool reset = q.mode == kResetFences;
+-        const bool all = q.mode == kWaitAll;
+-        VkResult rc = reset ? vkResetFences(dev->device, q.count, fences.data()) :
+-                              vkWaitForFences(dev->device, q.count, fences.data(), all, q.timeout);
++        // All fence signals, including swapchain acquisition, are actual
++        // submits on one queue. Vulkan's signal operation order makes the
++        // earliest submitted fence a prerequisite of every later fence.
++        // Wait on that specific fence (or an initially signaled one).
++        // A native wait-any can return success before a following status
++        // query sees the signal, leaving guest mappings stale on Maleoon.
++        // No imported fences exist. If none has been submitted yet, the
++        // guest's bounded wait slice lets a submitting thread run next.
++        const VkResult rc = reset ? vkResetFences(dev->device, q.count, fences.data()) :
++            vkWaitForFences(dev->device, any ? 1u : q.count, fences.data() + first, VK_TRUE, q.timeout);
+         if (rc == VK_SUCCESS) {
+-            u64 completed = 0;
++            u64 completed = any ? fence_states[first]->serial : 0;
+             for (auto& f : fence_states) {
+-                if (!f->serial) continue;
+-                // A reset requires prior completion. For wait-any only publish
+-                // writes through an actually signaled fence.
+-                if (reset || all || q.count == 1 || vkGetFenceStatus(dev->device, f->fence) == VK_SUCCESS)
+-                    completed = std::max(completed, f->serial);
+-                if (reset) f->serial = 0;
++                // Publish later work only on independent confirmation.
++                if (f->serial > completed && (!any || vkGetFenceStatus(dev->device, f->fence) == VK_SUCCESS))
++                    completed = f->serial;
++                if (reset) f->reset();
+             }
+             dev->submissions.finish(host.memories, completed);
+         }

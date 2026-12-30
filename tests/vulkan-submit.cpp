@@ -22,7 +22,8 @@ int main() {
     const auto dll=LoadLibraryW(L"vulkan-1.dll");
     EXPECT(dll);
 #else
-    EXPECT(!setenv("VK_DRIVER_FILES", std::getenv("PNT_TEST_MANIFEST"), 1));
+    const char* manifest=std::getenv("PNT_TEST_MANIFEST");
+    EXPECT(manifest && *manifest && !setenv("VK_DRIVER_FILES",manifest,1));
     HMODULE dll=RTLD_DEFAULT;
 #endif
     const auto proc=reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(dll,"vkGetInstanceProcAddr"));
@@ -94,7 +95,6 @@ int main() {
     }
     void* data{};
     OK(vkMapMemory(device,mem[1],0,VK_WHOLE_SIZE,0,&data));
-    std::memset(data,0,bytes);
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     VkCommandPool pool{};OK(vkCreateCommandPool(device,&pi,nullptr,&pool));
@@ -136,13 +136,42 @@ int main() {
     submits[1].signalSemaphoreCount=1;submits[1].pSignalSemaphores=sem+2;
     submits[2].waitSemaphoreCount=1;submits[2].pWaitSemaphores=sem+2;submits[2].pWaitDstStageMask=stages;
     constexpr uint64_t timeout=5'000'000'000ull;
-    EXPECT(vkWaitForFences(device,2,f,VK_FALSE,0)==VK_TIMEOUT);
-    OK(vkQueueSubmit(queue,3,submits,f[1]));
-    OK(vkWaitForFences(device,2,f,VK_FALSE,timeout));
-    EXPECT(vkGetFenceStatus(device,f[0])==VK_NOT_READY);
-    EXPECT(vkWaitForFences(device,2,f,VK_TRUE,0)==VK_TIMEOUT);
     const auto* dst=static_cast<const unsigned char*>(data);
-    for(unsigned i=0;i<bytes;++i)EXPECT(dst[i]==(i<bytes/2?0x29:0x43));
+    VkFence initial{};
+    fi.flags=VK_FENCE_CREATE_SIGNALED_BIT;
+    OK(vkCreateFence(device,&fi,nullptr,&initial));
+    VkFence mixed[]{f[0],initial};
+    OK(vkWaitForFences(device,2,mixed,VK_FALSE,0));
+    EXPECT(vkWaitForFences(device,2,mixed,VK_TRUE,0)==VK_TIMEOUT);
+    // Check the first read after wait-any, before another query can publish
+    // a missing readback. Alternate fence order and poison every byte.
+    constexpr unsigned rounds=256;
+    for(unsigned round=0;round<rounds;++round) {
+        if(round) OK(vkResetFences(device,1,f+1));
+        const VkFence order[]{f[round&1],f[1-(round&1)]};
+        std::memset(data,0x80+(round&63),bytes);
+        EXPECT(vkWaitForFences(device,2,order,VK_FALSE,0)==VK_TIMEOUT);
+        OK(vkQueueSubmit(queue,3,submits,f[1]));
+        if(round==1) {
+            const VkFence signaled[]{f[1],initial};
+            OK(vkWaitForFences(device,2,signaled,VK_FALSE,0));
+        }
+        OK(vkWaitForFences(device,2,order,VK_FALSE,timeout));
+        for(unsigned i=0;i<bytes;++i) {
+            if(dst[i]==(i<bytes/2?0x29:0x43))continue;
+            std::printf("FAIL wait-any round %u byte %u value %02x\n",round,i,dst[i]);
+            return 1;
+        }
+        // Confirm the specific fence for validation layers before recycling
+        // its command buffers. This check must follow the data comparison.
+        OK(vkWaitForFences(device,1,f+1,VK_TRUE,0));
+        EXPECT(vkGetFenceStatus(device,f[0])==VK_NOT_READY);
+        EXPECT(vkWaitForFences(device,2,order,VK_TRUE,0)==VK_TIMEOUT);
+    }
+    OK(vkResetFences(device,1,&initial));
+    EXPECT(vkWaitForFences(device,2,mixed,VK_FALSE,0)==VK_TIMEOUT);
+    vkDestroyFence(device,initial,nullptr);
+    std::printf("Wait-any %u alternating persistent readbacks and signaled reset OK\n",rounds);
     OK(vkQueueSubmit(queue,0,nullptr,f[0]));
     OK(vkWaitForFences(device,2,f,VK_TRUE,timeout));
     OK(vkResetFences(device,2,f));
@@ -153,7 +182,6 @@ int main() {
     noCommands[0].signalSemaphoreCount=2;noCommands[0].pSignalSemaphores=sem;
     noCommands[1].waitSemaphoreCount=2;noCommands[1].pWaitSemaphores=sem;noCommands[1].pWaitDstStageMask=stages;
     OK(vkQueueSubmit(queue,2,noCommands,f[0]));
-    OK(vkWaitForFences(device,1,f,VK_TRUE,timeout));
     // More than one 64 KiB bridge packet, one actual queue submission.
     std::vector<VkSubmitInfo> many(4100);
     for(auto& info:many)info.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -161,6 +189,8 @@ int main() {
     many.back().waitSemaphoreCount=1;many.back().pWaitSemaphores=sem+2;many.back().pWaitDstStageMask=stages;
     many.back().commandBufferCount=1;many.back().pCommandBuffers=c+3;
     OK(vkQueueSubmit(queue,uint32_t(many.size()),many.data(),f[1]));
+    const VkFence reverseOrder[]{f[1],f[0]};
+    OK(vkWaitForFences(device,2,reverseOrder,VK_FALSE,timeout));
     OK(vkWaitForFences(device,2,f,VK_TRUE,timeout));
     for(unsigned i=0;i<bytes;++i)EXPECT(dst[i]==(i<bytes/2?0x29:i<bytes-64?0x43:0x27));
     vkUnmapMemory(device,mem[1]);

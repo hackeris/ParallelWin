@@ -82,6 +82,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `d3d11-pass-overlap` 交替绘制多个目标，检查提前提交已完成的渲染工作时，查询结果、最终像素和提交完成信号是否仍然正确。
 - `vulkan-memory2 groups` 通过 Windows Vulkan 加载器枚举设备组，核对物理设备句柄，使用显式设备组创建设备并读回 8,192 个像素。每张可用的显卡单独成组，暂不支持多卡协同渲染。
 - `vulkan-device-group` 和 `vulkan-window group` 验证 `VK_KHR_device_group` 的单卡路径，包括设备掩码、带起点的计算调度、交换链图像别名、渲染区域和获取下一帧。所有命令都限定在创建该设备时选中的一张显卡上。
+- `vulkan-submit` 验证队列提交、信号量、等待任一或全部栅栏和跨包传输。多栅栏测试交替交换数组顺序，每次等待返回即读取持久映射，检查已完成的写入是否对应用可见。
 - `vulkan-clip` 检查着色器裁剪距离，`vulkan-maintenance1` 检查负高度视口、绕序和命令池回收。`vulkan-cube-shadow` 检查立方体阴影纹理的比较参考值。
 - `vulkan-drawparams` 和 `vulkan-drawpush` 的计数模式由 GPU 生成绘制命令和数量。支持该能力时检查 `VK_KHR_draw_indirect_count enabled`、图像和实例编号。也可以在 wgpu 测试中使用 `--draw-count` 对照批量与逐条提交的开销。
 - `vulkan-descriptor-stream` 在两个逻辑设备上交替分配不同布局的描述符集，覆盖并发写入、描述符复制和重置后重新分配。计算着色器的 3078 个结果都应与 CPU 计算一致。
