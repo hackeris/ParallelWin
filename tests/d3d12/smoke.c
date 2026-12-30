@@ -37,6 +37,7 @@ static FILE *logfile;
 #include "depth-test.inc"
 #include "blend-test.inc"
 #include "mrt-test.inc"
+#include "bundle-test.inc"
 #include "vertex-test.inc"
 #endif
 static int exercise(create_fn create) {

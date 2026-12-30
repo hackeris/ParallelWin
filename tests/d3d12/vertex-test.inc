@@ -1,9 +1,11 @@
 struct draw_case {
     const char *label;
-    unsigned texture, constant, index_bits, depth, geometry;
+    unsigned texture, constant, index_bits, depth, geometry, bundle;
     enum blend_test blend;
 };
 static const struct draw_case draw_cases[] = {{.label = "vertex"},
+                                              {.label = "bundle", .bundle = 1},
+                                              {.label = "bundle CBV", .bundle = 1, .constant = 2},
                                               {.label = "texture 1.0", .texture = 1},
                                               {.label = "texture 1.1", .texture = 2},
                                               {.label = "constant 1.0", .constant = 1},
@@ -26,6 +28,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     int reversed = with_depth == 2;
     enum blend_test blend = test->blend;
     struct geometry_test geometry = {0};
+    struct bundle_test bundle = {0};
     struct depth_test depth = {0};
     struct index_test indices = {0};
     struct constant_test constants = {0};
@@ -91,7 +94,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
                                       &IID_ID3D12GraphicsCommandList, (void **)&list));
     OK(ID3D12GraphicsCommandList_Close(list));
     OK(ID3D12CommandAllocator_Reset(allocator));
-    OK(ID3D12GraphicsCommandList_Reset(list, allocator, pso));
+    OK(ID3D12GraphicsCommandList_Reset(list, allocator, test->bundle ? NULL : pso));
     OK(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence));
     HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!event)
@@ -195,7 +198,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
         if (!frame || constant == 2 || test->geometry) {
             if (frame) {
                 OK(ID3D12CommandAllocator_Reset(allocator));
-                OK(ID3D12GraphicsCommandList_Reset(list, allocator, pso));
+                OK(ID3D12GraphicsCommandList_Reset(list, allocator, test->bundle ? NULL : pso));
             }
             if (test->geometry)
                 upload_geometry(list, &geometry, upload, vb.SizeInBytes, &indices, frame);
@@ -212,9 +215,14 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
                                                          with_depth ? &depth.writable : NULL);
             FLOAT blue[] = {0, 0, 1, 1};
             ID3D12GraphicsCommandList_ClearRenderTargetView(list, h, blue, 0, NULL);
-            ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &vb);
-            if (blend == BLEND_DYNAMIC)
+            if (!test->bundle) {
+                ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &vb);
+            }
+            if (test->bundle) {
+                if (draw_bundle(dev, list, &bundle, root, pso, &vb, sc, &constants, frame))
+                    return 2;
+            } else if (blend == BLEND_DYNAMIC)
                 draw_dynamic_blend(list, &sc);
             else if (with_depth)
                 draw_depth(list, &depth, h, &sc);
@@ -310,6 +318,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     TRACE("%s %s size=%ux%u errors=%u RTV stride=%u fence=async+ready+null frames=%u", label,
           errors ? "FAIL" : "PASS", w, height, errors, stride, frames);
     ID3D12GraphicsCommandList_Release(list);
+    if (test->bundle)
+        release_bundle(&bundle);
     if (with_depth)
         release_depth(&depth);
     if (indexed)

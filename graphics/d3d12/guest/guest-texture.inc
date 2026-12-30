@@ -210,9 +210,14 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetDescriptorHeaps(ID3D12Graph
         O->fault = UNSUPPORTED;
         return;
     }
+    uint32_t id = ((obj *)*heaps)->id;
+    if (O->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE && O->list.heap && O->list.heap != id) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
     cmd *c = record(O, PW12_SET_HEAP);
     if (c)
-        c->id = ((obj *)*heaps)->id;
+        c->id = O->list.heap = id;
 }
 static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRootDescriptorTable(
     ID3D12GraphicsCommandList *This, UINT root_parameter_index, D3D12_GPU_DESCRIPTOR_HANDLE base) {

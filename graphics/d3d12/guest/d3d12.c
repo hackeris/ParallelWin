@@ -55,7 +55,8 @@ struct obj {
         D3D12_COMMAND_QUEUE_DESC queue;
         struct {
             volatile LONG recording;
-            uint64_t epoch;
+            _Atomic uint64_t epoch;
+            D3D12_COMMAND_LIST_TYPE type;
         } allocator;
         struct {
             D3D12_DESCRIPTOR_HEAP_DESC desc;
@@ -73,8 +74,11 @@ struct obj {
             cmd *commands;
             uint32_t count;
             BOOL closed;
-            obj *recording_allocator;
-            uint32_t allocator, initial_pso;
+            obj *recording_allocator, *bundle_allocator;
+            struct bundle_use *uses;
+            volatile LONG pending;
+            D3D12_COMMAND_LIST_TYPE type;
+            uint32_t allocator, initial_pso, heap;
             uint64_t epoch, serial;
         } list;
     };
@@ -238,6 +242,7 @@ static ULONG retain(obj *v) {
     return InterlockedIncrement(&v->refs);
 }
 static ULONG release(obj *v);
+static void release_bundle_uses(obj *list, BOOL discard);
 /* Recording stays local until submission. Reserve an allocator for exactly
  * one open command list. Close releases that reservation even on failure. */
 static void end_recording(obj *v) {
@@ -246,7 +251,10 @@ static void end_recording(obj *v) {
         return;
     v->list.recording_allocator = NULL;
     InterlockedExchange(&allocator->allocator.recording, 0);
-    release(allocator);
+    if (v->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE && v->list.closed)
+        v->list.bundle_allocator = allocator;
+    else
+        release(allocator);
 }
 static ULONG release(obj *v) {
     if (v->kind == PW12_DEVICE)
@@ -270,13 +278,16 @@ static ULONG release(obj *v) {
     }
     if (v->kind == PW12_LIST) {
         end_recording(v);
+        release_bundle_uses(v, TRUE);
+        if (v->list.bundle_allocator)
+            release(v->list.bundle_allocator);
         free_bytes(v->list.commands);
     }
     if (v->kind == PW12_READBACK || v->kind == PW12_UPLOAD) {
         mapped_buffers[v->id % 256] = NULL;
         free_bytes(v->resource.data);
     }
-    if (v->kind != PW12_DEVICE && !staging)
+    if (v->id && v->kind != PW12_DEVICE && !staging)
         rpc(MAKE(PW12_FREE, v->id), NULL);
     obj *parent = v->owner;
     v->tag = 0;
@@ -321,6 +332,7 @@ static void init_child(obj *v, obj *dev, void *table, const IID *exact, uint32_t
     v->iid = exact;
     retain(dev);
 }
+#include "guest-bundle.inc"
 static HRESULT object_bytes(obj *dev, req r, void *table, const IID *exact, REFIID wanted, void **out,
                             const void *bytes, uint32_t n) {
     if (out)
@@ -440,6 +452,13 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandQueue(ID3D12Device *This,
 }
 static HRESULT STDMETHODCALLTYPE Device_CreateCommandAllocator(ID3D12Device *This, D3D12_COMMAND_LIST_TYPE type,
                                                                REFIID riid, void **command_allocator) {
+    if (type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        HRESULT hr = local_child(O, &table_CommandAllocator, &IID_ID3D12CommandAllocator, PW12_ALLOC, riid,
+                                 command_allocator);
+        if (hr == S_OK)
+            ((obj *)*command_allocator)->allocator.type = type;
+        return hr;
+    }
     if (type != D3D12_COMMAND_LIST_TYPE_DIRECT)
         return UNSUPPORTED;
     return CHILD(CommandAllocator, MAKE(PW12_ALLOC, 0), riid, command_allocator);
@@ -451,12 +470,12 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandList(ID3D12Device *This, UI
                                                           REFIID riid, void **command_list) {
     if (command_list)
         *command_list = NULL;
-    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT || node_mask > 1)
+    if ((type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_BUNDLE) || node_mask > 1)
         return UNSUPPORTED;
     if (initial_pipeline_state && !kind_of(initial_pipeline_state, PW12_GRAPHICS) &&
         !kind_of(initial_pipeline_state, PW12_COMPUTE))
         return E_INVALIDARG;
-    if (!kind_of(command_allocator, PW12_ALLOC))
+    if (!kind_of(command_allocator, PW12_ALLOC) || ((obj *)command_allocator)->allocator.type != type)
         return E_INVALIDARG;
     obj *owner = (obj *)command_allocator;
     if (InterlockedCompareExchange(&owner->allocator.recording, 1, 0))
@@ -465,9 +484,17 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandList(ID3D12Device *This, UI
     r.a[0] = ((obj *)command_allocator)->id;
     r.a[1] = node_mask;
     r.a[2] = initial_pipeline_state ? ((obj *)initial_pipeline_state)->id : 0;
-    HRESULT hr = CHILD(GraphicsCommandList, r, riid, command_list);
+    HRESULT hr = type == D3D12_COMMAND_LIST_TYPE_BUNDLE
+                     ? local_child(O, &table_GraphicsCommandList, &IID_ID3D12GraphicsCommandList, PW12_LIST,
+                                   riid, command_list)
+                     : CHILD(GraphicsCommandList, r, riid, command_list);
     if (hr == S_OK) {
         obj *v = *command_list;
+        v->list.type = type;
+        if (type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+            v->list.initial_pso = r.a[2];
+            v->list.epoch = owner->allocator.epoch;
+        }
         retain(owner);
         v->list.recording_allocator = owner;
         v->list.commands = alloc_bytes(PW12_MAX_COMMANDS * sizeof(cmd));
@@ -735,6 +762,11 @@ static void STDMETHODCALLTYPE Device_GetCopyableFootprints(ID3D12Device *This, c
 static HRESULT STDMETHODCALLTYPE CommandAllocator_Reset(ID3D12CommandAllocator *This) {
     if (InterlockedCompareExchange(&O->allocator.recording, -1, 0))
         return E_FAIL;
+    if (O->allocator.type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        ++O->allocator.epoch;
+        InterlockedExchange(&O->allocator.recording, 0);
+        return S_OK;
+    }
     reply out;
     HRESULT hr = rpc(MAKE(PW12_RESET_ALLOC, O->id), &out);
     if (SUCCEEDED(hr))
@@ -743,11 +775,15 @@ static HRESULT STDMETHODCALLTYPE CommandAllocator_Reset(ID3D12CommandAllocator *
     return hr;
 }
 static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GraphicsCommandList_GetType(ID3D12GraphicsCommandList *This) {
-    return D3D12_COMMAND_LIST_TYPE_DIRECT;
+    return O->list.type;
 }
 static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Close(ID3D12GraphicsCommandList *This) {
     if (O->list.closed)
         return E_FAIL;
+    if (O->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE && SUCCEEDED(O->fault))
+        O->fault = validate_bundle(O);
+    if (FAILED(O->fault))
+        release_bundle_uses(O, TRUE);
     O->list.closed = TRUE;
     end_recording(O);
     return O->fault;
@@ -759,7 +795,9 @@ static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Reset(ID3D12GraphicsCommand
         return E_FAIL;
     if (FAILED(O->fault))
         return O->fault;
-    if (!kind_of(allocator, PW12_ALLOC))
+    if (InterlockedCompareExchange(&O->list.pending, 0, 0))
+        return E_FAIL;
+    if (!kind_of(allocator, PW12_ALLOC) || ((obj *)allocator)->allocator.type != O->list.type)
         return E_INVALIDARG;
     if (initial_state && !kind_of(initial_state, PW12_GRAPHICS) && !kind_of(initial_state, PW12_COMPUTE))
         return E_INVALIDARG;
@@ -767,7 +805,7 @@ static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Reset(ID3D12GraphicsCommand
     if (InterlockedCompareExchange(&owner->allocator.recording, 1, 0))
         return E_INVALIDARG;
     uint32_t pso = initial_state ? ((obj *)initial_state)->id : 0;
-    if (O->owner->dev.features & PW12_BATCHED_EXECUTE) {
+    if (O->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE || (O->owner->dev.features & PW12_BATCHED_EXECUTE)) {
         /* No native recording occurs before Execute. Keep this list reset
          * local, including the allocator generation at recording time. */
         O->list.allocator = owner->id;
@@ -785,12 +823,20 @@ static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Reset(ID3D12GraphicsCommand
         }
     }
     retain(owner);
+    if (O->list.bundle_allocator) {
+        release(O->list.bundle_allocator);
+        O->list.bundle_allocator = NULL;
+    }
+    release_bundle_uses(O, TRUE);
+    O->list.heap = 0;
     O->list.recording_allocator = owner;
     O->list.count = 0;
     O->list.closed = FALSE;
     return O->fault = S_OK;
 }
 static cmd *record(obj *list, unsigned op) {
+    if (list->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE && !bundle_permits(op))
+        return NULL;
     if (list->list.closed || list->list.count >= PW12_MAX_COMMANDS || FAILED(list->fault)) {
         list->fault = E_INVALIDARG;
         return NULL;
@@ -1054,7 +1100,8 @@ static void STDMETHODCALLTYPE CommandQueue_ExecuteCommandLists(ID3D12CommandQueu
         return;
     }
     obj *l = (obj *)command_lists[0];
-    if (FAILED(l->fault) || !l->list.closed) {
+    if (FAILED(l->fault) || !l->list.closed || l->list.type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+        !bundle_uses_valid(l)) {
         O->fault = E_INVALIDARG;
         return;
     }
@@ -1066,6 +1113,8 @@ static void STDMETHODCALLTYPE CommandQueue_ExecuteCommandLists(ID3D12CommandQueu
     r.x = l->list.epoch;
     r.y = l->list.serial;
     O->fault = submit_mapped(r, l);
+    if (SUCCEEDED(O->fault))
+        release_bundle_uses(l, FALSE);
 }
 #include "guest-events.inc"
 static HRESULT signal_fence(req request) {

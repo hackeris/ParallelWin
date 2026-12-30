@@ -15,7 +15,7 @@ from fetch_source import verified_file
 
 WORK = ROOT / "out/d3d12-build/hello"
 DEST = ROOT / "out/d3d12-hello"
-SAMPLES = ("HelloTriangle", "HelloFrameBuffering", "HelloTexture", "HelloConstBuffers")
+SAMPLES = ("HelloTriangle", "HelloFrameBuffering", "HelloTexture", "HelloConstBuffers", "HelloBundles")
 
 
 def prepare(sample):

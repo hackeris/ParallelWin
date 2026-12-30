@@ -44,8 +44,11 @@ constexpr Point points[] = {
     {422, 639, {255, 255, 255}},
     {578, 639, {0, 0, 0}},
 };
-#elif defined(TEST_HELLOTRIANGLE) || defined(TEST_HELLOFRAMEBUFFERING) || defined(TEST_HELLOCONSTBUFFERS)
-#if defined(TEST_HELLOFRAMEBUFFERING)
+#elif defined(TEST_HELLOTRIANGLE) || defined(TEST_HELLOFRAMEBUFFERING) || \
+      defined(TEST_HELLOCONSTBUFFERS) || defined(TEST_HELLOBUNDLES)
+#if defined(TEST_HELLOBUNDLES)
+constexpr wchar_t program[] = L"HelloBundles.exe";
+#elif defined(TEST_HELLOFRAMEBUFFERING)
 constexpr wchar_t program[] = L"HelloFrameBuffering.exe";
 #elif defined(TEST_HELLOCONSTBUFFERS)
 constexpr wchar_t program[] = L"HelloConstBuffers.exe";
