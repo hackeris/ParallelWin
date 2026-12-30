@@ -482,6 +482,12 @@ int main(int argc, char **argv) {
     CHECK(device.id == 1 && device.x == slots && device.a[5] & PW12_LONG_LISTS &&
           device.a[5] & PW12_PACKED_LISTS);
     CHECK(!!(device.a[5] & PW12_SHARED_UPLOAD) == !!open_upload);
+    CHECK(device.a[5] & PW12_DEVICE_CAPS);
+    response caps = issue((request){.op = PW12_DEVICE_INFO, .id = device.id});
+    CHECK(caps.a[0] == 0x51 || caps.a[0] == 0x60);
+    CHECK((!caps.a[1] && !caps.a[2] && !caps.a[3]) ||
+          (caps.a[0] == 0x60 && caps.a[1] && caps.a[1] <= caps.a[2]));
+    reject((request){.op = PW12_DEVICE_INFO, .id = 0}, NULL, 0);
     uint32_t queue = create((request){.op = PW12_QUEUE});
     uint32_t alloc = create((request){.op = PW12_ALLOC});
     uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});

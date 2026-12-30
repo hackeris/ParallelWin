@@ -18,6 +18,18 @@ static int dxbc(const uint8_t *data, unsigned n, int signature) {
         if (offset < 32 + count * 4 || offset > n - 8 || read_le32(data + offset + 4) > n - offset - 8)
             return 0;
         const uint8_t *p = data + offset;
+        if (!signature && !memcmp(p, "SFI0", 4)) {
+            /* DXC includes the shader requirements even with reflection
+             * stripped. Reject unsupported optional instructions before
+             * translation so one bad PSO cannot poison a working device. */
+            enum { requires_wave_ops = 0x4000, requires_int64_ops = 0x8000 };
+            if (read_le32(p + 4) != 8)
+                return 0;
+            uint32_t flags = read_le32(p + 8);
+            if (((flags & requires_wave_ops) && !shader_ops.WaveOps) ||
+                ((flags & requires_int64_ops) && !shader_ops.Int64ShaderOps))
+                return 0;
+        }
         int selected = signature ? !memcmp(p, "RTS0", 4)
                                  : (!memcmp(p, "SHDR", 4) || !memcmp(p, "SHEX", 4) || !memcmp(p, "DXIL", 4));
         found += selected;

@@ -56,6 +56,9 @@
 #define PW12_ATLAS_16K 8388608u
 /* A limited point-sampled atlas layout, independent of native 16K support. */
 #define PW12_FOLDED_ATLAS 16777216u
+/* Allows a single PW12_DEVICE_INFO request at device creation. Cache the
+ * resulting caps locally, including when the application queries in a loop. */
+#define PW12_DEVICE_CAPS 33554432u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
 #define PW12_UPLOAD_BYTES (2u << 20)
@@ -151,7 +154,10 @@ enum pw12_op {
     PW12_MEMORY_HEAP,
     /* Queue id waits for fence a[0] to reach x, without a CPU wait.
      * PW12_BUFFER can supply an explicit initial state in a[0] when a[1]=1. */
-    PW12_WAIT
+    PW12_WAIT,
+    /* id = device. Reply a[0] shader model, a[1..3] wave min/max/total.
+     * The bridge filters the runtime's caps to the operations it can relay. */
+    PW12_DEVICE_INFO
 };
 /* The supported resource subset uses 2D textures or untyped buffers
  * (format=0). Single sample, no arrays. The wire-only high bit in

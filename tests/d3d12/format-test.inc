@@ -1,3 +1,49 @@
+/* D3D applications enumerate levels in both orders and may ask only for
+ * newer versions. Never substitute an unrequested feature level. */
+static int capability_test(ID3D12Device *dev) {
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1,
+                                        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+    D3D12_FEATURE_DATA_FEATURE_LEVELS fl = {ARRAYSIZE(levels), levels, 0};
+    OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FEATURE_LEVELS, &fl, sizeof(fl)));
+    if (fl.MaxSupportedFeatureLevel != D3D_FEATURE_LEVEL_11_0)
+        return 2;
+    fl.NumFeatureLevels = 3;
+    OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FEATURE_LEVELS, &fl, sizeof(fl)));
+    if (fl.MaxSupportedFeatureLevel != 0)
+        return 2;
+    fl.NumFeatureLevels = 0;
+    if (ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FEATURE_LEVELS, &fl, sizeof(fl)) != E_INVALIDARG)
+        return 2;
+    fl.NumFeatureLevels = 1;
+    fl.pFeatureLevelsRequested = NULL;
+    if (ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FEATURE_LEVELS, &fl, sizeof(fl)) != E_INVALIDARG)
+        return 2;
+    D3D12_FEATURE_DATA_SHADER_MODEL bad = {(D3D_SHADER_MODEL)0x70};
+    if (ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_SHADER_MODEL, &bad, sizeof(bad)) != E_INVALIDARG ||
+        ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_SHADER_MODEL, &bad, 0) != E_INVALIDARG)
+        return 2;
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_6}, old = {D3D_SHADER_MODEL_5_1};
+    OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)));
+    OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_SHADER_MODEL, &old, sizeof(old)));
+    if ((sm.HighestShaderModel != D3D_SHADER_MODEL_5_1 && sm.HighestShaderModel != D3D_SHADER_MODEL_6_0) ||
+        old.HighestShaderModel != D3D_SHADER_MODEL_5_1)
+        return 2;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS opts;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 wave;
+    memset(&opts, 0xff, sizeof(opts));
+    memset(&wave, 0xff, sizeof(wave));
+    OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts)));
+    OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS1, &wave, sizeof(wave)));
+    if (opts.ResourceBindingTier != D3D12_RESOURCE_BINDING_TIER_1 || opts.ResourceHeapTier != D3D12_RESOURCE_HEAP_TIER_1 ||
+        (wave.WaveOps && (sm.HighestShaderModel < D3D_SHADER_MODEL_6_0 || !wave.WaveLaneCountMin ||
+                          wave.WaveLaneCountMin > wave.WaveLaneCountMax)) ||
+        (!wave.WaveOps && (wave.WaveLaneCountMin || wave.WaveLaneCountMax || wave.TotalLaneCount)))
+        return 2;
+    TRACE("caps FL=11_0 SM=%x waves=%u-%u typedUAV=%u", (unsigned)sm.HighestShaderModel,
+          wave.WaveLaneCountMin, wave.WaveLaneCountMax, opts.TypedUAVLoadAdditionalFormats);
+    return 0;
+}
+
 /* Public queries must identify the same typed uses exercised by the
  * draw tests. Optional formats and multisampling remain unavailable. */
 static int format_test(ID3D12Device *dev) {

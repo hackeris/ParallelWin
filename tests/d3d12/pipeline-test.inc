@@ -2,6 +2,32 @@
 typedef HRESULT(WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
                                       ID3DBlob **, ID3DBlob **);
 static serialize_fn serialize;
+/* Compile against the same bindings as the ordinary compute test. A
+ * rejected optional instruction must leave the device usable for it. */
+static int optional_shader_test(ID3D12Device *dev, ID3D12RootSignature *root) {
+    D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_0};
+    OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)));
+    if (model.HighestShaderModel < D3D_SHADER_MODEL_6_0)
+        return 0;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 ops;
+    OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS1, &ops, sizeof(ops)));
+    const D3D12_SHADER_BYTECODE shaders[] = {{wave_dxil, sizeof(wave_dxil)}, {int64_dxil, sizeof(int64_dxil)}};
+    const BOOL allowed[] = {ops.WaveOps, ops.Int64ShaderOps};
+    for (unsigned i = 0; i < ARRAYSIZE(shaders); ++i) {
+        ID3D12PipelineState *pso = NULL;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC c = {.pRootSignature = root, .CS = shaders[i]};
+        HRESULT hr = ID3D12Device_CreateComputePipelineState(dev, &c, &IID_ID3D12PipelineState, (void **)&pso);
+        if (allowed[i] ? (FAILED(hr) || !pso) : (hr != E_INVALIDARG || pso)) {
+            TRACE("FAIL optional shader %u expected=%d hr=%08x", i, (int)allowed[i], (unsigned)hr);
+            return 2;
+        }
+        if (pso)
+            ID3D12PipelineState_Release(pso);
+    }
+    OK(ID3D12Device_GetDeviceRemovedReason(dev));
+    TRACE("optional DXIL wave=%u int64=%u verified", (unsigned)ops.WaveOps, (unsigned)ops.Int64ShaderOps);
+    return 0;
+}
 static void load_constants(ID3D12GraphicsCommandList *list, ID3D12Resource *local, ID3D12Resource *upload,
                            UINT offset, UINT size) {
     ID3D12GraphicsCommandList_CopyBufferRegion(list, local, offset, upload, offset, size);
@@ -60,6 +86,8 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         UINT64 bytes = 256;
         unsigned seed = 0x1000u * (phase + 1);
         if (compute) {
+            if (phase == 2 && optional_shader_test(dev, root))
+                return 2;
             D3D12_COMPUTE_PIPELINE_STATE_DESC c = {.pRootSignature = root,
                                                    .CS = {transform_dxil, sizeof(transform_dxil)}};
             if (cbv)

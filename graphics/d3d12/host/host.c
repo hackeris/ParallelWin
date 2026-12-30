@@ -138,6 +138,8 @@ static unsigned sampled_blocks, resource_views, root_word_limit;
 static int timestamp_queries;
 static unsigned image_features;
 static uint64_t typed_caps;
+static D3D_SHADER_MODEL shader_model = D3D_SHADER_MODEL_5_1;
+static D3D12_FEATURE_DATA_D3D12_OPTIONS1 shader_ops;
 extern uint32_t pw12_max_resource_views(ID3D12Device *);
 static uint64_t allocated, peak_live;
 #include "host-budget.inc"
@@ -356,6 +358,24 @@ static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
             sampled_blocks |= compressed_bit(f);
     }
 }
+static void query_shader_caps(void) {
+    /* Only expose the DXIL dialect exercised by both our graphics and
+     * compute paths. Neither WaveOps nor Int64ShaderOps is mandatory in
+     * SM 6.0. The Vulkan dispatch does not yet support general Int64. */
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = {.HighestShaderModel = D3D_SHADER_MODEL_6_0};
+    if (FAILED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) ||
+        sm.HighestShaderModel < D3D_SHADER_MODEL_6_0)
+        return;
+    shader_model = D3D_SHADER_MODEL_6_0;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 ops = {0};
+    if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS1, &ops, sizeof(ops))) &&
+        ops.WaveOps && ops.WaveLaneCountMin && ops.WaveLaneCountMin <= ops.WaveLaneCountMax) {
+        shader_ops.WaveOps = TRUE;
+        shader_ops.WaveLaneCountMin = ops.WaveLaneCountMin;
+        shader_ops.WaveLaneCountMax = ops.WaveLaneCountMax;
+        shader_ops.TotalLaneCount = ops.TotalLaneCount;
+    }
+}
 static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, response *out) {
     /* This diagnostic bridge exposes only the validated FL11_0 request.
      * Other levels and custom adapters fail before creating any objects. */
@@ -383,6 +403,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
         if (r->a[1] == PW12_BASE_SLOTS)
             object_limit = r->a[2] == PW12_OBJECT_SLOTS ? PW12_MAX_OBJECTS : PW12_BASE_OBJECTS;
         query_formats(gpa);
+        query_shader_caps();
         VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
         budget_init(gpa, instance, vkd3d_get_vk_physical_device(device));
         PFN_vkGetPhysicalDeviceProperties properties =
@@ -411,7 +432,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
                 PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS |
                 PW12_ALLOCATION_QUERY | pw12_query_features() | image_features | PW12_STENCIL_REFERENCE |
-                PW12_LIST_GROUPS | PW12_COPY_QUEUES | PW12_PLACED_TEXTURES | PW12_ASYNC_QUEUES;
+                PW12_LIST_GROUPS | PW12_COPY_QUEUES | PW12_PLACED_TEXTURES | PW12_ASYNC_QUEUES |
+                PW12_DEVICE_CAPS;
     if (timestamp_queries)
         out->a[5] |= PW12_TIMESTAMPS;
     if (has_upload_transport)
@@ -423,6 +445,15 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
         out->a[5] |= PW12_SAMPLER_HEAPS;
     for (unsigned i = 0; i < 4; ++i)
         out->a[i + 1] = ID3D12Device_GetDescriptorHandleIncrementSize(device, (D3D12_DESCRIPTOR_HEAP_TYPE)i);
+    return S_OK;
+}
+static HRESULT device_info(const request *r, response *out) {
+    if (r->id != 1)
+        return E_INVALIDARG;
+    out->a[0] = shader_model;
+    out->a[1] = shader_ops.WaveLaneCountMin;
+    out->a[2] = shader_ops.WaveLaneCountMax;
+    out->a[3] = shader_ops.TotalLaneCount;
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {
@@ -1299,6 +1330,8 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const uin
         return init_device(gpa, r, out);
     if (!device || !pw_supported())
         return OUT_OF_SCOPE;
+    if (r->op == PW12_DEVICE_INFO)
+        return device_info(r, out);
     if ((r->op >= PW12_QUEUE && r->op <= PW12_HEAP) || (r->op >= PW12_ROOT && r->op <= PW12_BUFFER) ||
         r->op == PW12_GEOMETRY || r->op == PW12_QUERY_HEAP || r->op == PW12_MEMORY_HEAP) {
         struct slot *s = reserve(r->op, &out->id);

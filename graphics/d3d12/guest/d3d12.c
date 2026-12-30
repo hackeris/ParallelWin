@@ -58,6 +58,8 @@ struct obj {
         struct {
             UINT nodes, strides[4], features, sampled_blocks, resource_views;
             uint64_t typed_caps;
+            D3D_SHADER_MODEL shader_model;
+            D3D12_FEATURE_DATA_D3D12_OPTIONS1 wave;
         } dev;
         struct {
             D3D12_COMMAND_QUEUE_DESC desc;
@@ -511,7 +513,24 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
                     v->dev.typed_caps = ret.y;
                     v->dev.resource_views = ret.a[7] && ret.a[7] <= PW12_MAX_HEAP ? ret.a[7] : PW12_MAX_VIEWS;
                     memcpy(v->dev.strides, ret.a + 1, sizeof(v->dev.strides));
-                    *out = active_device = v;
+                    v->dev.shader_model = D3D_SHADER_MODEL_5_1;
+                    if (ret.a[5] & PW12_DEVICE_CAPS) {
+                        reply caps;
+                        hr = rpc(MAKE(PW12_DEVICE_INFO, v->id), &caps);
+                        if (SUCCEEDED(hr) && caps.a[0] == D3D_SHADER_MODEL_6_0)
+                            v->dev.shader_model = D3D_SHADER_MODEL_6_0;
+                        if (v->dev.shader_model >= D3D_SHADER_MODEL_6_0 && caps.a[1] &&
+                            caps.a[1] <= caps.a[2]) {
+                            v->dev.wave.WaveOps = TRUE;
+                            v->dev.wave.WaveLaneCountMin = caps.a[1];
+                            v->dev.wave.WaveLaneCountMax = caps.a[2];
+                            v->dev.wave.TotalLaneCount = caps.a[3];
+                        }
+                    }
+                    if (FAILED(hr))
+                        free_bytes(v);
+                    else
+                        *out = active_device = v;
                 }
             }
         }

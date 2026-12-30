@@ -237,6 +237,50 @@ static HRESULT format_support(const obj *dev, DXGI_FORMAT format, unsigned *supp
 }
 static HRESULT STDMETHODCALLTYPE Device_CheckFeatureSupport(ID3D12Device *This, D3D12_FEATURE feature,
                                                             void *data, UINT size) {
+    if (feature == D3D12_FEATURE_FEATURE_LEVELS) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS))
+            return E_INVALIDARG;
+        D3D12_FEATURE_DATA_FEATURE_LEVELS *fl = data;
+        if (!fl->NumFeatureLevels || !fl->pFeatureLevelsRequested)
+            return E_INVALIDARG;
+        D3D_FEATURE_LEVEL best = 0;
+        for (UINT i = 0; i < fl->NumFeatureLevels; ++i) {
+            D3D_FEATURE_LEVEL level = fl->pFeatureLevelsRequested[i];
+            if (level > best && level <= D3D_FEATURE_LEVEL_11_0)
+                best = level;
+        }
+        fl->MaxSupportedFeatureLevel = best;
+        return S_OK;
+    }
+    if (feature == D3D12_FEATURE_SHADER_MODEL) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
+            return E_INVALIDARG;
+        D3D12_FEATURE_DATA_SHADER_MODEL *sm = data;
+        D3D_SHADER_MODEL requested = sm->HighestShaderModel;
+        if (requested != D3D_SHADER_MODEL_5_1 &&
+            (requested < D3D_SHADER_MODEL_6_0 || requested > D3D_HIGHEST_SHADER_MODEL))
+            return E_INVALIDARG;
+        if (requested > O->dev.shader_model)
+            sm->HighestShaderModel = O->dev.shader_model;
+        return S_OK;
+    }
+    if (feature == D3D12_FEATURE_D3D12_OPTIONS) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS))
+            return E_INVALIDARG;
+        /* Use the lowest binding and heap tiers. Resource kinds, formats
+         * and table sizes still go through the bridge's individual checks.
+         * Buffer UAVs alone cannot satisfy TypedUAVLoadAdditionalFormats. */
+        *(D3D12_FEATURE_DATA_D3D12_OPTIONS *)data = (D3D12_FEATURE_DATA_D3D12_OPTIONS){
+            .ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_1,
+            .ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_1};
+        return S_OK;
+    }
+    if (feature == D3D12_FEATURE_D3D12_OPTIONS1) {
+        if (!data || size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1))
+            return E_INVALIDARG;
+        *(D3D12_FEATURE_DATA_D3D12_OPTIONS1 *)data = O->dev.wave;
+        return S_OK;
+    }
     if (feature == D3D12_FEATURE_SHADER_CACHE) {
         if (!data || size != sizeof(D3D12_FEATURE_DATA_SHADER_CACHE))
             return E_INVALIDARG;
