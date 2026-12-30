@@ -1,0 +1,12 @@
+{
+  "revision": "b61721ef8eb4ea3991100a4b48a5fc1399931eae",
+  "files": {
+    "LICENSE": "b7c67c24445f3d5c16b6cd7aea2924d23209a416742a619d61bd38b05cbf64f9",
+    "nuklear.h": "adaf138b76c14a212a870d4587b33c3d0d4625017d359d4628307384ecf5e609",
+    "demo/common/overview.c": "4e9dd3a70412248c82ccfafaba98c9e280e0f39d99107b772591eb0e1d0e6388",
+    "demo/d3d12/main.c": "610402f0115d83042b920ba700f3c0888735fbc9ff7a8922dc36afc79f7b342e",
+    "demo/d3d12/nuklear_d3d12.h": "c8d83d81dafbbef173937ca045ea75c2af1a1b192bc81b63dd591be0a662109d",
+    "demo/d3d12/nuklear_d3d12_pixel_shader.h": "f18bd31010663b385d73050ea0a9f0d1c36cff87d4db6590ab7b46fe3ccc64ae",
+    "demo/d3d12/nuklear_d3d12_vertex_shader.h": "3d6d083d26e34c899f9565d21980be614d1b828fa746fb52aa09e21995f13090"
+  }
+}
