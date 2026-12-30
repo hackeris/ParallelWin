@@ -28,6 +28,19 @@ Vulkan 窗口优先让 GPU 直接把交换链图像写入鸿蒙原生缓冲区�
 
 比较同一段 1280×720 窗口的整帧更新时，可加 `--bytes 3686400 --trim 60`。脚本按匹配的更新划定起止位置，各跳过首尾 60 次，再统计其间的全部提交。光标、窗口遮挡和长间隔都保留在样本中。
 
+### 共享桌面缓冲区实验
+
+使用 [独立测试构建](../tests/desktop-vulkan) 可以测量 Vulkan 直接读取共享桌面的开销。默认包仍使用 EGL。Linux 构建机需要 C++20 编译器和 `glslangValidator`。在项目根目录执行以下命令，输出目录必须尚未创建。
+
+```sh
+mkdir -p out
+c++ -std=c++20 -O2 -pthread tests/desktop-vulkan/frame_gate_test.cpp -o out/frame-gate-test
+out/frame-gate-test
+tests/desktop-vulkan/prepare.sh out/desktop-vulkan
+```
+
+脚本从当前提交导出独立的源码树。进入该目录，按[构建说明](build.md)配置依赖并生成测试 HAP。启用图形加速和上屏计时后，核对 `display.log` 中的 `vkwsi map valid=1` 和连续的 `vkwsi_frame`，同时检查画面、窗口缩放和退出。仅看到桌面可能是 CPU 回退。实验路径需要宿主提供能跨进程映射的原生缓冲区和一致的可见内存。GPU 栅栏未完成时，桌面写入方会等待，驱动失去响应时可能阻塞桌面。
+
 ## 基础绘制和上屏
 
 ```bash
