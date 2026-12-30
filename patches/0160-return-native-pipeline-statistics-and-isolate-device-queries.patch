@@ -1,0 +1,211 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -447,7 +447,6 @@
+     if (tell && (g_old || !g_null)) log("[gpu] %s, null descriptors %u", g_old ? "as for Vulkan 1.1" : "dynamic rendering", g_null);
+     f.features.robustBufferAccess = VK_FALSE;  // the arenas are the process's own memory
+     robust.robustBufferAccess2 = VK_FALSE;
+-    f.features.pipelineStatisticsQuery = VK_FALSE;
+     if (lacks("clip")) f.features.shaderClipDistance = f.features.shaderCullDistance = VK_FALSE;
+     dxbc::clip_in_pixels(!f.features.shaderClipDistance, !f.features.shaderCullDistance);
+     if (lacks("host-query-reset")) v12.hostQueryReset = reset.hostQueryReset = VK_FALSE;
+@@ -1111,7 +1110,14 @@
+ 
+ // ---- submissions ----
+ 
+-enum PoolKind { OcclusionPool, TimestampPool, StreamPool, kPools };
++enum PoolKind { OcclusionPool, TimestampPool, StreamPool, StatisticsPool, kPools };
++// The first eleven Vulkan statistic bits match the D3D11 counter order.
++u32 statistics_mask() {
++    u32 mask = 0x7ff;
++    if (!g_can.geometryShader) mask &= ~0x18u;
++    if (!g_can.tessellationShader) mask &= ~0x300u;
++    return mask;
++}
+ constexpr u32 kQuerySlots = 4096;  // of one pool
+ struct FreeSlot {
+     VkQueryPool in;
+@@ -1122,8 +1128,9 @@
+ std::mutex g_slot_mu;
+ 
+ void add_query_pool(PoolKind kind) {
+-    static constexpr VkQueryType kTypes[] = {VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_TIMESTAMP, VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT};
+-    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, kTypes[kind], kQuerySlots, 0};
++    static constexpr VkQueryType kTypes[] = {VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_TIMESTAMP,
++                                              VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT, VK_QUERY_TYPE_PIPELINE_STATISTICS};
++    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, kTypes[kind], kQuerySlots, kind == StatisticsPool ? statistics_mask() : 0};
+     VkQueryPool pool;
+     VK(vkCreateQueryPool(g_dev, &qi, nullptr, &pool));
+     for (u32 i = kQuerySlots; i--;) g_free_slots[kind].push_back({pool, i});
+@@ -1233,15 +1240,16 @@
+ 
+ void finish_query(const Finished& q) {
+     auto* out = reinterpret_cast<QueryResult*>(g_arenas[q.to.arena].map + q.to.offset);
+-    u64 sum[2] = {};
++    u64 sum[11] = {};
+     for (auto& s : q.slots) {
+-        u64 v[2] = {};
+-        u32 n = s->pool == StreamPool ? 16 : 8;
+-        vkGetQueryPoolResults(g_dev, s->in, s->at, 1, n, v, n, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+-        sum[0] += v[0], sum[1] += v[1];
+-    }
+-    out->value[0] = q.type == QueryType::OcclusionAny ? sum[0] != 0 : sum[0];
+-    out->value[1] = sum[1];
++        u64 v[11] = {};
++        u32 mask = s->pool == StatisticsPool ? statistics_mask() : s->pool == StreamPool ? 3 : 1;
++        const u32 bytes = __builtin_popcount(mask) * sizeof(u64);
++        VK(vkGetQueryPoolResults(g_dev, s->in, s->at, 1, bytes, v, bytes, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
++        for (u32 i = 0; mask; ++i, mask &= mask - 1) sum[__builtin_ctz(mask)] += v[i];
++    }
++    if (q.type == QueryType::OcclusionAny) sum[0] = sum[0] != 0;
++    for (u32 i = 0; i < (q.type == QueryType::Statistics ? 11u : 2u); ++i) out->value[i] = sum[i];
+ }
+ 
+ void completion_thread() {
+@@ -1863,7 +1871,18 @@
+     u32 offsets[16] = {};
+     bool bound = false;
+ };
++struct ActiveQuery {
++    u32 id;
++    QueryType type;
++    Slots slots;
++    PoolKind pool() const {
++        if (type == QueryType::Statistics) return StatisticsPool;
++        return type == QueryType::StreamOut ? StreamPool : OcclusionPool;
++    }
++};
+ struct Context {
++    // Other devices in this process may submit work between Begin and End.
++    std::vector<ActiveQuery> queries;
+     Stage stage[kStages];
+     TargetsCmd targets{};
+     UavsCmd compute{};
+@@ -1897,13 +1916,6 @@
+ };
+ std::vector<Clear> g_clears;  // wait for the next rendering to their view
+ 
+-struct ActiveQuery {
+-    u32 id;
+-    QueryType type;
+-    Slots slots;
+-    PoolKind pool() const { return type == QueryType::StreamOut ? StreamPool : OcclusionPool; }
+-};
+-std::vector<ActiveQuery> g_queries;
+ std::shared_ptr<QuerySlot> g_counting[kPools];
+ bool g_restart = false;  // the queries that are open have to begin again
+ 
+@@ -2667,12 +2679,16 @@
+ bool g_streaming = false;
+ 
+ // At the first draw: a query with nothing in it makes PowerVR lose the device.
+-void start_queries() {
++void start_queries(bool compute = false) {
+     if (!g_restart) return;
+     g_restart = false;
+-    if (g_queries.empty()) return;
++    if (g_ctx->queries.empty()) return;
+     end_rendering();
+-    for (auto& q : g_queries) {
++    for (auto& q : g_ctx->queries) {
++        if (compute && q.pool() != StatisticsPool) {
++            g_restart = true;
++            continue;
++        }
+         auto& s = g_counting[q.pool()];
+         if (!s) {
+             if (!g_counts[q.pool()]) continue;
+@@ -2876,6 +2892,7 @@
+     auto& p = compute_pipeline(v);
+     if (!p.pipeline) return false;
+     outside();
++    start_queries(true);
+     vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+     s.bound = false;
+     bind_stage(s, v, p.layout, 0, VK_PIPELINE_BIND_POINT_COMPUTE, g_ctx->compute.uav, g_ctx->compute.start, g_ctx->compute.count);
+@@ -3700,6 +3717,7 @@
+         auto& k = as<ContextCmd>(c);
+         flush_clears();
+         end_rendering();
++        split_queries();
+         if (k.end) {
+             g_contexts.erase(k.id);
+             g_ctx = nullptr;
+@@ -4136,8 +4154,8 @@
+         flush_clears();
+         end_rendering();
+         split_queries();
+-        std::erase_if(g_queries, [&](auto& q) { return q.id == k.id; });
+-        g_queries.push_back({k.id, QueryType(k.type), {}});
++        std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == k.id; });
++        g_ctx->queries.push_back({k.id, QueryType(k.type), {}});
+         g_restart = true;
+         break;
+     }
+@@ -4154,16 +4172,19 @@
+             flush_clears();
+             end_rendering();
+             split_queries();
+-            for (auto& q : g_queries)
++            for (auto& q : g_ctx->queries)
+                 if (q.id == k.id) f.slots = q.slots;
+-            std::erase_if(g_queries, [&](auto& q) { return q.id == k.id; });
++            std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == k.id; });
+             g_restart = true;
+         }
+         g_now->queries.push_back(f);
+         break;
+     }
+     case Op::DestroyQuery:  // it may have begun and never ended, and would take a slot of every submission from then on
+-        std::erase_if(g_queries, [&](auto& q) { return q.id == as<ObjectCmd>(c).id; });
++        if (std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == as<ObjectCmd>(c).id; })) {
++            end_rendering();
++            split_queries();
++        }
+         break;
+     case Op::Predicate: case Op::CreateQuery: break;
+     }
+@@ -4207,8 +4228,9 @@
+     VK(vkCreateDescriptorSetLayout(g_dev, &el, nullptr, &g_empty_set));
+     for (int kind = 0; kind < kPools; ++kind) {
+         if (kind == StreamPool && !g_stream_queries) continue;
++        if (kind == StatisticsPool && !g_can.pipelineStatisticsQuery) continue;
+         g_counts[kind] = true;
+-        add_query_pool(PoolKind(kind));
++        if (kind != StatisticsPool) add_query_pool(PoolKind(kind));
+     }
+     SamplerCmd plain{};
+     plain.filter = 0x15;
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -1080,8 +1080,14 @@
+     q.id = u.c.new_id(Queries);
+ }
+ bool counts_stream(const Query& q) { return q.kind == QStreamStatistics || q.kind == QStreamOverflow || q.kind == 9 || q.kind == 13; }  // of stream 0
+-bool measured(const Query& q) { return counts_stream(q) || q.kind == QOcclusion || q.kind == QOcclusionAny || q.kind == QTimestamp; }
+-QueryType type_of(const Query& q) { return counts_stream(q) ? QueryType::StreamOut : q.kind == QTimestamp ? QueryType::Timestamp : q.kind == QOcclusionAny ? QueryType::OcclusionAny : QueryType::Occlusion; }
++bool pipeline_stats(const Query& q) { return q.kind == QStatistics || q.kind == QStatistics11; }
++bool measured(const Query& q) { return pipeline_stats(q) || counts_stream(q) || q.kind == QOcclusion || q.kind == QOcclusionAny || q.kind == QTimestamp; }
++QueryType type_of(const Query& q) {
++    if (pipeline_stats(q)) return QueryType::Statistics;
++    if (counts_stream(q)) return QueryType::StreamOut;
++    if (q.kind == QTimestamp) return QueryType::Timestamp;
++    return q.kind == QOcclusionAny ? QueryType::OcclusionAny : QueryType::Occlusion;
++}
+ void query_command(Use& u, Op op, const Query& q) {
+     auto& k = u.add<QueryCmd>(op);
+     k.id = q.id, k.type = u32(type_of(q)), k.result = q.result.place();
+@@ -1121,8 +1127,10 @@
+         }
+     }
+     u64 v[11] = {};
+-    if (measured(q) && q.result)
+-        for (int i = 0; i < 2; ++i) v[i] = reinterpret_cast<QueryResult*>(u.c.at(q.result))->value[i];  // written and needed, of a stream
++    if (measured(q) && q.result) {
++        auto* values = reinterpret_cast<QueryResult*>(u.c.at(q.result))->value;
++        for (int i = 0; i < (pipeline_stats(q) ? 11 : 2); ++i) v[i] = values[i];
++    }
+     u32 n = 8;
+     switch (q.kind) {
+     case QEvent: v[0] = 1, n = 4; break;

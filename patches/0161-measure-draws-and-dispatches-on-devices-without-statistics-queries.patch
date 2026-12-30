@@ -1,0 +1,745 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -54,6 +54,7 @@
+ #include "../common/protocol.hpp"
+ #include "bptc.hpp"
+ #include "dxbc.hpp"
++#include "statistics.hpp"
+ #include "formats.hpp"
+ #include "snorm8.hpp"
+ 
+@@ -1136,13 +1137,34 @@
+     for (u32 i = kQuerySlots; i--;) g_free_slots[kind].push_back({pool, i});
+ }
+ 
++struct CounterMemory {
++    VkBuffer buffer = {};
++    u8* data = nullptr;
++    u64 offset = 0, available = 0;
++};
++struct Measured {
++    stats::Results totals{};
++    CounterMemory pixels;
++    std::vector<stats::Draw> draws;
++    void reduce() {
++        if (pixels.data) std::memcpy(&totals[7], pixels.data, sizeof(u64));
++        for (auto& d : draws) d.reduce(totals);
++        draws.clear();
++        pixels = {};
++    }
++};
+ // A query of the GPU's. Those of Direct3D that run at the same time share it: Vulkan has one of a
+ // kind at a time, so each stretch between two edges gets its own.
+ struct QuerySlot {
+     PoolKind pool;
+     VkQueryPool in;
+     u32 at;
++    std::unique_ptr<Measured> measured;
+     explicit QuerySlot(PoolKind p, VkCommandBuffer cmd) : pool(p) {
++        if (p == StatisticsPool && !g_can.pipelineStatisticsQuery) {
++            measured = std::make_unique<Measured>();
++            return;
++        }
+         {
+             std::lock_guard lk(g_slot_mu);
+             auto& f = g_free_slots[p];
+@@ -1156,6 +1178,7 @@
+         else vkCmdResetQueryPool(cmd, in, at, 1);
+     }
+     ~QuerySlot() {
++        if (measured) return;
+         std::lock_guard lk(g_slot_mu);
+         g_free_slots[pool].push_back({in, at});
+     }
+@@ -1219,6 +1242,9 @@
+     size_t pool_at = 0;
+     std::vector<std::function<void()>> trash;
+     std::vector<Finished> queries;
++    Slots segments;
++    CounterMemory page;
++    u64 statistics_bytes = 0;
+     std::vector<Place> read_at;
+     std::vector<u64> read_size;
+     std::vector<DepthStencilTransfer> depth_stencil_reads;
+@@ -1242,6 +1268,10 @@
+     auto* out = reinterpret_cast<QueryResult*>(g_arenas[q.to.arena].map + q.to.offset);
+     u64 sum[11] = {};
+     for (auto& s : q.slots) {
++        if (s->measured) {
++            for (u32 i = 0; i < 11; ++i) sum[i] += s->measured->totals[i];
++            continue;
++        }
+         u64 v[11] = {};
+         u32 mask = s->pool == StatisticsPool ? statistics_mask() : s->pool == StreamPool ? 3 : 1;
+         const u32 bytes = __builtin_popcount(mask) * sizeof(u64);
+@@ -1265,6 +1295,10 @@
+         s->after.sync();
+         for (size_t i = 0; i < s->read_at.size(); ++i) sync_range(s->read_at[i], s->read_size[i], false);
+         for (const auto& t : s->depth_stencil_reads) repack_depth_stencil<false>(t);
++        for (auto& segment : s->segments) segment->measured->reduce();
++        s->segments.clear();
++        s->page = {};
++        s->statistics_bytes = 0;
+         for (auto& q : s->queries) finish_query(q);
+         std::atomic_thread_fence(std::memory_order_seq_cst);
+         g_header->completed = s->serial;
+@@ -1883,6 +1917,7 @@
+ struct Context {
+     // Other devices in this process may submit work between Begin and End.
+     std::vector<ActiveQuery> queries;
++    bool instrument = false;
+     Stage stage[kStages];
+     TargetsCmd targets{};
+     UavsCmd compute{};
+@@ -1918,6 +1953,16 @@
+ 
+ std::shared_ptr<QuerySlot> g_counting[kPools];
+ bool g_restart = false;  // the queries that are open have to begin again
++
++void update_statistics() {
++    const bool instrument = !g_can.pipelineStatisticsQuery &&
++        std::any_of(g_ctx->queries.begin(), g_ctx->queries.end(),
++                    [](auto& q) { return q.pool() == StatisticsPool; });
++    if (instrument != g_ctx->instrument) {
++        g_ctx->instrument = instrument;
++        g_rec.pipeline_dirty = true;
++    }
++}
+ 
+ void sync_snorm(View& v, bool store);
+ std::vector<std::shared_ptr<View>> g_snorm_targets;
+@@ -2354,6 +2399,12 @@
+                     break;
+                 }
+                 case dxbc::Kind::Counter: buffer(view ? view->is.counter : Place{}, 0, 4); break;
++                case dxbc::Kind::Statistics: {
++                    const auto& counter = g_counting[StatisticsPool]->measured->pixels;
++                    bi.push_back({counter.buffer, counter.offset, 8});
++                    d.pBufferInfo = &bi.back();
++                    break;
++                }
+                 }
+                 w.push_back(d);
+             }
+@@ -2572,7 +2623,12 @@
+             if (e.reg < 32) key[1].in[e.reg] = format_of(e.format).type;
+     key[1].link_all = tess || sh[2];
+     key[4].link_all = sh[2] != nullptr;
+-    key[sh[2] ? 2 : tess ? 4 : 1].so_id = so;
++    const u32 last_stage = sh[2] ? 2 : tess ? 4 : 1;
++    key[last_stage].so_id = so;
++    if (x.instrument && !g_first_pass) {
++        key[0].count_pixels = g_can.fragmentStoresAndAtomics;
++        key[last_stage].capture_position = p_begin_xfb && !so;
++    }
+     key[3].patch = tess ? u8(x.topology - 32) : 0;
+     for (u32 i : {1, 2, 3, 4, 0}) {  // the pixel shader last: it may have to clip
+         g_vs[i] = nullptr;
+@@ -2677,6 +2733,34 @@
+ }
+ 
+ bool g_streaming = false;
++std::pair<VkBuffer, void*> scratch(u64 size, VkBufferUsageFlags usage);
++
++// Suballocate only during an active query. A page is owned by one Vulkan
++// submission so overlapping queries never wait for each other on the CPU.
++CounterMemory counter_memory(u64 bytes) {
++    auto& page = g_now->page;
++    const u64 alignment = std::max<u64>(16, g_props.limits.minStorageBufferOffsetAlignment);
++    bytes = (bytes + alignment - 1) & ~(alignment - 1);
++    if (page.available < bytes) {
++        auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        if (p_begin_xfb) usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
++                                  VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
++        const auto size = std::max<u64>(bytes, 65536);
++        auto [buffer, data] = scratch(size, usage);
++        g_now->statistics_bytes += size;
++        page = {buffer, static_cast<u8*>(data), 0, size};
++    }
++    const auto result = page;
++    page.data += bytes;
++    page.offset += bytes;
++    page.available -= bytes;
++    return result;
++}
++
++Measured* current_statistics() {
++    auto& q = g_counting[StatisticsPool];
++    return q ? q->measured.get() : nullptr;
++}
+ 
+ // At the first draw: a query with nothing in it makes PowerVR lose the device.
+ void start_queries(bool compute = false) {
+@@ -2697,8 +2781,18 @@
+             // existing render_to barrier ahead of the query, once per slot.
+             if (q.pool() == StreamPool && g_props.vendorID == 0x19E5) before_use();
+             s = std::make_shared<QuerySlot>(q.pool(), g_cmd);
+-            later([s] {});  // the commands name it, whoever still asks for the result
+-            vkCmdBeginQuery(g_cmd, s->in, s->at, s->pool == OcclusionPool && g_can.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
++            if (s->measured) {
++                g_now->segments.push_back(s);
++                if (g_can.fragmentStoresAndAtomics) {
++                    auto& pixels = s->measured->pixels;
++                    pixels = counter_memory(8);
++                    std::memset(pixels.data, 0, 8);
++                    g_ctx->stage[0].dirty = true;
++                }
++            } else {
++                later([s] {});  // the commands name it, whoever still asks for the result
++                vkCmdBeginQuery(g_cmd, s->in, s->at, s->pool == OcclusionPool && g_can.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
++            }
+         }
+         // A stream capture can end its slot independently. An overlapping
+         // occlusion query keeps its original slot and must count it once.
+@@ -2706,13 +2800,96 @@
+     }
+ }
+ 
+-bool before_draw() {
++struct Drawing {
++    u32 count = 0, instances = 0, start = 0;
++    bool indexed = false;
++    VkBuffer indirect = {};
++    u64 at = 0;
++    u32 skip = 0, stride = 0;
++};
++CounterMemory capture;
++
++// Indirect arguments and strip restart markers may have been written by
++// earlier commands. Snapshot them in queue order, never from a racing CPU map.
++const u32* statistic_input(VkBuffer buffer, u64 at, u64 bytes) {
++    outside();
++    const auto memory = counter_memory(bytes);
++    VkBufferCopy copy{at, memory.offset, bytes};
++    vkCmdCopyBuffer(g_cmd, buffer, memory.buffer, 1, &copy);
++    return reinterpret_cast<const u32*>(memory.data);
++}
++
++void record_statistics(const Drawing& input) {
++    auto* measured = current_statistics();
++    if (!measured) return;
++    auto& d = measured->draws.emplace_back();
++    auto& x = *g_ctx;
++    d.topology = x.topology;
++    d.count = input.count;
++    d.instances = input.instances;
++    if (input.indirect) {
++        d.skip = input.skip;
++        d.stride = input.stride;
++        d.indirect = statistic_input(input.indirect, input.at, d.stride ? 4 : input.indexed ? 20 : 16);
++    }
++    auto* raster = g_rasters.get(x.raster);
++    d.depth = !raster || raster->is.depth_clip;
++    const bool strip = x.topology == 3 || x.topology == 5 || x.topology == 11 || x.topology == 13;
++    if (strip && input.indexed) {
++        if (Buffer* b = use_buffer(x.index)) {
++            const u32 size = x.index_format == 42 ? 4 : 2;
++            const u64 begin = u64(x.index_offset) + u64(input.start) * size;
++            const u64 end = std::min<u64>(b->size, input.indirect ? b->size : begin + u64(input.count) * size);
++            if (begin < end && end - begin <= 8u << 20) {
++                // Copy commands start at a DWORD even for a 16-bit index.
++                const u64 aligned = begin & ~3ULL;
++                const auto* data = statistic_input(g_arenas[b->at.arena].buffer, b->at.offset + aligned,
++                                                   ((end + 3) & ~3ULL) - aligned);
++                d.indices = reinterpret_cast<const u8*>(data) + (begin - aligned);
++                d.index_size = size, d.index_bytes = end - begin;
++            }
++        }
++    }
++    const bool geometry = g_vs[2], tess = g_vs[3] && g_vs[4];
++    if (geometry) d.geometry_instances = g_vs[2]->info.gs_instances;
++    // If the application is capturing its own stream, do not replace it.
++    // The IA, shader and dispatch counters remain independent of capture.
++    if (!g_vs[geometry ? 2 : tess ? 4 : 1]->key.capture_position) return;
++    if (geometry) d.arity = g_vs[2]->info.output_arity;
++    else if (tess) d.arity = g_vs[3]->info.output_arity;
++    else if (x.topology == 1) d.arity = 1;
++    else if (x.topology == 2 || x.topology == 3 || x.topology == 10 || x.topology == 11) d.arity = 2;
++    else d.arity = 3;
++    // XFB unrolls strips into primitives. Dynamic counts and tessellation
++    // have no CPU-side bound. Limit per-draw scratch rather than stalling
++    // the GPU for a count. Such captures may undercount clipped primitives.
++    constexpr u64 kLimit = 1u << 20;
++    // A full-size allocation per indirect packet would make a batch
++    // of small indirect draws consume many megabytes each. Index buffers
++    // give a tighter bound only when the draw count itself is known.
++    u64 capacity = input.indirect ? 65536 : kLimit;
++    if (!input.indirect && !tess) {
++        const auto primitives = stats::assembled(x.topology, input.count).primitives;
++        const u64 max_per_primitive = geometry ? u64(d.geometry_instances) * g_vs[2]->info.max_vertices : 1;
++        capacity = std::min(kLimit, primitives * input.instances) * max_per_primitive * d.arity;
++    }
++    d.capacity = std::clamp<u64>(capacity, 3, kLimit);
++    const u64 bytes = 16 + u64(d.capacity) * sizeof(stats::Position);
++    capture = counter_memory(bytes);
++    capture.available = bytes;
++    d.positions = reinterpret_cast<const stats::Position*>(capture.data + 16);
++    d.length = reinterpret_cast<const u32*>(capture.data);
++    std::memset(capture.data, 0, 4);
++}
++
++bool before_draw(const Drawing& input) {
+     if (!g_ctx || !prepare_pipeline()) return false;
+     auto& x = *g_ctx;
+     // Moving buffers and textures into place may need work outside of rendering: there is none now.
+     if (g_rec.rendering && (g_rec.input != g_pipe->input || g_rec.snorm_work != g_pipe->snorm_work))
+         end_rendering();
+     start_queries();
++    if (x.instrument && !g_first_pass) record_statistics(input);
+     begin_rendering(g_pipe->input, g_pipe->snorm_work);
+     if (g_pipe->tile_blend && (g_rec.state || g_rec.layout != g_pipe->layout))
+         vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 0, sizeof(x.factor), x.factor);
+@@ -2729,6 +2906,11 @@
+     if (g_rec.vertices) set_vertices();
+     Shader* so = g_shaders.get(x.stage[2].shader);
+     g_streaming = false;
++    if (capture.buffer) {
++        const VkDeviceSize at = capture.offset + 16, bytes = capture.available - 16;
++        p_bind_xfb(g_cmd, 0, 1, &capture.buffer, &at, &bytes);
++        p_begin_xfb(g_cmd, 0, 0, nullptr, nullptr);
++    }
+     if (p_begin_xfb && so && !so->so.empty() && !g_first_pass) {
+         VkBuffer b[4], c[4];
+         VkDeviceSize o[4], z[4], co[4];
+@@ -2754,11 +2936,18 @@
+ }
+ void close_slot(std::shared_ptr<QuerySlot>& s) {
+     if (!s) return;
+-    vkCmdEndQuery(g_cmd, s->in, s->at);
++    if (!s->measured) vkCmdEndQuery(g_cmd, s->in, s->at);
+     s.reset();
+ }
+ 
+ void after_draw() {
++    if (capture.buffer) {
++        const VkDeviceSize offset = capture.offset;
++        p_end_xfb(g_cmd, 0, 1, &capture.buffer, &offset);
++        capture = {};
++        end_rendering();
++        g_dirty = true;
++    }
+     if (g_streaming) {
+         VkBuffer c[4];
+         VkDeviceSize co[4];
+@@ -2828,7 +3017,7 @@
+ 
+ // Everything around a draw, whose commands f gives.
+ template <typename F>
+-void draw(F f, u32 first = 0, u32 count = 0, bool list = false) {
++void draw(F f, u32 first = 0, u32 count = 0, bool list = false, const Drawing& input = {}) {
+     if (!g_ctx) return;
+     if (g_split_lists != list) {
+         g_split_lists = list;
+@@ -2839,7 +3028,7 @@
+     for (u32 i = 0; i < g_passes; ++i) {
+         g_first_pass = g_passes == 2 && i == 0;
+         if (g_passes == 2) g_rec.pipeline_dirty = true;
+-        if (!before_draw()) break;
++        if (!before_draw(input)) break;
+         f();
+         after_draw();
+     }
+@@ -2876,10 +3065,10 @@
+                 issue(step, 1, k.start + p * step, k.first_instance + i);
+             }
+         }
+-    }, k.first_instance, k.instances, list);
+-}
+-
+-bool before_dispatch() {
++    }, k.first_instance, k.instances, list, {k.count, k.instances, k.start, indexed});
++}
++
++bool before_dispatch(const DispatchCmd* groups, VkBuffer indirect = {}, u64 offset = 0) {
+     if (!g_ctx) return false;
+     auto& s = g_ctx->stage[5];
+     Shader* sh = g_shaders.get(s.shader);
+@@ -2893,6 +3082,17 @@
+     if (!p.pipeline) return false;
+     outside();
+     start_queries(true);
++    if (auto* m = current_statistics()) {
++        const auto* dims = v->info.group;
++        const u32 threads = dims[0] * dims[1] * dims[2];
++        if (groups) m->totals[10] += u64(threads) * groups->x * groups->y * groups->z;
++        else {
++            auto& dispatch = m->draws.emplace_back();
++            dispatch.indirect = statistic_input(indirect, offset, 12);
++            dispatch.dispatch = true;
++            dispatch.count = threads;
++        }
++    }
+     vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+     s.bound = false;
+     bind_stage(s, v, p.layout, 0, VK_PIPELINE_BIND_POINT_COMPUTE, g_ctx->compute.uav, g_ctx->compute.start, g_ctx->compute.count);
+@@ -3709,6 +3909,10 @@
+ 
+ 
+ void run(const Command* c) {
++    // Keep query scratch bounded even if the guest leaves a query open
++    // indefinitely. Break only between commands, using the previous serial
++    // so this internal submission cannot signal a guest fence early.
++    if (g_now->statistics_bytes >= 8u << 20 && c->op != Op::Flush) flush(g_flushed);
+     auto& x = *g_ctx;
+     switch (c->op) {
+     case Op::Pad: break;
+@@ -4105,7 +4309,7 @@
+         draw([&] {
+             if (k.indexed) vkCmdDrawIndexedIndirect(g_cmd, q, b->at.offset + k.offset, 1, 20);
+             else vkCmdDrawIndirect(g_cmd, q, b->at.offset + k.offset, 1, 16);
+-        });
++        }, 0, 0, false, {0, 0, 0, bool(k.indexed), q, u64(b->at.offset) + k.offset});
+         break;
+     }
+     case Op::DrawAuto: {
+@@ -4118,22 +4322,27 @@
+             u32 end;
+             memcpy(&end, g_arenas[k.counter.arena].map + k.counter.offset, 4);
+             const u32 count = end > k.to ? (end - k.to) / std::max(1u, k.offset) : 0;
+-            if (count) draw([&] { vkCmdDraw(g_cmd, count, 1, 0, 0); }, 0, 1);
++            if (count) draw([&] { vkCmdDraw(g_cmd, count, 1, 0, 0); }, 0, 1, false, {count, 1});
+             break;
+         }
+         track(k.counter, 4);
+-        draw([&] { p_draw_xfb(g_cmd, 1, 0, g_arenas[k.counter.arena].buffer, k.counter.offset, k.to, std::max(1u, k.offset)); });
++        const auto counter = g_arenas[k.counter.arena].buffer;
++        draw([&] { p_draw_xfb(g_cmd, 1, 0, counter, k.counter.offset, k.to, std::max(1u, k.offset)); },
++             0, 1, false, {0, 0, 0, false, counter, k.counter.offset, k.to, std::max(1u, k.offset)});
+         break;
+     }
+     case Op::Dispatch: {
+         auto& k = as<DispatchCmd>(c);
+-        if (before_dispatch()) vkCmdDispatch(g_cmd, k.x, k.y, k.z), g_dirty = true;
++        if (before_dispatch(&k)) vkCmdDispatch(g_cmd, k.x, k.y, k.z), g_dirty = true;
+         break;
+     }
+     case Op::DispatchIndirect: {
+         auto& k = as<IndirectCmd>(c);
+         Buffer* b = use_buffer(k.buffer);
+-        if (b && before_dispatch()) vkCmdDispatchIndirect(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + k.offset), g_dirty = true;
++        if (b && before_dispatch(nullptr, g_arenas[b->at.arena].buffer, u64(b->at.offset) + k.offset)) {
++            vkCmdDispatchIndirect(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + k.offset);
++            g_dirty = true;
++        }
+         break;
+     }
+     case Op::CopyCount: {
+@@ -4156,6 +4365,7 @@
+         split_queries();
+         std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == k.id; });
+         g_ctx->queries.push_back({k.id, QueryType(k.type), {}});
++        update_statistics();
+         g_restart = true;
+         break;
+     }
+@@ -4175,6 +4385,7 @@
+             for (auto& q : g_ctx->queries)
+                 if (q.id == k.id) f.slots = q.slots;
+             std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == k.id; });
++            update_statistics();
+             g_restart = true;
+         }
+         g_now->queries.push_back(f);
+@@ -4184,6 +4395,7 @@
+         if (std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == as<ObjectCmd>(c).id; })) {
+             end_rendering();
+             split_queries();
++            update_statistics();
+         }
+         break;
+     case Op::Predicate: case Op::CreateQuery: break;
+@@ -4228,7 +4440,6 @@
+     VK(vkCreateDescriptorSetLayout(g_dev, &el, nullptr, &g_empty_set));
+     for (int kind = 0; kind < kPools; ++kind) {
+         if (kind == StreamPool && !g_stream_queries) continue;
+-        if (kind == StatisticsPool && !g_can.pipelineStatisticsQuery) continue;
+         g_counts[kind] = true;
+         if (kind != StatisticsPool) add_query_pool(PoolKind(kind));
+     }
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -905,6 +905,28 @@
+ 
+     // ---- the entry point ----
+ 
++    // Instrument only a variant used during a statistics query. Count
++    // executions before the application can discard a fragment. Helpers
++    // have no side effects on the storage buffer. The host may not support
++    // 64-bit shader integers, so carry into the second word on overflow.
++    void count_pixel() {
++        const u32 buffer = m_.global(StorageBuffer, words_block(false));
++        slot(Kind::Statistics, Buffer, 0, kStatistics, buffer);
++        auto increment = [&](u32 word) {
++            const auto at = m_.op(OpAccessChain, m_.pointer(StorageBuffer, m_.uint()), {buffer, m_.cu(0), m_.cu(word)});
++            return m_.op(OpAtomicIAdd, m_.uint(), {at, m_.cu(1), m_.cu(0), m_.cu(1)});
++        };
++        const auto low = increment(0);
++        const auto carry = m_.op(OpIEqual, m_.bool_(), {low, m_.cu(~0u)});
++        const auto high = m_.id(), done = m_.id();
++        m_.put(OpSelectionMerge, {done, 0});
++        m_.put(OpBranchConditional, {carry, high, done});
++        m_.label(high);
++        increment(1);
++        m_.put(OpBranch, {done});
++        m_.label(done);
++    }
++
+     std::vector<u32> entry() {
+         static constexpr u32 kModels[] = {4, 0, 3, 1, 2, 5};  // Fragment, Vertex, Geometry, TessellationControl, TessellationEvaluation, GLCompute
+         if (stage_ != Stage::Hull && bodies_.empty()) begin(), close_function();
+@@ -924,6 +946,7 @@
+         u32 fn = m_.id(), v = m_.void_();
+         m_.put(OpFunction, {v, fn, 0, m_.type(OpTypeFunction, {v})});
+         m_.label(m_.id());
++        if (key_.count_pixels) count_pixel();
+         load_inputs();
+         if (stage_ == Stage::Hull) {
+             hull_entry();
+@@ -935,6 +958,23 @@
+         m_.put(OpReturn, {});
+         m_.put(OpFunctionEnd, {});
+         modes();
++        if (stage_ == Stage::Geometry) {
++            info_.gs_instances = gs_instances_;
++            info_.max_vertices = gs_max_;
++            info_.output_arity = gs_out_ == 1 ? 1 : gs_out_ == 3 ? 2 : 3;
++        } else if (stage_ == Stage::Hull) {
++            info_.output_arity = tess_out_ == 1 ? 1 : tess_out_ == 2 ? 2 : 3;
++        }
++        if (key_.capture_position) {
++            // Capture the actual pre-clip output on GPUs without vertex
++            // storage writes. No new shader output location is consumed.
++            const auto position = builtin(BPosition, Output, m_.f32(4));
++            m_.cap(53);  // TransformFeedback
++            m_.mode(11);  // Xfb
++            m_.decorate(position, XfbBuffer, {0});
++            m_.decorate(position, XfbStride, {16});
++            m_.decorate(position, Offset, {0});
++        }
+         return m_.finish(kModels[int(stage_)], fn);
+     }
+ 
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -12,7 +12,7 @@
+ using u32 = uint32_t;
+ 
+ enum class Stage : u8 { Pixel = 0, Vertex = 1, Geometry = 2, Hull = 3, Domain = 4, Compute = 5 };
+-enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment };
++enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics };
+ // As the bytecode numbers them (D3D10_SB_RESOURCE_DIMENSION).
+ enum Dim : u8 { Unknown, Buffer, Tex1D, Tex2D, Tex2DMS, Tex3D, Cube, Tex1DArray, Tex2DArray, Tex2DMSArray, CubeArray };
+ 
+@@ -25,7 +25,7 @@
+ constexpr u32 kMostParts = 32;
+ 
+ // Where a slot is in its stage's descriptor set.
+-constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289;
++constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289, kStatistics = kBorder + 16;
+ 
+ struct Slot {
+     Kind kind;
+@@ -68,6 +68,7 @@
+     u32 sampler_limit = 0;  // physical device limit, constant across shader variants
+     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
+     u8 out[8] = {};             // pixel shader: the same for each render target
++    bool count_pixels = false, capture_position = false;
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
+@@ -83,6 +84,7 @@
+     u32 so_id = 0;              // which declaration that is
+     bool operator==(const Key& o) const {
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
++        if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
+         if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
+@@ -100,6 +102,7 @@
+     u32 gs_input = 0;             // vertices of an input primitive
+     u32 control_points = 0;       // hull shader: output control points
+     bool writes_depth = false, has_discard = false;
++    u32 gs_instances = 0, output_arity = 0, max_vertices = 0;
+     u32 group[3] = {};
+ };
+ 
+diff --git a/driver/gpu/statistics.hpp b/driver/gpu/statistics.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/gpu/statistics.hpp
+@@ -0,0 +1,172 @@
++// A pipeline statistics query can remain open across flushes and overlap
++// another query. Each segment collects just the draws between two edges.
++// A submission's completion thread reduces its own host-visible scratch
++// before recycling that memory, without waiting inside the draw loop.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace stats {
++using u8 = uint8_t;
++using u32 = uint32_t;
++using u64 = uint64_t;
++using Results = std::array<u64, 11>;
++
++struct Assembly {
++    u64 vertices = 0, primitives = 0;
++};
++inline Assembly assembled(u32 topology, u32 n) {
++    switch (topology) {
++        case 1: return {n, n};
++        case 2: return {n / 2 * 2, n / 2};
++        case 3: return n >= 2 ? Assembly{n, n - 1} : Assembly{};
++        case 4: return {n / 3 * 3, n / 3};
++        case 5: return n >= 3 ? Assembly{n, n - 2} : Assembly{};
++        case 10: return {n / 4 * 4, n / 4};
++        case 11: return n >= 4 ? Assembly{n, n - 3} : Assembly{};
++        case 12: return {n / 6 * 6, n / 6};
++        case 13: return n >= 6 ? Assembly{n & ~1u, n / 2 - 2} : Assembly{};
++        default:
++            if (topology >= 33 && topology <= 64) {
++                const u32 points = topology - 32;
++                return {n / points * points, n / points};
++            }
++            return {};
++    }
++}
++
++// Clip in homogeneous coordinates, before the viewport transform. The
++// number reported is the number of output primitives, including triangles
++// created by clipping a polygon. Face culling comes after this stage.
++struct Position {
++    float x, y, z, w;
++};
++inline float distance(Position p, unsigned plane) {
++    switch (plane) {
++        case 0: return p.w + p.x;
++        case 1: return p.w - p.x;
++        case 2: return p.w + p.y;
++        case 3: return p.w - p.y;
++        case 4: return p.z;
++        default: return p.w - p.z;
++    }
++}
++inline Position intersect(Position a, Position b, float da, float db) {
++    const float t = da / (da - db);
++    return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
++            a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t};
++}
++inline unsigned clipped(const Position* p, unsigned arity, bool depth) {
++    const unsigned planes = depth ? 6 : 4;
++    unsigned mask = 0;
++    for (unsigned i = 0; i < planes; ++i) {
++        unsigned outside = 0;
++        for (unsigned v = 0; v < arity; ++v) outside += !(distance(p[v], i) >= 0);
++        if (outside == arity) return 0;
++        if (outside) mask |= 1u << i;
++    }
++    if (!mask || arity == 1) return 1;
++    if (arity == 2) {
++        auto a = p[0], b = p[1];
++        for (; mask; mask &= mask - 1) {
++            const unsigned plane = __builtin_ctz(mask);
++            const float da = distance(a, plane), db = distance(b, plane);
++            if (da < 0 && db < 0) return 0;
++            if (da < 0) a = intersect(a, b, da, db);
++            else if (db < 0) b = intersect(a, b, da, db);
++        }
++        return 1;
++    }
++    // A triangle gains at most one vertex per clipping plane.
++    Position a[9], b[9];
++    std::copy_n(p, 3, a);
++    Position *in = a, *out = b;
++    unsigned n = 3;
++    for (; mask; mask &= mask - 1) {
++        const unsigned plane = __builtin_ctz(mask);
++        unsigned m = 0;
++        Position prev = in[n - 1];
++        float dp = distance(prev, plane);
++        for (unsigned i = 0; i < n; ++i) {
++            const float di = distance(in[i], plane);
++            if (((dp < 0 && di > 0) || (dp > 0 && di < 0)) && m < 9)
++                out[m++] = intersect(prev, in[i], dp, di);
++            if (di >= 0 && m < 9) out[m++] = in[i];
++            prev = in[i], dp = di;
++        }
++        if (m < 3) return 0;
++        n = m;
++        std::swap(in, out);
++    }
++    return n - 2;
++}
++
++struct Draw {
++    u32 topology = 0, count = 0, instances = 0, arity = 0;
++    u32 geometry_instances = 0;
++    bool depth = true, dispatch = false;
++    const u32* indirect = nullptr;
++    u32 skip = 0, stride = 0;  // DrawAuto
++    const u8* indices = nullptr;
++    u32 index_bytes = 0, index_size = 0;
++    const Position* positions = nullptr;
++    const u32* length = nullptr;
++    u32 capacity = 0;
++
++    void reduce(Results& sum) const {
++        if (dispatch) {
++            sum[10] += u64(count) * indirect[0] * indirect[1] * indirect[2];
++            return;
++        }
++        u32 n = count, copies = instances, first = 0;
++        if (stride) {
++            n = *indirect > skip ? (*indirect - skip) / stride : 0;
++            copies = 1;
++        } else if (indirect) {
++            n = indirect[0], copies = indirect[1], first = indirect[2];
++        }
++        Assembly a = assembled(topology, n);
++        if (indices && (u64(first) + n) * index_size <= index_bytes) {
++            a = {};
++            // Restart indices separate strips. Neither the sentinel nor
++            // vertices from the next strip can complete an earlier triangle.
++            u32 start = 0;
++            auto finish = [&](u32 at) {
++                auto part = assembled(topology, at - start);
++                a.vertices += part.vertices;
++                a.primitives += part.primitives;
++                start = at + 1;
++            };
++            for (u32 i = 0; i < n; ++i) {
++                u32 v = ~0u;
++                std::memcpy(&v, indices + (u64(first) + i) * index_size, index_size);
++                if (v == ~0u) finish(i);
++            }
++            finish(n);
++        }
++        // IA counts input elements including strip cut indices, but a cut
++        // neither invokes the vertex shader nor contributes to a primitive.
++        sum[0] += u64(n) * copies;
++        sum[1] += a.primitives * copies;
++        // Without vertex stores the number of actual vertex cache hits
++        // isn't observable. Use the assembled invocation count on this path.
++        sum[2] += a.vertices * copies;
++        sum[3] += a.primitives * copies * geometry_instances;
++        if (topology >= 33) sum[8] += a.primitives * copies;
++        if (!positions || !length || !arity) return;
++        const u32 vertices = std::min(*length / u32(sizeof(Position)), capacity);
++        const u32 primitives = vertices / arity;
++        if (geometry_instances) sum[4] += primitives;
++        // Domain invocations on this path use the expanded patch output.
++        // Shared vertices and a following GS can obscure the exact count.
++        if (topology >= 33 && !geometry_instances) sum[9] += vertices;
++        sum[5] += primitives;
++        for (u32 i = 0; i < primitives; ++i) sum[6] += clipped(positions + i * arity, arity, depth);
++    }
++};
++}  // namespace stats
