@@ -844,7 +844,7 @@ static HRESULT stage_geometry(struct geometry_transaction *tx, const command *cm
         if (c->op == PW12_COPY_BUFFER)
             TRY(stage_copy(tx, c));
         if (j < st->job_count && st->jobs[j].draw == c) {
-            TRY(validate_indices(st->jobs + j));
+            TRY(validate_indices(st->jobs + j, &st->scanned));
             ++j;
         }
     }
@@ -939,6 +939,8 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
             } else if (!valid_transition(c->a[0]) || !valid_transition(c->a[1]))
                 return E_INVALIDARG;
             *state = c->a[1];
+            if (img->kind == PW12_IMAGE)
+                ++st.image_serial;
             break;
         case PW12_COPY_TEXTURE:
             TRY(validate_texture_copy(c, img, b, states));
@@ -951,7 +953,7 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
         TRY(publish_ranges(updates, r->a[2], r->a[3], b, &st));
     if (!st.geometry_copies) {
         for (unsigned i = 0; i < st.job_count; ++i)
-            TRY(validate_indices(jobs + i));
+            TRY(validate_indices(jobs + i, &st.scanned));
         return submit_recording(r, cmds, q, l, allocator, initial, b, states);
     }
     struct geometry_transaction tx = {0};

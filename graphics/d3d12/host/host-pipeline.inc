@@ -260,10 +260,11 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
 struct command_state {
     struct slot *pso, *graphics, *compute, *rtv, *second, *view_heap, *sampler_heap;
     struct table_state {
-        struct slot *view[1 + PW12_MAX_TEXTURES];
-        unsigned index, last;
+        struct slot *constant;
+        unsigned index, last, image_serial;
         int bound, pinned;
     } tables[PW12_MAX_PARAMETERS];
+    unsigned image_serial;
     uint32_t constants[PW12_MAX_ROOT_WORDS];
     struct slot *graphics_cbv[PW12_MAX_PARAMETERS], *compute_cbv[PW12_MAX_PARAMETERS];
     struct slot *dsv;
@@ -275,7 +276,8 @@ struct command_state {
     unsigned index_offset, index_size, index_step, job_count;
     struct index_job *jobs;
     unsigned viewport, scissor, topology, addresses, cbv_mask, vertex_size, vertex_stride;
-    uint64_t work, constant_mask;
+    unsigned scanned;
+    uint64_t vertices, work, constant_mask;
 };
 /* A volatile constant buffer can be copied and transitioned after binding.
  * Check its read state on each draw/dispatch, including implicitly promoted
@@ -298,12 +300,20 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
     struct slot *heap = sampler ? st->sampler_heap : st->view_heap;
     if (!table->bound || !heap)
         return E_INVALIDARG;
-    for (unsigned i = 0; i < count && !sampler; ++i) {
-        struct slot *view = table->view[i];
-        if (view->kind == PW12_IMAGE
-                ? states[view - slots] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-                : !buffer_use(view, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
-            return E_INVALIDARG;
+    if (table->constant &&
+        !buffer_use(table->constant, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+        return E_INVALIDARG;
+    /* No descriptor writes can interleave a serialized recording. Check
+     * every bounded SRV at the first draw and again after image barriers.
+     * Changing just a material index or CBV never rescans the SRV array. */
+    if (!sampler && (!table->pinned || table->image_serial != st->image_serial)) {
+        for (unsigned i = table->constant != NULL; i < count; ++i) {
+            struct slot *view = view_resource(heap->views[table->index + i]);
+            if (!view || view->kind != PW12_IMAGE ||
+                states[view - slots] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                return E_INVALIDARG;
+        }
+        table->image_serial = st->image_serial;
     }
     if (count && !table->pinned) {
         if (b->view_count >= PW12_MAX_COMMANDS)
@@ -432,11 +442,11 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         int sampler = st->graphics->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
         if (s != (sampler ? st->sampler_heap : st->view_heap))
             return E_INVALIDARG;
+        st->tables[param].constant = NULL;
         for (unsigned i = 0; i < st->graphics->table_count[param]; ++i) {
             if (sampler) {
                 if (!s->samplers[c->aux + i].address_u)
                     return E_INVALIDARG;
-                st->tables[param].view[i] = s;
                 continue;
             }
             struct slot *view = view_resource(s->views[c->aux + i]);
@@ -445,7 +455,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (!view || cbv != constant_resource(view) ||
                 (view->kind == PW12_IMAGE && view->format == DXGI_FORMAT_D32_FLOAT))
                 return E_INVALIDARG;
-            st->tables[param].view[i] = view;
+            if (cbv)
+                st->tables[param].constant = view;
             b->pinned[view - slots] = 1;
         }
         st->tables[param].index = c->aux;
@@ -584,8 +595,10 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (job.vertex->kind == PW12_GEOMETRY)
                 st->jobs[st->job_count++] = job;
         }
-        st->work += (uint64_t)c->a[0] * c->a[1];
-        return st->work <= 1048576 ? S_OK : OUT_OF_SCOPE;
+        /* Repeated meshes share the validation cache. Bound total geometry
+         * independently from the CPU scan limit and compute dispatches. */
+        st->vertices += (uint64_t)c->a[0] * c->a[1];
+        return st->vertices <= (1u << 22) ? S_OK : OUT_OF_SCOPE;
     case PW12_ROOT_CBV: {
         unsigned index = c->a[0];
         struct slot *root = c->a[1] ? st->compute : st->graphics;

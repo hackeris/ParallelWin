@@ -19,6 +19,7 @@ graphics = [
     for stage in ("vs", "ps")
 ]
 graphics.append(("pair", "vs", "vs_constant", "pair_constant_vs"))
+graphics.extend(("material", stage, stage + "_main", "material_" + stage) for stage in ("vs", "ps"))
 compute = [(program, "cs", "main", program + "_dxil") for program in ("transform", "transform_cbv")]
 for program, stage, entry, name in graphics + compute:
     subprocess.run(

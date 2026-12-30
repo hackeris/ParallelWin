@@ -185,7 +185,8 @@ enum pw12_command {
  * range when a mixed table layout or adjacent texture pair is requested.
  * A legacy single-view packet omits this suffix. */
 #define PW12_MAX_PARAMETERS 6u
-#define PW12_MAX_TEXTURES 16u
+/* Maximum number of SRV t registers per graphics stage. */
+#define PW12_MAX_TEXTURES 128u
 #define PW12_MAX_SAMPLERS 2u
 /* The first two parameters use the original fixed header. Longer roots
  * append each extra parameter after the view and visibility records. */
@@ -195,11 +196,12 @@ struct pw12_parameter {
 struct pw12_tables {
     uint32_t type[2], count[2];
 };
-/* Optional suffix after pw12_tables. Set bits preserve ALL visibility
- * instead of the legacy per-kind defaults (SRV/sampler pixel, CBV vertex).
- * A host without this extension rejects the longer payload. */
+/* Optional little-endian visibility suffix. SRVs and samplers default to
+ * pixel, CBVs to vertex. The upper half of the original table mask was
+ * reserved and zero, so an older host rejects pixel-only CBV overrides. */
 struct pw12_visibility {
-    uint32_t all_tables, all_samplers;
+    uint16_t all_tables, pixel_cbv_tables;
+    uint32_t all_samplers;
 };
 struct pw12_sampler {
     uint32_t filter, address_u, address_v, address_w;

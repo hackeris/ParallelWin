@@ -105,7 +105,7 @@ static HRESULT vertex_coverage(const struct index_job *j, unsigned first, unsign
                ? S_OK
                : E_INVALIDARG;
 }
-static HRESULT validate_indices(const struct index_job *j) {
+static HRESULT validate_indices(const struct index_job *j, unsigned *scanned) {
     if (!j->buffer)
         return vertex_coverage(j, j->draw->a[2], j->draw->a[2] + j->draw->a[0] - 1);
     if (!j->element_end)
@@ -120,6 +120,11 @@ static HRESULT validate_indices(const struct index_job *j) {
     unsigned key = ((j->begin >> 1) ^ j->count ^ j->step) % INDEX_CACHE_SIZE;
     struct index_bounds *bounds = s->index_cache + key;
     if (bounds->begin != j->begin || bounds->count != j->count || bounds->step != j->step) {
+        /* Keep CPU work bounded even for many disjoint index windows.
+         * A draw reusing a cached window still checks its base and range. */
+        *scanned += j->count;
+        if (*scanned > (1u << 20))
+            return OUT_OF_SCOPE;
         struct index_bounds fresh = {.begin = j->begin, .count = j->count, .step = j->step};
         if (j->bytes) {
             scan_indices(&fresh, j->bytes);

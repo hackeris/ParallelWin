@@ -12,6 +12,7 @@
 #include <stdatomic.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include <spirv/unified1/spirv.h>
 #include "protocol.h"
 static FILE *sink;
 static PFN_vkGetInstanceProcAddr gpa;
@@ -31,9 +32,10 @@ static void reject(const char *why) {
 }
 #define I(fn) ((PFN_##fn)gpa(instance, #fn))
 #define D(fn) ((PFN_##fn)dpa(gpu, #fn))
-static bool native_copy, native_null, independent_blend;
+static bool native_copy, native_null;
+static VkPhysicalDeviceFeatures enabled;
 int pw_independent_blend(void) {
-    return independent_blend;
+    return enabled.independentBlend;
 }
 static VkResult VKAPI_CALL p_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
                                             const VkAllocationCallbacks *alloc, VkDevice *out) {
@@ -42,10 +44,10 @@ static VkResult VKAPI_CALL p_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceC
         return r;
     gpu = *out;
     native_null = false;
-    independent_blend = ci->pEnabledFeatures && ci->pEnabledFeatures->independentBlend;
+    enabled = ci->pEnabledFeatures ? *ci->pEnabledFeatures : (VkPhysicalDeviceFeatures){0};
     for (const VkBaseInStructure *p = ci->pNext; p; p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
-            independent_blend = ((const VkPhysicalDeviceFeatures2 *)p)->features.independentBlend;
+            enabled = ((const VkPhysicalDeviceFeatures2 *)p)->features;
         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT)
             native_null = ((const VkPhysicalDeviceRobustness2FeaturesEXT *)p)->nullDescriptor;
     }
@@ -163,6 +165,25 @@ static void VKAPI_CALL p_vkCmdResolveImage2KHR(VkCommandBuffer cb, const VkResol
     D(vkCmdResolveImage)(cb, c->srcImage, c->srcImageLayout, c->dstImage, c->dstImageLayout, c->regionCount, r);
     FINISH();
 }
+/* The descriptor count limit and indexing features are independent.
+ * Check the capabilities emitted by the translator against what was
+ * actually enabled, including on devices with large descriptor heaps. */
+static bool allowed_capability(uint32_t capability) {
+    switch (capability) {
+    case SpvCapabilityInt64:
+        return false;
+    case SpvCapabilitySampledImageArrayDynamicIndexing:
+        return enabled.shaderSampledImageArrayDynamicIndexing;
+    case SpvCapabilityUniformBufferArrayDynamicIndexing:
+        return enabled.shaderUniformBufferArrayDynamicIndexing;
+    case SpvCapabilityStorageBufferArrayDynamicIndexing:
+        return enabled.shaderStorageBufferArrayDynamicIndexing;
+    case SpvCapabilityStorageImageArrayDynamicIndexing:
+        return enabled.shaderStorageImageArrayDynamicIndexing;
+    default:
+        return true;
+    }
+}
 /* The optional lowering handles supported scalar uint64 operations.
  * The standalone build instead compiles a 32-bit query resolve helper.
  * Reject any remaining Int64 capability before calling the driver. */
@@ -187,7 +208,8 @@ static VkResult VKAPI_CALL p_vkCreateShaderModule(VkDevice dev, const VkShaderMo
     for (size_t off = 5; off < c.codeSize / 4;) {
         size_t len = c.pCode[off] >> 16;
         if (!len || len > c.codeSize / 4 - off ||
-            ((c.pCode[off] & 0xffff) == 17 && len == 2 && c.pCode[off + 1] == 11)) {
+            ((c.pCode[off] & SpvOpCodeMask) == SpvOpCapability &&
+             (len != 2 || !allowed_capability(c.pCode[off + 1])))) {
             free(converted);
             reject("invalid or unsupported shader");
             return VK_ERROR_FEATURE_NOT_PRESENT;

@@ -56,14 +56,18 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
                           d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             if ((!texture && d->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) || d->RegisterSpace ||
                 (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
-                 p->ShaderVisibility !=
-                     (texture ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX)) ||
+                 p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL &&
+                 (texture || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)) ||
                 !d->NumDescriptors ||
-                (d->NumDescriptors > (texture ? PW12_MAX_TEXTURES : 1u) &&
+                (d->NumDescriptors > (d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? PW12_MAX_TEXTURES
+                                      : texture                                       ? PW12_MAX_SAMPLERS
+                                                                                      : 1u) &&
                  !(d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && d->NumDescriptors == UINT32_MAX)))
                 return UNSUPPORTED;
             if (p->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL)
                 visibility.all_tables |= 1u << i;
+            else if (!texture && p->ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL)
+                visibility.pixel_cbv_tables |= 1u << i;
             arg.type = d->RangeType;
             arg.count = d->NumDescriptors;
             extended |= d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
@@ -106,11 +110,11 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     if (!blob)
         return E_OUTOFMEMORY;
     reply result;
-    int visible_all = visibility.all_tables || visibility.all_samplers;
-    if (extended || visible_all) {
+    int overrides = visibility.all_tables || visibility.all_samplers || visibility.pixel_cbv_tables;
+    if (extended || overrides) {
         memcpy(payload + bytes, &tables, sizeof(tables));
         bytes += sizeof(tables);
-        if (visible_all || desc->NumParameters > 2) {
+        if (overrides || desc->NumParameters > 2) {
             memcpy(payload + bytes, &visibility, sizeof(visibility));
             bytes += sizeof(visibility);
             if (desc->NumParameters > 2) {
