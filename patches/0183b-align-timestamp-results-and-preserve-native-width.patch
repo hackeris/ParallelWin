@@ -1,0 +1,108 @@
+diff --git a/driver/vulkan/queries.hpp b/driver/vulkan/queries.hpp
+--- a/driver/vulkan/queries.hpp
++++ b/driver/vulkan/queries.hpp
+@@ -60,11 +60,20 @@
+             if (req.action != QueryAction::Read || req.count > kMaxQueryResults ||
+                 !p->range(req.first, req.count) || !p->flags(req.flags)) return -1;
+             std::vector<QuerySample> samples(req.count);
+-            VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
++            // An overflowing 32-bit counter may saturate instead of wrapping.
++            // Ask the driver for the caller's precision on both copy paths.
++            VkQueryResultFlags flags = (req.flags & VK_QUERY_RESULT_64_BIT) | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+             if (!(req.flags & VK_QUERY_RESULT_WAIT_BIT)) flags |= req.flags & VK_QUERY_RESULT_PARTIAL_BIT;
+             const auto size = samples.size() * sizeof(QuerySample);
+             reply.result = vkGetQueryPoolResults(p->device, p->pool, req.first, req.count, size,
+                                                  samples.data(), sizeof(QuerySample), flags);
++            if (!(flags & VK_QUERY_RESULT_64_BIT)) {
++                for (auto& slot : samples) {
++                    u32 words[2];
++                    std::memcpy(words, &slot, sizeof(words));
++                    slot = {words[0], words[1]};
++                }
++            }
+             if (reply.result == VK_SUCCESS && !(flags & VK_QUERY_RESULT_PARTIAL_BIT) &&
+                 std::any_of(samples.begin(), samples.end(), [](const auto& slot) { return !slot.available; }))
+                 reply.result = VK_NOT_READY;
+@@ -75,26 +84,44 @@
+         return 0;
+     }
+ 
+-    // Maleoon 916 and 920 can lose the first two 64-bit timestamp results
+-    // at the head of a large buffer. On 920 a range starting at an odd query
+-    // with an even count can also lose the last result. Reserve leading
+-    // padding and split the first query into its own aligned slot in that case.
++    // On the affected Maleoon revisions, a timestamp plus its availability
++    // must fit in one aligned record. Otherwise the availability can be lost.
++    // Large destination buffers also lose the first two timestamp slots, and
++    // copying an even count of 64-bit values from an odd query can drop the
++    // last one. Align both halves and scatter exactly the requested fields.
+     static bool stage_timestamps(LogicalDeviceState& dev, VkCommandBuffer cmd, const QueryCopy& q,
+-                                 VkQueryPool pool, VkBuffer dst, bool split_odd) {
++                                 VkQueryPool pool, VkBuffer dst, u64 bytes) {
+         auto& scratch = dev.scratch;
+         if (!scratch.ensure(dev.device, dev.physical->memory)) return false;
+-        constexpr u32 chunk = (TransferScratch::capacity - 64) / 8;
++        constexpr u32 chunk = 4096;
++        static_assert(16u * chunk + 64 <= TransferScratch::capacity);
++        std::vector<VkBufferCopy> copies;
+         for (u32 offset = 0; offset < q.count;) {
+             const u32 n = std::min(chunk, q.count - offset);
+             const u32 first = q.first + offset;
+-            const bool split = split_odd && (first & 1) && !(n & 1);
+-            const u64 at = q.offset + u64(offset) * 8;
+-            const VkBufferCopy copies[]{{16, at, split ? 8 : u64(n) * 8}, {32, at + 8, u64(n - 1) * 8}};
++            const bool split = (first & 1) && !(n & 1);
++            const u64 at = q.offset + u64(offset) * q.stride;
+             scratch.barrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT);
+-            vkCmdCopyQueryPoolResults(cmd, pool, first, split ? 1 : n, scratch.buffer, 16, 8, q.flags);
+-            if (split) vkCmdCopyQueryPoolResults(cmd, pool, first + 1, n - 1, scratch.buffer, 32, 8, q.flags);
++            if (!(q.flags & (VK_QUERY_RESULT_WITH_AVAILABILITY_BIT | VK_QUERY_RESULT_WAIT_BIT))) {
++                // A nonwaiting copy can leave records unwritten. Do not
++                // expose stale values from another use of the scratch buffer.
++                vkCmdFillBuffer(cmd, scratch.buffer, 16, 16 + bytes * n, 0);
++                scratch.barrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT);
++            }
++            vkCmdCopyQueryPoolResults(cmd, pool, first, split ? 1 : n, scratch.buffer, 16, bytes, q.flags);
++            if (split) vkCmdCopyQueryPoolResults(cmd, pool, first + 1, n - 1, scratch.buffer, 32, bytes, q.flags);
+             scratch.barrier(cmd, VK_ACCESS_TRANSFER_READ_BIT);
+-            vkCmdCopyBuffer(cmd, scratch.buffer, dst, split ? 2 : 1, copies);
++            copies.clear();
++            if (q.stride == bytes) {
++                copies.push_back({16, at, split ? bytes : bytes * n});
++                if (split) copies.push_back({32, at + bytes, bytes * (n - 1)});
++            } else {
++                for (u32 i = 0; i < n; ++i) {
++                    const auto src = split && i ? 32 + (i - 1) * bytes : 16 + i * bytes;
++                    copies.push_back({src, at + i * q.stride, bytes});
++                }
++            }
++            vkCmdCopyBuffer(cmd, scratch.buffer, dst, u32(copies.size()), copies.data());
+             offset += n;
+         }
+         return true;
+@@ -124,15 +151,17 @@
+             if (q.stride == bytes) track(dst->range.sub(q.offset, bytes * q.count));
+             else for (u32 i = 0; i < q.count; ++i) track(dst->range.sub(q.offset + q.stride * i, bytes));
+         }
+-        if (p->type == VK_QUERY_TYPE_TIMESTAMP && q.stride == 8 &&
+-            q.flags == (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)) {
+-            auto dev = host.devices.get(device);
+-            if (!dev) return false;
+-            const auto& props = dev->physical->props;
+-            const bool split = maleoon_920(props) && (q.first & 1) && !(q.count & 1);
++        if (p->type == VK_QUERY_TYPE_TIMESTAMP) {
++            const bool odd_pair = (q.first & 1) && !(q.count & 1) && bytes == 8 && q.stride == 8;
+             const bool head = dst->size > 32 * 1024 && q.offset < 16;
+-            if (split || (head && (maleoon_916(props) || maleoon_920(props))))
+-                return stage_timestamps(*dev, cmd, q, p->pool, dst->buffer, split);
++            const bool misaligned = (q.offset | q.stride) % bytes;
++            if (odd_pair || head || misaligned) {
++                auto dev = host.devices.get(device);
++                if (!dev) return false;
++                const auto& props = dev->physical->props;
++                if (maleoon_916(props) || maleoon_920(props))
++                    return stage_timestamps(*dev, cmd, q, p->pool, dst->buffer, bytes);
++            }
+         }
+         vkCmdCopyQueryPoolResults(cmd, p->pool, q.first, q.count, dst->buffer, q.offset, q.stride, q.flags);
+         return true;

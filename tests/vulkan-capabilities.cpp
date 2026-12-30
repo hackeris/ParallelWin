@@ -93,7 +93,11 @@ int main() {
     VkQueueFlags expected = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT;
     if (compute) expected |= VK_QUEUE_COMPUTE_BIT;
     EXPECT(q.queueCount == 1 && q.queueFlags == expected);
-    EXPECT(!q.timestampValidBits);
+    if (q.timestampValidBits) {
+        EXPECT(q.timestampValidBits >= 36 && q.timestampValidBits <= 64 && props.limits.timestampPeriod > 0);
+    } else {
+        EXPECT(!props.limits.timestampComputeAndGraphics);
+    }
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, "not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 1);
     if (count) {

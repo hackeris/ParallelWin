@@ -1,0 +1,518 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 11;
++constexpr u32 kProtocolVersion = 12;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -191,6 +191,7 @@
+     FenceArray = 88,
+     PipelineObjects = 89,
+     CreateComputePipeline = 90,
++    QueryPool = 91,
+ };
+ 
+ // Queue submissions remain atomic at the native API boundary, including
+@@ -375,9 +376,38 @@
+ enum class RecordOp : u32 {
+     BeginPass, EndPass, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
+     Dispatch, DispatchIndirect, BindDescriptors, PushConstants, SetLineWidth, SetDepthBias, SetBlendConstants, ClearAttachment, DrawIndirect, DrawIndexedIndirect,
++    BeginQuery, EndQuery, ResetQueryPool, CopyQueryPoolResults, WriteTimestamp,
+     SetStencilCompareMask, SetStencilWriteMask, SetStencilReference, ClearDepthStencil,
+     PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ResolveImage, ClearColor, FillBuffer, UpdateBuffer,
+ };
++
++enum class QueryAction : u32 { Create, Destroy, Read };
++struct QueryPoolReq {
++    u64 device, pool;
++    QueryAction action;
++    u32 type, first, count, flags, reserved;
++};
++struct QueryPoolReply {
++    u64 pool;
++    i32 result;
++    u32 reserved;
++};
++// Native values and availability are returned together. Only the ICD
++// touches the application's buffer, retaining its stride and untouched bytes.
++struct QuerySample {
++    u64 value, available;
++};
++struct QueryRecord {
++    u64 pool;
++    u32 first, argument;  // begin flags, reset count or timestamp stage
++};
++struct QueryCopy {
++    u64 pool, dst, offset, stride;
++    u32 first, count, flags, reserved;
++};
++static_assert(sizeof(QueryPoolReq) == 40 && sizeof(QueryPoolReply) == 16);
++static_assert(sizeof(QuerySample) == 16 && sizeof(QueryRecord) == 16 && sizeof(QueryCopy) == 48);
++constexpr u32 kMaxQueryResults = (kMaxQueryBytes - sizeof(QueryPoolReply)) / sizeof(QuerySample);
+ 
+ struct Record {
+     RecordOp op;
+@@ -1001,6 +1031,7 @@
+     case Op::FenceArray:
+     case Op::PipelineObjects:
+     case Op::CreateComputePipeline:
++    case Op::QueryPool:
+     case Op::Descriptors: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+@@ -1120,7 +1151,9 @@
+     u32 max_framebuffer_height;
+     u32 framebuffer_color_samples, framebuffer_depth_samples, framebuffer_stencil_samples, framebuffer_empty_samples;
+     u32 sampled_color_samples, sampled_integer_samples, sampled_depth_samples, sampled_stencil_samples;
+-    u32 max_sample_mask_words, reserved;
++    u32 max_sample_mask_words, timestamp_all_stages;
++    float timestamp_period;
++    u32 reserved;
+     u32 discrete_queue_priorities;
+     float point_size_granularity;
+     float line_width_granularity;
+@@ -1131,7 +1164,7 @@
+     u64 optimal_buffer_copy_row_pitch_alignment;
+     u64 non_coherent_atom_size;
+ };
+-static_assert(sizeof(GraphicsLimitsPayload) == 176);
++static_assert(sizeof(GraphicsLimitsPayload) == 184);
+ 
+ struct DescriptorLimitsPayload {
+     u32 max_image_dimension_cube;
+@@ -1177,7 +1210,7 @@
+     DescriptorLimitsPayload descriptors;
+     ComputeLimits compute;
+ };
+-static_assert(sizeof(PhysicalDevicePropsPayload) == 632);
++static_assert(sizeof(PhysicalDevicePropsPayload) == 640);
+ 
+ struct QueueFamilyPropsPayload {
+     u32 queue_flags;
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -39,6 +39,7 @@
+ using PFN_vkVoidFunction = void (*)();
+ 
+ constexpr VkResult VK_SUCCESS = 0;
++constexpr VkResult VK_NOT_READY = 1;
+ constexpr VkResult VK_TIMEOUT = 2;
+ constexpr VkResult VK_INCOMPLETE = 5;
+ constexpr VkResult VK_ERROR_OUT_OF_HOST_MEMORY = -1;
+@@ -569,6 +570,8 @@
+     l.framebufferNoAttachmentsSampleCounts = p.graphics.framebuffer_empty_samples;
+     l.maxColorAttachments = 1;
+     l.maxSampleMaskWords = p.graphics.max_sample_mask_words;
++    l.timestampComputeAndGraphics = p.graphics.timestamp_all_stages;
++    l.timestampPeriod = p.graphics.timestamp_period;
+     l.lineWidthRange[0] = l.lineWidthRange[1] = 1.0f;
+     l.pointSizeRange[0] = l.pointSizeRange[1] = 1.0f;
+ }
+@@ -942,6 +945,7 @@
+ }
+ 
+ #include "icd_fences.hpp"
++#include "icd_queries.hpp"
+ 
+ VkResult VKAPI_CALL pnt_vkCreateSemaphore(VkInstance device, const void*, const void*, uint64_t* pSemaphore) {
+     if (!device || !pSemaphore) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -1425,6 +1429,22 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDevice);
+     if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDeviceProcAddr);
++    if (std::strcmp(name, "vkCreateQueryPool") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateQueryPool);
++    if (std::strcmp(name, "vkDestroyQueryPool") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyQueryPool);
++    if (std::strcmp(name, "vkGetQueryPoolResults") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetQueryPoolResults);
++    if (std::strcmp(name, "vkCmdBeginQuery") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBeginQuery);
++    if (std::strcmp(name, "vkCmdEndQuery") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdEndQuery);
++    if (std::strcmp(name, "vkCmdResetQueryPool") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdResetQueryPool);
++    if (std::strcmp(name, "vkCmdCopyQueryPoolResults") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyQueryPoolResults);
++    if (std::strcmp(name, "vkCmdWriteTimestamp") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdWriteTimestamp);
+     if (std::strcmp(name, "vkCreatePipelineCache") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreatePipelineCache);
+     if (std::strcmp(name, "vkDestroyPipelineCache") == 0)
+diff --git a/driver/vulkan/icd_queries.hpp b/driver/vulkan/icd_queries.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_queries.hpp
+@@ -0,0 +1,100 @@
++struct VkQueryPoolCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint32_t queryType, queryCount;
++    VkFlags pipelineStatistics;
++};
++
++VkResult VKAPI_CALL pnt_vkCreateQueryPool(VkInstance device, const VkQueryPoolCreateInfoAbi* ci,
++                                         const void*, uint64_t* pool) {
++    using namespace pntvk;
++    if (!device || !pool || !ci) return VK_ERROR_INITIALIZATION_FAILED;
++    *pool = 0;
++    if (ci->flags || (ci->queryType != 0 && ci->queryType != 2)) return VK_ERROR_FEATURE_NOT_PRESENT;
++    ObjectQuery query;
++    query.append(QueryPoolReq{handle_of(device), 0, QueryAction::Create, ci->queryType, 0, ci->queryCount, 0, 0});
++    QueryPoolReply reply{};
++    const auto rc = query.send(Op::QueryPool, &reply, sizeof(reply));
++    if (rc != VK_SUCCESS) return rc;
++    *pool = reply.pool;
++    return reply.result;
++}
++
++void VKAPI_CALL pnt_vkDestroyQueryPool(VkInstance device, uint64_t pool, const void*) {
++    if (!device || !pool) return;
++    ObjectQuery query;
++    query.append(pntvk::QueryPoolReq{handle_of(device), pool, pntvk::QueryAction::Destroy, 0, 0, 0, 0, 0});
++    query.send(pntvk::Op::QueryPool, nullptr, 0);
++}
++
++VkResult VKAPI_CALL pnt_vkGetQueryPoolResults(VkInstance device, uint64_t pool, uint32_t first, uint32_t count,
++                                             size_t size, void* data, VkDeviceSize stride, VkFlags flags) {
++    using namespace pntvk;
++    if (!device || !pool || !data || first > UINT32_MAX - count) return VK_ERROR_INITIALIZATION_FAILED;
++    if (flags & ~15u) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (!count) return VK_SUCCESS;
++    const size_t unit = (flags & 1) ? 8 : 4;
++    const bool wait = flags & 2, availability = flags & 4, partial = flags & 8;
++    const size_t bytes = unit * (availability ? 2 : 1);
++    if (size < bytes || (count > 1 && (stride < bytes || stride > (size - bytes) / (count - 1))))
++        return VK_ERROR_INITIALIZATION_FAILED;
++    auto* dst = static_cast<uint8_t*>(data);
++    VkResult overall = VK_SUCCESS;
++    std::vector<uint8_t> response(sizeof(QueryPoolReply) + std::min(count, kMaxQueryResults) * sizeof(QuerySample));
++    for (u32 offset = 0; offset < count;) {
++        const u32 n = std::min(count - offset, kMaxQueryResults);
++        ObjectQuery query;
++        query.append(QueryPoolReq{handle_of(device), pool, QueryAction::Read, 0, first + offset, n, flags, 0});
++        for (;;) {
++            const auto rc = query.send(Op::QueryPool, response.data(), u32(sizeof(QueryPoolReply) + n * sizeof(QuerySample)));
++            if (rc != VK_SUCCESS) return rc;
++            QueryPoolReply reply{};
++            std::memcpy(&reply, response.data(), sizeof(reply));
++            if (reply.result != VK_SUCCESS && reply.result != VK_NOT_READY) return reply.result;
++            // A different thread may still need the same channel to submit
++            // or signal work. Never block the daemon on VK_QUERY_RESULT_WAIT_BIT.
++            if (wait && reply.result == VK_NOT_READY) {
++                Sleep(1);
++                continue;
++            }
++            if (reply.result != VK_SUCCESS) overall = reply.result;
++            for (u32 i = 0; i < n; ++i) {
++                QuerySample sample{};
++                std::memcpy(&sample, response.data() + sizeof(reply) + i * sizeof(sample), sizeof(sample));
++                auto* out = dst + static_cast<size_t>((offset + i) * stride);
++                if (sample.available || partial) std::memcpy(out, &sample.value, unit);
++                if (availability) std::memcpy(out + unit, &sample.available, unit);
++            }
++            break;
++        }
++        offset += n;
++    }
++    return overall;
++}
++
++void VKAPI_CALL pnt_vkCmdBeginQuery(VkInstance cmd, uint64_t pool, uint32_t query, VkFlags flags) {
++    if (!cmd) return;
++    auto* obj = static_cast<CommandObject*>(cmd);
++    if (flags) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);  // occlusionQueryPrecise is not enabled
++    obj->append(pntvk::RecordOp::BeginQuery, pntvk::QueryRecord{pool, query, flags});
++}
++
++void VKAPI_CALL pnt_vkCmdEndQuery(VkInstance cmd, uint64_t pool, uint32_t query) {
++    if (cmd) static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::EndQuery, pntvk::QueryRecord{pool, query, 0});
++}
++
++void VKAPI_CALL pnt_vkCmdResetQueryPool(VkInstance cmd, uint64_t pool, uint32_t first, uint32_t count) {
++    if (cmd) static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::ResetQueryPool, pntvk::QueryRecord{pool, first, count});
++}
++
++void VKAPI_CALL pnt_vkCmdWriteTimestamp(VkInstance cmd, uint32_t stage, uint64_t pool, uint32_t query) {
++    if (cmd) static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::WriteTimestamp, pntvk::QueryRecord{pool, query, stage});
++}
++
++void VKAPI_CALL pnt_vkCmdCopyQueryPoolResults(VkInstance cmd, uint64_t pool, uint32_t first, uint32_t count,
++                                            uint64_t dst, VkDeviceSize offset, VkDeviceSize stride, VkFlags flags) {
++    if (!cmd) return;
++    static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::CopyQueryPoolResults,
++                                            pntvk::QueryCopy{pool, dst, offset, stride, first, count, flags, 0});
++}
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -169,6 +169,7 @@
+ #include "submission.hpp"
+ #include "pipeline_cache.hpp"
+ #include "compute.hpp"
++#include "queries.hpp"
+ 
+ struct VulkanDaemon final : ControlHandler, Backend {
+     Header* header = nullptr;
+@@ -193,6 +194,7 @@
+     DescriptorResources descriptors;
+     SubmissionDecoder submit_decoder;
+     PipelineObjects pipeline_objects;
++    QueryPools queries;
+     HandleTable<PipelineState> pipelines;
+     HandleTable<CommandBufferState> command_buffers;
+     u32 next_mem_id = 1;
+@@ -521,6 +523,10 @@
+             p.graphics.viewport_sub_pixel_bits = limits.viewportSubPixelBits;
+             p.graphics.max_framebuffer_width = limits.maxFramebufferWidth;
+             p.graphics.max_framebuffer_height = limits.maxFramebufferHeight;
++            if (st->queue.timestampValidBits) {
++                p.graphics.timestamp_period = limits.timestampPeriod;
++                p.graphics.timestamp_all_stages = limits.timestampComputeAndGraphics;
++            }
+             p.graphics.max_sample_mask_words = std::min(2u, limits.maxSampleMaskWords);
+             p.graphics.framebuffer_color_samples = sample_counts(limits, limits.framebufferColorSampleCounts);
+             p.graphics.framebuffer_depth_samples = sample_counts(limits, limits.framebufferDepthSampleCounts);
+@@ -552,6 +558,7 @@
+             p.queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT;
+             if (st->compute()) p.queue_flags |= VK_QUEUE_COMPUTE_BIT;
+             p.queue_count = 1;
++            p.timestamp_valid_bits = st->queue.timestampValidBits;
+             p.min_image_transfer_granularity[0] = st->queue.minImageTransferGranularity.width;
+             p.min_image_transfer_granularity[1] = st->queue.minImageTransferGranularity.height;
+             p.min_image_transfer_granularity[2] = st->queue.minImageTransferGranularity.depth;
+@@ -671,6 +678,7 @@
+                 for (auto& p : command_pools.take_if(owned)) vkDestroyCommandPool(p->device, p->pool, nullptr);
+                 for (auto& pl : pipelines.take_if(owned)) vkDestroyPipeline(pl->device, pl->pipeline, nullptr);
+                 for (auto& lo : pipeline_layouts.take_if(owned)) vkDestroyPipelineLayout(lo->device, lo->layout, nullptr);
++                queries.destroy_device(dh);
+                 st->scratch.destroy(st->device);
+                 descriptors.destroy_device(dh);
+                 pipeline_objects.destroy_device(dh);
+@@ -716,6 +724,7 @@
+             std::memcpy(out.data(), &res, sizeof(res));
+             return 0;
+         }
++        case Op::QueryPool: return queries.control(*this, {in, in_size}, out);
+         case Op::PipelineObjects: return pipeline_objects.control(*this, {in, in_size}, out);
+         case Op::CreateShaderModule: {
+             if (in_size < sizeof(CreateShaderModuleReq)) return -1;
+diff --git a/driver/vulkan/queries.hpp b/driver/vulkan/queries.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/queries.hpp
+@@ -0,0 +1,168 @@
++// Native Vulkan 1.0 occlusion and timestamp queries each return one value.
++// Pipeline statistics and precise occlusion require separate device features.
++struct QueryPoolState {
++    u64 owner_device = 0;
++    VkDevice device = VK_NULL_HANDLE;
++    VkQueryPool pool = VK_NULL_HANDLE;
++    VkQueryType type = VK_QUERY_TYPE_OCCLUSION;
++    u32 count = 0;
++
++    bool range(u32 first, u32 n) const { return n && first < count && n <= count - first; }
++    bool flags(u32 value) const {
++        return !(value & ~15u) && (type != VK_QUERY_TYPE_TIMESTAMP || !(value & VK_QUERY_RESULT_PARTIAL_BIT));
++    }
++};
++
++struct QueryPools {
++    HandleTable<QueryPoolState> pools;
++
++    void destroy_device(u64 device) {
++        for (auto& p : pools.take_if([=](const auto& state) { return state.owner_device == device; }))
++            vkDestroyQueryPool(p->device, p->pool, nullptr);
++    }
++
++    template<class Host>
++    int control(Host& host, RecordReader r, std::vector<u8>& out) {
++        QueryPoolReq req{};
++        if (!r.take(req) || r.left) return -1;
++        auto dev = host.devices.get(req.device);
++        if (!dev) return -1;
++        QueryPoolReply reply{};
++        if (req.action == QueryAction::Create) {
++            if (!req.count || (req.type != VK_QUERY_TYPE_OCCLUSION && req.type != VK_QUERY_TYPE_TIMESTAMP)) return -1;
++            if (req.type == VK_QUERY_TYPE_TIMESTAMP && !dev->physical->queue.timestampValidBits) {
++                reply.result = VK_ERROR_FEATURE_NOT_PRESENT;
++            } else {
++                auto p = std::make_shared<QueryPoolState>();
++                p->owner_device = req.device;
++                p->device = dev->device;
++                p->type = VkQueryType(req.type);
++                p->count = req.count;
++                VkQueryPoolCreateInfo info{};
++                info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++                info.queryType = p->type;
++                info.queryCount = p->count;
++                reply.result = vkCreateQueryPool(p->device, &info, nullptr, &p->pool);
++                if (reply.result == VK_SUCCESS && !(reply.pool = pools.insert(p))) {
++                    vkDestroyQueryPool(p->device, p->pool, nullptr);
++                    reply.result = VK_ERROR_OUT_OF_HOST_MEMORY;
++                }
++            }
++            out.resize(sizeof(reply));
++        } else {
++            auto p = pools.get(req.pool);
++            if (!p || p->owner_device != req.device) return -1;
++            if (req.action == QueryAction::Destroy) {
++                pools.erase(req.pool);
++                vkDestroyQueryPool(p->device, p->pool, nullptr);
++                return 0;
++            }
++            if (req.action != QueryAction::Read || req.count > kMaxQueryResults ||
++                !p->range(req.first, req.count) || !p->flags(req.flags)) return -1;
++            std::vector<QuerySample> samples(req.count);
++            VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
++            if (!(req.flags & VK_QUERY_RESULT_WAIT_BIT)) flags |= req.flags & VK_QUERY_RESULT_PARTIAL_BIT;
++            const auto size = samples.size() * sizeof(QuerySample);
++            reply.result = vkGetQueryPoolResults(p->device, p->pool, req.first, req.count, size,
++                                                 samples.data(), sizeof(QuerySample), flags);
++            if (reply.result == VK_SUCCESS && !(flags & VK_QUERY_RESULT_PARTIAL_BIT) &&
++                std::any_of(samples.begin(), samples.end(), [](const auto& slot) { return !slot.available; }))
++                reply.result = VK_NOT_READY;
++            out.resize(sizeof(reply) + size);
++            std::memcpy(out.data() + sizeof(reply), samples.data(), size);
++        }
++        std::memcpy(out.data(), &reply, sizeof(reply));
++        return 0;
++    }
++
++    // Maleoon 916 and 920 can lose the first two 64-bit timestamp results
++    // at the head of a large buffer. On 920 a range starting at an odd query
++    // with an even count can also lose the last result. Reserve leading
++    // padding and split the first query into its own aligned slot in that case.
++    static bool stage_timestamps(LogicalDeviceState& dev, VkCommandBuffer cmd, const QueryCopy& q,
++                                 VkQueryPool pool, VkBuffer dst, bool split_odd) {
++        auto& scratch = dev.scratch;
++        if (!scratch.ensure(dev.device, dev.physical->memory)) return false;
++        constexpr u32 chunk = (TransferScratch::capacity - 64) / 8;
++        for (u32 offset = 0; offset < q.count;) {
++            const u32 n = std::min(chunk, q.count - offset);
++            const u32 first = q.first + offset;
++            const bool split = split_odd && (first & 1) && !(n & 1);
++            const u64 at = q.offset + u64(offset) * 8;
++            const VkBufferCopy copies[]{{16, at, split ? 8 : u64(n) * 8}, {32, at + 8, u64(n - 1) * 8}};
++            scratch.barrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT);
++            vkCmdCopyQueryPoolResults(cmd, pool, first, split ? 1 : n, scratch.buffer, 16, 8, q.flags);
++            if (split) vkCmdCopyQueryPoolResults(cmd, pool, first + 1, n - 1, scratch.buffer, 32, 8, q.flags);
++            scratch.barrier(cmd, VK_ACCESS_TRANSFER_READ_BIT);
++            vkCmdCopyBuffer(cmd, scratch.buffer, dst, split ? 2 : 1, copies);
++            offset += n;
++        }
++        return true;
++    }
++
++    template<class Host>
++    bool copy(Host& host, u64 device, VkCommandBuffer cmd, CommandUsage& usage, RecordReader r) {
++        QueryCopy q{};
++        if (!r.take(q) || r.left) return false;
++        auto p = pools.get(q.pool);
++        auto dst = host.buffers.get(q.dst);
++        if (!p || !dst || p->owner_device != device || dst->owner_device != device ||
++            !p->range(q.first, q.count) || !p->flags(q.flags)) return false;
++        const u64 unit = q.flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
++        const u64 bytes = unit * (q.flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? 2 : 1);
++        if (q.count == 1) q.stride = bytes;
++        if (q.offset > dst->size || bytes > dst->size - q.offset || (q.offset | q.stride) % unit ||
++            q.stride < bytes || q.count - 1 > (dst->size - q.offset - bytes) / q.stride) return false;
++        if (dst->range.memory) {
++            const bool incomplete = !(q.flags & (VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_PARTIAL_BIT |
++                                                   VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
++            const auto track = [&](MemorySlice span) {
++                // Preserve prior host writes if the GPU skips an unavailable query.
++                if (incomplete) usage.reads.add(span);
++                usage.writes.add(span);
++            };
++            if (q.stride == bytes) track(dst->range.sub(q.offset, bytes * q.count));
++            else for (u32 i = 0; i < q.count; ++i) track(dst->range.sub(q.offset + q.stride * i, bytes));
++        }
++        if (p->type == VK_QUERY_TYPE_TIMESTAMP && q.stride == 8 &&
++            q.flags == (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)) {
++            auto dev = host.devices.get(device);
++            if (!dev) return false;
++            const auto& props = dev->physical->props;
++            const bool split = maleoon_920(props) && (q.first & 1) && !(q.count & 1);
++            const bool head = dst->size > 32 * 1024 && q.offset < 16;
++            if (split || (head && (maleoon_916(props) || maleoon_920(props))))
++                return stage_timestamps(*dev, cmd, q, p->pool, dst->buffer, split);
++        }
++        vkCmdCopyQueryPoolResults(cmd, p->pool, q.first, q.count, dst->buffer, q.offset, q.stride, q.flags);
++        return true;
++    }
++
++    template<class Host>
++    bool record(Host& host, u64 device, VkCommandBuffer cmd, CommandUsage& usage, RecordOp op, RecordReader r) {
++        if (op == RecordOp::CopyQueryPoolResults) return copy(host, device, cmd, usage, r);
++        QueryRecord q{};
++        if (!r.take(q) || r.left) return false;
++        auto p = pools.get(q.pool);
++        if (!p || p->owner_device != device || !p->range(q.first, 1)) return false;
++        switch (op) {
++        case RecordOp::BeginQuery:
++            if (p->type != VK_QUERY_TYPE_OCCLUSION || q.argument) return false;
++            vkCmdBeginQuery(cmd, p->pool, q.first, q.argument);
++            return true;
++        case RecordOp::EndQuery:
++            if (p->type != VK_QUERY_TYPE_OCCLUSION) return false;
++            vkCmdEndQuery(cmd, p->pool, q.first);
++            return true;
++        case RecordOp::ResetQueryPool:
++            if (!p->range(q.first, q.argument)) return false;
++            vkCmdResetQueryPool(cmd, p->pool, q.first, q.argument);
++            return true;
++        case RecordOp::WriteTimestamp:
++            if (p->type != VK_QUERY_TYPE_TIMESTAMP || !q.argument || (q.argument & (q.argument - 1))) return false;
++            vkCmdWriteTimestamp(cmd, VkPipelineStageFlagBits(q.argument), p->pool, q.first);
++            return true;
++        default: return false;
++        }
++    }
++};
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -151,7 +151,7 @@
+             // On this Maleoon 916 revision, float-depth copies also overwrite
+             // bytes before bufferOffset (back to a 4 KiB boundary) and row
+             // padding. Even a page-aligned region may have non-tight rows.
+-            if (p.vendorID == 0x19e5 && p.deviceID == 0x10011000 && p.driverVersion == 0x95b44066) {
++            if (maleoon_916(p)) {
+                 for (const auto& region : regions) {
+                     if (region.imageSubresource.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT) {
+                         vkCmdCopyImageToBuffer(cmd, image.image, layout, dst, 1, &region);
+@@ -302,6 +302,12 @@
+             }
+             return true;
+         }
++        case RecordOp::BeginQuery:
++        case RecordOp::EndQuery:
++        case RecordOp::ResetQueryPool:
++        case RecordOp::WriteTimestamp:
++        case RecordOp::CopyQueryPoolResults:
++            return host.queries.record(host, batch.device, cmd, usage, op, r);
+         case RecordOp::SetStencilCompareMask:
+         case RecordOp::SetStencilWriteMask:
+         case RecordOp::SetStencilReference: {
+diff --git a/driver/vulkan/transfer_scratch.hpp b/driver/vulkan/transfer_scratch.hpp
+--- a/driver/vulkan/transfer_scratch.hpp
++++ b/driver/vulkan/transfer_scratch.hpp
+@@ -1,3 +1,10 @@
++inline bool maleoon_916(const VkPhysicalDeviceProperties& p) {
++    return p.vendorID == 0x19e5 && p.deviceID == 0x10011000 && p.driverVersion == 0x95b44066;
++}
++inline bool maleoon_920(const VkPhysicalDeviceProperties& p) {
++    return p.vendorID == 0x19e5 && p.deviceID == 0x20001000 && p.driverVersion == 0xb910b669;
++}
++
+ // One native queue per logical device. Only copies requiring a driver
+ // workaround allocate this buffer, and the same storage can serve repeated
+ // or simultaneous submissions thanks to transfer-to-transfer dependencies.
