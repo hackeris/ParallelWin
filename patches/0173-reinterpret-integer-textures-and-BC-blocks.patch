@@ -1,0 +1,91 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -533,6 +533,7 @@
+         if (d.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) r |= Depth;
+         if (p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) r |= Vertex;
+         if (x.block > 1) r &= Sampled | Filtered;
++        if (x.decode) r |= Decoded;
+         g_header->formats[i] = r;
+         if (x.block > 1 && !(r & Sampled)) log("[gpu] block format %u is missing", i);
+     }
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -52,7 +52,7 @@
+     Slice memory;     // a buffer's, a staging or dynamic texture's
+     Slice shown;      // of a swap chain's last buffer: the frame that is on the screen, as the present has copied it
+     u32 busy;         // the last submission that uses a staging resource
+-    u32 depth_readback;  // the last submission that packs depth and stencil into staging memory
++    u32 cpu_hazard;  // last GPU transfer or deferred CPU packing touching this staging memory
+     u32 mapped;       // which part of a dynamic texture
+     Surface* surface;
+     UINT opened;      // the kernel's handle, of a texture that another device has made
+@@ -583,6 +583,23 @@
+         q = r.linear(sub);
+         return q.offset + z * q.slice + y / f.block * q.row + x / f.block * f.bytes;
+     };
++    // A 64/128-bit integer texel and a BC block of equal size can be
++    // reinterpreted by a copy. Offsets are local to each image. Width
++    // and height in a D3D box are always in source texels.
++    auto decoded = [&](const Resource& r) {
++        const auto& caps = u.c.header();
++        return r.format < sizeof caps.formats && (caps.formats[r.format] & Decoded);
++    };
++    const auto src = format_info(from.format), dst = format_info(to.format);
++    const bool reinterpret = src.block != dst.block;
++    if (reinterpret && src.bytes != dst.bytes) return;
++    u32 tw = w, th = h;
++    if (reinterpret) {
++        auto part = to.part(to_sub % to.mips);
++        if (x >= part.w || y >= part.h) return;
++        tw = min_u(((w + src.block - 1) / src.block) * dst.block, part.w - x);
++        th = min_u(((h + src.block - 1) / src.block) * dst.block, part.h - y);
++    }
+     Resource::Part q;
+     if (to.staging && from.staging) {
+         u.c.wait(from.busy);
+@@ -592,18 +609,38 @@
+         u32 at = offset(from, from_sub, u32(b.left), u32(b.top), u32(b.front), q), dst = offset(to, to_sub, x, y, z, r);
+         copy_rows(u.c.at(to.memory) + dst, r.row, r.slice, u.c.at(from.memory) + at, q.row, q.slice, (w + f.block - 1) / f.block * f.bytes, (h + f.block - 1) / f.block, d);
+     } else if (to.staging) {
++        if (decoded(from) && to.cpu_hazard && !u.c.wait(to.cpu_hazard))
++            return u.d.error(HRESULT(0x887A0005));
+         u32 at = offset(to, to_sub, x, y, z, q);
+         transfer(u, Op::ImageReadback, from, from_sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, to.memory.place(at), q.row, q.slice);
+         to.busy = u.c.serial();
+-        if (packed_depth_stencil(from.format)) to.depth_readback = to.busy;
++        if (!decoded(from)) to.cpu_hazard = to.busy;
+     } else if (from.staging) {
+-        // The renderer packs a depth-stencil readback after its GPU copy completes.
+-        // Wait for that CPU work before asking it to unpack the same staging memory.
+-        if (packed_depth_stencil(to.format) && !u.c.wait(from.depth_readback))
++        // BC unpack and depth/stencil conversion consume staging bytes on
++        // the CPU. A GPU readback into that slice may still be in flight.
++        if ((decoded(to) || packed_depth_stencil(to.format)) && from.cpu_hazard && !u.c.wait(from.cpu_hazard))
+             return u.d.error(HRESULT(0x887A0005));  // DXGI_ERROR_DEVICE_REMOVED
+         u32 at = offset(from, from_sub, u32(b.left), u32(b.top), u32(b.front), q);
+-        transfer(u, Op::ImageUpload, to, to_sub, x, y, z, w, h, d, from.memory.place(at), q.row, q.slice);
++        transfer(u, Op::ImageUpload, to, to_sub, x, y, z, tw, th, d, from.memory.place(at), q.row, q.slice);
+         from.busy = u.c.serial();
++        if (!decoded(to)) from.cpu_hazard = from.busy;
++    } else if (reinterpret && (decoded(from) || decoded(to))) {
++        // Only emulated BC needs a bridge. Native BC copies below stay on the GPU.
++        // A decoded source already has the original blocks on the CPU. The
++        // reverse direction must retire GPU writes before unpacking the blocks.
++        const u32 row = (w + src.block - 1) / src.block * src.bytes;
++        const u64 slice = u64(row) * ((h + src.block - 1) / src.block);
++        if (!slice || slice > 0xffffffffu / d) return u.d.error(E_OUTOFMEMORY);
++        Slice tmp = u.c.take(u32(slice * d), decoded(from) ? Upload : Readback);
++        if (!tmp) return u.d.error(E_OUTOFMEMORY);
++        transfer(u, Op::ImageReadback, from, from_sub, u32(b.left), u32(b.top), u32(b.front),
++                 w, h, d, tmp.place(), row, u32(slice));
++        if (decoded(to) && !u.c.wait(u.c.serial())) {
++            u.c.give(tmp);
++            return u.d.error(HRESULT(0x887A0005));
++        }
++        transfer(u, Op::ImageUpload, to, to_sub, x, y, z, tw, th, d, tmp.place(), row, u32(slice));
++        u.c.give(tmp);
+     } else {
+         auto& k = u.add<CopyImageCmd>(Op::CopyImage);
+         k.to = to.id, k.to_mip = to_sub % to.mips, k.to_layer = to_sub / to.mips, k.x = x, k.y = y, k.z = z;

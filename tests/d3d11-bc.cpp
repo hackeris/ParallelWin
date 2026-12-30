@@ -103,6 +103,58 @@ bool exercise(ID3D11Device* device, ID3D11DeviceContext* ctx, DXGI_FORMAT format
     ctx->CopyResource(stage.p, src.p);
     return compare(2);
 }
+
+// D3D10.1 and above can reinterpret one integer texel as one BC block.
+// This is a bit copy even when the physical image stores decoded texels.
+bool reinterpret_copy(ID3D11Device* dev, ID3D11DeviceContext* ctx, DXGI_FORMAT format, UINT block) {
+    constexpr UINT width = 8, height = 4;
+    const UINT pitch = width * block;
+    Bytes bytes(height * pitch);
+    for (UINT i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t((i * 19 + i / 8) ^ 0x39);
+    D3D11_SUBRESOURCE_DATA init{bytes.data(), pitch, UINT(bytes.size())};
+    D3D11_TEXTURE2D_DESC raw{width, height, 1, 1, block == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT,
+                            {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    D3D11_TEXTURE2D_DESC bc = raw;
+    bc.Format = format;
+    bc.Width *= 4;
+    bc.Height *= 4;
+    Object<ID3D11Texture2D> integer, compressed, result, staging, packed;
+    if (!check(dev->CreateTexture2D(&raw, &init, &integer.p), "Create integer") ||
+        !check(dev->CreateTexture2D(&bc, nullptr, &compressed.p), "Create compressed") ||
+        !check(dev->CreateTexture2D(&raw, nullptr, &result.p), "Create result")) return false;
+    raw.Usage = bc.Usage = D3D11_USAGE_STAGING;
+    raw.BindFlags = bc.BindFlags = 0;
+    raw.CPUAccessFlags = bc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+    if (!check(dev->CreateTexture2D(&raw, nullptr, &staging.p), "Create staging integer") ||
+        !check(dev->CreateTexture2D(&bc, nullptr, &packed.p), "Create staging compressed")) return false;
+
+    auto verify = [&](UINT phase, ID3D11Texture2D* texture) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (!check(ctx->Map(texture, 0, D3D11_MAP_READ, 0, &m), "Map integer copy")) return false;
+        bool matches = m.RowPitch >= pitch;
+        for (UINT y = 0; matches && y < height; ++y)
+            matches = !std::memcmp(static_cast<const uint8_t*>(m.pData) + y * m.RowPitch, bytes.data() + y * pitch, pitch);
+        ctx->Unmap(texture, 0);
+        if (!matches) std::printf("reinterpret format=%u phase=%u mismatch\n", UINT(format), phase);
+        return matches;
+    };
+    ctx->CopyResource(compressed.p, integer.p);
+    ctx->CopyResource(staging.p, compressed.p);
+    if (!verify(0, staging.p)) return false;
+    ctx->CopyResource(result.p, compressed.p);
+    ctx->CopyResource(packed.p, result.p);
+    if (!verify(1, packed.p)) return false;
+    ctx->CopyResource(compressed.p, staging.p);
+    ctx->CopyResource(result.p, packed.p);
+    const D3D11_BOX pixels{3, 2, 0, 6, 4, 1};
+    ctx->CopySubresourceRegion(compressed.p, 0, 4, 4, 0, integer.p, 0, &pixels);
+    const D3D11_BOX blocks{4, 4, 0, 16, 12, 1};
+    ctx->CopySubresourceRegion(result.p, 0, 0, 0, 0, compressed.p, 0, &blocks);
+    ctx->CopyResource(staging.p, result.p);
+    for (UINT i = 0; i < 2; ++i)
+        std::memcpy(bytes.data() + i * pitch, bytes.data() + (i + 2) * pitch + 3 * block, 3 * block);
+    return verify(2, staging.p);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -122,6 +174,11 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("D3D11 BC formats=21 failures=%u\n", failures);
+    for (UINT type : {71u, 74u, 77u, 80u, 81u, 83u, 84u}) {
+        bool ok = reinterpret_copy(dev.p, ctx.p, DXGI_FORMAT(type), type == 71 || type == 80 || type == 81 ? 8 : 16);
+        std::printf("BC reinterpret=%u %s\n", type, ok ? "OK" : "FAIL");
+        if (!ok) ++failures;
+    }
     std::puts(failures ? "D3D11_BC_FAIL" : "D3D11_BC_OK");
     return failures ? 1 : 0;
 }
