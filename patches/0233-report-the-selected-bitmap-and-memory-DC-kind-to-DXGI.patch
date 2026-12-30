@@ -1,0 +1,72 @@
+diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
+--- a/kernel/src/win32k/dc.cpp
++++ b/kernel/src/win32k/dc.cpp
+@@ -87,9 +87,12 @@
+     d->memory = memory;
+     d->user = new_dc_attr();
+     update_matrix(*d);
+-    d->bitmap = memory ? stock_object(21) : 0;
++    // A compatible DC starts on the stock bitmap. A DXGI surface DC
++    // starts with the caller's actual bitmap already selected.
++    if (memory && d->surface) d->bitmap = d->surface->handle;
+     d->font = stock_object(13);
+     gdi_insert(d);
++    if (memory && d->surface && !d->surface->stock) d->surface->selected_into = d->handle;
+     return d;
+ }
+ 
+@@ -513,11 +516,11 @@
+ 
+ NTSYS(NtGdiGetDCDpiScaleValue) { return 1; }
+ 
+-// NtGdiGetDCDword(hdc, index, *result): 7 = LAYOUT_*, ...; the rest zero here
++// NtGdiGetDCDword(hdc, index, *result). GetObjectType queries GdiGetIsMemDc.
+ NTSYS(NtGdiGetDCDword) {
+     auto d = dc_get(c.arg(0));
+     if (!d || !c.arg(2)) return 0;
+-    *gp<u32>(c.arg(2)) = c.arg32(1) == 7 ? d->dir : 0;
++    *gp<u32>(c.arg(2)) = c.arg32(1) == 7 && d->memory;
+     return 1;
+ }
+ 
+diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
+--- a/kernel/src/win32k/gdi.hpp
++++ b/kernel/src/win32k/gdi.hpp
+@@ -49,6 +49,7 @@
+     u64 dib_bits = 0;
+     u32 dib_stride = 0;  // bytes
+     bool bottom_up = false, shadow = false;
++    bool from_dxgk = false;  // D3DKMTCreateDCFromMemory, no DIB header supplied
+     std::vector<u32> colors;  // of an indexed DIB, as pixels
+     u32 masks[3] = {0x7C00, 0x3E0, 0x1F};
+     void load();
+diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
+--- a/kernel/src/win32k/dxgk.cpp
++++ b/kernel/src/win32k/dxgk.cpp
+@@ -920,7 +920,8 @@
+     b->height = gp<i32>(p + 0xC)[1];
+     b->dib_bits = *gp<u64>(p);
+     b->dib_stride = gp<u32>(p + 0xC)[2];
+-    if (b->width <= 0 || b->height <= 0 || b->dib_stride < u32(b->width) * 4) return st::INVALID_PARAMETER;
++    if (b->width <= 0 || b->height <= 0 || b->dib_stride < u64(b->width) * 4) return st::INVALID_PARAMETER;
++    b->from_dxgk = true;
+     *gp<u64>(p + 0x30) = gdi_insert(b);
+     *gp<u64>(p + 0x28) = new_dc(b, true)->handle;
+     return st::SUCCESS;
+diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
+--- a/kernel/src/win32k/draw.cpp
++++ b/kernel/src/win32k/draw.cpp
+@@ -1049,9 +1049,11 @@
+             auto put = [&](int at, u32 v) { std::memcpy(dib + at, &v, 4); };
+             put(0x20, 40);
+             put(0x24, static_cast<u32>(b->width));
+-            put(0x28, static_cast<u32>(b->bottom_up ? b->height : -b->height));
++            // KMT storage is top-down. Its synthetic BI_RGB header
++            // reports the bitmap height and no compressed payload size.
++            put(0x28, static_cast<u32>(b->from_dxgk || b->bottom_up ? b->height : -b->height));
+             put(0x2c, 1 | (u32(b->bpp) << 16));
+-            put(0x34, b->dib_stride * static_cast<u32>(b->height));
++            if (!b->from_dxgk) put(0x34, b->dib_stride * static_cast<u32>(b->height));
+             std::memcpy(gp<void>(buf), dib, 0x68);
+             return 0x68;
+         }
