@@ -1,0 +1,139 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -3526,6 +3526,15 @@
+     return format;
+ }
+ 
++u32 uav_clear_color(u32 format, const ClearCmd& command, VkClearColorValue& value) {
++    if (command.flags & 1) {
++        std::memcpy(value.uint32, command.u, sizeof(value.uint32));
++        return uint_clear_format(format, value);
++    }
++    std::memcpy(value.float32, command.f, sizeof(value.float32));
++    return format;
++}
++
+ void clear_image_uav(const View& view, const ClearCmd& command) {
+     const Image& image = *view.image;
+     const u32 mip = view.is.mip, first = view.is.first;
+@@ -3536,13 +3545,7 @@
+     const u32 count = std::min(std::max(1u, view.is.count), layers - first);
+ 
+     VkClearColorValue value{};
+-    u32 format = view.is.format;
+-    if (command.flags & 1) {
+-        std::memcpy(value.uint32, command.u, sizeof(value.uint32));
+-        format = uint_clear_format(format, value);
+-    } else {
+-        std::memcpy(value.float32, command.f, sizeof(value.float32));
+-    }
++    const u32 format = uav_clear_color(view.is.format, command, value);
+     const auto typed_format = format_of(format);
+     if (!typed_format.color || typed_format.bytes != image.format.bytes || typed_format.block != 1) {
+         log("[gpu] cannot clear UAV format %u of image format %u", view.is.format, image.is.format);
+@@ -3590,27 +3593,89 @@
+     g_dirty = true;
+     if (v->image) return clear_image_uav(*v, c);
+ 
+-    Format f = format_of(v->is.format);
+     Buffer* b = use_buffer(v->is.resource, true);
+     if (!b) return;
+-    bool raw = (v->is.flags & 1) || !f.color;
+-    u32 unit = raw ? ((v->is.flags & 1) || !b->stride ? 4 : b->stride) : f.bytes;
+-    if (!raw && f.bytes != 4) {
+-        // The texel, written out over a few hundred bytes at a time.
+-        u32 texel[4] = {c.u[0], c.u[1], c.u[2], c.u[3]};
+-        if (f.bytes < 4) {
+-            u32 m = f.bytes == 1 ? c.u[0] & 0xFF : c.u[0] & 0xFFFF;
+-            for (u32 i = f.bytes * 8; i < 32; i *= 2) m |= m << i;
+-            vkCmdFillBuffer(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + v->is.first * u64(unit), (u64(v->is.count) * unit + 3) & ~3ull, m);
++    const auto& view = v->is;
++    const auto f = format_of(view.format);
++    const bool raw = view.flags & 1, structured = !raw && !view.format;
++    const u32 unit = raw ? 4 : structured ? b->stride : f.bytes;
++    const u64 first = u64(view.first) * unit, size = u64(view.count) * unit;
++    if (!size || first > b->size || size > b->size - first) return;
++    const VkBuffer dst = g_arenas[b->at.arena].buffer;
++    const u64 offset = b->at.offset + first;
++    const bool aligned = !((offset | size) & 3);
++    // Raw and structured clears repeat the first DWORD, even across a
++    // structure with several fields. Typed clears use *each* channel.
++    if (raw || structured || multisample_family(view.format) == 39 ||
++        (aligned && !(c.u[0] | c.u[1] | c.u[2] | c.u[3]))) {
++        if (aligned) vkCmdFillBuffer(g_cmd, dst, offset, size, c.u[0]);
++        return;
++    }
++
++    VkClearColorValue value{};
++    const u32 format = uav_clear_color(view.format, c, value);
++    const auto typed = format_of(format);
++    if (!typed.color || typed.block != 1 || typed.bytes != unit) return;
++
++    // Preserve the fill fast path for packed integers and copy 32-bit
++    // channels bit for bit, including floating point NaNs and signed zero.
++    u32 texel[4]{};
++    bool packed = aligned;
++    if (c.flags & 1) {
++        const auto& u = value.uint32;
++        switch (format) {
++        case 3: case 7: case 17: case 42: std::memcpy(texel, u, unit); break;
++        case 12: texel[0] = u[0] | (u[1] << 16); texel[1] = u[2] | (u[3] << 16); break;
++        case 25: texel[0] = u[0] | (u[1] << 10) | (u[2] << 20) | (u[3] << 30); break;
++        case 30: texel[0] = u[0] | (u[1] << 8) | (u[2] << 16) | (u[3] << 24); break;
++        case 36: texel[0] = u[0] | (u[1] << 16); break;
++        case 50: texel[0] = (u[0] | (u[1] << 8)) * 0x10001u; break;
++        case 57: texel[0] = u[0] * 0x10001u; break;
++        case 62: texel[0] = u[0] * 0x1010101u; break;
++        default: packed = false; break;
++        }
++    } else {
++        const u32 family = multisample_family(format);
++        if (family == 1 || family == 5 || family == 15) std::memcpy(texel, value.float32, unit);
++        else packed = false;
++    }
++    if (packed) {
++        if (unit <= 4 || std::all_of(texel + 1, texel + unit / 4, [&](u32 u) { return u == texel[0]; })) {
++            vkCmdFillBuffer(g_cmd, dst, offset, size, texel[0]);
+             return;
+         }
+-        std::vector<u8> chunk(65536 / f.bytes * f.bytes);
+-        for (size_t i = 0; i < chunk.size(); i += f.bytes) memcpy(chunk.data() + i, texel, f.bytes);
+-        for (u64 at = 0, all = u64(v->is.count) * unit; at < all; at += chunk.size())
+-            vkCmdUpdateBuffer(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + v->is.first * u64(unit) + at, std::min<u64>(chunk.size(), all - at), chunk.data());
++        std::vector<u8> chunk(std::min<u64>(size, 65536 / unit * unit));
++        for (size_t i = 0; i < chunk.size(); i += unit) std::memcpy(chunk.data() + i, texel, unit);
++        for (u64 at = 0; at < size; at += chunk.size())
++            vkCmdUpdateBuffer(g_cmd, dst, offset + at, std::min<u64>(chunk.size(), size - at), chunk.data());
+         return;
+     }
+-    vkCmdFillBuffer(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + v->is.first * u64(unit), u64(v->is.count) * unit, c.u[0]);
++
++    // Vulkan can encode half, normalized and packed floats in a typed clear.
++    // Image-to-buffer copies also address exact R8/R16 texel ranges on the
++    // graphics queue. Rounding either end to a DWORD would touch adjacent data.
++    ImageCmd row{};
++    row.format = format;
++    row.dimension = 2;
++    row.width = std::min(view.count, 4096u);
++    row.height = row.depth = row.mips = row.layers = row.samples = 1;
++    const auto source = temporary_image(row);
++    if (!source) return;
++    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    vkCmdClearColorImage(g_cmd, source->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
++    barrier();
++    VkBufferImageCopy copies[32]{};
++    for (u32 at = 0; at < view.count;) {
++        u32 n = 0;
++        while (at < view.count && n < std::size(copies)) {
++            auto& copy = copies[n++];
++            copy.bufferOffset = offset + u64(at) * unit;
++            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++            copy.imageExtent = {std::min(row.width, view.count - at), 1, 1};
++            at += copy.imageExtent.width;
++        }
++        vkCmdCopyImageToBuffer(g_cmd, source->image, VK_IMAGE_LAYOUT_GENERAL, dst, n, copies);
++    }
+ }
+ 
+ VkSampler make_sampler(const SamplerCmd& c, SamplerState* state = nullptr) {

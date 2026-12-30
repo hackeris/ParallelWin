@@ -1,0 +1,329 @@
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -54,7 +54,16 @@
+     bool operator==(const BorderColor&) const = default;
+ };
+ using BorderColors = std::map<u32, BorderColor>;
++// A color view may legally be used for D3D depth comparisons even when
++// the Vulkan format cannot be sampled with a Dref instruction.
++struct ColorComparison {
++    u32 func = 0, filter = 0, address[2]{}, border = 0;
++    float min_lod = 0;
++    bool unorm = false, single_level = false;
++    bool operator==(const ColorComparison&) const = default;
++};
+ struct Key {
++    std::map<u32, ColorComparison> color_comparisons;  // (resource << 4) | sampler
+     BorderColors borders;
+     u32 sampler_limit = 0;  // physical device limit, constant across shader variants
+     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
+@@ -73,7 +82,7 @@
+     u32 so_stride[4] = {};
+     u32 so_id = 0;              // which declaration that is
+     bool operator==(const Key& o) const {
+-        if (texels != o.texels || borders != o.borders) return false;
++        if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
+         if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
+@@ -85,6 +94,7 @@
+ struct Info {
+     Stage stage = Stage::Pixel;
+     std::vector<Slot> slots;
++    std::vector<u32> comparisons;  // resource/sampler pairs actually used by comparison instructions
+     u32 inputs = 0, outputs = 0;  // registers, one bit each
+     u8 clip[32] = {};             // the components of each output register that are clip distances
+     u32 gs_input = 0;             // vertices of an input primitive
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -221,6 +221,7 @@
+ }
+ 
+ bool g_signed_target = false;
++bool g_compare_r32 = false, g_compare_r16 = false;
+ 
+ #ifdef __OHOS__
+ void init_multisample_caps(bool tell) {
+@@ -354,6 +355,16 @@
+         if (g_probe || g_verbose) log("[gpu] no %s", name);  // not into the output of every program
+         return false;
+     };
++    if (api >= VK_API_VERSION_1_3 || want("VK_KHR_format_feature_flags2")) {
++        auto comparison_supported = [](VkFormat format) {
++            VkFormatProperties3 extended{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
++            VkFormatProperties2 properties{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &extended};
++            vkGetPhysicalDeviceFormatProperties2(g_physical, format, &properties);
++            return (extended.optimalTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT) != 0;
++        };
++        g_compare_r32 = comparison_supported(VK_FORMAT_R32_SFLOAT);
++        g_compare_r16 = comparison_supported(VK_FORMAT_R16_UNORM);
++    }
+     if (want("VK_KHR_external_memory_fd")) g_dma_buf = want("VK_EXT_external_memory_dma_buf");
+ #ifdef __ANDROID__
+     if (want("VK_ANDROID_external_memory_android_hardware_buffer")) want("VK_EXT_queue_family_foreign");
+@@ -1081,6 +1092,7 @@
+ struct SamplerState {
+     VkSampler sampler = {}, white = {};
+     dxbc::BorderColor border;
++    dxbc::ColorComparison comparison;
+ };
+ Table<SamplerState> g_samplers;
+ 
+@@ -1351,7 +1363,7 @@
+     return stage == 4 && g_props.limits.maxBoundDescriptorSets < 5 ? 2 : kSet[stage];
+ }
+ 
+-Variant* variant(Shader& s, dxbc::Key& key) {
++Variant* variant(Shader& s, dxbc::Key& key, const u32* textures, const u32* samplers) {
+     if (s.failed) return nullptr;
+     // What is bound where the shader reads no typed buffer does not make another variant.
+     auto only_read = [&](const Variant& v) {
+@@ -1363,7 +1375,24 @@
+             return std::none_of(v.info.slots.begin(), v.info.slots.end(), [&](auto& x) { return x.kind == dxbc::Kind::TypedBuffer && x.slot == p.first; });
+         });
+     };
+-    if (!s.variants.empty()) only_read(*s.variants[0]);
++    auto comparisons = [&](const dxbc::Info& info) {
++        for (u32 pair : info.comparisons) {
++            auto* view = g_views.get(textures[pair >> 4]);
++            if (!view || !view->image) continue;
++            if ((view->format != VK_FORMAT_R32_SFLOAT || g_compare_r32) &&
++                (view->format != VK_FORMAT_R16_UNORM || g_compare_r16)) continue;
++            auto* sampler = g_samplers.get(samplers[pair & 15]);
++            if (!sampler || !sampler->comparison.func) continue;
++            auto& c = key.color_comparisons[pair];
++            c = sampler->comparison;
++            c.unorm = view->format == VK_FORMAT_R16_UNORM;
++            c.single_level = view->is.mips == 1 || view->is.mip + 1 >= view->image->is.mips;
++        }
++    };
++    if (!s.variants.empty()) {
++        only_read(*s.variants[0]);
++        comparisons(s.variants[0]->info);
++    }
+     for (auto& v : s.variants)
+         if (v->key == key) return v.get();
+     auto v = std::make_unique<Variant>();
+@@ -1376,7 +1405,21 @@
+     key.sampler_limit = std::min(limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetSamplers / 5);
+     std::vector<u32> spirv;
+     std::string error;
+-    if (!dxbc::translate(s.code.data(), u32(s.code.size()), key, set_of(u32(s.stage)), spirv, v->info, error)) {
++    auto translate = [&]() {
++        return dxbc::translate(s.code.data(), u32(s.code.size()), key, set_of(u32(s.stage)), spirv, v->info, error);
++    };
++    bool translated = translate();
++    if (translated && s.variants.empty()) {
++        // The first translation identifies the pairs. Only redo it when
++        // the first draw itself already needs a color comparison.
++        comparisons(v->info);
++        if (!key.color_comparisons.empty()) {
++            v->info = {};
++            spirv.clear();
++            translated = translate();
++        }
++    }
++    if (!translated) {
+         log("[gpu] a shader of stage %d cannot be translated: %s", int(s.stage), error.c_str());
+         s.failed = true;
+         return nullptr;
+@@ -2513,7 +2556,7 @@
+         if (i == 0 && !g_can.shaderClipDistance) memcpy(key[0].clip, g_vs[sh[2] ? 2 : tess ? 4 : 1]->info.clip, sizeof key[0].clip);
+         key[i].texels = x.stage[i].texels;
+         key[i].borders = x.stage[i].borders;
+-        k.stage[i] = g_vs[i] = variant(*sh[i], key[i]);
++        k.stage[i] = g_vs[i] = variant(*sh[i], key[i], x.stage[i].textures, x.stage[i].samplers);
+         if (!k.stage[i]) return false;
+     }
+     auto [it, fresh] = g_pipelines.try_emplace(k);
+@@ -2815,7 +2858,7 @@
+     dxbc::Key key;
+     key.texels = s.texels;
+     key.borders = s.borders;
+-    Variant* v = variant(*sh, key);
++    Variant* v = variant(*sh, key, s.textures, s.samplers);
+     if (!v) return false;
+     auto& p = compute_pipeline(v);
+     if (!p.pipeline) return false;
+@@ -3589,6 +3632,14 @@
+     i.compareOp = c.func ? VkCompareOp(c.func - 1) : VK_COMPARE_OP_NEVER;
+     i.minLod = std::max(0.f, c.min_lod);
+     i.maxLod = std::max(i.minLod, c.max_lod);
++    if (state && i.compareEnable) {
++        auto& p = state->comparison;
++        p.func = c.func;
++        p.filter = c.filter;
++        p.address[0] = c.address[0], p.address[1] = c.address[1];
++        if (c.address[0] == 4 || c.address[1] == 4) memcpy(&p.border, c.border, sizeof p.border);
++        p.min_lod = i.minLod;
++    }
+     i.borderColor = c.border[0] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : c.border[3] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+     VkSamplerCustomBorderColorCreateInfoEXT own{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
+     bool rgb = c.border[0] == c.border[1] && c.border[1] == c.border[2], plain = rgb && ((c.border[0] == 0 && (c.border[3] == 0 || c.border[3] == 1)) || (c.border[0] == 1 && c.border[3] == 1));
+@@ -3860,6 +3911,9 @@
+             // Keep the binding for future variants. Switching variants
+             // already rebuilds the set in bind_stage.
+             if (!s.set_for || s.set_for->reads_texture[i]) s.dirty = true;
++            if (s.set_for)
++                for (u32 pair : s.set_for->info.comparisons)
++                    if ((pair >> 4) == i) g_rec.pipeline_dirty = true;
+             View* v = g_views.get(s.textures[i]);
+             const dxbc::Texels in = v ? v->in : dxbc::Texels{};
+             if (in != dxbc::Texels{}) {
+@@ -3876,6 +3930,9 @@
+         memcpy(stage.samplers + k.start, &k + 1, k.count * 4);
+         for (u32 i = k.start; i < k.start + k.count; ++i) {
+             if (!stage.set_for || stage.set_for->reads_sampler[i]) stage.dirty = true;
++            if (stage.set_for)
++                for (u32 pair : stage.set_for->info.comparisons)
++                    if ((pair & 15) == i) g_rec.pipeline_dirty = true;
+             if (!g_custom_border) {
+                 const auto* s = g_samplers.get(stage.samplers[i]);
+                 if (s && s->white) {
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -1620,7 +1620,122 @@
+         }
+     }
+ 
+-    u32 sample_depth(Op op, Resource& r, const Operand& smp, std::vector<u32>& args) {
++    // Return a safe texel coordinate and separately track border taps. A
++    // half-texel reflection maps -1 to 0, -2 to 1, and so on.
++    u32 address(u32 at, u32 size, u32 mode, u32& outside) {
++        const u32 t = m_.sint(), b = m_.bool_();
++        const u32 negative = m_.op(OpSLessThan, b, {at, m_.ci(0)});
++        const u32 last = m_.op(OpISub, t, {size, m_.ci(1)});
++        if (mode == 4) {
++            u32 beyond = m_.op(OpLogicalOr, b, {negative, m_.op(OpSGreaterThan, b, {at, last})});
++            outside = outside ? m_.op(OpLogicalOr, b, {outside, beyond}) : beyond;
++        }
++        if (mode == 3 || mode == 4)
++            return m_.glsl(SMin, t, {last, m_.glsl(SMax, t, {at, m_.ci(0)})});
++        const u32 folded = m_.op(OpSelect, t, {negative, m_.op(OpNot, t, {at}), at});
++        if (mode == 5) return m_.glsl(SMin, t, {last, folded});
++        const u32 period = mode == 2 ? m_.op(OpIAdd, t, {size, size}) : size;
++        auto as_u = [&](u32 x) { return m_.op(OpBitcast, m_.uint(), {x}); };
++        const u32 k = m_.op(OpBitcast, t, {m_.op(OpUMod, m_.uint(), {as_u(folded), as_u(period)})});
++        const u32 flip = mode == 2 ? m_.op(OpSGreaterThanEqual, b, {k, size}) : negative;
++        return m_.op(OpSelect, t, {flip, m_.op(OpISub, t, {m_.op(OpISub, t, {period, m_.ci(1)}), k}), k});
++    }
++
++    // OpImage*Dref* on a color format without the comparison feature is
++    // invalid. Fetch the red component and compare each tap before filtering.
++    // The image stays in its original layout and no extra descriptor is used.
++    u32 color_comparison(Op op, Resource& r, const ColorComparison& s, const std::vector<u32>& a) {
++        const bool gather = op == OpImageDrefGather, implicit = op == OpImageSampleDrefImplicitLod;
++        const int axes = int(spatial(r.dim)), components = int(coords(r.dim));
++        if (s.func == 1 || s.func == 8) return fs(s.func == 8 ? 1.f : 0.f, gather ? 4 : 1);
++        m_.cap(50);  // ImageQuery
++        const u32 f = m_.f32(), t = m_.sint(), img = image(r);
++        const u32 zero = m_.cf(0), one = m_.cf(1);
++        const u32 ref = s.unorm ? m_.glsl(NClamp, f, {a[2], zero, one}) : a[2];
++        const bool min_linear = s.filter & 0x10, mag_linear = s.filter & 4, mip_linear = s.filter & 1;
++        auto mix = [&](u32 x, u32 y, u32 frac) {
++            return m_.op(OpFAdd, f, {x, m_.op(OpFMul, f, {frac, m_.op(OpFSub, f, {y, x})})});
++        };
++        u32 lod = zero, use_min = 0, levels = 0;
++        if (implicit && (!s.single_level || min_linear != mag_linear)) {
++            u32 uv = a[1];
++            if (axes != components)
++                uv = axes == 1 ? part(uv, 0, F) : m_.op(OpVectorShuffle, m_.f32(2), {uv, uv, 0, 1});
++            const u32 query = m_.op(OpImageQueryLod, m_.f32(2), {a[0], uv});
++            lod = part(query, 0, F);
++            if (min_linear != mag_linear) use_min = m_.op(OpFOrdGreaterThan, m_.bool_(), {part(query, 1, F), zero});
++        } else if (!gather) lod = m_.cf(s.min_lod);
++        if (!gather && !s.single_level) {
++            levels = m_.op(OpImageQueryLevels, t, {img});
++            const u32 last = m_.op(OpConvertSToF, f, {m_.op(OpISub, t, {levels, m_.ci(1)})});
++            if (!mip_linear && !implicit) lod = m_.glsl(RoundEven, f, {lod});
++            lod = m_.glsl(NClamp, f, {lod, zero, last});
++        }
++        auto at_level = [&](u32 mip, bool linear) {
++            const u32 extent = m_.op(OpImageQuerySizeLod, m_.sint(components), {img, mip});
++            u32 size[2]{}, origin[2]{}, weight[2]{}, layer = 0;
++            for (int i = 0; i < axes; ++i) {
++                size[i] = components == 1 ? extent : part(extent, i, I);
++                u32 x = components == 1 ? a[1] : part(a[1], i, F);
++                x = m_.op(OpFMul, f, {x, m_.op(OpConvertSToF, f, {size[i]})});
++                if (linear) x = m_.op(OpFSub, f, {x, m_.cf(.5f)});
++                weight[i] = m_.glsl(Fract, f, {x});
++                origin[i] = m_.op(OpConvertFToS, t, {m_.glsl(Floor, f, {x})});
++                if (a.size() > 3 && (a[3] & (8 | 16))) {
++                    const u32 offset = axes == 1 ? a.back() : part(a.back(), i, I);
++                    origin[i] = m_.op(OpIAdd, t, {origin[i], offset});
++                }
++            }
++            if (components != axes) {
++                const u32 z = m_.glsl(RoundEven, f, {part(a[1], axes, F)});
++                layer = m_.op(OpConvertFToS, t, {z});
++                u32 unused = 0;
++                layer = address(layer, part(extent, axes, I), 3, unused);
++            }
++            auto tap = [&](int x, int y) {
++                u32 outside = 0;
++                std::vector<u32> xy;
++                for (int i = 0; i < axes; ++i) {
++                    u32 at = origin[i];
++                    if (i ? y : x) at = m_.op(OpIAdd, t, {at, m_.ci(1)});
++                    xy.push_back(address(at, size[i], s.address[i], outside));
++                }
++                if (layer) xy.push_back(layer);
++                u32 depth = part(m_.op(OpImageFetch, m_.f32(4), {img, vec(xy, I), 2, mip}), 0, F);
++                if (outside) depth = m_.op(OpSelect, f, {outside, float_bits(s.border), depth});
++                return m_.op(OpSelect, f, {depth_test(s.func, ref, depth), one, zero});
++            };
++            const u32 p00 = tap(0, 0);
++            if (!linear) return p00;
++            const u32 p10 = tap(1, 0);
++            if (axes == 1) return mix(p00, p10, weight[0]);
++            const u32 p01 = tap(0, 1), p11 = tap(1, 1);
++            if (gather) return vec({p01, p11, p10, p00}, F);
++            return mix(mix(p00, p10, weight[0]), mix(p01, p11, weight[0]), weight[1]);
++        };
++        auto filtered = [&](u32 mip) {
++            if (gather) return at_level(mip, true);
++            if (!use_min) return at_level(mip, s.min_lod > 0 || implicit ? min_linear : mag_linear);
++            const u32 mn = at_level(mip, min_linear), mg = at_level(mip, mag_linear);
++            return m_.op(OpSelect, f, {use_min, mn, mg});
++        };
++        if (gather || s.single_level) return filtered(m_.ci(0));
++        const u32 mip = m_.op(OpConvertFToS, t, {lod});
++        const u32 first = filtered(mip);
++        if (!mip_linear) return first;
++        const u32 next = m_.glsl(SMin, t, {m_.op(OpIAdd, t, {mip, m_.ci(1)}), m_.op(OpISub, t, {levels, m_.ci(1)})});
++        return mix(first, filtered(next), m_.glsl(Fract, f, {lod}));
++    }
++
++    u32 sample_depth(Op op, Resource& r, const Operand& res, const Operand& smp, std::vector<u32>& args) {
++        const auto slot = res.idx[0].imm, sampler = smp.idx[0].imm;
++        if (slot < 128 && sampler < 16 && (r.dim == Tex1D || r.dim == Tex1DArray || r.dim == Tex2D || r.dim == Tex2DArray)) {
++            const u32 pair = (slot << 4) | sampler;
++            if (std::find(info_.comparisons.begin(), info_.comparisons.end(), pair) == info_.comparisons.end())
++                info_.comparisons.push_back(pair);
++            if (auto i = key_.color_comparisons.find(pair); i != key_.color_comparisons.end())
++                return color_comparison(op, r, i->second, args);
++        }
+         const int n = op == OpImageDrefGather ? 4 : 1;
+         const u32 t = m_.f32(n), base = m_.op(op, t, args);
+         const auto i = smp.idx[0].imm;
+@@ -1704,7 +1819,7 @@
+             if (offsets && r.dim != Cube && r.dim != CubeArray) bits |= 8, more.push_back(offset_constant(r.dim));
+             if (bits) a.push_back(bits), a.insert(a.end(), more.begin(), more.end());
+             if (op == SAMPLE_C || op == SAMPLE_C_LZ) {
+-                u32 v = sample_depth(lod ? OpImageSampleDrefExplicitLod : OpImageSampleDrefImplicitLod, r, smp, a);
++                u32 v = sample_depth(lod ? OpImageSampleDrefExplicitLod : OpImageSampleDrefImplicitLod, r, res, smp, a);
+                 int n = count(to.mask);
+                 store(to, n == 1 ? v : m_.op(OpCompositeConstruct, m_.f32(n), std::vector<u32>(n, v)), F);
+             } else {
+@@ -1730,7 +1845,7 @@
+                 a.push_back(8);
+                 a.push_back(offset_constant(r.dim));
+             }
+-            store4(to, res, compare ? sample_depth(OpImageDrefGather, r, smp, a) :
++            store4(to, res, compare ? sample_depth(OpImageDrefGather, r, res, smp, a) :
+                                       sample_color(OpImageGather, r, smp, a), r.t);
+             return true;
+         }

@@ -1,0 +1,155 @@
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -48,7 +48,12 @@
+ };
+ 
+ // What a translation depends on besides the bytecode.
+-using BorderColors = std::map<u32, std::array<u32, 4>>;  // direct float bits by sampler slot
++struct BorderColor {
++    std::array<u32, 4> bits{};  // direct float bits
++    u32 compare = 0;            // D3D11_COMPARISON_FUNC, or zero for ordinary filtering
++    bool operator==(const BorderColor&) const = default;
++};
++using BorderColors = std::map<u32, BorderColor>;
+ struct Key {
+     BorderColors borders;
+     u32 sampler_limit = 0;  // physical device limit, constant across shader variants
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1080,7 +1080,7 @@
+ Table<State<RasterCmd>> g_rasters;
+ struct SamplerState {
+     VkSampler sampler = {}, white = {};
+-    std::array<u32, 4> border{};
++    dxbc::BorderColor border;
+ };
+ Table<SamplerState> g_samplers;
+ 
+@@ -3597,10 +3597,12 @@
+             memcpy(own.customBorderColor.float32, c.border, 16);
+             i.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+             i.pNext = &own;
+-        } else if (state && !(c.filter & 0x180)) {
+-            // Filtering is linear in the border for ordinary samplers. Comparison
+-            // and min/max reduction filters cannot use this interpolation.
+-            memcpy(state->border.data(), c.border, sizeof c.border);
++        } else if (state && !(c.filter & 0x100) &&
++                   (!i.compareEnable || (c.func >= 2 && c.func <= 7 && c.border[0] != 0 && c.border[0] != 1))) {
++            // Keep the comparison operation in both native samplers. A
++            // comparison border is a depth, not a filtered output color.
++            if (i.compareEnable) state->border.compare = c.func;
++            memcpy(state->border.bits.data(), c.border, sizeof c.border);
+             i.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+             VK(vkCreateSampler(g_dev, &i, nullptr, &state->white));
+             i.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -1594,6 +1594,65 @@
+         return m_.op(OpPhi, t, values);
+     }
+ 
++    u32 white_image(Resource& r, u32 i) {
++        const u32 sampler = m_.type(OpTypeSampler, {});
++        if (!white_.count(i)) {
++            // Extra samplers are allocated only for referenced custom slots.
++            if (samplers_.size() + white_.size() >= key_.sampler_limit) return 0;
++            white_[i] = m_.global(UniformConstant, sampler);
++            slot(Kind::Sampler, Unknown, i, kBorder, white_[i]);
++        }
++        return m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}),
++                     {image(r), m_.op(OpLoad, sampler, {white_[i]})});
++    }
++
++    // D3D comparison functions take the shader's reference as their left operand.
++    u32 depth_test(u32 func, u32 ref, u32 depth, int n = 1) {
++        const auto t = m_.bool_(n);
++        switch (func) {
++        case 2: return m_.op(OpFOrdLessThan, t, {ref, depth});
++        case 3: return m_.op(OpFOrdEqual, t, {ref, depth});
++        case 4: return m_.op(OpFOrdGreaterThanEqual, t, {depth, ref});
++        case 5: return m_.op(OpFOrdGreaterThan, t, {ref, depth});
++        case 6: return m_.op(OpFUnordNotEqual, t, {ref, depth});
++        case 7: return m_.op(OpFOrdGreaterThanEqual, t, {ref, depth});
++        default: fail("invalid comparison function");
++        }
++    }
++
++    u32 sample_depth(Op op, Resource& r, const Operand& smp, std::vector<u32>& args) {
++        const int n = op == OpImageDrefGather ? 4 : 1;
++        const u32 t = m_.f32(n), base = m_.op(op, t, args);
++        const auto i = smp.idx[0].imm;
++        const auto it = key_.borders.find(i);
++        if (it == key_.borders.end() || !it->second.compare || r.dim == Cube || r.dim == CubeArray) return base;
++        const u32 white = white_image(r, i);
++        if (!white) return base;
++        const u32 func = it->second.compare, ref = args[2];
++        const u32 pass = depth_test(func, ref, float_bits(it->second.bits[0]));
++        if (func != 3 && func != 6) {
++            // The comparison is monotone in depth. For any border in [0,1],
++            // either the zero or the one border gives exactly the required
++            // result before PCF. Leave filtering, gradients and LOD to Vulkan.
++            args[0] = white;
++            const u32 other = m_.op(op, t, args);
++            const bool increasing = func == 2 || func == 4;
++            const u32 mask = n == 1 ? pass : m_.op(OpCompositeConstruct, m_.bool_(n), {pass, pass, pass, pass});
++            return m_.op(OpSelect, t, {mask, increasing ? other : base, increasing ? base : other});
++        }
++
++        // Equality and inequality need the border weight. At reference
++        // one (equal) or zero (not equal), white passes and black fails.
++        args[2] = m_.cf(func == 3 ? 1.f : 0.f);
++        const u32 black_result = m_.op(op, t, args);
++        args[0] = white;
++        const u32 weight = m_.op(OpFSub, t, {m_.op(op, t, args), black_result});
++        const u32 black_pass = depth_test(func, ref, m_.cf(0));
++        const u32 delta = m_.op(OpFSub, m_.f32(), {m_.op(OpSelect, m_.f32(), {pass, m_.cf(1), m_.cf(0)}),
++                                                  m_.op(OpSelect, m_.f32(), {black_pass, m_.cf(1), m_.cf(0)})});
++        return m_.op(OpFAdd, t, {base, m_.op(n == 1 ? OpFMul : OpVectorTimesScalar, t, {weight, delta})});
++    }
++
+     // With ordinary filtering, a white-border sample minus a transparent-black
+     // one is the border weight. Both reads use the original gradients, offsets,
+     // mip selection and address modes, even at the corner of an array layer.
+@@ -1604,17 +1663,11 @@
+         const u32 i = smp.idx[0].imm;
+         const auto border = key_.borders.find(i);
+         if (border == key_.borders.end()) return base;
+-        const u32 sampler = m_.type(OpTypeSampler, {});
+-        if (!white_.count(i)) {
+-            // Extra samplers are allocated only for referenced custom slots.
+-            if (samplers_.size() + white_.size() >= key_.sampler_limit) return base;
+-            white_[i] = m_.global(UniformConstant, sampler);
+-            slot(Kind::Sampler, Unknown, i, kBorder, white_[i]);
+-        }
+-        args[0] = m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}),
+-                        {image(r), m_.op(OpLoad, sampler, {white_[i]})});
++        const u32 white = white_image(r, i);
++        if (!white) return base;
++        args[0] = white;
+         const u32 weight = m_.op(OpFSub, t, {m_.op(op, t, args), base});
+-        const auto& c = border->second;
++        const auto& c = border->second.bits;
+         const u32 color = op == OpImageGather ? m_.splat(float_bits(c[smp.swizzle[0]]), t, 4) :
+             m_.constant(t, {float_bits(c[0]), float_bits(c[1]), float_bits(c[2]), float_bits(c[3])});
+         return m_.op(OpFAdd, t, {base, m_.op(OpFMul, t, {weight, color})});
+@@ -1651,7 +1704,7 @@
+             if (offsets && r.dim != Cube && r.dim != CubeArray) bits |= 8, more.push_back(offset_constant(r.dim));
+             if (bits) a.push_back(bits), a.insert(a.end(), more.begin(), more.end());
+             if (op == SAMPLE_C || op == SAMPLE_C_LZ) {
+-                u32 v = m_.op(lod ? OpImageSampleDrefExplicitLod : OpImageSampleDrefImplicitLod, m_.f32(), a);
++                u32 v = sample_depth(lod ? OpImageSampleDrefExplicitLod : OpImageSampleDrefImplicitLod, r, smp, a);
+                 int n = count(to.mask);
+                 store(to, n == 1 ? v : m_.op(OpCompositeConstruct, m_.f32(n), std::vector<u32>(n, v)), F);
+             } else {
+@@ -1677,7 +1730,7 @@
+                 a.push_back(8);
+                 a.push_back(offset_constant(r.dim));
+             }
+-            store4(to, res, compare ? m_.op(OpImageDrefGather, type(r.t, 4), a) :
++            store4(to, res, compare ? sample_depth(OpImageDrefGather, r, smp, a) :
+                                       sample_color(OpImageGather, r, smp, a), r.t);
+             return true;
+         }
