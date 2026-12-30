@@ -1,0 +1,58 @@
+diff --git a/kernel/src/boot.hpp b/kernel/src/boot.hpp
+--- a/kernel/src/boot.hpp
++++ b/kernel/src/boot.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <memory>
+@@ -32,6 +33,7 @@
+ std::vector<u8> default_activation_context(const std::u16string& program, u64 base);
+ 
+ std::shared_ptr<Section> open_image_section(const std::u16string& nt_path, NTSTATUS& status);
++std::array<u64, 2> processor_feature_bitmap();
+ u64 system_time_100ns();
+ bool deadline_of(u64 timeout_ptr, std::chrono::steady_clock::time_point& out);  // of an NT timeout; false: none
+ u64 interrupt_time_100ns();
+diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
+--- a/kernel/src/boot.cpp
++++ b/kernel/src/boot.cpp
+@@ -51,6 +51,10 @@
+               Cookie = 0x330, UnparkedProcessorCount = 0x36A, ActiveProcessorCount = 0x3C0, ActiveGroupCount = 0x3C4,
+               QpcBypassEnabled = 0x3C6, QpcShift = 0x3C7;
+ }
++
++static std::array<u64, 2> g_processor_features{};
++
++std::array<u64, 2> processor_feature_bitmap() { return g_processor_features; }
+ 
+ static u8* g_kusd_rw = nullptr;  // the kernel's writable alias of the shared page
+ 
+@@ -152,7 +156,13 @@
+     *reinterpret_cast<u32*>(k + kusd::NtMinorVersion) = 0;
+     // PF_* feature flags: those of every ARM64 processor, and those Linux says this one has. JavaScript engines
+     // write FJCVTZS where flag 44 is set, and a processor before ARMv8.3 ends the program there.
+-    auto feature = [&](int f, bool on) { k[kusd::ProcessorFeatures + f] = on ? 1 : 0; };
++    // KUSER_SHARED_DATA reserves 64 bytes for flags. Newer features live
++    // in the two-word bitmap, not in the adjacent Reserved1 and Reserved3.
++    g_processor_features = {};
++    auto feature = [&](unsigned f, bool on) {
++        if (f < 64) k[kusd::ProcessorFeatures + f] = on;
++        if (on && f < 128) g_processor_features[f / 64] |= 1ull << (f % 64);
++    };
+     for (int f : {2, 12, 18, 19, 23, 24, 25, 26, 27, 29}) feature(f, true);
+     const unsigned long has = processor_features();
+     const unsigned long has2 = getauxval(AT_HWCAP2);
+diff --git a/kernel/src/nt/system.cpp b/kernel/src/nt/system.cpp
+--- a/kernel/src/nt/system.cpp
++++ b/kernel/src/nt/system.cpp
+@@ -230,6 +230,8 @@
+             if (cls == 0x3E && g_wow) b.MaximumUserModeAddress = highest_x86_address(process().image);
+             return put_fixed(buf, len, ret, b);
+         }
++        case 0xFA:    // SystemProcessorFeaturesBitMapInformation
++            return put_fixed(buf, len, ret, processor_feature_bitmap());
+         case 0x01:    // SystemProcessorInformation
+         case 0x3F: {  // SystemEmulationProcessorInformation
+             struct {
