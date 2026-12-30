@@ -1,0 +1,1143 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 2;
++constexpr u32 kProtocolVersion = 3;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -179,7 +179,74 @@
+     ReleaseFrame = 76,
+     GetFormatProperties = 77,
+     GetImageFormatProperties = 78,
+-};
++    RecordBatch = 79,
++    ResetCommandBuffer = 80,
++};
++
++// A command buffer is externally synchronized by Vulkan. Each packet belongs
++// to one recording. Small commands share a query and large ones are reassembled
++// before replay, so an array of barriers remains one vkCmdPipelineBarrier.
++struct RecordBatchReq {
++    u64 device, cmd;
++    u32 offset, total;
++};
++static_assert(sizeof(RecordBatchReq) == 24);
++constexpr u32 kRecordChunk = kMaxQueryBytes - sizeof(RecordBatchReq);
++static_assert(kRecordChunk % 8 == 0 && kRecordChunk <= kMaxCommandBytes);
++
++enum class RecordOp : u32 {
++    BeginPass, EndPass, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
++    PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ClearColor, FillBuffer, UpdateBuffer,
++};
++
++struct Record {
++    RecordOp op;
++    u32 size;  // unpadded payload bytes after this header, next record on an eight-byte boundary
++};
++static_assert(sizeof(Record) == 8);
++constexpr u32 record_size(u32 size) {
++    return size <= kMaxCommandBytes - sizeof(Record) ? sizeof(Record) + ((size + 7u) & ~7u) : 0;
++}
++
++// Inline arrays never contain host addresses or guest pNext pointers.
++struct PipelineBarrierReq {
++    u32 src_stage, dst_stage, flags;
++    u32 memory_count, buffer_count, image_count;
++};
++struct MemoryBarrierWire {
++    u32 src_access, dst_access;
++};
++struct BufferBarrierWire {
++    u64 buffer, offset, size;
++    u32 src_access, dst_access, src_family, dst_family;
++};
++struct ImageBarrierWire {
++    u64 image;
++    u32 src_access, dst_access, old_layout, new_layout;
++    u32 src_family, dst_family, aspect, mip, levels, layer, layers, reserved;
++};
++static_assert(sizeof(PipelineBarrierReq) == 24 && sizeof(MemoryBarrierWire) == 8);
++static_assert(sizeof(BufferBarrierWire) == 40 && sizeof(ImageBarrierWire) == 56);
++
++struct TransferReq {
++    u64 src, dst;
++    u32 src_layout, dst_layout, count, filter;
++};
++struct ClearImageReq {
++    u64 image;
++    u32 layout, count;
++    u32 color[4];  // bitwise VkClearColorValue, including integer colors
++};
++struct WriteBufferReq {
++    u64 buffer, offset, size;
++    u32 value, reserved;
++};
++static_assert(sizeof(TransferReq) == 32 && sizeof(ClearImageReq) == 32 && sizeof(WriteBufferReq) == 32);
++
++// These Vulkan 1.0 structures contain only fixed-width scalars. Both ends
++// verify their layouts before using their packed arrays on the wire.
++constexpr u32 kBufferCopyBytes = 24, kBufferImageCopyBytes = 56;
++constexpr u32 kImageCopyBytes = 68, kImageBlitBytes = 80, kImageRangeBytes = 20;
+ 
+ struct FormatQuery {
+     u64 physical_device;
+@@ -214,9 +281,9 @@
+ 
+ struct PresentSupport {
+     u32 formats;  // bit i if kPresentFormats[i] supports rendering and transfer
+-    u32 max_width, max_height;
+-};
+-static_assert(sizeof(PresentSupport) == 12);
++    u32 max_width, max_height, usage;
++};
++static_assert(sizeof(PresentSupport) == 16);
+ 
+ struct PresentFrameReq {
+     u64 device, cmd, memory, hwnd;
+@@ -687,7 +754,9 @@
+     case Op::PresentFrame:
+     case Op::ReleaseFrame:
+     case Op::GetFormatProperties:
+-    case Op::GetImageFormatProperties: return 0;  // control-channel queries only
++    case Op::GetImageFormatProperties:
++    case Op::RecordBatch:
++    case Op::ResetCommandBuffer: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+     case Op::GetInstanceVersion:
+diff --git a/driver/vulkan/handle_table.hpp b/driver/vulkan/handle_table.hpp
+--- a/driver/vulkan/handle_table.hpp
++++ b/driver/vulkan/handle_table.hpp
+@@ -65,6 +65,15 @@
+         return slots_.size() > 1 ? (slots_.size() - 1) - free_list_.size() : 0;
+     }
+ 
++    // A command pool reset affects its buffers without invalidating their
++    // handles. The callback must not reenter this table.
++    template <typename Fn>
++    void for_each(Fn fn) {
++        std::lock_guard lk(mu_);
++        for (auto& slot : slots_)
++            if (slot.obj) fn(*slot.obj);
++    }
++
+     // Atomically removes and returns all live objects matching `pred` so callers
+     // can destroy underlying driver handles outside the table lock.
+     template <typename Pred>
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -17,6 +17,7 @@
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
++#include <type_traits>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -66,6 +67,8 @@
+     VkInstance instance = nullptr;
+     DispatchableObject* queue = nullptr;  // of a device, once it is asked for
+ };
++
++#include "icd_recording.hpp"
+ 
+ struct DeviceObject : DispatchableObject {
+     uint64_t physical = 0;
+@@ -481,6 +484,7 @@
+         pntvk::u64 dh = obj->remote_handle;
+         (void)c->query(pntvk::Op::DestroyDevice, &dh, sizeof(dh), nullptr, 0, nullptr);
+     }
++    g_commands.destroy(obj->remote_handle);
+     delete obj->queue;
+     delete obj;
+ }
+@@ -830,18 +834,19 @@
+ 
+ void VKAPI_CALL pnt_vkDestroyCommandPool(VkInstance device, uint64_t pool, const void*) {
+     if (!device || !pool) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-        (void)c->destroy_command_pool(dev->remote_handle, pool);
+-    }
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (auto* c = get_client()) (void)c->destroy_command_pool(dev->remote_handle, pool);
++    g_commands.destroy(dev->remote_handle, pool);
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkResetCommandPool(VkInstance device, uint64_t pool, VkFlags flags) {
+     if (!device || !pool) return VK_ERROR_INITIALIZATION_FAILED;
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    return c->reset_command_pool(dev->remote_handle, pool, flags) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (!c->reset_command_pool(dev->remote_handle, pool, flags)) return VK_ERROR_INITIALIZATION_FAILED;
++    g_commands.reset(dev->remote_handle, pool, flags & 1u);  // RELEASE_RESOURCES
++    return VK_SUCCESS;
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkDeviceWaitIdle(VkInstance device) {
+@@ -1173,61 +1178,74 @@
+ 
+ VkResult VKAPI_CALL pnt_vkAllocateCommandBuffers(VkInstance device, const VkCommandBufferAllocateInfoAbi* ai, VkInstance* pCmds) {
+     if (!device || !ai || !pCmds || !ai->commandBufferCount) return VK_ERROR_INITIALIZATION_FAILED;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
++    std::fill_n(pCmds, ai->commandBufferCount, nullptr);
++    if (ai->level) return VK_ERROR_FEATURE_NOT_PRESENT;  // no secondary command execution
++    auto* c = get_client();
++    if (!c) return VK_ERROR_DEVICE_LOST;
++    auto* dev = static_cast<DeviceObject*>(device);
+     for (uint32_t i = 0; i < ai->commandBufferCount; ++i) {
+-        pntvk::u64 h = 0;
+-        if (!c->allocate_command_buffer(dev->remote_handle, ai->commandPool, ai->level, h)) {
++        auto obj = std::make_shared<CommandObject>();
++        obj->client = c;
++        obj->owner_device = dev->remote_handle;
++        obj->pool = ai->commandPool;
++        if (!c->allocate_command_buffer(dev->remote_handle, ai->commandPool, ai->level, obj->remote_handle)) {
+             for (uint32_t j = 0; j < i; ++j) {
+-                auto* obj = reinterpret_cast<DispatchableObject*>(pCmds[j]);
+-                (void)c->free_command_buffer(dev->remote_handle, obj->remote_handle);
+-                delete obj;
++                if (auto old = g_commands.remove(pCmds[j], dev->remote_handle, ai->commandPool))
++                    c->free_command_buffer(dev->remote_handle, old->remote_handle);
+                 pCmds[j] = nullptr;
+             }
+             return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+-        auto* obj = new DispatchableObject{};
+-        obj->remote_handle = h;
+-        obj->owner_device = dev->remote_handle;
+-        pCmds[i] = obj;
+-    }
+-    return VK_SUCCESS;
+-}
+-
+-void VKAPI_CALL pnt_vkFreeCommandBuffers(VkInstance device, uint64_t, uint32_t count, const VkInstance* pCmds) {
++        g_commands.add(obj);
++        pCmds[i] = obj.get();
++    }
++    return VK_SUCCESS;
++}
++
++void VKAPI_CALL pnt_vkFreeCommandBuffers(VkInstance device, uint64_t pool, uint32_t count, const VkInstance* pCmds) {
+     if (!device || !count || !pCmds) return;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    pntvk::IcdClient* c = get_client();
+-    for (uint32_t i = 0; i < count; ++i) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(pCmds[i]);
+-        if (!obj) continue;
+-        if (c) (void)c->free_command_buffer(dev->remote_handle, obj->remote_handle);
+-        delete obj;
+-    }
++    auto* dev = static_cast<DeviceObject*>(device);
++    for (uint32_t i = 0; i < count; ++i)
++        if (auto obj = g_commands.remove(pCmds[i], dev->remote_handle, pool))
++            obj->client->free_command_buffer(dev->remote_handle, obj->remote_handle);
++}
++
++VkResult VKAPI_CALL pnt_vkResetCommandBuffer(VkInstance cmd, VkFlags flags) {
++    if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
++    auto obj = g_commands.get(cmd);
++    if (!obj) return VK_ERROR_INITIALIZATION_FAILED;
++    const pntvk::BeginCmdBufReq req{obj->owner_device, obj->remote_handle, flags, 0};
++    if (!obj->client->query(pntvk::Op::ResetCommandBuffer, &req, sizeof(req), nullptr, 0))
++        return VK_ERROR_INITIALIZATION_FAILED;
++    obj->reset(flags & 1u);
++    return VK_SUCCESS;
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkBeginCommandBuffer(VkInstance cmd, const VkCommandBufferBeginInfoAbi* bi) {
+     if (!cmd || !bi) return VK_ERROR_INITIALIZATION_FAILED;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-    return c->begin_command_buffer(obj->owner_device, obj->remote_handle, bi->flags) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
++    auto obj = g_commands.get(cmd);
++    if (!obj) return VK_ERROR_INITIALIZATION_FAILED;
++    if (!obj->client->begin_command_buffer(obj->owner_device, obj->remote_handle, bi->flags))
++        return VK_ERROR_INITIALIZATION_FAILED;
++    obj->reset(false);
++    obj->recording = true;
++    return VK_SUCCESS;
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkEndCommandBuffer(VkInstance cmd) {
+     if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-    return c->end_command_buffer(obj->owner_device, obj->remote_handle) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
++    auto obj = g_commands.get(cmd);
++    if (!obj) return VK_ERROR_INITIALIZATION_FAILED;
++    if (!obj->recording) return VK_ERROR_INITIALIZATION_FAILED;
++    obj->flush();
++    obj->recording = false;
++    if (obj->status != VK_SUCCESS) return obj->status;
++    return obj->client->end_command_buffer(obj->owner_device, obj->remote_handle) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdBeginRenderPass(VkInstance cmd, const VkRenderPassBeginInfoAbi* bi, uint32_t) {
+     if (!cmd || !bi) return;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return;
+-    auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
++    auto* obj = static_cast<CommandObject*>(cmd);
+     pntvk::CmdBeginRenderPassReq req{};
+     req.device = obj->owner_device;
+     req.cmd = obj->remote_handle;
+@@ -1240,42 +1258,35 @@
+     if (bi->clearValueCount && bi->pClearValues) {
+         std::memcpy(req.clear_rgba, bi->pClearValues[0].color, sizeof(req.clear_rgba));
+     }
+-    (void)c->cmd_begin_render_pass(req);
++    obj->append(pntvk::RecordOp::BeginPass, req);
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdEndRenderPass(VkInstance cmd) {
+     if (!cmd) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-        (void)c->cmd_end_render_pass(obj->owner_device, obj->remote_handle);
+-    }
++    auto* obj = static_cast<CommandObject*>(cmd);
++    obj->append(pntvk::RecordOp::EndPass, pntvk::DestroyResourceReq{obj->owner_device, obj->remote_handle});
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdBindPipeline(VkInstance cmd, uint32_t bindPoint, uint64_t pipeline) {
+     if (!cmd || !pipeline) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-        (void)c->cmd_bind_pipeline(obj->owner_device, obj->remote_handle, pipeline, bindPoint);
+-    }
++    auto* obj = static_cast<CommandObject*>(cmd);
++    const pntvk::CmdBindPipelineReq req{obj->owner_device, obj->remote_handle, pipeline, bindPoint, 0};
++    obj->append(pntvk::RecordOp::BindPipeline, req);
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdDraw(VkInstance cmd, uint32_t vtxCount, uint32_t instCount, uint32_t firstVtx, uint32_t firstInst) {
+     if (!cmd) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-        pntvk::CmdDrawReq req{obj->owner_device, obj->remote_handle, vtxCount, instCount, firstVtx, firstInst};
+-        (void)c->cmd_draw(req);
+-    }
++    auto* obj = static_cast<CommandObject*>(cmd);
++    pntvk::CmdDrawReq req{obj->owner_device, obj->remote_handle, vtxCount, instCount, firstVtx, firstInst};
++    obj->append(pntvk::RecordOp::Draw, req);
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdDrawIndexed(VkInstance cmd, uint32_t idxCount, uint32_t instCount, uint32_t firstIdx,
+                                      int32_t vtxOff, uint32_t firstInst) {
+     if (!cmd) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-        pntvk::CmdDrawIndexedReq req{obj->owner_device, obj->remote_handle, idxCount, instCount, firstIdx, vtxOff, firstInst, 0};
+-        (void)c->cmd_draw_indexed(req);
+-    }
++    auto* obj = static_cast<CommandObject*>(cmd);
++    pntvk::CmdDrawIndexedReq req{obj->owner_device, obj->remote_handle, idxCount, instCount, firstIdx, vtxOff, firstInst, 0};
++    obj->append(pntvk::RecordOp::DrawIndexed, req);
+ }
+ 
+ struct VkImageSubresourceLayersAbi { uint32_t aspectMask, mipLevel, baseArrayLayer, layerCount; };
+@@ -1294,71 +1305,36 @@
+ void VKAPI_CALL pnt_vkCmdBindVertexBuffers(VkInstance cmd, uint32_t firstBinding, uint32_t bindingCount,
+                                            const uint64_t* pBuffers, const VkDeviceSize* pOffsets) {
+     if (!cmd || !bindingCount || !pBuffers || !pOffsets) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-        for (uint32_t i = 0; i < bindingCount; ++i) {
+-            pntvk::CmdBindVertexBufferReq req{obj->owner_device, obj->remote_handle, pBuffers[i], pOffsets[i], firstBinding + i, 0};
+-            (void)c->cmd_bind_vertex_buffer(req);
+-        }
++    auto* obj = static_cast<CommandObject*>(cmd);
++    for (uint32_t i = 0; i < bindingCount; ++i) {
++        pntvk::CmdBindVertexBufferReq req{obj->owner_device, obj->remote_handle, pBuffers[i], pOffsets[i], firstBinding + i, 0};
++        obj->append(pntvk::RecordOp::BindVertex, req);
+     }
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdBindIndexBuffer(VkInstance cmd, uint64_t buffer, VkDeviceSize offset, uint32_t indexType) {
+     if (!cmd || !buffer) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-        pntvk::CmdBindIndexBufferReq req{obj->owner_device, obj->remote_handle, buffer, offset, indexType, 0};
+-        (void)c->cmd_bind_index_buffer(req);
+-    }
+-}
+-
+-void VKAPI_CALL pnt_vkCmdCopyBuffer(VkInstance cmd, uint64_t srcBuffer, uint64_t dstBuffer,
+-                                    uint32_t regionCount, const VkBufferCopyAbi* pRegions) {
+-    if (!cmd || !srcBuffer || !dstBuffer || !regionCount || !pRegions) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-        for (uint32_t i = 0; i < regionCount; ++i) {
+-            pntvk::CmdCopyBufferReq req{obj->owner_device, obj->remote_handle, srcBuffer, dstBuffer,
+-                                        pRegions[i].srcOffset, pRegions[i].dstOffset, pRegions[i].size};
+-            (void)c->cmd_copy_buffer(req);
+-        }
+-    }
+-}
++    auto* obj = static_cast<CommandObject*>(cmd);
++    pntvk::CmdBindIndexBufferReq req{obj->owner_device, obj->remote_handle, buffer, offset, indexType, 0};
++    obj->append(pntvk::RecordOp::BindIndex, req);
++}
++
++#include "icd_transfer.hpp"
+ 
+ void VKAPI_CALL pnt_vkCmdSetViewport(VkInstance cmd, uint32_t firstViewport, uint32_t viewportCount, const VkViewportAbi* pViewports) {
+     if (!cmd || firstViewport != 0 || viewportCount != 1 || !pViewports) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-        const auto& v = pViewports[0];
+-        pntvk::CmdSetViewportReq req{obj->owner_device, obj->remote_handle, v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth};
+-        (void)c->cmd_set_viewport(req);
+-    }
++    auto* obj = static_cast<CommandObject*>(cmd);
++    const auto& v = pViewports[0];
++    pntvk::CmdSetViewportReq req{obj->owner_device, obj->remote_handle, v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth};
++    obj->append(pntvk::RecordOp::SetViewport, req);
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdSetScissor(VkInstance cmd, uint32_t firstScissor, uint32_t scissorCount, const VkRect2DAbi* pScissors) {
+     if (!cmd || firstScissor != 0 || scissorCount != 1 || !pScissors) return;
+-    if (pntvk::IcdClient* c = get_client()) {
+-        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-        const auto& s = pScissors[0];
+-        pntvk::CmdSetScissorReq req{obj->owner_device, obj->remote_handle, s.offset.x, s.offset.y, s.extent.width, s.extent.height};
+-        (void)c->cmd_set_scissor(req);
+-    }
+-}
+-
+-void VKAPI_CALL pnt_vkCmdCopyImageToBuffer(VkInstance cmd, uint64_t srcImage, uint32_t srcImageLayout,
+-                                           uint64_t dstBuffer, uint32_t regionCount, const VkBufferImageCopyAbi* pRegions) {
+-    if (!cmd || !srcImage || !dstBuffer || !pRegions) return;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return;
+-    auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+-    for (uint32_t i = 0; i < regionCount; ++i) {
+-        const auto& r = pRegions[i];
+-        pntvk::CmdCopyImageToBufferReq req{obj->owner_device, obj->remote_handle, srcImage, dstBuffer, r.bufferOffset, r.bufferRowLength,
+-                                           r.bufferImageHeight, srcImageLayout, r.imageSubresource.aspectMask, r.imageSubresource.mipLevel,
+-                                           r.imageSubresource.baseArrayLayer, r.imageSubresource.layerCount, r.imageOffset.x, r.imageOffset.y,
+-                                           r.imageOffset.z, r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth, 0};
+-        (void)c->cmd_copy_image_to_buffer(req);
+-    }
++    auto* obj = static_cast<CommandObject*>(cmd);
++    const auto& s = pScissors[0];
++    pntvk::CmdSetScissorReq req{obj->owner_device, obj->remote_handle, s.offset.x, s.offset.y, s.extent.width, s.extent.height};
++    obj->append(pntvk::RecordOp::SetScissor, req);
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkMapMemory(VkInstance device, uint64_t memory, VkDeviceSize offset, VkDeviceSize size,
+@@ -1401,7 +1377,9 @@
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* qobj = reinterpret_cast<DispatchableObject*>(queue);
+-    auto* cobj = reinterpret_cast<DispatchableObject*>(s.pCommandBuffers[0]);
++    auto cobj = g_commands.get(s.pCommandBuffers[0]);
++    if (!cobj || cobj->owner_device != qobj->remote_handle || cobj->recording || cobj->status != VK_SUCCESS)
++        return VK_ERROR_INITIALIZATION_FAILED;
+     pntvk::SubmitCmdReq req{};
+     req.device = qobj->remote_handle;
+     req.cmd = cobj->remote_handle;
+@@ -1526,6 +1504,22 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkAllocateCommandBuffers);
+     if (std::strcmp(name, "vkFreeCommandBuffers") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkFreeCommandBuffers);
++    if (std::strcmp(name, "vkResetCommandBuffer") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkResetCommandBuffer);
++    if (std::strcmp(name, "vkCmdPipelineBarrier") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPipelineBarrier);
++    if (std::strcmp(name, "vkCmdCopyBufferToImage") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyBufferToImage);
++    if (std::strcmp(name, "vkCmdCopyImage") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyImage);
++    if (std::strcmp(name, "vkCmdBlitImage") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBlitImage);
++    if (std::strcmp(name, "vkCmdClearColorImage") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdClearColorImage);
++    if (std::strcmp(name, "vkCmdFillBuffer") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdFillBuffer);
++    if (std::strcmp(name, "vkCmdUpdateBuffer") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdUpdateBuffer);
+     if (std::strcmp(name, "vkBeginCommandBuffer") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkBeginCommandBuffer);
+     if (std::strcmp(name, "vkEndCommandBuffer") == 0)
+diff --git a/driver/vulkan/icd_recording.hpp b/driver/vulkan/icd_recording.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_recording.hpp
+@@ -0,0 +1,107 @@
++// The command buffer, not the calling thread, owns pending records. Never
++// retain caller pointers after a vkCmd* call, including pData and barriers.
++struct CommandObject : DispatchableObject {
++    uint64_t pool = 0;
++    pntvk::IcdClient* client = nullptr;
++    std::vector<uint8_t> packet;
++    VkResult status = VK_SUCCESS;
++    bool recording = false;
++
++    void reset(bool release) {
++        if (release || packet.capacity() > pntvk::kMaxQueryBytes) std::vector<uint8_t>().swap(packet);
++        else packet.clear();
++        recording = false;
++        status = VK_SUCCESS;
++    }
++
++    void fail(VkResult result) {
++        if (status == VK_SUCCESS) status = result;
++    }
++
++    void flush() {
++        using namespace pntvk;
++        if (packet.empty() || status != VK_SUCCESS) return;
++        const u32 total = static_cast<u32>(packet.size() - sizeof(RecordBatchReq));
++        for (u32 offset = 0; offset < total;) {
++            const u32 chunk = std::min<u32>(total - offset, kRecordChunk);
++            // The prefix for chunk N overwrites only bytes already sent by
++            // chunk N-1. query returns after win32k has consumed the packet.
++            const RecordBatchReq req{owner_device, remote_handle, offset, total};
++            auto* start = packet.data() + offset;
++            std::memcpy(start, &req, sizeof(req));
++            if (!client->query(Op::RecordBatch, start, sizeof(req) + chunk, nullptr, 0)) {
++                fail(client->is_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_INITIALIZATION_FAILED);
++                break;
++            }
++            offset += chunk;
++        }
++        packet.clear();
++    }
++
++    template<class T>
++    uint8_t* append(pntvk::RecordOp op, const T& header, uint64_t extra = 0) {
++        using namespace pntvk;
++        static_assert(std::is_trivially_copyable_v<T>);
++        if (!recording || status != VK_SUCCESS) return nullptr;
++        if (extra > kMaxCommandBytes - sizeof(Record) - sizeof(T)) {
++            fail(VK_ERROR_OUT_OF_HOST_MEMORY);
++            return nullptr;
++        }
++        const auto bytes = static_cast<u32>(sizeof(T) + extra);
++        const auto size = record_size(bytes);
++        if (!packet.empty() && packet.size() + size > kMaxQueryBytes) flush();
++        if (status != VK_SUCCESS) return nullptr;
++        const auto at = packet.empty() ? sizeof(RecordBatchReq) : packet.size();
++        packet.resize(at + size, 0);
++        const Record record{op, bytes};
++        auto* p = packet.data() + at;
++        std::memcpy(p, &record, sizeof(record));
++        std::memcpy(p + sizeof(record), &header, sizeof(T));
++        return p + sizeof(record) + sizeof(T);
++    }
++};
++
++// Command buffers are implicitly freed with their pool. A direct ICD caller
++// (including PocketNT's lifetime probe) can still pass the former address to
++// vkBeginCommandBuffer. Resolve it before reading any member. Vulkan requires
++// external synchronization during recording, so individual vkCmd* calls do
++// not need to take this registry lock.
++class CommandRegistry {
++    std::mutex mu;
++    std::unordered_map<CommandObject*, std::shared_ptr<CommandObject>> live;
++public:
++    void add(const std::shared_ptr<CommandObject>& obj) {
++        std::lock_guard lk(mu);
++        live.emplace(obj.get(), obj);
++    }
++
++    std::shared_ptr<CommandObject> get(VkInstance handle) {
++        std::lock_guard lk(mu);
++        auto it = live.find(static_cast<CommandObject*>(handle));
++        return it == live.end() ? nullptr : it->second;
++    }
++
++    std::shared_ptr<CommandObject> remove(VkInstance handle, uint64_t device, uint64_t pool) {
++        std::lock_guard lk(mu);
++        auto it = live.find(static_cast<CommandObject*>(handle));
++        if (it == live.end() || it->second->owner_device != device || it->second->pool != pool) return {};
++        auto result = std::move(it->second);
++        live.erase(it);
++        return result;
++    }
++
++    void destroy(uint64_t device, uint64_t pool = 0) {
++        std::lock_guard lk(mu);
++        std::erase_if(live, [=](const auto& e) {
++            return e.second->owner_device == device && (!pool || e.second->pool == pool);
++        });
++    }
++
++    void reset(uint64_t device, uint64_t pool, bool release) {
++        std::lock_guard lk(mu);
++        for (auto& e : live)
++            if (e.second->owner_device == device && e.second->pool == pool) e.second->reset(release);
++    }
++};
++
++CommandRegistry g_commands;
+diff --git a/driver/vulkan/icd_transfer.hpp b/driver/vulkan/icd_transfer.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_transfer.hpp
+@@ -0,0 +1,136 @@
++// Guest-side Vulkan ABI. Only the pointer-free region arrays are copied
++// directly. Barrier headers are decoded according to the guest pointer size.
++struct VkMemoryBarrierAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags srcAccessMask, dstAccessMask;
++};
++struct VkBufferMemoryBarrierAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags srcAccessMask, dstAccessMask;
++    uint32_t srcQueueFamilyIndex, dstQueueFamilyIndex;
++    uint64_t buffer, offset, size;
++};
++struct VkImageMemoryBarrierAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags srcAccessMask, dstAccessMask;
++    uint32_t oldLayout, newLayout;
++    uint32_t srcQueueFamilyIndex, dstQueueFamilyIndex;
++    uint64_t image;
++    VkImageSubresourceRangeAbi subresourceRange;
++};
++struct VkImageCopyAbi {
++    VkImageSubresourceLayersAbi srcSubresource;
++    VkOffset3DAbi srcOffset;
++    VkImageSubresourceLayersAbi dstSubresource;
++    VkOffset3DAbi dstOffset;
++    VkExtent3DAbi extent;
++};
++struct VkImageBlitAbi {
++    VkImageSubresourceLayersAbi srcSubresource;
++    VkOffset3DAbi srcOffsets[2];
++    VkImageSubresourceLayersAbi dstSubresource;
++    VkOffset3DAbi dstOffsets[2];
++};
++static_assert(sizeof(VkBufferCopyAbi) == pntvk::kBufferCopyBytes);
++static_assert(sizeof(VkBufferImageCopyAbi) == pntvk::kBufferImageCopyBytes);
++static_assert(sizeof(VkImageCopyAbi) == pntvk::kImageCopyBytes && sizeof(VkImageBlitAbi) == pntvk::kImageBlitBytes);
++static_assert(sizeof(VkImageSubresourceRangeAbi) == pntvk::kImageRangeBytes);
++static_assert(offsetof(VkBufferMemoryBarrierAbi, buffer) == (sizeof(void*) == 4 ? 24 : 32));
++static_assert(offsetof(VkImageMemoryBarrierAbi, image) == (sizeof(void*) == 4 ? 32 : 40));
++
++void VKAPI_CALL pnt_vkCmdPipelineBarrier(VkInstance cmd, VkFlags srcStage, VkFlags dstStage, VkFlags flags,
++                                         uint32_t memoryCount, const VkMemoryBarrierAbi* memory,
++                                         uint32_t bufferCount, const VkBufferMemoryBarrierAbi* buffers,
++                                         uint32_t imageCount, const VkImageMemoryBarrierAbi* images) {
++    using namespace pntvk;
++    if (!cmd) return;
++    auto* obj = static_cast<CommandObject*>(cmd);
++    if ((memoryCount && !memory) || (bufferCount && !buffers) || (imageCount && !images))
++        return obj->fail(VK_ERROR_INITIALIZATION_FAILED);
++    const PipelineBarrierReq req{srcStage, dstStage, flags, memoryCount, bufferCount, imageCount};
++    const u64 bytes = u64(memoryCount) * sizeof(MemoryBarrierWire) + u64(bufferCount) * sizeof(BufferBarrierWire) +
++                      u64(imageCount) * sizeof(ImageBarrierWire);
++    auto* out = obj->append(RecordOp::PipelineBarrier, req, bytes);
++    if (!out) return;
++    auto pack = [&](const auto& item) {
++        std::memcpy(out, &item, sizeof(item));
++        out += sizeof(item);
++    };
++    for (u32 i = 0; i < memoryCount; ++i) {
++        const auto& b = memory[i];
++        if (b.pNext) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
++        pack(MemoryBarrierWire{b.srcAccessMask, b.dstAccessMask});
++    }
++    for (u32 i = 0; i < bufferCount; ++i) {
++        const auto& b = buffers[i];
++        if (b.pNext) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
++        pack(BufferBarrierWire{b.buffer, b.offset, b.size, b.srcAccessMask, b.dstAccessMask, b.srcQueueFamilyIndex, b.dstQueueFamilyIndex});
++    }
++    for (u32 i = 0; i < imageCount; ++i) {
++        const auto& b = images[i];
++        if (b.pNext) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
++        const auto& r = b.subresourceRange;
++        pack(ImageBarrierWire{b.image, b.srcAccessMask, b.dstAccessMask, b.oldLayout, b.newLayout,
++                          b.srcQueueFamilyIndex, b.dstQueueFamilyIndex, r.aspectMask, r.baseMipLevel,
++                          r.levelCount, r.baseArrayLayer, r.layerCount, 0});
++    }
++}
++
++template<class T, class R>
++void record_regions(VkInstance cmd, pntvk::RecordOp op, const T& req, const R* regions) {
++    if (!cmd) return;
++    auto* obj = static_cast<CommandObject*>(cmd);
++    if (!req.count || !regions) return obj->fail(VK_ERROR_INITIALIZATION_FAILED);
++    const auto bytes = uint64_t(req.count) * sizeof(R);
++    if (auto* out = obj->append(op, req, bytes)) std::memcpy(out, regions, static_cast<size_t>(bytes));
++}
++
++void VKAPI_CALL pnt_vkCmdCopyBuffer(VkInstance cmd, uint64_t src, uint64_t dst, uint32_t n, const VkBufferCopyAbi* regions) {
++    record_regions(cmd, pntvk::RecordOp::CopyBuffer, pntvk::TransferReq{src, dst, 0, 0, n, 0}, regions);
++}
++
++void VKAPI_CALL pnt_vkCmdCopyBufferToImage(VkInstance cmd, uint64_t src, uint64_t dst, uint32_t layout,
++                                          uint32_t n, const VkBufferImageCopyAbi* regions) {
++    record_regions(cmd, pntvk::RecordOp::CopyBufferToImage, pntvk::TransferReq{src, dst, 0, layout, n, 0}, regions);
++}
++
++void VKAPI_CALL pnt_vkCmdCopyImageToBuffer(VkInstance cmd, uint64_t src, uint32_t layout, uint64_t dst,
++                                          uint32_t n, const VkBufferImageCopyAbi* regions) {
++    record_regions(cmd, pntvk::RecordOp::CopyImageToBuffer, pntvk::TransferReq{src, dst, layout, 0, n, 0}, regions);
++}
++
++void VKAPI_CALL pnt_vkCmdCopyImage(VkInstance cmd, uint64_t src, uint32_t srcLayout, uint64_t dst, uint32_t dstLayout,
++                                  uint32_t n, const VkImageCopyAbi* regions) {
++    record_regions(cmd, pntvk::RecordOp::CopyImage, pntvk::TransferReq{src, dst, srcLayout, dstLayout, n, 0}, regions);
++}
++
++void VKAPI_CALL pnt_vkCmdBlitImage(VkInstance cmd, uint64_t src, uint32_t srcLayout, uint64_t dst, uint32_t dstLayout,
++                                  uint32_t n, const VkImageBlitAbi* regions, uint32_t filter) {
++    record_regions(cmd, pntvk::RecordOp::BlitImage, pntvk::TransferReq{src, dst, srcLayout, dstLayout, n, filter}, regions);
++}
++
++void VKAPI_CALL pnt_vkCmdClearColorImage(VkInstance cmd, uint64_t image, uint32_t layout, const void* color,
++                                        uint32_t n, const VkImageSubresourceRangeAbi* regions) {
++    if (!cmd || !color) return;
++    pntvk::ClearImageReq req{image, layout, n, {}};
++    std::memcpy(req.color, color, sizeof(req.color));
++    record_regions(cmd, pntvk::RecordOp::ClearColor, req, regions);
++}
++
++void VKAPI_CALL pnt_vkCmdFillBuffer(VkInstance cmd, uint64_t buffer, VkDeviceSize offset, VkDeviceSize size, uint32_t value) {
++    if (!cmd) return;
++    const pntvk::WriteBufferReq req{buffer, offset, size, value, 0};
++    static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::FillBuffer, req);
++}
++
++void VKAPI_CALL pnt_vkCmdUpdateBuffer(VkInstance cmd, uint64_t buffer, VkDeviceSize offset, VkDeviceSize size, const void* data) {
++    if (!cmd) return;
++    auto* obj = static_cast<CommandObject*>(cmd);
++    if (!data || !size || size > 65536 || (size & 3) || (offset & 3)) return obj->fail(VK_ERROR_INITIALIZATION_FAILED);
++    const pntvk::WriteBufferReq req{buffer, offset, size, 0, 0};
++    if (auto* out = obj->append(pntvk::RecordOp::UpdateBuffer, req, size))
++        std::memcpy(out, data, static_cast<size_t>(size));
++}
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+--- a/driver/vulkan/icd_wsi.hpp
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -14,8 +14,7 @@
+ 
+ constexpr VkResult kWindowInUse = -1000000001, kNotReady = 1, kOutOfDeviceMemory = -2;
+ constexpr u32 kIdentity = 1, kOpaque = 1, kFifo = 2, kSrgbNonlinear = 0;
+-constexpr u32 kTransferSrc = 1, kTransferDst = 2, kColorAttachment = 0x10;
+-constexpr u32 kUsage = kTransferSrc | kColorAttachment;
++constexpr u32 kTransferSrc = 1, kTransferDst = 2;
+ constexpr u32 kMinImages = 2, kMaxImages = 4;
+ constexpr VkExtensionProperties instance_exts[] = {{"VK_KHR_surface", 25}, {"VK_KHR_win32_surface", 6}};
+ constexpr VkExtensionProperties device_ext{"VK_KHR_swapchain", 70};
+@@ -168,7 +167,7 @@
+     if (!caps.formats || size.width > caps.max_width || size.height > caps.max_height) return kSurfaceLost;
+     // Only native-size presentation. Minimized windows have a zero extent and
+     // must wait for a nonempty client area before creating the next chain.
+-    *out = {kMinImages, kMaxImages, size, size, size, 1, kIdentity, kIdentity, kOpaque, kUsage};
++    *out = {kMinImages, kMaxImages, size, size, size, 1, kIdentity, kIdentity, kOpaque, caps.usage};
+     return VK_SUCCESS;
+ }
+ 
+@@ -238,7 +237,7 @@
+             !allocate_for(req, host_coherent_visible, host_cached, staging) ||
+             !c.bind_buffer_memory(device, buffer, staging, 0)) return false;
+ 
+-        const pntvk::CreateImageReq create{device, 1, format, size.width, size.height, 1, 1, 1, 1, 0, kUsage, 0, 0};
++        const pntvk::CreateImageReq create{device, 1, format, size.width, size.height, 1, 1, 1, 1, 0, ci.imageUsage | kTransferSrc, 0, 0};
+         images.resize(ci.minImageCount);
+         for (Image& im : images) {
+             if (!c.create_image(create, im.image) || !c.get_image_memory_requirements(device, im.image, req) ||
+@@ -307,7 +306,7 @@
+     for (u32 i = 0; i < std::size(kPresentFormats); ++i)
+         if (ci->imageFormat == kPresentFormats[i] && (dev->support.formats & (1u << i))) available = true;
+     if (!available || ci->flags || ci->minImageCount < kMinImages || ci->minImageCount > kMaxImages ||
+-        ci->imageColorSpace != kSrgbNonlinear || ci->imageArrayLayers != 1 || !ci->imageUsage || (ci->imageUsage & ~kUsage) ||
++        ci->imageColorSpace != kSrgbNonlinear || ci->imageArrayLayers != 1 || !ci->imageUsage || (ci->imageUsage & ~dev->support.usage) ||
+         ci->imageSharingMode || ci->preTransform != kIdentity || ci->compositeAlpha != kOpaque || ci->presentMode != kFifo)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+ 
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -131,7 +131,17 @@
+     VkDevice device = VK_NULL_HANDLE;
+     VkCommandPool pool = VK_NULL_HANDLE;
+     VkCommandBuffer cmd = VK_NULL_HANDLE;
++    bool recording = false;
++    u32 received = 0;
++    std::vector<u8> fragments;
++
++    void clear_fragments() {
++        received = 0;
++        std::vector<u8>().swap(fragments);
++    }
+ };
++
++#include "recording.hpp"
+ 
+ struct VulkanDaemon final : ControlHandler, Backend {
+     Header* header = nullptr;
+@@ -252,13 +262,15 @@
+         VkFormatProperties p{};
+         vkGetPhysicalDeviceFormatProperties(pd.device, VkFormat(format), &p);
+         // Transfer feature bits require Vulkan 1.1 or VK_KHR_maintenance1.
+-        return {p.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
+-                p.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, 0};
++        constexpr VkFormatFeatureFlags mask = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
++                                               VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
++        return {p.linearTilingFeatures & mask, p.optimalTilingFeatures & mask, 0};
+     }
+ 
+     static ImageFormatReply image_format_properties(const PhysicalDeviceState& pd, const FormatQuery& req) {
+         constexpr ImageFormatReply unsupported{{}, VK_ERROR_FORMAT_NOT_SUPPORTED, 0};
+-        constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++        constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                              VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+         if (!req.usage || (req.usage & ~usage) || req.flags || req.type > VK_IMAGE_TYPE_3D ||
+             req.tiling > VK_IMAGE_TILING_LINEAR) return unsupported;
+         const auto props = format_properties(pd, req.format);
+@@ -279,13 +291,21 @@
+             if ((pd.memory.memoryTypes[i].propertyFlags & required) == required) can_read = true;
+         if (!can_read) return {};
+ 
+-        PresentSupport support{0, kPresentLimit, kPresentLimit};
++        constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++        PresentSupport support{0, kPresentLimit, kPresentLimit, usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+         for (u32 i = 0; i < std::size(kPresentFormats); ++i) {
+-            const auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+             VkImageFormatProperties p{};
+             if (vkGetPhysicalDeviceImageFormatProperties(pd.device, VkFormat(kPresentFormats[i]), VK_IMAGE_TYPE_2D,
+                                                         VK_IMAGE_TILING_OPTIMAL, usage, 0, &p) != VK_SUCCESS)
+                 continue;
++            // Presentable images support transfer destinations only if all
++            // advertised formats accept that extra usage at native extent.
++            VkImageFormatProperties writable{};
++            if (vkGetPhysicalDeviceImageFormatProperties(pd.device, VkFormat(kPresentFormats[i]), VK_IMAGE_TYPE_2D,
++                                                        VK_IMAGE_TILING_OPTIMAL, support.usage, 0, &writable) != VK_SUCCESS ||
++                writable.maxExtent.width < std::min(kPresentLimit, p.maxExtent.width) ||
++                writable.maxExtent.height < std::min(kPresentLimit, p.maxExtent.height))
++                support.usage = usage;
+             support.formats |= 1u << i;
+             support.max_width = std::min(support.max_width, p.maxExtent.width);
+             support.max_height = std::min(support.max_height, p.maxExtent.height);
+@@ -920,7 +940,13 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto st = command_pools.get(req.pool);
+             if (!st || st->owner_device != req.device) return -1;
+-            return vkResetCommandPool(st->device, st->pool, req.flags) == VK_SUCCESS ? 0 : -1;
++            if (vkResetCommandPool(st->device, st->pool, req.flags) != VK_SUCCESS) return -1;
++            command_buffers.for_each([&](CommandBufferState& cs) {
++                if (cs.owner_device != req.device || cs.pool != st->pool) return;
++                cs.recording = false;
++                cs.clear_fragments();
++            });
++            return 0;
+         }
+         case Op::CreateRenderPass: {
+             if (in_size < sizeof(CreateRenderPassReq)) return -1;
+@@ -935,13 +961,8 @@
+             att.storeOp = static_cast<VkAttachmentStoreOp>(req.store_op);
+             att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+             att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+-            // Our presentation engine reads ordinary images via a transfer.
+-            // The host device does not use VK_KHR_swapchain.
+-            auto layout = [](u32 value) {
+-                return value == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VkImageLayout(value);
+-            };
+-            att.initialLayout = layout(req.initial_layout);
+-            att.finalLayout = layout(req.final_layout);
++            att.initialLayout = bridge_layout(req.initial_layout);
++            att.finalLayout = bridge_layout(req.final_layout);
+             VkAttachmentReference cref{0, static_cast<VkImageLayout>(req.attachment_layout)};
+             VkSubpassDescription sub{};
+             sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+@@ -1157,16 +1178,27 @@
+             vkFreeCommandBuffers(st->device, st->pool, 1, &st->cmd);
+             return 0;
+         }
++        case Op::RecordBatch:
++            return replay_batch(*this, in, in_size) ? 0 : -1;
++        case Op::ResetCommandBuffer:
+         case Op::BeginCommandBuffer: {
+             if (in_size < sizeof(BeginCmdBufReq)) return -1;
+             BeginCmdBufReq req{};
+             std::memcpy(&req, in, sizeof(req));
+             auto st = command_buffers.get(req.cmd);
+             if (!st || st->owner_device != req.device) return -1;
+-            VkCommandBufferBeginInfo bi{};
+-            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+-            bi.flags = req.flags;
+-            return vkBeginCommandBuffer(st->cmd, &bi) == VK_SUCCESS ? 0 : -1;
++            if (op == Op::ResetCommandBuffer) {
++                if (vkResetCommandBuffer(st->cmd, req.flags) != VK_SUCCESS) return -1;
++                st->recording = false;
++            } else {
++                VkCommandBufferBeginInfo bi{};
++                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++                bi.flags = req.flags;
++                if (vkBeginCommandBuffer(st->cmd, &bi) != VK_SUCCESS) return -1;
++                st->recording = true;
++            }
++            st->clear_fragments();
++            return 0;
+         }
+         case Op::EndCommandBuffer: {
+             if (in_size < sizeof(DestroyResourceReq)) return -1;
+@@ -1174,6 +1206,8 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto st = command_buffers.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
++            if (!st->recording || st->received) return -1;
++            st->recording = false;
+             return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
+         }
+         case Op::CmdBeginRenderPass: {
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/recording.hpp
+@@ -0,0 +1,234 @@
++// Replay a single command buffer's ordered, pointer-free records. The daemon
++// is single-threaded but control queries from several command buffers can
++// interleave. Partial packets therefore belong to the command buffer itself.
++static_assert(sizeof(VkBufferCopy) == kBufferCopyBytes && sizeof(VkBufferImageCopy) == kBufferImageCopyBytes);
++static_assert(sizeof(VkImageCopy) == kImageCopyBytes && sizeof(VkImageBlit) == kImageBlitBytes);
++static_assert(sizeof(VkImageSubresourceRange) == kImageRangeBytes && sizeof(VkClearColorValue) == 16);
++
++inline VkImageLayout bridge_layout(u32 layout) {
++    // The host presentation engine consumes a normal transfer source.
++    return layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VkImageLayout(layout);
++}
++
++struct RecordReader {
++    const u8* data;
++    u32 left;
++
++    template<class T>
++    bool take(T& out) {
++        if (left < sizeof(out)) return false;
++        std::memcpy(&out, data, sizeof(out));
++        data += sizeof(out);
++        left -= sizeof(out);
++        return true;
++    }
++
++    template<class T>
++    bool regions(u32 n, std::vector<T>& out) {
++        if (!n || left != u64(n) * sizeof(T)) return false;
++        out.resize(n);
++        std::memcpy(out.data(), data, left);
++        left = 0;
++        return true;
++    }
++};
++
++template<class Host>
++struct Replay {
++    Host& host;
++    const RecordBatchReq& batch;
++    VkCommandBuffer cmd;
++    u32 graphics_family;
++
++    template<class T>
++    bool existing(Op op, RecordReader r) {
++        // Reuse the existing single-command handlers, but never permit an
++        // arbitrary control request or a different owner inside the batch.
++        u64 handles[2];
++        static_assert(sizeof(T) >= sizeof(handles));
++        if (r.left != sizeof(T)) return false;
++        std::memcpy(handles, r.data, sizeof(handles));
++        if (handles[0] != batch.device || handles[1] != batch.cmd) return false;
++        std::vector<u8> ignored;
++        return host.on_query(op, r.data, r.left, ignored) == 0;
++    }
++
++    VkImage image(u64 h) {
++        auto state = host.images.get(h);
++        return state && state->owner_device == batch.device ? state->image : VK_NULL_HANDLE;
++    }
++
++    VkBuffer buffer(u64 h) {
++        auto state = host.buffers.get(h);
++        return state && state->owner_device == batch.device ? state->buffer : VK_NULL_HANDLE;
++    }
++
++    bool family(u32 index, u32& mapped) const {
++        if (index == VK_QUEUE_FAMILY_IGNORED) mapped = index;
++        else if (!index) mapped = graphics_family;
++        else return false;
++        return true;
++    }
++
++    bool barrier(RecordReader r) {
++        PipelineBarrierReq q{};
++        if (!r.take(q) || !q.src_stage || !q.dst_stage) return false;
++        const u64 bytes = u64(q.memory_count) * sizeof(MemoryBarrierWire) + u64(q.buffer_count) * sizeof(BufferBarrierWire) +
++                          u64(q.image_count) * sizeof(ImageBarrierWire);
++        if (bytes != r.left) return false;
++        std::vector<VkMemoryBarrier> memory(q.memory_count);
++        std::vector<VkBufferMemoryBarrier> buffers(q.buffer_count);
++        std::vector<VkImageMemoryBarrier> images(q.image_count);
++        for (auto& b : memory) {
++            MemoryBarrierWire in{};
++            if (!r.take(in)) return false;
++            b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++            b.srcAccessMask = in.src_access;
++            b.dstAccessMask = in.dst_access;
++        }
++        for (auto& b : buffers) {
++            BufferBarrierWire in{};
++            if (!r.take(in) || !family(in.src_family, b.srcQueueFamilyIndex) || !family(in.dst_family, b.dstQueueFamilyIndex))
++                return false;
++            b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++            b.srcAccessMask = in.src_access;
++            b.dstAccessMask = in.dst_access;
++            b.buffer = buffer(in.buffer);
++            b.offset = in.offset;
++            b.size = in.size;
++            if (!b.buffer || !b.size) return false;
++        }
++        for (auto& b : images) {
++            ImageBarrierWire in{};
++            if (!r.take(in) || !family(in.src_family, b.srcQueueFamilyIndex) || !family(in.dst_family, b.dstQueueFamilyIndex))
++                return false;
++            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++            b.srcAccessMask = in.src_access;
++            b.dstAccessMask = in.dst_access;
++            b.oldLayout = bridge_layout(in.old_layout);
++            b.newLayout = bridge_layout(in.new_layout);
++            b.image = image(in.image);
++            b.subresourceRange = {in.aspect, in.mip, in.levels, in.layer, in.layers};
++            if (!b.image || !in.aspect || !in.levels || !in.layers) return false;
++        }
++        vkCmdPipelineBarrier(cmd, q.src_stage, q.dst_stage, q.flags, q.memory_count, memory.data(),
++                             q.buffer_count, buffers.data(), q.image_count, images.data());
++        return true;
++    }
++
++    bool transfer(RecordOp op, RecordReader r) {
++        TransferReq q{};
++        if (!r.take(q)) return false;
++        const auto src_layout = bridge_layout(q.src_layout), dst_layout = bridge_layout(q.dst_layout);
++        if (op == RecordOp::CopyBuffer) {
++            std::vector<VkBufferCopy> regions;
++            auto src = buffer(q.src), dst = buffer(q.dst);
++            if (!src || !dst || !r.regions(q.count, regions)) return false;
++            vkCmdCopyBuffer(cmd, src, dst, q.count, regions.data());
++        } else if (op == RecordOp::CopyBufferToImage || op == RecordOp::CopyImageToBuffer) {
++            std::vector<VkBufferImageCopy> regions;
++            const bool upload = op == RecordOp::CopyBufferToImage;
++            auto b = buffer(upload ? q.src : q.dst);
++            auto i = image(upload ? q.dst : q.src);
++            if (!b || !i || !r.regions(q.count, regions)) return false;
++            if (upload) vkCmdCopyBufferToImage(cmd, b, i, dst_layout, q.count, regions.data());
++            else vkCmdCopyImageToBuffer(cmd, i, src_layout, b, q.count, regions.data());
++        } else {
++            auto src = image(q.src), dst = image(q.dst);
++            if (!src || !dst) return false;
++            if (op == RecordOp::CopyImage) {
++                std::vector<VkImageCopy> regions;
++                if (!r.regions(q.count, regions)) return false;
++                vkCmdCopyImage(cmd, src, src_layout, dst, dst_layout, q.count, regions.data());
++            } else {
++                std::vector<VkImageBlit> regions;
++                if (q.filter > VK_FILTER_LINEAR || !r.regions(q.count, regions)) return false;
++                vkCmdBlitImage(cmd, src, src_layout, dst, dst_layout, q.count, regions.data(), VkFilter(q.filter));
++            }
++        }
++        return true;
++    }
++
++    bool write_buffer(RecordOp op, RecordReader r) {
++        WriteBufferReq q{};
++        if (!r.take(q) || (q.offset & 3) || !q.size) return false;
++        auto b = host.buffers.get(q.buffer);
++        if (!b || b->owner_device != batch.device || q.offset >= b->size) return false;
++        if (q.size != VK_WHOLE_SIZE && ((q.size & 3) || q.size > b->size - q.offset)) return false;
++        if (op == RecordOp::UpdateBuffer) {
++            if (q.size > 65536 || q.size != r.left) return false;
++            vkCmdUpdateBuffer(cmd, b->buffer, q.offset, q.size, r.data);
++        } else {
++            if (r.left) return false;
++            vkCmdFillBuffer(cmd, b->buffer, q.offset, q.size, q.value);
++        }
++        return true;
++    }
++
++    bool record(RecordOp op, RecordReader r) {
++        switch (op) {
++        case RecordOp::BeginPass: return existing<CmdBeginRenderPassReq>(Op::CmdBeginRenderPass, r);
++        case RecordOp::EndPass: return existing<DestroyResourceReq>(Op::CmdEndRenderPass, r);
++        case RecordOp::BindPipeline: return existing<CmdBindPipelineReq>(Op::CmdBindPipeline, r);
++        case RecordOp::Draw: return existing<CmdDrawReq>(Op::CmdDraw, r);
++        case RecordOp::DrawIndexed: return existing<CmdDrawIndexedReq>(Op::CmdDrawIndexed, r);
++        case RecordOp::BindVertex: return existing<CmdBindVertexBufferReq>(Op::CmdBindVertexBuffers, r);
++        case RecordOp::BindIndex: return existing<CmdBindIndexBufferReq>(Op::CmdBindIndexBuffer, r);
++        case RecordOp::SetViewport: return existing<CmdSetViewportReq>(Op::CmdSetViewport, r);
++        case RecordOp::SetScissor: return existing<CmdSetScissorReq>(Op::CmdSetScissor, r);
++        case RecordOp::PipelineBarrier: return barrier(r);
++        case RecordOp::CopyBuffer:
++        case RecordOp::CopyBufferToImage:
++        case RecordOp::CopyImageToBuffer:
++        case RecordOp::CopyImage:
++        case RecordOp::BlitImage: return transfer(op, r);
++        case RecordOp::ClearColor: {
++            ClearImageReq q{};
++            std::vector<VkImageSubresourceRange> ranges;
++            if (!r.take(q) || !r.regions(q.count, ranges)) return false;
++            auto im = image(q.image);
++            if (!im) return false;
++            VkClearColorValue clear{};
++            std::memcpy(&clear, q.color, sizeof(clear));
++            vkCmdClearColorImage(cmd, im, bridge_layout(q.layout), &clear, q.count, ranges.data());
++            return true;
++        }
++        case RecordOp::FillBuffer:
++        case RecordOp::UpdateBuffer: return write_buffer(op, r);
++        }
++        return false;
++    }
++
++    bool run(const u8* bytes) {
++        for (u32 at = 0; at < batch.total;) {
++            Record h{};
++            if (batch.total - at < sizeof(h)) return false;
++            std::memcpy(&h, bytes + at, sizeof(h));
++            const u32 size = record_size(h.size);
++            if (!size || size > batch.total - at || !record(h.op, {bytes + at + sizeof(h), h.size})) return false;
++            at += size;
++        }
++        return true;
++    }
++};
++
++template<class Host>
++bool replay_batch(Host& host, const u8* in, u32 in_size) {
++    RecordReader r{in, in_size};
++    RecordBatchReq batch{};
++    if (!r.take(batch) || !batch.total || batch.total > kMaxCommandBytes || (batch.total & 7) ||
++        batch.offset >= batch.total || r.left != std::min(batch.total - batch.offset, kRecordChunk)) return false;
++    auto cs = host.command_buffers.get(batch.cmd);
++    auto dev = host.devices.get(batch.device);
++    if (!cs || !dev || cs->owner_device != batch.device || !cs->recording) return false;
++    Replay<Host> replay{host, batch, cs->cmd, dev->queue_family};
++    if (!batch.offset && batch.total == r.left && !cs->received) return replay.run(r.data);
++    if (batch.offset != cs->received || (batch.offset && cs->fragments.size() != batch.total)) return false;
++    if (!batch.offset) cs->fragments.resize(batch.total);
++    std::memcpy(cs->fragments.data() + batch.offset, r.data, r.left);
++    cs->received += r.left;
++    if (cs->received != batch.total) return true;
++    const bool ok = replay.run(cs->fragments.data());
++    cs->clear_fragments();
++    return ok;
++}

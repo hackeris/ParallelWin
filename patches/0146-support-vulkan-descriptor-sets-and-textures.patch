@@ -1,0 +1,1256 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 4;
++constexpr u32 kProtocolVersion = 5;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -182,7 +182,67 @@
+     RecordBatch = 79,
+     ResetCommandBuffer = 80,
+     GetRenderAreaGranularity = 81,
+-};
++    Descriptors = 82,
++};
++
++// Vulkan 1.0 descriptor resources travel through the reliable control path.
++// A descriptor set must fit a single update so a large list can be split
++// between writes, without splitting one write across consecutive bindings.
++constexpr u32 kMaxBoundSets = 32;
++constexpr u32 kMaxSlotsPerSet = 2048;
++enum class DescriptorOp : u32 {
++    CreateSampler, DestroySampler, CreateBufferView, DestroyBufferView,
++    CreateLayout, DestroyLayout, CreatePool, DestroyPool, ResetPool, Allocate, Free, Update,
++};
++struct DescriptorReq {
++    u64 device, object;
++    DescriptorOp op;
++    u32 count, flags, extra;  // pool sizes / writes, creation flags, maxSets / copies
++};
++struct DescriptorReply {
++    i32 result;
++    u32 reserved;  // followed by zero or more u64 handles
++};
++struct SamplerWire {
++    u32 mag, min, mip, u, v, w;
++    float bias;
++    u32 compare, compare_op;
++    float min_lod, max_lod;
++    u32 border, unnormalized;
++};
++struct BufferViewWire {
++    u64 offset, range;
++    u32 format, reserved;
++};
++struct LayoutBindingWire {
++    u32 binding, type, count, stages, immutable, reserved;
++};
++struct DescriptorWrite {
++    u64 set;
++    u32 binding, element, type, count;
++};
++struct DescriptorValue {
++    u64 object, argument, range;  // sampler/view/layout, buffer/offset/range, or texel view
++};
++struct DescriptorCopy {
++    u64 source, target;
++    u32 src_binding, src_element, dst_binding, dst_element, count, reserved;
++};
++struct DescriptorBind {
++    u64 layout;
++    u32 first, count, offsets, bind_point;
++};
++static_assert(sizeof(DescriptorReq) == 32 && sizeof(DescriptorReply) == 8);
++static_assert(sizeof(SamplerWire) == 52 && sizeof(BufferViewWire) == 24 && sizeof(LayoutBindingWire) == 24);
++static_assert(sizeof(DescriptorWrite) == 24 && sizeof(DescriptorValue) == 24 && sizeof(DescriptorCopy) == 40);
++static_assert(sizeof(DescriptorBind) == 24);
++static_assert(sizeof(DescriptorReq) + sizeof(DescriptorWrite) + kMaxSlotsPerSet * sizeof(DescriptorValue) <= kMaxQueryBytes);
++
++inline constexpr bool supported_descriptor(u32 type) {
++    // Sampler, combined sampler, sampled image, uniform texel buffer,
++    // uniform/storage buffers, and their dynamic-offset variants.
++    return type <= 2 || type == 4 || (type >= 6 && type <= 9);
++}
+ 
+ // A command buffer is externally synchronized by Vulkan. Each packet belongs
+ // to one recording. Small commands share a query and large ones are reassembled
+@@ -197,7 +257,7 @@
+ 
+ enum class RecordOp : u32 {
+     BeginPass, EndPass, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
+-    PushConstants, SetLineWidth, SetDepthBias, SetBlendConstants, ClearAttachment, DrawIndirect, DrawIndexedIndirect,
++    BindDescriptors, PushConstants, SetLineWidth, SetDepthBias, SetBlendConstants, ClearAttachment, DrawIndirect, DrawIndexedIndirect,
+     PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ClearColor, FillBuffer, UpdateBuffer,
+ };
+ 
+@@ -492,8 +552,9 @@
+     u32 usage;
+     u32 sharing_mode;
+     u32 initial_layout;
+-};
+-static_assert(sizeof(CreateImageReq) == 56);
++    u32 flags, reserved;
++};
++static_assert(sizeof(CreateImageReq) == 64);
+ 
+ struct BindImageMemoryReq {
+     u64 device;
+@@ -514,8 +575,9 @@
+     u32 base_array_layer;
+     u32 layer_count;
+     u32 reserved;
+-};
+-static_assert(sizeof(CreateImageViewReq) == 48);
++    u32 components[4];
++};
++static_assert(sizeof(CreateImageViewReq) == 64);
+ 
+ struct CreateFenceReq {
+     u64 device;
+@@ -798,7 +860,8 @@
+     case Op::GetImageFormatProperties:
+     case Op::RecordBatch:
+     case Op::ResetCommandBuffer:
+-    case Op::GetRenderAreaGranularity: return 0;  // control-channel queries only
++    case Op::GetRenderAreaGranularity:
++    case Op::Descriptors: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+     case Op::GetInstanceVersion:
+@@ -927,6 +990,33 @@
+ };
+ static_assert(sizeof(GraphicsLimitsPayload) == 136);
+ 
++struct DescriptorLimitsPayload {
++    u32 max_image_dimension_cube;
++    u32 max_texel_buffer_elements;
++    u32 max_uniform_buffer_range;
++    u32 max_storage_buffer_range;
++    u32 max_sampler_allocation_count;
++    u32 max_per_stage_descriptor_samplers;
++    u32 max_per_stage_descriptor_uniform_buffers;
++    u32 max_per_stage_descriptor_storage_buffers;
++    u32 max_per_stage_descriptor_sampled_images;
++    u32 max_per_stage_resources;
++    u32 max_descriptor_set_samplers;
++    u32 max_descriptor_set_uniform_buffers;
++    u32 max_descriptor_set_uniform_buffers_dynamic;
++    u32 max_descriptor_set_storage_buffers;
++    u32 max_descriptor_set_storage_buffers_dynamic;
++    u32 max_descriptor_set_sampled_images;
++    float max_sampler_lod_bias;
++    i32 min_texel_offset;
++    u32 max_texel_offset;
++    i32 min_texel_gather_offset;
++    u32 max_texel_gather_offset;
++    u32 reserved;
++    u64 min_texel_buffer_offset_alignment;
++};
++static_assert(sizeof(DescriptorLimitsPayload) == 96);
++
+ struct PhysicalDevicePropsPayload {
+     u32 api_version;
+     u32 driver_version;
+@@ -941,8 +1031,9 @@
+     char device_name[kMaxNameBytes];
+     u8 pipeline_cache_uuid[16];
+     GraphicsLimitsPayload graphics;
+-};
+-static_assert(sizeof(PhysicalDevicePropsPayload) == 456);
++    DescriptorLimitsPayload descriptors;
++};
++static_assert(sizeof(PhysicalDevicePropsPayload) == 552);
+ 
+ struct QueueFamilyPropsPayload {
+     u32 queue_flags;
+diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/descriptors.hpp
+@@ -0,0 +1,399 @@
++// Descriptor objects have the same generation-keyed lifetime as the other
++// bridge resources. VkDescriptorPool owns its sets, not their source layouts.
++class DescriptorResources {
++    template<class T>
++    struct Object {
++        u64 owner_device;
++        VkDevice device;
++        T object;
++    };
++
++    struct Layout : Object<VkDescriptorSetLayout> {
++        u32 dynamic_count = 0;
++        std::vector<u32> immutable;
++
++        bool has_sampler(u32 binding) const {
++            return std::find(immutable.begin(), immutable.end(), binding) != immutable.end();
++        }
++    };
++
++    struct Pool : Object<VkDescriptorPool> {
++        bool can_free = false;
++        std::unordered_set<u64> live;
++    };
++
++    struct Set : Object<VkDescriptorSet> {
++        u64 pool;
++        // Vulkan permits destroying the source layout after allocation.
++        // Only retain the binding metadata for immutable samplers and offsets.
++        std::shared_ptr<Layout> layout;
++    };
++
++    HandleTable<Object<VkSampler>> samplers;
++    HandleTable<Object<VkBufferView>> views;
++    HandleTable<Layout> layouts;
++    HandleTable<Pool> pools;
++    HandleTable<Set> sets;
++
++    template<class T>
++    static std::shared_ptr<T> owned(HandleTable<T>& table, u64 handle, u64 device) {
++        auto obj = table.get(handle);
++        return obj && obj->owner_device == device ? obj : nullptr;
++    }
++
++    // The daemon processes queries serially. Reuse bounded scratch space
++    // between updates and keep pointers stable through vkUpdateDescriptorSets.
++    std::vector<VkWriteDescriptorSet> writes;
++    std::vector<VkCopyDescriptorSet> copies;
++    std::vector<VkDescriptorImageInfo> images;
++    std::vector<VkDescriptorBufferInfo> buffers;
++    std::vector<VkBufferView> texels;
++    std::vector<u32> offsets;
++
++    template<class Host>
++    bool update(Host& host, VkDevice device, const DescriptorReq& req, RecordReader r) {
++        if (u64(req.count) * sizeof(DescriptorWrite) + u64(req.extra) * sizeof(DescriptorCopy) > r.left) return false;
++        writes.clear();
++        copies.clear();
++        writes.resize(req.count);
++        copies.resize(req.extra);
++        images.clear();
++        buffers.clear();
++        texels.clear();
++        const auto capacity = r.left / sizeof(DescriptorValue);
++        for (auto& w : writes) {
++            DescriptorWrite wire{};
++            if (!r.take(wire) || !wire.count || wire.count > r.left / sizeof(DescriptorValue) ||
++                !supported_descriptor(wire.type)) return false;
++            auto set = owned(sets, wire.set, req.device);
++            if (!set) return false;
++            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++            w.dstSet = set->object;
++            w.dstBinding = wire.binding;
++            w.dstArrayElement = wire.element;
++            w.descriptorType = VkDescriptorType(wire.type);
++            w.descriptorCount = wire.count;
++            if (wire.type <= VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
++                images.reserve(capacity);
++                const size_t start = images.size();
++                images.resize(start + wire.count);
++                w.pImageInfo = images.data() + start;
++                const bool immutable = set->layout->has_sampler(wire.binding);
++                for (u32 i = 0; i < wire.count; ++i) {
++                    DescriptorValue value{};
++                    if (!r.take(value)) return false;
++                    auto& im = images[start + i];
++                    if (!immutable && wire.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
++                        auto sampler = owned(samplers, value.object, req.device);
++                        if (!sampler) return false;
++                        im.sampler = sampler->object;
++                    }
++                    if (wire.type != VK_DESCRIPTOR_TYPE_SAMPLER) {
++                        auto view = owned(host.image_views, value.argument, req.device);
++                        if (!view || value.range > UINT32_MAX) return false;
++                        im.imageView = view->view;
++                        im.imageLayout = VkImageLayout(value.range);
++                    }
++                }
++            } else if (wire.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
++                texels.reserve(capacity);
++                const size_t start = texels.size();
++                for (u32 i = 0; i < wire.count; ++i) {
++                    DescriptorValue value{};
++                    if (!r.take(value)) return false;
++                    auto view = owned(views, value.object, req.device);
++                    if (!view) return false;
++                    texels.push_back(view->object);
++                }
++                w.pTexelBufferView = texels.data() + start;
++            } else {
++                buffers.reserve(capacity);
++                const size_t start = buffers.size();
++                for (u32 i = 0; i < wire.count; ++i) {
++                    DescriptorValue value{};
++                    if (!r.take(value)) return false;
++                    auto buffer = owned(host.buffers, value.object, req.device);
++                    if (!buffer || value.argument >= buffer->size || !value.range ||
++                        (value.range != VK_WHOLE_SIZE && value.range > buffer->size - value.argument)) return false;
++                    buffers.push_back({buffer->buffer, value.argument, value.range});
++                }
++                w.pBufferInfo = buffers.data() + start;
++            }
++        }
++        for (auto& c : copies) {
++            DescriptorCopy wire{};
++            if (!r.take(wire) || !wire.count) return false;
++            auto src = owned(sets, wire.source, req.device);
++            auto dst = owned(sets, wire.target, req.device);
++            if (!src || !dst) return false;
++            c.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
++            c.srcSet = src->object;
++            c.srcBinding = wire.src_binding;
++            c.srcArrayElement = wire.src_element;
++            c.dstSet = dst->object;
++            c.dstBinding = wire.dst_binding;
++            c.dstArrayElement = wire.dst_element;
++            c.descriptorCount = wire.count;
++        }
++        if (r.left) return false;
++        vkUpdateDescriptorSets(device, req.count, writes.data(), req.extra, copies.data());
++        return true;
++    }
++
++    static i32 reply(std::vector<u8>& out, VkResult result, u64 handle = 0, u32 count = 0) {
++        const DescriptorReply response{result, 0};
++        out.assign(sizeof(response) + count * sizeof(u64), 0);
++        std::memcpy(out.data(), &response, sizeof(response));
++        if (count == 1) std::memcpy(out.data() + sizeof(response), &handle, sizeof(handle));
++        return 0;
++    }
++
++    i32 create_layout(VkDevice device, const DescriptorReq& req, RecordReader r, std::vector<u8>& out) {
++        if (req.count > r.left / sizeof(LayoutBindingWire)) return -1;
++        auto st = std::make_shared<Layout>();
++        st->owner_device = req.device;
++        st->device = device;
++        std::vector<VkDescriptorSetLayoutBinding> bindings(req.count);
++        std::vector<VkSampler> immutable;
++        u32 slots = 0;
++        for (auto& b : bindings) {
++            LayoutBindingWire wire{};
++            if (!r.take(wire) || wire.count > kMaxSlotsPerSet - slots ||
++                (wire.count && !supported_descriptor(wire.type))) return -1;
++            slots += wire.count;
++            b.binding = wire.binding;
++            b.descriptorType = VkDescriptorType(wire.type);
++            b.descriptorCount = wire.count;
++            b.stageFlags = wire.stages;
++            if (wire.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
++                wire.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) st->dynamic_count += wire.count;
++            if (wire.immutable) {
++                if (!wire.count || wire.type > VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) return -1;
++                st->immutable.push_back(wire.binding);
++                if (immutable.empty()) immutable.reserve(std::min<size_t>(kMaxSlotsPerSet, r.left / sizeof(u64)));
++                const size_t start = immutable.size();
++                for (u32 i = 0; i < wire.count; ++i) {
++                    u64 handle = 0;
++                    if (!r.take(handle)) return -1;
++                    auto sampler = owned(samplers, handle, req.device);
++                    if (!sampler) return -1;
++                    immutable.push_back(sampler->object);
++                }
++                b.pImmutableSamplers = immutable.data() + start;
++            }
++        }
++        if (r.left) return -1;
++        VkDescriptorSetLayoutCreateInfo ci{};
++        ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
++        ci.bindingCount = req.count;
++        ci.pBindings = bindings.data();
++        auto rc = vkCreateDescriptorSetLayout(device, &ci, nullptr, &st->object);
++        return reply(out, rc, rc == VK_SUCCESS ? layouts.insert(st) : 0, 1);
++    }
++
++    i32 allocate(VkDevice device, const DescriptorReq& req, RecordReader r, std::vector<u8>& out) {
++        auto pool = owned(pools, req.object, req.device);
++        if (!pool || !req.count || u64(req.count) * sizeof(u64) != r.left ||
++            req.count > (kMaxQueryBytes - sizeof(DescriptorReply)) / sizeof(u64)) return -1;
++        std::vector<std::shared_ptr<Layout>> sources(req.count);
++        std::vector<VkDescriptorSetLayout> native(req.count);
++        std::vector<VkDescriptorSet> result(req.count);
++        for (u32 i = 0; i < req.count; ++i) {
++            u64 handle = 0;
++            if (!r.take(handle) || !(sources[i] = owned(layouts, handle, req.device))) return -1;
++            native[i] = sources[i]->object;
++        }
++        VkDescriptorSetAllocateInfo ai{};
++        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++        ai.descriptorPool = pool->object;
++        ai.descriptorSetCount = req.count;
++        ai.pSetLayouts = native.data();
++        auto rc = vkAllocateDescriptorSets(device, &ai, result.data());
++        reply(out, rc, 0, req.count);
++        if (rc != VK_SUCCESS) return 0;
++        for (u32 i = 0; i < req.count; ++i) {
++            auto st = std::make_shared<Set>();
++            st->owner_device = req.device;
++            st->device = device;
++            st->object = result[i];
++            st->pool = req.object;
++            st->layout = std::move(sources[i]);
++            const u64 handle = sets.insert(st);
++            pool->live.insert(handle);
++            std::memcpy(out.data() + sizeof(DescriptorReply) + i * sizeof(u64), &handle, sizeof(handle));
++        }
++        return 0;
++    }
++
++    i32 free_sets(VkDevice device, const DescriptorReq& req, RecordReader r, std::vector<u8>& out) {
++        auto pool = owned(pools, req.object, req.device);
++        if (!pool || !pool->can_free || u64(req.count) * sizeof(u64) != r.left) return -1;
++        std::vector<u64> handles;
++        std::vector<VkDescriptorSet> native;
++        for (u32 i = 0; i < req.count; ++i) {
++            u64 handle = 0;
++            if (!r.take(handle)) return -1;
++            if (!handle) continue;
++            auto set = owned(sets, handle, req.device);
++            if (!set || set->pool != req.object) return -1;
++            handles.push_back(handle);
++            native.push_back(set->object);
++        }
++        auto rc = native.empty() ? VK_SUCCESS : vkFreeDescriptorSets(device, pool->object, u32(native.size()), native.data());
++        if (rc == VK_SUCCESS) {
++            for (auto handle : handles) {
++                sets.erase(handle);
++                pool->live.erase(handle);
++            }
++        }
++        return reply(out, rc);
++    }
++
++public:
++    VkDescriptorSetLayout layout(u64 handle, u64 device) {
++        auto st = owned(layouts, handle, device);
++        return st ? st->object : VK_NULL_HANDLE;
++    }
++
++    bool bind(VkCommandBuffer cmd, VkPipelineLayout layout, u64 device, const DescriptorBind& req, RecordReader r) {
++        if (req.bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS || !req.count || req.first > kMaxBoundSets ||
++            req.count > kMaxBoundSets - req.first) return false;
++        VkDescriptorSet native[kMaxBoundSets]{};
++        u32 dynamic_count = 0;
++        for (u32 i = 0; i < req.count; ++i) {
++            u64 handle = 0;
++            if (!r.take(handle)) return false;
++            auto set = owned(sets, handle, device);
++            if (!set) return false;
++            native[i] = set->object;
++            dynamic_count += set->layout->dynamic_count;
++        }
++        if (dynamic_count != req.offsets || !r.array(req.offsets, offsets) || r.left) return false;
++        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, req.first, req.count, native,
++                                req.offsets, offsets.data());
++        return true;
++    }
++
++    void destroy_device(u64 device) {
++        auto belongs = [device](const auto& obj) { return obj.owner_device == device; };
++        (void)sets.take_if(belongs);
++        for (auto& p : pools.take_if(belongs)) vkDestroyDescriptorPool(p->device, p->object, nullptr);
++        for (auto& l : layouts.take_if(belongs)) vkDestroyDescriptorSetLayout(l->device, l->object, nullptr);
++        for (auto& v : views.take_if(belongs)) vkDestroyBufferView(v->device, v->object, nullptr);
++        for (auto& s : samplers.take_if(belongs)) vkDestroySampler(s->device, s->object, nullptr);
++    }
++
++    template<class Host>
++    i32 control(Host& host, RecordReader r, std::vector<u8>& out) {
++        DescriptorReq req{};
++        if (!r.take(req)) return -1;
++        auto owner = host.devices.get(req.device);
++        if (!owner) return -1;
++        VkDevice device = owner->device;
++        switch (req.op) {
++        case DescriptorOp::CreateSampler: {
++            SamplerWire wire{};
++            if (!r.take(wire) || r.left) return -1;
++            VkSamplerCreateInfo ci{};
++            ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
++            ci.magFilter = VkFilter(wire.mag);
++            ci.minFilter = VkFilter(wire.min);
++            ci.mipmapMode = VkSamplerMipmapMode(wire.mip);
++            ci.addressModeU = VkSamplerAddressMode(wire.u);
++            ci.addressModeV = VkSamplerAddressMode(wire.v);
++            ci.addressModeW = VkSamplerAddressMode(wire.w);
++            ci.mipLodBias = wire.bias;
++            ci.maxAnisotropy = 1.0f;
++            ci.compareEnable = wire.compare;
++            ci.compareOp = VkCompareOp(wire.compare_op);
++            ci.minLod = wire.min_lod;
++            ci.maxLod = wire.max_lod;
++            ci.borderColor = VkBorderColor(wire.border);
++            ci.unnormalizedCoordinates = wire.unnormalized;
++            auto st = std::make_shared<Object<VkSampler>>();
++            st->owner_device = req.device;
++            st->device = device;
++            auto rc = vkCreateSampler(device, &ci, nullptr, &st->object);
++            return reply(out, rc, rc == VK_SUCCESS ? samplers.insert(st) : 0, 1);
++        }
++        case DescriptorOp::CreateBufferView: {
++            BufferViewWire wire{};
++            auto buffer = owned(host.buffers, req.object, req.device);
++            if (!r.take(wire) || r.left || !buffer || wire.offset >= buffer->size || !wire.range ||
++                (wire.range != VK_WHOLE_SIZE && wire.range > buffer->size - wire.offset)) return -1;
++            VkBufferViewCreateInfo ci{};
++            ci.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
++            ci.buffer = buffer->buffer;
++            ci.format = VkFormat(wire.format);
++            ci.offset = wire.offset;
++            ci.range = wire.range;
++            auto st = std::make_shared<Object<VkBufferView>>();
++            st->owner_device = req.device;
++            st->device = device;
++            auto rc = vkCreateBufferView(device, &ci, nullptr, &st->object);
++            return reply(out, rc, rc == VK_SUCCESS ? views.insert(st) : 0, 1);
++        }
++        case DescriptorOp::CreateLayout: return create_layout(device, req, r, out);
++        case DescriptorOp::CreatePool: {
++            static_assert(sizeof(VkDescriptorPoolSize) == 8);
++            std::vector<VkDescriptorPoolSize> sizes;
++            if (!r.array(req.count, sizes) || r.left || !req.extra ||
++                (req.flags & ~VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) return -1;
++            VkDescriptorPoolCreateInfo ci{};
++            ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
++            ci.flags = req.flags;
++            ci.maxSets = req.extra;
++            ci.poolSizeCount = req.count;
++            ci.pPoolSizes = sizes.data();
++            auto st = std::make_shared<Pool>();
++            st->owner_device = req.device;
++            st->device = device;
++            st->can_free = req.flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
++            auto rc = vkCreateDescriptorPool(device, &ci, nullptr, &st->object);
++            return reply(out, rc, rc == VK_SUCCESS ? pools.insert(st) : 0, 1);
++        }
++        case DescriptorOp::Allocate: return allocate(device, req, r, out);
++        case DescriptorOp::Free: return free_sets(device, req, r, out);
++        case DescriptorOp::Update:
++            return update(host, device, req, r) ? reply(out, VK_SUCCESS) : -1;
++        case DescriptorOp::DestroyPool:
++        case DescriptorOp::ResetPool: {
++            auto pool = owned(pools, req.object, req.device);
++            if (!pool || r.left) return -1;
++            if (req.op == DescriptorOp::ResetPool) {
++                auto rc = vkResetDescriptorPool(device, pool->object, 0);
++                if (rc != VK_SUCCESS) return reply(out, rc);
++            } else {
++                vkDestroyDescriptorPool(device, pool->object, nullptr);
++                pools.erase(req.object);
++            }
++            for (auto handle : pool->live) sets.erase(handle);
++            pool->live.clear();
++            return reply(out, VK_SUCCESS);
++        }
++        case DescriptorOp::DestroyLayout: {
++            auto st = owned(layouts, req.object, req.device);
++            if (!st || r.left) return -1;
++            vkDestroyDescriptorSetLayout(device, st->object, nullptr);
++            st->object = VK_NULL_HANDLE;
++            layouts.erase(req.object);
++            return reply(out, VK_SUCCESS);
++        }
++        case DescriptorOp::DestroySampler: {
++            auto st = owned(samplers, req.object, req.device);
++            if (!st || r.left) return -1;
++            vkDestroySampler(device, st->object, nullptr);
++            samplers.erase(req.object);
++            return reply(out, VK_SUCCESS);
++        }
++        case DescriptorOp::DestroyBufferView: {
++            auto st = owned(views, req.object, req.device);
++            if (!st || r.left) return -1;
++            vkDestroyBufferView(device, st->object, nullptr);
++            views.erase(req.object);
++            return reply(out, VK_SUCCESS);
++        }
++        }
++        return -1;
++    }
++};
+diff --git a/driver/vulkan/icd_descriptors.hpp b/driver/vulkan/icd_descriptors.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_descriptors.hpp
+@@ -0,0 +1,275 @@
++// Vulkan 1.0 descriptor and texture ABI. No pointer-bearing Vulkan struct
++// crosses a process boundary, including immutable samplers and writes.
++struct VkSamplerCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint32_t magFilter, minFilter, mipmapMode, addressModeU, addressModeV, addressModeW;
++    float mipLodBias;
++    VkBool32 anisotropyEnable;
++    float maxAnisotropy;
++    VkBool32 compareEnable;
++    uint32_t compareOp;
++    float minLod, maxLod;
++    uint32_t borderColor;
++    VkBool32 unnormalizedCoordinates;
++};
++struct VkBufferViewCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint64_t buffer;
++    uint32_t format;
++    VkDeviceSize offset, range;
++};
++struct VkDescriptorSetLayoutBindingAbi {
++    uint32_t binding, descriptorType, descriptorCount;
++    VkFlags stageFlags;
++    const uint64_t* pImmutableSamplers;
++};
++struct VkDescriptorSetLayoutCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint32_t bindingCount;
++    const VkDescriptorSetLayoutBindingAbi* pBindings;
++};
++struct VkDescriptorPoolSizeAbi { uint32_t type, descriptorCount; };
++struct VkDescriptorPoolCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint32_t maxSets, poolSizeCount;
++    const VkDescriptorPoolSizeAbi* pPoolSizes;
++};
++struct VkDescriptorSetAllocateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint64_t descriptorPool;
++    uint32_t descriptorSetCount;
++    const uint64_t* pSetLayouts;
++};
++struct VkDescriptorImageInfoAbi {
++    uint64_t sampler, imageView;
++    uint32_t imageLayout;
++};
++struct VkDescriptorBufferInfoAbi {
++    uint64_t buffer;
++    VkDeviceSize offset, range;
++};
++struct VkWriteDescriptorSetAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint64_t dstSet;
++    uint32_t dstBinding, dstArrayElement, descriptorCount, descriptorType;
++    const VkDescriptorImageInfoAbi* pImageInfo;
++    const VkDescriptorBufferInfoAbi* pBufferInfo;
++    const uint64_t* pTexelBufferView;
++};
++struct VkCopyDescriptorSetAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint64_t srcSet;
++    uint32_t srcBinding, srcArrayElement;
++    uint64_t dstSet;
++    uint32_t dstBinding, dstArrayElement, descriptorCount;
++};
++
++struct DescriptorQuery : ObjectQuery {
++    pntvk::DescriptorReq header;
++
++    DescriptorQuery(VkInstance device, pntvk::DescriptorOp op, uint64_t object = 0)
++        : header{handle_of(device), object, op, 0, 0, 0} {
++        bytes.resize(sizeof(header));
++    }
++
++    VkResult submit(uint64_t* out = nullptr, uint32_t count = 0) {
++        using namespace pntvk;
++        if (count && !out) return VK_ERROR_INITIALIZATION_FAILED;
++        if (out) std::fill_n(out, count, uint64_t(0));
++        if (status != VK_SUCCESS) return status;
++        if (!header.device) return VK_ERROR_INITIALIZATION_FAILED;
++        if (count > (kMaxQueryBytes - sizeof(DescriptorReply)) / sizeof(uint64_t)) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        std::memcpy(bytes.data(), &header, sizeof(header));
++        const uint32_t size = sizeof(DescriptorReply) + count * sizeof(uint64_t);
++        std::vector<uint8_t> response(size);
++        const VkResult rc = send(Op::Descriptors, response.data(), size);
++        if (rc != VK_SUCCESS) return rc;
++        DescriptorReply reply{};
++        std::memcpy(&reply, response.data(), sizeof(reply));
++        if (reply.result == VK_SUCCESS && count)
++            std::memcpy(out, response.data() + sizeof(reply), count * sizeof(uint64_t));
++        return reply.result;
++    }
++};
++
++VkResult VKAPI_CALL pnt_vkCreateSampler(VkInstance device, const VkSamplerCreateInfoAbi* ci, const void*, uint64_t* out) {
++    if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    if (ci->flags || ci->anisotropyEnable || ci->magFilter > 1 || ci->minFilter > 1 || ci->mipmapMode > 1 ||
++        ci->addressModeU > 3 || ci->addressModeV > 3 || ci->addressModeW > 3)
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++    DescriptorQuery query(device, pntvk::DescriptorOp::CreateSampler);
++    query.append(pntvk::SamplerWire{ci->magFilter, ci->minFilter, ci->mipmapMode, ci->addressModeU, ci->addressModeV,
++                                    ci->addressModeW, ci->mipLodBias, ci->compareEnable, ci->compareOp,
++                                    ci->minLod, ci->maxLod, ci->borderColor, ci->unnormalizedCoordinates});
++    return query.submit(out, 1);
++}
++
++VkResult VKAPI_CALL pnt_vkCreateBufferView(VkInstance device, const VkBufferViewCreateInfoAbi* ci, const void*, uint64_t* out) {
++    if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    if (ci->flags) return VK_ERROR_FEATURE_NOT_PRESENT;
++    DescriptorQuery query(device, pntvk::DescriptorOp::CreateBufferView, ci->buffer);
++    query.append(pntvk::BufferViewWire{ci->offset, ci->range, ci->format, 0});
++    return query.submit(out, 1);
++}
++
++VkResult VKAPI_CALL pnt_vkCreateDescriptorSetLayout(VkInstance device, const VkDescriptorSetLayoutCreateInfoAbi* ci,
++                                                   const void*, uint64_t* out) {
++    using namespace pntvk;
++    if (!device || !ci || !out || (ci->bindingCount && !ci->pBindings)) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    if (ci->flags) return VK_ERROR_FEATURE_NOT_PRESENT;
++    DescriptorQuery query(device, DescriptorOp::CreateLayout);
++    query.header.count = ci->bindingCount;
++    uint32_t slots = 0;
++    for (uint32_t i = 0; i < ci->bindingCount; ++i) {
++        const auto& b = ci->pBindings[i];
++        if (b.descriptorCount && !supported_descriptor(b.descriptorType)) return VK_ERROR_FEATURE_NOT_PRESENT;
++        if (b.descriptorCount > kMaxSlotsPerSet - slots) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        slots += b.descriptorCount;
++        const bool immutable = b.descriptorCount && b.descriptorType <= 1 && b.pImmutableSamplers;
++        query.append(LayoutBindingWire{b.binding, b.descriptorType, b.descriptorCount, b.stageFlags, immutable, 0});
++        if (immutable) query.append_bytes(b.pImmutableSamplers, uint64_t(b.descriptorCount) * sizeof(uint64_t));
++        if (query.status != VK_SUCCESS) return query.status;
++    }
++    return query.submit(out, 1);
++}
++
++VkResult VKAPI_CALL pnt_vkCreateDescriptorPool(VkInstance device, const VkDescriptorPoolCreateInfoAbi* ci,
++                                              const void*, uint64_t* out) {
++    if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    if (ci->flags & ~1u) return VK_ERROR_FEATURE_NOT_PRESENT;
++    DescriptorQuery query(device, pntvk::DescriptorOp::CreatePool);
++    query.header.flags = ci->flags;  // VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
++    query.header.extra = ci->maxSets;
++    query.header.count = ci->poolSizeCount;
++    static_assert(sizeof(VkDescriptorPoolSizeAbi) == 8);
++    query.append_bytes(ci->pPoolSizes, uint64_t(ci->poolSizeCount) * sizeof(VkDescriptorPoolSizeAbi));
++    return query.submit(out, 1);
++}
++
++VkResult VKAPI_CALL pnt_vkAllocateDescriptorSets(VkInstance device, const VkDescriptorSetAllocateInfoAbi* ai, uint64_t* out) {
++    if (!device || !ai || !out || !ai->descriptorPool || !ai->descriptorSetCount) return VK_ERROR_INITIALIZATION_FAILED;
++    DescriptorQuery query(device, pntvk::DescriptorOp::Allocate, ai->descriptorPool);
++    query.header.count = ai->descriptorSetCount;
++    query.append_bytes(ai->pSetLayouts, uint64_t(ai->descriptorSetCount) * sizeof(uint64_t));
++    return query.submit(out, ai->descriptorSetCount);
++}
++
++VkResult VKAPI_CALL pnt_vkFreeDescriptorSets(VkInstance device, uint64_t pool, uint32_t count, const uint64_t* sets) {
++    DescriptorQuery query(device, pntvk::DescriptorOp::Free, pool);
++    query.header.count = count;
++    query.append_bytes(sets, uint64_t(count) * sizeof(uint64_t));
++    return query.submit();
++}
++
++VkResult VKAPI_CALL pnt_vkResetDescriptorPool(VkInstance device, uint64_t pool, VkFlags flags) {
++    if (flags) return VK_ERROR_FEATURE_NOT_PRESENT;
++    return DescriptorQuery(device, pntvk::DescriptorOp::ResetPool, pool).submit();
++}
++
++void VKAPI_CALL pnt_vkDestroySampler(VkInstance device, uint64_t sampler, const void*) {
++    if (sampler) DescriptorQuery(device, pntvk::DescriptorOp::DestroySampler, sampler).submit();
++}
++void VKAPI_CALL pnt_vkDestroyBufferView(VkInstance device, uint64_t view, const void*) {
++    if (view) DescriptorQuery(device, pntvk::DescriptorOp::DestroyBufferView, view).submit();
++}
++void VKAPI_CALL pnt_vkDestroyDescriptorSetLayout(VkInstance device, uint64_t layout, const void*) {
++    if (layout) DescriptorQuery(device, pntvk::DescriptorOp::DestroyLayout, layout).submit();
++}
++void VKAPI_CALL pnt_vkDestroyDescriptorPool(VkInstance device, uint64_t pool, const void*) {
++    if (pool) DescriptorQuery(device, pntvk::DescriptorOp::DestroyPool, pool).submit();
++}
++
++bool update_descriptor_sets(VkInstance device, uint32_t writeCount, const VkWriteDescriptorSetAbi* writes,
++                            uint32_t copyCount, const VkCopyDescriptorSetAbi* copies) {
++    using namespace pntvk;
++    if ((writeCount && !writes) || (copyCount && !copies)) return false;
++    DescriptorQuery query(device, DescriptorOp::Update);
++    auto flush = [&]() {
++        if (!query.header.count && !query.header.extra) return true;
++        if (query.submit() != VK_SUCCESS) return false;
++        query.bytes.resize(sizeof(query.header));
++        query.header.count = query.header.extra = 0;
++        return true;
++    };
++    // Vulkan orders writes first, then copies. Preserve order even when the
++    // update spans several synchronous control packets.
++    for (uint32_t i = 0; i < writeCount; ++i) {
++        const auto& w = writes[i];
++        if (!supported_descriptor(w.descriptorType) || !w.descriptorCount || w.descriptorCount > kMaxSlotsPerSet) return false;
++        const size_t size = sizeof(DescriptorWrite) + w.descriptorCount * sizeof(DescriptorValue);
++        if (size > kMaxQueryBytes - query.bytes.size() && !flush()) return false;
++        ++query.header.count;
++        query.append(DescriptorWrite{w.dstSet, w.dstBinding, w.dstArrayElement, w.descriptorType, w.descriptorCount});
++        for (uint32_t j = 0; j < w.descriptorCount; ++j) {
++            DescriptorValue value{};
++            if (w.descriptorType <= 2) {
++                if (!w.pImageInfo) return false;
++                const auto& im = w.pImageInfo[j];
++                // An immutable sampler is ignored. Transport its representation
++                // without dereferencing it. The layout decides on the host.
++                if (w.descriptorType != 2) std::memcpy(&value.object, &im.sampler, sizeof(value.object));
++                if (w.descriptorType != 0) {
++                    value.argument = im.imageView;
++                    value.range = im.imageLayout;
++                }
++            } else if (w.descriptorType == 4) {
++                if (!w.pTexelBufferView) return false;
++                value.object = w.pTexelBufferView[j];
++            } else {
++                if (!w.pBufferInfo) return false;
++                const auto& b = w.pBufferInfo[j];
++                value = {b.buffer, b.offset, b.range};
++            }
++            query.append(value);
++        }
++    }
++    for (uint32_t i = 0; i < copyCount; ++i) {
++        const auto& c = copies[i];
++        if (sizeof(DescriptorCopy) > kMaxQueryBytes - query.bytes.size() && !flush()) return false;
++        ++query.header.extra;
++        query.append(DescriptorCopy{c.srcSet, c.dstSet, c.srcBinding, c.srcArrayElement, c.dstBinding,
++                                    c.dstArrayElement, c.descriptorCount, 0});
++    }
++    return flush();
++}
++
++void VKAPI_CALL pnt_vkUpdateDescriptorSets(VkInstance device, uint32_t writeCount, const VkWriteDescriptorSetAbi* writes,
++                                           uint32_t copyCount, const VkCopyDescriptorSetAbi* copies) {
++    if (!device) return;
++    // A void operation cannot return a transport error. Do not submit any
++    // further work with stale or partially updated descriptors on this device.
++    if (!update_descriptor_sets(device, writeCount, writes, copyCount, copies))
++        static_cast<DeviceObject*>(device)->update_failed.store(true);
++}
++
++void VKAPI_CALL pnt_vkCmdBindDescriptorSets(VkInstance cmd, uint32_t bindPoint, uint64_t layout, uint32_t first,
++                                            uint32_t count, const uint64_t* sets, uint32_t offsets,
++                                            const uint32_t* dynamicOffsets) {
++    using namespace pntvk;
++    if (!cmd) return;
++    auto* obj = static_cast<CommandObject*>(cmd);
++    if (bindPoint || !layout || !count || !sets || (offsets && !dynamicOffsets) ||
++        first > kMaxBoundSets || count > kMaxBoundSets - first) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
++    const DescriptorBind req{layout, first, count, offsets, bindPoint};
++    const size_t set_bytes = count * sizeof(uint64_t);
++    const uint64_t offset_bytes = uint64_t(offsets) * sizeof(uint32_t);
++    if (auto* out = obj->append(RecordOp::BindDescriptors, req, set_bytes + offset_bytes)) {
++        std::memcpy(out, sets, set_bytes);
++        if (offset_bytes) std::memcpy(out + set_bytes, dynamicOffsets, static_cast<size_t>(offset_bytes));
++    }
++}
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -10,6 +10,7 @@
+ #endif
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstddef>
+@@ -60,17 +61,20 @@
+ 
+ using D3DKMTEscapeFn = LONG(WINAPI*)(const KmtEscape*);
+ 
++struct DeviceObject;
+ struct DispatchableObject {
+     uintptr_t loader_magic = kIcdMagic;
+     uint64_t remote_handle = 0;
+     uint64_t owner_device = 0;  // owning logical device handle (for command buffers)
+     VkInstance instance = nullptr;
++    DeviceObject* queue_owner = nullptr;
+     DispatchableObject* queue = nullptr;  // of a device, once it is asked for
+ };
+ 
+ #include "icd_recording.hpp"
+ 
+ struct DeviceObject : DispatchableObject {
++    std::atomic<bool> update_failed{false};
+     uint64_t physical = 0;
+     pntvk::PresentSupport support{};  // nonempty only when VK_KHR_swapchain is enabled
+ };
+@@ -327,6 +331,7 @@
+ };
+ 
+ #include "icd_query.hpp"
++#include "icd_descriptors.hpp"
+ #include "icd_wsi.hpp"
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
+@@ -465,6 +470,30 @@
+     pProps->limits.minUniformBufferOffsetAlignment = p.min_uniform_buffer_offset_alignment;
+     pProps->limits.minStorageBufferOffsetAlignment = p.min_storage_buffer_offset_alignment;
+     auto& l = pProps->limits;
++    l.maxImageDimensionCube = p.descriptors.max_image_dimension_cube;
++    l.maxTexelBufferElements = p.descriptors.max_texel_buffer_elements;
++    l.maxUniformBufferRange = p.descriptors.max_uniform_buffer_range;
++    l.maxStorageBufferRange = p.descriptors.max_storage_buffer_range;
++    l.maxSamplerAllocationCount = p.descriptors.max_sampler_allocation_count;
++    l.maxPerStageDescriptorSamplers = p.descriptors.max_per_stage_descriptor_samplers;
++    l.maxPerStageDescriptorUniformBuffers = p.descriptors.max_per_stage_descriptor_uniform_buffers;
++    l.maxPerStageDescriptorStorageBuffers = p.descriptors.max_per_stage_descriptor_storage_buffers;
++    l.maxPerStageDescriptorSampledImages = p.descriptors.max_per_stage_descriptor_sampled_images;
++    l.maxPerStageResources = p.descriptors.max_per_stage_resources;
++    l.maxDescriptorSetSamplers = p.descriptors.max_descriptor_set_samplers;
++    l.maxDescriptorSetUniformBuffers = p.descriptors.max_descriptor_set_uniform_buffers;
++    l.maxDescriptorSetUniformBuffersDynamic = p.descriptors.max_descriptor_set_uniform_buffers_dynamic;
++    l.maxDescriptorSetStorageBuffers = p.descriptors.max_descriptor_set_storage_buffers;
++    l.maxDescriptorSetStorageBuffersDynamic = p.descriptors.max_descriptor_set_storage_buffers_dynamic;
++    l.maxDescriptorSetSampledImages = p.descriptors.max_descriptor_set_sampled_images;
++    l.maxSamplerLodBias = p.descriptors.max_sampler_lod_bias;
++    l.minTexelOffset = p.descriptors.min_texel_offset;
++    l.maxTexelOffset = p.descriptors.max_texel_offset;
++    l.minTexelGatherOffset = p.descriptors.min_texel_gather_offset;
++    l.maxTexelGatherOffset = p.descriptors.max_texel_gather_offset;
++    l.minTexelBufferOffsetAlignment = p.descriptors.min_texel_buffer_offset_alignment;
++    l.sampledImageColorSampleCounts = l.sampledImageIntegerSampleCounts = 1;
++    l.maxSamplerAnisotropy = 1.0f;
+     l.maxImageDimension1D = p.graphics.max_image_dimension1d;
+     l.maxImageDimension3D = p.graphics.max_image_dimension3d;
+     l.maxImageArrayLayers = p.graphics.max_image_array_layers;
+@@ -675,6 +704,8 @@
+ VkResult VKAPI_CALL pnt_vkCreateBuffer(VkInstance device, const VkBufferCreateInfoAbi* pCreateInfo,
+                                        const void*, uint64_t* pBuffer) {
+     if (!device || !pCreateInfo || !pBuffer) return VK_ERROR_INITIALIZATION_FAILED;
++    *pBuffer = 0;
++    if (pCreateInfo->flags || pCreateInfo->sharingMode) return VK_ERROR_FEATURE_NOT_PRESENT;
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* dev = reinterpret_cast<DispatchableObject*>(device);
+@@ -795,12 +826,16 @@
+ 
+ VkResult VKAPI_CALL pnt_vkCreateImage(VkInstance device, const VkImageCreateInfoAbi* ci, const void*, uint64_t* pImage) {
+     if (!device || !ci || !pImage) return VK_ERROR_INITIALIZATION_FAILED;
++    *pImage = 0;
++    // Mutable format and cube compatibility. No sparse or multisample resources.
++    if ((ci->flags & ~0x18u) || ci->samples != 1 || ci->sharingMode || (ci->usage & ~0x17u))
++        return VK_ERROR_FEATURE_NOT_PRESENT;
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* dev = reinterpret_cast<DispatchableObject*>(device);
+     pntvk::CreateImageReq req{dev->remote_handle, ci->imageType, ci->format, ci->extent.width, ci->extent.height,
+                              ci->extent.depth, ci->mipLevels, ci->arrayLayers, ci->samples, ci->tiling, ci->usage,
+-                             ci->sharingMode, ci->initialLayout};
++                             ci->sharingMode, ci->initialLayout, ci->flags, 0};
+     pntvk::u64 handle = 0;
+     if (!c->create_image(req, handle)) return VK_ERROR_INITIALIZATION_FAILED;
+     *pImage = handle;
+@@ -839,13 +874,16 @@
+ 
+ VkResult VKAPI_CALL pnt_vkCreateImageView(VkInstance device, const VkImageViewCreateInfoAbi* ci, const void*, uint64_t* pView) {
+     if (!device || !ci || !pView) return VK_ERROR_INITIALIZATION_FAILED;
++    *pView = 0;
++    if (ci->flags || ci->viewType == 6) return VK_ERROR_FEATURE_NOT_PRESENT;  // no imageCubeArray
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* dev = reinterpret_cast<DispatchableObject*>(device);
+     pntvk::CreateImageViewReq req{dev->remote_handle, ci->image, ci->viewType, ci->format,
+                                  ci->subresourceRange.aspectMask, ci->subresourceRange.baseMipLevel,
+                                  ci->subresourceRange.levelCount, ci->subresourceRange.baseArrayLayer,
+-                                 ci->subresourceRange.layerCount, 0};
++                                 ci->subresourceRange.layerCount, 0,
++                                 {ci->components.r, ci->components.g, ci->components.b, ci->components.a}};
+     pntvk::u64 handle = 0;
+     if (!c->create_image_view(req, handle)) return VK_ERROR_INITIALIZATION_FAILED;
+     *pView = handle;
+@@ -983,7 +1021,8 @@
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    return c->device_wait_idle(dev->remote_handle) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
++    return c->device_wait_idle(dev->remote_handle) && !static_cast<DeviceObject*>(device)->update_failed.load()
++               ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+ }
+ 
+ // A device has one queue here, which goes by the device's handle.
+@@ -997,6 +1036,7 @@
+     if (!dev->queue) {
+         dev->queue = new DispatchableObject{};
+         dev->queue->remote_handle = dev->remote_handle;
++        dev->queue->queue_owner = static_cast<DeviceObject*>(device);
+     }
+     *pQueue = dev->queue;
+ }
+@@ -1006,7 +1046,8 @@
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    return c->queue_wait_idle(dev->remote_handle) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
++    return c->queue_wait_idle(dev->remote_handle) && !dev->queue_owner->update_failed.load()
++               ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+ }
+ 
+ struct VkAttachmentDescriptionAbi {
+@@ -1235,9 +1276,10 @@
+ VkResult VKAPI_CALL pnt_vkCreatePipelineLayout(VkInstance device, const VkPipelineLayoutCreateInfoAbi* ci, const void*, uint64_t* pLayout) {
+     if (!device || !ci || !pLayout) return VK_ERROR_INITIALIZATION_FAILED;
+     *pLayout = 0;
+-    if (ci->flags || ci->setLayoutCount) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (ci->flags || ci->setLayoutCount > pntvk::kMaxBoundSets) return VK_ERROR_FEATURE_NOT_PRESENT;
+     ObjectQuery query;
+     query.append(pntvk::PipelineLayoutReq{handle_of(device), ci->setLayoutCount, ci->pushConstantRangeCount});
++    query.append_bytes(ci->pSetLayouts, uint64_t(ci->setLayoutCount) * sizeof(uint64_t));
+     query.append_bytes(ci->pPushConstantRanges, uint64_t(ci->pushConstantRangeCount) * pntvk::kPushRangeBytes);
+     return query.create(pntvk::Op::CreatePipelineLayout, pLayout);
+ }
+@@ -1459,6 +1501,7 @@
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* qobj = reinterpret_cast<DispatchableObject*>(queue);
++    if (qobj->queue_owner->update_failed.load()) return VK_ERROR_DEVICE_LOST;
+     auto cobj = g_commands.get(s.pCommandBuffers[0]);
+     if (!cobj || cobj->owner_device != qobj->remote_handle || cobj->recording || cobj->status != VK_SUCCESS)
+         return VK_ERROR_INITIALIZATION_FAILED;
+@@ -1586,6 +1629,32 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkAllocateCommandBuffers);
+     if (std::strcmp(name, "vkFreeCommandBuffers") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkFreeCommandBuffers);
++    if (std::strcmp(name, "vkCreateSampler") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateSampler);
++    if (std::strcmp(name, "vkCreateBufferView") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateBufferView);
++    if (std::strcmp(name, "vkCreateDescriptorSetLayout") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDescriptorSetLayout);
++    if (std::strcmp(name, "vkCreateDescriptorPool") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDescriptorPool);
++    if (std::strcmp(name, "vkAllocateDescriptorSets") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkAllocateDescriptorSets);
++    if (std::strcmp(name, "vkFreeDescriptorSets") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkFreeDescriptorSets);
++    if (std::strcmp(name, "vkResetDescriptorPool") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkResetDescriptorPool);
++    if (std::strcmp(name, "vkDestroySampler") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroySampler);
++    if (std::strcmp(name, "vkDestroyBufferView") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyBufferView);
++    if (std::strcmp(name, "vkDestroyDescriptorSetLayout") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDescriptorSetLayout);
++    if (std::strcmp(name, "vkDestroyDescriptorPool") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDescriptorPool);
++    if (std::strcmp(name, "vkUpdateDescriptorSets") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkUpdateDescriptorSets);
++    if (std::strcmp(name, "vkCmdBindDescriptorSets") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBindDescriptorSets);
+     if (std::strcmp(name, "vkGetRenderAreaGranularity") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetRenderAreaGranularity);
+     if (std::strcmp(name, "vkCmdPushConstants") == 0)
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+--- a/driver/vulkan/icd_wsi.hpp
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -237,7 +237,7 @@
+             !allocate_for(req, host_coherent_visible, host_cached, staging) ||
+             !c.bind_buffer_memory(device, buffer, staging, 0)) return false;
+ 
+-        const pntvk::CreateImageReq create{device, 1, format, size.width, size.height, 1, 1, 1, 1, 0, ci.imageUsage | kTransferSrc, 0, 0};
++        const pntvk::CreateImageReq create{device, 1, format, size.width, size.height, 1, 1, 1, 1, 0, ci.imageUsage | kTransferSrc, 0, 0, 0, 0};
+         images.resize(ci.minImageCount);
+         for (Image& im : images) {
+             if (!c.create_image(create, im.image) || !c.get_image_memory_requirements(device, im.image, req) ||
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -19,6 +19,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "../common/vk_frame.hpp"
+@@ -118,6 +119,7 @@
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkPipelineLayout layout = VK_NULL_HANDLE;
++    u32 set_count = 0;
+ };
+ 
+ struct PipelineState {
+@@ -142,6 +144,7 @@
+ };
+ 
+ #include "recording.hpp"
++#include "descriptors.hpp"
+ 
+ struct VulkanDaemon final : ControlHandler, Backend {
+     Header* header = nullptr;
+@@ -163,6 +166,7 @@
+     HandleTable<RenderPassState> render_passes;
+     HandleTable<FramebufferState> framebuffers;
+     HandleTable<PipelineLayoutState> pipeline_layouts;
++    DescriptorResources descriptors;
+     HandleTable<PipelineState> pipelines;
+     HandleTable<CommandBufferState> command_buffers;
+     u32 next_mem_id = 1;
+@@ -254,27 +258,33 @@
+         return h;
+     }
+ 
+-    // Only core Vulkan 1.0 formats. This ICD draws to a single color
+-    // attachment and reads it back. It has no texture descriptors, storage,
+-    // depth/stencil or texel buffer views.
++    // Filter both resource queries through the same set of bridge features.
++    // No depth, compressed textures, storage images or storage texel views.
+     static FormatProperties format_properties(const PhysicalDeviceState& pd, u32 format) {
+-        if (!format || format > VK_FORMAT_ASTC_12x12_SRGB_BLOCK) return {};
++        if (!format || format >= VK_FORMAT_D16_UNORM) return {};
+         VkFormatProperties p{};
+         vkGetPhysicalDeviceFormatProperties(pd.device, VkFormat(format), &p);
+-        // Transfer feature bits require Vulkan 1.1 or VK_KHR_maintenance1.
+-        constexpr VkFormatFeatureFlags mask = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+-                                               VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+-        return {p.linearTilingFeatures & mask, p.optimalTilingFeatures & mask, p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT};
++        constexpr VkFormatFeatureFlags images = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
++            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
++            VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
++            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++        constexpr VkFormatFeatureFlags buffers = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT |
++            VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
++        return {p.linearTilingFeatures & images, p.optimalTilingFeatures & images, p.bufferFeatures & buffers};
+     }
+ 
+     static ImageFormatReply image_format_properties(const PhysicalDeviceState& pd, const FormatQuery& req) {
+         constexpr ImageFormatReply unsupported{{}, VK_ERROR_FORMAT_NOT_SUPPORTED, 0};
+         constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+-                              VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+-        if (!req.usage || (req.usage & ~usage) || req.flags || req.type > VK_IMAGE_TYPE_3D ||
++                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++        constexpr u32 flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
++        if (!req.usage || (req.usage & ~usage) || (req.flags & ~flags) || req.type > VK_IMAGE_TYPE_3D ||
+             req.tiling > VK_IMAGE_TILING_LINEAR) return unsupported;
+         const auto props = format_properties(pd, req.format);
+-        if (!(req.tiling == VK_IMAGE_TILING_LINEAR ? props.linear_features : props.optimal_features)) return unsupported;
++        const auto features = req.tiling == VK_IMAGE_TILING_LINEAR ? props.linear_features : props.optimal_features;
++        if (!features || ((req.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) ||
++            ((req.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))
++            return unsupported;
+         VkImageFormatProperties p{};
+         const auto rc = vkGetPhysicalDeviceImageFormatProperties(pd.device, VkFormat(req.format), VkImageType(req.type),
+                                                                  VkImageTiling(req.tiling), req.usage, req.flags, &p);
+@@ -389,11 +399,33 @@
+             p.device_id = st->props.deviceID;
+             p.device_type = static_cast<u32>(st->props.deviceType);
+             p.max_image_dimension_2d = st->props.limits.maxImageDimension2D;
+-            p.max_bound_descriptor_sets = st->props.limits.maxBoundDescriptorSets;
++            p.max_bound_descriptor_sets = std::min(kMaxBoundSets, st->props.limits.maxBoundDescriptorSets);
+             p.max_push_constants_size = st->props.limits.maxPushConstantsSize;
+             p.min_uniform_buffer_offset_alignment = st->props.limits.minUniformBufferOffsetAlignment;
+             p.min_storage_buffer_offset_alignment = st->props.limits.minStorageBufferOffsetAlignment;
+             const auto& limits = st->props.limits;
++            p.descriptors.max_image_dimension_cube = limits.maxImageDimensionCube;
++            p.descriptors.max_texel_buffer_elements = limits.maxTexelBufferElements;
++            p.descriptors.max_uniform_buffer_range = limits.maxUniformBufferRange;
++            p.descriptors.max_storage_buffer_range = limits.maxStorageBufferRange;
++            p.descriptors.max_sampler_allocation_count = limits.maxSamplerAllocationCount;
++            p.descriptors.max_per_stage_descriptor_samplers = std::min(kMaxSlotsPerSet, limits.maxPerStageDescriptorSamplers);
++            p.descriptors.max_per_stage_descriptor_uniform_buffers = std::min(kMaxSlotsPerSet, limits.maxPerStageDescriptorUniformBuffers);
++            p.descriptors.max_per_stage_descriptor_storage_buffers = std::min(kMaxSlotsPerSet, limits.maxPerStageDescriptorStorageBuffers);
++            p.descriptors.max_per_stage_descriptor_sampled_images = std::min(kMaxSlotsPerSet, limits.maxPerStageDescriptorSampledImages);
++            p.descriptors.max_per_stage_resources = limits.maxPerStageResources;
++            p.descriptors.max_descriptor_set_samplers = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetSamplers);
++            p.descriptors.max_descriptor_set_uniform_buffers = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetUniformBuffers);
++            p.descriptors.max_descriptor_set_uniform_buffers_dynamic = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetUniformBuffersDynamic);
++            p.descriptors.max_descriptor_set_storage_buffers = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetStorageBuffers);
++            p.descriptors.max_descriptor_set_storage_buffers_dynamic = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetStorageBuffersDynamic);
++            p.descriptors.max_descriptor_set_sampled_images = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetSampledImages);
++            p.descriptors.max_sampler_lod_bias = limits.maxSamplerLodBias;
++            p.descriptors.min_texel_offset = limits.minTexelOffset;
++            p.descriptors.max_texel_offset = limits.maxTexelOffset;
++            p.descriptors.min_texel_gather_offset = limits.minTexelGatherOffset;
++            p.descriptors.max_texel_gather_offset = limits.maxTexelGatherOffset;
++            p.descriptors.min_texel_buffer_offset_alignment = limits.minTexelBufferOffsetAlignment;
+             p.graphics.max_image_dimension1d = limits.maxImageDimension1D;
+             p.graphics.max_image_dimension3d = limits.maxImageDimension3D;
+             p.graphics.max_image_array_layers = limits.maxImageArrayLayers;
+@@ -554,6 +586,7 @@
+                 for (auto& p : command_pools.take_if(owned)) vkDestroyCommandPool(p->device, p->pool, nullptr);
+                 for (auto& pl : pipelines.take_if(owned)) vkDestroyPipeline(pl->device, pl->pipeline, nullptr);
+                 for (auto& lo : pipeline_layouts.take_if(owned)) vkDestroyPipelineLayout(lo->device, lo->layout, nullptr);
++                descriptors.destroy_device(dh);
+                 for (auto& fb : framebuffers.take_if(owned)) vkDestroyFramebuffer(fb->device, fb->fb, nullptr);
+                 for (auto& rp : render_passes.take_if(owned)) vkDestroyRenderPass(rp->device, rp->rp, nullptr);
+                 for (auto& iv : image_views.take_if(owned)) vkDestroyImageView(iv->device, iv->view, nullptr);
+@@ -734,6 +767,7 @@
+             if (!dev || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers) return -1;
+             VkImageCreateInfo ici{};
+             ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
++            ici.flags = req.flags;
+             ici.imageType = static_cast<VkImageType>(req.image_type);
+             ici.format = static_cast<VkFormat>(req.format);
+             ici.extent = {req.width, req.height, req.depth};
+@@ -806,6 +840,8 @@
+             ivci.image = ist->image;
+             ivci.viewType = static_cast<VkImageViewType>(req.view_type);
+             ivci.format = static_cast<VkFormat>(req.format);
++            ivci.components = {VkComponentSwizzle(req.components[0]), VkComponentSwizzle(req.components[1]),
++                               VkComponentSwizzle(req.components[2]), VkComponentSwizzle(req.components[3])};
+             ivci.subresourceRange = {req.aspect_mask, req.base_mip_level, req.level_count,
+                                      req.base_array_layer, req.layer_count};
+             VkImageView view = VK_NULL_HANDLE;
+@@ -1082,16 +1118,25 @@
+             vkDestroyFramebuffer(st->device, st->fb, nullptr);
+             return 0;
+         }
++        case Op::Descriptors: return descriptors.control(*this, {in, in_size}, out);
+         case Op::CreatePipelineLayout: {
+             RecordReader arrays{in, in_size};
+             PipelineLayoutReq req{};
+             std::vector<VkPushConstantRange> ranges;
+-            if (!arrays.take(req) || req.set_count || !arrays.array(req.push_count, ranges) || arrays.left) return -1;
++            if (!arrays.take(req) || req.set_count > kMaxBoundSets) return -1;
++            VkDescriptorSetLayout sets[kMaxBoundSets]{};
++            for (u32 i = 0; i < req.set_count; ++i) {
++                u64 handle = 0;
++                if (!arrays.take(handle) || !(sets[i] = descriptors.layout(handle, req.device))) return -1;
++            }
++            if (!arrays.array(req.push_count, ranges) || arrays.left) return -1;
+             const u64 dh = req.device;
+             auto dev = devices.get(dh);
+             if (!dev) return -1;
+             VkPipelineLayoutCreateInfo lci{};
+             lci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
++            lci.setLayoutCount = req.set_count;
++            lci.pSetLayouts = sets;
+             lci.pushConstantRangeCount = req.push_count;
+             lci.pPushConstantRanges = ranges.data();
+             VkPipelineLayout lo = VK_NULL_HANDLE;
+@@ -1100,6 +1145,7 @@
+             st->owner_device = dh;
+             st->device = dev->device;
+             st->layout = lo;
++            st->set_count = req.set_count;
+             const u64 h = pipeline_layouts.insert(std::move(st));
+             if (!h) { vkDestroyPipelineLayout(dev->device, lo, nullptr); return -1; }
+             out.resize(sizeof(u64));
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -188,6 +188,14 @@
+         case RecordOp::BindIndex: return existing<CmdBindIndexBufferReq>(Op::CmdBindIndexBuffer, r);
+         case RecordOp::SetViewport: return existing<CmdSetViewportReq>(Op::CmdSetViewport, r);
+         case RecordOp::SetScissor: return existing<CmdSetScissorReq>(Op::CmdSetScissor, r);
++        case RecordOp::BindDescriptors: {
++            DescriptorBind q{};
++            if (!r.take(q)) return false;
++            auto layout = host.pipeline_layouts.get(q.layout);
++            if (!layout || layout->owner_device != batch.device || q.first > layout->set_count ||
++                q.count > layout->set_count - q.first) return false;
++            return host.descriptors.bind(cmd, layout->layout, batch.device, q, r);
++        }
+         case RecordOp::PushConstants: {
+             PushConstantsReq q{};
+             if (!r.take(q) || !q.size || !q.stages || ((q.offset | q.size) & 3) || r.left != q.size) return false;
