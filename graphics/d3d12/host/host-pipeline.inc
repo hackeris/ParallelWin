@@ -178,32 +178,7 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     p.SampleDesc.Count = 1;
     return ID3D12Device_CreateGraphicsPipelineState(device, &p, &IID_ID3D12PipelineState, (void **)&s->as.pso);
 }
-#include "host-index.inc"
-static HRESULT publish_upload(struct slot *s, uint64_t offset, const uint8_t *bytes, unsigned n) {
-    if (s->kind != PW12_UPLOAD || !n || offset > s->w || n > s->w - offset)
-        return E_INVALIDARG;
-    D3D12_RANGE empty = {0, 0}, written = {(SIZE_T)offset, (SIZE_T)offset + n};
-    uint8_t *dst = NULL;
-    TRY(preserve_upload(s, (unsigned)written.Begin, (unsigned)written.End));
-    struct ranges *updated = NULL;
-    if (!covers(s->ranges, written.Begin, written.End)) {
-        struct span add = {(unsigned)written.Begin, (unsigned)written.End, 0, NULL};
-        TRY(replace_range(s->ranges, add, &updated));
-    }
-    HRESULT hr = ID3D12Resource_Map(s->as.resource, 0, &empty, (void **)&dst);
-    if (FAILED(hr)) {
-        release_ranges(updated);
-        return hr;
-    }
-    memcpy(dst + written.Begin, bytes, n);
-    ID3D12Resource_Unmap(s->as.resource, 0, &written);
-    if (updated) {
-        release_ranges(s->ranges);
-        s->ranges = updated;
-    }
-    invalidate_indices(s, (uint32_t)offset, n);
-    return S_OK;
-}
+#include "host-upload.inc"
 struct command_state {
     struct slot *pso, *graphics, *compute, *rtv, *view_heap, *view;
     unsigned index;

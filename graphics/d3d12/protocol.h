@@ -9,6 +9,7 @@
  * allocator epoch x and recording serial y. Zero serial uses the original
  * separate RESET_LIST operation. */
 #define PW12_BATCHED_EXECUTE 1u
+#define PW12_BATCHED_ROWS 2u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 #define PW12_MAX_COMMANDS 256u
@@ -57,7 +58,9 @@ enum pw12_op {
     PW12_WRITE_SRV,
     PW12_WRITE_CBV,
     /* DEFAULT buffer without UAV flags. x is its size and a[0] the initial state. */
-    PW12_GEOMETRY
+    PW12_GEOMETRY,
+    /* x = byte offset, a[0..1] = pitch and packed bytes per row. */
+    PW12_PUBLISH_ROWS
 };
 enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV };
 enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };
@@ -113,6 +116,13 @@ struct pw12_sampler {
  * ranges' concatenated bytes. Header a[2] and a[3] store the number of ranges
  * and total data size. This is also the local binding for a CBV. A sampled
  * texture has both offset and size zero and never contributes a range. */
+/* For a strided EXECUTE update, size includes the row header and all
+ * tightly packed row texels. Offset is always a destination byte offset.
+ * Host and guest opt in through the PW12_BATCHED_ROWS device bit. */
+#define PW12_PACKED_ROWS 0x80000000u
+struct pw12_rows {
+    uint32_t pitch, width;
+};
 struct pw12_range {
     uint32_t resource, offset, size;
 };
@@ -147,12 +157,59 @@ struct pw12_reply {
     uint32_t a[8];
     uint64_t x, y;
 };
+/* COPY_TEXTURE uses a[0] = pitch, a[1] = flags, a[2..3] = footprint
+ * height and width, a[4..5] = destination x and y. For image-to-image
+ * copies id is the destination and other is the source. A nonzero REGION
+ * flag carries a normalized 2D source box in texels. Older hosts reject
+ * extended flags instead of silently executing a whole-image copy. */
+enum pw12_copy_flags { PW12_COPY_UPLOAD = 1u, PW12_COPY_REGION = 2u, PW12_COPY_IMAGE = 4u };
+struct pw12_box {
+    uint32_t left, top, right, bottom;
+};
 struct pw12_cmd {
     uint32_t op, id, other, aux;
     uint32_t a[6];
-    float rgba[4];
+    union {
+        float rgba[4];
+        struct pw12_box box;
+    };
     uint64_t offset;
 };
+/* Shared guest/daemon validation. The second resource is either a raw
+ * upload/readback allocation (other_width bytes) or a source color image.
+ * Only uncompressed, single-sample 32-bit RGBA/BGRA surfaces reach here. */
+static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t h, uint32_t other_width,
+                                  uint32_t other_height) {
+    uint32_t pitch = c->a[0], flags = c->a[1], region = flags & PW12_COPY_REGION;
+    uint32_t sw = w, sh = h, dw = w, dh = h;
+    if ((flags & ~(PW12_COPY_UPLOAD | PW12_COPY_REGION | PW12_COPY_IMAGE)) || c->aux)
+        return 0;
+    if (flags & PW12_COPY_IMAGE) {
+        if (!region || (flags & PW12_COPY_UPLOAD) || c->id == c->other || c->offset || pitch || c->a[2] ||
+            c->a[3])
+            return 0;
+        sw = other_width;
+        sh = other_height;
+    } else {
+        uint32_t fw = region ? c->a[3] : w, fh = region ? c->a[2] : h;
+        if (!fw || fw > PW12_MAX_DIMENSION || !fh || fh > PW12_MAX_DIMENSION || (c->offset & 511) ||
+            c->offset > other_width || (pitch & 255) || pitch < fw * 4u || pitch > PW12_MAX_UPLOAD ||
+            (uint64_t)(fh - 1) * pitch + fw * 4u > other_width - c->offset)
+            return 0;
+        if (flags & PW12_COPY_UPLOAD) {
+            sw = fw;
+            sh = fh;
+        } else {
+            dw = fw;
+            dh = fh;
+        }
+    }
+    if (!region)
+        return !c->a[4] && !c->a[5] && (!c->a[2] || c->a[2] == h) && (!c->a[3] || c->a[3] == w);
+    const struct pw12_box *b = &c->box;
+    return b->left < b->right && b->top < b->bottom && b->right <= sw && b->bottom <= sh && c->a[4] <= dw &&
+           c->a[5] <= dh && b->right - b->left <= dw - c->a[4] && b->bottom - b->top <= dh - c->a[5];
+}
 #if defined(__cplusplus)
 #define PW12_STATIC_ASSERT static_assert
 #else
@@ -164,5 +221,6 @@ PW12_STATIC_ASSERT(sizeof(struct pw12_cmd) == 64, "wire command");
 PW12_STATIC_ASSERT(sizeof(struct pw12_element) == 64, "vertex element");
 PW12_STATIC_ASSERT(sizeof(struct pw12_sampler) == 44, "static sampler");
 PW12_STATIC_ASSERT(sizeof(struct pw12_range) == 12, "upload range");
+PW12_STATIC_ASSERT(sizeof(struct pw12_rows) == 8, "strided upload");
 PW12_STATIC_ASSERT(sizeof(struct pw12_depth) == 16, "depth state");
 PW12_STATIC_ASSERT(sizeof(struct pw12_blend) == 24, "blend state");

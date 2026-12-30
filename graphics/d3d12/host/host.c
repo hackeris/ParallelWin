@@ -59,6 +59,7 @@ struct slot {
     struct pw12_range *views;
     struct index_bounds *index_cache;
     struct ranges *ranges;
+    uint8_t *initialized;
     struct upload_source *origin;
     command *saved;
     ID3D12Fence *retire;
@@ -147,7 +148,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     }
     out->id = 1;
     out->a[0] = ID3D12Device_GetNodeCount(device);
-    out->a[5] = PW12_BATCHED_EXECUTE;
+    out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS;
     for (unsigned i = 0; i < 4; ++i)
         out->a[i + 1] = ID3D12Device_GetDescriptorHandleIncrementSize(device, (D3D12_DESCRIPTOR_HEAP_TYPE)i);
     return S_OK;
@@ -181,6 +182,10 @@ static void discard(struct slot *s) {
     free(s->views);
     free(s->index_cache);
     release_ranges(s->ranges);
+    if (s->initialized) {
+        allocated -= (s->w + 7u) / 8u;
+        free(s->initialized);
+    }
     if (s->origin) {
         /* Transfer the live-byte charge to the retained staging allocation. */
         s->origin->charge = s->bytes;
@@ -274,13 +279,15 @@ static HRESULT new_resource(const request *r, struct slot *s) {
                     return E_INVALIDARG;
                 optimized = &clear;
             }
-        } else if (s->sampled) {
-            if (s->state != D3D12_RESOURCE_STATE_COPY_DEST &&
-                s->state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+        } else {
+            if (s->state != D3D12_RESOURCE_STATE_COPY_DEST && s->state != D3D12_RESOURCE_STATE_COPY_SOURCE &&
+                (s->sampled ? s->state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                            : s->state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                                  s->state != D3D12_RESOURCE_STATE_PRESENT))
                 return E_INVALIDARG;
-            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-        } else if (s->state != D3D12_RESOURCE_STATE_RENDER_TARGET && s->state != D3D12_RESOURCE_STATE_PRESENT)
-            return E_INVALIDARG;
+            if (s->sampled)
+                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        }
         bytes = ((uint64_t)s->w * s->h * 4u + 65535) & ~65535ull;
     } else {
         int geometry = s->kind == PW12_GEOMETRY;
@@ -398,31 +405,50 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
 }
 static int valid_transition(uint32_t state) {
     return state == D3D12_RESOURCE_STATE_RENDER_TARGET || state == D3D12_RESOURCE_STATE_COPY_SOURCE ||
-           state == D3D12_RESOURCE_STATE_PRESENT;
+           state == D3D12_RESOURCE_STATE_COPY_DEST || state == D3D12_RESOURCE_STATE_PRESENT;
 }
 /* The command replay cache excludes mutable upload data. Validate every
  * referenced range before the first write, including on repeated executes. */
 static HRESULT publish_ranges(const uint8_t *data, unsigned count, unsigned bytes, const struct batch *batch,
                               struct command_state *st) {
-    struct pw12_range ranges[PW12_MAX_COMMANDS];
-    memcpy(ranges, data, count * sizeof(*ranges));
-    data += count * sizeof(*ranges);
+    struct update {
+        struct slot *resource;
+        struct pw12_rows rows;
+        uint32_t offset, size;
+        const uint8_t *bytes;
+    } updates[PW12_MAX_COMMANDS];
+    const uint8_t *headers = data;
+    data += count * sizeof(struct pw12_range);
     for (unsigned i = 0; i < count; ++i) {
-        struct pw12_range *range = ranges + i;
-        struct slot *s = get(range->resource, PW12_UPLOAD);
-        if (!s || !batch->pinned[s - slots] || !range->size || range->offset > s->w ||
-            range->size > s->w - range->offset || range->size > bytes)
+        struct pw12_range r;
+        memcpy(&r, headers + i * sizeof(r), sizeof(r));
+        struct update *u = updates + i;
+        *u = (struct update){
+            .resource = get(r.resource, PW12_UPLOAD), .offset = r.offset, .size = r.size & ~PW12_PACKED_ROWS};
+        if (!u->resource || !batch->pinned[u->resource - slots] || u->size > bytes)
             return E_INVALIDARG;
-        bytes -= range->size;
+        bytes -= u->size;
+        if (r.size & PW12_PACKED_ROWS) {
+            if (u->size <= sizeof(u->rows))
+                return E_INVALIDARG;
+            memcpy(&u->rows, data, sizeof(u->rows));
+            if (!u->rows.pitch)
+                return E_INVALIDARG;
+            data += sizeof(u->rows);
+            u->size -= sizeof(u->rows);
+        }
+        if (!valid_update(u->resource, u->offset, u->size, u->rows))
+            return E_INVALIDARG;
+        u->bytes = data;
+        data += u->size;
     }
     if (bytes)
         return E_INVALIDARG;
     for (unsigned i = 0; i < count; ++i) {
-        struct pw12_range *range = ranges + i;
-        struct slot *s = get(range->resource, PW12_UPLOAD);
-        TRY(publish_upload(s, range->offset, data, range->size));
-        locate_indices(st->jobs, st->job_count, s, range->offset, range->size, data);
-        data += range->size;
+        const struct update *u = updates + i;
+        TRY(publish_upload(u->resource, u->offset, u->bytes, u->size, u->rows));
+        locate_indices(st->jobs, st->job_count, u->resource, u->offset, update_span(u->size, u->rows),
+                       u->rows.pitch ? NULL : u->bytes);
     }
     return S_OK;
 }
@@ -483,19 +509,7 @@ static HRESULT submit_recording(const request *r, const command *cmds, struct sl
                                                              .StateAfter = (D3D12_RESOURCE_STATES)c->a[1]}};
                 ID3D12GraphicsCommandList_ResourceBarrier(l->as.list, 1, &brr);
             } else {
-                D3D12_TEXTURE_COPY_LOCATION image = {.pResource = img->as.resource,
-                                                     .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-                D3D12_TEXTURE_COPY_LOCATION buffer = {
-                    .pResource = get(c->other, c->a[1] ? PW12_UPLOAD : PW12_READBACK)->as.resource,
-                    .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    .PlacedFootprint = {.Offset = c->offset,
-                                        .Footprint = {.Format = (DXGI_FORMAT)img->format,
-                                                      .Width = img->w,
-                                                      .Height = img->h,
-                                                      .Depth = 1,
-                                                      .RowPitch = c->a[0]}}};
-                ID3D12GraphicsCommandList_CopyTextureRegion(l->as.list, c->a[1] ? &image : &buffer, 0, 0, 0,
-                                                            c->a[1] ? &buffer : &image, NULL);
+                emit_texture_copy(l->as.list, c, img);
             }
         }
         TRY(ID3D12GraphicsCommandList_Close(l->as.list));
@@ -616,25 +630,15 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
                     return E_INVALIDARG;
             } else if (img->sampled) {
                 if (c->a[1] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
-                    c->a[1] != D3D12_RESOURCE_STATE_COPY_DEST)
+                    c->a[1] != D3D12_RESOURCE_STATE_COPY_SOURCE && c->a[1] != D3D12_RESOURCE_STATE_COPY_DEST)
                     return E_INVALIDARG;
             } else if (!valid_transition(c->a[0]) || !valid_transition(c->a[1]))
                 return E_INVALIDARG;
             *state = c->a[1];
             break;
-        case PW12_COPY_TEXTURE: {
-            bool upload = c->a[1] != 0;
-            struct slot *buf = get(c->other, upload ? PW12_UPLOAD : PW12_READBACK);
-            uint32_t pitch = c->a[0];
-            if (!buf || !valid_color(img->format) || c->a[1] > 1 || img->sampled != upload ||
-                *state != (upload ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
-                (c->offset & 511) || c->offset > buf->w || (pitch & 255) || pitch < img->w * 4u ||
-                pitch > PW12_MAX_UPLOAD ||
-                (uint64_t)(img->h - 1) * pitch + (uint64_t)img->w * 4 > buf->w - c->offset)
-                return E_INVALIDARG;
-            b->pinned[buf - slots] = 1;
+        case PW12_COPY_TEXTURE:
+            TRY(validate_texture_copy(c, img, b, states));
             break;
-        }
         default:
             return E_INVALIDARG;
         }
@@ -696,7 +700,11 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const com
     case PW12_WRITE_CBV:
         return write_view(r, s);
     case PW12_PUBLISH:
-        return publish_upload(s, r->x, payload, payload_bytes);
+        return publish_upload(s, r->x, payload, payload_bytes, (struct pw12_rows){0});
+    case PW12_PUBLISH_ROWS:
+        if (!r->a[0])
+            return E_INVALIDARG;
+        return publish_upload(s, r->x, payload, payload_bytes, (struct pw12_rows){r->a[0], r->a[1]});
     case PW12_FREE:
         s->released = 1;
         if (!s->inflight)
@@ -752,7 +760,8 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
         if (r.a[1] > PW12_MAX_COMMANDS || r.a[2] > r.a[1] || r.a[3] > PW12_MAX_READ || (!r.a[2] && r.a[3]) ||
             n != sizeof(r) + r.a[1] * sizeof(command) + r.a[2] * sizeof(struct pw12_range) + r.a[3])
             return -1;
-    } else if (r.op == PW12_ROOT || r.op == PW12_GRAPHICS || r.op == PW12_COMPUTE || r.op == PW12_PUBLISH) {
+    } else if (r.op == PW12_ROOT || r.op == PW12_GRAPHICS || r.op == PW12_COMPUTE || r.op == PW12_PUBLISH ||
+               r.op == PW12_PUBLISH_ROWS) {
         if (n <= sizeof(r))
             return -1;
     } else if (r.op == PW12_SERIALIZE) {

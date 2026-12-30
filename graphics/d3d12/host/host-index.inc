@@ -31,7 +31,7 @@ static void locate_indices(struct index_job *jobs, unsigned count, struct slot *
         struct index_job *j = jobs + i;
         unsigned end = j->begin + j->count * j->step;
         if (j->buffer == s && start < end && start + size > j->begin)
-            j->bytes = start <= j->begin && end <= start + size ? bytes + (j->begin - start) : NULL;
+            j->bytes = bytes && start <= j->begin && end <= start + size ? bytes + (j->begin - start) : NULL;
     }
 }
 static void scan_indices(struct index_bounds *bounds, const uint8_t *bytes) {
@@ -152,7 +152,7 @@ static HRESULT stage_copy(struct geometry_transaction *tx, const command *c) {
         return covers(src->ranges, start, end) ? S_OK : E_INVALIDARG;
     if (dst->kind != PW12_GEOMETRY)
         return S_OK;
-    if (!covers(src->ranges, start, end))
+    if (!upload_known(src, start, end))
         return E_INVALIDARG;
     if (!src->origin) {
         src->origin = calloc(1, sizeof(*src->origin));

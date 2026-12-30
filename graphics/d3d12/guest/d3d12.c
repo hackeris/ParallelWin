@@ -85,7 +85,17 @@ extern int pw12_transport(const void *, uint32_t, void *, uint32_t *);
 struct upload_range {
     obj *resource;
     uint32_t begin, end;
+    struct pw12_rows rows;
 };
+static uint32_t range_payload(const struct upload_range *r) {
+    if (!r->rows.pitch)
+        return r->end - r->begin;
+    return sizeof(struct pw12_rows) + ((r->end - r->begin - 1) / r->rows.pitch + 1) * r->rows.width;
+}
+static void pack_rows(uint8_t *dst, const uint8_t *src, uint32_t pitch, uint32_t width, uint32_t bytes) {
+    for (unsigned i = 0; i < bytes / width; ++i)
+        memcpy(dst + (size_t)i * width, src + (size_t)i * pitch, width);
+}
 static HRESULT send_packet(req r, const void *items, uint32_t n, const struct upload_range *ranges,
                            unsigned range_count, reply *result, void *data) {
     r.magic = PW12_QUERY;
@@ -101,7 +111,7 @@ static HRESULT send_packet(req r, const void *items, uint32_t n, const struct up
         r.a[2] = range_count;
         bytes += range_count * sizeof(struct pw12_range);
         for (unsigned i = 0; i < range_count; ++i) {
-            uint32_t size = ranges[i].end - ranges[i].begin;
+            uint32_t size = range_payload(&ranges[i]);
             if (!size || bytes > PW12_MAX_BYTES || size > PW12_MAX_BYTES - bytes)
                 return E_INVALIDARG;
             r.a[3] += size;
@@ -128,15 +138,25 @@ static HRESULT send_packet(req r, const void *items, uint32_t n, const struct up
     if (items) {
         msg = packet;
         memcpy(packet, &r, sizeof(r));
-        memcpy(packet + sizeof(r), items, n);
+        if (r.op == PW12_PUBLISH_ROWS)
+            pack_rows(packet + sizeof(r), items, r.a[0], r.a[1], n);
+        else
+            memcpy(packet + sizeof(r), items, n);
         uint8_t *headers = packet + sizeof(r) + n;
         uint8_t *dst = headers + range_count * sizeof(struct pw12_range);
         for (unsigned i = 0; i < range_count; i++) {
             const struct upload_range *u = ranges + i;
-            struct pw12_range header = {u->resource->id, u->begin, u->end - u->begin};
+            uint32_t size = range_payload(u);
+            struct pw12_range header = {u->resource->id, u->begin, size};
+            const uint8_t *src = u->resource->resource.data + u->begin;
+            if (u->rows.pitch) {
+                header.size |= PW12_PACKED_ROWS;
+                memcpy(dst, &u->rows, sizeof(u->rows));
+                pack_rows(dst + sizeof(u->rows), src, u->rows.pitch, u->rows.width, size - sizeof(u->rows));
+            } else
+                memcpy(dst, src, size);
             memcpy(headers + i * sizeof(header), &header, sizeof(header));
-            memcpy(dst, u->resource->resource.data + u->begin, header.size);
-            dst += header.size;
+            dst += size;
         }
     }
     int ok = pw12_transport(msg, bytes, resp, &got);
@@ -586,10 +606,11 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         }
     } else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && valid_image(desc)) {
         BOOL sampled = desc->Flags == D3D12_RESOURCE_FLAG_NONE;
-        if (sampled ? (initial_state != D3D12_RESOURCE_STATE_COPY_DEST &&
-                       initial_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
-                    : (initial_state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
-                       initial_state != D3D12_RESOURCE_STATE_PRESENT))
+        if (initial_state != D3D12_RESOURCE_STATE_COPY_DEST &&
+            initial_state != D3D12_RESOURCE_STATE_COPY_SOURCE &&
+            (sampled ? initial_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                     : initial_state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                           initial_state != D3D12_RESOURCE_STATE_PRESENT))
             return UNSUPPORTED;
         r.op = PW12_IMAGE;
         r.a[0] = (uint32_t)desc->Width;
@@ -798,36 +819,69 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyTextureRegion(ID3D12Graphi
                                                                     UINT dst_x, UINT dst_y, UINT dst_z,
                                                                     const D3D12_TEXTURE_COPY_LOCATION *src,
                                                                     const D3D12_BOX *src_box) {
-    if (!src || !dst || src_box || dst_x || dst_y || dst_z) {
+    if (!src || !dst || dst_z || (src_box && (src_box->front || src_box->back != 1))) {
         O->fault = E_INVALIDARG;
         return;
     }
     BOOL upload = src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    const D3D12_TEXTURE_COPY_LOCATION *buf = upload ? src : dst, *tex = upload ? dst : src;
-    if (tex->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
-        buf->Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT || tex->SubresourceIndex ||
-        !kind_of(tex->pResource, PW12_IMAGE) ||
-        !kind_of(buf->pResource, upload ? PW12_UPLOAD : PW12_READBACK)) {
+    BOOL direct = src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+                  dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    const D3D12_TEXTURE_COPY_LOCATION *image = (upload || direct) ? dst : src,
+                                      *other = (upload || direct) ? src : dst;
+    if (image->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX || image->SubresourceIndex ||
+        !kind_of(image->pResource, PW12_IMAGE) ||
+        (direct ? (other->SubresourceIndex || !kind_of(other->pResource, PW12_IMAGE))
+                : other->Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ||
+                      !kind_of(other->pResource, upload ? PW12_UPLOAD : PW12_READBACK))) {
         O->fault = E_INVALIDARG;
         return;
     }
-    const D3D12_SUBRESOURCE_FOOTPRINT *f = &buf->PlacedFootprint.Footprint;
-    obj *img = (obj *)tex->pResource;
-    if (f->Format != img->resource.desc.Format || f->Width != img->resource.desc.Width ||
-        f->Height != img->resource.desc.Height || f->Depth != 1) {
+    const obj *img = (obj *)image->pResource, *second = (obj *)other->pResource;
+    const D3D12_RESOURCE_DESC *d = &img->resource.desc, *o = &second->resource.desc;
+    cmd copy = {.op = PW12_COPY_TEXTURE, .id = img->id, .other = second->id};
+    if (d->Format != DXGI_FORMAT_R8G8B8A8_UNORM && d->Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        O->fault = UNSUPPORTED;
+        return;
+    }
+    UINT src_width = (UINT)d->Width, src_height = d->Height;
+    if (direct) {
+        if (o->Format != d->Format) {
+            O->fault = UNSUPPORTED;
+            return;
+        }
+        copy.a[1] = PW12_COPY_REGION | PW12_COPY_IMAGE;
+        src_width = (UINT)o->Width;
+        src_height = o->Height;
+    } else {
+        const D3D12_SUBRESOURCE_FOOTPRINT *f = &other->PlacedFootprint.Footprint;
+        if (f->Format != d->Format || f->Depth != 1) {
+            O->fault = E_INVALIDARG;
+            return;
+        }
+        copy.offset = other->PlacedFootprint.Offset;
+        copy.a[0] = f->RowPitch;
+        copy.a[1] = upload ? PW12_COPY_UPLOAD : 0;
+        copy.a[2] = f->Height;
+        copy.a[3] = f->Width;
+        if (upload) {
+            src_width = f->Width;
+            src_height = f->Height;
+        }
+        if (src_box || dst_x || dst_y || f->Width != d->Width || f->Height != d->Height)
+            copy.a[1] |= PW12_COPY_REGION;
+    }
+    copy.a[4] = dst_x;
+    copy.a[5] = dst_y;
+    if (copy.a[1] & PW12_COPY_REGION)
+        copy.box = src_box ? (struct pw12_box){src_box->left, src_box->top, src_box->right, src_box->bottom}
+                           : (struct pw12_box){0, 0, src_width, src_height};
+    if (!pw12_valid_copy(&copy, (UINT)d->Width, d->Height, (UINT)o->Width, o->Height)) {
         O->fault = E_INVALIDARG;
         return;
     }
     cmd *c = record(O, PW12_COPY_TEXTURE);
-    if (!c)
-        return;
-    c->id = img->id;
-    c->other = ((obj *)buf->pResource)->id;
-    c->offset = buf->PlacedFootprint.Offset;
-    c->a[0] = f->RowPitch;
-    c->a[1] = upload;
-    c->a[2] = f->Height;
-    c->a[3] = f->Width;
+    if (c)
+        *c = copy;
 }
 /* Persistent mappings have no explicit write boundary. Coalesce overlapping
  * or adjacent reads, preserving the gaps in a ring buffer that another
@@ -836,7 +890,7 @@ static void add_upload(struct upload_range *ranges, unsigned *count, obj *resour
                        uint32_t end) {
     for (unsigned i = 0; i < *count;) {
         struct upload_range *r = ranges + i;
-        if (r->resource != resource || end < r->begin || begin > r->end) {
+        if (r->resource != resource || r->rows.pitch || end < r->begin || begin > r->end) {
             i++;
             continue;
         }
@@ -846,7 +900,7 @@ static void add_upload(struct upload_range *ranges, unsigned *count, obj *resour
             end = r->end;
         *r = ranges[--*count];
     }
-    ranges[(*count)++] = (struct upload_range){resource, begin, end};
+    ranges[(*count)++] = (struct upload_range){.resource = resource, .begin = begin, .end = end};
 }
 static HRESULT submit_mapped(req request, const obj *list) {
     struct upload_range ranges[PW12_MAX_COMMANDS];
@@ -856,6 +910,7 @@ static HRESULT submit_mapped(req request, const obj *list) {
         const cmd *c = &list->list.commands[i];
         uint32_t id = c->id;
         uint64_t begin = c->offset, n;
+        struct pw12_rows rows = {0};
         if (c->op == PW12_INDEX_BUFFER) {
             index_view = c->id ? c : NULL;
             continue;
@@ -879,11 +934,15 @@ static HRESULT submit_mapped(req request, const obj *list) {
             id = binding->resource;
             begin = binding->offset;
             n = binding->size;
-        } else if (c->op == PW12_COPY_TEXTURE && c->a[1]) {
+        } else if (c->op == PW12_COPY_TEXTURE && (c->a[1] & PW12_COPY_UPLOAD)) {
             id = c->other;
-            if (!c->a[2] || c->a[2] > PW12_MAX_DIMENSION || c->a[3] > PW12_MAX_DIMENSION)
-                return E_INVALIDARG;
-            n = (uint64_t)(c->a[2] - 1) * c->a[0] + c->a[3] * 4u;
+            struct pw12_box box =
+                (c->a[1] & PW12_COPY_REGION) ? c->box : (struct pw12_box){0, 0, c->a[3], c->a[2]};
+            begin += (uint64_t)box.top * c->a[0] + box.left * 4u;
+            unsigned width = (box.right - box.left) * 4u, height = box.bottom - box.top;
+            n = (uint64_t)(height - 1) * c->a[0] + width;
+            if ((list->owner->dev.features & PW12_BATCHED_ROWS) && height > 1 && width < c->a[0])
+                rows = (struct pw12_rows){c->a[0], width};
         } else if (c->op == PW12_COPY_BUFFER || c->op == PW12_VERTEX_BUFFER)
             n = c->a[0];
         else if (c->op == PW12_ADDRESS)
@@ -903,7 +962,9 @@ static HRESULT submit_mapped(req request, const obj *list) {
             n = size - begin;
         if (n > size - begin)
             return E_INVALIDARG;
-        if (n)
+        if (rows.pitch)
+            ranges[count++] = (struct upload_range){v, (uint32_t)begin, (uint32_t)(begin + n), rows};
+        else if (n)
             add_upload(ranges, &count, v, (uint32_t)begin, (uint32_t)(begin + n));
     }
     uint32_t command_bytes = list->list.count * sizeof(cmd);
@@ -913,13 +974,25 @@ static HRESULT submit_mapped(req request, const obj *list) {
         struct upload_range r = ranges[i];
         /* Send large updates in full packets and append small updates and
          * the final fragment to ExecuteCommandLists in the same round trip. */
-        while (r.begin < r.end && sizeof(struct pw12_range) + r.end - r.begin > remaining) {
-            uint32_t next = r.end - r.begin > PW12_MAX_READ ? r.begin + PW12_MAX_READ : r.end;
-            TRY(publish(r.resource, r.begin, next));
-            r.begin = next;
+        while (r.begin < r.end && sizeof(struct pw12_range) + range_payload(&r) > remaining) {
+            if (r.rows.pitch) {
+                /* Fragment on a whole row, leaving row padding untouched. */
+                uint32_t bytes = range_payload(&r) - sizeof(r.rows);
+                uint32_t part = bytes > PW12_MAX_READ ? PW12_MAX_READ / r.rows.width * r.rows.width : bytes;
+                req update = MAKE(PW12_PUBLISH_ROWS, r.resource->id);
+                update.x = r.begin;
+                update.a[0] = r.rows.pitch;
+                update.a[1] = r.rows.width;
+                TRY(send_bytes(update, r.resource->resource.data + r.begin, part, NULL, NULL));
+                r.begin = part == bytes ? r.end : r.begin + (part / r.rows.width) * r.rows.pitch;
+            } else {
+                uint32_t next = r.end - r.begin > PW12_MAX_READ ? r.begin + PW12_MAX_READ : r.end;
+                TRY(publish(r.resource, r.begin, next));
+                r.begin = next;
+            }
         }
         if (r.begin < r.end) {
-            remaining -= sizeof(struct pw12_range) + r.end - r.begin;
+            remaining -= sizeof(struct pw12_range) + range_payload(&r);
             ranges[attached++] = r;
         }
     }

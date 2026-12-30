@@ -129,7 +129,14 @@ int main() {
         dl->PushClipRect({60, 4}, {86, 44}, true);
         dl->AddRectFilled({50, 0}, {110, 45}, IM_COL32(0, 255, 0, 255));
         dl->PopClipRect();
-        dl->AddText({4, 52}, IM_COL32_WHITE, "Parallel 12");
+#if IMGUI_VERSION_NUM >= 19200
+        // Request a new baked size on each later frame so the renderer
+        // must update a subrectangle of the existing texture.
+        if (frame)
+            dl->AddText(ImGui::GetFont(), 14.0f + frame * 2.0f, {4, 52}, IM_COL32_WHITE, "Bright QXZ");
+        else
+#endif
+            dl->AddText({4, 52}, IM_COL32_WHITE, "Parallel 12");
         ImGui::Render();
         auto *draw = ImGui::GetDrawData();
         CHECK(alloc->Reset());
@@ -138,6 +145,16 @@ int main() {
         FLOAT blue[] = {0, 0, 1, 1};
         list->ClearRenderTargetView(target, blue, 0, nullptr);
         list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+#if IMGUI_VERSION_NUM >= 19200
+        bool partial = false;
+        for (auto *tex : ImGui::GetPlatformIO().Textures) {
+            if (tex->Status == ImTextureStatus_WantUpdates && (tex->UpdateRect.x || tex->UpdateRect.y))
+                partial = true;
+            LOG("texture status=%d size=%dx%d rect=(%d,%d) %dx%d", int(tex->Status), tex->Width, tex->Height,
+                tex->UpdateRect.x, tex->UpdateRect.y, tex->UpdateRect.w, tex->UpdateRect.h);
+        }
+        errors += frame && !partial;
+#endif
         ImGui_ImplDX12_RenderDrawData(draw, list);
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -162,8 +179,10 @@ int main() {
         CHECK(read->Map(0, &range, (void **)&data));
         unsigned white = 0;
         for (unsigned y = 52; y < 75; y++)
-            for (unsigned x = 4; x < 100; x++)
-                white += data[y * 128 + x] == 0xffffffff;
+            for (unsigned x = 4; x < 100; x++) {
+                const uint32_t pixel = data[y * 128 + x];
+                white += (pixel & 255) >= 220 && ((pixel >> 8) & 255) >= 220 && ((pixel >> 16) & 255) >= 220;
+            }
         LOG("%d vertices %d indices pixels %08x %08x %08x text=%u", draw->TotalVtxCount, draw->TotalIdxCount,
             data[20 * 128 + 20], data[20 * 128 + 62], data[20 * 128 + 93], white);
         errors += data[20 * 128 + 20] != (frame & 1 ? 0xff00ffff : 0xff0000ff);

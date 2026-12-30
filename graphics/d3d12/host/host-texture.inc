@@ -203,3 +203,46 @@ static HRESULT write_view(const request *r, struct slot *heap) {
     heap->views[index] = binding;
     return S_OK;
 }
+
+/* Source and destination coordinates are in texels. The placed footprint
+ * describes the caller's layout, which can differ from both the selected
+ * rectangle and the image extent. No intermediate image is necessary. */
+static HRESULT validate_texture_copy(const command *c, struct slot *img, struct batch *batch,
+                                     const uint32_t *states) {
+    unsigned flags = c->a[1];
+    bool destination = flags & (PW12_COPY_UPLOAD | PW12_COPY_IMAGE);
+    struct slot *other = get(c->other, (flags & PW12_COPY_IMAGE) ? PW12_IMAGE
+                                       : destination             ? PW12_UPLOAD
+                                                                 : PW12_READBACK);
+    if (!other || !valid_color(img->format) ||
+        states[img - slots] !=
+            (destination ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
+        ((flags & PW12_COPY_IMAGE) &&
+         (other->format != img->format || states[other - slots] != D3D12_RESOURCE_STATE_COPY_SOURCE)) ||
+        !pw12_valid_copy(c, img->w, img->h, other->w, other->h))
+        return E_INVALIDARG;
+    batch->pinned[other - slots] = 1;
+    return S_OK;
+}
+static void emit_texture_copy(ID3D12GraphicsCommandList *list, const command *c, struct slot *img) {
+    unsigned flags = c->a[1];
+    bool destination = flags & (PW12_COPY_UPLOAD | PW12_COPY_IMAGE);
+    D3D12_TEXTURE_COPY_LOCATION image = {.pResource = img->as.resource,
+                                         .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION other = {.pResource = get(c->other, 0)->as.resource,
+                                         .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    if (!(flags & PW12_COPY_IMAGE)) {
+        other.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        other.PlacedFootprint.Offset = c->offset;
+        other.PlacedFootprint.Footprint =
+            (D3D12_SUBRESOURCE_FOOTPRINT){.Format = (DXGI_FORMAT)img->format,
+                                          .Width = (flags & PW12_COPY_REGION) ? c->a[3] : img->w,
+                                          .Height = (flags & PW12_COPY_REGION) ? c->a[2] : img->h,
+                                          .Depth = 1,
+                                          .RowPitch = c->a[0]};
+    }
+    D3D12_BOX box = {c->box.left, c->box.top, 0, c->box.right, c->box.bottom, 1};
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, destination ? &image : &other, c->a[4], c->a[5], 0,
+                                                destination ? &other : &image,
+                                                (flags & PW12_COPY_REGION) ? &box : NULL);
+}
