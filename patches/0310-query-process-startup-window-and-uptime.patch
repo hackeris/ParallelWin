@@ -1,0 +1,249 @@
+diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
+--- a/kernel/src/boot.cpp
++++ b/kernel/src/boot.cpp
+@@ -68,6 +68,7 @@
+ 
+ u64 system_time_100ns() { return now_100ns(CLOCK_REALTIME) + kEpochDelta; }
+ u64 interrupt_time_100ns() { return now_100ns(CLOCK_BOOTTIME); }
++u64 unbiased_time_100ns() { return now_100ns(CLOCK_MONOTONIC); }
+ 
+ static void put_ksystem_time(u8* at, u64 v) {
+     // Readers retry until High1Time == High2Time.
+@@ -557,7 +558,7 @@
+ constexpr u32 MaximumLength = 0x0, Length = 0x4, Flags = 0x8, ConsoleHandle = 0x10,
+               StandardInput = 0x20, StandardOutput = 0x28, StandardError = 0x30, CurrentDirectory = 0x38,
+               CurrentDirectoryHandle = 0x48, DllPath = 0x50, ImagePathName = 0x60, CommandLine = 0x70,
+-              Environment = 0x80, StartingX = 0x88, ShowWindowFlags = 0xA8, WindowTitle = 0xB0, DesktopInfo = 0xC0,
++              Environment = 0x80, StartingX = 0x88, WindowFlags = 0xA4, ShowWindowFlags = 0xA8, WindowTitle = 0xB0, DesktopInfo = 0xC0,
+               ShellInfo = 0xD0, RuntimeData = 0xE0, EnvironmentSize = 0x3F0, Size = 0x448;
+ }
+ 
+@@ -891,7 +892,8 @@
+     put_ustr(pp + upp::DllPath, pool, spec.dll_path);
+     put_ustr(pp + upp::ImagePathName, pool, image_dos);
+     put_ustr(pp + upp::CommandLine, pool, cmdline);
+-    put_ustr(pp + upp::WindowTitle, pool, spec.title.empty() ? image_dos : spec.title);
++    const auto& window_title = spec.title.empty() ? image_dos : spec.title;
++    put_ustr(pp + upp::WindowTitle, pool, window_title);
+     put_ustr(pp + upp::DesktopInfo, pool, spec.desktop.empty() ? u"WinSta0\\Default" : spec.desktop);
+     put_ustr(pp + upp::ShellInfo, pool, spec.shell_info);
+     {  // RuntimeData is bytes: the C runtime's table of inherited descriptors
+@@ -951,15 +953,32 @@
+     proc.params = pp;
+     proc.command_line = cmdline;
+     proc.image = image_information(exe->img);
+-    proc.cell->timestamp = exe->img.timestamp;
++    {
++        ke::Guard g;
++        proc.cell->timestamp = exe->img.timestamp;
++        auto* startup = win32k::shm_new<ke::ProcessStartup>();
++        startup->title = win32k::sstr(window_title);
++        startup->flags = *gp<u32>(pp + upp::WindowFlags);
++        proc.cell->startup = startup;
++    }
+     proc.image.TransferAddress = eb + exe->img.entry_rva;
+     g_wow_up = g_wow;
+     ensure_namespace();
+     ke::start();
+     if (spec.child) {
++        {
++            ke::Guard g;
++            proc.cell->startup->wait_started = unbiased_time_100ns();
++        }
+         child_report_ready(p, pp, th->tid);
+         StartupSpan resume("child-wait-resume", program != nullptr, program ? program : "");
+         child_wait_resume();
++        {
++            ke::Guard g;
++            auto& startup = *proc.cell->startup;
++            startup.waited = unbiased_time_100ns() - startup.wait_started;
++            startup.wait_started = 0;
++        }
+ #ifdef __OHOS__
+         finish_child_syscalls();
+ #endif
+diff --git a/kernel/src/boot.hpp b/kernel/src/boot.hpp
+--- a/kernel/src/boot.hpp
++++ b/kernel/src/boot.hpp
+@@ -37,6 +37,7 @@
+ u64 system_time_100ns();
+ bool deadline_of(u64 timeout_ptr, std::chrono::steady_clock::time_point& out);  // of an NT timeout; false: none
+ u64 interrupt_time_100ns();
++u64 unbiased_time_100ns();
+ u32 tick_count();
+ // What QueryPerformanceCounter tells: the processor's counter, which ntdll reads by itself. Where the firmware has not
+ // said how fast that is, it is a clock of 10 MHz, and a system call.
+diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+--- a/kernel/src/ke.cpp
++++ b/kernel/src/ke.cpp
+@@ -117,6 +117,7 @@
+     else s.cells = c->next;
+     if (c->next) c->next->prev = c->prev;
+     if (c->port) alpc_port_gone(c->port);
++    if (c->startup) shm_delete(c->startup);
+     if (c->block) shm_free(c->block);
+     c->magic = 0;
+     shm_delete(c);
+@@ -488,12 +489,20 @@
+     return std::any_of(s.threads.begin(), s.threads.end(), [tid](const HostThread& t) { return t.tid == tid; });
+ }
+ 
++static void mark_ended(Cell* process) {
++    if (process && process->startup && !process->startup->ended) {
++        process->startup->end_unbiased = unbiased_time_100ns();
++        process->startup->ended = interrupt_time_100ns();
++    }
++}
++
+ void detach(u32 status) {
+     Guard g;
+     if (g_slot < 0) return;
+     State& s = state();
+     Slot& me = s.slots[g_slot];
+     u64 bit = my_slot_bit(), wake = 0;
++    mark_ended(me.process);
+     me.process->exit_status = status;
+     leave_jobs(me.process);
+     // Threads that are still running may use a cell once more; the memory is not theirs any longer,
+@@ -543,6 +552,7 @@
+         if (s.host_pid != pid) continue;
+         u64 bit = 1ull << i, wake = 0;
+         if (s.process && s.process->exit_status == st::PENDING) s.process->exit_status = 0xC0000005;
++        mark_ended(s.process);
+         if (s.process) leave_jobs(s.process);
+         for (Cell *c = state().cells, *next; c; c = next) {
+             next = c->next;
+@@ -1051,10 +1061,8 @@
+         // Snapshot the same creation time as ProcessTimes, before the slot
+         // can be recycled. Sessions 0 and 1 begin with their first process.
+         const u64 boot = boot_time();
++        const u64 awake = unbiased_time_100ns();
+         const u64 now = interrupt_time_100ns();
+-        timespec ts{};
+-        clock_gettime(CLOCK_MONOTONIC, &ts);
+-        const u64 awake = u64(ts.tv_sec) * 10000000 + ts.tv_nsec / 100;
+         Guard g;
+         Cell& proc = *slot.process;
+         proc.created = slot.usage.created;
+diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
+--- a/kernel/src/ke.hpp
++++ b/kernel/src/ke.hpp
+@@ -48,6 +48,15 @@
+     } ring[kRing] = {};
+     u32 flags() const { return *reinterpret_cast<const u32*>(limits + 16); }
+     u32 active_limit() const { return *reinterpret_cast<const u32*>(limits + 40); }
++};
++
++// Only processes need this variable-sized record. It lives with the process
++// handle, so a query never has to follow a pointer into a foreign PEB.
++struct ProcessStartup {
++    sstring title;
++    u32 flags = 0;
++    u64 wait_started = 0, waited = 0;
++    u64 ended = 0, end_unbiased = 0;
+ };
+ 
+ struct Cell {
+@@ -77,6 +86,7 @@
+     u64 image_dev = 0, image_ino = 0;
+     SectionImageInformation info{};
+     sstring command_line;
++    ProcessStartup* startup = nullptr;
+     Cell* wnf_event = nullptr;  // set when a state it subscribed to changed (nt/wnf.cpp)
+     // ports
+     Port* port = nullptr;
+diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
+--- a/kernel/src/nt/process.cpp
++++ b/kernel/src/nt/process.cpp
+@@ -245,7 +245,9 @@
+ }
+ 
+ // PROCESSINFOCLASS values are shared by the ARM64 and WoW64 entry points.
++constexpr u32 ProcessWindowInformation = 50;
+ constexpr u32 ProcessTelemetryIdInformation = 64;
++constexpr u32 ProcessUptimeInformation = 88;
+ constexpr u32 ProcessSequenceNumber = 92;
+ 
+ // ProcessTelemetryIdInformation, followed by a SID and NUL-terminated UTF-16
+@@ -258,6 +260,43 @@
+     u32 sid, path, package, app, command;
+ };
+ static_assert(sizeof(ProcessTelemetry) == 96);
++
++// PROCESS_WINDOW_INFORMATION has an inline, counted title (not a pointer
++// or a mutable HWND caption). The first WCHAR sits at byte six.
++static NTSTATUS query_startup_window(const ke::ProcessStartup& startup, u64 buf, u32 len, u32* ret) {
++    const u32 bytes = static_cast<u32>(std::min<size_t>(startup.title.size(), 0x7FFF) * sizeof(char16_t));
++    if (ret) *ret = 6 + bytes;
++    if (len < 6 + bytes) return st::INFO_LENGTH_MISMATCH;
++    *gp<u32>(buf) = startup.flags;
++    *gp<u16>(buf + 4) = static_cast<u16>(bytes);
++    if (bytes) std::memcpy(gp<void>(buf + 6), startup.title.data(), bytes);
++    return st::SUCCESS;
++}
++
++static NTSTATUS query_uptime(const ke::Cell& data, u64 buf, u32 len, u32* ret) {
++    struct {
++        u64 interrupt, unbiased, end, elapsed, running, suspended;
++        u32 flags, reserved;
++    } info{};
++    static_assert(sizeof(info) == 56);
++    const auto& startup = *data.startup;
++    info.unbiased = unbiased_time_100ns();
++    info.interrupt = interrupt_time_100ns();
++    info.end = startup.ended;
++    const u64 boot = ke::boot_time();
++    const u64 created = data.created > boot ? data.created - boot : 0;
++    const u64 end = info.end ? info.end : info.interrupt;
++    const u64 awake = info.end ? startup.end_unbiased : info.unbiased;
++    info.elapsed = end - std::min(end, created);
++    const u64 active = std::min(info.elapsed, awake - std::min(awake, data.unbiased));
++    // Before the initial resume the whole process waits. A later suspension
++    // of an individual thread is not a suspension of the whole process.
++    const u64 waiting = startup.wait_started ? awake - std::min(awake, startup.wait_started) : 0;
++    info.suspended = std::min(active, startup.waited + waiting);
++    info.running = active - info.suspended;
++    if (info.end) info.flags = 1u << 9;  // Terminated. No hang or ghost monitor.
++    return put_fixed(buf, len, ret, info);
++}
+ 
+ static NTSTATUS query_process_identity(Call& c) {
+     auto p = process_ref();
+@@ -280,6 +319,12 @@
+     if (c.arg32(1) == ProcessSequenceNumber) return put_fixed(buf, len, ret, p->cell->sequence);
+ 
+     const auto& data = *p->cell;
++    if (c.arg32(1) == ProcessWindowInformation || c.arg32(1) == ProcessUptimeInformation) {
++        ke::Guard guard;
++        if (!data.startup) return st::NOT_SUPPORTED;
++        if (c.arg32(1) == ProcessWindowInformation) return query_startup_window(*data.startup, buf, len, ret);
++        return query_uptime(data, buf, len, ret);
++    }
+     const u64 boot = ke::boot_time();
+     ProcessTelemetry info{};
+     info.size = sizeof(info);
+@@ -318,8 +363,12 @@
+ }
+ 
+ NTSYS(NtQueryInformationProcess) {
+-    if (const u32 cls = c.arg32(1); cls == ProcessTelemetryIdInformation || cls == ProcessSequenceNumber)
+-        return query_process_identity(c);
++    switch (c.arg32(1)) {
++        case ProcessWindowInformation:
++        case ProcessTelemetryIdInformation:
++        case ProcessUptimeInformation:
++        case ProcessSequenceNumber: return query_process_identity(c);
++    }
+     if (const u32 cls = c.arg32(1); cls == 7 || cls == 0x1E || cls == 0x1F) return query_debugger(c, cls);
+     if (c.arg32(1) == 0x2C) return query_runs_file(c);
+     if (auto rp = remote_process(c.arg(0))) return query_remote_process(*rp, c.arg32(1), c.arg(2), c.arg32(3), out_ptr<u32>(c.arg(4)));
+@@ -431,8 +480,7 @@
+             *gp<u16>(buf) = 0;
+             return st::SUCCESS;
+         case 0x31: return put_fixed<u64>(buf, len, ret, 0);         // ProcessConsoleHostProcess
+-        case 0x2D: return put_fixed<u32>(buf, len, ret, 0);         // ProcessCookie-like flags (ProcessTlsInformation etc.)
+-        case 0x58: return put_fixed<u32>(buf, len, ret, 0);         // ProcessEnableReadWriteVmLogging
++        case 0x2D: return put_fixed<u32>(buf, len, ret, 0);         // ProcessAffinityUpdateMode
+         case 0x4B: return put_fixed<u32>(buf, len, ret, 0);         // ProcessSubsystemInformation: SubsystemInformationTypeWin32
+     }
+     PN_INFO("[process] NtQueryInformationProcess class 0x%x not supported", cls);
