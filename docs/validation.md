@@ -71,6 +71,7 @@ mkdir -p out/probes
 zig c++ -target aarch64-windows-gnu -O2 -Wl,--subsystem,windows \
   tests/message-wait.cpp -o out/probes/MessageWait.exe -luser32
 zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o out/probes/X64.exe
+zig c++ -target x86_64-windows-gnu -O2 tests/x64-reservation.cpp -o out/probes/X64Reservation.exe
 for arch in x86 x86_64; do
   zig c++ -target "$arch"-windows-gnu -O2 tests/translated-unaligned.cpp -o "out/probes/Unaligned-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -s -fno-exceptions -fno-rtti \
@@ -111,6 +112,8 @@ done
 依次运行三个 [User32Init](../tests/user32-init.cpp) 探针。普通进程应能动态加载 USER32 和 OLE32，初始化 COM，在新线程创建并销毁隐藏窗口，收到窗口回调后输出 `USER32_INIT_OK`。受保护进程的启动还需要用系统服务单独验证，分别检查 DLL 初始化、服务状态和实际客户端调用。
 
 将每个 [ThreadInit](../tests/thread-init.cpp) 探针和同名 DLL 放在同一目录。运行探针，确认DLL 对普通线程各收到一次 `DLL_THREAD_ATTACH` 和 `DLL_THREAD_DETACH` 通知，指定 `SKIP_THREAD_ATTACH` 时两项均为零。ARM64 另测 `SKIP_LOADER_INIT`。三种架构都应输出 `THREAD_INIT_OK`。
+
+在 39 位地址空间的设备上运行 [X64Reservation](../tests/x64-reservation.cpp)。它加载 DLL 后连续两次预留并释放 256 GiB 虚拟地址，每次仅提交首、中、尾三页，检查各页的读写和相邻保留区的状态。成功时输出 `X64_RESERVATION_OK`。这覆盖了使用 snmalloc 等分配器的 x64 程序在启动时需要的大块连续地址空间。
 
 在 Windows 命令行运行 x86 和 x64 版[非对齐访问探针](../tests/translated-unaligned.cpp)。分别检查 4 字节和 8 字节读写，覆盖对齐、块内非对齐、跨 16 字节边界、跨页和重新对齐。每组运行两轮，所有行应显示 `result=ok`，退出码为 0。同一设备上比较第二轮的单次读写耗时（纳秒），第一轮可能包含翻译和异常处理开销。
 

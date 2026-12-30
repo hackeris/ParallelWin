@@ -1,0 +1,17 @@
+diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
+--- a/kernel/src/vm.cpp
++++ b/kernel/src/vm.cpp
+@@ -632,6 +632,13 @@
+         // relative to the code. .NET's gives that up for good when it fails once, which is to be early: that it fails first
+         // in a dynamic method, late, makes .NET crash when the method is freed.
+         u64 low = g_ec && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
++#ifdef __OHOS__
++        // A 39-bit native child already has host mappings near the top.
++        // Keeping relocatable x64 DLLs in the upper quarter leaves room
++        // below for a contiguous 256 GiB reservation, e.g. snmalloc's
++        // sparse page map. Explicit bases and ZeroBits still take priority.
++        if (low && limit_ == (1ull << 39)) low = limit_ - limit_ / 4;
++#endif
+         if (g_wow_up && !zero_bits) {  // as in allocate(); the DLLs of ARM64 code are above
+             low = type == MEM_IMAGE ? 1ull << 32 : 1ull << 31;
+             if (type != MEM_IMAGE) lim = 1ull << 32;
