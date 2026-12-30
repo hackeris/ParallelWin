@@ -38,6 +38,11 @@ fn read_words(device: &Device, range: BufferSlice<'_>) -> Result<Vec<u32>, Strin
 }
 
 fn test() -> Result<(), String> {
+    let multiview = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [arg] if arg == "--multiview" => true,
+        _ => return Err("usage: wgpu-vulkan [--multiview]".into()),
+    };
     let _ = log::set_logger(&Logger);
     log::set_max_level(log::LevelFilter::Info);
     let instance = Instance::new(InstanceDescriptor {
@@ -85,10 +90,21 @@ fn test() -> Result<(), String> {
     );
     // Exercise the optional shader feature chain when advertised. The
     // kernels only require integer operations and writable fragment storage.
+    let mut required_features = adapter.features() & (Features::SHADER_I16 | Features::SHADER_F16);
+    let mut required_limits = Limits::downlevel_defaults().using_alignment(adapter.limits());
+    if multiview {
+        if !adapter.features().contains(Features::MULTIVIEW)
+            || adapter.limits().max_multiview_view_count < 2
+        {
+            return Err("multiview with two views is unavailable".into());
+        }
+        required_features |= Features::MULTIVIEW;
+        required_limits.max_multiview_view_count = 2;
+    }
     let request = DeviceDescriptor {
         label: Some("pntvk"),
-        required_features: adapter.features() & (Features::SHADER_I16 | Features::SHADER_F16),
-        required_limits: Limits::downlevel_defaults().using_alignment(adapter.limits()),
+        required_features,
+        required_limits,
         ..Default::default()
     };
     let (d, q) = pollster::block_on(adapter.request_device(&request))
@@ -155,13 +171,15 @@ fn test() -> Result<(), String> {
     eprintln!("WGPU v31.0.1 WGSL storage 1024 results, 0 mismatches");
     // Render to a linear view of an sRGB texture. Check both the color
     // attachment and the independent fragment storage writes.
-    const DRAW: &str = r#"
+    const VERTEX: &str = r#"
 @group(0) @binding(0) var<storage,read> pixels: array<u32>;
 @group(0) @binding(1) var<storage,read_write> counts:array<u32>;
 @vertex fn vs(@builtin(vertex_index) idx:u32) -> @builtin(position) vec4<f32>{
     let x=f32((idx << 1u)&2u); let y=f32(idx&2u);
     return vec4(x*2.0-1.0,y*2.0-1.0,0.0,1.0);
 }
+"#;
+    const ONE_VIEW: &str = r#"
 @fragment fn fs(@builtin(position) position:vec4<f32>)->@location(0) vec4<f32>{
     let x=u32(position.x);
     let y=u32(position.y);
@@ -171,15 +189,34 @@ fn test() -> Result<(), String> {
     return vec4<f32>(f32(v & 255u),f32((v>>8u)&255u),f32(y),255.0)/255.0;
 }
 "#;
+    // Distinct storage addresses avoid a race between the two views.
+    // Use the blue channel to check which layer received each fragment.
+    const TWO_VIEWS: &str = r#"
+@fragment fn fs(@builtin(position) position:vec4<f32>, @builtin(view_index) view:u32)->@location(0) vec4<f32>{
+    let x=u32(position.x);
+    let y=u32(position.y);
+    if y==0u {counts[x+view*65u]=x*9u+44u+view*9u;}
+    if x==0u && y==1u {counts[64u+view*65u]=4096u+view;}
+    let v=pixels[(x+y*64u)%arrayLength(&pixels)];
+    return vec4<f32>(f32(v & 255u),f32((v>>8u)&255u),f32(y+64u*view),255.0)/255.0;
+}
+"#;
+    let fragment = if multiview { TWO_VIEWS } else { ONE_VIEW };
+    let layers = if multiview { 2u32 } else { 1u32 };
+    let multiview_mask = if multiview {
+        std::num::NonZeroU32::new(3)
+    } else {
+        None
+    };
     let graphics = d.create_shader_module(ShaderModuleDescriptor {
         label: None,
-        source: ShaderSource::Wgsl(DRAW.into()),
+        source: ShaderSource::Wgsl(format!("{VERTEX}{fragment}").into()),
     });
     let format = TextureFormat::Rgba8Unorm;
     let size = Extent3d {
         width: 64,
         height: 64,
-        depth_or_array_layers: 1,
+        depth_or_array_layers: layers,
     };
     let texture = d.create_texture(&TextureDescriptor {
         label: None,
@@ -194,6 +231,7 @@ fn test() -> Result<(), String> {
     });
     let color = texture.create_view(&TextureViewDescriptor {
         format: Some(format),
+        dimension: multiview.then_some(TextureViewDimension::D2Array),
         ..Default::default()
     });
     let pipeline = d.create_render_pipeline(&RenderPipelineDescriptor {
@@ -218,17 +256,18 @@ fn test() -> Result<(), String> {
                 write_mask: ColorWrites::ALL,
             })],
         }),
-        multiview_mask: None,
+        multiview_mask,
         cache: None,
     });
     let readback = d.create_buffer(&BufferDescriptor {
-        size: 16384,
+        size: u64::from(layers) * 16384,
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         label: None,
         mapped_at_creation: false,
     });
+    let count_bytes = u64::from(layers) * 260;
     let counts = d.create_buffer(&BufferDescriptor {
-        size: 260,
+        size: count_bytes,
         usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         label: None,
         mapped_at_creation: false,
@@ -250,6 +289,7 @@ fn test() -> Result<(), String> {
     let mut draw = d.create_command_encoder(&Default::default());
     {
         let mut pass = draw.begin_render_pass(&RenderPassDescriptor {
+            multiview_mask,
             color_attachments: &[Some(RenderPassColorAttachment {
                 view: &color,
                 depth_slice: None,
@@ -277,7 +317,7 @@ fn test() -> Result<(), String> {
         },
         size,
     );
-    draw.copy_buffer_to_buffer(&counts, 0, &output, 0, 260);
+    draw.copy_buffer_to_buffer(&counts, 0, &output, 0, count_bytes);
     q.submit([draw.finish()]);
     for (i, value) in read_words(&d, readback.slice(..))?.into_iter().enumerate() {
         let expected = 0xff000000 | ((i as u32 / 64) << 16) | ((i as u32 % 1024) * 13 + 37 + 1024);
@@ -288,11 +328,17 @@ fn test() -> Result<(), String> {
         }
     }
     readback.unmap();
-    for (i, value) in read_words(&d, output.slice(0..260))?
+    for (i, value) in read_words(&d, output.slice(0..count_bytes))?
         .into_iter()
         .enumerate()
     {
-        let expected = if i == 64 { 4096 } else { i as u32 * 9 + 44 };
+        let view = i as u32 / 65;
+        let column = i as u32 % 65;
+        let expected = if column == 64 {
+            4096 + view
+        } else {
+            (column + view) * 9 + 44
+        };
         if value != expected {
             return Err(format!(
                 "fragment {i}: got {value:08x}, expected {expected:08x}"
@@ -300,8 +346,13 @@ fn test() -> Result<(), String> {
         }
     }
     output.unmap();
-    eprintln!("WGPU v31.0.1 WGSL fragment storage 64 columns and sentinel OK");
-    eprintln!("WGPU v31.0.1 WGSL storage render 4096 pixels, 0 mismatches");
+    if multiview {
+        eprintln!("WGPU v31.0.1 WGSL multiview fragment storage 128 columns and sentinels OK");
+        eprintln!("WGPU v31.0.1 WGSL multiview render 8192 pixels, 0 mismatches");
+    } else {
+        eprintln!("WGPU v31.0.1 WGSL fragment storage 64 columns and sentinel OK");
+        eprintln!("WGPU v31.0.1 WGSL storage render 4096 pixels, 0 mismatches");
+    }
     Ok(())
 }
 
