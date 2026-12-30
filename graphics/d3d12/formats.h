@@ -155,9 +155,9 @@ static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_
     if (!a->width || !a->height || !a->mips)
         return 0;
     if (!a->format)
-        return a->height == 1 && a->mips == 1 &&
-               ((!(a->flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && a->width <= PW12_MAX_UPLOAD) ||
-                (a->flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS && a->width <= PW12_MAX_READ));
+        return a->height == 1 && a->mips == 1 && a->width <= PW12_MAX_UPLOAD &&
+               (!a->flags || a->flags == D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE ||
+                a->flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     if (!pw12_image_extent(a->width, a->height, a->format, !a->flags, features))
         return 0;
     if (a->format == DXGI_FORMAT_R32_TYPELESS)

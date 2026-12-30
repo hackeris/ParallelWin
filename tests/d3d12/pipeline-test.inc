@@ -101,6 +101,10 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         D3D12_RANGE empty = {0, 0}, full = {0, 256};
         D3D12_TEXTURE_COPY_LOCATION dst = {.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
         UINT64 bytes = 256;
+        /* Exercise the last 64 DWORDs, beyond the first transport packet. */
+        const UINT uav_offset = test_buffers && (phase == 2 || phase == 3)
+                                    ? (phase == 2 ? 288u : 1024u) * 1024u - 256u
+                                    : 0;
         unsigned seed = 0x1000u * (phase + 1);
         if (compute) {
             if (phase == 2 && optional_shader_test(dev, root))
@@ -127,10 +131,12 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
             }
             OK(ID3D12Device_CreateComputePipelineState(dev, &c, &IID_ID3D12PipelineState, (void **)&pipeline));
             buf.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            buf.Width += uav_offset;
             OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
                                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
                                                     &IID_ID3D12Resource, (void **)&src));
             buf.Flags = 0;
+            buf.Width -= uav_offset;
             if (default_cbv)
                 OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
                                                         D3D12_RESOURCE_STATE_COPY_DEST, NULL,
@@ -154,7 +160,7 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
                 ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(
                     list, 0, ID3D12Resource_GetGPUVirtualAddress(upload));
             ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(
-                list, 1, ID3D12Resource_GetGPUVirtualAddress(src));
+                list, 1, ID3D12Resource_GetGPUVirtualAddress(src) + uav_offset);
             /* Fill only seven words. All other reads must see the zeros in
              * the committed buffer, even though every upload word is nonzero. */
             if (local)
@@ -230,7 +236,7 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
                                                    .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
         ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
         if (compute)
-            ID3D12GraphicsCommandList_CopyBufferRegion(list, dest, 0, src, 0, bytes);
+            ID3D12GraphicsCommandList_CopyBufferRegion(list, dest, 0, src, uav_offset, bytes);
         else {
             D3D12_TEXTURE_COPY_LOCATION source = {.pResource = src,
                                                   .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};

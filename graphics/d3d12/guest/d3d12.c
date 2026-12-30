@@ -862,6 +862,8 @@ Device_GetResourceAllocationInfo(ID3D12Device *This, D3D12_RESOURCE_ALLOCATION_I
         unsigned levels = d->MipLevels;
         if (d->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
             if (d->Format || d->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR ||
+                (d->Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS && d->Width > PW12_MAX_READ &&
+                 !(O->dev.extra_features & PW12_LARGE_UAV_BUFFERS)) ||
                 (d->Flags == D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE &&
                  !(O->dev.extra_features & PW12_BUFFER_DENY_SRV)))
                 goto done;
@@ -986,7 +988,8 @@ static HRESULT create_resource(ID3D12Device *This, const D3D12_HEAP_PROPERTIES *
         else if (plain && heap_properties->Type == D3D12_HEAP_TYPE_UPLOAD &&
                  initial_state == D3D12_RESOURCE_STATE_GENERIC_READ)
             r.op = PW12_UPLOAD;
-        else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && desc->Width <= PW12_MAX_READ &&
+        else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT &&
+                 (desc->Width <= PW12_MAX_READ || (O->dev.extra_features & PW12_LARGE_UAV_BUFFERS)) &&
                  pw12_uav_buffer_state(initial_state) &&
                  desc->Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
             r.op = PW12_BUFFER;

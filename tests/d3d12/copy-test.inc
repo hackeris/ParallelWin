@@ -3,17 +3,22 @@
 static uint32_t copy_pattern(unsigned frame, unsigned at) {
     return (frame ? 0xe2722fc7u : 0x24d8b302u) + at * 0x6d895a19u;
 }
-static int test_buffers;
 static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue, D3D12_RESOURCE_FLAGS flags) {
     TRACE("test resource copies");
-    enum { size = 128 * 1024 + 512, first = 65512, second = 131040 };
+    enum { first = 65512, second = 131040 };
+    BOOL uav = flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const UINT size = uav ? 1024 * 1024 : 128 * 1024 + 512;
+    D3D12_COMMAND_LIST_TYPE type = uav ? D3D12_COMMAND_LIST_TYPE_COPY : D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (uav) {
+        D3D12_COMMAND_QUEUE_DESC q = {.Type = type};
+        OK(ID3D12Device_CreateCommandQueue(dev, &q, &IID_ID3D12CommandQueue, (void **)&queue));
+    }
     ID3D12GraphicsCommandList *list = NULL;
     ID3D12CommandAllocator *allocator = NULL;
     ID3D12Fence *fence = NULL;
-    OK(ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator,
-                                           (void **)&allocator));
-    OK(ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL,
-                                      &IID_ID3D12GraphicsCommandList, (void **)&list));
+    OK(ID3D12Device_CreateCommandAllocator(dev, type, &IID_ID3D12CommandAllocator, (void **)&allocator));
+    OK(ID3D12Device_CreateCommandList(dev, 0, type, allocator, NULL, &IID_ID3D12GraphicsCommandList,
+                                      (void **)&list));
     OK(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence));
     D3D12_HEAP_PROPERTIES props = {.CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -25,19 +30,21 @@ static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue, D3D12_RESOURC
                              .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                              .Flags = flags};
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &d);
-    if (info.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT || info.SizeInBytes != 3 * info.Alignment)
+    if (info.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT ||
+        info.SizeInBytes != (size + info.Alignment - 1) / info.Alignment * info.Alignment)
         return 2;
     ID3D12Resource *buffers[4] = {0};
     for (unsigned i = 0; i < 4; ++i) {
         props.Type = i == 0   ? D3D12_HEAP_TYPE_UPLOAD
                      : i == 3 ? D3D12_HEAP_TYPE_READBACK
                               : D3D12_HEAP_TYPE_DEFAULT;
+        d.Flags = uav && props.Type != D3D12_HEAP_TYPE_DEFAULT ? D3D12_RESOURCE_FLAG_NONE : flags;
         D3D12_RESOURCE_STATES state = i == 0   ? D3D12_RESOURCE_STATE_GENERIC_READ
                                       : i == 3 ? D3D12_RESOURCE_STATE_COPY_DEST
                                                : D3D12_RESOURCE_STATE_COMMON;
         OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &d, state, NULL,
                                                 &IID_ID3D12Resource, (void **)&buffers[i]));
-        if (ID3D12Resource_GetDesc(buffers[i]).Flags != flags)
+        if (ID3D12Resource_GetDesc(buffers[i]).Flags != d.Flags)
             return 2;
     }
     ID3D12Resource *upload = buffers[0], *a = buffers[1], *b = buffers[2], *read = buffers[3];
@@ -93,6 +100,8 @@ static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue, D3D12_RESOURC
     ID3D12GraphicsCommandList_Release(list);
     ID3D12CommandAllocator_Release(allocator);
     ID3D12Fence_Release(fence);
+    if (uav)
+        ID3D12CommandQueue_Release(queue);
     for (unsigned i = 0; i < 4; ++i)
         ID3D12Resource_Release(buffers[i]);
     return errors ? 2 : 0;

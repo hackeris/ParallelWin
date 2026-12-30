@@ -503,7 +503,7 @@ static HRESULT device_info(const request *r, response *out) {
     out->a[4] = storage_formats;
     out->a[5] = filterable_storage;
     out->a[6] = resource_views;
-    out->a[7] = PW12_BUFFER_DENY_SRV | PW12_CS_CONSTANTS;
+    out->a[7] = PW12_BUFFER_DENY_SRV | PW12_CS_CONSTANTS | PW12_LARGE_UAV_BUFFERS;
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {
@@ -785,7 +785,7 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         }
     } else {
         int geometry = s->kind == PW12_GEOMETRY;
-        if (!r->x || r->x > (s->kind == PW12_BUFFER ? PW12_MAX_READ : PW12_MAX_UPLOAD))
+        if (!r->x || r->x > PW12_MAX_UPLOAD)
             return E_INVALIDARG;
         if (s->kind == PW12_BUFFER && (r->a[1] > 1 || (r->a[1] && !pw12_uav_buffer_state(r->a[0]))))
             return E_INVALIDARG;

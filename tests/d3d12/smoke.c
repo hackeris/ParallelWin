@@ -31,6 +31,7 @@ static FILE *logfile;
 #include "allocation-test.inc"
 #include "query-test.inc"
 #include "indirect-test.inc"
+static int test_buffers;
 #include "pipeline-test.inc"
 #include "texture-test.inc"
 #include "root-test.inc"
@@ -216,7 +217,8 @@ static int exercise(create_fn create) {
         pair_test(dev, queue, 1, 1) || pitch_test(dev, queue) || mrt_test(dev, queue, 0, 0) ||
         mrt_test(dev, queue, 1, 0) || mrt_test(dev, queue, 0, 1) || mrt_test(dev, queue, 1, 1) ||
         copy_test(dev, queue, D3D12_RESOURCE_FLAG_NONE) ||
-        (test_buffers && copy_test(dev, queue, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)))
+        (test_buffers && (copy_test(dev, queue, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+                          copy_test(dev, queue, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))))
         return 2;
     if (region_test(dev, queue, DXGI_FORMAT_R8G8B8A8_UNORM) ||
         region_test(dev, queue, DXGI_FORMAT_B8G8R8A8_UNORM) || region_test(dev, queue, DXGI_FORMAT_R8_UNORM) ||

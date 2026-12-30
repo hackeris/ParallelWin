@@ -561,6 +561,9 @@ int main(int argc, char **argv) {
     check_storage(caps);
     check_signatures(device.a[5]);
     CHECK(caps.a[7] & PW12_BUFFER_DENY_SRV);
+    CHECK(caps.a[7] & PW12_LARGE_UAV_BUFFERS);
+    drop(create((request){.op = PW12_BUFFER, .x = 1024 * 1024, .a = {0, 1}}));
+    reject((request){.op = PW12_BUFFER, .id = 1, .x = PW12_MAX_UPLOAD + 1}, NULL, 0);
     drop(create((request){.op = PW12_UPLOAD, .x = 262144, .a = {0, 0, 8}}));
     drop(create((request){.op = PW12_READBACK, .x = 262144, .a = {0, 0, 8}}));
     drop(create((request){.op = PW12_GEOMETRY, .x = 262144, .a = {0, 0, 8}}));

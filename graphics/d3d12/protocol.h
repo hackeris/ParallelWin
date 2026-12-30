@@ -68,6 +68,8 @@
  * in a[2]. Older renderers do not enforce this restriction. */
 #define PW12_BUFFER_DENY_SRV 1u
 #define PW12_CS_CONSTANTS 2u
+/* DEFAULT UAV buffers can span multiple transfer packets. */
+#define PW12_LARGE_UAV_BUFFERS 4u
 #define PW12_MAX_INDIRECT 1024u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
