@@ -1,0 +1,105 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -526,6 +526,7 @@
+ constexpr u32 kShaderDrawParameters = 1u << 0;
+ constexpr u32 kSwapchain = 1u << 1;  // CreateDeviceReq only
+ constexpr u32 kMaintenance1 = 1u << 2;
++constexpr u32 kStorageBufferStorageClass = 1u << 3;
+ constexpr u32 kImageCreate2DArrayCompatible = 0x20;
+ struct PhysicalDeviceInfo {
+     u64 handle;
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -462,19 +462,33 @@
+     return wsi::enumerate(count, out, instance_exts, std::size(instance_exts));
+ }
+ 
+-constexpr VkExtensionProperties maintenance1_ext{"VK_KHR_maintenance1", 2};
+-constexpr VkExtensionProperties draw_parameters_ext{"VK_KHR_shader_draw_parameters", 1};
++// Use the same names, versions and availability bits for enumeration
++// and device creation. WSI also requires instance-level surface support.
++struct DeviceExtension {
++    uint32_t bit;
++    VkExtensionProperties properties;
++};
++constexpr DeviceExtension device_exts[] = {
++    {pntvk::kSwapchain, wsi::device_ext},
++    {pntvk::kShaderDrawParameters, {"VK_KHR_shader_draw_parameters", 1}},
++    {pntvk::kMaintenance1, {"VK_KHR_maintenance1", 2}},
++    {pntvk::kStorageBufferStorageClass, {"VK_KHR_storage_buffer_storage_class", 1}},
++};
++
++uint32_t supported_device_extensions(const PhysicalObject& gpu) {
++    return gpu.extensions | (gpu.support.formats ? pntvk::kSwapchain : 0u);
++}
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+                                                            VkExtensionProperties* out) {
+     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+     if (!pd) return VK_ERROR_DEVICE_LOST;
+     const auto* gpu = static_cast<const PhysicalObject*>(pd);
+-    VkExtensionProperties extensions[3];
++    VkExtensionProperties extensions[std::size(device_exts)];
++    const uint32_t supported = supported_device_extensions(*gpu);
+     uint32_t n = 0;
+-    if (gpu->support.formats) extensions[n++] = wsi::device_ext;
+-    if (gpu->extensions & pntvk::kShaderDrawParameters) extensions[n++] = draw_parameters_ext;
+-    if (gpu->extensions & pntvk::kMaintenance1) extensions[n++] = maintenance1_ext;
++    for (const auto& ext : device_exts)
++        if (supported & ext.bit) extensions[n++] = ext.properties;
+     return wsi::enumerate(count, out, extensions, n);
+ }
+ 
+@@ -754,19 +768,19 @@
+         for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
+             const char* name = ci->ppEnabledExtensionNames ? ci->ppEnabledExtensionNames[i] : nullptr;
+             if (!name) return VK_ERROR_EXTENSION_NOT_PRESENT;
+-            if (!std::strcmp(name, wsi::device_ext.extensionName)) {
+-                if (!instance || !instance->surface || !gpu->support.formats) return VK_ERROR_EXTENSION_NOT_PRESENT;
++            uint32_t bit = 0;
++            for (const auto& ext : device_exts) {
++                if (!std::strcmp(name, ext.properties.extensionName)) {
++                    bit = ext.bit;
++                    break;
++                }
++            }
++            if (!(supported_device_extensions(*gpu) & bit)) return VK_ERROR_EXTENSION_NOT_PRESENT;
++            if (bit == pntvk::kSwapchain) {
++                if (!instance || !instance->surface) return VK_ERROR_EXTENSION_NOT_PRESENT;
+                 caps = gpu->support;
+-                req.extensions |= pntvk::kSwapchain;
+-            } else if (!std::strcmp(name, draw_parameters_ext.extensionName)) {
+-                if (!(gpu->extensions & pntvk::kShaderDrawParameters)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+-                req.extensions |= pntvk::kShaderDrawParameters;
+-            } else if (!std::strcmp(name, maintenance1_ext.extensionName)) {
+-                if (!(gpu->extensions & pntvk::kMaintenance1)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+-                req.extensions |= pntvk::kMaintenance1;
+-            } else {
+-                return VK_ERROR_EXTENSION_NOT_PRESENT;
+             }
++            req.extensions |= bit;
+         }
+         if (ci->queueCreateInfoCount != 1 || !ci->pQueueCreateInfos) return VK_ERROR_INITIALIZATION_FAILED;
+         const auto& q = ci->pQueueCreateInfos[0];
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -411,10 +411,12 @@
+             st->device = pd;
+             vkGetPhysicalDeviceProperties(pd, &st->props);
+             st->features = supported_features(pd, st->props);
+-            // Only relay maintenance1 from its promoted native implementation.
+-            // In particular a 1.0 host may not accept inverted viewports.
+-            if (std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_1 &&
+-                vkGetInstanceProcAddr(instance, "vkTrimCommandPool")) st->extensions |= kMaintenance1;
++            if (std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_1) {
++                // Core 1.1 accepts SPV_KHR_storage_buffer_storage_class without
++                // extra device features. SPIR-V 1.0 modules pass through as-is.
++                st->extensions |= kStorageBufferStorageClass;
++                if (vkGetInstanceProcAddr(instance, "vkTrimCommandPool")) st->extensions |= kMaintenance1;
++            }
+             if (features2 && maleoon_916(st->props) && std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_2) {
+                 st->shadow.probe(instance, pd, st->props.limits, features2);
+                 st->features.imageCubeArray = bool(st->shadow);
