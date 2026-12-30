@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace {
 template<class T> struct Com {
@@ -75,6 +76,56 @@ bool check_font(IDWriteGdiInterop* interop, HDC dc, HGDIOBJ font)
                 face.value ? unsigned(face->GetGlyphCount()) : 0, ok ? "OK" : "FAIL");
     return ok;
 }
+
+int CALLBACK count_family(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM count)
+{
+    ++*reinterpret_cast<int*>(count);
+    return 1;
+}
+
+// Use the installed font to test a private copy without shipping a font.
+// Give it a unique family so a fallback to the original is detectable.
+bool check_memory(IDWriteGdiInterop* interop, HDC dc)
+{
+    LOGFONTW lf{};
+    lf.lfHeight = -24;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lstrcpyW(lf.lfFaceName, L"Arial");
+    auto font = CreateFontIndirectW(&lf);
+    auto old = SelectObject(dc, font);
+    DWORD size = GetFontData(dc, 0, 0, nullptr, 0);
+    std::vector<BYTE> bytes(size != GDI_ERROR ? size : 0);
+    bool ok = !bytes.empty() && GetFontData(dc, 0, 0, bytes.data(), size) == size;
+    SelectObject(dc, old);
+    DeleteObject(font);
+    if (!ok) return false;
+    const BYTE original[]{0, 'A', 0, 'r', 0, 'i', 0, 'a', 0, 'l'};
+    const BYTE family[]{0, 'P', 0, 'w', 0, 'T', 0, 's', 0, 't'};
+    for (size_t i = 0; i + sizeof family <= bytes.size(); ++i) {
+        if (!std::memcmp(bytes.data() + i, original, sizeof original))
+            std::memcpy(bytes.data() + i, family, sizeof family);
+    }
+    DWORD added = 0;
+    HANDLE handle = AddFontMemResourceEx(bytes.data(), size, nullptr, &added);
+    if (!handle) return false;
+    std::memset(bytes.data(), 0, bytes.size());
+    lstrcpyW(lf.lfFaceName, L"PwTst");
+    int enumerated = 0;
+    EnumFontFamiliesExW(dc, &lf, count_family, reinterpret_cast<LPARAM>(&enumerated), 0);
+    font = CreateFontIndirectW(&lf);
+    old = SelectObject(dc, font);
+    Com<IDWriteFontFace> face;
+    wchar_t name[LF_FACESIZE]{};
+    ok = added == 1 && !enumerated && GetTextFaceW(dc, LF_FACESIZE, name) &&
+         !lstrcmpiW(name, lf.lfFaceName) && SUCCEEDED(interop->CreateFontFaceFromHdc(dc, &face.value)) &&
+         face.value && face->GetGlyphCount() && GetFontData(dc, 0, 0, nullptr, 0) == size;
+    SelectObject(dc, old);
+    DeleteObject(font);
+    ok = RemoveFontMemResourceEx(handle) && !RemoveFontMemResourceEx(handle) && ok;
+    std::printf("private font: added=%lu enumerated=%d name=%ls %s\n",
+                added, enumerated, name, ok ? "OK" : "FAIL");
+    return ok;
+}
 } // namespace
 
 int main()
@@ -103,6 +154,7 @@ int main()
         ok &= check_font(interop.value, dc, font);
         DeleteObject(font);
     }
+    ok &= check_memory(interop.value, dc);
     DeleteDC(dc);
     return ok ? 0 : 1;
 }

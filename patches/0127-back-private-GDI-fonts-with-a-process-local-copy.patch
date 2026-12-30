@@ -1,0 +1,186 @@
+diff --git a/kernel/src/win32k/font.hpp b/kernel/src/win32k/font.hpp
+--- a/kernel/src/win32k/font.hpp
++++ b/kernel/src/win32k/font.hpp
+@@ -25,13 +25,13 @@
+     u32 csb[2];
+ };
+ 
+-// The path of a font that a program has in memory: this and a descriptor.
+-constexpr std::string_view kFontInMemory = "/proc/self/fd/";
++// Process-private registrations have an identity, but no file name.
++constexpr std::string_view kFontInMemory = ":memory:";
+ 
+ class FontFile {
+ public:
+-    static std::shared_ptr<FontFile> open(const std::string& host_path, u32 face_index);
+-    ~FontFile();
++    static std::shared_ptr<FontFile> open(const std::string& host_path, u32 face_index,
++                                          std::shared_ptr<const u8[]> memory = {}, size_t size = 0);
+ 
+     u16 glyph_index(u32 cp) const;
+     u16 units_per_em = 2048;
+@@ -61,7 +61,7 @@
+     // Runs of characters the font has: {first, count}.
+     std::vector<std::pair<u32, u32>> coverage() const;
+ 
+-    const u8* bytes() const { return base_; }
++    const u8* bytes() const { return base_.get(); }
+     size_t size() const { return size_; }
+     u8 b(u32 o) const { return o < size_ ? base_[o] : 0; }
+     u16 u16_(u32 o) const { return static_cast<u16>((b(o) << 8) | b(o + 1)); }
+@@ -69,7 +69,7 @@
+     u32 u32_(u32 o) const { return (u32(u16_(o)) << 16) | u16_(o + 2); }
+ 
+ private:
+-    const u8* base_ = nullptr;
++    std::shared_ptr<const u8[]> base_;
+     size_t size_ = 0;
+     u32 cmap_ = 0, cmap_format_ = 0, glyf_ = 0, loca_ = 0, hmtx_ = 0;
+     u16 num_hmetrics_ = 0;
+@@ -128,7 +128,7 @@
+ // by its place.
+ const std::vector<std::shared_ptr<FontFile>>& all_fonts();
+ u64 font_catalog_generation();
+-int add_fonts(const std::string& host_path);  // how many faces the file has
++int add_fonts(const std::string& host_path, std::shared_ptr<const u8[]> memory = {}, size_t size = 0);  // how many faces the file has
+ bool remove_fonts(const std::string& host_path);
+ // The character sets (LOGFONT.lfCharSet) a font covers.
+ std::vector<u8> font_charsets(const FontFile& f);
+diff --git a/kernel/src/win32k/font.cpp b/kernel/src/win32k/font.cpp
+--- a/kernel/src/win32k/font.cpp
++++ b/kernel/src/win32k/font.cpp
+@@ -20,25 +20,29 @@
+ 
+ namespace pn::win32k {
+ 
+-FontFile::~FontFile() {
+-    if (base_) munmap(const_cast<u8*>(base_), size_);
+-}
+-
+-std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_index) {
+-    // One in memory by its descriptor: Android lets no app open such a file once more.
+-    int fd = host_path.starts_with(kFontInMemory) ? fcntl(std::atoi(host_path.c_str() + kFontInMemory.size()), F_DUPFD_CLOEXEC, 0)
+-                                                  : hard_links().open(host_path, O_RDONLY | O_CLOEXEC);
+-    if (fd < 0) return nullptr;
+-    struct stat stt{};
+-    fstat(fd, &stt);
+-    void* p = mmap(nullptr, stt.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+-    ::close(fd);
+-    if (p == MAP_FAILED) return nullptr;
++std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_index,
++                                         std::shared_ptr<const u8[]> memory, size_t size) {
+     auto f = std::make_shared<FontFile>();
+-    f->base_ = static_cast<const u8*>(p);
+-    f->size_ = stt.st_size;
++    if (memory) {
++        f->base_ = std::move(memory);
++        f->size_ = size;
++    } else {
++        int fd = hard_links().open(host_path, O_RDONLY | O_CLOEXEC);
++        if (fd < 0) return nullptr;
++        struct stat stt{};
++        if (fstat(fd, &stt) != 0 || stt.st_size <= 0) {
++            ::close(fd);
++            return nullptr;
++        }
++        const size_t length = static_cast<size_t>(stt.st_size);
++        void* p = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, 0);
++        ::close(fd);
++        if (p == MAP_FAILED) return nullptr;
++        f->base_.reset(static_cast<u8*>(p), [length](u8* data) { munmap(data, length); });
++        f->size_ = length;
++        f->written = nt_time(stt.st_mtim);
++    }
+     f->path = host_path;
+-    f->written = nt_time(stt.st_mtim);
+     f->index = face_index;
+     u32 dir = 0;
+     if (f->u32_(0) == 0x74746366) {  // 'ttcf'
+@@ -645,7 +649,7 @@
+     return g_catalog_generation.load(std::memory_order_relaxed);
+ }
+ 
+-int add_fonts(const std::string& host_path) {
++int add_fonts(const std::string& host_path, std::shared_ptr<const u8[]> memory, size_t size) {
+     static std::mutex mu;
+     std::lock_guard lk(mu);
+     auto& list = font_list();
+@@ -656,11 +660,11 @@
+         g_catalog_generation.fetch_add(1, std::memory_order_relaxed);
+         return n;
+     }
+-    auto first = FontFile::open(host_path, 0);
++    auto first = FontFile::open(host_path, 0, memory, size);
+     if (!first || !first->num_glyphs || first->families.empty()) return 0;
+     const u32 count = first->u32_(0) == 0x74746366 ? std::min(first->u32_(8), 16u) : 1;
+     for (u32 i = 0; i < count && list.size() < list.capacity(); ++i)
+-        if (auto f = i ? FontFile::open(host_path, i) : first) list.push_back(f), ++n;
++        if (auto f = i ? FontFile::open(host_path, i, memory, size) : first) list.push_back(f), ++n;
+     if (n) g_catalog_generation.fetch_add(1, std::memory_order_relaxed);
+     return n;
+ }
+diff --git a/kernel/src/win32k/fontsvc.cpp b/kernel/src/win32k/fontsvc.cpp
+--- a/kernel/src/win32k/fontsvc.cpp
++++ b/kernel/src/win32k/fontsvc.cpp
+@@ -1,11 +1,8 @@
+ // Font services: enumeration, metrics, character maps, table data, glyph bitmaps.
+-#include <sys/mman.h>
+-#include <sys/syscall.h>
+-#include <unistd.h>
+-
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <new>
+ 
+ #include "../boot.hpp"
+ #include "../fs.hpp"
+@@ -457,7 +454,7 @@
+     std::vector<std::u16string> seen;
+     bool ex = c.arg32(1) == 3;  // EnumFontFamiliesEx tells of every character set
+     for (auto& f : all_fonts()) {
+-        if (f->removed) continue;
++        if (f->removed || f->path.starts_with(kFontInMemory)) continue;
+         std::u16string fam = upcase(f->family);
+         if (want.empty()) {
+             if (std::find(seen.begin(), seen.end(), fam) != seen.end()) continue;
+@@ -567,19 +564,27 @@
+     return any;
+ }
+ 
+-// (memory, bytes, design vector, its size, how many*) -> a handle: here the descriptor of a file in memory, which stays, as
+-// the font's name in the lists.
++// AddFontMemResourceEx copies the bytes before returning. All faces of a
++// collection share that snapshot. An OHOS app can write its own memfd and
++// still be denied fstat on it, so do not turn these bytes into a file.
+ NTSYS(NtGdiAddFontMemResourceEx) {
+-    const u64 from = c.arg(0), size = c.arg32(1);
+-    if (!size || !AddressSpace::get().readable(from, size)) return 0;
+-    const int fd = static_cast<int>(syscall(SYS_memfd_create, "font", MFD_CLOEXEC));
+-    if (fd < 0) return 0;
+-    int n = pwrite(fd, gp<void>(from), size, 0) == static_cast<ssize_t>(size) ? add_fonts(std::string(kFontInMemory) + std::to_string(fd)) : 0;
+-    if (c.arg(4)) *gp<u32>(c.arg(4)) = static_cast<u32>(n);
+-    if (!n) return ::close(fd), 0;
+-    return static_cast<u64>(fd) + 0x10000;
+-}
+-NTSYS(NtGdiRemoveFontMemResourceEx) { return remove_fonts(std::string(kFontInMemory) + std::to_string(static_cast<i64>(c.arg(0)) - 0x10000)); }
++    const u64 from = c.arg(0), count = c.arg(4);
++    const u32 size = c.arg32(1);
++    auto& vm = AddressSpace::get();
++    if (!size || !vm.readable(from, size) || !vm.writable(count, sizeof(u32))) return 0;
++    std::shared_ptr<u8[]> copy(new (std::nothrow) u8[size]);
++    if (!copy) return 0;
++    std::memcpy(copy.get(), gp<void>(from), size);
++    static std::atomic<u32> next{0x10000};
++    const u32 handle = next.fetch_add(1, std::memory_order_relaxed);
++    const int faces = add_fonts(std::string(kFontInMemory) + std::to_string(handle), std::move(copy), size);
++    *gp<u32>(count) = static_cast<u32>(faces);
++    return faces ? handle : 0;
++}
++NTSYS(NtGdiRemoveFontMemResourceEx) {
++    return remove_fonts(std::string(kFontInMemory) + std::to_string(c.arg(0)));
++}
++
+ 
+ // What GetFontResourceInfoW asks: (names, characters, files, bytes there are, bytes there would be*, buffer, what).
+ NTSYS(NtGdiGetFontResourceInfoInternalW) {
