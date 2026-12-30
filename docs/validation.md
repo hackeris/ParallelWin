@@ -99,6 +99,8 @@ for arch in aarch64 x86_64 x86; do
 done
 for arch in aarch64 x86_64; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
+    tests/process-identity.cpp -ladvapi32 -o "out/probes/ProcessIdentity-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/processor-features.cpp -o "out/probes/ProcessorFeatures-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/thread-teb.cpp -o "out/probes/ThreadTeb-$arch.exe"
@@ -108,6 +110,8 @@ done
 [ThreadTeb](../tests/thread-teb.cpp) 对当前线程和同进程的工作线程分别进行普通读取和原子读取。对齐的 1、2、4、8 字节读取应与线程自己取得的值一致，原子读取必须拒绝越界、未对齐、长度错误和权限不足的请求。成功时输出 `ATOMIC_TEB_OK`。此项针对 64 位程序。部分 Windows 11 镜像的 WOW64 在转交内核前就会拒绝 32 位程序的原子查询。
 
 在 ARM64 和 x64 上运行 [ProcessorFeatures](../tests/processor-features.cpp)，确认返回位图与共享页前 64 项一致、保留字段未被覆盖，并显示 `PROCESSOR_FEATURES_OK`。32 位 WoW64 可能在进入内核前就拒绝此信息类。
+
+在 ARM64 和 x64 上运行 [ProcessIdentity](../tests/process-identity.cpp)。父子进程会相互核对进程号、创建时间和序列号，并验证会话信息与可变长度字段的边界。成功时显示 `PROCESS_IDENTITY_OK`。探针不会输出账户标识或命令行。
 
 在 Windows 冷启动后运行 [RpcService](../tests/rpc-service.cpp)。它只连接本地任务计划服务，不读取或创建任务。服务起初停止时应显示 `before=1 loaded=1 after=4`，表示加载 DLL 不会提前启动服务。再次连接应显示 `before=4 loaded=4 after=4`。分别在三个架构上检查 `SCHEDULER_CONNECTION_OK`，并与 Office 服务探针交替运行，确认系统事件代理启动后仍能按需启动服务。
 

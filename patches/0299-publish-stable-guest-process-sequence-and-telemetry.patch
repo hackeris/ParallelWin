@@ -1,0 +1,188 @@
+diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
+--- a/kernel/src/image.hpp
++++ b/kernel/src/image.hpp
+@@ -27,7 +27,7 @@
+     u16 os_major = 0, os_minor = 0;
+     u64 stack_reserve = 0, stack_commit = 0;
+     u32 loader_flags = 0;
+-    u32 checksum = 0;
++    u32 checksum = 0, timestamp = 0;
+     u32 file_size = 0;
+     bool contains_code = false;
+     u32 reloc_rva = 0, reloc_size = 0;
+diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -254,6 +254,7 @@
+     out.size_of_image = rd<u32>(oh + 0x38);
+     out.size_of_headers = rd<u32>(oh + 0x3C);
+     out.checksum = rd<u32>(oh + 0x40);
++    out.timestamp = rd<u32>(fh + 4);
+     out.subsystem = rd<u16>(oh + 0x44);
+     out.dll_characteristics = rd<u16>(oh + 0x46);
+     out.stack_reserve = wide ? rd<u64>(oh + 0x48) : rd<u32>(oh + 0x48);
+diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
+--- a/kernel/src/boot.cpp
++++ b/kernel/src/boot.cpp
+@@ -930,6 +930,7 @@
+     proc.params = pp;
+     proc.command_line = cmdline;
+     proc.image = image_information(exe->img);
++    proc.cell->timestamp = exe->img.timestamp;
+     proc.image.TransferAddress = eb + exe->img.entry_rva;
+     g_wow_up = g_wow;
+     ensure_namespace();
+diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
+--- a/kernel/src/ke.hpp
++++ b/kernel/src/ke.hpp
+@@ -68,7 +68,8 @@
+     sstring nt_path;
+     std::basic_string<char, std::char_traits<char>, win32k::ShmAlloc<char>> host_path;
+     // processes
+-    u32 exit_status = st::PENDING;
++    u32 exit_status = st::PENDING, timestamp = 0;
++    u64 sequence = 0, created = 0, unbiased = 0, session_created = 0;
+     u64 pid = 0, parent = 0, peb = 0, params = 0, main_tid = 0;
+     i32 host_pid = 0;
+     u64 token = 0;  // token_state() of what it runs with
+diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+--- a/kernel/src/ke.cpp
++++ b/kernel/src/ke.cpp
+@@ -61,6 +61,7 @@
+     smap<sstring, Cell*> names;
+     smap<sstring, u32> directories;
+     std::atomic<u64> boot{0};
++    u64 sequence = 0, started[2] = {};
+ };
+ 
+ State& state() { return shared_state<State>(SLOT_KE); }
+@@ -474,6 +475,7 @@
+     c->pid = static_cast<u64>(getpid()) * 8;
+     c->host_pid = getpid();
+     c->parent = parent_pid;
++    c->sequence = ++s.sequence;
+     c->token = token_state(process_token().get());
+     me.process = c;
+     adopt(c, process_ref());
+@@ -1042,6 +1044,24 @@
+     std::thread(listen_loop, s).detach();
+     Slot& slot = state().slots[g_slot];
+     sample_usage(slot);
++    {
++        // Snapshot the same creation time as ProcessTimes, before the slot
++        // can be recycled. Sessions 0 and 1 begin with their first process.
++        const u64 boot = boot_time();
++        const u64 now = interrupt_time_100ns();
++        timespec ts{};
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        const u64 awake = u64(ts.tv_sec) * 10000000 + ts.tv_nsec / 100;
++        Guard g;
++        Cell& proc = *slot.process;
++        proc.created = slot.usage.created;
++        const u64 created = proc.created > boot ? proc.created - boot : 0;
++        const u64 suspended = now > awake ? now - awake : 0;
++        proc.unbiased = created > suspended ? created - suspended : 0;
++        auto& start = state().started[token_session(proc.token)];
++        if (!start) start = created;
++        proc.session_created = std::min(start, created);
++    }
+     std::thread(bridge_loop, &slot).detach();
+ }
+ 
+diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
+--- a/kernel/src/nt/process.cpp
++++ b/kernel/src/nt/process.cpp
+@@ -179,7 +179,6 @@
+         case 0x1D: return put_fixed<u32>(buf, len, ret, 0);  // ProcessBreakOnTermination
+         case 0x21: return put_fixed<u32>(buf, len, ret, 2);  // ProcessIoPriority: normal
+         case 0x27: return put_fixed<u32>(buf, len, ret, 5);  // ProcessPagePriority: normal
+-        case 0x5C: return put_fixed<u32>(buf, len, ret, 0);  // ProcessUptimeInformation-ish (matches self)
+         case 0x3D: return put_fixed<u8>(buf, len, ret, p.cell ? p.cell->protection : 0);
+         case 0x34: {
+             if (len < 8) return st::INFO_LENGTH_MISMATCH;
+@@ -245,7 +244,77 @@
+     return st::SUCCESS;
+ }
+ 
++// ProcessTelemetryIdInformation, followed by a SID and NUL-terminated UTF-16
++// strings. Offsets are relative to the header. The guest has no package
++// identity for these desktop processes, so the two package offsets stay zero.
++struct ProcessTelemetry {
++    u32 size, pid;
++    u64 key, created, interrupt, unbiased, sequence, session_created;
++    u32 session, boot, checksum, stamp;
++    u32 sid, path, package, app, command;
++};
++static_assert(sizeof(ProcessTelemetry) == 96);
++
++static NTSTATUS query_process_identity(Call& c) {
++    auto p = process_ref();
++    if (const u64 h = c.arg(0); h != kCurrentProcess) {
++        NTSTATUS s;
++        p = ref_as<Process>(h, ObjType::Process, s);
++        if (!p) return s;
++        HandleEntry e;
++        if (!handles().entry(h, e) || e.obj != p) return st::INVALID_HANDLE;
++        static constexpr u32 mapping[] = {0x20410, 0x20BEA, 0x121000, 0x1FFFFF};
++        // PROCESS_QUERY_INFORMATION or PROCESS_QUERY_LIMITED_INFORMATION
++        if (!(e.access & 0x02000000) && !(generic_rights(e.access, mapping) & 0x1400)) return st::ACCESS_DENIED;
++    }
++    if (!p->cell) return st::NOT_SUPPORTED;
++    const u64 buf = c.arg(2);
++    const u32 len = c.arg32(3);
++    auto& vm = AddressSpace::get();
++    if ((len && !vm.writable(buf, len)) || (c.arg(4) && !vm.writable(c.arg(4), 4))) return st::ACCESS_VIOLATION;
++    auto* ret = out_ptr<u32>(c.arg(4));
++    if (c.arg32(1) == 0x5C) return put_fixed(buf, len, ret, p->cell->sequence);
++
++    const auto& data = *p->cell;
++    const u64 boot = ke::boot_time();
++    ProcessTelemetry info{};
++    info.size = sizeof(info);
++    info.pid = static_cast<u32>(p->pid);
++    // A new desktop session is a new guest boot, independent of host uptime.
++    info.boot = static_cast<u32>(win32k::session_id());
++    info.sequence = data.sequence;
++    info.key = (u64(info.boot) << 48) | info.sequence;
++    info.created = data.created;
++    info.interrupt = data.created > boot ? data.created - boot : 0;
++    info.unbiased = data.unbiased;
++    info.session_created = data.session_created;
++    info.session = p->session;
++    info.checksum = p->image.CheckSum;
++    info.stamp = data.timestamp;
++
++    const auto path = device_path(p->image_path);
++    const auto& command = p->command_line;
++    const auto token = p.get() == &process() ? process_token() : make_token(data.token);
++    alignas(4) u8 sid[68]{};
++    const u32 bytes = write_account_sid(reinterpret_cast<u64>(sid), token->account);
++    info.sid = sizeof(info);
++    info.path = info.sid + bytes;
++    info.command = info.path + static_cast<u32>((path.size() + 1) * 2);
++    const u32 need = info.command + static_cast<u32>((command.size() + 1) * 2);
++    if (len < need) {
++        if (ret) *ret = need;
++        return st::INFO_LENGTH_MISMATCH;
++    }
++    std::memcpy(gp<void>(buf), &info, sizeof info);
++    std::memcpy(gp<void>(buf + info.sid), sid, bytes);
++    std::memcpy(gp<void>(buf + info.path), path.c_str(), info.command - info.path);
++    std::memcpy(gp<void>(buf + info.command), command.c_str(), need - info.command);
++    if (ret) *ret = need;
++    return st::SUCCESS;
++}
++
+ NTSYS(NtQueryInformationProcess) {
++    if (c.arg32(1) == 0x56 || c.arg32(1) == 0x5C) return query_process_identity(c);
+     if (const u32 cls = c.arg32(1); cls == 7 || cls == 0x1E || cls == 0x1F) return query_debugger(c, cls);
+     if (c.arg32(1) == 0x2C) return query_runs_file(c);
+     if (auto rp = remote_process(c.arg(0))) return query_remote_process(*rp, c.arg32(1), c.arg(2), c.arg32(3), out_ptr<u32>(c.arg(4)));
+@@ -359,7 +428,6 @@
+         case 0x31: return put_fixed<u64>(buf, len, ret, 0);         // ProcessConsoleHostProcess
+         case 0x2D: return put_fixed<u32>(buf, len, ret, 0);         // ProcessCookie-like flags (ProcessTlsInformation etc.)
+         case 0x58: return put_fixed<u32>(buf, len, ret, 0);         // ProcessEnableReadWriteVmLogging
+-        case 0x5C: return put_fixed<u32>(buf, len, ret, 0);         // ProcessUptimeInformation-ish
+         case 0x4B: return put_fixed<u32>(buf, len, ret, 0);         // ProcessSubsystemInformation: SubsystemInformationTypeWin32
+     }
+     PN_INFO("[process] NtQueryInformationProcess class 0x%x not supported", cls);
