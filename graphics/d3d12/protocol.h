@@ -28,6 +28,11 @@
  * bridge's actual subset of formats are shared in formats.h. */
 #define PW12_FORMAT_CAPS 256u
 #define PW12_ALLOCATION_QUERY 512u
+/* A daemon advertising this feature supplies one writable guest staging
+ * view via MapMemoryFd. Only byte ranges travel out of band. All metadata
+ * and replies remain on the bounded, synchronous control channel. */
+#define PW12_SHARED_UPLOAD 1024u
+#define PW12_UPLOAD_BYTES (2u << 20)
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 /* A small list and its inline upload ranges travel in the original
@@ -107,7 +112,10 @@ enum pw12_op {
      * final EXECUTE packet can attach upload ranges. */
     PW12_RECORD_CHUNK,
     /* a[0] allocation descriptions in order. Reply x = size, y = alignment. */
-    PW12_ALLOCATIONS
+    PW12_ALLOCATIONS,
+    /* x = destination byte offset, y = payload size, a[0..1] = optional
+     * pitch and row width. The data always starts at staging offset 0. */
+    PW12_PUBLISH_SHARED
 };
 /* The supported resource subset uses 2D textures or untyped buffers
  * (format=0). Single sample, no arrays, normal placement alignment. */

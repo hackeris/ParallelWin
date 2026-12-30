@@ -59,3 +59,21 @@ extern "C" int pw12_transport(const void *input, uint32_t size, void *output, ui
     *out_size = q.bytes_written;
     return 1;
 }
+
+/* Called under transport_lock only after a successful DEVICE handshake.
+ * The daemon owns the matching, read-only mapping. The guest mapping
+ * lives with this process and needs no Windows file handle. */
+extern "C" void *pw12_upload_buffer(void) {
+    static void *mapped;
+    static bool attempted;
+    if (!attempted && escape_fn) {
+        attempted = true;
+        pntvk::Escape e{};
+        e.op = pntvk::Escape::MapMemoryFd;
+        e.b = PW12_QUERY;
+        e.p = PW12_UPLOAD_BYTES;
+        if (escape(e) >= 0 && e.b == PW12_QUERY && e.p && !(e.p & 4095u))
+            mapped = reinterpret_cast<void *>(e.p);
+    }
+    return mapped;
+}

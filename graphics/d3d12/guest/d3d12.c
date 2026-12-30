@@ -100,6 +100,7 @@ static void free_bytes(void *p) {
     if (p)
         HeapFree(GetProcessHeap(), 0, p);
 }
+extern void *pw12_upload_buffer(void);
 extern int pw12_transport(const void *, uint32_t, void *, uint32_t *);
 struct upload_range {
     obj *resource;
@@ -121,7 +122,10 @@ static HRESULT send_packet(req r, const void *items, uint32_t n, const struct up
     r.version = PW12_VERSION;
     if (r.op == PW12_EXECUTE && (!items || r.a[1] > PW12_MAX_COMMANDS))
         return E_INVALIDARG;
-    if (n > PW12_MAX_READ || (!items && n))
+    BOOL shared = r.op == PW12_PUBLISH_SHARED;
+    if (shared && (!n || range_count || result || data))
+        return E_INVALIDARG;
+    if (n > (shared ? PW12_UPLOAD_BYTES : PW12_MAX_READ) || (!items && n))
         return E_INVALIDARG;
     uint32_t bytes = sizeof(r) + n;
     if (range_count) {
@@ -154,7 +158,22 @@ static HRESULT send_packet(req r, const void *items, uint32_t n, const struct up
     static uint8_t packet[PW12_MAX_BYTES];
     void *msg = &r;
     AcquireSRWLockExclusive(&transport_lock);
-    if (items) {
+    if (shared) {
+        /* Hold this lock until the reply. The host finishes its private
+         * copy before signalling completion, so no second guest thread
+         * can reuse the staging area while it is still being read. */
+        uint8_t *dst = pw12_upload_buffer();
+        if (!dst) {
+            ReleaseSRWLockExclusive(&transport_lock);
+            return S_FALSE;
+        }
+        if (r.a[0])
+            pack_rows(dst, items, r.a[0], r.a[1], n);
+        else
+            memcpy(dst, items, n);
+        r.y = n;
+        bytes = sizeof(r);
+    } else if (items) {
         msg = packet;
         memcpy(packet, &r, sizeof(r));
         if (r.op == PW12_PUBLISH_ROWS)
@@ -210,16 +229,36 @@ static HRESULT send_bytes(req r, const void *items, uint32_t n, reply *result, v
 static HRESULT rpc(req r, reply *out) {
     return send_bytes(r, NULL, 0, out, NULL);
 }
+/* Fragment on a complete row. An older host or an unavailable mapping
+ * uses exactly the inline path, without changing the published interval. */
+static HRESULT publish_part(obj *resource, uint64_t start, unsigned bytes, struct pw12_rows rows,
+                            unsigned *sent) {
+    BOOL shared = bytes > PW12_MAX_READ && (resource->owner->dev.features & PW12_SHARED_UPLOAD);
+    unsigned unit = rows.pitch ? rows.width : 1;
+    for (;;) {
+        unsigned limit = shared ? PW12_UPLOAD_BYTES : PW12_MAX_READ;
+        unsigned part = bytes > limit ? limit / unit * unit : bytes;
+        req r = MAKE(PW12_PUBLISH, resource->id);
+        r.op = shared ? PW12_PUBLISH_SHARED : rows.pitch ? PW12_PUBLISH_ROWS : PW12_PUBLISH;
+        r.x = start;
+        r.a[0] = rows.pitch;
+        r.a[1] = rows.width;
+        HRESULT hr = send_bytes(r, resource->resource.data + start, part, NULL, NULL);
+        if (!shared || hr != S_FALSE) {
+            *sent = part;
+            return hr;
+        }
+        shared = FALSE;
+    }
+}
 static HRESULT publish(obj *resource, uint64_t start, uint64_t end) {
     if (start > end || end > resource->resource.desc.Width)
         return E_INVALIDARG;
     if (start == end)
         return S_OK;
     while (start < end) {
-        req r = MAKE(PW12_PUBLISH, resource->id);
-        r.x = start;
-        uint32_t n = end - start > PW12_MAX_READ ? PW12_MAX_READ : (uint32_t)(end - start);
-        TRY(send_bytes(r, resource->resource.data + start, n, NULL, NULL));
+        unsigned n;
+        TRY(publish_part(resource, start, (unsigned)(end - start), (struct pw12_rows){0}, &n));
         start += n;
     }
     return S_OK;
@@ -1303,21 +1342,12 @@ static HRESULT prepare_submission(req request, const obj *list, struct upload_ra
          * the final fragment to ExecuteCommandLists in the same round trip. */
         while (r.begin < r.end && (attached == PW12_INLINE_COMMANDS ||
                                    sizeof(struct pw12_range) + range_payload(&r) > remaining)) {
-            if (r.rows.pitch) {
-                /* Fragment on a whole row, leaving row padding untouched. */
-                uint32_t bytes = range_payload(&r) - sizeof(r.rows);
-                uint32_t part = bytes > PW12_MAX_READ ? PW12_MAX_READ / r.rows.width * r.rows.width : bytes;
-                req update = MAKE(PW12_PUBLISH_ROWS, r.resource->id);
-                update.x = r.begin;
-                update.a[0] = r.rows.pitch;
-                update.a[1] = r.rows.width;
-                TRY(send_bytes(update, r.resource->resource.data + r.begin, part, NULL, NULL));
-                r.begin = part == bytes ? r.end : r.begin + (part / r.rows.width) * r.rows.pitch;
-            } else {
-                uint32_t next = r.end - r.begin > PW12_MAX_READ ? r.begin + PW12_MAX_READ : r.end;
-                TRY(publish(r.resource, r.begin, next));
-                r.begin = next;
-            }
+            unsigned bytes = range_payload(&r) - (r.rows.pitch ? sizeof(r.rows) : 0), part;
+            TRY(publish_part(r.resource, r.begin, bytes, r.rows, &part));
+            if (part == bytes)
+                r.begin = r.end;
+            else
+                r.begin += r.rows.pitch ? part / r.rows.width * r.rows.pitch : part;
         }
         if (r.begin < r.end) {
             remaining -= sizeof(struct pw12_range) + range_payload(&r);

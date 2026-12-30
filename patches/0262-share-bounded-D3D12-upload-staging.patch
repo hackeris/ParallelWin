@@ -1,0 +1,43 @@
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -579,6 +579,10 @@
+     using D3D12Process = int (*)(PFN_vkGetInstanceProcAddr, const void *, uint32_t, void *, uint32_t *);
+     void *d3d12_library = nullptr;
+     D3D12Process d3d12_process = nullptr;
++    static constexpr u32 kD3D12Query = 0x50573132u;
++    using D3D12Upload = int (*)(u64);
++    using D3D12GetUpload = D3D12Upload (*)();
++    D3D12Upload d3d12_upload = nullptr;
+     using D3D12Present = i32 (*)(u32, u32, u32, u32, u32, void*, u32);
+     D3D12Present d3d12_present = nullptr;
+ 
+@@ -659,6 +663,8 @@
+             d3d12_present_shared = reinterpret_cast<D3D12PresentShared>(
+                 dlsym(d3d12_library, "ParallelWinD3D12PresentSharedV1"));
+             d3d12_process = reinterpret_cast<D3D12Process>(dlsym(d3d12_library, "ParallelWinD3D12ProcessV1"));
++            if (auto get = reinterpret_cast<D3D12GetUpload>(dlsym(d3d12_library, "ParallelWinD3D12GetUploadV1")))
++                d3d12_upload = get();
+         }
+         if (!d3d12_process) return -1;
+         u32 n = kMaxQueryBytes;
+@@ -957,7 +963,7 @@
+ #if defined(__OHOS__) && defined(PW12_TEST)
+         if (static_cast<u32>(op) == kDXGIPresent) return present_dxgi(in, in_size, out, false);
+         if (static_cast<u32>(op) == kDXGISharedPresent) return present_dxgi(in, in_size, out, true);
+-        if (static_cast<u32>(op) == 0x50573132u) return d3d12_query(in, in_size, out);
++        if (static_cast<u32>(op) == kD3D12Query) return d3d12_query(in, in_size, out);
+ #endif
+         switch (op) {
+         case Op::Ping:
+@@ -2648,6 +2654,11 @@
+ 
+     bool on_map_memory(u32 flags, u64 size, u32& out_id, int& out_fd) override {
+ #if defined(__OHOS__) && defined(PW12_TEST)
++        if (flags == kD3D12Query) {
++            out_id = flags;
++            out_fd = d3d12_upload ? d3d12_upload(size) : -1;
++            return out_fd >= 0;
++        }
+         if (flags == kDXGIFrameFd) return create_dxgi_target(size, out_id, out_fd);
+ #endif
+         if (flags == kPresentBufferFd) {

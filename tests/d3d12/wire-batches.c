@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+typedef int (*open_upload_fn)(uint64_t);
+extern open_upload_fn ParallelWinD3D12GetUploadV1(void);
 typedef struct pw12_req request;
 typedef struct pw12_reply response;
 typedef struct pw12_cmd command;
@@ -98,6 +102,61 @@ static void check_slots(unsigned limit, unsigned slots, unsigned occupied) {
     }
     printf("slots=%u live=%u recycle=%u\n", slots, limit, (count + 2) / 3);
 }
+/* Exercise the one-shot handoff with a real shared mapping. The first
+ * accepted publish copies into the device upload object. Overwriting the
+ * scratch bytes before GPU submission must not alter the snapshot. */
+static void check_upload(open_upload_fn open_upload, uint32_t queue, uint32_t alloc, uint32_t fence) {
+    uint32_t src = create((request){.op = PW12_UPLOAD, .x = PW12_UPLOAD_BYTES});
+    uint32_t dst = create((request){.op = PW12_READBACK, .x = 512});
+    request send = {.op = PW12_PUBLISH_SHARED, .id = src, .y = PW12_UPLOAD_BYTES};
+    reject(send, NULL, 0);
+    CHECK(open_upload(0) < 0);
+    CHECK(open_upload(PW12_UPLOAD_BYTES + 4096) < 0);
+    int fd = open_upload(PW12_UPLOAD_BYTES);
+    CHECK(fd >= 0 && open_upload(PW12_UPLOAD_BYTES) < 0);
+    struct stat statbuf;
+    CHECK(!fstat(fd, &statbuf) && statbuf.st_size == PW12_UPLOAD_BYTES);
+    CHECK(ftruncate(fd, 0) < 0 && ftruncate(fd, PW12_UPLOAD_BYTES * 2u) < 0);
+    uint8_t *data = mmap(NULL, PW12_UPLOAD_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(data != MAP_FAILED);
+    close(fd);
+    CHECK(process(send, &src, sizeof(src)) < 0);
+    request bad = send;
+    bad.y++;
+    reject(bad, NULL, 0);
+    bad.y = 0;
+    reject(bad, NULL, 0);
+    bad = send;
+    bad.id = dst;
+    reject(bad, NULL, 0);
+    bad = send;
+    bad.x = 1;
+    reject(bad, NULL, 0);
+    memset(data, 0x4a, PW12_UPLOAD_BYTES);
+    issue(send);
+    send.a[0] = 256;
+    send.a[1] = 17;
+    send.x = 3;
+    send.y = 33;
+    reject(send, NULL, 0);
+    send.y = 34;
+    memset(data, 0x6c, send.y);
+    issue(send);
+    memset(data, 0xd1, PW12_UPLOAD_BYTES);
+    CHECK(!munmap(data, PW12_UPLOAD_BYTES));
+    uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});
+    command copy = {.op = PW12_COPY_BUFFER, .id = src, .other = dst, .a = {512}};
+    accepted((request){.op = PW12_EXECUTE, .id = queue, .a = {list, 1}}, &copy, sizeof(copy));
+    complete(queue, fence, 4);
+    issue((request){.op = PW12_MAP, .id = dst, .y = 512});
+    CHECK(length == sizeof(response) + 512);
+    for (unsigned i = 0; i < 512; i++)
+        CHECK(result.bytes[sizeof(response) + i] == (i % 256 >= 3 && i % 256 < 20 ? 0x6c : 0x4a));
+    drop(list);
+    drop(dst);
+    drop(src);
+    reject(send, NULL, 0);
+}
 int main(int argc, char **argv) {
     const unsigned chunk = PW12_PACKET_COMMANDS;
     int legacy = argc == 2 && !strcmp(argv[1], "--legacy");
@@ -105,11 +164,14 @@ int main(int argc, char **argv) {
     CHECK(argc == 1 || legacy || base);
     const unsigned slots = legacy ? PW12_LEGACY_SLOTS : base ? PW12_BASE_SLOTS : PW12_OBJECT_SLOTS;
     const unsigned limit = legacy ? PW12_LEGACY_OBJECTS : base ? PW12_BASE_OBJECTS : PW12_MAX_OBJECTS;
+    open_upload_fn open_upload = legacy || base ? NULL : ParallelWinD3D12GetUploadV1();
+    CHECK(!open_upload || open_upload(PW12_UPLOAD_BYTES) < 0);
     response device =
         issue((request){.op = PW12_DEVICE,
                         .a = {0xb000, legacy ? 0 : PW12_BASE_SLOTS, legacy || base ? 0 : PW12_OBJECT_SLOTS}});
     CHECK(device.id == 1 && device.x == slots && device.a[5] & PW12_LONG_LISTS &&
           device.a[5] & PW12_PACKED_LISTS);
+    CHECK(!!(device.a[5] & PW12_SHARED_UPLOAD) == !!open_upload);
     uint32_t queue = create((request){.op = PW12_QUEUE});
     uint32_t alloc = create((request){.op = PW12_ALLOC});
     uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});
@@ -224,6 +286,8 @@ int main(int argc, char **argv) {
     CHECK(next != list);
     reject(submit, &tail, sizeof(tail));
     drop(next);
+    if (open_upload)
+        check_upload(open_upload, queue, alloc, fence);
     drop(read);
     drop(upload);
     drop(fence);

@@ -17,6 +17,10 @@
 #include <stdbool.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/memfd.h>
 
 extern PFN_vkGetInstanceProcAddr pw_begin(FILE *, PFN_vkGetInstanceProcAddr);
 extern int pw_finish(void);
@@ -101,6 +105,38 @@ extern uint32_t pw12_max_resource_views(ID3D12Device *);
 static uint64_t allocated;
 static int failed, started;
 static unsigned nr_dispatch, nr_submit, nr_commands;
+/* This optional export is negotiated entirely inside the daemon. Older
+ * loaders never request it and their guests retain the packet transport.
+ * Give the kernel exactly one FD, never a guest-specified path or handle.
+ * Only opaque upload bytes live here, never request fields or GPU state. */
+static int has_upload_transport;
+static const uint8_t *upload_view;
+static uint64_t shared_bytes;
+static unsigned shared_calls;
+typedef int (*open_upload_fn)(uint64_t);
+static int open_upload(uint64_t size) {
+    if (!device || failed || upload_view || size != PW12_UPLOAD_BYTES || size > MAX_LIVE_BYTES - allocated)
+        return -1;
+    int fd = (int)syscall(SYS_memfd_create, "pw12-upload", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0)
+        return -1;
+    if (ftruncate(fd, size) || fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+        close(fd);
+        return -1;
+    }
+    void *mapping = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (mapping == MAP_FAILED) {
+        close(fd);
+        return -1;
+    }
+    upload_view = mapping;
+    allocated += size;
+    return fd;
+}
+ABI open_upload_fn ParallelWinD3D12GetUploadV1(void) {
+    has_upload_transport = 1;
+    return open_upload;
+}
 static HRESULT signal_event(HANDLE event) {
     if (!event)
         return E_INVALIDARG;
@@ -308,6 +344,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
                 PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS |
                 PW12_ALLOCATION_QUERY;
+    if (has_upload_transport)
+        out->a[5] |= PW12_SHARED_UPLOAD;
     out->y = typed_caps;
     out->a[6] = sampled_blocks;
     out->a[7] = resource_views;
@@ -1037,6 +1075,15 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const uin
     case PW12_WRITE_SRV:
     case PW12_WRITE_CBV:
         return write_view(r, s);
+    case PW12_PUBLISH_SHARED:
+        if (!upload_view || !r->y || r->y > PW12_UPLOAD_BYTES)
+            return E_INVALIDARG;
+        /* publish_upload validates both the byte span and optional row
+         * layout. Only its private resource copy outlives this call. */
+        TRY(publish_upload(s, r->x, upload_view, (unsigned)r->y, (struct pw12_rows){r->a[0], r->a[1]}));
+        ++shared_calls;
+        shared_bytes += r->y;
+        return S_OK;
     case PW12_PUBLISH:
         return publish_upload(s, r->x, payload, payload_bytes, (struct pw12_rows){0});
     case PW12_PUBLISH_ROWS:
@@ -1173,6 +1220,13 @@ ABI void ParallelWinD3D12ShutdownV1(void) {
         if (n == 199)
             return; /* Daemon process exit frees a lost driver's resources. */
         usleep(1000);
+    }
+    if (upload_view) {
+        munmap((void *)upload_view, PW12_UPLOAD_BYTES);
+        upload_view = NULL;
+        allocated -= PW12_UPLOAD_BYTES;
+        fprintf(stderr, "[pw12] shared uploads=%u bytes=%llu\n", shared_calls,
+                (unsigned long long)shared_bytes);
     }
     if (pw12_present_shutdown)
         pw12_present_shutdown();
