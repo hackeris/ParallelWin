@@ -32,8 +32,18 @@ static void reject(const char *why) {
 }
 #define I(fn) ((PFN_##fn)gpa(instance, #fn))
 #define D(fn) ((PFN_##fn)dpa(gpu, #fn))
-static bool native_copy, native_null;
+static bool native_copy, native_null, conditional, address;
 static VkPhysicalDeviceFeatures enabled;
+uint32_t pw12_query_features(void) {
+    uint32_t features = PW12_OCCLUSION_QUERIES;
+    if (enabled.occlusionQueryPrecise)
+        features |= PW12_PRECISE_OCCLUSION;
+    /* vkd3d needs device addresses for its complete 64-bit predicate
+     * snapshot. The copy-only fallback examines just the low word. */
+    if (conditional && address)
+        features |= PW12_DRAW_PREDICATION;
+    return features;
+}
 int pw_independent_blend(void) {
     return enabled.independentBlend;
 }
@@ -43,9 +53,15 @@ static VkResult VKAPI_CALL p_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceC
     if (r != VK_SUCCESS)
         return r;
     gpu = *out;
-    native_null = false;
+    native_null = conditional = address = false;
     enabled = ci->pEnabledFeatures ? *ci->pEnabledFeatures : (VkPhysicalDeviceFeatures){0};
     for (const VkBaseInStructure *p = ci->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT)
+            conditional = ((const VkPhysicalDeviceConditionalRenderingFeaturesEXT *)p)->conditionalRendering;
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)
+            address = ((const VkPhysicalDeviceBufferDeviceAddressFeatures *)p)->bufferDeviceAddress;
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+            address = ((const VkPhysicalDeviceVulkan12Features *)p)->bufferDeviceAddress;
         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
             enabled = ((const VkPhysicalDeviceFeatures2 *)p)->features;
         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT)

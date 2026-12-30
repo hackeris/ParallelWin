@@ -59,6 +59,7 @@ struct obj {
             uint64_t typed_caps;
         } dev;
         D3D12_COMMAND_QUEUE_DESC queue;
+        UINT query_count;
         struct {
             volatile LONG recording;
             _Atomic uint64_t epoch;
@@ -82,6 +83,7 @@ struct obj {
         struct {
             cmd *commands;
             uint32_t count, capacity;
+            uint32_t active_query, active_index, active_type;
             BOOL closed;
             obj *recording_allocator, *bundle_allocator;
             struct bundle_use *uses;
@@ -992,6 +994,8 @@ static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GraphicsCommandList_GetType(ID3
 static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Close(ID3D12GraphicsCommandList *This) {
     if (O->list.closed)
         return E_FAIL;
+    if (O->list.active_query && SUCCEEDED(O->fault))
+        O->fault = E_INVALIDARG;
     if (O->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE && SUCCEEDED(O->fault))
         O->fault = validate_bundle(O);
     if (FAILED(O->fault))
@@ -1302,6 +1306,8 @@ static HRESULT prepare_submission(req request, const obj *list, struct upload_ra
                 rows = (struct pw12_rows){c->a[0], width};
         } else if (c->op == PW12_COPY_BUFFER || c->op == PW12_VERTEX_BUFFER)
             n = c->a[0];
+        else if (c->op == PW12_SET_PREDICATION && c->id)
+            n = sizeof(uint64_t);
         else if (c->op == PW12_ADDRESS || c->op == PW12_ROOT_CBV)
             n = UINT64_MAX;
         else
@@ -1531,6 +1537,7 @@ HRESULT WINAPI ParallelWinD3D12ObjectV1(IUnknown *object, UINT kind, UINT *id) {
     *id = ((obj *)object)->id;
     return S_OK;
 }
+#include "guest-query.inc"
 #include "guest-pipeline.inc"
 #include "guest-texture.inc"
 #include "guest-descriptors.inc"

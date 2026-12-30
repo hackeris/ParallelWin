@@ -27,6 +27,7 @@ extern int pw_finish(void);
 extern int pw_supported(void);
 extern _Bool pw12_sampler_heaps_supported(ID3D12Device *iface);
 extern int pw_independent_blend(void);
+extern uint32_t pw12_query_features(void);
 #define ABI __attribute__((visibility("default")))
 #define TRY(call)                                                                                              \
     do {                                                                                                       \
@@ -48,6 +49,7 @@ struct slot {
         ID3D12CommandAllocator *allocator;
         ID3D12GraphicsCommandList *list;
         ID3D12Fence *fence;
+        ID3D12QueryHeap *queries;
         ID3D12Resource *resource;
         ID3D12DescriptorHeap *heap;
         ID3D12RootSignature *root;
@@ -73,7 +75,7 @@ struct slot {
     struct pw12_sampler *samplers;
     struct index_bounds *index_cache;
     struct ranges *ranges;
-    uint8_t *initialized;
+    uint8_t *initialized, *query_types;
     struct upload_source *origin;
     command *saved;
     ID3D12Fence *retire;
@@ -343,7 +345,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
                 PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS |
-                PW12_ALLOCATION_QUERY;
+                PW12_ALLOCATION_QUERY | pw12_query_features();
     if (has_upload_transport)
         out->a[5] |= PW12_SHARED_UPLOAD;
     out->y = typed_caps;
@@ -403,6 +405,7 @@ static void discard(struct slot *s) {
     free(s->views);
     free(s->samplers);
     free(s->index_cache);
+    free(s->query_types);
     release_ranges(s->ranges);
     if (s->initialized) {
         allocated -= (s->w + 7u) / 8u;
@@ -641,6 +644,8 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
          * the application never submitted the initial empty list. */
         return ID3D12GraphicsCommandList_Close(s->as.list);
     }
+    case PW12_QUERY_HEAP:
+        return create_queries(r, s);
     case PW12_FENCE:
         return ID3D12Device_CreateFence(device, r->x, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
                                         (void **)&s->as.fence);
@@ -841,7 +846,7 @@ static HRESULT stage_geometry(struct geometry_transaction *tx, const command *cm
     unsigned j = 0;
     for (unsigned i = 0; i < n; ++i) {
         const command *c = cmds + i;
-        if (c->op == PW12_COPY_BUFFER)
+        if (c->op == PW12_COPY_BUFFER || c->op == PW12_RESOLVE_QUERY)
             TRY(stage_copy(tx, c));
         if (j < st->job_count && st->jobs[j].draw == c) {
             TRY(validate_indices(st->jobs + j, &st->scanned));
@@ -891,6 +896,11 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     /* Preflight the entire packet before touching any native command list. */
     for (unsigned i = 0; i < r->a[1]; ++i) {
         const command *c = cmds + i;
+        /* Conditional rendering covers graphics draws here. Reject other
+         * predicable work if it cannot be skipped with the same semantics. */
+        if (st.predicated && (c->op == PW12_CLEAR || c->op == PW12_CLEAR_DEPTH || c->op == PW12_COPY_BUFFER ||
+                              c->op == PW12_COPY_TEXTURE || c->op == PW12_DISPATCH))
+            return OUT_OF_SCOPE;
         if (c->op > PW12_COPY_TEXTURE) {
             TRY(validate_command(c, &st, b, states));
             continue;
@@ -949,18 +959,24 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
             return E_INVALIDARG;
         }
     }
+    if (st.active_query)
+        return E_INVALIDARG;
     if (r->a[2])
         TRY(publish_ranges(updates, r->a[2], r->a[3], b, &st));
     if (!st.geometry_copies) {
         for (unsigned i = 0; i < st.job_count; ++i)
             TRY(validate_indices(jobs + i, &st.scanned));
-        return submit_recording(r, cmds, q, l, allocator, initial, b, states);
+        TRY(submit_recording(r, cmds, q, l, allocator, initial, b, states));
+        commit_queries(&st);
+        return S_OK;
     }
     struct geometry_transaction tx = {0};
     HRESULT hr = stage_geometry(&tx, cmds, r->a[1], &st);
     if (SUCCEEDED(hr))
         hr = submit_recording(r, cmds, q, l, allocator, initial, b, states);
     finish_copies(&tx, SUCCEEDED(hr));
+    if (SUCCEEDED(hr))
+        commit_queries(&st);
     return hr;
 }
 /* Never read past the packed command area into the attached updates.
@@ -1041,7 +1057,7 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const uin
     if (!device || !pw_supported())
         return OUT_OF_SCOPE;
     if ((r->op >= PW12_QUEUE && r->op <= PW12_HEAP) || (r->op >= PW12_ROOT && r->op <= PW12_BUFFER) ||
-        r->op == PW12_GEOMETRY) {
+        r->op == PW12_GEOMETRY || r->op == PW12_QUERY_HEAP) {
         struct slot *s = reserve(r->op, &out->id);
         if (!s)
             return E_OUTOFMEMORY;

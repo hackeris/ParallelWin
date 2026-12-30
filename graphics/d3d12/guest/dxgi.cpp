@@ -734,18 +734,24 @@ class Factory final : public IDXGIFactory6 {
     }
 };
 
-HRESULT factory(UINT flags, REFIID iid, void** output) {
-    if (!output)
-        return E_POINTER;
-    *output = nullptr;
+HRESULT system_dxgi(HMODULE& system) {
     WCHAR path[MAX_PATH];
     const auto n = GetSystemDirectoryW(path, MAX_PATH);
     if (!n || n >= MAX_PATH - 10)
         return DXGI_ERROR_UNSUPPORTED;
     lstrcpyW(path + n, L"\\dxgi.dll");
-    HMODULE system = LoadLibraryW(path);
-    if (!system)
-        return HRESULT_FROM_WIN32(GetLastError());
+    system = LoadLibraryW(path);
+    return system ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+}
+
+HRESULT factory(UINT flags, REFIID iid, void** output) {
+    if (!output)
+        return E_POINTER;
+    *output = nullptr;
+    HMODULE system;
+    HRESULT load = system_dxgi(system);
+    if (FAILED(load))
+        return load;
     MakeFactory create = reinterpret_cast<MakeFactory>(GetProcAddress(system, "CreateDXGIFactory2"));
     if (!create || create == CreateDXGIFactory2) {
         FreeLibrary(system);
@@ -768,6 +774,19 @@ HRESULT factory(UINT flags, REFIID iid, void** output) {
     return hr;
 }
 } // namespace
+// Adapter removal support is process-wide. Forward this declaration to
+// the same system DXGI that owns enumeration, including its error codes.
+extern "C" HRESULT WINAPI DXGIDeclareAdapterRemovalSupport(void) {
+    HMODULE system;
+    HRESULT hr = system_dxgi(system);
+    if (FAILED(hr))
+        return hr;
+    using Declare = HRESULT(WINAPI*)();
+    auto declare = reinterpret_cast<Declare>(GetProcAddress(system, "DXGIDeclareAdapterRemovalSupport"));
+    hr = declare && declare != DXGIDeclareAdapterRemovalSupport ? declare() : DXGI_ERROR_UNSUPPORTED;
+    FreeLibrary(system);
+    return hr;
+}
 extern "C" HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID iid, void** output) {
     return factory(flags, iid, output);
 }

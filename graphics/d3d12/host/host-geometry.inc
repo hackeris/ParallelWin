@@ -113,6 +113,10 @@ static HRESULT replace_range(const struct ranges *old, struct span add, struct r
 }
 static HRESULT access_span(const struct span *span, unsigned start, unsigned end, const uint8_t **out) {
     struct upload_source *src = span->source;
+    /* Query results have GPU-defined contents, no retained upload copy.
+     * Never infer an index bound from stale CPU data after a resolve. */
+    if (!src)
+        return OUT_OF_SCOPE;
     unsigned offset = span->offset + (start - span->begin);
     if (src->resource) {
         D3D12_RANGE read = {offset, offset + (end - start)};
@@ -217,7 +221,7 @@ static HRESULT preserve_upload(struct slot *s, unsigned begin, unsigned end) {
 }
 static int valid_geometry_state(uint32_t state) {
     const uint32_t reads = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
-                           D3D12_RESOURCE_STATE_COPY_SOURCE;
+                           D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PREDICATION;
     return state == D3D12_RESOURCE_STATE_COPY_DEST || state == D3D12_RESOURCE_STATE_GENERIC_READ ||
            !(state & ~reads);
 }

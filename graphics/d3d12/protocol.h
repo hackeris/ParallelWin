@@ -32,6 +32,10 @@
  * view via MapMemoryFd. Only byte ranges travel out of band. All metadata
  * and replies remain on the bounded, synchronous control channel. */
 #define PW12_SHARED_UPLOAD 1024u
+#define PW12_OCCLUSION_QUERIES 2048u
+#define PW12_PRECISE_OCCLUSION 4096u
+#define PW12_DRAW_PREDICATION 8192u
+#define PW12_MAX_QUERIES 1024u
 #define PW12_UPLOAD_BYTES (2u << 20)
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
@@ -115,7 +119,9 @@ enum pw12_op {
     PW12_ALLOCATIONS,
     /* x = destination byte offset, y = payload size, a[0..1] = optional
      * pitch and row width. The data always starts at staging offset 0. */
-    PW12_PUBLISH_SHARED
+    PW12_PUBLISH_SHARED,
+    /* a[0] = number of entries in an occlusion query heap, a[1] = node mask. */
+    PW12_QUERY_HEAP
 };
 /* The supported resource subset uses 2D textures or untyped buffers
  * (format=0). Single sample, no arrays, normal placement alignment. */
@@ -174,7 +180,14 @@ enum pw12_command {
     PW12_RTV_PAIR,
     /* id and offset are an upload allocation and byte offset. a[0] is
      * the root index and a[1] selects the graphics (0) or compute (1) root. */
-    PW12_ROOT_CBV
+    PW12_ROOT_CBV,
+    /* id = query heap, aux = type, a[0] = first query. Resolve writes
+     * a[1] consecutive 64-bit results to other at the byte offset. */
+    PW12_BEGIN_QUERY,
+    PW12_END_QUERY,
+    PW12_RESOLVE_QUERY,
+    /* id = source buffer, aux = operation. A zero ID clears predication. */
+    PW12_SET_PREDICATION
 };
 /* PW12_SERIALIZE uses one (type, register) pair per parameter beginning
  * at a[2]. Each 32-bit lane of x holds flags or a root constant count.

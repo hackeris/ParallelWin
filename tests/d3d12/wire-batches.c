@@ -157,6 +157,44 @@ static void check_upload(open_upload_fn open_upload, uint32_t queue, uint32_t al
     drop(src);
     reject(send, NULL, 0);
 }
+/* Invalid query state must never reach the Vulkan command list, and
+ * EndQuery in a rejected recording must not initialize a later resolve. */
+static void check_query_scope(uint32_t queue, uint32_t alloc, uint32_t read, uint32_t upload) {
+    reject((request){.op = PW12_QUERY_HEAP, .id = 1, .a = {PW12_MAX_QUERIES + 1}}, NULL, 0);
+    uint32_t heap = create((request){.op = PW12_QUERY_HEAP, .a = {2}});
+    uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});
+    request exec = {.op = PW12_EXECUTE, .id = queue, .a = {list, 1}};
+    command begin = {.op = PW12_BEGIN_QUERY, .id = heap, .aux = 1, .a = {0, 1}};
+    command end = begin;
+    end.op = PW12_END_QUERY;
+    command resolve = {.op = PW12_RESOLVE_QUERY, .id = heap, .other = read, .aux = 1, .a = {0, 1}};
+    reject(exec, &begin, sizeof(begin));
+    reject(exec, &end, sizeof(end));
+    reject(exec, &resolve, sizeof(resolve));
+    command pair[] = {begin, end};
+    pair[1].a[0] = 1;
+    exec.a[1] = 2;
+    reject(exec, pair, sizeof(pair));
+    pair[1] = resolve;
+    reject(exec, pair, sizeof(pair));
+
+    command commands[] = {begin, end, resolve};
+    exec.a[1] = 3;
+    commands[2].offset = 1;
+    reject(exec, commands, sizeof(commands));
+    commands[2].offset = 0;
+    commands[2].a[1] = 2;
+    reject(exec, commands, sizeof(commands));
+    exec.a[1] = 1;
+    reject(exec, &resolve, sizeof(resolve));
+    command pred = {.op = PW12_SET_PREDICATION, .id = upload, .offset = 4};
+    reject(exec, &pred, sizeof(pred));
+    pred.offset = 32;
+    reject(exec, &pred, sizeof(pred));
+    drop(list);
+    drop(heap);
+    puts("D3D12_QUERY_SCOPE_OK");
+}
 int main(int argc, char **argv) {
     const unsigned chunk = PW12_PACKET_COMMANDS;
     int legacy = argc == 2 && !strcmp(argv[1], "--legacy");
@@ -178,6 +216,9 @@ int main(int argc, char **argv) {
     uint32_t fence = create((request){.op = PW12_FENCE});
     uint32_t upload = create((request){.op = PW12_UPLOAD, .x = 32});
     uint32_t read = create((request){.op = PW12_READBACK, .x = 8});
+
+    CHECK(device.a[5] & PW12_OCCLUSION_QUERIES);
+    check_query_scope(queue, alloc, read, upload);
 
     // A staged command list is invisible until the final EXECUTE. Exercise
     // two full chunks and one copy with its inline, mutable upload data.

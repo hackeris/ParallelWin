@@ -152,6 +152,7 @@ struct geometry_transaction {
 };
 static HRESULT stage_copy(struct geometry_transaction *tx, const command *c) {
     struct slot *src = get(c->id, 0), *dst = get(c->other, 0);
+    int resolve = c->op == PW12_RESOLVE_QUERY;
     unsigned start = (unsigned)c->offset, end = start + c->a[0];
     int from_geometry = src->kind == PW12_GEOMETRY;
     if (from_geometry && !covers(src->ranges, start, end))
@@ -159,7 +160,15 @@ static HRESULT stage_copy(struct geometry_transaction *tx, const command *c) {
     if (dst->kind != PW12_GEOMETRY)
         return S_OK;
     struct ranges *next;
-    if (from_geometry) {
+    unsigned offset = c->a[1], size = c->a[0];
+    if (resolve) {
+        /* Preserve unrelated initialized spans. These GPU-written bytes
+         * remain usable for predication and copies, never as CPU indices. */
+        offset = (unsigned)c->offset;
+        size = c->a[1] * sizeof(uint64_t);
+        struct span result = {offset, offset + size, 0, NULL};
+        TRY(replace_range(dst->ranges, result, &next));
+    } else if (from_geometry) {
         TRY(splice_ranges(dst->ranges, c->a[1], src->ranges->spans, src->ranges->count, start, end, &next));
     } else {
         if (!upload_known(src, start, end))
@@ -183,7 +192,7 @@ static HRESULT stage_copy(struct geometry_transaction *tx, const command *c) {
         tx->changed[i] = 1;
     }
     dst->ranges = next;
-    invalidate_indices(dst, c->a[1], c->a[0]);
+    invalidate_indices(dst, offset, size);
     return S_OK;
 }
 static void finish_copies(struct geometry_transaction *tx, int accept) {

@@ -272,7 +272,10 @@ struct command_state {
     struct slot *index_buffer, *vertex_buffer;
     unsigned vertex_offset, copy_bytes;
     uint8_t promoted[PW12_MAX_OBJECTS];
-    int geometry_copies;
+    int geometry_copies, predicated;
+    const command *active_query;
+    unsigned dirty_queries, resolved;
+    uint8_t query_changed[PW12_MAX_OBJECTS];
     unsigned index_offset, index_size, index_step, job_count;
     struct index_job *jobs;
     unsigned viewport, scissor, topology, addresses, cbv_mask, vertex_size, vertex_stride;
@@ -350,10 +353,17 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
     }
     return S_OK;
 }
+#include "host-query.inc"
 static HRESULT validate_command(const command *c, struct command_state *st, struct batch *b, uint32_t *states) {
     struct slot *s = get(c->id, 0);
     struct slot *other = get(c->other, 0);
     switch (c->op) {
+    case PW12_SET_PREDICATION:
+        return check_predicate(c, s, st, b, states);
+    case PW12_BEGIN_QUERY:
+    case PW12_END_QUERY:
+    case PW12_RESOLVE_QUERY:
+        return check_query(c, s, other, st, b, states);
     case PW12_PSO:
         if (!s || (s->kind != PW12_GRAPHICS && s->kind != PW12_COMPUTE))
             return E_INVALIDARG;
@@ -702,6 +712,19 @@ static D3D12_CPU_DESCRIPTOR_HANDLE depth_handle(struct slot *image, uint32_t hea
 static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
     struct slot *s = get(c->id, 0);
     switch (c->op) {
+    case PW12_SET_PREDICATION:
+        ID3D12GraphicsCommandList_SetPredication(list, s ? s->as.resource : NULL, c->offset, c->aux);
+        break;
+    case PW12_BEGIN_QUERY:
+        ID3D12GraphicsCommandList_BeginQuery(list, s->as.queries, c->aux, c->a[0]);
+        break;
+    case PW12_END_QUERY:
+        ID3D12GraphicsCommandList_EndQuery(list, s->as.queries, c->aux, c->a[0]);
+        break;
+    case PW12_RESOLVE_QUERY:
+        ID3D12GraphicsCommandList_ResolveQueryData(list, s->as.queries, c->aux, c->a[0], c->a[1],
+                                                   get(c->other, 0)->as.resource, c->offset);
+        break;
     case PW12_PSO:
         ID3D12GraphicsCommandList_SetPipelineState(list, s->as.pso);
         break;

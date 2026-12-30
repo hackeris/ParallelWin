@@ -6,6 +6,7 @@
 #include <d3d12.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 #include <wchar.h>
 typedef HRESULT(WINAPI *create_fn)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
 static FILE *logfile;
@@ -28,6 +29,7 @@ static FILE *logfile;
 #include "interface-test.inc"
 #include "format-test.inc"
 #include "allocation-test.inc"
+#include "query-test.inc"
 #include "pipeline-test.inc"
 #include "texture-test.inc"
 #include "constant-test.inc"
@@ -229,7 +231,10 @@ static int exercise(create_fn create) {
           total_pixels, total_bad, refs, (unsigned long long)(GetTickCount64() - t));
     return !!(total_bad || refs);
 }
-int main(void) {
+int main(int argc, char **argv) {
+#ifdef TEST_PIPELINES
+    test_queries = argc > 1 && !strcmp(argv[1], "--queries");
+#endif
     WCHAR path[32768];
     DWORD n = GetModuleFileNameW(NULL, path, 32768);
     if (!n || n >= 32755)

@@ -11,6 +11,7 @@ names = [
     "Fence",
     "Resource",
     "DescriptorHeap",
+    "QueryHeap",
     "RootSignature",
     "PipelineState",
 ]

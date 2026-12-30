@@ -192,6 +192,9 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         TRACE("phase=%u count=%u first=%08x errors=%u ms=%llu", phase, compute ? 64 : width * height, data[0],
               bad, (unsigned long long)(GetTickCount64() - start));
         ID3D12Resource_Unmap(dest, 0, &empty);
+        if (phase == 1 && test_queries &&
+            query_test(dev, queue, allocator, list, pipeline, root, src, rtv, &dst))
+            return 2;
         if (local)
             ID3D12Resource_Release(local);
         if (upload)
