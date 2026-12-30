@@ -115,6 +115,10 @@ for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     out/pocketnt-source/tests/guest/src/unanswered.cpp -lrpcrt4 -luser32 -o "out/probes/RpcCancel-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
+    tests/alpc-listener.cpp -lntdll -o "out/probes/AlpcListener-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
+    out/pocketnt-source/tests/guest/src/clientgone.cpp -lrpcrt4 -luser32 -lntdll -o "out/probes/ClientGone-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/mutant-lifetime.cpp -o "out/probes/MutantLifetime-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/cim-process.cpp -ladvapi32 -o "out/probes/CimProcess-$arch.exe"
@@ -138,6 +142,8 @@ done
 在 Windows 冷启动后运行 [RpcService](../tests/rpc-service.cpp)。它只连接本地任务计划服务，不读取或创建任务。服务起初停止时应显示 `before=1 loaded=1 after=4`，表示加载 DLL 不会提前启动服务。再次连接应显示 `before=4 loaded=4 after=4`。分别在三个架构上检查 `SCHEDULER_CONNECTION_OK`，并与 Office 服务探针交替运行，确认系统事件代理启动后仍能按需启动服务。
 
 分别运行三个架构的 `RpcCancel`，检查测试进程在本机 RPC 的同步、异步和回调过程中退出时，另一端是否及时收到错误。将标准输出的六行结果与 `out/pocketnt-source/tests/guest/unanswered.expected` 比较。只看退出码会漏掉未返回的调用。
+
+在三个架构上运行 [AlpcListener](../tests/alpc-listener.cpp)，确认输出 `ALPC_LISTENER_OK`。它验证连接被接受、被拒绝，以及服务端读走请求后直接关闭监听端口的情况。同步和异步客户端都应在超时前得到响应。另运行 `ClientGone`，将七行输出与 `out/pocketnt-source/tests/guest/clientgone.expected` 对照，核对连接回收时机和消息序号。
 
 在同一目录放置三个架构的 [ProcessInfo](../tests/process-info.cpp)，从该目录分别运行 ARM64 和 x64 版本。两者都会创建暂停的 x86 子进程，核对自身与子进程的扩展基本信息、保护类型和 WoW64 状态。子进程恢复执行并正常退出后应显示 `PROCESS_INFO_OK`。
 

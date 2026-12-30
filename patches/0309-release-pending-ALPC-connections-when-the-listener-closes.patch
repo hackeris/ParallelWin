@@ -1,0 +1,37 @@
+diff --git a/kernel/src/nt/alpc.cpp b/kernel/src/nt/alpc.cpp
+--- a/kernel/src/nt/alpc.cpp
++++ b/kernel/src/nt/alpc.cpp
+@@ -1077,6 +1077,23 @@
+     p->cell = nullptr;
+     disconnect(p);
+     if (p->kind == Port::Connection) {
++        // A listener can close after receiving a connection request but
++        // before accepting it. The request then lives only in messages.
++        // An accept already installing its handle has set peer and will
++        // deliver its own reply once the handle is visible.
++        for (auto it = alpc().messages.begin(); it != alpc().messages.end();) {
++            AlpcMessage* m = (it++)->second;
++            if (m->client->connection != p || (m->type & 0xFFF) != LPC_CONNECTION_REQUEST || m->client->peer) continue;
++            m->client->accepted = -1;
++            m->client->disconnected = true;
++            wake(m->client);
++            if (m->waited[0]) {
++                m->failed = true;
++                std::erase(p->queue, m);
++            } else {
++                destroy(m);
++            }
++        }
+         std::vector<AlpcMessage*> all(p->queue.begin(), p->queue.end());
+         p->queue.clear();
+         for (AlpcMessage* m : all) {
+@@ -1186,7 +1203,8 @@
+     u32 id = message_id(msg, short_message(c.arg32(2)));
+     auto request = [&]() -> AlpcMessage* {
+         auto it = alpc().messages.find(id);
+-        return it == alpc().messages.end() || (it->second->type & 0xFFF) != LPC_CONNECTION_REQUEST ? nullptr : it->second;
++        if (it == alpc().messages.end() || it->second->failed || (it->second->type & 0xFFF) != LPC_CONNECTION_REQUEST) return nullptr;
++        return it->second;
+     };
+     std::shared_ptr<Object> obj;
+     {
