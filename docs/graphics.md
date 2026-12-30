@@ -52,6 +52,9 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 
 窗口测试期间请保持桌面在前台。
 
+- `paint-reentry` 在 `WM_ERASEBKGND` 回调中查询更新区域，检查同一区域不会重复擦除、回调中的新请求仍然生效，以及窗口拒绝擦除时 `BeginPaint` 返回的 `fErase`。
+- `vulkan-maintenance3` 核对描述符数量限制和布局支持。`vulkan-texture template` 和 `vulkan-descriptor-stream` 检查通过模板更新的资源。Windows 端按模板偏移和步长读取应用数据，沿用普通描述符的批量传输路径。
+- `vulkan-storage-formats`、`vulkan-shader-types` 和 `vulkan-geometry` 检查图像格式、8 位和 16 位存储、算术与着色器阶段间传输。每项能力按宿主实际支持情况分别启用。
 - `vulkan-cube-array` 检查立方体数组、阴影比较、分离采样器和动态下标。已确认存在深度比较问题的 Maleoon 916 驱动只在支持描述符索引且容量足够时公开此能力。阴影比较使用同一图像的立方体视图，普通采样和尺寸查询保留数组视图。
 - `vulkan-memory2` 验证 `VK_KHR_get_memory_requirements2` 与 `VK_KHR_dedicated_allocation`。对照缓冲区和图像的大小、对齐与内存类型，检查专用分配后两轮传输的 8192 个像素。
 - `vulkan-storage-class` 验证 `VK_KHR_storage_buffer_storage_class` 的协商、存储缓冲区长度及原子操作。宿主支持该功能时，Windows 应用可通过 Vulkan 1.0 设备扩展使用它。
@@ -59,11 +62,23 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `gl-present` 对照 OpenGL 读回、窗口像素和桌面截图，并在调整窗口尺寸后重测。`gl-cover` 验证遮挡和恢复，`gl-sparse` 验证相距较远的 OpenGL 和 GDI 窗口同时更新。
 - `gl-indirect` 同时检查窗口像素和变换反馈，覆盖起始实例、索引偏移、间接批量绘制、非对齐输入、实例分频和无效命令。默认 ICD 用 GL 缓冲区已有的副本读取命令。输入能直接绑定时，同一批次共享绘制状态，按命令调用 Direct3D 11 的实例绘制。
 - `gl-finish` 在单缓冲和双缓冲窗口中分别验证同步。调用 `glFinish` 返回时，此前插入的栅栏必须已完成。`glFlush` 只需保证工作已提交。
+- `gl-client-arrays` 使用分开存放的位置和颜色数组，检查单次绘制的数据超过上传缓冲区容量时，前面上传的属性仍然有效。
 - `d3d11-constant-window` 检查局部常量缓冲区的可见范围和越界读零。`d3d11-descriptors` 与 `gl-stage-textures` 检查切换绘制资源后使用的绑定是否正确。
 - `d3d11-shared` 用两台逻辑设备交替写入同一纹理，分别检查 NT 句柄和旧式共享句柄。持锁设备销毁后，等待方应收到 `WAIT_ABANDONED`。`gdi-memory` 检查 DXGI 返回的内存 DC 及其选入的位图。
 - `d3d11-pass-overlap` 交替绘制多个目标，检查提前提交已完成的渲染工作时，查询结果、最终像素和提交完成信号是否仍然正确。
 - `vulkan-clip` 检查着色器裁剪距离，`vulkan-maintenance1` 检查负高度视口、绕序和命令池回收。`vulkan-cube-shadow` 检查立方体阴影纹理的比较参考值。
 - `vulkan-descriptor-stream` 在两个逻辑设备上交替分配不同布局的描述符集，覆盖并发写入、描述符复制和重置后重新分配。计算着色器的 3078 个结果都应与 CPU 计算一致。
+
+### Godot Vulkan
+
+将 [godot 测试工程](../tests/godot) 整个目录和 Windows 版 Godot 4.4.1 放在同一目录，分别用 ARM64、x64 和 x86 的原版可执行文件运行。以下命令假定已将对应的程序命名为 `godot.exe`。
+
+```bat
+godot.exe --path godot --rendering-driver vulkan --rendering-method mobile --audio-driver Dummy --resolution 320x240 --log-file mobile.log
+godot.exe --path godot --rendering-driver vulkan --rendering-method forward_plus --audio-driver Dummy --resolution 320x240 --log-file forward.log
+```
+
+检查日志中的渲染路径、设备名和 `GODOT_VULKAN_OK`，两次都应以 0 退出。工程关闭了其他图形后端的回退，在第 3、7、11 帧读回旋转立方体，分别核对背景、中心颜色、纹理色带和画面变化。
 
 ### Wine Direct3D 11 测试
 
@@ -93,6 +108,7 @@ python3 tests/wine-d3d11.py build
 - `python3 tests/d3d12/build-city.py` 构建微软 D3D12Bundles 城市场景，使用动态采样器、BC1 纹理和深度缓冲。在 `out/d3d12-city` 对应架构目录中运行 `check-city.exe`，保持窗口在前台。检查器会比对建筑像素、转动视角、复位后再次比对。离线构建还需指定 `DIRECTXMATH_SRC` 和 `PIXEVENTS_SRC`。
 - `python3 tests/d3d12/build-amd.py` 构建 AMD HelloD3D12。在 `out/d3d12-amd` 的架构目录中依次运行 `check-amd-quad.exe`、`check-amd-animated.exe`、`check-amd-texture.exe`。纹理示例的入口会先初始化 COM 以便使用 WIC 读取 JPEG。离线构建可指定 `AMD_HELLOD3D12_SRC`。
 - `python3 tests/d3d12/build-imgui.py` 构建 Dear ImGui 的 Win32 示例和离屏测试，也可用 `IMGUI_SRC` 指定源码目录。在 `out/d3d12-imgui` 的对应架构目录中运行 `gui.exe`，检查 `gui.log`，再运行 `imgui.exe` 验证输入、拖动和颜色变化。
+- `python3 tests/d3d12/build-nuklear.py` 构建 Nuklear 的 Direct3D 12 示例，可用 `NUKLEAR_SRC` 指定源码目录。在 `out/d3d12-nuklear` 的对应架构目录中运行 `check-nuklear.exe` 验证菜单展开、收起和像素变化。使用实验 DLL 运行 `check-indices.exe` 验证无界纹理表的两个有效槽位。未写入的槽位和越界下标应在提交绘制前被拒绝。
 
 硬件路径目前只覆盖部分命令和资源组合。样例通过不能推断完整特性级别或游戏兼容性。普通应用无需安装这些 DLL。
 
