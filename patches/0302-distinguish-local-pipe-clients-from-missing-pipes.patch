@@ -1,0 +1,14 @@
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -907,7 +907,9 @@
+         case FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: {  // "ClientProcessId", "ClientSessionId"
+             const std::string what(gp<char>(in), strnlen(gp<char>(in), in_len)), whose = code == FSCTL_PIPE_GET_PIPE_ATTRIBUTE ? "Server" : "Client";
+             const bool session = what == whose + "SessionId";
+-            if (!session && what != whose + "ProcessId") return st::OBJECT_NAME_NOT_FOUND;
++            // The pipe exists, but a local client has no remote computer
++            // name. Win32 maps the missing attribute to ERROR_PIPE_LOCAL.
++            if (!session && what != whose + "ProcessId") return st::NOT_FOUND;
+             if (out_len < 4) return st::BUFFER_TOO_SMALL;
+             u64 pid = process().pid;
+             if ((whose == "Server") != !!f.pipe) {  // the other end's
