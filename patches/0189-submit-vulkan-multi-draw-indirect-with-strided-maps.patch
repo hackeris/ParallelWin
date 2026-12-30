@@ -1,0 +1,215 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 18;
++constexpr u32 kProtocolVersion = 19;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -1196,7 +1196,7 @@
+     u32 sub_pixel_precision_bits;
+     u32 sub_texel_precision_bits;
+     u32 mipmap_precision_bits;
+-    u32 max_draw_indexed_index_value;
++    u32 max_draw_indexed_index_value, max_draw_indirect_count;
+     u32 max_viewport_dimensions[2];
+     float viewport_bounds_range[2];
+     u32 viewport_sub_pixel_bits;
+@@ -1213,13 +1213,13 @@
+     float point_size_granularity;
+     float line_width_granularity;
+     u32 strict_lines;
+-    u32 standard_sample_locations;
++    u32 standard_sample_locations, reserved;
+     u64 buffer_image_granularity;
+     u64 optimal_buffer_copy_offset_alignment;
+     u64 optimal_buffer_copy_row_pitch_alignment;
+     u64 non_coherent_atom_size;
+ };
+-static_assert(sizeof(GraphicsLimitsPayload) == 192);
++static_assert(sizeof(GraphicsLimitsPayload) == 200);
+ 
+ struct DescriptorLimitsPayload {
+     u32 max_image_dimension_cube;
+@@ -1267,7 +1267,7 @@
+     DescriptorLimitsPayload descriptors;
+     ComputeLimits compute;
+ };
+-static_assert(sizeof(PhysicalDevicePropsPayload) == 656);
++static_assert(sizeof(PhysicalDevicePropsPayload) == 664);
+ 
+ struct QueueFamilyPropsPayload {
+     u32 queue_flags;
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -623,7 +623,7 @@
+     l.nonCoherentAtomSize = p.graphics.non_coherent_atom_size;
+     l.maxFragmentOutputAttachments = p.graphics.max_fragment_output_attachments;
+     l.maxFragmentCombinedOutputResources = p.graphics.max_fragment_combined_output_resources;
+-    l.maxDrawIndirectCount = 1;
++    l.maxDrawIndirectCount = p.graphics.max_draw_indirect_count;
+     l.maxViewports = 1;
+     l.maxFramebufferLayers = 1;
+     l.framebufferColorSampleCounts = p.graphics.framebuffer_color_samples;
+@@ -1364,6 +1364,7 @@
+         obj->pool = ai->commandPool;
+         obj->depth_bias_clamp = dev->enabled.depthBiasClamp;
+         obj->precise = dev->enabled.occlusionQueryPrecise;
++        obj->multi_draw = dev->enabled.multiDrawIndirect;
+         obj->secondary = ai->level == 1;
+         if (!c->allocate_command_buffer(dev->remote_handle, ai->commandPool, ai->level, obj->remote_handle)) {
+             for (uint32_t j = 0; j < i; ++j) {
+diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
+--- a/driver/vulkan/icd_graphics.hpp
++++ b/driver/vulkan/icd_graphics.hpp
+@@ -216,7 +216,7 @@
+ void record_indirect(VkInstance cmd, pntvk::RecordOp op, uint64_t buffer, uint64_t offset, uint32_t count, uint32_t stride) {
+     if (!cmd) return;
+     auto* obj = static_cast<CommandObject*>(cmd);
+-    if (count > 1) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
++    if (count > 1 && !obj->multi_draw) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
+     obj->append(op, pntvk::IndirectReq{buffer, offset, count, stride});
+ }
+ 
+diff --git a/driver/vulkan/icd_recording.hpp b/driver/vulkan/icd_recording.hpp
+--- a/driver/vulkan/icd_recording.hpp
++++ b/driver/vulkan/icd_recording.hpp
+@@ -2,7 +2,7 @@
+ // retain caller pointers after a vkCmd* call, including pData and barriers.
+ struct CommandObject : DispatchableObject {
+     uint64_t pool = 0;
+-    bool secondary = false, depth_bias_clamp = false, precise = false;
++    bool secondary = false, depth_bias_clamp = false, precise = false, multi_draw = false;
+     pntvk::IcdClient* client = nullptr;
+     std::vector<uint8_t> packet;
+     VkResult status = VK_SUCCESS;
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -50,6 +50,8 @@
+     vkGetPhysicalDeviceFeatures(device, &native);
+     supported.fullDrawIndexUint32 = native.fullDrawIndexUint32;
+     supported.independentBlend = native.independentBlend;
++    supported.multiDrawIndirect = native.multiDrawIndirect;
++    supported.drawIndirectFirstInstance = native.drawIndirectFirstInstance;
+     supported.sampleRateShading = native.sampleRateShading;
+     supported.depthClamp = native.depthClamp;
+     supported.depthBiasClamp = native.depthBiasClamp;
+@@ -587,6 +589,7 @@
+             p.graphics.sub_texel_precision_bits = limits.subTexelPrecisionBits;
+             p.graphics.mipmap_precision_bits = limits.mipmapPrecisionBits;
+             p.graphics.max_draw_indexed_index_value = limits.maxDrawIndexedIndexValue;
++            p.graphics.max_draw_indirect_count = st->features.multiDrawIndirect ? limits.maxDrawIndirectCount : 1;
+             p.graphics.max_viewport_dimensions[0] = limits.maxViewportDimensions[0];
+             p.graphics.max_viewport_dimensions[1] = limits.maxViewportDimensions[1];
+             p.graphics.viewport_bounds_range[0] = limits.viewportBoundsRange[0];
+diff --git a/driver/vulkan/mapped_memory.hpp b/driver/vulkan/mapped_memory.hpp
+--- a/driver/vulkan/mapped_memory.hpp
++++ b/driver/vulkan/mapped_memory.hpp
+@@ -154,6 +154,18 @@
+     void upload(u64 first, u64 last) {
+         if (!view) return;
+         available(first, last, [&](u64 a, u64 b) { view->upload(a, b); });
++    }
++
++    // Keep one range per indirect draw batch. The caller may interleave
++    // unrelated data or GPU output between two consecutive argument blocks.
++    void upload_strided(u64 first, u64 last, u32 unit, u32 stride) {
++        if (!view || first >= view->end || view->begin >= last) return;
++        available(std::max(first, view->begin), std::min(last, view->end), [&](u64 a, u64 b) {
++            u64 pos = first + (a - first) / stride * stride;
++            if (pos + unit <= a) pos += stride;
++            for (; pos < b; pos += stride)
++                view->upload(std::max(a, pos), std::min(b, pos + unit));
++        });
+     }
+ 
+     VkResult begin_map(u64 offset, u64 count) {
+diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
+--- a/driver/vulkan/memory_use.hpp
++++ b/driver/vulkan/memory_use.hpp
+@@ -113,6 +113,8 @@
+ };
+ 
+ struct CommandUsage {
++    struct IndirectArgs { MemorySlice bytes; u32 unit, stride; };
++    std::vector<IndirectArgs> indirect_args;
+     std::vector<EventUse> events;
+     AccessRanges reads, writes;
+     std::vector<VertexAccess> attributes;
+@@ -124,6 +126,7 @@
+ 
+     void reset() {
+         events.clear();
++        indirect_args.clear();
+         reads.spans.clear();
+         writes.spans.clear();
+         discard_bindings();
+@@ -133,6 +136,7 @@
+         for (auto span : other.reads.spans) reads.add(span);
+         for (auto span : other.writes.spans) writes.add(span);
+         events.insert(events.end(), other.events.begin(), other.events.end());
++        indirect_args.insert(indirect_args.end(), other.indirect_args.begin(), other.indirect_args.end());
+     }
+ 
+     void discard_bindings() {
+@@ -182,6 +186,10 @@
+     void upload(HandleTable<MemoryState>& memories) const {
+         for (const auto& s : reads.spans)
+             if (auto mem = memories.get(s.memory)) mem->upload(s.begin, s.end);
++        for (const auto& args : indirect_args) {
++            const auto& s = args.bytes;
++            if (auto mem = memories.get(s.memory)) mem->upload_strided(s.begin, s.end, args.unit, args.stride);
++        }
+     }
+ 
+     void submitted(HandleTable<MemoryState>& memories, SubmissionState& queue) const {
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -56,6 +56,7 @@
+     CommandUsage& usage;
+     const VkPhysicalDeviceLimits* compute;
+     const VkPhysicalDeviceFeatures& enabled;
++    u32 max_draw_count;
+ 
+     template<class T>
+     bool existing(Op op, RecordReader r) {
+@@ -399,14 +400,18 @@
+         case RecordOp::DrawIndirect:
+         case RecordOp::DrawIndexedIndirect: {
+             IndirectReq q{};
+-            if (!r.take(q) || r.left || q.count > 1 || (q.offset & 3)) return false;
++            if (!r.take(q) || r.left || q.count > max_draw_count || (q.offset & 3)) return false;
+             auto b = host.buffers.get(q.buffer);
+             if (!b || b->owner_device != batch.device) return false;
+             const bool indexed = op == RecordOp::DrawIndexedIndirect;
+-            const auto stride = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+-            if (q.count && (q.offset > b->size || stride > b->size - q.offset)) return false;
++            const u32 unit = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
++            if (q.count > 1 && (q.stride < unit || (q.stride & 3))) return false;
+             if (q.count) {
+-                usage.reads.add(b->range.sub(q.offset, stride));
++                const u64 bytes = u64(q.count - 1) * q.stride + unit;
++                if (q.offset > b->size || bytes > b->size - q.offset) return false;
++                auto args = b->range.sub(q.offset, bytes);
++                if (q.count == 1 || q.stride == unit) usage.reads.add(args);
++                else if (args.memory) usage.indirect_args.push_back({args, unit, q.stride});
+                 usage.draw(indexed, true);
+             }
+             if (indexed) vkCmdDrawIndexedIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
+@@ -480,7 +485,8 @@
+     auto dev = host.devices.get(batch.device);
+     if (!cs || !dev || cs->owner_device != batch.device || !cs->recording) return false;
+     Replay<Host> replay{host, batch, cs->cmd, dev->queue_family, cs->usage,
+-                        dev->physical->compute() ? &dev->physical->props.limits : nullptr, dev->enabled};
++                        dev->physical->compute() ? &dev->physical->props.limits : nullptr, dev->enabled,
++                        dev->enabled.multiDrawIndirect ? dev->physical->props.limits.maxDrawIndirectCount : 1};
+     if (!batch.offset && batch.total == r.left && !cs->received) return replay.run(r.data);
+     if (batch.offset != cs->received || (batch.offset && cs->fragments.size() != batch.total)) return false;
+     if (!batch.offset) cs->fragments.resize(batch.total);

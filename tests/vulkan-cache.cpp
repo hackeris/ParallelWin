@@ -48,7 +48,7 @@ int main() {
     EXPECT(limits.maxVertexInputBindings && limits.maxVertexInputAttributes>=2);
     EXPECT(limits.maxVertexInputBindingStride>=12 && limits.maxVertexInputAttributeOffset>=8);
     EXPECT(limits.maxPushConstantsSize>=16 && limits.maxColorAttachments>=1 && limits.maxViewports==1);
-    EXPECT(limits.maxDrawIndirectCount==1 && limits.maxViewportDimensions[0]>=64);
+    EXPECT(limits.maxDrawIndirectCount>=1 && limits.maxViewportDimensions[0]>=64);
     vkGetPhysicalDeviceFormatProperties(pd,format,&properties);
     EXPECT(properties.optimalTilingFeatures&VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
     EXPECT(properties.bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);

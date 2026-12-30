@@ -1,0 +1,178 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 17;
++constexpr u32 kProtocolVersion = 18;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -193,6 +193,7 @@
+     CreateComputePipeline = 90,
+     QueryPool = 91,
+     Event = 92,
++    GetDeviceMemoryCommitment = 93,
+ };
+ 
+ // Queue submissions remain atomic at the native API boundary, including
+@@ -1083,6 +1084,7 @@
+     case Op::CreateComputePipeline:
+     case Op::QueryPool:
+     case Op::Event:
++    case Op::GetDeviceMemoryCommitment:
+     case Op::Descriptors: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -422,6 +422,12 @@
+     return VK_SUCCESS;
+ }
+ 
++VkResult VKAPI_CALL pnt_vkEnumerateDeviceLayerProperties(VkPhysicalDevice pd, uint32_t* count, void* out) {
++    if (!pd) return VK_ERROR_INITIALIZATION_FAILED;
++    // Device layers are a loader concern. The ICD supplies none of its own.
++    return pnt_vkEnumerateInstanceLayerProperties(count, out);
++}
++
+ VkResult VKAPI_CALL pnt_vkEnumerateInstanceExtensionProperties(const char* layer, uint32_t* count, VkExtensionProperties* out) {
+     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+     return wsi::enumerate(count, out, wsi::instance_exts, std::size(wsi::instance_exts));
+@@ -928,6 +934,23 @@
+     }
+ }
+ 
++void VKAPI_CALL pnt_vkGetDeviceMemoryCommitment(VkInstance device, uint64_t memory, VkDeviceSize* bytes) {
++    if (!bytes) return;
++    *bytes = 0;
++    if (!device || !memory) return;
++    ObjectQuery query;
++    query.append(pntvk::DestroyResourceReq{handle_of(device), memory});
++    VkDeviceSize committed{};
++    if (query.send(pntvk::Op::GetDeviceMemoryCommitment, &committed, sizeof(committed)) == VK_SUCCESS)
++        *bytes = committed;
++}
++
++void VKAPI_CALL pnt_vkGetImageSparseMemoryRequirements(VkInstance, uint64_t, uint32_t* count, void*) {
++    // No image is created with VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT.
++    // Vulkan specifies zero entries and no array writes.
++    if (count) *count = 0;
++}
++
+ void VKAPI_CALL pnt_vkGetImageMemoryRequirements(VkInstance device, uint64_t image, VkMemoryRequirementsAbi* mr) {
+     if (!device || !image || !mr) return;
+     std::memset(mr, 0, sizeof(*mr));
+@@ -1078,6 +1101,17 @@
+         dev->queue->queue_owner = static_cast<DeviceObject*>(device);
+     }
+     *pQueue = dev->queue;
++}
++
++VkResult VKAPI_CALL pnt_vkQueueBindSparse(VkInstance queue, uint32_t, const void*, uint64_t) {
++    if (!queue) return VK_ERROR_INITIALIZATION_FAILED;
++    auto* q = static_cast<DispatchableObject*>(queue);
++    auto* c = get_client();
++    if (!c || c->is_lost() || !q->queue_owner || q->queue_owner->update_failed.load()) return VK_ERROR_DEVICE_LOST;
++    // vkQueueBindSparse requires VK_QUEUE_SPARSE_BINDING_BIT even for
++    // semaphore-only batches. No bridge queue exposes that capability.
++    // Reject before consuming waits, signaling a fence or reading bindings.
++    return VK_ERROR_FEATURE_NOT_PRESENT;
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkQueueWaitIdle(VkInstance device) {
+@@ -1507,6 +1541,8 @@
+     if (!name) return nullptr;
+     if (std::strcmp(name, "vkCreateDevice") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDevice);
++    if (std::strcmp(name, "vkEnumerateDeviceLayerProperties") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateDeviceLayerProperties);
+     if (std::strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateDeviceExtensionProperties);
+     if (std::strcmp(name, "vkGetPhysicalDeviceFormatProperties") == 0)
+@@ -1582,6 +1618,8 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateBuffer);
+     if (std::strcmp(name, "vkDestroyBuffer") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyBuffer);
++    if (std::strcmp(name, "vkGetDeviceMemoryCommitment") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDeviceMemoryCommitment);
+     if (std::strcmp(name, "vkGetBufferMemoryRequirements") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetBufferMemoryRequirements);
+     if (std::strcmp(name, "vkAllocateMemory") == 0)
+@@ -1594,6 +1632,8 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateImage);
+     if (std::strcmp(name, "vkDestroyImage") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyImage);
++    if (std::strcmp(name, "vkGetImageSparseMemoryRequirements") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetImageSparseMemoryRequirements);
+     if (std::strcmp(name, "vkGetImageMemoryRequirements") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetImageMemoryRequirements);
+     if (std::strcmp(name, "vkBindImageMemory") == 0)
+@@ -1626,6 +1666,8 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDeviceWaitIdle);
+     if (std::strcmp(name, "vkGetDeviceQueue") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDeviceQueue);
++    if (std::strcmp(name, "vkQueueBindSparse") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkQueueBindSparse);
+     if (std::strcmp(name, "vkQueueWaitIdle") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkQueueWaitIdle);
+     if (std::strcmp(name, "vkCreateRenderPass") == 0)
+@@ -1769,8 +1811,22 @@
+     return device && static_cast<DeviceObject*>(device)->support.formats ? wsi::device_proc(name) : nullptr;
+ }
+ 
++PFN_vkVoidFunction lookup_proc(InstanceObject* instance, const char* name);
++
++PFN_vkVoidFunction VKAPI_CALL pnt_vkGetInstanceProcAddr(VkInstance instance, const char* name) {
++    if (!name) return nullptr;
++    // The standard entry point only resolves global commands without an
++    // instance. Keep the existing private ICD lookup for PocketNT clients.
++    if (!instance && std::strcmp(name, "vkGetInstanceProcAddr") && std::strcmp(name, "vkCreateInstance") &&
++        std::strcmp(name, "vkEnumerateInstanceVersion") && std::strcmp(name, "vkEnumerateInstanceLayerProperties") &&
++        std::strcmp(name, "vkEnumerateInstanceExtensionProperties")) return nullptr;
++    return lookup_proc(static_cast<InstanceObject*>(instance), name);
++}
++
+ PFN_vkVoidFunction lookup_proc(InstanceObject* instance, const char* name) {
+     if (!name) return nullptr;
++    if (std::strcmp(name, "vkGetInstanceProcAddr") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetInstanceProcAddr);
+     if (std::strcmp(name, "vkEnumerateInstanceVersion") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateInstanceVersion);
+     if (std::strcmp(name, "vkEnumerateInstanceLayerProperties") == 0)
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -976,6 +976,19 @@
+             std::memcpy(out.data(), &h, sizeof(u64));
+             return 0;
+         }
++        case Op::GetDeviceMemoryCommitment: {
++            DestroyResourceReq req{};
++            if (in_size != sizeof(req)) return -1;
++            std::memcpy(&req, in, sizeof(req));
++            auto st = memories.get(req.handle);
++            if (!st || st->owner_device != req.device ||
++                !(st->properties & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) return -1;
++            VkDeviceSize committed{};
++            vkGetDeviceMemoryCommitment(st->device, st->memory, &committed);
++            out.resize(sizeof(committed));
++            std::memcpy(out.data(), &committed, sizeof(committed));
++            return 0;
++        }
+         case Op::FreeMemory: {
+             if (in_size < sizeof(DestroyResourceReq)) return -1;
+             DestroyResourceReq req{};
+@@ -1008,7 +1021,8 @@
+             CreateImageReq req{};
+             std::memcpy(&req, in, sizeof(req));
+             auto dev = devices.get(req.device);
+-            if (!dev || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers) return -1;
++            if (!dev || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers ||
++                (req.flags & ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT))) return -1;
+             if ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !dev->physical->compute()) return -1;
+             if (!sample_bit(req.samples)) return -1;
+             if (req.samples != VK_SAMPLE_COUNT_1_BIT &&
