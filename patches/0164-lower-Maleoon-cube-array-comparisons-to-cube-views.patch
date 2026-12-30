@@ -1,0 +1,256 @@
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -26,6 +26,9 @@
+ 
+ // Where a slot is in its stage's descriptor set.
+ constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289, kStatistics = kBorder + 16;
++
++constexpr u32 kShadowCubes = kStatistics + 1;
++constexpr u32 kCubeFaces = ~0u;  // use a single view of the individual faces
+ 
+ struct Slot {
+     Kind kind;
+@@ -64,6 +67,7 @@
+ };
+ struct Key {
+     std::map<u32, ColorComparison> color_comparisons;  // (resource << 4) | sampler
++    std::map<u32, u32> shadow_cubes;  // SRV slot -> cube count or kCubeFaces
+     BorderColors borders;
+     u32 raster_samples = 1;     // pixel shader: sample count of the bound attachments
+     u32 sampler_limit = 0;  // physical device limit, constant across shader variants
+@@ -84,6 +88,7 @@
+     u32 so_stride[4] = {};
+     u32 so_id = 0;              // which declaration that is
+     bool operator==(const Key& o) const {
++        if (shadow_cubes != o.shadow_cubes) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
+@@ -98,6 +103,7 @@
+     Stage stage = Stage::Pixel;
+     bool reads_raster_samples = false;
+     std::vector<Slot> slots;
++    std::vector<u32> cube_slots;  // array resources used for shadow comparisons
+     std::vector<u32> comparisons;  // resource/sampler pairs actually used by comparison instructions
+     u32 inputs = 0, outputs = 0;  // registers, one bit each
+     u8 clip[32] = {};             // the components of each output register that are clip distances
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -112,6 +112,7 @@
+         u32 parts = 1;  // of a typed buffer
+         u32 counter = 0;
+     };
++    std::map<u32, Resource> shadow_cubes_;
+     std::map<u32, u32> cbs_, samplers_, white_;
+     std::map<u32, Resource> srvs_, uavs_, groups_;
+     std::map<u32, u32> uav_use_;  // 1 read, 2 atomic, 4 its counter
+@@ -1768,6 +1769,95 @@
+         return mix(first, filtered(next), m_.glsl(Fract, f, {lod}));
+     }
+ 
++    // The bounded fallback for more cubes than we can bind individually.
++    // Convert the major axis to the D3D face number and normalized (s,t).
++    // Like other 2D arrays this filters within a face, not across its seam.
++    u32 cube_face(u32 at, u32 layer) {
++        const auto f = m_.f32(), b = m_.bool_(), zero = m_.cf(0);
++        auto ge = [&](u32 x, u32 y) { return m_.op(OpFOrdGreaterThanEqual, b, {x, y}); };
++        auto pick = [&](u32 c, u32 x, u32 y) { return m_.op(OpSelect, f, {c, x, y}); };
++        auto neg = [&](u32 x) { return m_.op(OpFNegate, f, {x}); };
++        const auto x = part(at, 0, F), y = part(at, 1, F), z = part(at, 2, F);
++        const auto ax = m_.glsl(FAbs, f, {x}), ay = m_.glsl(FAbs, f, {y}), az = m_.glsl(FAbs, f, {z});
++        const auto major = m_.glsl(NMax, f, {az, m_.glsl(NMax, f, {ax, ay})});
++        const auto face_z = ge(az, major), face_y = ge(ay, ax);
++        const auto axis = pick(face_z, z, pick(face_y, y, x));
++        const auto pos = ge(axis, zero);
++        const auto face = pick(face_z, m_.cf(4), pick(face_y, m_.cf(2), zero));
++        const auto slice = m_.op(OpFAdd, f, {m_.op(OpFMul, f, {layer, m_.cf(6)}),
++                                              m_.op(OpFAdd, f, {face, pick(pos, zero, m_.cf(1))})});
++        const auto s = pick(face_z, pick(pos, x, neg(x)), pick(face_y, x, pick(pos, neg(z), z)));
++        const auto t = pick(face_z, neg(y), pick(face_y, pick(pos, z, neg(z)), neg(y)));
++        auto uv = [&](u32 v) {
++            return m_.op(OpFAdd, f, {m_.cf(.5f), m_.op(OpFMul, f, {m_.cf(.5f), m_.op(OpFDiv, f, {v, major})})});
++        };
++        return vec({uv(s), uv(t), slice}, F);
++    }
++
++    u32 compare_cube_array(Op op, u32 index, const Operand& smp, std::vector<u32>& a) {
++        if (std::find(info_.cube_slots.begin(), info_.cube_slots.end(), index) == info_.cube_slots.end())
++            info_.cube_slots.push_back(index);
++        const bool gather = op == OpImageDrefGather;
++        const u32 result = m_.f32(gather ? 4 : 1);
++        auto plan = key_.shadow_cubes.find(index);
++        if (plan == key_.shadow_cubes.end()) return m_.null(result);  // first translation or unbound
++        const bool faces = plan->second == kCubeFaces;
++        auto& r = shadow_cubes_[index];
++        if (!r.var) {
++            r.dim = faces ? Tex2DArray : Cube;
++            r.parts = faces ? 1 : plan->second;
++            r.image = image_type(r.dim, F, false, 0);
++            r.var = m_.global(UniformConstant, r.parts > 1 ? m_.array(r.image, r.parts) : r.image);
++            slot(Kind::Texture, r.dim, index, kShadowCubes, r.var, r.parts);
++        }
++        const auto sampler = m_.op(OpLoad, m_.type(OpTypeSampler, {}), {samplers_[smp.idx[0].imm]});
++        auto sample = [&](u32 cube) {
++            a[0] = m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}), {image(r, cube), sampler});
++            return m_.op(op, result, a);
++        };
++        // A cube-array coordinate's W is the layer. A regular cube leaves
++        // W available for the reference required by the Maleoon compiler.
++        const auto layer = m_.glsl(RoundEven, m_.f32(), {part(a[1], 3, F)});
++        if (faces) {
++            m_.cap(50);
++            const u32 size = m_.op(OpImageQuerySizeLod, m_.sint(3), {image(r), m_.ci(0)});
++            const u32 limit = m_.op(OpFSub, m_.f32(), {m_.op(OpFDiv, m_.f32(),
++                {m_.op(OpConvertSToF, m_.f32(), {part(size, 2, I)}), m_.cf(6)}), m_.cf(1)});
++            a[1] = cube_face(a[1], m_.glsl(NClamp, m_.f32(), {layer, m_.cf(0), limit}));
++            return sample(0);
++        }
++        a[1] = gather ? m_.op(OpVectorShuffle, m_.f32(3), {a[1], a[1], 0, 1, 2})
++                      : m_.op(OpCompositeInsert, m_.f32(4), {a[2], a[1], 3});
++        if (r.parts == 1) return sample(0);
++        const u32 clamped = m_.glsl(NClamp, m_.f32(), {layer, m_.cf(0), m_.cf(float(r.parts - 1))});
++        const u32 which = m_.op(OpConvertFToU, m_.uint(), {clamped});
++        if (op == OpImageSampleDrefExplicitLod) {
++            // Level-zero sampling is independent of derivatives. Use a
++            // switch so each lane samples only the requested shadow map.
++            const auto merge = m_.id();
++            std::vector<u32> cases{which, m_.id()}, values;
++            for (u32 i = 1; i < r.parts; ++i) cases.push_back(i), cases.push_back(m_.id());
++            m_.put(OpSelectionMerge, {merge, 0});
++            m_.put(OpSwitch, cases);
++            for (u32 i = 0; i < r.parts; ++i) {
++                const auto here = cases[i * 2 + 1];
++                m_.label(here);
++                values.push_back(sample(i)), values.push_back(here);
++                m_.put(OpBranch, {merge});
++            }
++            m_.label(merge);
++            return m_.op(OpPhi, result, values);
++        }
++        // Implicit derivatives have to be taken in uniform control flow.
++        u32 value = sample(0);
++        for (u32 i = 1; i < r.parts; ++i) {
++            u32 use = m_.op(OpIEqual, m_.bool_(), {which, m_.cu(i)});
++            if (gather) use = m_.op(OpCompositeConstruct, m_.bool_(4), {use, use, use, use});
++            value = m_.op(OpSelect, result, {use, sample(i), value});
++        }
++        return value;
++    }
++
+     u32 sample_depth(Op op, Resource& r, const Operand& res, const Operand& smp, std::vector<u32>& args) {
+         const auto slot = res.idx[0].imm, sampler = smp.idx[0].imm;
+         if (slot < 128 && sampler < 16 && (r.dim == Tex1D || r.dim == Tex1DArray || r.dim == Tex2D || r.dim == Tex2DArray)) {
+@@ -1777,6 +1867,8 @@
+             if (auto i = key_.color_comparisons.find(pair); i != key_.color_comparisons.end())
+                 return color_comparison(op, r, i->second, args);
+         }
++        if (g_pack_cube_reference && r.dim == CubeArray)
++            return compare_cube_array(op, slot, smp, args);
+         // Maleoon 916 also reads Dref from the unused W coordinate of a
+         // cube sample. Keep the explicit SPIR-V operand. For cube arrays
+         // W is the layer, and gather uses a different sampling instruction.
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1440,6 +1440,29 @@
+         });
+     };
+     auto comparisons = [&](const dxbc::Info& info) {
++        if (!info.cube_slots.empty()) {
++            // Bind ordinary native cube views of the same image. Limit
++            // shader size and reserve a fair share for every other stage.
++            const auto& limits = g_props.limits;
++            u32 budget = std::min(limits.maxPerStageDescriptorSampledImages, limits.maxDescriptorSetSampledImages / 5);
++            for (const auto& x : info.slots)
++                if (x.binding < dxbc::kShadowCubes && (x.kind == dxbc::Kind::Texture || x.kind == dxbc::Kind::TypedBuffer))
++                    budget -= std::min(budget, x.count);
++            u32 remaining = u32(info.cube_slots.size());
++            for (u32 slot : info.cube_slots) {
++                --remaining;
++                auto* view = g_views.get(textures[slot]);
++                if (!view || !view->image || view->is.count < 6) continue;
++                const u32 layers = view->is.count / 6;
++                if (layers <= 8 && layers + remaining <= budget) {
++                    key.shadow_cubes[slot] = layers;
++                    budget -= layers;
++                } else if (budget) {
++                    key.shadow_cubes[slot] = dxbc::kCubeFaces;
++                    --budget;
++                }
++            }
++        }
+         for (u32 pair : info.comparisons) {
+             auto* view = g_views.get(textures[pair >> 4]);
+             if (!view || !view->image) continue;
+@@ -1474,10 +1497,9 @@
+     };
+     bool translated = translate();
+     if (translated && s.variants.empty()) {
+-        // The first translation identifies the pairs. Only redo it when
+-        // the first draw itself already needs a color comparison.
++        // The first translation identifies the comparisons that need special handling.
+         comparisons(v->info);
+-        if (!key.color_comparisons.empty()) {
++        if (!key.color_comparisons.empty() || !key.shadow_cubes.empty()) {
+             v->info = {};
+             spirv.clear();
+             translated = translate();
+@@ -2182,6 +2204,19 @@
+     for (auto& [d, o] : v.other)
+         if (d == dimension) return o;
+     v.other.push_back({dimension, make_view(v.is, *v.image, dimension, nullptr)});
++    return v.other.back().second;
++}
++
++VkImageView shadow_cube(View& v, u32 layer) {
++    if (!v.image || layer >= v.is.count / 6) return {};
++    if (!layer) return view_as(v, dxbc::Cube);
++    const u32 key = dxbc::CubeArray + 1 + layer;
++    for (const auto& [id, view] : v.other)
++        if (id == key) return view;
++    ViewCmd slice = v.is;
++    slice.first += layer * 6;
++    slice.count = 6;
++    v.other.push_back({key, make_view(slice, *v.image, dxbc::Cube, nullptr)});
+     return v.other.back().second;
+ }
+ 
+@@ -2408,7 +2443,7 @@
+                 } else if (x.binding >= dxbc::kUavs && x.binding < dxbc::kBorder) {
+                     u32 i = x.slot;
+                     if (i >= uav_start && i < uav_start + uav_count) view = g_views.get(uavs[i - uav_start]);
+-                } else if (x.binding >= dxbc::kResources && x.binding < dxbc::kUavs) {
++                } else if ((x.binding >= dxbc::kResources && x.binding < dxbc::kUavs) || x.binding >= dxbc::kShadowCubes) {
+                     view = g_views.get(s.textures[x.slot]);
+                 }
+                 switch (x.kind) {
+@@ -2429,6 +2464,17 @@
+                     break;
+                 }
+                 case dxbc::Kind::Texture:
++                    if (x.binding >= dxbc::kShadowCubes && x.dim == dxbc::Cube) {
++                        for (u32 i = 0; i < x.count; ++i) {
++                            const auto cube = view ? shadow_cube(*view, i) : VK_NULL_HANDLE;
++                            ii.push_back({{}, cube ? cube : g_nothing[0].view[dxbc::Cube], VK_IMAGE_LAYOUT_GENERAL});
++                            d.pImageInfo = &ii.back();
++                            d.dstArrayElement = i;
++                            if (i + 1 < x.count) w.push_back(d);
++                        }
++                        break;
++                    }
++                    [[fallthrough]];
+                 case dxbc::Kind::Image:
+                     ii.push_back({{}, view ? view_as(*view, x.dim) : VkImageView{}, VK_IMAGE_LAYOUT_GENERAL});
+                     if (!ii.back().imageView) ii.back().imageView = g_nothing[x.kind == dxbc::Kind::Image].view[x.dim];
+@@ -4277,6 +4323,9 @@
+             if (s.set_for)
+                 for (u32 pair : s.set_for->info.comparisons)
+                     if ((pair >> 4) == i) g_rec.pipeline_dirty = true;
++            if (s.set_for)
++                for (u32 slot : s.set_for->info.cube_slots)
++                    if (slot == i) g_rec.pipeline_dirty = true;
+             View* v = g_views.get(s.textures[i]);
+             const dxbc::Texels in = v ? v->in : dxbc::Texels{};
+             if (in != dxbc::Texels{}) {
