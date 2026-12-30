@@ -1,0 +1,376 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 12;
++constexpr u32 kProtocolVersion = 13;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -192,6 +192,7 @@
+     PipelineObjects = 89,
+     CreateComputePipeline = 90,
+     QueryPool = 91,
++    Event = 92,
+ };
+ 
+ // Queue submissions remain atomic at the native API boundary, including
+@@ -376,6 +377,7 @@
+ enum class RecordOp : u32 {
+     BeginPass, EndPass, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
+     Dispatch, DispatchIndirect, BindDescriptors, PushConstants, SetLineWidth, SetDepthBias, SetBlendConstants, ClearAttachment, DrawIndirect, DrawIndexedIndirect,
++    SetEvent, ResetEvent, WaitEvents,
+     BeginQuery, EndQuery, ResetQueryPool, CopyQueryPoolResults, WriteTimestamp,
+     SetStencilCompareMask, SetStencilWriteMask, SetStencilReference, ClearDepthStencil,
+     PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ResolveImage, ClearColor, FillBuffer, UpdateBuffer,
+@@ -409,6 +411,23 @@
+ static_assert(sizeof(QuerySample) == 16 && sizeof(QueryRecord) == 16 && sizeof(QueryCopy) == 48);
+ constexpr u32 kMaxQueryResults = (kMaxQueryBytes - sizeof(QueryPoolReply)) / sizeof(QuerySample);
+ 
++enum class EventAction : u32 { Create, Destroy, Status, Set, Reset };
++struct EventReq {
++    u64 device, event;
++    EventAction action;
++    u32 reserved;
++};
++struct EventReply {
++    u64 handle;
++    i32 result;
++    u32 reserved;
++};
++struct EventRecord {
++    u64 event;
++    u32 stages, reserved;
++};
++static_assert(sizeof(EventReq) == 24 && sizeof(EventReply) == 16 && sizeof(EventRecord) == 16);
++
+ struct Record {
+     RecordOp op;
+     u32 size;  // unpadded payload bytes after this header, next record on an eight-byte boundary
+@@ -423,6 +442,11 @@
+     u32 src_stage, dst_stage, flags;
+     u32 memory_count, buffer_count, image_count;
+ };
++struct WaitEventsReq {
++    PipelineBarrierReq dependency;
++    u32 count, reserved;  // then event handles and the usual barrier arrays
++};
++static_assert(sizeof(WaitEventsReq) == 32);
+ struct MemoryBarrierWire {
+     u32 src_access, dst_access;
+ };
+@@ -1032,6 +1056,7 @@
+     case Op::PipelineObjects:
+     case Op::CreateComputePipeline:
+     case Op::QueryPool:
++    case Op::Event:
+     case Op::Descriptors: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+diff --git a/driver/vulkan/events.hpp b/driver/vulkan/events.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/events.hpp
+@@ -0,0 +1,58 @@
++// The host and device operations always refer to the same native event.
++// Vulkan requires a host signal before submission of a wait on that signal.
++struct EventState {
++    u64 owner_device = 0;
++    VkDevice device = VK_NULL_HANDLE;
++    VkEvent event = VK_NULL_HANDLE;
++};
++
++struct DeviceEvents {
++    HandleTable<EventState> objects;
++
++    VkEvent get(u64 device, u64 handle) {
++        auto e = objects.get(handle);
++        return e && e->owner_device == device ? e->event : VK_NULL_HANDLE;
++    }
++
++    void destroy_device(u64 device) {
++        for (auto& e : objects.take_if([=](const auto& state) { return state.owner_device == device; }))
++            vkDestroyEvent(e->device, e->event, nullptr);
++    }
++
++    template<class Host>
++    int control(Host& host, RecordReader r, std::vector<u8>& out) {
++        EventReq req{};
++        if (!r.take(req) || r.left) return -1;
++        auto dev = host.devices.get(req.device);
++        if (!dev) return -1;
++        EventReply reply{};
++        if (req.action == EventAction::Create) {
++            auto e = std::make_shared<EventState>();
++            e->owner_device = req.device;
++            e->device = dev->device;
++            VkEventCreateInfo ci{};
++            ci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
++            reply.result = vkCreateEvent(e->device, &ci, nullptr, &e->event);
++            if (reply.result == VK_SUCCESS && !(reply.handle = objects.insert(e))) {
++                vkDestroyEvent(e->device, e->event, nullptr);
++                reply.result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            }
++        } else {
++            VkEvent event = get(req.device, req.event);
++            if (!event) return -1;
++            switch (req.action) {
++            case EventAction::Destroy:
++                objects.erase(req.event);
++                vkDestroyEvent(dev->device, event, nullptr);
++                break;
++            case EventAction::Status: reply.result = vkGetEventStatus(dev->device, event); break;
++            case EventAction::Set: reply.result = vkSetEvent(dev->device, event); break;
++            case EventAction::Reset: reply.result = vkResetEvent(dev->device, event); break;
++            default: return -1;
++            }
++        }
++        out.resize(sizeof(reply));
++        std::memcpy(out.data(), &reply, sizeof(reply));
++        return 0;
++    }
++};
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -946,6 +946,7 @@
+ 
+ #include "icd_fences.hpp"
+ #include "icd_queries.hpp"
++#include "icd_events.hpp"
+ 
+ VkResult VKAPI_CALL pnt_vkCreateSemaphore(VkInstance device, const void*, const void*, uint64_t* pSemaphore) {
+     if (!device || !pSemaphore) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -1429,6 +1430,22 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDevice);
+     if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDeviceProcAddr);
++    if (std::strcmp(name, "vkCreateEvent") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateEvent);
++    if (std::strcmp(name, "vkDestroyEvent") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyEvent);
++    if (std::strcmp(name, "vkGetEventStatus") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetEventStatus);
++    if (std::strcmp(name, "vkSetEvent") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkSetEvent);
++    if (std::strcmp(name, "vkResetEvent") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkResetEvent);
++    if (std::strcmp(name, "vkCmdSetEvent") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetEvent);
++    if (std::strcmp(name, "vkCmdResetEvent") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdResetEvent);
++    if (std::strcmp(name, "vkCmdWaitEvents") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdWaitEvents);
+     if (std::strcmp(name, "vkCreateQueryPool") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateQueryPool);
+     if (std::strcmp(name, "vkDestroyQueryPool") == 0)
+diff --git a/driver/vulkan/icd_events.hpp b/driver/vulkan/icd_events.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_events.hpp
+@@ -0,0 +1,48 @@
++struct VkEventCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++};
++
++VkResult event_control(VkInstance device, uint64_t event, pntvk::EventAction action, uint64_t* created = nullptr) {
++    if (!device || (!event && !created)) return VK_ERROR_INITIALIZATION_FAILED;
++    ObjectQuery query;
++    query.append(pntvk::EventReq{handle_of(device), event, action, 0});
++    pntvk::EventReply reply{};
++    const auto rc = query.send(pntvk::Op::Event, &reply, sizeof(reply));
++    if (rc != VK_SUCCESS) return rc;
++    if (created) *created = reply.handle;
++    return reply.result;
++}
++
++VkResult VKAPI_CALL pnt_vkCreateEvent(VkInstance device, const VkEventCreateInfoAbi* ci,
++                                      const void*, uint64_t* event) {
++    if (!event || !ci) return VK_ERROR_INITIALIZATION_FAILED;
++    *event = 0;
++    if (ci->flags) return VK_ERROR_FEATURE_NOT_PRESENT;
++    return event_control(device, 0, pntvk::EventAction::Create, event);
++}
++
++void VKAPI_CALL pnt_vkDestroyEvent(VkInstance device, uint64_t event, const void*) {
++    if (event) event_control(device, event, pntvk::EventAction::Destroy);
++}
++
++VkResult VKAPI_CALL pnt_vkGetEventStatus(VkInstance device, uint64_t event) {
++    return event_control(device, event, pntvk::EventAction::Status);
++}
++
++VkResult VKAPI_CALL pnt_vkSetEvent(VkInstance device, uint64_t event) {
++    return event_control(device, event, pntvk::EventAction::Set);
++}
++
++VkResult VKAPI_CALL pnt_vkResetEvent(VkInstance device, uint64_t event) {
++    return event_control(device, event, pntvk::EventAction::Reset);
++}
++
++void VKAPI_CALL pnt_vkCmdSetEvent(VkInstance cmd, uint64_t event, VkFlags stages) {
++    if (cmd) static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::SetEvent, pntvk::EventRecord{event, stages, 0});
++}
++
++void VKAPI_CALL pnt_vkCmdResetEvent(VkInstance cmd, uint64_t event, VkFlags stages) {
++    if (cmd) static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::ResetEvent, pntvk::EventRecord{event, stages, 0});
++}
+diff --git a/driver/vulkan/icd_transfer.hpp b/driver/vulkan/icd_transfer.hpp
+--- a/driver/vulkan/icd_transfer.hpp
++++ b/driver/vulkan/icd_transfer.hpp
+@@ -49,10 +49,11 @@
+ static_assert(offsetof(VkBufferMemoryBarrierAbi, buffer) == (sizeof(void*) == 4 ? 24 : 32));
+ static_assert(offsetof(VkImageMemoryBarrierAbi, image) == (sizeof(void*) == 4 ? 32 : 40));
+ 
+-void VKAPI_CALL pnt_vkCmdPipelineBarrier(VkInstance cmd, VkFlags srcStage, VkFlags dstStage, VkFlags flags,
+-                                         uint32_t memoryCount, const VkMemoryBarrierAbi* memory,
+-                                         uint32_t bufferCount, const VkBufferMemoryBarrierAbi* buffers,
+-                                         uint32_t imageCount, const VkImageMemoryBarrierAbi* images) {
++void record_dependency(VkInstance cmd, uint32_t eventCount, const uint64_t* events,
++                       VkFlags srcStage, VkFlags dstStage, VkFlags flags,
++                       uint32_t memoryCount, const VkMemoryBarrierAbi* memory,
++                       uint32_t bufferCount, const VkBufferMemoryBarrierAbi* buffers,
++                       uint32_t imageCount, const VkImageMemoryBarrierAbi* images) {
+     using namespace pntvk;
+     if (!cmd) return;
+     auto* obj = static_cast<CommandObject*>(cmd);
+@@ -61,8 +62,14 @@
+     const PipelineBarrierReq req{srcStage, dstStage, flags, memoryCount, bufferCount, imageCount};
+     const u64 bytes = u64(memoryCount) * sizeof(MemoryBarrierWire) + u64(bufferCount) * sizeof(BufferBarrierWire) +
+                       u64(imageCount) * sizeof(ImageBarrierWire);
+-    auto* out = obj->append(RecordOp::PipelineBarrier, req, bytes);
++    const u64 eventBytes = u64(eventCount) * sizeof(u64);
++    auto* out = eventCount ? obj->append(RecordOp::WaitEvents, WaitEventsReq{req, eventCount, 0}, bytes + eventBytes)
++                           : obj->append(RecordOp::PipelineBarrier, req, bytes);
+     if (!out) return;
++    if (eventCount) {
++        std::memcpy(out, events, static_cast<size_t>(eventBytes));
++        out += static_cast<size_t>(eventBytes);
++    }
+     auto pack = [&](const auto& item) {
+         std::memcpy(out, &item, sizeof(item));
+         out += sizeof(item);
+@@ -85,6 +92,22 @@
+                           b.srcQueueFamilyIndex, b.dstQueueFamilyIndex, r.aspectMask, r.baseMipLevel,
+                           r.levelCount, r.baseArrayLayer, r.layerCount, 0});
+     }
++}
++
++void VKAPI_CALL pnt_vkCmdPipelineBarrier(VkInstance cmd, VkFlags srcStage, VkFlags dstStage, VkFlags flags,
++                                         uint32_t memoryCount, const VkMemoryBarrierAbi* memory,
++                                         uint32_t bufferCount, const VkBufferMemoryBarrierAbi* buffers,
++                                         uint32_t imageCount, const VkImageMemoryBarrierAbi* images) {
++    record_dependency(cmd, 0, nullptr, srcStage, dstStage, flags, memoryCount, memory, bufferCount, buffers, imageCount, images);
++}
++
++void VKAPI_CALL pnt_vkCmdWaitEvents(VkInstance cmd, uint32_t count, const uint64_t* events,
++                                   VkFlags srcStage, VkFlags dstStage, uint32_t memoryCount, const VkMemoryBarrierAbi* memory,
++                                   uint32_t bufferCount, const VkBufferMemoryBarrierAbi* buffers,
++                                   uint32_t imageCount, const VkImageMemoryBarrierAbi* images) {
++    if (!cmd) return;
++    if (!count || !events) return static_cast<CommandObject*>(cmd)->fail(VK_ERROR_INITIALIZATION_FAILED);
++    record_dependency(cmd, count, events, srcStage, dstStage, 0, memoryCount, memory, bufferCount, buffers, imageCount, images);
+ }
+ 
+ template<class T, class R>
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -170,6 +170,7 @@
+ #include "pipeline_cache.hpp"
+ #include "compute.hpp"
+ #include "queries.hpp"
++#include "events.hpp"
+ 
+ struct VulkanDaemon final : ControlHandler, Backend {
+     Header* header = nullptr;
+@@ -195,6 +196,7 @@
+     SubmissionDecoder submit_decoder;
+     PipelineObjects pipeline_objects;
+     QueryPools queries;
++    DeviceEvents events;
+     HandleTable<PipelineState> pipelines;
+     HandleTable<CommandBufferState> command_buffers;
+     u32 next_mem_id = 1;
+@@ -679,6 +681,7 @@
+                 for (auto& pl : pipelines.take_if(owned)) vkDestroyPipeline(pl->device, pl->pipeline, nullptr);
+                 for (auto& lo : pipeline_layouts.take_if(owned)) vkDestroyPipelineLayout(lo->device, lo->layout, nullptr);
+                 queries.destroy_device(dh);
++                events.destroy_device(dh);
+                 st->scratch.destroy(st->device);
+                 descriptors.destroy_device(dh);
+                 pipeline_objects.destroy_device(dh);
+@@ -725,6 +728,7 @@
+             return 0;
+         }
+         case Op::QueryPool: return queries.control(*this, {in, in_size}, out);
++        case Op::Event: return events.control(*this, {in, in_size}, out);
+         case Op::PipelineObjects: return pipeline_objects.control(*this, {in, in_size}, out);
+         case Op::CreateShaderModule: {
+             if (in_size < sizeof(CreateShaderModuleReq)) return -1;
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -96,9 +96,20 @@
+         return true;
+     }
+ 
+-    bool barrier(RecordReader r) {
++    bool barrier(RecordReader r, bool wait) {
+         PipelineBarrierReq q{};
+-        if (!r.take(q) || !q.src_stage || !q.dst_stage) return false;
++        std::vector<VkEvent> events;
++        if (wait) {
++            WaitEventsReq req{};
++            if (!r.take(req) || !req.count || req.count > r.left / sizeof(u64)) return false;
++            q = req.dependency;
++            events.resize(req.count);
++            for (auto& e : events) {
++                u64 id;
++                if (!r.take(id) || !(e = host.events.get(batch.device, id))) return false;
++            }
++        } else if (!r.take(q)) return false;
++        if (!q.src_stage || !q.dst_stage) return false;
+         const u64 bytes = u64(q.memory_count) * sizeof(MemoryBarrierWire) + u64(q.buffer_count) * sizeof(BufferBarrierWire) +
+                           u64(q.image_count) * sizeof(ImageBarrierWire);
+         if (bytes != r.left) return false;
+@@ -137,8 +148,12 @@
+             b.subresourceRange = {in.aspect, in.mip, in.levels, in.layer, in.layers};
+             if (!b.image || !in.aspect || !in.levels || !in.layers) return false;
+         }
+-        vkCmdPipelineBarrier(cmd, q.src_stage, q.dst_stage, q.flags, q.memory_count, memory.data(),
+-                             q.buffer_count, buffers.data(), q.image_count, images.data());
++        if (wait)
++            vkCmdWaitEvents(cmd, u32(events.size()), events.data(), q.src_stage, q.dst_stage, q.memory_count,
++                            memory.data(), q.buffer_count, buffers.data(), q.image_count, images.data());
++        else
++            vkCmdPipelineBarrier(cmd, q.src_stage, q.dst_stage, q.flags, q.memory_count, memory.data(),
++                                 q.buffer_count, buffers.data(), q.image_count, images.data());
+         return true;
+     }
+ 
+@@ -349,7 +364,18 @@
+             else vkCmdDrawIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
+             return true;
+         }
+-        case RecordOp::PipelineBarrier: return barrier(r);
++        case RecordOp::SetEvent:
++        case RecordOp::ResetEvent: {
++            EventRecord q{};
++            if (!r.take(q) || r.left || !q.stages || (q.stages & VK_PIPELINE_STAGE_HOST_BIT)) return false;
++            auto event = host.events.get(batch.device, q.event);
++            if (!event) return false;
++            if (op == RecordOp::SetEvent) vkCmdSetEvent(cmd, event, q.stages);
++            else vkCmdResetEvent(cmd, event, q.stages);
++            return true;
++        }
++        case RecordOp::WaitEvents: return barrier(r, true);
++        case RecordOp::PipelineBarrier: return barrier(r, false);
+         case RecordOp::CopyBuffer:
+         case RecordOp::CopyBufferToImage:
+         case RecordOp::CopyImageToBuffer:

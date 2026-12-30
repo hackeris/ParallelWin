@@ -1,0 +1,171 @@
+diff --git a/driver/vulkan/events.hpp b/driver/vulkan/events.hpp
+--- a/driver/vulkan/events.hpp
++++ b/driver/vulkan/events.hpp
+@@ -4,6 +4,39 @@
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkEvent event = VK_NULL_HANDLE;
++    // State at the tail of the only virtual queue, not the current GPU
++    // status. A pending device signal is a valid source for a later wait.
++    u32 signal = 0;
++};
++
++// A malformed wait must never block the device and its control channel.
++// Validate the whole batch before submitting. Publish the planned state
++// only after a successful native submit, including multi-submit packets.
++struct EventPlan {
++    struct Change { std::shared_ptr<EventState> state; u32 signal; };
++    std::unordered_map<u64, Change> changes;
++
++    bool prepare(HandleTable<EventState>& objects, u64 device, const std::vector<EventUse>& events) {
++        for (const auto& op : events) {
++            auto [it, fresh] = changes.try_emplace(op.handle);
++            auto& change = it->second;
++            if (fresh) {
++                change.state = objects.get(op.handle);
++                if (!change.state || change.state->owner_device != device) return false;
++                change.signal = change.state->signal;
++            }
++            if (!op.wait) {
++                change.signal = op.stages;
++            } else if (!change.signal || (op.stages & change.signal) != change.signal) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    void submitted() const {
++        for (const auto& entry : changes) entry.second.state->signal = entry.second.signal;
++    }
+ };
+ 
+ struct DeviceEvents {
+@@ -38,16 +71,23 @@
+                 reply.result = VK_ERROR_OUT_OF_HOST_MEMORY;
+             }
+         } else {
+-            VkEvent event = get(req.device, req.event);
+-            if (!event) return -1;
++            auto state = objects.get(req.event);
++            if (!state || state->owner_device != req.device) return -1;
++            VkEvent event = state->event;
+             switch (req.action) {
+             case EventAction::Destroy:
+                 objects.erase(req.event);
+                 vkDestroyEvent(dev->device, event, nullptr);
+                 break;
+             case EventAction::Status: reply.result = vkGetEventStatus(dev->device, event); break;
+-            case EventAction::Set: reply.result = vkSetEvent(dev->device, event); break;
+-            case EventAction::Reset: reply.result = vkResetEvent(dev->device, event); break;
++            case EventAction::Set:
++                reply.result = vkSetEvent(dev->device, event);
++                if (reply.result == VK_SUCCESS) state->signal = VK_PIPELINE_STAGE_HOST_BIT;
++                break;
++            case EventAction::Reset:
++                reply.result = vkResetEvent(dev->device, event);
++                if (reply.result == VK_SUCCESS) state->signal = 0;
++                break;
+             default: return -1;
+             }
+         }
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -166,11 +166,11 @@
+ #include "recording.hpp"
+ #include "attachments.hpp"
+ #include "descriptors.hpp"
++#include "events.hpp"
+ #include "submission.hpp"
+ #include "pipeline_cache.hpp"
+ #include "compute.hpp"
+ #include "queries.hpp"
+-#include "events.hpp"
+ 
+ struct VulkanDaemon final : ControlHandler, Backend {
+     Header* header = nullptr;
+@@ -1663,8 +1663,11 @@
+             si.pCommandBuffers = cs ? &cs->cmd : nullptr;
+             si.signalSemaphoreCount = sig_sem ? 1 : 0;
+             si.pSignalSemaphores = sig_sem ? &sig_sem : nullptr;
++            EventPlan pending;
++            if (cs && !pending.prepare(events.objects, req.device, cs->usage.events)) return -1;
+             if (cs) cs->usage.upload(memories);
+             if (vkQueueSubmit(dev->queue, 1, &si, fence) != VK_SUCCESS) return -1;
++            pending.submitted();
+             auto& q = dev->submissions;
+             ++q.serial;
+             if (cs) cs->usage.submitted(memories, q);
+diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
+--- a/driver/vulkan/memory_use.hpp
++++ b/driver/vulkan/memory_use.hpp
+@@ -104,7 +104,16 @@
+     u64 start, end;
+ };
+ 
++// For event commands, submission order determines whether there is a
++// preceding signal. A zero stage mask denotes a reset.
++struct EventUse {
++    u64 handle;
++    u32 stages;
++    bool wait;
++};
++
+ struct CommandUsage {
++    std::vector<EventUse> events;
+     AccessRanges reads, writes;
+     std::vector<VertexAccess> attributes;
+     std::unordered_map<u32, MemorySlice> vertices;
+@@ -114,6 +123,7 @@
+     std::vector<DescriptorAccess> descriptors[2];
+ 
+     void reset() {
++        events.clear();
+         reads.spans.clear();
+         writes.spans.clear();
+         attributes.clear();
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -107,6 +107,7 @@
+             for (auto& e : events) {
+                 u64 id;
+                 if (!r.take(id) || !(e = host.events.get(batch.device, id))) return false;
++                usage.events.push_back({id, q.src_stage, true});
+             }
+         } else if (!r.take(q)) return false;
+         if (!q.src_stage || !q.dst_stage) return false;
+@@ -370,6 +371,7 @@
+             if (!r.take(q) || r.left || !q.stages || (q.stages & VK_PIPELINE_STAGE_HOST_BIT)) return false;
+             auto event = host.events.get(batch.device, q.event);
+             if (!event) return false;
++            usage.events.push_back({q.event, op == RecordOp::SetEvent ? q.stages : 0, false});
+             if (op == RecordOp::SetEvent) vkCmdSetEvent(cmd, event, q.stages);
+             else vkCmdResetEvent(cmd, event, q.stages);
+             return true;
+diff --git a/driver/vulkan/submission.hpp b/driver/vulkan/submission.hpp
+--- a/driver/vulkan/submission.hpp
++++ b/driver/vulkan/submission.hpp
+@@ -59,6 +59,7 @@
+                 } else {
+                     for (auto span : cmd->usage.reads.spans) combined.reads.add(span);
+                     for (auto span : cmd->usage.writes.spans) combined.writes.add(span);
++                    combined.events.insert(combined.events.end(), cmd->usage.events.begin(), cmd->usage.events.end());
+                 }
+             }
+             for (u32 i = 0; i < entry.signals; ++i) {
+@@ -72,10 +73,13 @@
+         if (r.left || w != q.waits || c != q.commands || s != q.signals) return VK_ERROR_INITIALIZATION_FAILED;
+         if (!single) combined.finish();
+         const auto& usage = single ? single->usage : combined;
++        EventPlan events;
++        if (!events.prepare(host.events.objects, handle, usage.events)) return VK_ERROR_INITIALIZATION_FAILED;
+         usage.upload(host.memories);
+         const auto rc = vkQueueSubmit(dev.queue, q.count, q.count ? submits.data() : nullptr,
+                                       fence ? fence->fence : VK_NULL_HANDLE);
+         if (rc != VK_SUCCESS) return rc;
++        events.submitted();
+         ++dev.submissions.serial;
+         usage.submitted(host.memories, dev.submissions);
+         if (fence) fence->serial = dev.submissions.serial;
