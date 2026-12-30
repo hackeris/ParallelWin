@@ -1,0 +1,94 @@
+diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
+--- a/kernel/src/boot.cpp
++++ b/kernel/src/boot.cpp
+@@ -697,6 +697,11 @@
+                               "Users/Public/Downloads", "Users/Public/Music", "Users/Public/Pictures", "Users/Public/Videos",
+                               "ProgramData/Microsoft/Windows/Start Menu/Programs/Startup", "ProgramData/Microsoft/Windows/Templates"})
+             prepare(u"\\??\\C:\\" + widen(d));
++        // Service profiles are listed by the image but their AppData
++        // directories normally appear during the first service logon.
++        for (const char* path : {"ServiceProfiles/LocalService", "ServiceProfiles/NetworkService", "System32/config/systemprofile"})
++            for (const char* appdata : {"Local/Temp", "Roaming"})
++                prepare(u"\\??\\C:\\Windows\\" + widen(path) + u"\\AppData\\" + widen(appdata));
+     }
+     registry_init(fs_root(), u"S-1-5-21-1385281523-3014575127-2380912836-1000");
+     if (const u32 build = installed_build()) {
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -1768,7 +1768,9 @@
+ bool reg_is_users(const RegNode& n) {
+     if (!n.parent || !n.parent->parent || n.parent->parent->parent || upcase(n.parent->name) != u"USER") return false;
+     const std::u16string name = upcase(n.name), own = upcase(g_user_sid);
+-    return name == own || name == own + u"_CLASSES";
++    return name == own || name == own + u"_CLASSES" ||
++           name == u"S-1-5-19" || name == u"S-1-5-19_CLASSES" ||
++           name == u"S-1-5-20" || name == u"S-1-5-20_CLASSES";
+ }
+ 
+ void registry_init(const std::string& root, const std::u16string& user_sid) {
+@@ -1800,27 +1802,35 @@
+     insert_kid(*system, ccs);
+ 
+     mount_hive(user, u".DEFAULT", cfg + "DEFAULT");
+-    // Services that Windows runs as LocalService or NetworkService have the account of the system here (fix_service).
+-    for (const char16_t* account : {u"S-1-5-18", u"S-1-5-19", u"S-1-5-20"}) {
+-        auto k = make_node(account, true);
+-        k->link = u"\\REGISTRY\\USER\\.DEFAULT";
+-        insert_kid(user, k);
+-    }
+-    // What the user has of HKEY_CLASSES_ROOT is a tree of its own, and Software\Classes a link to it. Windows reads the one and
+-    // programs write to the other.
+-    auto person = mount_hive(user, user_sid, root + "/Users/user/NTUSER.DAT");
+-    auto mine = make_node(user_sid + u"_Classes", false);
+-    RegNode& their = ensure(*person, u"Software", false);
+-    if (RegNode* c = reg_child(their, u"Classes")) {
+-        mine->hive = c->hive;
+-        mine->nk = c->nk;
+-        mine->loaded = !c->hive;
+-        drop_key(their, u"Classes");
+-    }
+-    insert_kid(user, mine);
+-    auto to_mine = make_node(u"Classes", true);
+-    to_mine->link = u"\\REGISTRY\\USER\\" + mine->name;
+-    insert_kid(their, to_mine);
++    // Only LocalSystem shares .DEFAULT. The two service identities must
++    // not see each other's writes, even when bootstrapped from the same hive.
++    auto system_profile = make_node(u"S-1-5-18", true);
++    system_profile->link = u"\\REGISTRY\\USER\\.DEFAULT";
++    insert_kid(user, system_profile);
++
++    // Each profile has a separate journal namespace and classes root.
++    // The input hive is read-only. No existing .DEFAULT entries are migrated:
++    // the old shared paths did not record which principal made a write.
++    auto mount_profile = [&](const std::u16string& sid, const std::string& file) {
++        auto profile = mount_hive(user, sid, file);
++        auto classes = make_node(sid + u"_Classes", false);
++        RegNode& software = ensure(*profile, u"Software", false);
++        if (RegNode* c = reg_child(software, u"Classes")) {
++            classes->hive = c->hive;
++            classes->nk = c->nk;
++            classes->loaded = !c->hive;
++            drop_key(software, u"Classes");
++        }
++        insert_kid(user, classes);
++        auto link = make_node(u"Classes", true);
++        link->link = u"\\REGISTRY\\USER\\" + classes->name;
++        insert_kid(software, link);
++    };
++    for (const auto& [sid, account] : {std::pair{u"S-1-5-19", "LocalService"}, std::pair{u"S-1-5-20", "NetworkService"}}) {
++        const auto file = root + "/Windows/ServiceProfiles/" + account + "/NTUSER.DAT";
++        mount_profile(sid, ::access(file.c_str(), F_OK) == 0 ? file : root + "/Users/Default/NTUSER.DAT");
++    }
++    mount_profile(user_sid, root + "/Users/user/NTUSER.DAT");
+ 
+     // The user's profile, as the profile service would have registered it. The known folders are
+     // found through it.
+diff --git a/kernel/src/registry.hpp b/kernel/src/registry.hpp
+--- a/kernel/src/registry.hpp
++++ b/kernel/src/registry.hpp
+@@ -92,3 +92,3 @@
+ NTSTATUS reg_app_hive(const std::string& file, std::shared_ptr<RegNode>& out);
+-// Whether a key is the root of the person's own registry, which is there from the start.
++// Profile and classes hives mounted at boot stay present for the whole session.
+ bool reg_is_users(const RegNode& n);
