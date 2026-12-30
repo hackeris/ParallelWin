@@ -52,6 +52,8 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 
 窗口测试期间请保持桌面在前台。
 
+- `file-volume` 从普通文件和目录句柄查询卷是否已挂载，检查同步调用和异步完成通知。从映射盘运行可以同时检查系统盘和映射盘。
+- `paint-frame` 在 `WM_NCPAINT` 中再次查询、绘制、刷新或更新客户区，检查窗口边框与客户区的绘制顺序，以及回调中新增的更新区域。
 - `paint-reentry` 在 `WM_ERASEBKGND` 回调中查询更新区域，检查同一区域不会重复擦除、回调中的新请求仍然生效，以及窗口拒绝擦除时 `BeginPaint` 返回的 `fErase`。
 - `vulkan-maintenance3` 核对描述符数量限制和布局支持。`vulkan-texture template` 和 `vulkan-descriptor-stream` 检查通过模板更新的资源。Windows 端按模板偏移和步长读取应用数据，沿用普通描述符的批量传输路径。
 - `vulkan-storage-formats`、`vulkan-shader-types` 和 `vulkan-geometry` 检查图像格式、8 位和 16 位存储、算术与着色器阶段间传输。每项能力按宿主实际支持情况分别启用。
@@ -69,9 +71,9 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `vulkan-clip` 检查着色器裁剪距离，`vulkan-maintenance1` 检查负高度视口、绕序和命令池回收。`vulkan-cube-shadow` 检查立方体阴影纹理的比较参考值。
 - `vulkan-descriptor-stream` 在两个逻辑设备上交替分配不同布局的描述符集，覆盖并发写入、描述符复制和重置后重新分配。计算着色器的 3078 个结果都应与 CPU 计算一致。
 
-### Godot Vulkan
-
 需要验证 WGSL 计算、片元存储写入和 sRGB 视图时，可运行[独立的 wgpu Vulkan 测试](../tests/wgpu-vulkan/README.md)。
+
+### Godot Vulkan
 
 将 [godot 测试工程](../tests/godot) 整个目录和 Windows 版 Godot 4.4.1 放在同一目录，分别用 ARM64、x64 和 x86 的原版可执行文件运行。以下命令假定已将对应的程序命名为 `godot.exe`。
 
@@ -111,6 +113,7 @@ python3 tests/wine-d3d11.py build
 - `python3 tests/d3d12/build-amd.py` 构建 AMD HelloD3D12。在 `out/d3d12-amd` 的架构目录中依次运行 `check-amd-quad.exe`、`check-amd-animated.exe`、`check-amd-texture.exe`。纹理示例的入口会先初始化 COM 以便使用 WIC 读取 JPEG。离线构建可指定 `AMD_HELLOD3D12_SRC`。
 - `python3 tests/d3d12/build-imgui.py` 构建 Dear ImGui 的 Win32 示例和离屏测试，也可用 `IMGUI_SRC` 指定源码目录。在 `out/d3d12-imgui` 的对应架构目录中运行 `gui.exe`，检查 `gui.log`，再运行 `imgui.exe` 验证输入、拖动和颜色变化。
 - `python3 tests/d3d12/build-nuklear.py` 构建 Nuklear 的 Direct3D 12 示例，可用 `NUKLEAR_SRC` 指定源码目录。在 `out/d3d12-nuklear` 的对应架构目录中运行 `check-nuklear.exe` 验证菜单展开、收起和像素变化。使用实验 DLL 运行 `check-indices.exe` 验证无界纹理表的两个有效槽位。未写入的槽位和越界下标应在提交绘制前被拒绝。
+- 运行 `tests/d3d12/build-stream-latency.sh` 后，在 `out/d3d12-stream` 的对应架构目录中执行 `stream.exe`。它用三种不同大小的缓冲区测试上传，通过 GPU 复制并回读核对内容，成功时输出 `D3D12_STREAM_OK`。设置 `D3D12_BASE_LIBS` 指向另一组按架构存放的 DLL，即可在 `base` 子目录中运行同一测试进行对照。`publish_median_us` 和 `publish_p95_us` 只统计 `Unmap` 耗时，`write_publish_median_us` 还包括应用写入数据的时间。
 - `python3 tests/d3d12/build-powder.py` 准备原版 The Powder Toy 和独立测试程序。可用 `POWDER_BIN_DIR` 指向已下载的上游发行文件。在 `out/d3d12-powder` 的对应架构目录中运行 `check-powder.exe`。测试程序使用独立配置离线启动游戏，让 SDL2 选择 D3D12，检查模块、工具栏颜色、画笔轨迹与粉尘下落，成功时输出 `D3D12_POWDER_OK`。
 
 硬件路径目前只覆盖部分命令和资源组合。样例通过不能推断完整特性级别或游戏兼容性。普通应用无需安装这些 DLL。
