@@ -25,6 +25,9 @@ for cpu in aarch64 x86_64 x86; do
         x86_64) suffix=64 ;;
         x86) suffix=32 ;;
     esac
+    "${compiler[@]}" c++ -std=c++20 -target "$cpu-windows-gnu" -O2 -s -fno-exceptions -fno-rtti -fms-extensions \
+        -shared -o "out/guest/pntaudio$suffix.dll" out/pocketnt-source/driver/audio/*.cpp \
+        out/pocketnt-source/driver/audio/pntaudio.def -lole32 -luser32
     "${compiler[@]}" c++ -target "$cpu-windows-gnu" -O2 -s -fno-exceptions -fno-rtti -Wno-pragma-pack \
         -shared -o "out/guest/pntd3d$suffix.dll" out/pocketnt-source/driver/umd/*.cpp \
         out/pocketnt-source/driver/umd/pntd3d.def -luser32 -lntdll

@@ -1,0 +1,262 @@
+diff --git a/driver/audio/wasapi.cpp b/driver/audio/wasapi.cpp
+--- a/driver/audio/wasapi.cpp
++++ b/driver/audio/wasapi.cpp
+@@ -1,5 +1,4 @@
+-// WASAPI: the devices, and the clients that play and record on them. There are two devices, the
+-// phone's speaker (or whatever Android plays on) and its microphone.
++// WASAPI playback uses one render endpoint, routed by HarmonyOS.
+ #include <initguid.h>
+ 
+ #include "com.hpp"
+@@ -707,9 +706,9 @@
+             return S_OK;
+         };
+         auto is = [&](const PROPERTYKEY& k) { return IsEqualGUID(k.fmtid, key.fmtid) && k.pid == key.pid; };
+-        if (is(PKEY_Device_FriendlyName)) return text(recording ? L"Microphone (Android)" : L"Speakers (Android)");
++        if (is(PKEY_Device_FriendlyName)) return text(L"Speakers (HarmonyOS)");
+         if (is(PKEY_Device_DeviceDesc)) return text(recording ? L"Microphone" : L"Speakers");
+-        if (is(PKEY_DeviceInterface_FriendlyName)) return text(L"Android");
++        if (is(PKEY_DeviceInterface_FriendlyName)) return text(L"HarmonyOS");
+         if (is(PKEY_AudioEndpoint_FormFactor)) return number(recording ? Microphone : Speakers);
+         if (is(PKEY_AudioEndpoint_PhysicalSpeakers)) return number(SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
+         if (is(PKEY_AudioEndpoint_GUID)) return text((recording ? kMicrophoneId : kSpeakerId) + 17);
+@@ -775,10 +774,7 @@
+         *out = nullptr;
+         if (flow > eAll || !states || states & ~DEVICE_STATEMASK_ALL) return E_INVALIDARG;
+         auto* c = new Collection;
+-        if (states & DEVICE_STATE_ACTIVE) {
+-            if (flow != eCapture) c->devices.push_back(false);
+-            if (flow != eRender) c->devices.push_back(true);
+-        }
++        if ((states & DEVICE_STATE_ACTIVE) && flow != eCapture) c->devices.push_back(false);
+         *out = c;
+         return S_OK;
+     }
+@@ -786,18 +782,18 @@
+         if (!out) return E_POINTER;
+         *out = nullptr;
+         if ((flow != eRender && flow != eCapture) || role > eCommunications) return E_INVALIDARG;
+-        *out = new Device(flow == eCapture);
++        if (flow == eCapture) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
++        *out = new Device(false);
+         return S_OK;
+     }
+     HRESULT STDMETHODCALLTYPE GetDevice(LPCWSTR id, IMMDevice** out) override {
+         if (!id || !out) return E_POINTER;
+         *out = nullptr;
+-        bool microphone = !lstrcmpiW(id, kMicrophoneId);
+-        if (!microphone && lstrcmpiW(id, kSpeakerId)) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+-        *out = new Device(microphone);
+-        return S_OK;
+-    }
+-    // The devices never change; what Android plays on is Android's business.
++        if (lstrcmpiW(id, kSpeakerId)) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
++        *out = new Device(false);
++        return S_OK;
++    }
++    // Routing to the physical speakers or headphones belongs to HarmonyOS.
+     HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(IMMNotificationClient* c) override { return c ? S_OK : E_POINTER; }
+     HRESULT STDMETHODCALLTYPE UnregisterEndpointNotificationCallback(IMMNotificationClient* c) override { return c ? S_OK : E_POINTER; }
+ };
+@@ -853,9 +849,13 @@
+     // The path names a device, or says which kind: the class of the interfaces that record or play.
+     bool recording = !lstrcmpiW(path, kMicrophoneId) || !lstrcmpiW(path, L"{2EEF81BE-33FA-4800-9670-1CD474972C3F}");
+     auto* a = new Activation;
+-    auto* device = new Device(recording);
+-    a->result = device->Activate(id, CLSCTX_INPROC_SERVER, params, reinterpret_cast<void**>(&a->object));
+-    device->Release();
++    if (recording) {
++        a->result = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
++    } else {
++        auto* device = new Device(false);
++        a->result = device->Activate(id, CLSCTX_INPROC_SERVER, params, reinterpret_cast<void**>(&a->object));
++        device->Release();
++    }
+     a->handler = handler;
+     handler->AddRef();
+     a->AddRef();
+diff --git a/driver/audio/wave.cpp b/driver/audio/wave.cpp
+--- a/driver/audio/wave.cpp
++++ b/driver/audio/wave.cpp
+@@ -1,5 +1,4 @@
+-// The wave driver of winmm (waveOut, waveIn, PlaySound): wodMessage and widMessage, on the same
+-// streams as WASAPI. Drivers32 in the registry names it.
++// WinMM waveOut and PlaySound use the WASAPI playback rings.
+ #include "stream.hpp"
+ 
+ #include <mmsystem.h>
+@@ -252,7 +251,7 @@
+         case WODM_GETDEVCAPS: {
+             WAVEOUTCAPSW c{};
+             c.wMid = MM_MICROSOFT, c.wPid = MM_MSFT_WDMAUDIO_WAVEOUT, c.vDriverVersion = 0x0A00;
+-            lstrcpyW(c.szPname, L"Speakers (Android)");
++            lstrcpyW(c.szPname, L"Speakers (HarmonyOS)");
+             c.dwFormats = kFormats, c.wChannels = 2;
+             c.dwSupport = WAVECAPS_VOLUME | WAVECAPS_LRVOLUME | WAVECAPS_SAMPLEACCURATE;
+             memcpy(reinterpret_cast<void*>(p1), &c, std::min<size_t>(p2, sizeof c));
+@@ -280,29 +279,13 @@
+     return MMSYSERR_NOTSUPPORTED;  // preparing a header too: winmm then does it itself
+ }
+ 
+-extern "C" DWORD WINAPI PntWidMessage(UINT, UINT message, DWORD_PTR user, DWORD_PTR p1, DWORD_PTR p2) {
+-    auto* w = reinterpret_cast<Wave*>(user);
++// WinMM still looks up widMessage when no capture device is installed.
++extern "C" DWORD WINAPI PntWidMessage(UINT, UINT message, DWORD_PTR, DWORD_PTR, DWORD_PTR) {
+     switch (message) {
+         case DRVM_INIT: case DRVM_EXIT: case DRVM_ENABLE: case DRVM_DISABLE: case DRVM_INIT_EX: return MMSYSERR_NOERROR;
+-        case WIDM_GETNUMDEVS: return 1;
+-        case WIDM_GETDEVCAPS: {
+-            WAVEINCAPSW c{};
+-            c.wMid = MM_MICROSOFT, c.wPid = MM_MSFT_WDMAUDIO_WAVEIN, c.vDriverVersion = 0x0A00;
+-            lstrcpyW(c.szPname, L"Microphone (Android)");
+-            c.dwFormats = kFormats, c.wChannels = 2;
+-            memcpy(reinterpret_cast<void*>(p1), &c, std::min<size_t>(p2, sizeof c));
+-            return MMSYSERR_NOERROR;
+-        }
+-        case WIDM_OPEN: return open(true, user, reinterpret_cast<const WAVEOPENDESC*>(p1), static_cast<DWORD>(p2));
+-        case WIDM_CLOSE: return close(w);
+-        case WIDM_ADDBUFFER: return w->add(reinterpret_cast<WAVEHDR*>(p1));
+-        case WIDM_START: return w->pause(false), MMSYSERR_NOERROR;
+-        case WIDM_STOP: return w->stop(), MMSYSERR_NOERROR;
+-        case WIDM_RESET: return w->reset(), MMSYSERR_NOERROR;
+-        case WIDM_GETPOS: return w->position(reinterpret_cast<MMTIME*>(p1));
+-        case DRV_QUERYFUNCTIONINSTANCEID: case DRV_QUERYFUNCTIONINSTANCEIDSIZE: return endpoint(true, message, p1, p2);
+-    }
+-    return MMSYSERR_NOTSUPPORTED;
++        case WIDM_GETNUMDEVS: return 0;
++        default: return MMSYSERR_BADDEVICEID;
++    }
+ }
+ 
+ extern "C" LRESULT WINAPI PntDriverProc(DWORD_PTR, HDRVR, UINT message, LPARAM, LPARAM) {
+diff --git a/kernel/src/nt/sound.cpp b/kernel/src/nt/sound.cpp
+--- a/kernel/src/nt/sound.cpp
++++ b/kernel/src/nt/sound.cpp
+@@ -62,7 +62,7 @@
+         t.running = 0;
+         t.recording = recording;
+         t.written = t.read = 0;
+-        t.restart = 0;
++        ++t.restart;
+         for (int c = 0; c < 2; ++c) t.gain[c] = std::bit_cast<u32>(1.0f), t.peak[c] = 0;
+         return static_cast<int>(i);
+     }
+@@ -90,6 +90,9 @@
+     }
+     if (code == sound::kOpen) {
+         if (open->stream >= 0) return st::INVALID_PARAMETER;
++#ifdef __OHOS__
++        if (r.value != 0) return st::NOT_SUPPORTED;  // playback only
++#endif
+         open->stream = take_stream(r.value == 1);
+         return open->stream < 0 ? st::NO_MEMORY : st::SUCCESS;
+     }
+@@ -108,6 +111,7 @@
+             return st::SUCCESS;
+         case sound::kReset:
+             if (s.running) return st::INVALID_PARAMETER;
++            ++s.restart;
+             s.written = s.read = 0;
+             return st::SUCCESS;
+         case sound::kWrite: {
+@@ -120,6 +124,7 @@
+             return st::SUCCESS;
+         }
+         case sound::kRead: {
++            if (!s.recording) return st::INVALID_PARAMETER;
+             u64 at = s.read;
+             u32 n = static_cast<u32>(std::min<u64>(out_len / sizeof(Frame), s.written - at));
+             copy(ring, at, gp<Frame>(out), n, false);
+diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
+--- a/kernel/src/win32k/host.cpp
++++ b/kernel/src/win32k/host.cpp
+@@ -156,6 +156,7 @@
+     u32 seen_buttons = ~0u;
+     Rect clip;             // where the mouse can go, as last told
+ #ifdef __OHOS__
++    std::atomic_bool playback{false};
+     u64 ime_target = 0;
+     bool ime_password = false;
+     u32 clipboard_revision = 0;
+@@ -675,7 +676,10 @@
+     out.push_back(std::move(line));
+ }
+ 
+-bool send_frame(Client& c, int memory, i32 w, i32 h);
++bool send_memory(Client& c, int memory, std::string line);
++bool send_frame(Client& c, int memory, i32 w, i32 h) {
++    return send_memory(c, memory, numbers('f', {w, h, w * 4, static_cast<i32>(kFrameHeader)}) + "\n");
++}
+ 
+ // Gives the screen and the views the sizes they are to have.
+ void arrange(std::vector<std::shared_ptr<Client>>& all) {
+@@ -760,6 +764,39 @@
+ 
+ pid_t run_program(const std::string& line, bool service = false);
+ 
++#ifdef __OHOS__
++// The app owns OHAudio. A desktop that accepts playback sends A once on
++// connection. Give it the session rings only when a stream actually starts.
++struct SoundProcess {
++    sound::Shared* shared = nullptr;
++    u64 last_send = 0, last_sweep = 0;
++
++    bool playing() const { return shared && shared->alive; }
++
++    void look(u64 now) {
++        if (!shared) {
++            void* p = mmap(nullptr, sound::kHeader, PROT_READ | PROT_WRITE, MAP_SHARED, kSoundFd, 0);
++            if (p == MAP_FAILED) return;
++            shared = static_cast<sound::Shared*>(p);
++        }
++        if (now - last_sweep >= 1000) {
++            last_sweep = now;
++            for (auto& s : shared->streams) {
++                u32 pid = s.pid;
++                if (pid && kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH && s.pid == pid) {
++                    s.running = 0;
++                    s.pid.compare_exchange_strong(pid, 0);
++                }
++            }
++        }
++        if (!shared->wanted || shared->alive || now - last_send < 500) return;
++        last_send = now;
++        for (auto& c : clients()) {
++            if (c->playback && c->known && !c->view && send_memory(*c, kSoundFd, "A\n")) break;
++        }
++    }
++};
++#else
+ // The program that has Android's audio (driver/sound), next to the kernel under its own name or the
+ // one files need to be unpacked from an app. It runs while something plays or records.
+ struct SoundProcess {
+@@ -804,6 +841,7 @@
+         _exit(127);
+     }
+ };
++#endif
+ 
+ // How often the time that programs read goes on. Each time wakes the phone's processor: every 4 ms only while there is
+ // something to draw, as often as Windows does (64 times a second) while nothing happens, and less when nobody looks.
+@@ -1143,6 +1181,11 @@
+ void take_line(const std::string& line, Client* from = nullptr) {
+     if (line.empty()) return;
+ #ifdef __OHOS__
++    if (from && line == "A") {
++        from->playback = true;
++        display().ev.notify_all();
++        return;
++    }
+     if (from && (line.starts_with("P ") || line.starts_with("S "))) {
+         clipboard_request(*from, line);
+         return;
+@@ -1257,8 +1300,7 @@
+     }
+ }
+ 
+-bool send_frame(Client& c, int memory, i32 w, i32 h) {
+-    std::string s = numbers('f', {w, h, w * 4, static_cast<i32>(kFrameHeader)}) + "\n";
++bool send_memory(Client& c, int memory, std::string s) {
+     iovec io{s.data(), s.size()};
+     char ctl[CMSG_SPACE(sizeof(int))] = {};
+     msghdr m{};

@@ -112,6 +112,7 @@ async function installLibrary(context: common.Context, system32: string, syswow6
 export async function installSystemComponents(context: common.Context, system32: string, syswow64: string): Promise<void> {
   await installGuestComponent(context, system32, 'pntshell.exe');
   if (syswow64) await installGuestComponent(context, syswow64, 'pntshell.exe');
+  await installLibrary(context, system32, syswow64, 'pntaudio');
   await installLibrary(context, system32, syswow64, 'pntsxs');
   await installLibrary(context, system32, syswow64, 'pntui');
   // The system OpenGL ICD also works with WARP when the hardware adapter is off.

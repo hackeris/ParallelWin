@@ -1,4 +1,5 @@
 #include "display.hpp"
+#include "playback.hpp"
 #include "desktop_damage.hpp"
 
 #include <fcntl.h>
@@ -77,7 +78,7 @@ uint32_t clipboard_serial = 0;
 uint32_t windows_clipboard_revision = 0;
 std::string clipboard_expected;
 std::string clipboard_reply;
-std::deque<int> frame_fds;
+std::deque<int> received_fds;
 void* mapping = MAP_FAILED;
 size_t mapped_size = 0;
 size_t pixel_offset = 0;
@@ -141,6 +142,7 @@ void close_socket_watch()
 void close_socket()
 {
     close_socket_watch();
+    playback::detach();
     if (socket_fd >= 0) close(socket_fd);
     socket_fd = -1;
     sent = {};
@@ -150,8 +152,8 @@ void close_socket()
     clipboard_expected.clear();
     clipboard_reply.clear();
     windows_clipboard_revision = 0;
-    for (const int fd : frame_fds) close(fd);
-    frame_fds.clear();
+    for (const int fd : received_fds) close(fd);
+    received_fds.clear();
     clear_frame();
 }
 
@@ -175,9 +177,9 @@ bool send_size()
 
 bool map_frame(const std::string& line)
 {
-    if (frame_fds.empty()) return false;
-    const int fd = frame_fds.front();
-    frame_fds.pop_front();
+    if (received_fds.empty()) return false;
+    const int fd = received_fds.front();
+    received_fds.pop_front();
     int w = 0, h = 0, stride = 0, offset = 0;
     struct stat info{};
     bool valid = std::sscanf(line.c_str(), "f %d %d %d %d", &w, &h, &stride, &offset) == 4 &&
@@ -253,16 +255,21 @@ bool receive()
             for (size_t i = 0; i < count; ++i) {
                 int fd;
                 std::memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(fd));
-                frame_fds.push_back(fd);
+                received_fds.push_back(fd);
             }
         }
-        if ((msg.msg_flags & MSG_CTRUNC) || frame_fds.size() > 8) return false;
+        if ((msg.msg_flags & MSG_CTRUNC) || received_fds.size() > 8) return false;
         lines.append(bytes, static_cast<size_t>(n));
         size_t newline;
         while ((newline = lines.find('\n')) != std::string::npos) {
             const auto line = lines.substr(0, newline);
             lines.erase(0, newline + 1);
             if (line.starts_with("f ") && !map_frame(line)) return false;
+            if (line == "A") {
+                if (received_fds.empty()) return false;
+                playback::attach(received_fds.front());
+                received_fds.pop_front();
+            }
             if (line == "h 1") shell_ready = true;
             if (line.starts_with("I ")) ime_focus = line.substr(2);
             if (line.starts_with("C ")) {
@@ -317,7 +324,7 @@ bool connect_session()
     socket_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (socket_fd < 0) return false;
     const auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + socket_name.size());
-    if (connect(socket_fd, reinterpret_cast<const sockaddr*>(&addr), len) == 0 && send_size()) {
+    if (connect(socket_fd, reinterpret_cast<const sockaddr*>(&addr), len) == 0 && send_size() && send_line("A")) {
         watch_socket();
         return true;
     }

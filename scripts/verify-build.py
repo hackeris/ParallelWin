@@ -38,6 +38,8 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
     guest_components = {"resources/rawfile/pntshell.exe": (guest / "pntshell.exe", "COFF-ARM64", set())}
     for suffix, arch, machine in (("", "arm64", "COFF-ARM64"), ("64", "x64", "COFF-x86-64"), ("32", "x86", "COFF-i386")):
         for library, symbols in {
+            "pntaudio": {"ActivateAudioInterfaceAsync", "DllGetClassObject", "DllCanUnloadNow",
+                         "DriverProc", "widMessage", "wodMessage"},
             "pntd3d": {"OpenAdapter10_2"},
             "pntgl": {"DrvCreateContext", "DrvSetContext", "DrvGetProcAddress", "DrvSwapBuffers"},
             "pntsxs": {"SxsFindClrClassInformation"},
