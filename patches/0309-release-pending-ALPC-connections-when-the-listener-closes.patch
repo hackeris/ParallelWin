@@ -1,31 +1,105 @@
 diff --git a/kernel/src/nt/alpc.cpp b/kernel/src/nt/alpc.cpp
 --- a/kernel/src/nt/alpc.cpp
 +++ b/kernel/src/nt/alpc.cpp
-@@ -1077,6 +1077,23 @@
-     p->cell = nullptr;
-     disconnect(p);
-     if (p->kind == Port::Connection) {
-+        // A listener can close after receiving a connection request but
-+        // before accepting it. The request then lives only in messages.
-+        // An accept already installing its handle has set peer and will
-+        // deliver its own reply once the handle is visible.
-+        for (auto it = alpc().messages.begin(); it != alpc().messages.end();) {
-+            AlpcMessage* m = (it++)->second;
-+            if (m->client->connection != p || (m->type & 0xFFF) != LPC_CONNECTION_REQUEST || m->client->peer) continue;
-+            m->client->accepted = -1;
-+            m->client->disconnected = true;
-+            wake(m->client);
-+            if (m->waited[0]) {
-+                m->failed = true;
-+                std::erase(p->queue, m);
-+            } else {
-+                destroy(m);
-+            }
+@@ -51,7 +51,8 @@
+     u32 server_session = 0;  // owner of the connection port, independent of impersonation
+     u64 max_message = 0;
+     sdeque<AlpcMessage*> queue;
+-    u32 arrivals = 0;  // that went into the queue
++    u32 arrivals = 0;  // monotonic notifications, even if the request is withdrawn later
++    u32 received = 0;  // messages actually removed by a reader
+     u32 answers = 0;   // that a thread was waiting for
+     u32 taken[2] = {};  // of a client port: how many were taken from a queue, [0] of those to here, [1] of those from here
+     u64 pid = 0, tid = 0;  // who connected
+@@ -337,9 +338,38 @@
+     deliver(m);
+ }
+ 
++void refuse_connections(Port* p) {
++    // A listener can disconnect after receiving a connection request but
++    // before accepting it. The request then lives only in messages.
++    // An accept already installing its handle has set peer and will
++    // deliver its own reply once the handle is visible.
++    for (auto it = alpc().messages.begin(); it != alpc().messages.end();) {
++        AlpcMessage* m = (it++)->second;
++        if (m->client->connection != p || (m->type & 0xFFF) != LPC_CONNECTION_REQUEST || m->client->peer) continue;
++        m->client->accepted = -1;
++        m->client->disconnected = true;
++        wake(m->client);
++        if (m->waited[0]) {
++            m->failed = true;
++            std::erase(p->queue, m);
++        } else {
++            destroy(m);
 +        }
-         std::vector<AlpcMessage*> all(p->queue.begin(), p->queue.end());
-         p->queue.clear();
-         for (AlpcMessage* m : all) {
-@@ -1186,7 +1203,8 @@
++    }
++}
++
+ // Ends a connection: what waits for the other side fails.
+ void disconnect(Port* p) {
+-    if (p->kind == Port::Connection || p->disconnected) return;
++    if (p->disconnected) return;
++    if (p->kind == Port::Connection) {
++        // An I/O completion may outlive the request it announced. After
++        // listener shutdown a receiver draining the port must not wait
++        // for the next request when its queue is already empty.
++        p->disconnected = true;
++        refuse_connections(p);
++        wake(p);
++        return;
++    }
+     Port* client = p->kind == Port::Client ? p : p->peer;
+     p->disconnected = true;
+     if (p->peer) p->peer->disconnected = true;
+@@ -349,7 +379,12 @@
+         if (m->client == client) of.push_back(m);
+     for (AlpcMessage* m : of) {
+         if (m->waited[0] || m->waited[1]) {
+-            if (!m->arrived) m->failed = true;
++            if (!m->arrived) {
++                // The sender will collect the failure. Remove an unread
++                // request before the listener samples its shutdown count.
++                m->failed = true;
++                if (Port* q = queue_port(m)) std::erase(q->queue, m);
++            }
+         } else if (m->type == LPC_REQUEST && m->to_server == (p->kind == Port::Server)) {
+             give_back(m);
+         } else if (Port* q = queue_port(m); !q || std::find(q->queue.begin(), q->queue.end(), m) == q->queue.end()) {
+@@ -722,6 +757,7 @@
+     Guard g;
+     if (p->disconnected) return st2::PORT_DISCONNECTED;
+     u32 id = message_id(send, short_message(flags));
++    if (!id && p->kind == Port::Client && p->connection && p->connection->disconnected) return st2::PORT_DISCONNECTED;
+     AlpcMessage* m = nullptr;
+     if (id) {
+         auto it = alpc().messages.find(id);
+@@ -772,7 +808,7 @@
+     std::lock_guard lk(wait_mutex());
+     Guard g;
+     Cell* cell = ke::find_name(u"\\SeLsaCommandPort");
+-    if (cell && cell->port) {
++    if (cell && cell->port && !cell->port->disconnected) {
+         Port* p = shm_new<Port>();
+         p->kind = Port::Client;
+         p->connection = cell->port;
+@@ -820,7 +856,7 @@
+         if (p && p->accepted > 0) return;
+         if (p && !p->accepted) continue;
+         Cell* cell = ke::find_name(as == Port::Csrss ? u"\\SmSsWinStationApiPort" : u"\\RPC Control\\LSMApi");
+-        if (!cell || !cell->port || cell->port->kind != Port::Connection) continue;
++        if (!cell || !cell->port || cell->port->kind != Port::Connection || cell->port->disconnected) continue;
+         p = shm_new<Port>();
+         p->kind = Port::Client;
+         p->stand_in = as;
+@@ -997,6 +1033,7 @@
+             PN_INFO("[port] %s not found", narrow(name).c_str());
+             return st::OBJECT_NAME_NOT_FOUND;
+         }
++        if (cell->port->disconnected) return st2::PORT_CONNECTION_REFUSED;
+         p = shm_new<Port>();
+         p->kind = Port::Client;
+         p->connection = cell->port;
+@@ -1186,7 +1223,8 @@
      u32 id = message_id(msg, short_message(c.arg32(2)));
      auto request = [&]() -> AlpcMessage* {
          auto it = alpc().messages.find(id);
@@ -35,3 +109,47 @@ diff --git a/kernel/src/nt/alpc.cpp b/kernel/src/nt/alpc.cpp
      };
      std::shared_ptr<Object> obj;
      {
+@@ -1314,6 +1352,7 @@
+             m->waited[side] = false;
+         } else {
+             p->queue.pop_front();
++            ++p->received;
+             // The threads of a program work on messages at the same time. By this number the one that learns that the other side is
+             // gone knows how many others it has to wait for, before it frees what it has of the connection. A client counts the
+             // answers that threads waited for, too, as NtAlpcQueryInformation does. A server does not count the request to
+@@ -1428,11 +1467,14 @@
+     switch (cls) {
+         case 0: {  // AlpcBasicInformation {Flags, SequenceNo, PortContext}
+             if (len < 0x10 || !po) return st::INFO_LENGTH_MISMATCH;
++            Guard g;
+             const Port* p = po->port;
+             *gp<u32>(info) = p ? p->flags : 0;
+-            // How many messages came, the answers to synchronous requests too. rpcrt4 and umpdc free what they have for a
+-            // port once they have seen as many.
+-            *gp<u32>(info + 4) = p ? p->arrivals + p->answers : po->announced;
++            // RPC waits for this many messages at shutdown. A cancelled
++            // request can leave an I/O notification behind, but it will
++            // never be received. Keep notification numbering independent.
++            const u32 sequence = p ? p->received + static_cast<u32>(p->queue.size()) + p->answers : po->announced;
++            *gp<u32>(info + 4) = sequence;
+             *gp<u64>(info + 8) = p ? p->context : 0;
+             if (ret) *ret = 0x10;
+             return st::SUCCESS;
+@@ -1619,7 +1661,7 @@
+         HandleEntry e;
+         if (!handles().entry(h, e) || e.obj->type != ObjType::Port) continue;
+         Port* p = static_cast<PortObject*>(e.obj.get())->port;
+-        if (p && p->kind == Port::Connection && p->cell) found = p;
++        if (p && p->kind == Port::Connection && p->cell && !p->disconnected) found = p;
+     }
+     if (!found) return;
+     std::lock_guard lk(wait_mutex());
+@@ -1683,7 +1725,7 @@
+         std::lock_guard lk(wait_mutex());
+         Guard g;
+         Port* to = alpc().nsi;
+-        if (!to || !to->cell) return false;
++        if (!to || !to->cell || to->disconnected) return false;
+         p = shm_new<Port>();
+         p->kind = Port::Client;
+         p->connection = to;

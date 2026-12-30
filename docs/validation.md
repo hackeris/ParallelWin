@@ -143,7 +143,7 @@ done
 
 分别运行三个架构的 `RpcCancel`，检查测试进程在本机 RPC 的同步、异步和回调过程中退出时，另一端是否及时收到错误。将标准输出的六行结果与 `out/pocketnt-source/tests/guest/unanswered.expected` 比较。只看退出码会漏掉未返回的调用。
 
-在三个架构上运行 [AlpcListener](../tests/alpc-listener.cpp)，确认输出 `ALPC_LISTENER_OK`。它验证连接被接受、被拒绝，以及服务端读走请求后直接关闭监听端口的情况。同步和异步客户端都应在超时前得到响应。另运行 `ClientGone`，将七行输出与 `out/pocketnt-source/tests/guest/clientgone.expected` 对照，核对连接回收时机和消息序号。
+在三个架构上运行 [AlpcListener](../tests/alpc-listener.cpp)，确认输出 `ALPC_LISTENER_OK`。它验证连接被接受、被拒绝，以及服务端读走请求后断开或关闭监听端口的情况。同步和异步客户端都应在超时前得到响应。完成通知已发出但请求随后撤回时，`withdrawn` 和 `final` 应恢复到初始计数，空队列读取应返回 `STATUS_PORT_DISCONNECTED`。另运行 `ClientGone`，将七行输出与 `out/pocketnt-source/tests/guest/clientgone.expected` 对照，核对连接回收时机和消息序号。
 
 在同一目录放置三个架构的 [ProcessInfo](../tests/process-info.cpp)，从该目录分别运行 ARM64 和 x64 版本。两者都会创建暂停的 x86 子进程，核对自身与子进程的扩展基本信息、保护类型和 WoW64 状态。子进程恢复执行并正常退出后应显示 `PROCESS_INFO_OK`。
 
