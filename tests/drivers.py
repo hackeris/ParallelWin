@@ -33,6 +33,7 @@ LOCAL = {
     "gl-shader-expressions": (GL, "GL_SHADER_EXPRESSIONS_OK"),
     "gl-clear-layer": (GL, "GL_CLEAR_LAYER_OK"),
     "gl-integer-sampling": (GL, "GL_INTEGER_SAMPLING_OK"),
+    "gl-enable-state": (GL, "GL_ENABLE_STATE_OK"),
     "gl-uniform-block": (GL, "GL_UNIFORM_BLOCK_OK"),
     "gl-packed-input": (GL, "GL_PACKED_INPUT_OK"),
     "gl-indirect": (GL, "GL_INDIRECT_OK"),

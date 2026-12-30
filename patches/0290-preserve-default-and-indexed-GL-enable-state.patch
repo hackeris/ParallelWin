@@ -1,0 +1,209 @@
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -207,13 +207,12 @@
+     memset(&b, 0, sizeof b);
+     b.AlphaToCoverageEnable = c.enabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+     auto& t = b.RenderTarget[0];
+-    const bool blending = c.enabled(GL_BLEND);
+     t.SrcBlend = blend_of(c.blend_src, false), t.DestBlend = blend_of(c.blend_dst, false), t.BlendOp = blend_op(c.blend_op);
+     t.SrcBlendAlpha = blend_of(c.blend_src_alpha, true), t.DestBlendAlpha = blend_of(c.blend_dst_alpha, true), t.BlendOpAlpha = blend_op(c.blend_op_alpha);
+     for (int k = 0; k < 8; ++k) {
+         if (k) b.RenderTarget[k] = t;
+-        b.RenderTarget[k].BlendEnable = blending && !c.no_blend[k];
+-        if (c.no_blend[k] != c.no_blend[0]) b.IndependentBlendEnable = TRUE;
++        b.RenderTarget[k].BlendEnable = c.on.blend[k];
++        if (c.on.blend[k] != c.on.blend[0]) b.IndependentBlendEnable = TRUE;
+         b.RenderTarget[k].RenderTargetWriteMask = 0;
+         for (int i = 0; i < 4; ++i) b.RenderTarget[k].RenderTargetWriteMask |= c.color_mask[k][i] << i;
+         if (memcmp(c.color_mask[k], c.color_mask[0], 4 * sizeof(bool))) b.IndependentBlendEnable = TRUE;
+@@ -858,7 +857,7 @@
+     if (p.l.vertex_id) values.first_vertex = w.type ? w.base : build ? 0 : w.first;
+     values.size = widen == kPoints ? own_size ? 0 : c->point_size : roundf(c->line_width);
+     for (int i = 0; i < 2; ++i) values.window[i] = float(std::max(c->viewport[2 + i], 1));
+-    for (int i = 0; i < 8; ++i) values.clip[i] = c->enabled(GL_CLIP_DISTANCE0 + GLenum(i));
++    for (int i = 0; i < 8; ++i) values.clip[i] = c->on.clip[i];
+     state(*c, d, targets, widen != kNothing);
+     ID3D11DeviceContext& x = *d.context.get();
+     const bool swizzled = pictures(*c, d, &values);
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -13,6 +13,7 @@
+ #include "glsl.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <functional>
+ #include <map>
+ #include <memory>
+@@ -362,6 +363,51 @@
+ ID3D11GeometryShader* capturing(Device& d, Program& p, bool swizzled);
+ bool begin_capture(Context& c, Device& d);                                // before a draw; the lock is held
+ 
++// Core enable queries have defined defaults even before any glEnable.
++// Keep the capabilities read by draw calls in the context itself. Legacy
++// and extension switches continue to use the sparse table.
++struct Enables {
++    std::array<bool, 8> blend{}, clip{};
++    bool cull = false, depth_clamp = false, depth = false, dither = true, srgb = false;
++    bool multisample = true, offset = false, restart = false, fixed_restart = false;
++    bool point_size = false, discard = false, alpha_to_coverage = false;
++    bool sample_mask = false, scissor = false, stencil = false;
++    std::map<GLenum, bool> other;
++
++    template<class Self>
++    static auto direct(Self& s, GLenum what) -> decltype(s.blend.data()) {
++        if (what - GL_CLIP_DISTANCE0 < s.clip.size()) return &s.clip[what - GL_CLIP_DISTANCE0];
++        switch (what) {
++        case GL_BLEND: return s.blend.data();  // unindexed queries read draw buffer zero
++        case GL_CULL_FACE: return &s.cull;
++        case GL_DEPTH_CLAMP: return &s.depth_clamp;
++        case GL_DEPTH_TEST: return &s.depth;
++        case GL_DITHER: return &s.dither;
++        case GL_FRAMEBUFFER_SRGB: return &s.srgb;
++        case GL_MULTISAMPLE: return &s.multisample;
++        case GL_POLYGON_OFFSET_FILL: return &s.offset;
++        case GL_PRIMITIVE_RESTART: return &s.restart;
++        case GL_PRIMITIVE_RESTART_FIXED_INDEX: return &s.fixed_restart;
++        case GL_PROGRAM_POINT_SIZE: return &s.point_size;
++        case GL_RASTERIZER_DISCARD: return &s.discard;
++        case GL_SAMPLE_ALPHA_TO_COVERAGE: return &s.alpha_to_coverage;
++        case GL_SAMPLE_MASK: return &s.sample_mask;
++        case GL_SCISSOR_TEST: return &s.scissor;
++        case GL_STENCIL_TEST: return &s.stencil;
++        default: return nullptr;
++        }
++    }
++    bool& operator[](GLenum what) {
++        if (auto* flag = direct(*this, what)) return *flag;
++        return other[what];
++    }
++    const bool* find(GLenum what) const {
++        if (const auto* flag = direct(*this, what)) return flag;
++        auto i = other.find(what);
++        return i == other.end() ? nullptr : &i->second;
++    }
++};
++
+ struct Context {
+     int format = 0;
+     int major = 1, minor = 1;
+@@ -376,7 +422,7 @@
+     bool color_mask[8][4], depth_mask = true;
+     int viewport[4] = {}, scissor[4] = {};
+     bool placed = false;  // viewport and scissor have their first size
+-    std::map<GLenum, bool> on;
++    Enables on;
+     struct Store { int alignment = 4, row = 0, height = 0, skip_pixels = 0, skip_rows = 0, skip_images = 0; } pack, unpack;
+     // The first pixel in the program's memory or the bound buffer; row and image: bytes to the next. Null: nothing there, or not enough.
+     u_char* pixels(const Store& s, GLenum buffer, const void* at, int w, int h, int d, int bytes, size_t* row, size_t* image);
+@@ -393,7 +439,6 @@
+     Feedback feedback;
+     GLbitfield sample_mask = ~0u;
+     float point_size = 1, line_width = 1;
+-    bool no_blend[8] = {};                                        // glDisablei
+ 
+     Unit units[32];
+     int unit = 0;
+@@ -417,9 +462,9 @@
+     float offset_factor = 0, offset_units = 0;
+     GLuint restart = ~0u;
+ 
+-    Context() { on[GL_DITHER] = on[GL_MULTISAMPLE] = true; std::fill_n(&color_mask[0][0], 32, true); for (auto& v : attribute) v = {{0, 0, 0, 1}}; attribute[2] = {{0, 0, 1, 1}}, attribute[3] = {{1, 1, 1, 1}}; }
++    Context() { std::fill_n(&color_mask[0][0], 32, true); for (auto& v : attribute) v = {{0, 0, 0, 1}}; attribute[2] = {{0, 0, 1, 1}}, attribute[3] = {{1, 1, 1, 1}}; }
+     void fail(GLenum e) { if (error == GL_NO_ERROR) error = e; }
+-    bool enabled(GLenum what) const { auto i = on.find(what); return i != on.end() && i->second; }
++    bool enabled(GLenum what) const { const bool* flag = on.find(what); return flag && *flag; }
+ };
+ Context* current();
+ 
+diff --git a/driver/glicd/old.cpp b/driver/glicd/old.cpp
+--- a/driver/glicd/old.cpp
++++ b/driver/glicd/old.cpp
+@@ -639,7 +639,8 @@
+         keep(GL_ENABLE_BIT, c->on);
+         for (OldUnit& u : o.units) keep(GL_ENABLE_BIT, u.on);
+     }
+-    ones(GL_COLOR_BUFFER_BIT, {GL_BLEND, GL_ALPHA_TEST, GL_DITHER, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP});
++    keep(GL_COLOR_BUFFER_BIT, c->on.blend);
++    ones(GL_COLOR_BUFFER_BIT, {GL_ALPHA_TEST, GL_DITHER, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP});
+     ones(GL_DEPTH_BUFFER_BIT, {GL_DEPTH_TEST}), ones(GL_STENCIL_BUFFER_BIT, {GL_STENCIL_TEST}), ones(GL_SCISSOR_BIT, {GL_SCISSOR_TEST}), ones(GL_FOG_BIT, {GL_FOG});
+     ones(GL_POLYGON_BIT, {GL_CULL_FACE, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_LINE, GL_POLYGON_OFFSET_POINT, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE});
+     ones(GL_LIGHTING_BIT, {GL_LIGHTING, GL_COLOR_MATERIAL, GL_LIGHT0, GL_LIGHT1, GL_LIGHT2, GL_LIGHT3, GL_LIGHT4, GL_LIGHT5, GL_LIGHT6, GL_LIGHT7});
+diff --git a/driver/glicd/state.cpp b/driver/glicd/state.cpp
+--- a/driver/glicd/state.cpp
++++ b/driver/glicd/state.cpp
+@@ -9,8 +9,13 @@
+ namespace gl {
+ namespace {
+ 
+-void APIENTRY Enable(GLenum what) { NEED(c); if (!sets_unit(*c, what, 1)) c->on[what] = true; if (what == GL_BLEND) for (bool& b : c->no_blend) b = false; }
+-void APIENTRY Disable(GLenum what) { NEED(c); if (!sets_unit(*c, what, 0)) c->on[what] = false; }
++void toggle(GLenum what, bool on) {
++    NEED(c);
++    if (what == GL_BLEND) c->on.blend.fill(on);
++    else if (!sets_unit(*c, what, on)) c->on[what] = on;
++}
++void APIENTRY Enable(GLenum what) { toggle(what, true); }
++void APIENTRY Disable(GLenum what) { toggle(what, false); }
+ GLboolean APIENTRY IsEnabled(GLenum what) { NEED(c) 0; return sets_unit(*c, what, -1) || c->enabled(what); }
+ GLenum APIENTRY GetError() { NEED(c) GL_INVALID_OPERATION; return std::exchange(c->error, GLenum(GL_NO_ERROR)); }
+ 
+@@ -36,13 +41,16 @@
+     NEED(c);
+     if (what != GL_BLEND) return c->fail(GL_INVALID_ENUM);
+     if (i >= 8) return c->fail(GL_INVALID_VALUE);
+-    if (!c->enabled(GL_BLEND)) for (bool& b : c->no_blend) b = true;
+-    c->on[GL_BLEND] = true, c->no_blend[i] = !on;
+-    c->on[GL_BLEND] = std::count(c->no_blend, c->no_blend + 8, false) != 0;
++    c->on.blend[i] = on;
+ }
+ void APIENTRY Enablei(GLenum what, GLuint i) { each(what, i, true); }
+ void APIENTRY Disablei(GLenum what, GLuint i) { each(what, i, false); }
+-GLboolean APIENTRY IsEnabledi(GLenum what, GLuint i) { NEED(c) 0; return what == GL_BLEND ? i < 8 && c->enabled(GL_BLEND) && !c->no_blend[i] : IsEnabled(what); }
++GLboolean APIENTRY IsEnabledi(GLenum what, GLuint i) {
++    NEED(c) 0;
++    if (what != GL_BLEND) return IsEnabled(what);
++    if (i >= c->on.blend.size()) return c->fail(GL_INVALID_VALUE), 0;
++    return c->on.blend[i];
++}
+ void APIENTRY DepthMask(GLboolean v) { NEED(c); c->depth_mask = v; }
+ 
+ void place(int* to, GLint x, GLint y, GLsizei w, GLsizei h) {
+@@ -239,7 +247,7 @@
+         {GL_TEXTURE_BINDING_2D_ARRAY, 5}, {GL_TEXTURE_BINDING_RECTANGLE, 6}, {GL_TEXTURE_BINDING_BUFFER, 7}, {GL_TEXTURE_BINDING_2D_MULTISAMPLE, 8}, {GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY, 9}};
+     for (auto& t : textures) if (t.what == what) return *v = c.units[c.unit].name[t.slot], 1;
+     if (const int n = old_value(c, what, v)) return n;
+-    if (auto i = c.on.find(what); i != c.on.end()) return *v = i->second, 1;
++    if (const auto* flag = c.on.find(what)) return *v = *flag, 1;
+     say("[pntgl] glGet: %04x is not known", what);
+     return c.fail(GL_INVALID_ENUM), 0;
+ }
+@@ -298,7 +306,10 @@
+ void APIENTRY GetInteger64v(GLenum what, GLint64* to) { get(what, to); }
+ void APIENTRY GetIntegeri_v(GLenum what, GLuint i, GLint* to) {
+     NEED(c);
+-    if (what == GL_UNIFORM_BUFFER_BINDING && i < 36) *to = GLint(name_of(*c, c->uniform_ranges[i].buffer));
++    if (what == GL_BLEND) {
++        if (i >= c->on.blend.size()) return c->fail(GL_INVALID_VALUE);
++        *to = c->on.blend[i];
++    } else if (what == GL_UNIFORM_BUFFER_BINDING && i < 36) *to = GLint(name_of(*c, c->uniform_ranges[i].buffer));
+     else if (what == GL_UNIFORM_BUFFER_START && i < 36) *to = GLint(c->uniform_ranges[i].offset);
+     else if (what == GL_UNIFORM_BUFFER_SIZE && i < 36) *to = GLint(c->uniform_ranges[i].size);
+     else if (what == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING && i < 4) *to = GLint(name_of(*c, c->feedback_ranges[i].buffer));
+@@ -314,7 +325,13 @@
+     if (i >= 4) return c->fail(GL_INVALID_VALUE);
+     to[0] = at[i][0], to[1] = at[i][1];
+ }
+-void APIENTRY GetBooleani_v(GLenum what, GLuint i, GLboolean* to) { NEED(c); if (what == GL_COLOR_WRITEMASK && i < 8) for (int k = 0; k < 4; ++k) to[k] = c->color_mask[i][k]; else c->fail(GL_INVALID_ENUM); }
++void APIENTRY GetBooleani_v(GLenum what, GLuint i, GLboolean* to) {
++    NEED(c);
++    if (what != GL_BLEND && what != GL_COLOR_WRITEMASK) return c->fail(GL_INVALID_ENUM);
++    if (i >= c->on.blend.size()) return c->fail(GL_INVALID_VALUE);
++    if (what == GL_BLEND) *to = c->on.blend[i];
++    else for (int k = 0; k < 4; ++k) to[k] = c->color_mask[i][k];
++}
+ void APIENTRY ProvokingVertex(GLenum) {}
+ void APIENTRY ClampColor(GLenum, GLenum) {}
+ void APIENTRY SampleCoverage(GLfloat, GLboolean) {}

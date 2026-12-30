@@ -40,13 +40,14 @@ constexpr Shape shapes[] = {
     {GL_TRIANGLES_ADJACENCY, 6, 5, {0,3,1,3,2,3}},
     {GL_TRIANGLE_STRIP_ADJACENCY, 6, 0, {0,3,1,3,2,3}}
 };
-enum Path { Client, Buffer, Indirect, Multi, Empty, Tails };
+enum Path { Client, Buffer, Indirect, Multi, Empty, Tails, Uncut, Alias, Mixed };
 struct Case { GLenum mode, type; Path path; };
 
 static bool exercise() {
     const auto gen = entry<PFNGLGENBUFFERSPROC>("glGenBuffers");
     const auto bind = entry<PFNGLBINDBUFFERPROC>("glBindBuffer");
     const auto data = entry<PFNGLBUFFERDATAPROC>("glBufferData");
+    const auto sub = entry<PFNGLBUFFERSUBDATAPROC>("glBufferSubData");
     const auto destroy = entry<PFNGLDELETEBUFFERSPROC>("glDeleteBuffers");
     const auto restart = entry<PFNGLPRIMITIVERESTARTINDEXPROC>("glPrimitiveRestartIndex");
     const auto draw = entry<PFNGLDRAWELEMENTSBASEVERTEXPROC>("glDrawElementsBaseVertex");
@@ -87,7 +88,7 @@ static bool exercise() {
         // other draws compare the marker before adding a negative base. Include
         // 0xff and 0xffff as valid indices and distinguish 32-bit values.
         constexpr GLuint maxIndex=std::numeric_limits<T>::max();
-        const bool fixed=path==Buffer || path==Multi;
+        const bool fixed=path==Buffer || path==Multi || path==Mixed;
         const GLuint bias=path==Indirect ? (sizeof(T)==4 ? 65536u : maxIndex-7u) : (path==Buffer || path==Empty) ? 0u : 2u;
         const GLuint marker=fixed ? maxIndex : path==Indirect && sizeof(T)==4 ? 0xfffe0001u : 1u;
         constexpr unsigned prefix=3;
@@ -95,9 +96,11 @@ static bool exercise() {
         unsigned count=prefix;
         auto cut=[&] { list[count++]=T(marker); };
         auto segment=[&](unsigned first) {
-            cut();
+            const bool uninterrupted=path==Alias || path==Uncut || (path==Mixed && !first);
+            if (!uninterrupted) cut();
             if (path!=Empty && path!=Tails)
                 for (unsigned j=0;j<shape.count;++j) list[count++]=T(bias+first+shape.vertex[j]);
+            if (uninterrupted) return;
             if (path!=Empty)
                 for (unsigned j=0;j<shape.tail;++j) list[count++]=T(bias+first+(j % 2 ? 3 : 0));
             cut();
@@ -105,6 +108,7 @@ static bool exercise() {
         segment(0);
         const unsigned second=count;
         segment(4);
+        list[prefix-1]=list[count]=T(marker);  // markers outside the requested range
         glViewport(x+tile,y,tile,tile);
         restart(fixed ? 1 : marker);
         glEnable(GL_PRIMITIVE_RESTART);
@@ -114,13 +118,26 @@ static bool exercise() {
         } else {
             bind(GL_ELEMENT_ARRAY_BUFFER,b[1]);
             data(GL_ELEMENT_ARRAY_BUFFER,sizeof(list),list,GL_DYNAMIC_DRAW);
-            if (path==Indirect || path==Multi) {
+            if (path==Alias) {
+                // The same bytes alternate between a complete segment and
+                // markers. Update an active index buffer via a different target.
+                const auto at=reinterpret_cast<void*>(prefix*sizeof(T));
+                T cuts[6];
+                for (auto& v : cuts) v=T(marker);
+                bind(GL_COPY_WRITE_BUFFER,b[1]);
+                draw(shape.mode,shape.count,type,at,-GLint(bias));
+                for (const T* next : {cuts,list+second}) {
+                    sub(GL_COPY_WRITE_BUFFER,prefix*sizeof(T),shape.count*sizeof(T),next);
+                    draw(shape.mode,shape.count,type,at,-GLint(bias));
+                }
+                bind(GL_COPY_WRITE_BUFFER,0);
+            } else if (path==Indirect || path==Multi || path==Mixed) {
                 struct Command { GLuint count, instances, first; GLint base; GLuint instance, pad; };
-                Command cmds[]={{path==Multi ? second-prefix : count-prefix,1,prefix,-GLint(bias),0,0},
+                Command cmds[]={{path==Indirect ? count-prefix : second-prefix,1,prefix,-GLint(bias),0,0},
                                 {},{count-second,1,second,-GLint(bias),0,0}};
                 bind(GL_DRAW_INDIRECT_BUFFER,b[2]);
                 data(GL_DRAW_INDIRECT_BUFFER,sizeof(cmds),cmds,GL_DYNAMIC_DRAW);
-                if (path==Multi) multi(shape.mode,type,nullptr,3,sizeof(Command));
+                if (path==Multi || path==Mixed) multi(shape.mode,type,nullptr,3,sizeof(Command));
                 else indirect(shape.mode,type,nullptr);
                 bind(GL_DRAW_INDIRECT_BUFFER,0);
             } else {
@@ -140,6 +157,13 @@ static bool exercise() {
             run.operator()<GLushort>(GL_UNSIGNED_SHORT,shape,path);
             run.operator()<GLuint>(GL_UNSIGNED_INT,shape,path);
         }
+    }
+    for (const auto& shape : shapes) {
+        if (shape.mode!=GL_POINTS && shape.mode!=GL_LINES && shape.mode!=GL_TRIANGLES &&
+            shape.mode!=GL_LINES_ADJACENCY && shape.mode!=GL_TRIANGLES_ADJACENCY) continue;
+        run.operator()<GLushort>(GL_UNSIGNED_SHORT,shape,Uncut);
+        run.operator()<GLuint>(GL_UNSIGNED_INT,shape,Alias);
+        run.operator()<GLushort>(GL_UNSIGNED_SHORT,shape,Mixed);
     }
     constexpr unsigned width=columns*2*tile;
     static GLubyte pixels[rows*tile][width][4];

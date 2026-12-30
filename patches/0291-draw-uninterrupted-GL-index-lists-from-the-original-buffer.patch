@@ -1,0 +1,41 @@
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -792,10 +792,26 @@
+         if (list.empty()) return;
+     } else if (from) {
+         // For Direct3D the highest number of 16 or 32 bits always is a restart in a strip.
+-        bool rewrite = size == 1 || !elements || reinterpret_cast<size_t>(w.at) % size || (restarts && restart != all_ones);
++        bool rewrite = size == 1 || !elements || reinterpret_cast<size_t>(w.at) % size;
+         if (!rewrite && strip && !restarts && size == 2)
+             for (int i = 0; i < w.count && !rewrite; ++i) rewrite = index(i) == 0xFFFF;
+-        if (rewrite || (restarts && (!strip || w.mode == GL_QUAD_STRIP))) {
++        const unsigned group = w.mode == GL_POINTS ? 1 : w.mode == GL_TRIANGLES ? 3 :
++            w.mode == GL_LINES_ADJACENCY ? 4 : w.mode == GL_TRIANGLES_ADJACENCY ? 6 : 2;
++        if (!rewrite && restarts && (!strip || restart != all_ones || w.mode == GL_QUAD_STRIP)) {
++            // Applications may leave restart enabled for every draw. A complete
++            // list without a marker can use the original index buffer. Scan
++            // just this command's validated range in the current CPU mirror.
++            // Keep restarts set: later indirect commands need their own scan.
++            rewrite = strip || w.count % group || elements->data.size() > UINT_MAX - 3u;
++            if (!rewrite && restart <= all_ones) {
++                for (int i = 0; i < w.count; ++i)
++                    if (index(i) == restart) { rewrite = true; break; }
++            }
++            // The original EBO can be much larger than this draw. If its
++            // upload fails, retain the existing per-draw conversion.
++            if (!rewrite && !c->array->elements->on_gpu(d)) rewrite = true;
++        }
++        if (rewrite) {
+             list.reserve(w.count);
+             if (!restarts) {
+                 for (int i = 0; i < w.count; ++i) list.push_back(index(i));
+@@ -808,8 +824,6 @@
+                 // Restart ends a sequence before the base vertex is added.
+                 // Drop its incomplete tail so it cannot join the next one.
+                 // A quad strip needs two pairs, then one pair per quad.
+-                const unsigned group = w.mode == GL_POINTS ? 1 : w.mode == GL_TRIANGLES ? 3 :
+-                    w.mode == GL_LINES_ADJACENCY ? 4 : w.mode == GL_TRIANGLES_ADJACENCY ? 6 : 2;
+                 size_t begin = 0;
+                 for (int i = 0;; ++i) {
+                     if (i < w.count) {
