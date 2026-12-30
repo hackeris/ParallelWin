@@ -1,0 +1,101 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -110,6 +110,8 @@
+ VkQueue g_queue;
+ VkPhysicalDeviceMemoryProperties g_memory;
+ bool g_custom_border = false, g_stream_queries = false;
++u32 g_raster_streams = 1;
++constexpr u32 kNoRaster = ~0u;  // D3D11_SO_NO_RASTERIZED_STREAM
+ VkPhysicalDeviceProperties g_props;
+ u32 g_view_bits;  // a view of a typed buffer holds 2 to the power of this texels
+ PFN_vkGetMemoryFdKHR p_fd;
+@@ -427,6 +429,8 @@
+         VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &xp};
+         vkGetPhysicalDeviceProperties2(g_physical, &pp);
+         g_stream_queries = xp.transformFeedbackQueries;
++        if (xfb.geometryStreams && xp.transformFeedbackRasterizationStreamSelect)
++            g_raster_streams = xp.maxTransformFeedbackStreams;
+         draws_streamed = xp.transformFeedbackDraw && !lacks("streamed");
+     }
+     g_compression_control = compression.imageCompressionControl;
+@@ -1077,6 +1081,7 @@
+     std::vector<u32> code;
+     std::vector<dxbc::StreamOut> so;
+     u32 so_stride[4] = {};
++    u32 raster_stream = 0;
+     dxbc::Stage stage;
+     std::vector<std::unique_ptr<Variant>> variants;
+     bool failed = false;
+@@ -1695,7 +1700,7 @@
+     BlendTarget blend[8];
+     u32 coverage, sample_mask, samples, snorm_work;
+     VkFormat color[8], depth, stencil;
+-    u32 fill, clip, bias, streams;
++    u32 fill, clip, bias, raster_stream;
+     Baked baked;
+ };
+ struct Pipeline {
+@@ -1810,6 +1815,12 @@
+     VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, nullptr, 0, k.topology >= 33 ? k.topology - 32 : 1};
+     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
++    VkPipelineRasterizationStateStreamCreateInfoEXT select{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT};
++    rs.rasterizerDiscardEnable = k.raster_stream == kNoRaster;
++    if (!rs.rasterizerDiscardEnable && k.raster_stream) {
++        select.rasterizationStream = k.raster_stream;
++        rs.pNext = &select;
++    }
+     rs.depthClampEnable = !k.clip && g_can.depthClamp;
+     rs.polygonMode = k.fill == 2 && g_can.fillModeNonSolid ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+     rs.depthBiasEnable = k.bias;
+@@ -2562,6 +2573,9 @@
+ bool two_passes() {
+     if (g_can.dualSrcBlend) return false;
+     auto& x = *g_ctx;
++    // The second pass emulates pixel blending. Replaying a discard draw
++    // would duplicate work and the side effects of pre-raster shaders.
++    if (auto* gs = g_shaders.get(x.stage[2].shader); gs && gs->raster_stream == kNoRaster) return false;
+     if (tile_blend(x)) return false;
+     auto* blend = g_blends.get(x.blend);
+     if (!blend || !blend->is.target[0].enable || x.targets.uav_count) return false;  // what a shader writes, it writes once
+@@ -2597,6 +2611,16 @@
+     if (!sh[1]) return false;
+     // Stream output comes with a geometry shader, or with what is only a copy of the shader before it.
+     u32 so = sh[2] && !sh[2]->so.empty() ? x.stage[2].shader : 0;
++    // Take the stream from the declaration before eliding a pass-through
++    // geometry shader. Rasterization is independent of the SO target binds.
++    k.raster_stream = sh[2] ? sh[2]->raster_stream : 0;
++    if (k.raster_stream != kNoRaster && k.raster_stream >= g_raster_streams) {
++        static bool reported = false;
++        if (!reported) log("[gpu] cannot rasterize geometry stream %u on this device", k.raster_stream);
++        reported = true;
++        return false;
++    }
++    if (k.raster_stream == kNoRaster) sh[0] = nullptr;
+     if (sh[2] && sh[2]->stage != dxbc::Stage::Geometry) sh[2] = nullptr;
+     bool tess = sh[3] && sh[4] && x.topology >= 33;
+     if (!tess) sh[3] = sh[4] = nullptr;
+@@ -2618,9 +2642,13 @@
+             k.blend[i].mask = 0;
+             continue;
+         }
+-        if (v->signed8) signed_mask |= 1u << i;
+         k.color[i] = v->format;
+         samples = v->samples;
++        if (!sh[0]) {
++            k.blend[i].mask = 0;
++            continue;
++        }
++        if (v->signed8) signed_mask |= 1u << i;
+         key[0].out[i] = v->type;
+         if (blend) k.blend[i] = blend->is.target[i];
+         if (v->type || !(g_header->formats[v->is.format] & Blendable)) k.blend[i].enable = 0;
+@@ -4121,6 +4149,7 @@
+         auto* so = reinterpret_cast<const StreamEntry*>(code + k.words);
+         for (u32 i = 0; i < k.so_count; ++i) s->so.push_back({so[i].stream, so[i].reg, so[i].first, so[i].count, so[i].slot, so[i].offset});
+         memcpy(s->so_stride, k.so_stride, sizeof k.so_stride);
++        s->raster_stream = k.raster_stream;
+         s->stage = dxbc::Stage(s->code[0] >> 16);
+         g_shaders[k.id] = s;
+         break;
