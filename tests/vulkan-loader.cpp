@@ -53,10 +53,14 @@ int main() {
     VkFormatProperties fmt{};
     vkGetPhysicalDeviceFormatProperties(pd, color, &fmt);
     EXPECT(fmt.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
-    EXPECT(!(fmt.bufferFeatures & ~(VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT | VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)));
+    const bool compute = p.limits.maxComputeWorkGroupInvocations != 0;
+    VkFormatFeatureFlags buffers = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT | VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+    if (compute) buffers |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+    EXPECT(!(fmt.bufferFeatures & ~buffers));
     EXPECT(fmt.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
     EXPECT(fmt.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
-    EXPECT(!(fmt.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT));
+    const bool storage = fmt.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    EXPECT(!storage || compute);
     vkGetPhysicalDeviceFormatProperties(pd, VK_FORMAT_R32G32_SFLOAT, &fmt);
     EXPECT(fmt.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
     vkGetPhysicalDeviceFormatProperties(pd, VK_FORMAT_UNDEFINED, &fmt);
@@ -65,9 +69,14 @@ int main() {
     OK(vkGetPhysicalDeviceImageFormatProperties(pd, color, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &ip));
     EXPECT(ip.maxExtent.width > 0 && ip.maxExtent.height > 0 && ip.sampleCounts == VK_SAMPLE_COUNT_1_BIT && ip.maxResourceSize);
-    EXPECT(vkGetPhysicalDeviceImageFormatProperties(pd,color,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
-       VK_IMAGE_USAGE_STORAGE_BIT,0,&ip)==VK_ERROR_FORMAT_NOT_SUPPORTED);
-    EXPECT(!ip.maxExtent.width && !ip.maxExtent.height && !ip.maxResourceSize && !ip.sampleCounts);
+    const auto result = vkGetPhysicalDeviceImageFormatProperties(pd, color, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                                 VK_IMAGE_USAGE_STORAGE_BIT, 0, &ip);
+    if (storage) {
+        EXPECT(result == VK_SUCCESS && ip.maxExtent.width && ip.maxExtent.height);
+    } else {
+        EXPECT(result == VK_ERROR_FORMAT_NOT_SUPPORTED && !ip.maxExtent.width && !ip.maxExtent.height);
+        EXPECT(!ip.maxResourceSize && !ip.sampleCounts);
+    }
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(pd,color,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,VK_IMAGE_CREATE_SPARSE_BINDING_BIT,&ip)==VK_ERROR_FORMAT_NOT_SUPPORTED);
     n=1;
@@ -78,6 +87,7 @@ int main() {
     VkQueueFamilyProperties family{};
     vkGetPhysicalDeviceQueueFamilyProperties(pd,&n,&family);
     EXPECT(n==1 && family.queueCount==1 && (family.queueFlags & VK_QUEUE_GRAPHICS_BIT));
+    EXPECT(bool(family.queueFlags & VK_QUEUE_COMPUTE_BIT) == compute);
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueCount = 1;

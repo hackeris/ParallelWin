@@ -89,7 +89,10 @@ int main() {
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
     EXPECT(count == 1);
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, &q);
-    EXPECT(q.queueCount == 1 && q.queueFlags == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT));
+    const bool compute = props.limits.maxComputeWorkGroupInvocations != 0;
+    VkQueueFlags expected = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT;
+    if (compute) expected |= VK_QUEUE_COMPUTE_BIT;
+    EXPECT(q.queueCount == 1 && q.queueFlags == expected);
     EXPECT(!q.timestampValidBits);
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, "not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 1);

@@ -1,0 +1,761 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 8;
++constexpr u32 kProtocolVersion = 9;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -190,6 +190,7 @@
+     SubmitBatch = 87,
+     FenceArray = 88,
+     PipelineObjects = 89,
++    CreateComputePipeline = 90,
+ };
+ 
+ // Queue submissions remain atomic at the native API boundary, including
+@@ -274,6 +275,33 @@
+ inline constexpr u64 blob_size(u64 bytes) {
+     return bytes && bytes <= kMaxMemoryMapBytes ? (bytes + kMapAlignment - 1) & ~u64(kMapAlignment - 1) : 0;
+ }
++
++// Specialization sizes and offsets must not depend on guest size_t.
++struct StageParameters {
++    u32 name_bytes, entries, data_bytes, reserved;
++};
++struct SpecializationEntry {
++    u32 id, offset;
++    u64 size;
++};
++struct ComputePipelineReq {
++    u64 device, cache, module, layout, base;
++    u32 flags, reserved;
++};
++struct ComputeReply {
++    i32 result;
++    u32 reserved;
++    u64 pipeline;
++};
++struct DispatchReq { u32 x, y, z, reserved; };
++struct DispatchIndirectReq { u64 buffer, offset; };
++struct ComputeLimits {
++    u32 shared_memory, invocations, counts[3], sizes[3];
++    u32 storage_images_per_stage, storage_images_per_set;
++};
++static_assert(sizeof(StageParameters) == 16 && sizeof(SpecializationEntry) == 16);
++static_assert(sizeof(ComputePipelineReq) == 48 && sizeof(ComputeReply) == 16);
++static_assert(sizeof(DispatchReq) == 16 && sizeof(DispatchIndirectReq) == 16 && sizeof(ComputeLimits) == 40);
+ 
+ // Vulkan 1.0 descriptor resources travel through the reliable control path.
+ // A descriptor set must fit a single update so a large list can be split
+@@ -329,9 +357,8 @@
+ static_assert(sizeof(DescriptorReq) + sizeof(DescriptorWrite) + kMaxSlotsPerSet * sizeof(DescriptorValue) <= kMaxQueryBytes);
+ 
+ inline constexpr bool supported_descriptor(u32 type) {
+-    // Sampler, combined sampler, sampled image, uniform texel buffer,
+-    // uniform/storage buffers, and their dynamic-offset variants.
+-    return type <= 2 || type == 4 || (type >= 6 && type <= 9);
++    // All Vulkan 1.0 types except input attachments.
++    return type <= 9;
+ }
+ 
+ // A command buffer is externally synchronized by Vulkan. Each packet belongs
+@@ -347,7 +374,7 @@
+ 
+ enum class RecordOp : u32 {
+     BeginPass, EndPass, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
+-    BindDescriptors, PushConstants, SetLineWidth, SetDepthBias, SetBlendConstants, ClearAttachment, DrawIndirect, DrawIndexedIndirect,
++    Dispatch, DispatchIndirect, BindDescriptors, PushConstants, SetLineWidth, SetDepthBias, SetBlendConstants, ClearAttachment, DrawIndirect, DrawIndexedIndirect,
+     PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ClearColor, FillBuffer, UpdateBuffer,
+ };
+ 
+@@ -959,6 +986,7 @@
+     case Op::SubmitBatch:
+     case Op::FenceArray:
+     case Op::PipelineObjects:
++    case Op::CreateComputePipeline:
+     case Op::Descriptors: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+@@ -1130,8 +1158,9 @@
+     u8 pipeline_cache_uuid[16];
+     GraphicsLimitsPayload graphics;
+     DescriptorLimitsPayload descriptors;
+-};
+-static_assert(sizeof(PhysicalDevicePropsPayload) == 552);
++    ComputeLimits compute;
++};
++static_assert(sizeof(PhysicalDevicePropsPayload) == 592);
+ 
+ struct QueueFamilyPropsPayload {
+     u32 queue_flags;
+diff --git a/driver/vulkan/compute.hpp b/driver/vulkan/compute.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/compute.hpp
+@@ -0,0 +1,71 @@
++// Common to graphics and compute. Copy map entries to native size_t and
++// retain the strings and data through the native pipeline creation call.
++struct PipelineStageParameters {
++    std::vector<VkSpecializationMapEntry> entries;
++    std::vector<u8> values;
++    VkSpecializationInfo spec{};
++
++    bool decode(RecordReader& r, VkPipelineShaderStageCreateInfo& stage) {
++        StageParameters wire{};
++        if (!r.take(wire) || !wire.name_bytes ||
++            u64(wire.entries) * sizeof(SpecializationEntry) + wire.name_bytes + wire.data_bytes > r.left)
++            return false;
++        entries.resize(wire.entries);
++        for (auto& entry : entries) {
++            SpecializationEntry e{};
++            if (!r.take(e) || !e.size || e.offset >= wire.data_bytes || e.size > wire.data_bytes - e.offset) return false;
++            entry.constantID = e.id;
++            entry.offset = e.offset;
++            entry.size = static_cast<size_t>(e.size);
++        }
++        if (r.data[wire.name_bytes - 1] || !r.data[0]) return false;
++        stage.pName = reinterpret_cast<const char*>(r.data);
++        r.data += wire.name_bytes;
++        r.left -= wire.name_bytes;
++        if (!r.array(wire.data_bytes, values)) return false;
++        if (wire.entries) {
++            spec.mapEntryCount = wire.entries;
++            spec.pMapEntries = entries.data();
++            spec.dataSize = values.size();
++            spec.pData = values.data();
++            stage.pSpecializationInfo = &spec;
++        }
++        return true;
++    }
++};
++
++template<class Host>
++ComputeReply create_compute(Host& host, RecordReader r) {
++    const ComputeReply invalid{VK_ERROR_INITIALIZATION_FAILED, 0, 0};
++    ComputePipelineReq req{};
++    if (!r.take(req) || (req.flags & ~7u)) return invalid;
++    auto dev = host.devices.get(req.device);
++    auto layout = host.pipeline_layouts.get(req.layout);
++    auto shader = host.shaders.get(req.module);
++    if (!dev || !layout || !shader || layout->owner_device != req.device || shader->owner_device != req.device) return invalid;
++    if (!dev->physical->compute()) return {VK_ERROR_FEATURE_NOT_PRESENT, 0, 0};
++    const auto cache = host.pipeline_objects.get(req.device, req.cache);
++    if (req.cache && !cache) return invalid;
++    VkComputePipelineCreateInfo ci{};
++    ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
++    ci.flags = req.flags;
++    ci.layout = layout->layout;
++    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++    ci.stage.module = shader->module;
++    PipelineStageParameters parameters;
++    if (!parameters.decode(r, ci.stage) || r.left) return invalid;
++    ci.basePipelineIndex = -1;
++    if (req.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) {
++        auto base = host.pipelines.get(req.base);
++        if (!base || !base->compute || base->owner_device != req.device) return invalid;
++        ci.basePipelineHandle = base->pipeline;
++    }
++    auto state = std::make_shared<PipelineState>();
++    state->owner_device = req.device;
++    state->device = dev->device;
++    state->compute = true;
++    const auto rc = vkCreateComputePipelines(dev->device, cache, 1, &ci, nullptr, &state->pipeline);
++    if (rc != VK_SUCCESS) return {rc, 0, 0};
++    return {rc, 0, host.pipelines.insert(state)};
++}
+diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
+--- a/driver/vulkan/descriptors.hpp
++++ b/driver/vulkan/descriptors.hpp
+@@ -13,7 +13,9 @@
+     };
+ 
+     struct Layout : Object<VkDescriptorSetLayout> {
+-        struct Binding { u32 binding, type, count, first; };
++        struct Binding { u32 binding, type, count, first, stages; };
++        enum : u8 { GraphicsRead = 1, ComputeRead = 2, ComputeWrite = 4 };
++        std::vector<u8> access;
+         std::vector<Binding> bindings;
+         std::vector<u32> dynamic;
+         u32 slots = 0;
+@@ -25,6 +27,15 @@
+                 if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                     b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+                     for (u32 i = 0; i < b.count; ++i) dynamic.push_back(slots + i);
++                u8 use = 0;
++                if (b.stages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)) use |= GraphicsRead;
++                if (b.stages & VK_SHADER_STAGE_COMPUTE_BIT) {
++                    use |= ComputeRead;
++                    if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
++                        b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || b.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
++                        use |= ComputeWrite;
++                }
++                access.insert(access.end(), b.count, use);
+                 slots += b.count;
+             }
+         }
+@@ -103,7 +114,7 @@
+             w.dstArrayElement = wire.element;
+             w.descriptorType = VkDescriptorType(wire.type);
+             w.descriptorCount = wire.count;
+-            if (wire.type <= VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
++            if (wire.type <= VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                 images.reserve(capacity);
+                 const size_t start = images.size();
+                 images.resize(start + wire.count);
+@@ -113,7 +124,7 @@
+                     DescriptorValue value{};
+                     if (!r.take(value)) return false;
+                     auto& im = images[start + i];
+-                    if (!immutable && wire.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
++                    if (!immutable && wire.type <= VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                         auto sampler = owned(samplers, value.object, req.device);
+                         if (!sampler) return false;
+                         im.sampler = sampler->object;
+@@ -126,7 +137,7 @@
+                         im.imageLayout = VkImageLayout(value.range);
+                     }
+                 }
+-            } else if (wire.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
++            } else if (wire.type <= VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+                 texels.reserve(capacity);
+                 const size_t start = texels.size();
+                 for (u32 i = 0; i < wire.count; ++i) {
+@@ -202,7 +213,7 @@
+             b.descriptorType = VkDescriptorType(wire.type);
+             b.descriptorCount = wire.count;
+             b.stageFlags = wire.stages;
+-            if (wire.count) st->bindings.push_back({wire.binding, wire.type, wire.count, 0});
++            if (wire.count) st->bindings.push_back({wire.binding, wire.type, wire.count, 0, wire.stages});
+             if (wire.immutable) {
+                 if (!wire.count || wire.type > VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) return -1;
+                 st->immutable.push_back(wire.binding);
+@@ -295,7 +306,7 @@
+ 
+     bool bind(VkCommandBuffer cmd, VkPipelineLayout layout, u64 device, const DescriptorBind& req, RecordReader r,
+               CommandUsage& usage) {
+-        if (req.bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS || !req.count || req.first > kMaxBoundSets ||
++        if (req.bind_point > VK_PIPELINE_BIND_POINT_COMPUTE || !req.count || req.first > kMaxBoundSets ||
+             req.count > kMaxBoundSets - req.first) return false;
+         VkDescriptorSet native[kMaxBoundSets]{};
+         std::shared_ptr<Set> bound[kMaxBoundSets];
+@@ -312,12 +323,15 @@
+         if (dynamic_count != req.offsets || !r.array(req.offsets, offsets) || r.left) return false;
+         // Vulkan 1.0 sets cannot be updated after binding without invalidating
+         // the command buffer. Capture the ranges now, but charge them on draw.
+-        if (usage.descriptors.size() < req.first + req.count) usage.descriptors.resize(req.first + req.count);
++        auto& descriptors = usage.descriptors[req.bind_point];
++        if (descriptors.size() < req.first + req.count) descriptors.resize(req.first + req.count);
++        const bool compute = req.bind_point == VK_PIPELINE_BIND_POINT_COMPUTE;
+         u32 next_offset = 0;
+         for (u32 i = 0; i < req.count; ++i) {
+             const auto& set = *bound[i];
+-            auto& reads = usage.descriptors[req.first + i];
+-            reads.spans.clear();
++            auto& resources = descriptors[req.first + i];
++            resources.reads.spans.clear();
++            resources.writes.spans.clear();
+             auto next = set.layout->dynamic.begin();
+             for (u32 j = 0; j < set.ranges.size(); ++j) {
+                 auto span = set.ranges[j];
+@@ -328,10 +342,13 @@
+                     span.end += delta;
+                     ++next;
+                 }
+-                reads.add(span);
+-            }
+-        }
+-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, req.first, req.count, native,
++                const auto use = set.layout->access[j];
++                if (use & (compute ? Layout::ComputeRead : Layout::GraphicsRead)) resources.reads.add(span);
++                // A shader may read and write any byte of a storage descriptor.
++                if (compute && (use & Layout::ComputeWrite)) resources.writes.add(span);
++            }
++        }
++        vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint(req.bind_point), layout, req.first, req.count, native,
+                                 req.offsets, offsets.data());
+         return true;
+     }
+diff --git a/driver/vulkan/icd_compute.hpp b/driver/vulkan/icd_compute.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_compute.hpp
+@@ -0,0 +1,89 @@
++struct VkSpecializationMapEntryAbi {
++    uint32_t constantID, offset;
++    size_t size;
++};
++struct VkSpecializationInfoAbi {
++    uint32_t mapEntryCount;
++    const VkSpecializationMapEntryAbi* pMapEntries;
++    size_t dataSize;
++    const void* pData;
++};
++struct VkComputePipelineCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    VkPipelineShaderStageCreateInfoAbi stage;
++    uint64_t layout;
++    uint64_t basePipelineHandle;
++    int32_t basePipelineIndex;
++};
++
++VkResult encode_stage(ObjectQuery& query, const VkPipelineShaderStageCreateInfoAbi& stage) {
++    using namespace pntvk;
++    if (stage.flags || !stage.pName || !*stage.pName) return VK_ERROR_FEATURE_NOT_PRESENT;
++    const auto* spec = static_cast<const VkSpecializationInfoAbi*>(stage.pSpecializationInfo);
++    const auto entries = spec ? spec->mapEntryCount : 0;
++    const auto size = entries ? spec->dataSize : 0;
++    const auto name = std::strlen(stage.pName) + 1;
++    if (name > kMaxQueryBytes || size > kMaxQueryBytes || entries > kMaxQueryBytes / sizeof(SpecializationEntry))
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++    if (entries && (!spec->pMapEntries || !spec->pData)) return VK_ERROR_INITIALIZATION_FAILED;
++    query.append(StageParameters{u32(name), entries, u32(size), 0});
++    for (u32 i = 0; i < entries; ++i) {
++        const auto& e = spec->pMapEntries[i];
++        if (!e.size || e.offset >= size || e.size > size - e.offset) return VK_ERROR_INITIALIZATION_FAILED;
++        query.append(SpecializationEntry{e.constantID, e.offset, e.size});
++    }
++    query.append_bytes(stage.pName, name);
++    if (size) query.append_bytes(spec->pData, size);
++    return query.status;
++}
++
++VkResult create_compute_pipeline(VkInstance device, uint64_t cache, const VkComputePipelineCreateInfoAbi& ci,
++                                 uint32_t index, uint64_t* out) {
++    using namespace pntvk;
++    if ((ci.flags & ~7u) || ci.stage.stage != 0x20 || !ci.stage.module || !ci.layout)
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++    u64 base = 0;
++    if (ci.flags & 4u) {  // VK_PIPELINE_CREATE_DERIVATIVE_BIT
++        if (ci.basePipelineIndex >= 0) {
++            if (u32(ci.basePipelineIndex) >= index) return VK_ERROR_INITIALIZATION_FAILED;
++            base = out[ci.basePipelineIndex];
++        } else {
++            base = ci.basePipelineHandle;
++        }
++        if (!base) return VK_ERROR_INITIALIZATION_FAILED;
++    }
++    ObjectQuery query;
++    query.append(ComputePipelineReq{handle_of(device), cache, ci.stage.module, ci.layout, base, ci.flags, 0});
++    const auto rc = encode_stage(query, ci.stage);
++    if (rc != VK_SUCCESS) return rc;
++    ComputeReply reply{};
++    const auto status = query.send(Op::CreateComputePipeline, &reply, sizeof(reply));
++    if (status != VK_SUCCESS) return status;
++    if (reply.result == VK_SUCCESS) out[index] = reply.pipeline;
++    return reply.result;
++}
++
++VkResult VKAPI_CALL pnt_vkCreateComputePipelines(VkInstance device, uint64_t cache, uint32_t count,
++                                                 const VkComputePipelineCreateInfoAbi* infos, const void*, uint64_t* out) {
++    if (!device || !count || !infos || !out) return VK_ERROR_INITIALIZATION_FAILED;
++    std::fill_n(out, count, uint64_t(0));
++    VkResult result = VK_SUCCESS;
++    for (uint32_t i = 0; i < count; ++i) {
++        const auto rc = create_compute_pipeline(device, cache, infos[i], i, out);
++        if (result == VK_SUCCESS && rc != VK_SUCCESS) result = rc;
++    }
++    return result;
++}
++
++void VKAPI_CALL pnt_vkCmdDispatch(VkInstance cmd, uint32_t x, uint32_t y, uint32_t z) {
++    if (cmd) static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::Dispatch, pntvk::DispatchReq{x, y, z, 0});
++}
++
++void VKAPI_CALL pnt_vkCmdDispatchIndirect(VkInstance cmd, uint64_t buffer, VkDeviceSize offset) {
++    if (!cmd) return;
++    auto* c = static_cast<CommandObject*>(cmd);
++    if (!buffer || (offset & 3)) return c->fail(VK_ERROR_INITIALIZATION_FAILED);
++    c->append(pntvk::RecordOp::DispatchIndirect, pntvk::DispatchIndirectReq{buffer, offset});
++}
+diff --git a/driver/vulkan/icd_descriptors.hpp b/driver/vulkan/icd_descriptors.hpp
+--- a/driver/vulkan/icd_descriptors.hpp
++++ b/driver/vulkan/icd_descriptors.hpp
+@@ -217,17 +217,17 @@
+         query.append(DescriptorWrite{w.dstSet, w.dstBinding, w.dstArrayElement, w.descriptorType, w.descriptorCount});
+         for (uint32_t j = 0; j < w.descriptorCount; ++j) {
+             DescriptorValue value{};
+-            if (w.descriptorType <= 2) {
++            if (w.descriptorType <= 3) {
+                 if (!w.pImageInfo) return false;
+                 const auto& im = w.pImageInfo[j];
+                 // An immutable sampler is ignored. Transport its representation
+                 // without dereferencing it. The layout decides on the host.
+-                if (w.descriptorType != 2) std::memcpy(&value.object, &im.sampler, sizeof(value.object));
++                if (w.descriptorType <= 1) std::memcpy(&value.object, &im.sampler, sizeof(value.object));
+                 if (w.descriptorType != 0) {
+                     value.argument = im.imageView;
+                     value.range = im.imageLayout;
+                 }
+-            } else if (w.descriptorType == 4) {
++            } else if (w.descriptorType <= 5) {
+                 if (!w.pTexelBufferView) return false;
+                 value.object = w.pTexelBufferView[j];
+             } else {
+@@ -263,7 +263,7 @@
+     using namespace pntvk;
+     if (!cmd) return;
+     auto* obj = static_cast<CommandObject*>(cmd);
+-    if (bindPoint || !layout || !count || !sets || (offsets && !dynamicOffsets) ||
++    if (bindPoint > 1 || !layout || !count || !sets || (offsets && !dynamicOffsets) ||
+         first > kMaxBoundSets || count > kMaxBoundSets - first) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
+     const DescriptorBind req{layout, first, count, offsets, bindPoint};
+     const size_t set_bytes = count * sizeof(uint64_t);
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -485,6 +485,15 @@
+     pProps->limits.minUniformBufferOffsetAlignment = p.min_uniform_buffer_offset_alignment;
+     pProps->limits.minStorageBufferOffsetAlignment = p.min_storage_buffer_offset_alignment;
+     auto& l = pProps->limits;
++    l.maxComputeSharedMemorySize = p.compute.shared_memory;
++    l.maxComputeWorkGroupInvocations = p.compute.invocations;
++    for (unsigned i = 0; i < 3; ++i) {
++        l.maxComputeWorkGroupCount[i] = p.compute.counts[i];
++        l.maxComputeWorkGroupSize[i] = p.compute.sizes[i];
++    }
++    l.maxPerStageDescriptorStorageImages = p.compute.storage_images_per_stage;
++    l.maxDescriptorSetStorageImages = p.compute.storage_images_per_set;
++    if (p.compute.storage_images_per_set) l.storageImageSampleCounts = 1;
+     l.minMemoryMapAlignment = pntvk::kMapAlignment;
+     l.maxImageDimensionCube = p.descriptors.max_image_dimension_cube;
+     l.maxTexelBufferElements = p.descriptors.max_texel_buffer_elements;
+@@ -820,7 +829,7 @@
+     if (!device || !ci || !pImage) return VK_ERROR_INITIALIZATION_FAILED;
+     *pImage = 0;
+     // Mutable format and cube compatibility. No sparse or multisample resources.
+-    if ((ci->flags & ~0x18u) || ci->samples != 1 || ci->sharingMode || (ci->usage & ~0x17u))
++    if ((ci->flags & ~0x18u) || ci->samples != 1 || ci->sharingMode || (ci->usage & ~0x1fu))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+@@ -1175,6 +1184,7 @@
+     const uint64_t* pSignalSemaphores;
+ };
+ 
++#include "icd_compute.hpp"
+ #include "icd_graphics.hpp"
+ 
+ VkResult VKAPI_CALL pnt_vkCreateRenderPass(VkInstance device, const VkRenderPassCreateInfoAbi* ci, const void*, uint64_t* pRp) {
+@@ -1531,6 +1541,12 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreatePipelineLayout);
+     if (std::strcmp(name, "vkDestroyPipelineLayout") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyPipelineLayout);
++    if (std::strcmp(name, "vkCreateComputePipelines") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateComputePipelines);
++    if (std::strcmp(name, "vkCmdDispatch") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDispatch);
++    if (std::strcmp(name, "vkCmdDispatchIndirect") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDispatchIndirect);
+     if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateGraphicsPipelines);
+     if (std::strcmp(name, "vkDestroyPipeline") == 0)
+diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
+--- a/driver/vulkan/icd_graphics.hpp
++++ b/driver/vulkan/icd_graphics.hpp
+@@ -80,21 +80,20 @@
+             state.color_op > 4 || state.alpha_op > 4) return VK_ERROR_FEATURE_NOT_PRESENT;
+         if (!(state.dynamic_mask & 16)) std::memcpy(state.blend_constants, blend.blendConstants, sizeof(state.blend_constants));
+     }
+-    uint64_t vert = 0, frag = 0;
++    const VkPipelineShaderStageCreateInfoAbi* vert = nullptr;
++    const VkPipelineShaderStageCreateInfoAbi* frag = nullptr;
+     for (uint32_t i = 0; i < 2; ++i) {
+         const auto& stage = ci.pStages[i];
+-        if (stage.flags || !stage.pName || std::strcmp(stage.pName, "main") || stage.pSpecializationInfo)
+-            return VK_ERROR_FEATURE_NOT_PRESENT;
+-        if (stage.stage == 1) vert = stage.module;
+-        else if (stage.stage == 16) frag = stage.module;
++        if (stage.stage == 1) vert = &stage;
++        else if (stage.stage == 16) frag = &stage;
+     }
+-    if (!vert || !frag) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (!vert || !frag || !vert->module || !frag->module) return VK_ERROR_FEATURE_NOT_PRESENT;
+     // Pointers for dynamic states are ignored by Vulkan and may be null.
+     const auto vp = state.dynamic_mask & 1 ? VkViewportAbi{} : views.pViewports[0];
+     const auto sc = state.dynamic_mask & 2 ? VkRect2DAbi{} : views.pScissors[0];
+     const float width = state.dynamic_mask & 4 ? 1.0f : raster.lineWidth;
+     if (width != 1.0f) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    const pntvk::CreateGraphicsPipelineReq req{handle_of(device), ci.renderPass, ci.layout, vert, frag,
++    const pntvk::CreateGraphicsPipelineReq req{handle_of(device), ci.renderPass, ci.layout, vert->module, frag->module,
+                                               {vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth},
+                                               sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height,
+                                               ci.pInputAssemblyState->topology, raster.cullMode, raster.frontFace, width,
+@@ -104,6 +103,10 @@
+     if (vertices) {
+         query.append_bytes(vertices->pVertexBindingDescriptions, uint64_t(state.binding_count) * pntvk::kVertexBindingBytes);
+         query.append_bytes(vertices->pVertexAttributeDescriptions, uint64_t(state.attribute_count) * pntvk::kVertexAttributeBytes);
++    }
++    for (auto* stage : {vert, frag}) {
++        const auto rc = encode_stage(query, *stage);
++        if (rc != VK_SUCCESS) return rc;
+     }
+     return query.create(pntvk::Op::CreateGraphicsPipeline, out);
+ }
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -48,6 +48,7 @@
+     VkPhysicalDeviceMemoryProperties memory{};
+     u32 graphics_family = 0;
+     VkQueueFamilyProperties queue{};
++    bool compute() const { return queue.queueFlags & VK_QUEUE_COMPUTE_BIT; }
+ };
+ 
+ #include "mapped_memory.hpp"
+@@ -133,6 +134,7 @@
+ };
+ 
+ struct PipelineState {
++    bool compute = false;
+     std::vector<VertexAccess> attributes;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+@@ -159,6 +161,7 @@
+ #include "descriptors.hpp"
+ #include "submission.hpp"
+ #include "pipeline_cache.hpp"
++#include "compute.hpp"
+ 
+ struct VulkanDaemon final : ControlHandler, Backend {
+     Header* header = nullptr;
+@@ -241,9 +244,11 @@
+             queues.resize(qn);
+             // Only one graphics queue is created. Map its physical family to
+             // family zero in the ICD, including on devices with transfer first.
+-            const auto it = std::find_if(queues.begin(), queues.end(), [](const auto& q) {
+-                return q.queueCount && (q.queueFlags & VK_QUEUE_GRAPHICS_BIT);
++            auto graphics = [](const auto& q) { return q.queueCount && (q.queueFlags & VK_QUEUE_GRAPHICS_BIT); };
++            auto it = std::find_if(queues.begin(), queues.end(), [&](const auto& q) {
++                return graphics(q) && (q.queueFlags & VK_QUEUE_COMPUTE_BIT);
+             });
++            if (it == queues.end()) it = std::find_if(queues.begin(), queues.end(), graphics);
+             if (it == queues.end()) continue;
+             st->graphics_family = static_cast<u32>(it - queues.begin());
+             st->queue = *it;
+@@ -276,30 +281,51 @@
+     }
+ 
+     // Filter both resource queries through the same set of bridge features.
+-    // No depth, compressed textures, storage images or storage texel views.
++    // Do not assume shaderStorageImageExtendedFormats, depth or compression.
+     static FormatProperties format_properties(const PhysicalDeviceState& pd, u32 format) {
+         if (!format || format >= VK_FORMAT_D16_UNORM) return {};
+         VkFormatProperties p{};
+         vkGetPhysicalDeviceFormatProperties(pd.device, VkFormat(format), &p);
+-        constexpr VkFormatFeatureFlags images = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
++        VkFormatFeatureFlags images = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+             VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+-        constexpr VkFormatFeatureFlags buffers = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT |
+-            VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
++        VkFormatFeatureFlags buffers = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT | VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
++        if (pd.compute()) {
++            switch (format) {
++            case VK_FORMAT_R32G32B32A32_SFLOAT:
++            case VK_FORMAT_R16G16B16A16_SFLOAT:
++            case VK_FORMAT_R32_SFLOAT:
++            case VK_FORMAT_R8G8B8A8_UNORM:
++            case VK_FORMAT_R8G8B8A8_SNORM:
++            case VK_FORMAT_R32G32B32A32_SINT:
++            case VK_FORMAT_R16G16B16A16_SINT:
++            case VK_FORMAT_R8G8B8A8_SINT:
++            case VK_FORMAT_R32_SINT:
++            case VK_FORMAT_R32G32B32A32_UINT:
++            case VK_FORMAT_R16G16B16A16_UINT:
++            case VK_FORMAT_R8G8B8A8_UINT:
++            case VK_FORMAT_R32_UINT:
++                images |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
++                buffers |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
++                break;
++            default: break;
++            }
++        }
+         return {p.linearTilingFeatures & images, p.optimalTilingFeatures & images, p.bufferFeatures & buffers};
+     }
+ 
+     static ImageFormatReply image_format_properties(const PhysicalDeviceState& pd, const FormatQuery& req) {
+         constexpr ImageFormatReply unsupported{{}, VK_ERROR_FORMAT_NOT_SUPPORTED, 0};
+         constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+-                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+         constexpr u32 flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+         if (!req.usage || (req.usage & ~usage) || (req.flags & ~flags) || req.type > VK_IMAGE_TYPE_3D ||
+             req.tiling > VK_IMAGE_TILING_LINEAR) return unsupported;
+         const auto props = format_properties(pd, req.format);
+         const auto features = req.tiling == VK_IMAGE_TILING_LINEAR ? props.linear_features : props.optimal_features;
+         if (!features || ((req.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) ||
++            ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) ||
+             ((req.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))
+             return unsupported;
+         VkImageFormatProperties p{};
+@@ -424,6 +450,16 @@
+             p.min_uniform_buffer_offset_alignment = st->props.limits.minUniformBufferOffsetAlignment;
+             p.min_storage_buffer_offset_alignment = st->props.limits.minStorageBufferOffsetAlignment;
+             const auto& limits = st->props.limits;
++            if (st->compute()) {
++                p.compute.shared_memory = limits.maxComputeSharedMemorySize;
++                p.compute.invocations = limits.maxComputeWorkGroupInvocations;
++                for (unsigned i = 0; i < 3; ++i) {
++                    p.compute.counts[i] = limits.maxComputeWorkGroupCount[i];
++                    p.compute.sizes[i] = limits.maxComputeWorkGroupSize[i];
++                }
++                p.compute.storage_images_per_stage = std::min(kMaxSlotsPerSet, limits.maxPerStageDescriptorStorageImages);
++                p.compute.storage_images_per_set = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetStorageImages);
++            }
+             p.descriptors.max_image_dimension_cube = limits.maxImageDimensionCube;
+             p.descriptors.max_texel_buffer_elements = limits.maxTexelBufferElements;
+             p.descriptors.max_uniform_buffer_range = limits.maxUniformBufferRange;
+@@ -487,6 +523,7 @@
+             if (!st) return -1;
+             QueueFamilyPropsPayload p{};
+             p.queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT;
++            if (st->compute()) p.queue_flags |= VK_QUEUE_COMPUTE_BIT;
+             p.queue_count = 1;
+             p.min_image_transfer_granularity[0] = st->queue.minImageTransferGranularity.width;
+             p.min_image_transfer_granularity[1] = st->queue.minImageTransferGranularity.height;
+@@ -852,6 +889,7 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto dev = devices.get(req.device);
+             if (!dev || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers) return -1;
++            if ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !dev->physical->compute()) return -1;
+             VkImageCreateInfo ici{};
+             ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+             ici.flags = req.flags;
+@@ -1269,6 +1307,12 @@
+             vkDestroyPipelineLayout(st->device, st->layout, nullptr);
+             return 0;
+         }
++        case Op::CreateComputePipeline: {
++            const auto reply = create_compute(*this, {in, in_size});
++            out.resize(sizeof(reply));
++            std::memcpy(out.data(), &reply, sizeof(reply));
++            return 0;
++        }
+         case Op::CreateGraphicsPipeline: {
+             if (in_size < sizeof(CreateGraphicsPipelineReq)) return -1;
+             CreateGraphicsPipelineReq req{};
+@@ -1293,8 +1337,11 @@
+             RecordReader arrays{in + sizeof(req), u32(in_size - sizeof(req))};
+             std::vector<VkVertexInputBindingDescription> bindings;
+             std::vector<VkVertexInputAttributeDescription> attributes;
+-            if (!arrays.array(state.binding_count, bindings) || !arrays.array(state.attribute_count, attributes) || arrays.left ||
++            if (!arrays.array(state.binding_count, bindings) || !arrays.array(state.attribute_count, attributes) ||
+                 (state.dynamic_mask & ~31u) || (state.flags & ~3u)) return -1;
++            PipelineStageParameters parameters[2];
++            if (arrays.left && (!parameters[0].decode(arrays, stages[0]) || !parameters[1].decode(arrays, stages[1]) ||
++                                arrays.left)) return -1;
+             VkPipelineVertexInputStateCreateInfo vis{};
+             vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+             vis.vertexBindingDescriptionCount = state.binding_count;
+@@ -1505,7 +1552,8 @@
+             auto cs = command_buffers.get(req.cmd);
+             auto pl = pipelines.get(req.pipeline);
+             if (!cs || !pl || cs->owner_device != req.device || pl->owner_device != req.device) return -1;
+-            cs->usage.attributes = pl->attributes;
++            if (req.bind_point != (pl->compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS)) return -1;
++            if (!pl->compute) cs->usage.attributes = pl->attributes;
+             vkCmdBindPipeline(cs->cmd, static_cast<VkPipelineBindPoint>(req.bind_point), pl->pipeline);
+             return 0;
+         }
+diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
+--- a/driver/vulkan/memory_use.hpp
++++ b/driver/vulkan/memory_use.hpp
+@@ -93,7 +93,8 @@
+     std::unordered_map<u32, MemorySlice> vertices;
+     MemorySlice indices;
+     u32 index_size = 0;
+-    std::vector<AccessRanges> descriptors;
++    struct DescriptorAccess { AccessRanges reads, writes; };
++    std::vector<DescriptorAccess> descriptors[2];
+ 
+     void reset() {
+         reads.spans.clear();
+@@ -102,16 +103,22 @@
+         vertices.clear();
+         indices = {};
+         index_size = 0;
+-        descriptors.clear();
++        for (auto& bindings : descriptors) bindings.clear();
++    }
++
++    void use_descriptors(VkPipelineBindPoint point) {
++        // Only newly bound ranges need to be included again.
++        for (auto& set : descriptors[point]) {
++            for (const auto& slice : set.reads.spans) reads.add(slice);
++            for (const auto& slice : set.writes.spans) writes.add(slice);
++            set.reads.spans.clear();
++            set.writes.spans.clear();
++        }
+     }
+ 
+     void draw(bool indexed, bool indirect, u32 first = 0, u32 count = 0, u32 instance = 0, u32 instances = 0) {
+         if (!indirect && (!count || !instances)) return;
+-        // Only newly bound descriptor ranges need to be included again.
+-        for (auto& set : descriptors) {
+-            for (const auto& slice : set.spans) reads.add(slice);
+-            set.spans.clear();
+-        }
++        use_descriptors(VK_PIPELINE_BIND_POINT_GRAPHICS);
+         if (indexed && index_size)
+             reads.add(indirect ? indices : indices.sub(u64(first) * index_size, u64(count) * index_size));
+         for (const auto& a : attributes) {
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -52,6 +52,7 @@
+     VkCommandBuffer cmd;
+     u32 graphics_family;
+     CommandUsage& usage;
++    const VkPhysicalDeviceLimits* compute;
+ 
+     template<class T>
+     bool existing(Op op, RecordReader r) {
+@@ -214,9 +215,28 @@
+         case RecordOp::BindIndex: return existing<CmdBindIndexBufferReq>(Op::CmdBindIndexBuffer, r);
+         case RecordOp::SetViewport: return existing<CmdSetViewportReq>(Op::CmdSetViewport, r);
+         case RecordOp::SetScissor: return existing<CmdSetScissorReq>(Op::CmdSetScissor, r);
++        case RecordOp::Dispatch: {
++            DispatchReq q{};
++            if (!compute || !r.take(q) || r.left || q.x > compute->maxComputeWorkGroupCount[0] ||
++                q.y > compute->maxComputeWorkGroupCount[1] || q.z > compute->maxComputeWorkGroupCount[2]) return false;
++            if (q.x && q.y && q.z) usage.use_descriptors(VK_PIPELINE_BIND_POINT_COMPUTE);
++            vkCmdDispatch(cmd, q.x, q.y, q.z);
++            return true;
++        }
++        case RecordOp::DispatchIndirect: {
++            DispatchIndirectReq q{};
++            if (!compute || !r.take(q) || r.left || (q.offset & 3)) return false;
++            auto b = host.buffers.get(q.buffer);
++            if (!b || b->owner_device != batch.device || q.offset > b->size ||
++                sizeof(VkDispatchIndirectCommand) > b->size - q.offset) return false;
++            usage.reads.add(b->range.sub(q.offset, sizeof(VkDispatchIndirectCommand)));
++            usage.use_descriptors(VK_PIPELINE_BIND_POINT_COMPUTE);
++            vkCmdDispatchIndirect(cmd, b->buffer, q.offset);
++            return true;
++        }
+         case RecordOp::BindDescriptors: {
+             DescriptorBind q{};
+-            if (!r.take(q)) return false;
++            if (!r.take(q) || (q.bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && !compute)) return false;
+             auto layout = host.pipeline_layouts.get(q.layout);
+             if (!layout || layout->owner_device != batch.device || q.first > layout->set_count ||
+                 q.count > layout->set_count - q.first) return false;
+@@ -319,7 +339,8 @@
+     auto cs = host.command_buffers.get(batch.cmd);
+     auto dev = host.devices.get(batch.device);
+     if (!cs || !dev || cs->owner_device != batch.device || !cs->recording) return false;
+-    Replay<Host> replay{host, batch, cs->cmd, dev->queue_family, cs->usage};
++    Replay<Host> replay{host, batch, cs->cmd, dev->queue_family, cs->usage,
++                        dev->physical->compute() ? &dev->physical->props.limits : nullptr};
+     if (!batch.offset && batch.total == r.left && !cs->received) return replay.run(r.data);
+     if (batch.offset != cs->received || (batch.offset && cs->fragments.size() != batch.total)) return false;
+     if (!batch.offset) cs->fragments.resize(batch.total);
