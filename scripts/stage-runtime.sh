@@ -12,6 +12,17 @@ cp out/native/{libhondows,libhondows_child,libhondows_renderer,libhondows_vulkan
 cp out/guest/pntshell.exe "$raw/"
 cp out/guest/{pntaudio,pntd3d,pntgl,pntsxs,pntui,pntvk}{,64,32}.dll "$raw/"
 cp graphics/parallelwin-vulkan.json "$raw/"
+# Only the test host and its notices belong in an opt-in HAP. Applications
+# select the experimental DLLs in their own directory on the Windows side.
+if [[ -d "$raw/d3d12-licenses" ]]; then
+    python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$raw/d3d12-licenses"
+fi
+if [[ -n ${D3D12_LIBS:-} ]]; then
+    cp -R "$D3D12_LIBS/licenses" "$raw/d3d12-licenses"
+    cp "$D3D12_LIBS/arm64-v8a/libpw_d3d12_host.so" "$libs/"
+else
+    rm -f "$libs/libpw_d3d12_host.so"
+fi
 # Unsigned builds reuse the entry module. Never let a previous experimental
 # build silently override the Windows ICD in a subsequent default build.
 if [[ -d "$raw/zink-licenses" ]]; then

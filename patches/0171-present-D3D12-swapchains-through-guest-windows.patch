@@ -1,0 +1,166 @@
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -28,6 +28,7 @@
+ #include <unordered_set>
+ #include <vector>
+ 
++#include "../common/vk_dxgi.hpp"
+ #include "../common/vk_frame.hpp"
+ #include "../common/vk_protocol.hpp"
+ #include "daemon_loop.hpp"
+@@ -272,6 +273,25 @@
+     using D3D12Process = int (*)(PFN_vkGetInstanceProcAddr, const void *, uint32_t, void *, uint32_t *);
+     void *d3d12_library = nullptr;
+     D3D12Process d3d12_process = nullptr;
++    using D3D12Present = i32 (*)(u32, u32, u32, u32, u32, void*, u32);
++    D3D12Present d3d12_present = nullptr;
++
++    i32 present_dxgi(const u8* in, u32 bytes, std::vector<u8>& out) {
++        if (!d3d12_present || bytes != sizeof(DXGIPresent)) return -1;
++        DXGIPresent request;
++        std::memcpy(&request, in, sizeof(request));
++        if (!request.valid()) return -1;
++        const auto desc = request.frame();
++        // win32k has reserved the same mapping before sending the query.
++        const i32 status = frame.reserve(desc, true)
++            ? d3d12_present(request.queue, request.image, request.width, request.height,
++                            request.format, frame.data, desc.bytes())
++            : i32(0x8007000eu);  // E_OUTOFMEMORY
++        out.resize(sizeof(status));
++        std::memcpy(out.data(), &status, sizeof(status));
++        return 0;
++    }
++
+ 
+     i32 d3d12_query(const u8 *in, u32 size, std::vector<u8>& out) {
+         if (size < 64 || size > kMaxQueryBytes) return -1;
+@@ -281,6 +301,7 @@
+                 std::fprintf(stderr, "[pw12] host library unavailable: %s\n", dlerror());
+                 return -1;
+             }
++            d3d12_present = reinterpret_cast<D3D12Present>(dlsym(d3d12_library, "ParallelWinD3D12PresentV1"));
+             d3d12_process = reinterpret_cast<D3D12Process>(dlsym(d3d12_library, "ParallelWinD3D12ProcessV1"));
+         }
+         if (!d3d12_process) return -1;
+@@ -421,6 +442,7 @@
+     i32 on_query(Op op, const u8* in, u32 in_size, std::vector<u8>& out) override {
+         out.clear();
+ #if defined(__OHOS__) && defined(PW12_TEST)
++        if (static_cast<u32>(op) == kDXGIPresent) return present_dxgi(in, in_size, out);
+         if (static_cast<u32>(op) == 0x50573132u) return d3d12_query(in, in_size, out);
+ #endif
+         switch (op) {
+diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
+--- a/kernel/src/win32k/vulkan.cpp
++++ b/kernel/src/win32k/vulkan.cpp
+@@ -4,6 +4,7 @@
+ // supports clean shutdown / daemon-loss recovery.
+ #include "vulkan.hpp"
+ 
++#include "../../../driver/common/vk_dxgi.hpp"
+ #include "../../../driver/common/vk_frame.hpp"
+ #include "draw.hpp"
+ #include "dxgk.hpp"
+@@ -196,14 +197,15 @@
+     return st::SUCCESS;
+ }
+ 
+-i32 publish_frame(const PresentFrameReq& frame) {
+-    dxgk::wait_for_vertical_blank();  // FIFO, with the same refresh clock as DXGI
++i32 publish_frame(const PresentFrameReq& frame, bool stretch, u32 interval) {
++    for (u32 i = 0; i < interval; ++i) dxgk::wait_for_vertical_blank();
+     UserGuard lock;
+     auto* w = window(frame.hwnd);
+     if (!w) return kSurfaceLost;
+     const i32 width = i32(frame.width), height = i32(frame.height);
+-    if ((w->style() & WS_MINIMIZE) || w->client().width() != width || w->client().height() != height)
+-        return kOutOfDate;
++    const Rect client{0, 0, w->client().width(), w->client().height()};
++    if ((w->style() & WS_MINIMIZE) || client.empty() ||
++        (!stretch && (client.width() != width || client.height() != height))) return kOutOfDate;
+     Bitmap b;
+     b.width = width;
+     b.height = height;
+@@ -213,7 +215,7 @@
+     const u64 h = window_dc(w, false);
+     auto d = dc_get(h);
+     const bool valid = d && d->surface;
+-    if (valid) put_frame(*d, bounds, b, bounds, frame.format == 37 || frame.format == 43);
++    if (valid) put_frame(*d, client, b, bounds, frame.format == 37 || frame.format == 43);
+     if (h) release_dc(h);
+     return valid ? 0 : kSurfaceLost;
+ }
+@@ -238,12 +240,27 @@
+ 
+     const Op op = static_cast<Op>(hdr.op);
+     PresentFrameReq frame{};
+-    if (op == Op::PresentFrame) {
++#ifdef PW12_TEST
++    const bool dxgi = hdr.op == kDXGIPresent;
++#else
++    constexpr bool dxgi = false;
++#endif
++    u32 interval = 1;
++    if (dxgi) {
++        if (hdr.size != sizeof(DXGIPresent) || qb->out_size != sizeof(i32)) return st::INVALID_PARAMETER;
++        DXGIPresent request;
++        std::memcpy(&request, send_buf.data() + sizeof(hdr), sizeof(request));
++        if (!request.valid()) return st::INVALID_PARAMETER;
++        frame = request.frame();
++        interval = request.interval;
++    } else if (op == Op::PresentFrame) {
+         if (hdr.size < sizeof(frame) || qb->out_size != sizeof(i32)) return st::INVALID_PARAMETER;
+         std::memcpy(&frame, send_buf.data() + sizeof(hdr), sizeof(frame));
+         if (hdr.size != frame.packet_size() || !frame.bytes()) return st::INVALID_PARAMETER;
++    }
++    if (dxgi || op == Op::PresentFrame) {
+         if (!g_frame.reserve(frame, false)) {
+-            *gp<i32>(qb->out_ptr) = -1;  // VK_ERROR_OUT_OF_HOST_MEMORY, no work submitted
++            *gp<i32>(qb->out_ptr) = dxgi ? i32(0x8007000eu) : -1;
+             qb->bytes_written = sizeof(i32);
+             return st::SUCCESS;
+         }
+@@ -275,12 +292,14 @@
+         qb->bytes_written = 0;
+         return st::BUFFER_OVERFLOW;
+     }
+-    if (op == Op::PresentFrame) {
++    if (dxgi || op == Op::PresentFrame) {
+         if (reply.size != sizeof(i32)) return st::UNSUCCESSFUL;
+         i32 result;
+         std::memcpy(&result, recv_buf.data() + sizeof(reply), sizeof(result));
+         if (!result) {
+-            result = publish_frame(frame);
++            result = publish_frame(frame, dxgi, interval);
++            if (dxgi && result == kOutOfDate) result = 0x087a0001;  // DXGI_STATUS_OCCLUDED
++            if (dxgi && result == kSurfaceLost) result = i32(0x887a0001u);  // DXGI_ERROR_INVALID_CALL
+             std::memcpy(recv_buf.data() + sizeof(reply), &result, sizeof(result));
+         }
+     } else if (op == Op::ReleaseFrame) {
+diff --git a/driver/common/vk_dxgi.hpp b/driver/common/vk_dxgi.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/common/vk_dxgi.hpp
+@@ -0,0 +1,21 @@
++// Private DXGI packet. The two IDs belong to the queue and image in
++// this process's D3D12 daemon. No guest pointers cross into that daemon.
++#pragma once
++#include "vk_protocol.hpp"
++
++namespace pntvk {
++constexpr u32 kDXGIPresent = 0x50573150;
++struct DXGIPresent {
++    u64 hwnd;
++    u32 queue, image, width, height, format, interval;
++
++    bool valid() const {
++        return hwnd && queue && image && width && width <= 4096 && height && height <= 4096 &&
++               (format == 37 || format == 44) && interval <= 4;
++    }
++    PresentFrameReq frame() const {
++        return {0, 0, 0, hwnd, width, height, format, 0};
++    }
++};
++static_assert(sizeof(DXGIPresent) == 32);
++}  // namespace pntvk

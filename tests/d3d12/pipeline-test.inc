@@ -1,0 +1,174 @@
+#include "fixture.h"
+typedef HRESULT(WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
+                                      ID3DBlob **, ID3DBlob **);
+static serialize_fn serialize;
+static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12CommandAllocator *allocator,
+                         ID3D12GraphicsCommandList *list, ID3D12Fence *fence, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
+    unsigned errors = 0;
+    for (unsigned phase = 0; phase < 4; ++phase) {
+        const int compute = phase >= 2, dxil = phase != 0, persistent = phase == 3;
+        UINT64 value = 4 + phase;
+        TRACE("test %s%s start",
+              compute ? "compute DXIL"
+              : dxil  ? "draw DXIL"
+                      : "draw DXBC",
+              persistent ? " persistent" : "");
+        ULONGLONG start = GetTickCount64();
+        OK(ID3D12CommandAllocator_Reset(allocator));
+        OK(ID3D12GraphicsCommandList_Reset(list, allocator, NULL));
+        D3D12_ROOT_PARAMETER p[2] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
+                                     {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV}};
+        D3D12_ROOT_SIGNATURE_DESC root_desc = {.NumParameters = compute ? 2 : 0,
+                                               .pParameters = compute ? p : NULL};
+        ID3DBlob *blob = NULL;
+        ID3D12RootSignature *root = NULL;
+        ID3D12PipelineState *pipeline = NULL;
+        OK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
+        OK(ID3D12Device_CreateRootSignature(dev, 0, ID3D10Blob_GetBufferPointer(blob),
+                                            ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature,
+                                            (void **)&root));
+        ID3D10Blob_Release(blob);
+        const UINT width = 37, height = 23;
+        ID3D12Resource *dest = NULL, *src = NULL, *upload = NULL;
+        D3D12_HEAP_PROPERTIES props = {
+            .CreationNodeMask = 1, .VisibleNodeMask = 1, .Type = D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC buf = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+                                   .Width = 256,
+                                   .Height = 1,
+                                   .DepthOrArraySize = 1,
+                                   .MipLevels = 1,
+                                   .SampleDesc = {1, 0},
+                                   .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        D3D12_RANGE empty = {0, 0}, full = {0, 256};
+        D3D12_TEXTURE_COPY_LOCATION dst = {.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        UINT64 bytes = 256;
+        unsigned seed = 0x1000u * (phase + 1);
+        if (compute) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC c = {.pRootSignature = root,
+                                                   .CS = {transform_dxil, sizeof(transform_dxil)}};
+            OK(ID3D12Device_CreateComputePipelineState(dev, &c, &IID_ID3D12PipelineState, (void **)&pipeline));
+            buf.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
+                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                                                    &IID_ID3D12Resource, (void **)&src));
+            props.Type = D3D12_HEAP_TYPE_UPLOAD;
+            buf.Flags = 0;
+            OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
+                                                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                                    &IID_ID3D12Resource, (void **)&upload));
+            uint32_t *input = NULL;
+            OK(ID3D12Resource_Map(upload, 0, &empty, (void **)&input));
+            for (unsigned i = 0; i < 64; ++i)
+                input[i] = seed + i * 17;
+            if (!persistent)
+                ID3D12Resource_Unmap(upload, 0, &full);
+            ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
+            ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
+            ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(
+                list, 0, ID3D12Resource_GetGPUVirtualAddress(upload));
+            ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(
+                list, 1, ID3D12Resource_GetGPUVirtualAddress(src));
+            ID3D12GraphicsCommandList_Dispatch(list, 8, 1, 1);
+        } else {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {.pRootSignature = root};
+            d.VS = dxil ? (D3D12_SHADER_BYTECODE){dxil_vs, sizeof(dxil_vs)}
+                        : (D3D12_SHADER_BYTECODE){dxbc_vs, sizeof(dxbc_vs)};
+            d.PS = dxil ? (D3D12_SHADER_BYTECODE){dxil_ps, sizeof(dxil_ps)}
+                        : (D3D12_SHADER_BYTECODE){dxbc_ps, sizeof(dxbc_ps)};
+            d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            d.RasterizerState.DepthClipEnable = TRUE;
+            d.SampleMask = ~0u;
+            d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            d.NumRenderTargets = 1;
+            d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.SampleDesc.Count = 1;
+            OK(ID3D12Device_CreateGraphicsPipelineState(dev, &d, &IID_ID3D12PipelineState, (void **)&pipeline));
+            D3D12_RESOURCE_DESC color = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                         .Width = width,
+                                         .Height = height,
+                                         .DepthOrArraySize = 1,
+                                         .MipLevels = 1,
+                                         .Format = d.RTVFormats[0],
+                                         .SampleDesc = {1, 0},
+                                         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                         .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+            OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &color,
+                                                    D3D12_RESOURCE_STATE_RENDER_TARGET, NULL,
+                                                    &IID_ID3D12Resource, (void **)&src));
+            ID3D12Device_CreateRenderTargetView(dev, src, NULL, rtv);
+            ID3D12Device_GetCopyableFootprints(dev, &color, 0, 1, 0, &dst.PlacedFootprint, NULL, NULL, &bytes);
+            D3D12_VIEWPORT vp = {0, 0, width, height, 0, 1};
+            D3D12_RECT sc = {0, 0, width, height};
+            FLOAT magenta[4] = {1, 0, 1, 1};
+            ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv, magenta, 0, NULL);
+            ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
+            ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
+            ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
+            ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
+            ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, NULL);
+            ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+        }
+        props.Type = D3D12_HEAP_TYPE_READBACK;
+        buf.Width = bytes;
+        OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
+                                                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+                                                (void **)&dest));
+        D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                    .Transition = {.pResource = src,
+                                                   .Subresource = 0,
+                                                   .StateBefore = compute
+                                                                      ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                                                                      : D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                   .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
+        if (compute)
+            ID3D12GraphicsCommandList_CopyBufferRegion(list, dest, 0, src, 0, bytes);
+        else {
+            D3D12_TEXTURE_COPY_LOCATION source = {.pResource = src,
+                                                  .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            dst.pResource = dest;
+            ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &source, NULL);
+        }
+        OK(ID3D12GraphicsCommandList_Close(list));
+        ID3D12CommandList *cmd = (ID3D12CommandList *)list;
+        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
+        OK(ID3D12CommandQueue_Signal(queue, fence, value));
+        ULONGLONG deadline = GetTickCount64() + 5000;
+        UINT64 done = 0;
+        while ((done = ID3D12Fence_GetCompletedValue(fence)) < value && GetTickCount64() < deadline)
+            Sleep(1);
+        if (done != value) {
+            TRACE("FAIL fence=%llu", (unsigned long long)done);
+            return 2;
+        }
+        if (persistent)
+            ID3D12Resource_Unmap(upload, 0, &empty);
+        D3D12_RANGE r = {0, (SIZE_T)bytes};
+        uint32_t *data = NULL;
+        OK(ID3D12Resource_Map(dest, 0, &r, (void **)&data));
+        unsigned bad = 0;
+        if (compute) {
+            for (unsigned i = 0; i < 64; ++i)
+                bad += data[i] != 0x40200000u + (seed + i * 17) * 19u + i;
+        } else {
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x)
+                    bad += data[y * (dst.PlacedFootprint.Footprint.RowPitch / 4) + x] != 0xff00ff00u;
+        }
+        errors += bad;
+        TRACE("phase=%u count=%u first=%08x errors=%u ms=%llu", phase, compute ? 64 : width * height, data[0],
+              bad, (unsigned long long)(GetTickCount64() - start));
+        ID3D12Resource_Unmap(dest, 0, &empty);
+        if (upload)
+            ID3D12Resource_Release(upload);
+        ID3D12Resource_Release(dest);
+        ID3D12Resource_Release(src);
+        ID3D12PipelineState_Release(pipeline);
+        ID3D12RootSignature_Release(root);
+    }
+    TRACE("pipeline %s errors=%u", errors ? "FAIL" : "PASS", errors);
+    return !!errors;
+}

@@ -1,0 +1,25 @@
+--- a/meson.build
++++ b/meson.build
+@@ -141,12 +141,13 @@
+ endif
+ 
+ vkd3d_build = vcs_tag(
+-  command : ['git', 'describe', '--always', '--exclude=*', '--abbrev=15', '--dirty=0'],
++  # Pin the cache ABI to these patched sources, independent of any outer Git ref.
++  command : ['echo', get_option('pw12_build_id')],
+   input   : 'vkd3d_build.h.in',
+   output  : 'vkd3d_build.h')
+ 
+ vkd3d_version = vcs_tag(
+-  command : ['git', 'describe', '--always', '--tags', '--dirty=+'],
++  command : ['echo', meson.project_version()],
+   input   : 'vkd3d_version.h.in',
+   output  : 'vkd3d_version.h')
+ 
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -5,3 +5,4 @@
+ option('enable_renderdoc',        type : 'boolean', value : false)
+ option('enable_descriptor_qa',    type : 'boolean', value : false)
+ option('enable_trace',            type : 'combo',   value : 'auto', choices : ['false', 'true', 'auto'])
++option('pw12_build_id', type : 'string', value : '0')

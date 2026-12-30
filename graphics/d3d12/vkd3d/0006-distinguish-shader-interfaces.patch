@@ -1,0 +1,24 @@
+--- a/subprojects/dxil-spirv/dxil_converter.cpp
++++ b/subprojects/dxil-spirv/dxil_converter.cpp
+@@ -3432,7 +3432,9 @@
+ 			    type_id, builder.makeUintConstant(execution_mode_meta.stage_output_num_vertex, false), 0);
+ 		}
+ 
+-		auto variable_name = semantic_name;
++		// Keep the debug names of matching input and output semantics distinct.
++		// This only affects OpName. Location and semantic remapping stay unchanged.
++		auto variable_name = "out_" + semantic_name;
+ 		if (semantic_index != 0)
+ 		{
+ 			variable_name += "_";
+@@ -4081,7 +4083,9 @@
+ 			interpolation = DXIL::InterpolationMode::Linear;
+ 		}
+ 
+-		auto variable_name = semantic_name;
++		// Keep the debug names of matching input and output semantics distinct.
++		// This only affects OpName. Location and semantic remapping stay unchanged.
++		auto variable_name = "in_" + semantic_name;
+ 		if (semantic_index != 0)
+ 		{
+ 			variable_name += "_";

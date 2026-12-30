@@ -1,0 +1,103 @@
+/* A single completion pump per Windows process is enough for this test
+ * backend. The host registers a real vkd3d fence callback. Polling a
+ * completion bitmap avoids losing a reached value if a fence is rewound. */
+static SRWLOCK event_lock = SRWLOCK_INIT;
+static HANDLE event_handles[PW12_MAX_EVENT_SLOTS];
+static BOOL pump_running;
+static DWORD WINAPI event_pump(void *module) {
+    unsigned idle = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&event_lock);
+        unsigned pending = 0;
+        for (unsigned i = 0; i < PW12_MAX_EVENT_SLOTS; ++i)
+            pending += !!event_handles[i];
+        if (!pending) {
+            if (++idle >= 16) {
+                pump_running = FALSE;
+                ReleaseSRWLockExclusive(&event_lock);
+                FreeLibraryAndExitThread((HMODULE)module, 0);
+            }
+            ReleaseSRWLockExclusive(&event_lock);
+            Sleep(4);
+            continue;
+        }
+        idle = 0;
+        reply result;
+        HRESULT hr = rpc(MAKE(PW12_FENCE_EVENTS, 1), &result);
+        uint64_t mask = SUCCEEDED(hr) ? result.x : UINT64_MAX;
+        if (FAILED(hr))
+            pw_fault = 1;
+        for (unsigned i = 0; i < PW12_MAX_EVENT_SLOTS; ++i)
+            if (event_handles[i] && (mask & (1ull << i))) {
+                SetEvent(event_handles[i]);
+                CloseHandle(event_handles[i]);
+                event_handles[i] = NULL;
+            }
+        ReleaseSRWLockExclusive(&event_lock);
+        if (!mask)
+            Sleep(1);
+    }
+}
+static HRESULT register_event(obj *fence, uint64_t value, HANDLE handle) {
+    HANDLE copy = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &copy, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS))
+        return HRESULT_FROM_WIN32(GetLastError());
+    HRESULT hr = E_OUTOFMEMORY;
+    AcquireSRWLockExclusive(&event_lock);
+    unsigned i = 0;
+    while (i < PW12_MAX_EVENT_SLOTS && event_handles[i])
+        ++i;
+    if (i >= PW12_MAX_EVENT_SLOTS)
+        goto done;
+    if (!pump_running) {
+        HMODULE mod = NULL;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)(uintptr_t)event_pump, &mod)) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            goto done;
+        }
+        HANDLE worker = CreateThread(NULL, 0, event_pump, mod, 0, NULL);
+        if (!worker) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            FreeLibrary(mod);
+            goto done;
+        }
+        CloseHandle(worker);
+        pump_running = TRUE;
+    }
+    req r = MAKE(PW12_FENCE_ARM, fence->id);
+    r.a[0] = i;
+    r.x = value;
+    reply out;
+    hr = rpc(r, &out);
+    if (SUCCEEDED(hr)) {
+        if (out.a[0]) {
+            if (!SetEvent(copy))
+                hr = HRESULT_FROM_WIN32(GetLastError());
+        } else {
+            event_handles[i] = copy;
+            copy = NULL;
+        }
+    }
+done:
+    ReleaseSRWLockExclusive(&event_lock);
+    if (copy)
+        CloseHandle(copy);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE Fence_SetEventOnCompletion(ID3D12Fence *This, UINT64 value, HANDLE event) {
+    if (event)
+        return register_event(O, value, event);
+    HANDLE signal = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!signal)
+        return HRESULT_FROM_WIN32(GetLastError());
+    HRESULT hr = register_event(O, value, signal);
+    if (SUCCEEDED(hr)) {
+        if (WaitForSingleObject(signal, INFINITE) != WAIT_OBJECT_0)
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        else if (pw_fault)
+            hr = LOST;
+    }
+    CloseHandle(signal);
+    return hr;
+}

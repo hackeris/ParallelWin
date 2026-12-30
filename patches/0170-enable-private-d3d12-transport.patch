@@ -1,0 +1,65 @@
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -5,6 +5,9 @@
+ //
+ // Supports `pntvk --probe` to check Vulkan availability and print basic device info.
+ #include <fcntl.h>
++#if defined(__OHOS__) && defined(PW12_TEST)
++#include <dlfcn.h>
++#endif
+ #include <linux/futex.h>
+ #include <linux/memfd.h>
+ #include <poll.h>
+@@ -246,7 +249,42 @@
+         return true;
+     }
+ 
++#if defined(__OHOS__) && defined(PW12_TEST)
++    // Diagnostic transport. The application has to package the host library
++    // explicitly. Never open a path or dispatch an address supplied by a guest.
++    using D3D12Process = int (*)(PFN_vkGetInstanceProcAddr, const void *, uint32_t, void *, uint32_t *);
++    void *d3d12_library = nullptr;
++    D3D12Process d3d12_process = nullptr;
++
++    i32 d3d12_query(const u8 *in, u32 size, std::vector<u8>& out) {
++        if (size < 64 || size > kMaxQueryBytes) return -1;
++        if (!d3d12_library) {
++            d3d12_library = dlopen("libpw_d3d12_host.so", RTLD_NOW | RTLD_LOCAL);
++            if (!d3d12_library) {
++                std::fprintf(stderr, "[pw12] host library unavailable: %s\n", dlerror());
++                return -1;
++            }
++            d3d12_process = reinterpret_cast<D3D12Process>(dlsym(d3d12_library, "ParallelWinD3D12ProcessV1"));
++        }
++        if (!d3d12_process) return -1;
++        u32 n = kMaxQueryBytes;
++        out.resize(n);
++        if (d3d12_process(vkGetInstanceProcAddr, in, size, out.data(), &n) || n < 64 || n > kMaxQueryBytes) {
++            out.clear();
++            return -1;
++        }
++        out.resize(n);
++        return 0;
++    }
++#endif
++
+     ~VulkanDaemon() override {
++#if defined(__OHOS__) && defined(PW12_TEST)
++        if (d3d12_library) {
++            auto shutdown = reinterpret_cast<void (*)()>(dlsym(d3d12_library, "ParallelWinD3D12ShutdownV1"));
++            if (shutdown) shutdown();
++        }
++#endif
+         // The process ends with it, and the driver frees what programs left behind, devices too.
+         instance = VK_NULL_HANDLE;
+     }
+@@ -362,6 +400,9 @@
+ 
+     i32 on_query(Op op, const u8* in, u32 in_size, std::vector<u8>& out) override {
+         out.clear();
++#if defined(__OHOS__) && defined(PW12_TEST)
++        if (static_cast<u32>(op) == 0x50573132u) return d3d12_query(in, in_size, out);
++#endif
+         switch (op) {
+         case Op::Ping:
+             return 0;

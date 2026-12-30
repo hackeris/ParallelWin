@@ -1,0 +1,199 @@
+// Public D3D12 + DXGI window test. The test intentionally uses neither
+// driver headers nor private exports. Run next to the opt-in DLLs.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <initguid.h>
+#include <dxgi1_6.h>
+#include <d3d12.h>
+#include <cstdio>
+#include <cstring>
+
+#define REQUIRE(c)                                                                                                \
+    do {                                                                                                          \
+        if (!(c)) {                                                                                               \
+            std::printf("FAIL line=%d test=%s\n", __LINE__, #c);                                                  \
+            return 1;                                                                                             \
+        }                                                                                                         \
+    } while (0)
+#define CHECK(c)                                                                                                  \
+    do {                                                                                                          \
+        HRESULT hr_ = (c);                                                                                        \
+        if (hr_ != S_OK) {                                                                                        \
+            std::printf("FAIL line=%d hr=%08lx call=%s\n", __LINE__, hr_, #c);                                    \
+            return 1;                                                                                             \
+        }                                                                                                         \
+    } while (0)
+
+template <class T> struct Com {
+    T* ptr = nullptr;
+    ~Com() { reset(); }
+    void reset() {
+        if (ptr) {
+            ptr->Release();
+            ptr = nullptr;
+        }
+    }
+    T* operator->() const { return ptr; }
+};
+void pump() {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    std::puts("D3D12 DXGI flip test");
+    SetProcessDPIAware();
+    WNDCLASSW wc{};
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = L"ParallelWin.DXGIFLip";
+    REQUIRE(RegisterClassW(&wc));
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"D3D12", WS_VISIBLE | WS_POPUP, 116, 126, 321, 239, nullptr,
+                                nullptr, wc.hInstance, nullptr);
+    REQUIRE(hwnd != nullptr);
+    pump();
+    Com<IDXGIFactory4> factory;
+    Com<ID3D12Device> device;
+    Com<ID3D12CommandQueue> queue;
+    Com<ID3D12CommandAllocator> allocator;
+    Com<ID3D12GraphicsCommandList> list;
+    Com<ID3D12DescriptorHeap> heap;
+    Com<ID3D12Fence> fence;
+    Com<IDXGISwapChain1> first;
+    Com<IDXGISwapChain3> chain;
+    CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory.ptr)));
+    std::puts("factory ready");
+    Com<IDXGIAdapter1> primary;
+    CHECK(factory->EnumAdapters1(0, &primary.ptr));
+    DXGI_ADAPTER_DESC1 properties{};
+    CHECK(primary->GetDesc1(&properties));
+    std::printf("primary vendor=%x luid=%08lx:%08lx flags=%x\n", properties.VendorId,
+                properties.AdapterLuid.HighPart, properties.AdapterLuid.LowPart, properties.Flags);
+    REQUIRE(!(properties.Flags & DXGI_ADAPTER_FLAG_SOFTWARE));
+    CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device.ptr)));
+    D3D12_COMMAND_QUEUE_DESC q{};
+    CHECK(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue.ptr)));
+    CHECK(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&allocator.ptr)));
+    CHECK(device->CreateCommandList(0, q.Type, allocator.ptr, nullptr, IID_PPV_ARGS(&list.ptr)));
+    CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.ptr)));
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+    CHECK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap.ptr)));
+    auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
+    std::puts("device and queue ready");
+    DXGI_SWAP_CHAIN_DESC1 sc{};
+    sc.BufferCount = 2;
+    sc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sc.SampleDesc.Count = 1;
+    sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    CHECK(factory->CreateSwapChainForHwnd(queue.ptr, hwnd, &sc, nullptr, nullptr, &first.ptr));
+    CHECK(first->QueryInterface(IID_PPV_ARGS(&chain.ptr)));
+    first.reset();
+    CHECK(chain->GetDesc1(&sc));
+    std::printf("swap chain %ux%u, %u buffers\n", sc.Width, sc.Height, sc.BufferCount);
+    REQUIRE(sc.Width == 321 && sc.Height == 239 && sc.BufferCount == 2);
+    HANDLE ready = chain->GetFrameLatencyWaitableObject();
+    REQUIRE(ready != nullptr);
+    Com<ID3D12Device> same;
+    CHECK(chain->GetDevice(IID_PPV_ARGS(&same.ptr)));
+    REQUIRE(same.ptr == device.ptr);
+    same.reset();
+    Com<IDXGIFactory4> parent;
+    CHECK(chain->GetParent(IID_PPV_ARGS(&parent.ptr)));
+    REQUIRE(parent.ptr == factory.ptr);
+    parent.reset();
+    constexpr UINT frames = 12;
+    unsigned wrong = 0;
+    UINT n = 0;
+    const ULONGLONG start = GetTickCount64();
+    for (UINT frame = 0; frame < frames; frame++) {
+        if (frame) {
+            CHECK(allocator->Reset());
+            CHECK(list->Reset(allocator.ptr, nullptr));
+        }
+        if (frame == 4 || frame == 8) {
+            const bool bgra = frame == 4;
+            const UINT w = bgra ? 653 : 800, h = bgra ? 381 : 600;
+            REQUIRE(SetWindowPos(hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+            pump();
+            if (bgra)
+                CHECK(chain->ResizeBuffers(3, 0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, sc.Flags));
+            else
+                CHECK(chain->ResizeBuffers1(2, w / 2, h / 2, DXGI_FORMAT_R8G8B8A8_UNORM, sc.Flags, nullptr,
+                                            nullptr));
+            CHECK(chain->GetDesc1(&sc));
+            std::printf("resize %ux%u format %u buffers %u\n", sc.Width, sc.Height, sc.Format, sc.BufferCount);
+            REQUIRE(sc.Width == (bgra ? w : w / 2) && sc.Height == (bgra ? h : h / 2));
+            n = 0;
+        }
+        REQUIRE(WaitForSingleObject(ready, 1000) == WAIT_OBJECT_0);
+        CHECK(chain->Present(0, DXGI_PRESENT_TEST));
+        REQUIRE(chain->GetCurrentBackBufferIndex() == n);
+        Com<ID3D12Resource> buffer;
+        CHECK(chain->GetBuffer(n, IID_PPV_ARGS(&buffer.ptr)));
+        if (!frame) {
+            REQUIRE(chain->ResizeBuffers(2, 133, 99, DXGI_FORMAT_UNKNOWN, sc.Flags) == DXGI_ERROR_INVALID_CALL);
+            REQUIRE(chain->Present(5, 0) == DXGI_ERROR_INVALID_CALL);
+        }
+        D3D12_RESOURCE_DESC desc = buffer->GetDesc();
+        REQUIRE(desc.Width == sc.Width && desc.Height == sc.Height && desc.Format == sc.Format);
+        device->CreateRenderTargetView(buffer.ptr, nullptr, rtv);
+        D3D12_RESOURCE_BARRIER step{};
+        step.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        step.Transition.pResource = buffer.ptr;
+        step.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        step.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        list->ResourceBarrier(1, &step);
+        const float color[4] = {float(frame % 3 == 0), float(frame % 3 == 1), float(frame % 3 == 2), 1.f};
+        list->ClearRenderTargetView(rtv, color, 0, nullptr);
+        step.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        step.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        list->ResourceBarrier(1, &step);
+        CHECK(list->Close());
+        ID3D12CommandList* work[] = {list.ptr};
+        queue->ExecuteCommandLists(1, work);
+        DXGI_PRESENT_PARAMETERS options{};
+        if (frame % 2)
+            CHECK(chain->Present1(1, 0, &options));
+        else
+            CHECK(chain->Present(0, 0));
+        CHECK(queue->Signal(fence.ptr, frame + 1));
+        const auto begin = GetTickCount64();
+        while (fence->GetCompletedValue() < frame + 1 && GetTickCount64() - begin < 2000)
+            Sleep(1);
+        REQUIRE(fence->GetCompletedValue() == frame + 1);
+        pump();
+        RECT r{};
+        REQUIRE(GetClientRect(hwnd, &r));
+        HDC dc = GetDC(hwnd);
+        REQUIRE(dc);
+        const auto expected = RGB(color[0] * 255, color[1] * 255, color[2] * 255);
+        const COLORREF actual[] = {GetPixel(dc, 3, 3), GetPixel(dc, r.right / 2, r.bottom / 2),
+                                   GetPixel(dc, r.right - 4, r.bottom - 4)};
+        ReleaseDC(hwnd, dc);
+        for (auto c : actual)
+            if (c != expected)
+                wrong++;
+        std::printf("frame %u index=%u color=%06lx/%06lx/%06lx expected=%06lx\n", frame, n, actual[0], actual[1],
+                    actual[2], expected);
+        n = (n + 1) % sc.BufferCount;
+        REQUIRE(chain->GetCurrentBackBufferIndex() == n);
+        UINT count = 0;
+        CHECK(chain->GetLastPresentCount(&count));
+        REQUIRE(count == frame + 1);
+    }
+    std::printf("frames=%u samples=%u mismatches=%u ms=%llu\n", frames, 3 * frames, wrong,
+                GetTickCount64() - start);
+    REQUIRE(DestroyWindow(hwnd));
+    REQUIRE(FAILED(chain->Present(0, DXGI_PRESENT_TEST)));
+    CloseHandle(ready);
+    chain.reset();
+    REQUIRE(!wrong);
+    std::puts("D3D12_DXGI_OK");
+    return 0;
+}

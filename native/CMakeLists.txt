@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(hondows_native LANGUAGES CXX ASM)
 option(WITH_ZINK "Build the experimental WGL to Mesa bridge" OFF)
+option(WITH_D3D12_TEST "Enable the application-local D3D12 test transport" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -72,5 +73,9 @@ add_library(hondows_vulkan SHARED
     ${POCKETNT_SOURCE}/driver/vulkan/server_dispatch.cpp
     ${POCKETNT_SOURCE}/driver/vulkan/triangle.cpp)
 set_target_properties(hondows_vulkan PROPERTIES CXX_VISIBILITY_PRESET hidden)
+if(WITH_D3D12_TEST)
+    target_compile_definitions(nt_kernel PRIVATE PW12_TEST=1)
+    target_compile_definitions(hondows_vulkan PRIVATE PW12_TEST=1)
+endif()
 target_link_options(hondows_vulkan PRIVATE -Wl,--exclude-libs,ALL)
 target_link_libraries(hondows_vulkan PRIVATE vulkan)

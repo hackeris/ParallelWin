@@ -1,0 +1,78 @@
+--- a/libs/vkd3d/shaders/cs_resolve_query.comp
++++ b/libs/vkd3d/shaders/cs_resolve_query.comp
+@@ -1,6 +1,6 @@
+ #version 450
+ 
+-#extension GL_ARB_gpu_shader_int64 : require
++
+ 
+ layout(local_size_x = 64) in;
+ 
+@@ -8,12 +8,12 @@
+ 
+ layout(std430, binding = 0)
+ buffer dst_queries_t {
+-  uint64_t dst_queries[];
++  uvec2 dst_queries[];
+ };
+ 
+ layout(std430, binding = 1)
+ readonly buffer src_queries_t {
+-  uint64_t src_queries[];
++  uvec2 src_queries[];
+ };
+ 
+ struct query_map_entry_t {
+@@ -42,7 +42,7 @@
+   // The query map is an array of linked lists, with the
+   // first query_count entries guaranteed to be list heads
+   query_map_entry_t entry = map.entries[thread_id + entry_offset];
+-  uint64_t dst_data[c_field_count];
++  uvec2 dst_data[c_field_count];
+ 
+   // By copying the first query we get the reset for free
+   for (uint i = 0; i < c_field_count; i++)
+@@ -53,7 +53,12 @@
+     entry = map.entries[entry.next + entry_offset];
+ 
+     for (uint i = 0; i < c_field_count; i++)
+-      dst_data[i] += src_queries[c_field_count * entry.src_index + i];
++      {
++        uvec2 a = dst_data[i];
++        uvec2 b = src_queries[c_field_count * entry.src_index + i];
++        uint lo = a.x + b.x;
++        dst_data[i] = uvec2(lo, a.y + b.y + uint(lo < a.x));
++      }
+   }
+ 
+   // dst_index has the same value for all entries in the list
+--- a/libs/vkd3d/shaders/cs_resolve_binary_queries.comp
++++ b/libs/vkd3d/shaders/cs_resolve_binary_queries.comp
+@@ -1,17 +1,17 @@
+ #version 450
+ 
+-#extension GL_ARB_gpu_shader_int64 : require
++
+ 
+ layout(local_size_x = 64) in;
+ 
+ layout(std430, binding = 0)
+ writeonly buffer dst_buffer_t {
+-  uint64_t dst_queries[];
++  uvec2 dst_queries[];
+ };
+ 
+ layout(std430, binding = 1)
+ readonly buffer src_buffer_t {
+-  uint64_t src_queries[];
++  uvec2 src_queries[];
+ };
+ 
+ layout(push_constant)
+@@ -25,5 +25,5 @@
+   uint thread_id = gl_GlobalInvocationID.x;
+ 
+   if (thread_id < query_count)
+-    dst_queries[dst_index + thread_id] = min(src_queries[src_index + thread_id], uint64_t(1u));
++    dst_queries[dst_index + thread_id] = uvec2(uint(any(notEqual(src_queries[src_index + thread_id], uvec2(0u)))), 0u);
+ }

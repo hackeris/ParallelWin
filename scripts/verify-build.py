@@ -20,6 +20,29 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
     for library in ("libhondows.so", "libhondows_child.so", "libhondows_renderer.so", "libhondows_vulkan.so"):
         path = f"libs/arm64-v8a/{library}"
         verify_arm64(hap.read(path), 3, path)
+    d3d12_host = "libs/arm64-v8a/libpw_d3d12_host.so"
+    d3d12_notices = "resources/rawfile/d3d12-licenses/"
+    d3d12 = os.environ.get("D3D12_LIBS")
+    has_transport = b"ParallelWinD3D12ProcessV1" in hap.read("libs/arm64-v8a/libhondows_vulkan.so")
+    if bool(d3d12) != has_transport:
+        raise SystemExit("Unexpected D3D12 transport configuration in the Vulkan service")
+    if d3d12:
+        data = hap.read(d3d12_host)
+        verify_arm64(data, 3, d3d12_host)
+        exports = subprocess.check_output([readelf, "--dyn-syms", "--wide", "-"], input=data).decode()
+        for symbol in ("ParallelWinD3D12ProcessV1", "ParallelWinD3D12ShutdownV1", "ParallelWinD3D12PresentV1"):
+            if not any(line.endswith(" " + symbol) and "GLOBAL" in line and "UND" not in line
+                       for line in exports.splitlines()):
+                raise SystemExit(f"Missing D3D12 host entry point: {symbol}")
+        notices = Path(d3d12) / "licenses"
+        for name in ("sources.json", "vkd3d-proton/COPYING", "vkd3d-proton/LICENSE"):
+            if not (notices / name).is_file():
+                raise SystemExit(f"Missing D3D12 notice: {name}")
+        for file in notices.rglob("*"):
+            if file.is_file() and hap.read(d3d12_notices + file.relative_to(notices).as_posix()) != file.read_bytes():
+                raise SystemExit(f"Unexpected D3D12 notice: {file.name}")
+    elif d3d12_host in hap.namelist() or any(name.startswith(d3d12_notices) for name in hap.namelist()):
+        raise SystemExit("Default build contains D3D12 test files")
     zink_libraries = ("libEGL_hondows.so", "libgallium-25.0.1.so", "libc++_shared.so")
     zink = bool(os.environ.get("ZINK_LIBS"))
     if zink:

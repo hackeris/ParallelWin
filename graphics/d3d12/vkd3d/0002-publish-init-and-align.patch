@@ -1,0 +1,61 @@
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1406,7 +1406,35 @@
+ 
+     if (!(info->heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) &&
+             !(vkd3d_config_flags & VKD3D_CONFIG_FLAG_MEMORY_ALLOCATOR_SKIP_CLEAR))
++    {
++        const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++        const struct vkd3d_device_memory_allocation *backing = &allocation->device_allocation;
++        VkDeviceSize atom = device->device_info.properties2.properties.limits.nonCoherentAtomSize;
++        VkMappedMemoryRange range;
++        VkResult vr;
++
+         vkd3d_memory_allocator_clear_allocation(allocator, device, allocation);
++
++        /* Clearing mapped memory with memset is a host write even if this is
++         * a READBACK resource. Publish it before the GPU can overwrite it.
++         * Otherwise a dirty CPU line can evict zeros over a completed copy. */
++        if (allocation->cpu_address && !info->host_ptr &&
++                !(device->memory_properties.memoryTypes[backing->vk_memory_type].propertyFlags &
++                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
++        {
++            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++            range.pNext = NULL;
++            range.memory = backing->vk_memory;
++            range.offset = allocation->offset & ~(atom - 1);
++            range.size = min(align(allocation->offset + allocation->resource.size, atom), backing->size) - range.offset;
++            if ((vr = VK_CALL(vkFlushMappedMemoryRanges(device->vk_device, 1, &range))) < 0)
++            {
++                vkd3d_free_memory(device, allocator, allocation);
++                memset(allocation, 0, sizeof(*allocation));
++                return hresult_from_vk_result(vr);
++            }
++        }
++    }
+ 
+     return hr;
+ }
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -1539,10 +1539,20 @@
+ 
+     if (range)
+     {
++        if (range->End > resource->desc.Width)
++            return false;
+         vk_mapped_range->offset += range->Begin;
+         vk_mapped_range->size = range->End - range->Begin;
+     }
+ 
++    /* D3D12 ranges are byte-granular. Vulkan offsets are atom aligned and
++     * the size can end on the final byte of the complete memory object. */
++    {
++        VkDeviceSize atom = device->device_info.properties2.properties.limits.nonCoherentAtomSize;
++        VkDeviceSize end = vk_mapped_range->offset + vk_mapped_range->size;
++        vk_mapped_range->offset &= ~(atom - 1);
++        vk_mapped_range->size = min(align(end, atom), resource->mem.device_allocation.size) - vk_mapped_range->offset;
++    }
+     return true;
+ }
+ 

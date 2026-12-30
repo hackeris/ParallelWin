@@ -1,0 +1,81 @@
+{
+  "vkd3d-proton": {
+    "version": "2.6",
+    "repositories": [
+      {
+        "path": ".",
+        "url": "https://github.com/HansKristian-Work/vkd3d-proton.git",
+        "revision": "3e5aab6fb3e18f81a71b339be4cb5cdf55140980",
+        "licenses": [
+          "AUTHORS",
+          "COPYING",
+          "LICENSE"
+        ]
+      },
+      {
+        "path": "subprojects/SPIRV-Headers",
+        "url": "https://github.com/KhronosGroup/SPIRV-Headers.git",
+        "revision": "ae217c17809fadb232ec94b29304b4afcd417bb4",
+        "licenses": [
+          "LICENSE"
+        ]
+      },
+      {
+        "path": "subprojects/Vulkan-Headers",
+        "url": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+        "revision": "83e1a9ed8ce289cebb1c02c8167d663dc1befb24",
+        "licenses": [
+          "LICENSE.txt"
+        ]
+      },
+      {
+        "path": "subprojects/dxil-spirv",
+        "url": "https://github.com/HansKristian-Work/dxil-spirv.git",
+        "revision": "b537bbb91bccdbc695cb7e5211d608f8d1c205bd",
+        "licenses": [
+          "LICENSE"
+        ]
+      },
+      {
+        "path": "subprojects/dxil-spirv/third_party/SPIRV-Cross",
+        "url": "https://github.com/KhronosGroup/SPIRV-Cross.git",
+        "revision": "bab4e5911b1bfa5a86bc80006b7301ae48363844",
+        "licenses": [
+          "LICENSE",
+          "LICENSES"
+        ]
+      },
+      {
+        "path": "subprojects/dxil-spirv/third_party/SPIRV-Tools",
+        "url": "https://github.com/KhronosGroup/SPIRV-Tools.git",
+        "revision": "2d12367ced2dd34444822340070b4545ae7c02f1",
+        "licenses": [
+          "LICENSE"
+        ]
+      },
+      {
+        "path": "subprojects/dxil-spirv/third_party/spirv-headers",
+        "url": "https://github.com/KhronosGroup/SPIRV-Headers.git",
+        "revision": "ae217c17809fadb232ec94b29304b4afcd417bb4",
+        "licenses": [
+          "LICENSE"
+        ]
+      }
+    ]
+  },
+  "optional-gamepunk": {
+    "revision": "928727072a8574425edfa925d05ad48717a94f18",
+    "sha256": {
+      "guest/vulkan/descriptor-spirv.c": "499c01e0901350ca46f9edb5e4e241fff3c0aebbb6f8b3f20e49a4354e4c5eca",
+      "guest/vulkan/descriptor-spirv.h": "651091bbf1a038828dd52213bf4567690de170949fc33854357843fbb309ba99",
+      "guest/vulkan/descriptor-spirv-internal.h": "92a476a444e9d47398a3991706ac8ea8943df236c5253ae294613bcff8409150",
+      "guest/vulkan/descriptor-map.h": "a8846328912aaa13d097a181b45eb1b4d3bdfce7913c21eb4e10e956820a0b1e",
+      "guest/vulkan/descriptor-texel-spirv.c": "4168598aeca30f14f852a5203c2e7a78149a5b073e8c936eae86c240c32c6e71"
+    }
+  },
+  "dxc-linux-x86_64": {
+    "version": "v1.8.2505.1",
+    "url": "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/linux_dxc_2025_07_14.x86_64.tar.gz",
+    "sha256": "f2213da1fc99dc8778c8823078e16ba97c7f80f86a1d4520ab1adf4b462bc48c"
+  }
+}
