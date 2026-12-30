@@ -25,8 +25,9 @@ static HRESULT STDMETHODCALLTYPE Device_CreateQueryHeap(ID3D12Device *This, cons
 static cmd *record_query(obj *list, unsigned op, ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT first,
                          UINT count) {
     obj *h = (obj *)heap;
-    if (list->list.type != D3D12_COMMAND_LIST_TYPE_DIRECT || !kind_of(h, PW12_QUERY_HEAP) ||
-        first >= h->queries.count || count > h->queries.count - first ||
+    if ((list->list.type != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+         !(list->list.type == D3D12_COMMAND_LIST_TYPE_COMPUTE && type == D3D12_QUERY_TYPE_TIMESTAMP)) ||
+        !kind_of(h, PW12_QUERY_HEAP) || first >= h->queries.count || count > h->queries.count - first ||
         (h->queries.type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP
              ? type != D3D12_QUERY_TYPE_TIMESTAMP || op == PW12_BEGIN_QUERY
              : type != D3D12_QUERY_TYPE_BINARY_OCCLUSION && type != D3D12_QUERY_TYPE_OCCLUSION)) {

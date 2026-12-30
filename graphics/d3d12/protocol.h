@@ -45,6 +45,11 @@
 #define PW12_SAMPLED_DEPTH 65536u
 #define PW12_STENCIL_REFERENCE 131072u
 #define PW12_LIST_GROUPS 262144u
+/* Before this feature, creation ignored the queue and allocator types.
+ * The list itself inherits its allocator's type. */
+#define PW12_COPY_QUEUES 524288u
+#define PW12_PLACED_TEXTURES 1048576u
+#define PW12_ASYNC_QUEUES 2097152u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
 #define PW12_UPLOAD_BYTES (2u << 20)
@@ -132,10 +137,19 @@ enum pw12_op {
      * pitch and row width. The data always starts at staging offset 0. */
     PW12_PUBLISH_SHARED,
     /* a[0] = number of entries in an occlusion query heap, a[1] = node mask. */
-    PW12_QUERY_HEAP
+    PW12_QUERY_HEAP,
+    /* DEFAULT heap for non-RT/DS textures. x is the requested byte count.
+     * PW12_SAMPLED images pass this heap ID in a[5] and heap offset in y,
+     * or both zero when committed. a[6] requests 4 KiB placement. */
+    PW12_MEMORY_HEAP,
+    /* Queue id waits for fence a[0] to reach x, without a CPU wait.
+     * PW12_BUFFER can supply an explicit initial state in a[0] when a[1]=1. */
+    PW12_WAIT
 };
 /* The supported resource subset uses 2D textures or untyped buffers
- * (format=0). Single sample, no arrays, normal placement alignment. */
+ * (format=0). Single sample, no arrays. The wire-only high bit in
+ * flags requests small placement and is stripped before native calls. */
+#define PW12_SMALL_ALIGNMENT (1u << 31)
 struct pw12_allocation {
     uint32_t width, height;
     uint16_t format, mips;
@@ -203,7 +217,11 @@ enum pw12_command {
     /* List boundaries in one EXECUTE. The first list uses the request
      * header as usual. Later ones carry id, allocator in other, initial
      * PSO in aux, allocator epoch in a[0:1] and list serial in offset. */
-    PW12_NEXT_LIST
+    PW12_NEXT_LIST,
+    /* Optional placed texture to deactivate in other, activated ID in id. */
+    PW12_ALIAS_BARRIER,
+    /* Optional resource ID, zero covers all UAVs. */
+    PW12_UAV_BARRIER
 };
 /* PW12_SERIALIZE uses one (type, register) pair per parameter beginning
  * at a[2]. Each 32-bit lane of x holds flags or a root constant count.

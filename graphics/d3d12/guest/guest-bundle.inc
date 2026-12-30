@@ -126,8 +126,9 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ExecuteBundle(ID3D12GraphicsCo
     if (O->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
         return;
     obj *bundle = (obj *)command_list;
-    if (O->list.closed || !kind_of(bundle, PW12_LIST) || bundle->list.type != D3D12_COMMAND_LIST_TYPE_BUNDLE ||
-        FAILED(bundle->fault) || !bundle->list.closed || !bundle->list.bundle_allocator ||
+    if (O->list.type != D3D12_COMMAND_LIST_TYPE_DIRECT || O->list.closed || !kind_of(bundle, PW12_LIST) ||
+        bundle->list.type != D3D12_COMMAND_LIST_TYPE_BUNDLE || FAILED(bundle->fault) || !bundle->list.closed ||
+        !bundle->list.bundle_allocator ||
         bundle->list.bundle_allocator->allocator.epoch != bundle->list.epoch ||
         (bundle->list.heaps_set &&
          (bundle->list.heap != O->list.heap || bundle->list.sampler_heap != O->list.sampler_heap))) {

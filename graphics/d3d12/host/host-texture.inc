@@ -491,18 +491,26 @@ static HRESULT write_views(const request *r, const uint8_t *data, unsigned bytes
 /* Source and destination coordinates are in texels. The placed footprint
  * describes the caller's layout, which can differ from both the selected
  * rectangle and the image extent. No intermediate image is necessary. */
-static HRESULT validate_texture_copy(const command *c, struct slot *img, struct batch *batch,
-                                     const uint32_t *states) {
+/* Single-plane color textures admit implicit COPY and shader reads,
+ * but depth-stencil allocations always need explicit transitions. */
+static int image_use(struct slot *img, uint32_t *states, uint8_t *promoted, uint32_t access) {
+    if (depth_format(img->format))
+        return states[img - slots] == access;
+    return implicit_use(img, states, promoted, access);
+}
+static HRESULT validate_texture_copy(const command *c, struct slot *img, struct batch *batch, uint32_t *states,
+                                     uint8_t *promoted) {
     unsigned flags = c->a[1];
     bool destination = flags & (PW12_COPY_UPLOAD | PW12_COPY_IMAGE);
     struct slot *other = get(c->other, (flags & PW12_COPY_IMAGE) ? PW12_IMAGE
                                        : destination             ? PW12_UPLOAD
                                                                  : PW12_READBACK);
     if (!other || c->aux != copy_layout(img->format) || (!valid_color(img->format) && !c->aux) ||
-        states[img - slots] !=
-            (destination ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
+        !image_use(img, states, promoted,
+                   destination ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
         ((flags & PW12_COPY_IMAGE) &&
-         (other->format != img->format || states[other - slots] != D3D12_RESOURCE_STATE_COPY_SOURCE)) ||
+         (other->format != img->format ||
+          !image_use(other, states, promoted, D3D12_RESOURCE_STATE_COPY_SOURCE))) ||
         !pw12_valid_copy(c, img->w, img->h, other->w, other->h))
         return E_INVALIDARG;
     batch->pinned[other - slots] = 1;

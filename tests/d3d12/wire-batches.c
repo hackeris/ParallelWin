@@ -294,6 +294,179 @@ static void check_list_groups(uint32_t queue, uint32_t upload, uint32_t read) {
     drop(a);
     puts("D3D12_LIST_GROUPS_OK");
 }
+/* Allocation metadata and queue types must be checked even for requests
+ * that do not pass through the PE's interface checks. */
+static void check_placements(uint32_t direct, uint32_t upload, uint32_t read) {
+    enum { copy_type = 3, color = 28, dest = 0x400, source = 0x800 };
+    reject((request){.op = PW12_QUEUE, .id = 1, .a = {0, 9}}, NULL, 0);
+    reject((request){.op = PW12_ALLOC, .id = 1, .a = {9}}, NULL, 0);
+    reject((request){.op = PW12_MEMORY_HEAP, .id = 1, .x = UINT64_MAX}, NULL, 0);
+    struct pw12_allocation bad = {1024, 1024, color, 1, PW12_SMALL_ALIGNMENT};
+    reject((request){.op = PW12_ALLOCATIONS, .id = 1, .a = {1}}, &bad, sizeof(bad));
+
+    uint32_t q = create((request){.op = PW12_QUEUE, .a = {0, copy_type}});
+    uint32_t a = create((request){.op = PW12_ALLOC, .a = {copy_type}});
+    uint32_t b = create((request){.op = PW12_ALLOC});
+    uint32_t list = create((request){.op = PW12_LIST, .a = {a}});
+    uint32_t other = create((request){.op = PW12_LIST, .a = {b}});
+    uint32_t fence = create((request){.op = PW12_FENCE});
+    uint32_t heap = create((request){.op = PW12_MEMORY_HEAP, .x = 65536});
+    request place = {.op = PW12_IMAGE, .id = 1, .a = {1, 1, color, 0, PW12_SAMPLED, heap}};
+    place.y = 1;
+    reject(place, NULL, 0);
+    place.y = UINT64_MAX;
+    reject(place, NULL, 0);
+    place.y = 0;
+    uint32_t image = create(place);
+    reject(place, NULL, 0); /* A live placement occupies the region. */
+    drop(image);
+    uint32_t replacement = create(place);
+    drop(heap);
+    reject(place, NULL, 0); /* The public heap ID has expired. */
+
+    request execute = {.op = PW12_EXECUTE, .id = q, .a = {list, 1, 0, 0, a}, .y = 1};
+    command alias = {.op = PW12_ALIAS_BARRIER, .id = image};
+    reject(execute, &alias, sizeof(alias)); /* Expired image. */
+    alias.id = replacement;
+    reject((request){.op = PW12_EXECUTE, .id = direct, .a = {list, 1}}, &alias, sizeof(alias));
+    reject((request){.op = PW12_EXECUTE, .id = q, .a = {list, 1, 0, 0, b}, .y = 2}, &alias, sizeof(alias));
+    command group[] = {alias, {.op = PW12_NEXT_LIST, .id = other, .other = b, .offset = 1}};
+    reject((request){.op = PW12_EXECUTE, .id = q, .a = {list, 2, 0, 0, a}, .y = 2}, group, sizeof(group));
+    command illegal = {.op = PW12_TRANSITION, .id = replacement, .a = {0, 0x80}};
+    execute.y = 3;
+    reject(execute, &illegal, sizeof(illegal));
+    illegal = (command){.op = PW12_TOPOLOGY, .a = {4}};
+    reject(execute, &illegal, sizeof(illegal));
+
+    uint32_t word = 0x25f03d89u;
+    accepted((request){.op = PW12_PUBLISH, .id = upload}, &word, sizeof(word));
+    command write = {.op = PW12_COPY_TEXTURE, .id = replacement, .other = upload, .a = {256, PW12_COPY_UPLOAD}};
+    command fetch = {.op = PW12_COPY_TEXTURE, .id = replacement, .other = read, .a = {256}};
+    execute.a[1] = 2;
+    execute.y = 4;
+    command writes[] = {alias, write};
+    accepted(execute, writes, sizeof(writes));
+    complete(q, fence, 1);
+    request draw = {.op = PW12_EXECUTE, .id = direct, .a = {other, 1, 0, 0, b}, .y = 1};
+    accepted(draw, &fetch, sizeof(fetch));
+    complete(direct, fence, 2);
+    issue((request){.op = PW12_MAP, .id = read, .y = 4});
+    CHECK(length == sizeof(response) + 4 && !memcmp(result.bytes + sizeof(response), &word, 4));
+
+    /* Implicit DIRECT reads decay. A DIRECT write, unlike COPY, does
+     * not. Both a read and an engine switch need a transition first. */
+    draw.y = 2;
+    accepted(draw, &write, sizeof(write));
+    complete(direct, fence, 3);
+    draw.y = 3;
+    reject(draw, &fetch, sizeof(fetch));
+    execute.y = 5;
+    execute.a[1] = 1;
+    reject(execute, &write, sizeof(write));
+    command barrier = {.op = PW12_TRANSITION, .id = replacement, .a = {dest, source}};
+    draw.y = 4;
+    accepted(draw, &barrier, sizeof(barrier));
+    complete(direct, fence, 4);
+    barrier.a[0] = source;
+    barrier.a[1] = 0;
+    draw.y = 5;
+    accepted(draw, &barrier, sizeof(barrier));
+    complete(direct, fence, 5);
+    execute.y = 6;
+    accepted(execute, &write, sizeof(write));
+    drop(replacement);
+    complete(q, fence, 6);
+    drop(list);
+    drop(other);
+    drop(a);
+    drop(b);
+    drop(fence);
+    drop(q);
+    puts("D3D12_PLACEMENTS_OK");
+}
+static void until_completed(uint32_t fence, uint64_t value) {
+    for (unsigned i = 0; i < 5000; ++i) {
+        uint64_t completed = issue((request){.op = PW12_COMPLETED, .id = fence}).x;
+        if (completed == value)
+            return;
+        CHECK(completed < value);
+        usleep(1000);
+    }
+    CHECK(0);
+}
+static void check_async(uint32_t direct, uint32_t upload, uint32_t read) {
+    enum { compute_type = 2, copy_type = 3 };
+    const uint64_t target = UINT64_C(0x30000000000000f);
+    uint32_t gate = create((request){.op = PW12_FENCE});
+    uint32_t done = create((request){.op = PW12_FENCE});
+    uint32_t ready = create((request){.op = PW12_FENCE});
+    uint32_t finished = create((request){.op = PW12_FENCE});
+    uint32_t copy = create((request){.op = PW12_QUEUE, .a = {0, copy_type}});
+    uint32_t compute = create((request){.op = PW12_QUEUE, .a = {0, compute_type}});
+    uint32_t a = create((request){.op = PW12_ALLOC, .a = {copy_type}});
+    uint32_t b = create((request){.op = PW12_ALLOC, .a = {compute_type}});
+    uint32_t c = create((request){.op = PW12_ALLOC});
+    uint32_t first = create((request){.op = PW12_LIST, .a = {a}});
+    uint32_t second = create((request){.op = PW12_LIST, .a = {b}});
+    uint32_t third = create((request){.op = PW12_LIST, .a = {c}});
+    uint32_t buf = create((request){.op = PW12_GEOMETRY, .x = 8});
+    uint32_t uav = create((request){.op = PW12_BUFFER, .x = 8, .a = {0, 1}});
+    reject((request){.op = PW12_WAIT, .id = gate, .a = {done}, .x = target}, NULL, 0);
+    reject((request){.op = PW12_WAIT, .id = copy, .a = {uav}, .x = target}, NULL, 0);
+    request work = {.op = PW12_EXECUTE, .id = compute, .a = {second, 1, 0, 0, b}, .y = 1};
+    command cmd = {.op = PW12_TOPOLOGY, .a = {4}};
+    reject(work, &cmd, sizeof(cmd));
+    cmd = (command){.op = PW12_UAV_BARRIER, .id = buf};
+    reject(work, &cmd, sizeof(cmd));
+    cmd = (command){.op = PW12_TRANSITION, .id = buf, .a = {0, 2}}; /* INDEX_BUFFER */
+    reject(work, &cmd, sizeof(cmd));
+
+    uint32_t word = 0x4c01ea2u;
+    accepted((request){.op = PW12_PUBLISH, .id = upload}, &word, sizeof(word));
+    issue((request){.op = PW12_WAIT, .id = copy, .a = {gate}, .x = target});
+    cmd = (command){.op = PW12_COPY_BUFFER, .id = upload, .other = buf, .a = {4}};
+    accepted((request){.op = PW12_EXECUTE, .id = copy, .a = {first, 1}}, &cmd, sizeof(cmd));
+    issue((request){.op = PW12_SIGNAL, .id = copy, .a = {ready}, .x = target});
+    cmd = (command){.op = PW12_COPY_BUFFER, .id = buf, .other = uav, .a = {4}};
+    reject(work, &cmd, sizeof(cmd)); /* The producer is still blocked. */
+    issue((request){.op = PW12_WAIT, .id = compute, .a = {ready}, .x = target});
+    accepted(work, &cmd, sizeof(cmd));
+    issue((request){.op = PW12_SIGNAL, .id = compute, .a = {finished}, .x = target});
+    cmd = (command){.op = PW12_COPY_BUFFER, .id = uav, .other = read, .a = {4}};
+    request finish = {.op = PW12_EXECUTE, .id = direct, .a = {third, 1}};
+    issue((request){.op = PW12_WAIT, .id = direct, .a = {ready}, .x = target});
+    reject(finish, &cmd, sizeof(cmd)); /* Waiting on COPY alone is insufficient. */
+    issue((request){.op = PW12_WAIT, .id = direct, .a = {finished}, .x = target});
+    accepted(finish, &cmd, sizeof(cmd));
+    issue((request){.op = PW12_SIGNAL, .id = direct, .a = {done}, .x = target});
+    CHECK(!issue((request){.op = PW12_COMPLETED, .id = done}).x);
+    issue((request){.op = PW12_SIGNAL_CPU, .id = gate, .x = target});
+    until_completed(done, target);
+    issue((request){.op = PW12_MAP, .id = read, .y = 4});
+    CHECK(length == sizeof(response) + 4 && !memcmp(result.bytes + sizeof(response), &word, 4));
+
+    /* Queue Release must not join the worker while a future Wait is
+     * pending. Signal the gate only after destroying the public queue. */
+    issue((request){.op = PW12_WAIT, .id = copy, .a = {gate}, .x = target + 1});
+    issue((request){.op = PW12_SIGNAL, .id = copy, .a = {done}, .x = target + 1});
+    drop(copy);
+    issue((request){.op = PW12_SIGNAL_CPU, .id = gate, .x = target + 1});
+    until_completed(done, target + 1);
+    drop(first);
+    drop(second);
+    drop(third);
+    drop(a);
+    drop(b);
+    drop(c);
+    drop(uav);
+    drop(buf);
+    drop(done);
+    drop(ready);
+    drop(finished);
+    drop(gate);
+    drop(compute);
+    puts("D3D12_ASYNC_QUEUES_OK");
+}
 int main(int argc, char **argv) {
     const unsigned chunk = PW12_PACKET_COMMANDS;
     int legacy = argc == 2 && !strcmp(argv[1], "--legacy");
@@ -320,6 +493,9 @@ int main(int argc, char **argv) {
     check_query_scope(queue, alloc, read, upload, device.a[5]);
     CHECK(device.a[5] & PW12_LIST_GROUPS);
     check_list_groups(queue, upload, read);
+    CHECK((device.a[5] & (PW12_COPY_QUEUES | PW12_PLACED_TEXTURES)) ==
+          (PW12_COPY_QUEUES | PW12_PLACED_TEXTURES));
+    check_placements(queue, upload, read);
 
     // A staged command list is invisible until the final EXECUTE. Exercise
     // two full chunks and one copy with its inline, mutable upload data.
@@ -428,6 +604,8 @@ int main(int argc, char **argv) {
     CHECK(next != list);
     reject(submit, &tail, sizeof(tail));
     drop(next);
+    CHECK(device.a[5] & PW12_ASYNC_QUEUES);
+    check_async(queue, upload, read);
     if (open_upload)
         check_upload(open_upload, queue, alloc, fence);
     drop(read);

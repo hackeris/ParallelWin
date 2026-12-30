@@ -59,7 +59,6 @@
       "Samples/Desktop/D3D12PredicationQueries/src/Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
       "Samples/Desktop/D3D12PredicationQueries/src/shaders.hlsl": "e496fb96158bc715459b0aa5c71aeaf316f95ea2e7096db7f91fb3b0bf33b25b"
     },
-    "thread_ref": "1e800dce23b1ef3fef013cdb67788d63fa6c396c",
     "thread_files": {
       "LICENSE": "cf248820bf1178370bb4f1670a59f8748d46bc96d0f64080cd631511c6046409",
       "Samples/Desktop/D3D12Multithreading/src/Camera.cpp": "c9c676f7f478a72b6eea5819cc9601c834fbf1357de83171e7417f51010afa9a",
@@ -79,6 +78,27 @@
       "Samples/Desktop/D3D12Multithreading/src/Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
       "Samples/Desktop/D3D12Multithreading/src/shaders.hlsl": "5bdbce084f90d1c3c52baf60e9d4c4536d8e47bb20c71cb68eb89106ab5545b8",
       "Samples/Desktop/D3D12Multithreading/src/stdafx.h": "43a89e9bbaed49bbeb439d3ead69c8fa268c5cebf8a162414c6948cd78facfc5"
+    },
+    "legacy_ref": "1e800dce23b1ef3fef013cdb67788d63fa6c396c",
+    "small_files": {
+      "LICENSE": "cf248820bf1178370bb4f1670a59f8748d46bc96d0f64080cd631511c6046409",
+      "Samples/Desktop/D3D12SmallResources/src/D3D12SmallResources.cpp": "5dbb3d549f4fa16349fdeeea5267a5c01f8f6cd94ab3a9d4d3703036de263011",
+      "Samples/Desktop/D3D12SmallResources/src/D3D12SmallResources.h": "0243b902aefca3574f9d695ff08c037a26c4e3878ff36aeb18dcd33464213a41",
+      "Samples/Desktop/D3D12SmallResources/src/DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "Samples/Desktop/D3D12SmallResources/src/DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "Samples/Desktop/D3D12SmallResources/src/DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Samples/Desktop/D3D12SmallResources/src/Main.cpp": "7155eb9c35042d28e43a0b907265f90b2ee0b67b1b7bd4b371825baba5668d9c",
+      "Samples/Desktop/D3D12SmallResources/src/Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Samples/Desktop/D3D12SmallResources/src/Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "Samples/Desktop/D3D12SmallResources/src/shaders.hlsl": "d13f0efab536da9045c2936fc70efe85197a88834af83ccbb953be64b43cdcc4",
+      "Samples/Desktop/D3D12SmallResources/src/stdafx.h": "0baadc42896c654d49e5ac652a2f50ad64f729e182abab607ee736c7ea4cdc01"
+    },
+    "mini_files": {
+      "LICENSE": "cf248820bf1178370bb4f1670a59f8748d46bc96d0f64080cd631511c6046409",
+      "MiniEngine/Core/CommandAllocatorPool.cpp": "dad1e91a82d44d7132efc7127754fc553ba6af4942ee234e60a67492d532cf75",
+      "MiniEngine/Core/CommandAllocatorPool.h": "5426e690b38932f6ffeb4a8f06c091f0f516f7ddd18ba27e110eb3af28ae442c",
+      "MiniEngine/Core/CommandListManager.cpp": "415d5b57a9585993d0159fdeffc2b1309b76d63d57621db7c4d403bbfa648bbd",
+      "MiniEngine/Core/CommandListManager.h": "60052766d8176490013781a78fd7a8191699353e5e73e099196b90b92026460a"
     }
   },
   {

@@ -223,19 +223,20 @@ static HRESULT preserve_upload(struct slot *s, unsigned begin, unsigned end) {
 }
 static int valid_geometry_state(uint32_t state) {
     const uint32_t reads = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
-                           D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PREDICATION;
+                           D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PREDICATION |
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     return state == D3D12_RESOURCE_STATE_COPY_DEST || state == D3D12_RESOURCE_STATE_GENERIC_READ ||
            !(state & ~reads);
 }
 /* Implicitly promoted reads can accumulate more read-only uses until an
- * explicit transition. Buffer state decays to COMMON at Execute boundaries. */
-static int buffer_use(struct slot *s, uint32_t *states, uint8_t *promoted, uint32_t access) {
+ * explicit transition. Neither a copy destination nor a UAV is read-only. */
+static int implicit_use(struct slot *s, uint32_t *states, uint8_t *promoted, uint32_t access) {
     unsigned id = s - slots;
+    const uint32_t writes = D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     if (states[id] == D3D12_RESOURCE_STATE_COMMON) {
         states[id] = access;
         promoted[id] = 1;
-    } else if (promoted[id] && states[id] != D3D12_RESOURCE_STATE_COPY_DEST &&
-               access != D3D12_RESOURCE_STATE_COPY_DEST)
+    } else if (promoted[id] && !((states[id] | access) & writes))
         states[id] |= access;
     return (states[id] & access) == access;
 }

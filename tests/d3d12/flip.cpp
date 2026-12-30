@@ -47,7 +47,8 @@ int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
     const bool unscaled = argc == 2 && !std::strcmp(argv[1], "--unscaled");
-    REQUIRE(argc == 1 || bench || unscaled);
+    const bool copy_queue = argc == 2 && !std::strcmp(argv[1], "--copy-queue");
+    REQUIRE(argc == 1 || bench || unscaled || copy_queue);
     std::puts("D3D12 DXGI flip test");
     SetProcessDPIAware();
     WNDCLASSW wc{};
@@ -100,6 +101,16 @@ int main(int argc, char **argv) {
     sc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     if (unscaled)
         sc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+    if (copy_queue) {
+        D3D12_COMMAND_QUEUE_DESC copy_desc{};
+        copy_desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+        Com<ID3D12CommandQueue> copy;
+        CHECK(device->CreateCommandQueue(&copy_desc, IID_PPV_ARGS(&copy.ptr)));
+        REQUIRE(factory->CreateSwapChainForHwnd(copy.ptr, hwnd, &sc, nullptr, nullptr, &first.ptr) ==
+                DXGI_ERROR_INVALID_CALL);
+        REQUIRE(!first.ptr);
+        std::puts("COPY presentation rejected");
+    }
     CHECK(factory->CreateSwapChainForHwnd(queue.ptr, hwnd, &sc, nullptr, nullptr, &first.ptr));
     CHECK(first->QueryInterface(IID_PPV_ARGS(&chain.ptr)));
     first.reset();

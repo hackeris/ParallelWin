@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include "protocol.h"
 #include "formats.h"
+#include "queue.h"
 #include "com-methods.h"
 
 typedef struct pw12_req req;
@@ -83,9 +84,11 @@ struct obj {
         struct {
             D3D12_RESOURCE_DESC desc;
             D3D12_HEAP_PROPERTIES heap;
+            D3D12_HEAP_FLAGS heap_flags;
             uint8_t *data;
             unsigned maps;
         } resource;
+        D3D12_HEAP_DESC memory_heap;
         struct {
             cmd *commands;
             uint32_t count, capacity;
@@ -530,14 +533,19 @@ static HRESULT STDMETHODCALLTYPE Device_GetDeviceRemovedReason(ID3D12Device *Thi
         return O->fault;
     return rpc(MAKE(PW12_GET_REMOVAL, O->id), NULL);
 }
+static BOOL queue_type(obj *dev, D3D12_COMMAND_LIST_TYPE type) {
+    return type == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+           (type == D3D12_COMMAND_LIST_TYPE_COMPUTE && (dev->dev.features & PW12_ASYNC_QUEUES)) ||
+           (type == D3D12_COMMAND_LIST_TYPE_COPY && (dev->dev.features & PW12_COPY_QUEUES));
+}
 static HRESULT STDMETHODCALLTYPE Device_CreateCommandQueue(ID3D12Device *This,
                                                            const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid,
                                                            void **command_queue) {
-    if (!desc || desc->Type != D3D12_COMMAND_LIST_TYPE_DIRECT || desc->Priority || desc->Flags ||
-        desc->NodeMask > 1)
+    if (!desc || !queue_type(O, desc->Type) || desc->Priority || desc->Flags || desc->NodeMask > 1)
         return UNSUPPORTED;
     req r = MAKE(PW12_QUEUE, 0);
     r.a[0] = desc->NodeMask;
+    r.a[1] = desc->Type;
     HRESULT hr = CHILD(CommandQueue, r, riid, command_queue);
     if (hr == S_OK)
         ((obj *)*command_queue)->queue.desc = *desc;
@@ -572,9 +580,14 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandAllocator(ID3D12Device *Thi
             ((obj *)*command_allocator)->allocator.type = type;
         return hr;
     }
-    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+    if (!queue_type(O, type))
         return UNSUPPORTED;
-    return CHILD(CommandAllocator, MAKE(PW12_ALLOC, 0), riid, command_allocator);
+    req r = MAKE(PW12_ALLOC, 0);
+    r.a[0] = type;
+    HRESULT hr = CHILD(CommandAllocator, r, riid, command_allocator);
+    if (hr == S_OK)
+        ((obj *)*command_allocator)->allocator.type = type;
+    return hr;
 }
 static HRESULT STDMETHODCALLTYPE Device_CreateCommandList(ID3D12Device *This, UINT node_mask,
                                                           D3D12_COMMAND_LIST_TYPE type,
@@ -583,8 +596,12 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandList(ID3D12Device *This, UI
                                                           REFIID riid, void **command_list) {
     if (command_list)
         *command_list = NULL;
-    if ((type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_BUNDLE) || node_mask > 1)
+    if ((!queue_type(O, type) && type != D3D12_COMMAND_LIST_TYPE_BUNDLE) || node_mask > 1)
         return UNSUPPORTED;
+    if (initial_pipeline_state &&
+        (type == D3D12_COMMAND_LIST_TYPE_COPY ||
+         (type == D3D12_COMMAND_LIST_TYPE_COMPUTE && !kind_of(initial_pipeline_state, PW12_COMPUTE))))
+        return E_INVALIDARG;
     if (initial_pipeline_state && !kind_of(initial_pipeline_state, PW12_GRAPHICS) &&
         !kind_of(initial_pipeline_state, PW12_COMPUTE))
         return E_INVALIDARG;
@@ -775,7 +792,10 @@ static void STDMETHODCALLTYPE Device_CreateDepthStencilView(ID3D12Device *This, 
 }
 static BOOL simple_resource(const D3D12_RESOURCE_DESC *d) {
     return d && d->Width && d->Height &&
-           (d->Alignment == 0 || d->Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) &&
+           (d->Alignment == 0 || d->Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT ||
+            (d->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT && !d->Flags &&
+             d->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d->Width <= PW12_MAX_DIMENSION &&
+             pw12_small_texture(d->Format, (unsigned)d->Width, d->Height))) &&
            d->DepthOrArraySize == 1 &&
            (d->MipLevels == 1 ||
             (d->Format == DXGI_FORMAT_D32_FLOAT && d->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)) &&
@@ -828,6 +848,11 @@ Device_GetResourceAllocationInfo(ID3D12Device *This, D3D12_RESOURCE_ALLOCATION_I
                                             (uint16_t)levels, d->Flags};
         if (!pw12_valid_allocation(&items[i], O->dev.typed_caps, O->dev.sampled_blocks, O->dev.features))
             goto done;
+        if (d->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+            if (!(O->dev.features & PW12_PLACED_TEXTURES))
+                goto done;
+            items[i].flags |= PW12_SMALL_ALIGNMENT;
+        }
     }
     if (buffers)
         ret->SizeInBytes = total;
@@ -844,10 +869,13 @@ done:
         free_bytes(items);
     return ret;
 }
-static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
-    ID3D12Device *This, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
-    const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,
-    const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID riid, void **resource) {
+static HRESULT create_resource(ID3D12Device *This, const D3D12_HEAP_PROPERTIES *heap_properties,
+                               D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC *desc,
+                               D3D12_RESOURCE_STATES initial_state,
+                               const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID riid, void **resource,
+                               obj *memory_heap, UINT64 offset) {
+    if (resource)
+        *resource = NULL;
     D3D12_RESOURCE_DESC depth;
     if (desc && desc->Format == DXGI_FORMAT_D32_FLOAT &&
         desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc->Width <= PW12_MAX_DIMENSION &&
@@ -901,8 +929,8 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         if (initial_state != D3D12_RESOURCE_STATE_COPY_DEST &&
             initial_state != D3D12_RESOURCE_STATE_COPY_SOURCE &&
             initial_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
-            (sampled || (initial_state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
-                         initial_state != D3D12_RESOURCE_STATE_PRESENT)))
+            initial_state != D3D12_RESOURCE_STATE_COMMON &&
+            (sampled || initial_state != D3D12_RESOURCE_STATE_RENDER_TARGET))
             return UNSUPPORTED;
         r.op = PW12_IMAGE;
         r.a[0] = (uint32_t)desc->Width;
@@ -910,6 +938,15 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         r.a[2] = desc->Format;
         r.a[3] = initial_state;
         r.a[4] = sampled ? PW12_SAMPLED : PW12_COLOR;
+        if (memory_heap) {
+            r.a[5] = memory_heap->id;
+            r.y = offset;
+        }
+        if (desc->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+            if (!(O->dev.features & PW12_PLACED_TEXTURES))
+                return UNSUPPORTED;
+            r.a[6] = 1;
+        }
     } else if (heap_properties->Type == D3D12_HEAP_TYPE_READBACK &&
                initial_state == D3D12_RESOURCE_STATE_COPY_DEST &&
                desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width <= PW12_MAX_UPLOAD &&
@@ -924,10 +961,16 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
             initial_state == D3D12_RESOURCE_STATE_GENERIC_READ && !desc->Flags)
             r.op = PW12_UPLOAD;
         else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && desc->Width <= PW12_MAX_READ &&
-                 initial_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
-                 desc->Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                 pw12_uav_buffer_state(initial_state) &&
+                 desc->Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
             r.op = PW12_BUFFER;
-        else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && !desc->Flags) {
+            if (initial_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                if (!(O->dev.features & PW12_ASYNC_QUEUES))
+                    return UNSUPPORTED;
+                r.a[0] = initial_state;
+                r.a[1] = 1;
+            }
+        } else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && !desc->Flags) {
             r.op = PW12_GEOMETRY;
             r.a[0] = initial_state;
         } else
@@ -940,8 +983,65 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         obj *v = *resource;
         v->resource.desc = *desc;
         v->resource.heap = *heap_properties;
+        if (memory_heap)
+            v->resource.heap_flags = memory_heap->memory_heap.Flags;
     }
     return hr;
+}
+static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
+    ID3D12Device *This, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+    const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,
+    const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID riid, void **resource) {
+    return create_resource(This, heap_properties, heap_flags, desc, initial_state, optimized_clear_value, riid,
+                           resource, NULL, 0);
+}
+static HRESULT STDMETHODCALLTYPE Device_CreateHeap(ID3D12Device *This, const D3D12_HEAP_DESC *desc, REFIID riid,
+                                                   void **heap) {
+    if (heap)
+        *heap = NULL;
+    if (!desc || !desc->SizeInBytes || desc->Properties.CreationNodeMask > 1 ||
+        desc->Properties.VisibleNodeMask > 1)
+        return E_INVALIDARG;
+    if (!(O->dev.features & PW12_PLACED_TEXTURES) ||
+        desc->Flags != D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES ||
+        desc->Properties.Type != D3D12_HEAP_TYPE_DEFAULT || desc->Properties.CPUPageProperty ||
+        desc->Properties.MemoryPoolPreference ||
+        (desc->Alignment && desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))
+        return UNSUPPORTED;
+    req r = MAKE(PW12_MEMORY_HEAP, 0);
+    r.x = desc->SizeInBytes;
+    HRESULT hr = CHILD(Heap, r, riid, heap);
+    if (hr == S_OK) {
+        D3D12_HEAP_DESC *created = &((obj *)*heap)->memory_heap;
+        *created = *desc;
+        created->Properties.CreationNodeMask = 1;
+        created->Properties.VisibleNodeMask = 1;
+        created->Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    }
+    return hr;
+}
+static D3D12_HEAP_DESC *STDMETHODCALLTYPE Heap_GetDesc(ID3D12Heap *This, D3D12_HEAP_DESC *ret) {
+    *ret = O->memory_heap;
+    return ret;
+}
+static HRESULT STDMETHODCALLTYPE Device_CreatePlacedResource(ID3D12Device *This, ID3D12Heap *heap,
+                                                             UINT64 offset, const D3D12_RESOURCE_DESC *desc,
+                                                             D3D12_RESOURCE_STATES initial_state,
+                                                             const D3D12_CLEAR_VALUE *optimized_clear_value,
+                                                             REFIID riid, void **resource) {
+    obj *memory = (obj *)heap;
+    if (resource)
+        *resource = NULL;
+    if (!kind_of(heap, PW12_MEMORY_HEAP) || memory->owner != O || !desc ||
+        offset >= memory->memory_heap.SizeInBytes)
+        return E_INVALIDARG;
+    if (!valid_image(desc) || desc->Flags || optimized_clear_value)
+        return UNSUPPORTED;
+    UINT64 alignment = desc->Alignment ? desc->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if (offset % alignment)
+        return E_INVALIDARG;
+    return create_resource(This, &memory->memory_heap.Properties, D3D12_HEAP_FLAG_NONE, desc, initial_state,
+                           NULL, riid, resource, memory, offset);
 }
 static void STDMETHODCALLTYPE Device_GetCopyableFootprints(ID3D12Device *This, const D3D12_RESOURCE_DESC *desc,
                                                            UINT first_sub_resource, UINT sub_resource_count,
@@ -1038,6 +1138,10 @@ static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Reset(ID3D12GraphicsCommand
         return E_FAIL;
     if (!kind_of(allocator, PW12_ALLOC) || ((obj *)allocator)->allocator.type != O->list.type)
         return E_INVALIDARG;
+    if (initial_state &&
+        (O->list.type == D3D12_COMMAND_LIST_TYPE_COPY ||
+         (O->list.type == D3D12_COMMAND_LIST_TYPE_COMPUTE && !kind_of(initial_state, PW12_COMPUTE))))
+        return E_INVALIDARG;
     if (initial_state && !kind_of(initial_state, PW12_GRAPHICS) && !kind_of(initial_state, PW12_COMPUTE))
         return E_INVALIDARG;
     obj *owner = (obj *)allocator;
@@ -1075,6 +1179,11 @@ static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Reset(ID3D12GraphicsCommand
     return O->fault = S_OK;
 }
 static cmd *record(obj *list, unsigned op) {
+    if ((list->list.type == D3D12_COMMAND_LIST_TYPE_COPY && !pw12_copy_command(op)) ||
+        (list->list.type == D3D12_COMMAND_LIST_TYPE_COMPUTE && !pw12_compute_command(op))) {
+        list->fault = E_INVALIDARG;
+        return NULL;
+    }
     if (list->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE && !bundle_permits(op))
         return NULL;
     if (FAILED(list->fault))
@@ -1134,7 +1243,40 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ResourceBarrier(ID3D12Graphics
     }
     for (UINT i = 0; i < barrier_count; ++i) {
         const D3D12_RESOURCE_BARRIER *b = barriers + i;
+        if (b->Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && !b->Flags) {
+            obj *resource = (obj *)b->UAV.pResource;
+            if (!(O->owner->dev.features & PW12_ASYNC_QUEUES) ||
+                (resource && !kind_of(resource, PW12_BUFFER))) {
+                O->fault = UNSUPPORTED;
+                return;
+            }
+            cmd *c = record(O, PW12_UAV_BARRIER);
+            if (!c)
+                return;
+            c->id = resource ? resource->id : 0;
+            continue;
+        }
+        if (b->Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING && !b->Flags) {
+            obj *before = (obj *)b->Aliasing.pResourceBefore, *after = (obj *)b->Aliasing.pResourceAfter;
+            if (!(O->owner->dev.features & PW12_PLACED_TEXTURES) ||
+                (before && (!kind_of(before, PW12_IMAGE) || !before->resource.heap_flags)) ||
+                (after && (!kind_of(after, PW12_IMAGE) || !after->resource.heap_flags))) {
+                O->fault = UNSUPPORTED;
+                return;
+            }
+            cmd *c = record(O, PW12_ALIAS_BARRIER);
+            if (!c)
+                return;
+            c->id = after ? after->id : 0;
+            c->other = before ? before->id : 0;
+            continue;
+        }
         if (b->Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b->Flags ||
+            (O->list.type == D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+             (!pw12_compute_state(b->Transition.StateBefore) ||
+              !pw12_compute_state(b->Transition.StateAfter))) ||
+            (O->list.type == D3D12_COMMAND_LIST_TYPE_COPY &&
+             (!pw12_copy_state(b->Transition.StateBefore) || !pw12_copy_state(b->Transition.StateAfter))) ||
             (b->Transition.Subresource &&
              b->Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
             (!kind_of(b->Transition.pResource, PW12_IMAGE) && !kind_of(b->Transition.pResource, PW12_BUFFER) &&
@@ -1422,7 +1564,7 @@ static HRESULT execute_lists(obj *q, UINT n, ID3D12CommandList *const *lists) {
     for (unsigned i = 0; i < n; ++i) {
         obj *l = (obj *)lists[i];
         if (!kind_of(l, PW12_LIST) || l->owner != q->owner || FAILED(l->fault) || !l->list.closed ||
-            l->list.type != D3D12_COMMAND_LIST_TYPE_DIRECT || !bundle_uses_valid(l))
+            l->list.type != q->queue.desc.Type || !bundle_uses_valid(l))
             return E_INVALIDARG;
         if (l->list.count > PW12_MAX_COMMANDS - total)
             return UNSUPPORTED;
@@ -1485,6 +1627,18 @@ static HRESULT STDMETHODCALLTYPE CommandQueue_Signal(ID3D12CommandQueue *This, I
     r.x = value;
     return signal_fence(r);
 }
+static HRESULT STDMETHODCALLTYPE CommandQueue_Wait(ID3D12CommandQueue *This, ID3D12Fence *fence, UINT64 value) {
+    if (FAILED(O->fault))
+        return O->fault;
+    if (!kind_of(fence, PW12_FENCE) || ((obj *)fence)->owner != O->owner)
+        return E_INVALIDARG;
+    if (!(O->owner->dev.features & PW12_ASYNC_QUEUES))
+        return UNSUPPORTED;
+    req r = MAKE(PW12_WAIT, O->id);
+    r.a[0] = ((obj *)fence)->id;
+    r.x = value;
+    return rpc(r, NULL);
+}
 static UINT64 STDMETHODCALLTYPE Fence_GetCompletedValue(ID3D12Fence *This) {
     reply out;
     return SUCCEEDED(rpc(MAKE(PW12_COMPLETED, O->id), &out)) ? out.x : UINT64_MAX;
@@ -1505,7 +1659,7 @@ static HRESULT STDMETHODCALLTYPE Resource_GetHeapProperties(ID3D12Resource *This
     if (heap_properties)
         *heap_properties = O->resource.heap;
     if (flags)
-        *flags = D3D12_HEAP_FLAG_NONE;
+        *flags = O->resource.heap_flags;
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE Resource_Map(ID3D12Resource *This, UINT sub_resource,

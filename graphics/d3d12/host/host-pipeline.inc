@@ -273,7 +273,7 @@ struct command_state {
     } tables[PW12_MAX_PARAMETERS];
     unsigned image_serial;
     uint32_t constants[PW12_MAX_ROOT_WORDS];
-    struct slot *graphics_cbv[PW12_MAX_PARAMETERS], *compute_cbv[PW12_MAX_PARAMETERS];
+    struct slot *graphics_cbv[PW12_MAX_PARAMETERS], *compute_buffers[PW12_MAX_PARAMETERS];
     struct slot *dsv;
     unsigned depth_read_only, rtv_format, second_format;
     struct slot *index_buffer, *vertex_buffer;
@@ -301,7 +301,7 @@ static int use_constants(struct slot *const *buffers, uint32_t mask, struct comm
     while (mask) {
         struct slot *buffer = buffers[__builtin_ctz(mask)];
         if (!buffer ||
-            !buffer_use(buffer, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+            !implicit_use(buffer, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
             return 0;
         mask &= mask - 1;
     }
@@ -320,7 +320,7 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
     if (!table->bound || !heap)
         return E_INVALIDARG;
     if (table->constant &&
-        !buffer_use(table->constant, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+        !implicit_use(table->constant, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
         return E_INVALIDARG;
     /* No descriptor writes can interleave a serialized recording. Check
      * every bounded SRV at the first draw and again after image barriers.
@@ -329,7 +329,7 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
         for (unsigned i = table->constant != NULL; i < count; ++i) {
             struct slot *view = view_resource(heap->views[table->index + i]);
             if (!view || view->kind != PW12_IMAGE ||
-                states[view - slots] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                !image_use(view, states, st->promoted, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
                 return E_INVALIDARG;
         }
         table->image_serial = st->image_serial;
@@ -356,7 +356,7 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
             return E_INVALIDARG;
         struct slot *view = view_resource(heap->views[address]);
         if (!view || view->kind != PW12_IMAGE ||
-            states[view - slots] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+            !image_use(view, states, st->promoted, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
             return E_INVALIDARG;
         b->pinned[view - slots] = 1;
         if (table->last == address)
@@ -374,6 +374,20 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
     struct slot *s = get(c->id, 0);
     struct slot *other = get(c->other, 0);
     switch (c->op) {
+    case PW12_UAV_BARRIER:
+        if (!c->id)
+            return S_OK;
+        if (!s || s->kind != PW12_BUFFER)
+            return E_INVALIDARG;
+        break;
+    case PW12_ALIAS_BARRIER:
+        if ((c->id && (!s || !s->backing_id)) || (c->other && (!other || !other->backing_id)))
+            return E_INVALIDARG;
+        if (s)
+            b->pinned[s - slots] = 1;
+        if (other)
+            b->pinned[other - slots] = 1;
+        return S_OK;
     case PW12_SET_PREDICATION:
         return check_predicate(c, s, st, b, states);
     case PW12_BEGIN_QUERY:
@@ -604,14 +618,15 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
                                 .element_end = st->pso->element_end};
         if (job.element_end) {
             if (!job.stride || job.element_end > st->vertex_size ||
-                !buffer_use(job.vertex, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+                !implicit_use(job.vertex, states, st->promoted,
+                              D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
                 return E_INVALIDARG;
             job.vertices = 1 + (st->vertex_size - job.element_end) / job.stride;
         }
         if (c->op == PW12_DRAW_INDEXED) {
             if (!st->index_buffer || !c->a[0] || !c->a[1] ||
                 (uint64_t)c->a[2] + c->a[0] > st->index_size / st->index_step ||
-                !buffer_use(st->index_buffer, states, st->promoted, D3D12_RESOURCE_STATE_INDEX_BUFFER))
+                !implicit_use(st->index_buffer, states, st->promoted, D3D12_RESOURCE_STATE_INDEX_BUFFER))
                 return E_INVALIDARG;
             job.buffer = st->index_buffer;
             job.begin = st->index_offset + c->a[2] * st->index_step;
@@ -639,7 +654,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (!constant_resource(s))
             return OUT_OF_SCOPE;
         if (c->a[1]) {
-            st->compute_cbv[index] = s;
+            st->compute_buffers[index] = s;
             st->addresses |= 1u << index;
         } else {
             st->graphics_cbv[index] = s;
@@ -652,11 +667,12 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (!st->compute || !root_param(kind) || index >= st->compute->param_count ||
             kind != st->compute->param_type[index] || !s || c->offset >= s->w || (c->offset & 3u))
             return E_INVALIDARG;
-        if (kind == D3D12_ROOT_PARAMETER_TYPE_SRV && s->kind != PW12_UPLOAD)
+        if (kind == D3D12_ROOT_PARAMETER_TYPE_SRV && s->kind != PW12_UPLOAD && s->kind != PW12_GEOMETRY &&
+            s->kind != PW12_BUFFER)
             return OUT_OF_SCOPE;
-        if (kind == D3D12_ROOT_PARAMETER_TYPE_UAV &&
-            (s->kind != PW12_BUFFER || states[s - slots] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+        if (kind == D3D12_ROOT_PARAMETER_TYPE_UAV && s->kind != PW12_BUFFER)
             return OUT_OF_SCOPE;
+        st->compute_buffers[index] = s;
         st->addresses |= 1u << index;
         break;
     }
@@ -664,8 +680,22 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (!st->pso || st->pso->kind != PW12_COMPUTE || !st->compute ||
             get(st->pso->root, PW12_ROOT) != st->compute ||
             st->addresses != (1u << st->compute->param_count) - 1u ||
-            !use_constants(st->compute_cbv, st->compute->cbv_mask, st, states))
+            !use_constants(st->compute_buffers, st->compute->cbv_mask, st, states))
             return E_INVALIDARG;
+        /* A root descriptor can be bound before a transition. Validate its
+         * live access at each dispatch, including an intervening barrier. */
+        for (unsigned i = 0; i < st->compute->param_count; ++i) {
+            struct slot *buf = st->compute_buffers[i];
+            if (!buf)
+                return E_INVALIDARG;
+            if ((st->compute->cbv_mask & (1u << i)) || buf->kind == PW12_UPLOAD)
+                continue;
+            uint32_t access = st->compute->param_type[i] == D3D12_ROOT_PARAMETER_TYPE_SRV
+                                  ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                  : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if (!implicit_use(buf, states, st->promoted, access))
+                return E_INVALIDARG;
+        }
         if (c->a[0] > 512 || c->a[1] > 512 || c->a[2] > 512)
             return OUT_OF_SCOPE;
         st->work += (uint64_t)c->a[0] * c->a[1] * c->a[2] * 1024u;
@@ -678,21 +708,33 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (s == other ||
                 (s->kind != PW12_UPLOAD &&
                  (s->kind != PW12_GEOMETRY ||
-                  !buffer_use(s, states, st->promoted, D3D12_RESOURCE_STATE_COPY_SOURCE))) ||
-                !buffer_use(other, states, st->promoted, D3D12_RESOURCE_STATE_COPY_DEST))
+                  !implicit_use(s, states, st->promoted, D3D12_RESOURCE_STATE_COPY_SOURCE))) ||
+                !implicit_use(other, states, st->promoted, D3D12_RESOURCE_STATE_COPY_DEST))
                 return E_INVALIDARG;
             if (c->a[0] > PW12_MAX_UPLOAD - st->copy_bytes)
                 return OUT_OF_SCOPE;
             st->copy_bytes += c->a[0];
             st->geometry_copies = 1;
+        } else if (other->kind == PW12_BUFFER) {
+            if (s == other || !implicit_use(other, states, st->promoted, D3D12_RESOURCE_STATE_COPY_DEST) ||
+                (s->kind != PW12_UPLOAD &&
+                 ((s->kind != PW12_GEOMETRY && s->kind != PW12_BUFFER) ||
+                  !implicit_use(s, states, st->promoted, D3D12_RESOURCE_STATE_COPY_SOURCE))))
+                return E_INVALIDARG;
+            if (s->kind == PW12_GEOMETRY)
+                st->geometry_copies = 1;
+            if (c->a[0] > PW12_MAX_UPLOAD - st->copy_bytes)
+                return OUT_OF_SCOPE;
+            st->copy_bytes += c->a[0];
         } else if (other->kind != PW12_READBACK)
             return E_INVALIDARG;
         else if (s->kind == PW12_GEOMETRY) {
-            if (!buffer_use(s, states, st->promoted, D3D12_RESOURCE_STATE_COPY_SOURCE))
+            if (!implicit_use(s, states, st->promoted, D3D12_RESOURCE_STATE_COPY_SOURCE))
                 return E_INVALIDARG;
             st->geometry_copies = 1;
         } else if (s->kind != PW12_UPLOAD &&
-                   (s->kind != PW12_BUFFER || states[s - slots] != D3D12_RESOURCE_STATE_COPY_SOURCE))
+                   (s->kind != PW12_BUFFER ||
+                    !implicit_use(s, states, st->promoted, D3D12_RESOURCE_STATE_COPY_SOURCE)))
             return E_INVALIDARG;
         b->pinned[other - slots] = 1;
         break;
@@ -733,6 +775,20 @@ static D3D12_CPU_DESCRIPTOR_HANDLE depth_handle(struct slot *image, uint32_t hea
 static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
     struct slot *s = get(c->id, 0);
     switch (c->op) {
+    case PW12_UAV_BARRIER: {
+        D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                          .UAV = {.pResource = s ? s->as.resource : NULL}};
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+        break;
+    }
+    case PW12_ALIAS_BARRIER: {
+        struct slot *before = get(c->other, PW12_IMAGE);
+        D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                                          .Aliasing = {.pResourceBefore = before ? before->as.resource : NULL,
+                                                       .pResourceAfter = s ? s->as.resource : NULL}};
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+        break;
+    }
     case PW12_SET_PREDICATION:
         ID3D12GraphicsCommandList_SetPredication(list, s ? s->as.resource : NULL, c->offset, c->aux);
         break;

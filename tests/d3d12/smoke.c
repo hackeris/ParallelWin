@@ -38,6 +38,7 @@ static FILE *logfile;
 #include "block-test.inc"
 #include "geometry-test.inc"
 #include "copy-test.inc"
+#include "placed-test.inc"
 #include "pair-test.inc"
 #include "pitch-test.inc"
 #include "depth-test.inc"
@@ -193,6 +194,8 @@ static int exercise(create_fn create) {
         if (rc)
             return rc;
     }
+    if (test_placed && placed_test(dev, queue))
+        return 2;
     if (test_shadow) {
         const struct draw_case shadow = {.label = "shadow", .texture = 2, .shadow = 1};
         if (vertex_test(dev, queue, &shadow))
@@ -243,6 +246,7 @@ int main(int argc, char **argv) {
         test_queries |= !strcmp(argv[i], "--queries");
         test_timestamps |= !strcmp(argv[i], "--timestamps");
         test_shadow |= !strcmp(argv[i], "--shadow");
+        test_placed |= !strcmp(argv[i], "--placed");
     }
 #endif
     WCHAR path[32768];

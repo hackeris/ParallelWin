@@ -632,7 +632,8 @@ class Factory final : public IDXGIFactory6 {
         auto identify = identify_device(dev, id);
         if (!identify)
             return inner->CreateSwapChainForHwnd(dev, window, desc, full, monitor, out);
-        if (!window || !desc)
+        if (!window || !desc ||
+            static_cast<ID3D12CommandQueue*>(dev)->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
             return DXGI_ERROR_INVALID_CALL;
         if ((full && !full->Windowed) || monitor)
             return DXGI_ERROR_UNSUPPORTED;

@@ -132,6 +132,9 @@ python3 tests/wine-d3d11.py build
 呈现时，vkd3d 将交换链图像复制到与 win32k 共享的鸿蒙原生缓冲区，GPU 按实际行宽写入。这样可以省去 CPU 逐行去除填充和复制整帧的步骤。设备或组件不支持共享时，使用 D3D12 读回堆。两条路径都会等待 GPU 完成，再将画面绘制到窗口。
 
 - `pw12.exe` 验证设备、队列、资源和同步。`pw12-draw.exe` 进一步验证绘制、多个渲染目标、描述符复制、资源复制和命令包复用。每次运行后查看同目录的 `pw12.log`。
+- `pw12-draw.exe --placed` 在同一默认堆放置两张采样纹理，检查堆对象释放、复制队列和跨队列读回。`flip.exe --copy-queue` 验证交换链拒绝复制队列，随后以直接队列呈现。
+- `python3 tests/d3d12/build-city.py --small-resources` 构建微软 D3D12SmallResources。在 `out/d3d12-small` 对应架构目录运行 `check-small.exe --require-local`，测试 77 张棋盘格纹理从放置资源切到独立分配，再切回放置资源。成功标记为 `D3D12_SMALL_OK`。目前支持在默认堆中放置不重叠的单层采样纹理，实际对齐以设备返回值为准。
+- `python3 tests/d3d12/build-mini.py` 编译微软 MiniEngine 的命令队列管理器、分配器池和本项目的计算用例。在 `out/d3d12-mini` 对应架构目录运行 `check-mini.exe`，检查复制、计算、直接队列之间的 GPU 等待、分配器复用和 2,048 个计算结果。成功标记为 `D3D12_MINI_QUEUES_OK`。在途资源的跨队列依赖检查依赖有序的栅栏信号。多个生产者对同一栅栏写入旧值时，驱动可能拒绝尚未确认安全的交接。
 - `flip.exe` 检查窗口呈现、缓冲轮转、格式切换和尺寸改变，成功时输出 `D3D12_DXGI_OK`。运行 `flip.exe --bench` 可在 1281×721 下检查非对齐行宽，预热后测量 160 次关闭垂直同步的 `Present` 和 `Present1` 调用。报告的毫秒数只覆盖这些调用，实际显示帧率需在宿主端测量。
 - `flip.exe --unscaled` 验证 `DXGI_SCALING_NONE`，覆盖等尺寸、窗口小于图像和窗口大于图像的情况，成功时输出 `D3D12_DXGI_UNSCALED_OK`。
 - `python3 tests/d3d12/build-sdl3.py` 构建 SDL3 的 D3D12 用例。可设置 `SDL3_SDK` 指向 SDL 3.2.30 的 Windows VC SDK。进入 `out/d3d12-sdl` 下的对应架构目录运行 `Renderer.exe direct3d12`，检查离屏纹理更新、窗口内容、尺寸变化及 `SDL_RENDERER_OK`。再运行 `Sprites.exe direct3d12`，检查交替纹理、裁剪、点绘制和 `SDL_SPRITES_OK`。日志中的 `draw_read_us` 包含像素读回耗时。

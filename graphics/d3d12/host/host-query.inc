@@ -44,7 +44,7 @@ static HRESULT check_predicate(const command *c, struct slot *s, struct command_
         return E_INVALIDARG;
     if (c->id) {
         if (!s || (s->kind != PW12_UPLOAD && s->kind != PW12_GEOMETRY) || !query_bytes(s, c->offset, 1) ||
-            !buffer_use(s, states, st->promoted, D3D12_RESOURCE_STATE_PREDICATION))
+            !implicit_use(s, states, st->promoted, D3D12_RESOURCE_STATE_PREDICATION))
             return E_INVALIDARG;
         b->pinned[s - slots] = 1;
     } else if (c->offset)
@@ -70,7 +70,7 @@ static HRESULT check_query(const command *c, struct slot *heap, struct slot *dst
     if (c->op == PW12_RESOLVE_QUERY) {
         if (!dst || (dst->kind != PW12_READBACK && dst->kind != PW12_GEOMETRY) ||
             !query_bytes(dst, c->offset, count) ||
-            !buffer_use(dst, states, st->promoted, D3D12_RESOURCE_STATE_COPY_DEST))
+            !implicit_use(dst, states, st->promoted, D3D12_RESOURCE_STATE_COPY_DEST))
             return E_INVALIDARG;
         if (active && active->id == c->id && active->a[0] >= first && active->a[0] < first + count)
             return E_INVALIDARG;

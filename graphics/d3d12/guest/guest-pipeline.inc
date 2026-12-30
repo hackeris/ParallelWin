@@ -174,7 +174,8 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
 }
 static void STDMETHODCALLTYPE GraphicsCommandList_SetPipelineState(ID3D12GraphicsCommandList *This,
                                                                    ID3D12PipelineState *pipeline_state) {
-    if (!kind_of(pipeline_state, PW12_GRAPHICS) && !kind_of(pipeline_state, PW12_COMPUTE)) {
+    if (!kind_of(pipeline_state, PW12_COMPUTE) &&
+        (O->list.type == D3D12_COMMAND_LIST_TYPE_COMPUTE || !kind_of(pipeline_state, PW12_GRAPHICS))) {
         O->fault = E_INVALIDARG;
         return;
     }
@@ -392,7 +393,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyBufferRegion(ID3D12Graphic
     int geometry = kind_of(src_buffer, PW12_GEOMETRY);
     if (src_buffer == dst_buffer ||
         !(to_default ? upload || geometry
-                     : kind_of(dst_buffer, PW12_READBACK) &&
+                     : (kind_of(dst_buffer, PW12_READBACK) ||
+                        (kind_of(dst_buffer, PW12_BUFFER) && (O->owner->dev.features & PW12_ASYNC_QUEUES))) &&
                            (upload || kind_of(src_buffer, PW12_BUFFER) || geometry))) {
         O->fault = E_INVALIDARG;
         return;
@@ -427,7 +429,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyResource(ID3D12GraphicsCom
         !(texture ? kind_of(dst_resource, PW12_IMAGE)
                   : (kind_of(src_resource, PW12_UPLOAD) || kind_of(src_resource, PW12_BUFFER) ||
                      kind_of(src_resource, PW12_GEOMETRY)) &&
-                        (kind_of(dst_resource, PW12_GEOMETRY) || kind_of(dst_resource, PW12_READBACK)))) {
+                        (kind_of(dst_resource, PW12_GEOMETRY) || kind_of(dst_resource, PW12_READBACK) ||
+                         kind_of(dst_resource, PW12_BUFFER)))) {
         O->fault = E_INVALIDARG;
         return;
     }

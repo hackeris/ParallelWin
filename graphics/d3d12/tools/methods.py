@@ -10,6 +10,7 @@ names = [
     "GraphicsCommandList",
     "Fence",
     "Resource",
+    "Heap",
     "DescriptorHeap",
     "QueryHeap",
     "RootSignature",

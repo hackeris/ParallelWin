@@ -94,6 +94,16 @@ static inline unsigned format_caps(uint64_t caps, unsigned format) {
 
 /* Both sides reject unsupported allocation requests before asking the
  * driver about an image. A zero format denotes an untyped buffer. */
+/* The uncompressed, single-sample 2D formats accepted for small
+ * placement occupy 32x32 (32 bpp) or 64x64 (8 bpp) texels per 4 KiB
+ * tile. The top mip must fit in at most 16 such tiles. The physical
+ * allocation query is still authoritative for size and alignment. */
+static inline int pw12_small_texture(unsigned format, unsigned w, unsigned h) {
+    if (!valid_color(format) || !w || !h || w > PW12_MAX_DIMENSION || h > PW12_MAX_DIMENSION)
+        return 0;
+    unsigned tile = format == DXGI_FORMAT_R8_UNORM ? 64 : 32;
+    return ((w + tile - 1) / tile) * ((h + tile - 1) / tile) <= 16;
+}
 static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_t caps, unsigned blocks,
                                         unsigned features) {
     if (!a->width || !a->height || !a->mips)
