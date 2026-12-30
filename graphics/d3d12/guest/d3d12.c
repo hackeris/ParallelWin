@@ -521,6 +521,8 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
                         if (SUCCEEDED(hr)) {
                             v->dev.storage_formats = caps.a[4] & PW12_STORAGE_ALL;
                             v->dev.filterable_storage = caps.a[5] & v->dev.storage_formats;
+                            if (caps.a[6] > v->dev.resource_views && caps.a[6] <= PW12_MAX_HEAP)
+                                v->dev.resource_views = caps.a[6];
                         }
                         if (SUCCEEDED(hr) && caps.a[0] == D3D_SHADER_MODEL_6_0)
                             v->dev.shader_model = D3D_SHADER_MODEL_6_0;

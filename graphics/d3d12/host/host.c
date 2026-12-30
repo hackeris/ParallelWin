@@ -473,7 +473,9 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
         out->a[5] |= PW12_SHARED_UPLOAD;
     out->y = typed_caps;
     out->a[6] = sampled_blocks;
-    out->a[7] = resource_views;
+    /* Older clients fall back to 1024 on an out-of-range value. Send
+     * the larger layout only through the optional device info query. */
+    out->a[7] = resource_views < PW12_BASE_HEAP ? resource_views : PW12_BASE_HEAP;
     if (pw12_sampler_heaps_supported(device))
         out->a[5] |= PW12_SAMPLER_HEAPS;
     for (unsigned i = 0; i < 4; ++i)
@@ -489,6 +491,7 @@ static HRESULT device_info(const request *r, response *out) {
     out->a[3] = shader_ops.TotalLaneCount;
     out->a[4] = storage_formats;
     out->a[5] = filterable_storage;
+    out->a[6] = resource_views;
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {

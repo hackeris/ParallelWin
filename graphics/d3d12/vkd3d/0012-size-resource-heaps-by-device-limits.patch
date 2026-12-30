@@ -10,7 +10,7 @@
  struct vkd3d_descriptor_binding vkd3d_bindless_state_find_set(const struct vkd3d_bindless_state *bindless_state, uint32_t flags);
 --- a/libs/vkd3d/state.c
 +++ b/libs/vkd3d/state.c
-@@ -4658,14 +4658,43 @@
+@@ -4658,14 +4658,50 @@
      return vk_pipeline;
  }
  
@@ -19,23 +19,30 @@
 + * conservative layout for small devices, and only grow when the hardware
 + * can account for both sampled/texel bindings and all storage bindings.
 + * Variable-count allocations still reserve only the requested entries. */
++static bool d3d12_resource_heap_fits(const VkPhysicalDeviceDescriptorIndexingPropertiesEXT *p, uint32_t n)
++{
++    /* Reserve the sampler set and room for root descriptors as well. */
++    const uint32_t total = n * 8 + VKD3D_PRIVATE_DESCRIPTOR_COUNT + 64;
++    return p->maxPerStageDescriptorUpdateAfterBindSampledImages >= n * 2 &&
++            p->maxDescriptorSetUpdateAfterBindSampledImages >= n * 2 &&
++            p->maxPerStageDescriptorUpdateAfterBindStorageImages >= n * 3 &&
++            p->maxDescriptorSetUpdateAfterBindStorageImages >= n * 3 &&
++            p->maxPerStageDescriptorUpdateAfterBindUniformBuffers >= n &&
++            p->maxDescriptorSetUpdateAfterBindUniformBuffers >= n &&
++            p->maxPerStageDescriptorUpdateAfterBindStorageBuffers >= n * 2 &&
++            p->maxDescriptorSetUpdateAfterBindStorageBuffers >= n * 2 &&
++            p->maxPerStageUpdateAfterBindResources >= total &&
++            p->maxUpdateAfterBindDescriptorsInAllPools >= total;
++}
++
 +static uint32_t d3d12_resource_heap_limit(const struct d3d12_device *device)
 +{
 +    const VkPhysicalDeviceDescriptorIndexingPropertiesEXT *p = &device->device_info.descriptor_indexing_properties;
-+    const uint32_t n = 16384;
-+
-+    if (p->maxPerStageDescriptorUpdateAfterBindSampledImages < n * 2 ||
-+            p->maxDescriptorSetUpdateAfterBindSampledImages < n * 2 ||
-+            p->maxPerStageDescriptorUpdateAfterBindStorageImages < n * 3 ||
-+            p->maxDescriptorSetUpdateAfterBindStorageImages < n * 3 ||
-+            p->maxPerStageDescriptorUpdateAfterBindUniformBuffers < n ||
-+            p->maxDescriptorSetUpdateAfterBindUniformBuffers < n ||
-+            p->maxPerStageDescriptorUpdateAfterBindStorageBuffers < n * 2 ||
-+            p->maxDescriptorSetUpdateAfterBindStorageBuffers < n * 2 ||
-+            p->maxPerStageUpdateAfterBindResources < n * 8 ||
-+            p->maxUpdateAfterBindDescriptorsInAllPools < n * 8)
-+        return VKD3D_PRIVATE_DESCRIPTOR_COUNT;
-+    return n;
++    if (d3d12_resource_heap_fits(p, 65536))
++        return 65536;
++    if (d3d12_resource_heap_fits(p, 16384))
++        return 16384;
++    return VKD3D_PRIVATE_DESCRIPTOR_COUNT;
 +}
 +
 +uint32_t pw12_max_resource_views(ID3D12Device *iface)
@@ -57,7 +64,7 @@
  
          case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
              return VKD3D_PRIVATE_DESCRIPTOR_COUNT;
-@@ -4842,7 +4871,7 @@
+@@ -4842,7 +4878,7 @@
      vk_binding = &vk_binding_info[set_info->binding_index];
      vk_binding->binding = set_info->binding_index;
      vk_binding->descriptorType = set_info->vk_descriptor_type;
@@ -66,7 +73,7 @@
      vk_binding->stageFlags = VK_SHADER_STAGE_ALL;
      vk_binding->pImmutableSamplers = NULL;
  
-@@ -4962,7 +4991,7 @@
+@@ -4962,7 +4998,7 @@
  
      binding.binding = 0;
      binding.descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_VALVE;

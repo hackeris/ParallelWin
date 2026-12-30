@@ -528,6 +528,10 @@ int main(int argc, char **argv) {
     CHECK(!!(device.a[5] & PW12_SHARED_UPLOAD) == !!open_upload);
     CHECK(device.a[5] & PW12_DEVICE_CAPS);
     response caps = issue((request){.op = PW12_DEVICE_INFO, .id = device.id});
+    CHECK(device.a[7] <= PW12_BASE_HEAP && caps.a[6] >= device.a[7] && caps.a[6] <= PW12_MAX_HEAP);
+    CHECK(caps.a[6] == device.a[7] || device.a[7] == PW12_BASE_HEAP);
+    reject((request){.op = PW12_HEAP, .id = 1, .a = {0, caps.a[6] + 1, PW12_HEAP_VIEWS}}, NULL, 0);
+    reject((request){.op = PW12_HEAP, .id = 1, .a = {0, PW12_MAX_RTV + 1, PW12_HEAP_RTV}}, NULL, 0);
     CHECK(caps.a[0] == 0x51 || caps.a[0] == 0x60);
     CHECK((!caps.a[1] && !caps.a[2] && !caps.a[3]) ||
           (caps.a[0] == 0x60 && caps.a[1] && caps.a[1] <= caps.a[2]));

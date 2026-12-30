@@ -250,7 +250,8 @@ int main(int argc, char **argv) {
         test_timestamps |= !strcmp(argv[i], "--timestamps");
         test_shadow |= !strcmp(argv[i], "--shadow");
         test_placed |= !strcmp(argv[i], "--placed");
-        test_storage |= !strcmp(argv[i], "--storage");
+        test_large_heap |= !strcmp(argv[i], "--large-heap");
+        test_storage |= test_large_heap || !strcmp(argv[i], "--storage");
         test_atlas |= !strcmp(argv[i], "--atlas");
     }
 #endif

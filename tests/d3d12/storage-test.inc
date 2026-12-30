@@ -1,6 +1,6 @@
 /* Exercise both the core R32 formats and the additional set through the
  * public API. A 17-texel row crosses 256 bytes only at the largest size. */
-static int test_storage;
+static int test_storage, test_large_heap;
 enum storage_encoding { SCALAR_FLOAT, SCALAR_HALF, SCALAR_UINT, SCALAR_SINT, SCALAR_UNORM };
 struct storage_case {
     DXGI_FORMAT format;
@@ -84,8 +84,10 @@ static int storage_case_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D1
                                              .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
     D3D12_CPU_DESCRIPTOR_HANDLE dst = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(visible);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(visible);
+    /* Use the last slot, including the largest valid 16-bit index. */
+    unsigned last = ID3D12DescriptorHeap_GetDesc(visible).NumDescriptors - 1;
     unsigned offset =
-        2 * ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        last * ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     dst.ptr += offset;
     gpu.ptr += offset;
     if (serial & 1) {
@@ -200,8 +202,13 @@ static int storage_test(ID3D12Device *dev) {
     ID3D12DescriptorHeap *visible, *cpu;
     D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    if (test_large_heap)
+        hd.NumDescriptors = 65536;
     OK(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&visible));
+    if (ID3D12DescriptorHeap_GetDesc(visible).NumDescriptors != hd.NumDescriptors)
+        return 2;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    hd.NumDescriptors = 1;
     OK(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&cpu));
     for (unsigned i = 0; i < ARRAYSIZE(cases); ++i)
         if (storage_case_test(dev, queue, alloc, list, fence, root, visible, cpu, &cases[i], i + 1))
@@ -213,6 +220,6 @@ static int storage_test(ID3D12Device *dev) {
     ID3D12GraphicsCommandList_Release(list);
     ID3D12CommandAllocator_Release(alloc);
     ID3D12CommandQueue_Release(queue);
-    TRACE("D3D12_TYPED_UAV_OK formats=%u", (unsigned)ARRAYSIZE(cases));
+    TRACE("D3D12_TYPED_UAV_OK formats=%u last=%u", (unsigned)ARRAYSIZE(cases), test_large_heap ? 65535u : 3u);
     return 0;
 }

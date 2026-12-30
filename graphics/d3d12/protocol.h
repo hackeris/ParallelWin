@@ -86,8 +86,9 @@
 #define PW12_MAX_EVENT_SLOTS 64u
 /* A descriptor table can start at any slot of a large heap. Packet size
  * still limits each copy batch to PW12_MAX_VIEWS entries. */
-#define PW12_MAX_HEAP 16384u
-#define PW12_MAX_RTV PW12_MAX_HEAP
+#define PW12_BASE_HEAP 16384u
+#define PW12_MAX_HEAP 65536u
+#define PW12_MAX_RTV PW12_BASE_HEAP
 #define PW12_MAX_INPUT 16u
 /* Direct3D permits 64 DWORDs total. A descriptor table consumes one
  * word and a direct CBV consumes two. The renderer also enforces its
@@ -156,7 +157,8 @@ enum pw12_op {
      * PW12_BUFFER can supply an explicit initial state in a[0] when a[1]=1. */
     PW12_WAIT,
     /* id = device. Reply a[0] shader model, a[1..3] wave min/max/total,
-     * a[4] typed UAV format bits and a[5] their linear-filterable subset.
+     * a[4] typed UAV format bits, a[5] their linear-filterable subset
+     * and a[6] the optional extended resource descriptor count.
      * Empty format bits keep the original sampled-image-only protocol. */
     PW12_DEVICE_INFO,
     PW12_WRITE_UAV
