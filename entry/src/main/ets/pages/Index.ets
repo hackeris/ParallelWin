@@ -144,16 +144,14 @@ struct Index {
   private desktopIdleFrames: number = 0;
   private windowChange: Promise<void> = Promise.resolve();
   private autoDesktop: boolean = false;
-  private desktopInput: DesktopInput = new DesktopInput(() => {
-    this.desktopToolsOpen = false;
-    this.focusDesktop();
-  }, () => void this.pasteAfterAuthorization(), (x: number, y: number, visible: boolean) => {
-    this.cursorVisible = visible;
-    if (visible) {
-      this.cursorX = x;
-      this.cursorY = y;
-    }
-  });
+  private desktopInput: DesktopInput = new DesktopInput(() => this.focusDesktop(),
+    () => void this.pasteAfterAuthorization(), (x: number, y: number, visible: boolean) => {
+      this.cursorVisible = visible;
+      if (visible) {
+        this.cursorX = x;
+        this.cursorY = y;
+      }
+    });
   private controller: DesktopSurface = new DesktopSurface(() => this.scheduleDesktopResize());
   private ime: DesktopIme = new DesktopIme();
   private desktopFocused: boolean = false;
@@ -229,7 +227,6 @@ struct Index {
 
   onPageHide(): void {
     clearTimeout(this.resizeTimer);
-    this.desktopToolsOpen = false;
     this.desktopKeyboardOpen = false;
     this.pageVisible = false;
     nt.setDesktopVisible(false);
@@ -276,7 +273,7 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.fullscreen) {
-      if (this.desktopKeyboardOpen && !this.desktopToolsOpen) {
+      if (this.desktopKeyboardOpen) {
         this.setDesktopKeyboard(false);
       } else {
         this.setDesktopToolsOpen(!this.desktopToolsOpen);
@@ -306,8 +303,7 @@ struct Index {
     const state = nt.poll();
     // Keep the same controller slots while reconnecting to a running session.
     if (state !== 1) this.desktopInput.gamepads.session(state === 2);
-    if (state === 2 && this.desktopFocusRequested && this.fullscreen && this.pageVisible && !this.shutdownPrompt &&
-      !this.desktopToolsOpen) {
+    if (state === 2 && this.desktopFocusRequested && this.fullscreen && this.pageVisible && !this.shutdownPrompt) {
       try {
         this.getUIContext().getFocusController().requestFocus(DESKTOP_FOCUS);
         this.desktopFocusRequested = false;
@@ -318,7 +314,7 @@ struct Index {
     this.clipboard.setActive(this.clipboardSync && state === 2 && this.fullscreen && this.pageVisible);
     if (!this.clipboardBusy) this.clipboard.poll();
     if (state === 2 && this.fullscreen && this.pageVisible && this.desktopFocused &&
-      !this.desktopToolsOpen && !this.desktopKeyboardOpen && !this.shutdownPrompt) {
+      !this.desktopKeyboardOpen && !this.shutdownPrompt) {
       this.ime.sync(nt.textFocus(), this.getUIContext());
     } else {
       this.ime.sync('', this.getUIContext());
@@ -726,18 +722,14 @@ struct Index {
   }
 
   private setDesktopToolsOpen(open: boolean): void {
+    // The floating toolbar stays interactive alongside the focused Windows desktop.
     this.desktopToolsOpen = open;
-    if (open) {
-      this.ime.sync('', this.getUIContext());
-      this.desktopInput.release();
-    } else {
-      this.focusDesktop();
-    }
+    this.focusDesktop();
   }
 
   private setDesktopKeyboard(visible: boolean): void {
     this.desktopKeyboardOpen = visible;
-    this.setDesktopToolsOpen(false);
+    this.focusDesktop();
     if (visible) this.ime.sync('', this.getUIContext());
   }
 
@@ -745,13 +737,13 @@ struct Index {
     if (this.mode !== 2 || !this.fullscreen || !this.pageVisible || this.shutdownPrompt || !this.desktopKeyboardOpen) {
       return;
     }
-    this.setDesktopToolsOpen(false);
+    this.focusDesktop();
     this.desktopInput.stroke(code, modifiers, this.authorizePaste());
   }
 
   private canFinishPaste(epoch: number, focus: string, revision: number): boolean {
     return this.pageVisible && this.fullscreen && this.mode === 2 && this.clipboardSync &&
-      !this.desktopToolsOpen && AppStorage.get<boolean>('hondowsForeground') === true &&
+      !this.shutdownPrompt && AppStorage.get<boolean>('hondowsForeground') === true &&
       this.clipboardRequestEpoch === epoch && nt.textFocus() === focus && nt.clipboardRevision() === revision;
   }
 
@@ -810,8 +802,7 @@ struct Index {
   }
 
   private acceptsGamepadInput(): boolean {
-    return this.mode === 2 && this.fullscreen && this.pageVisible && this.desktopFocused &&
-      !this.desktopToolsOpen && !this.shutdownPrompt;
+    return this.mode === 2 && this.fullscreen && this.pageVisible && this.desktopFocused && !this.shutdownPrompt;
   }
 
   private handleKey(event: KeyEvent): boolean {
@@ -823,7 +814,7 @@ struct Index {
 
   private authorizePaste(): boolean {
     return this.clipboardSync && this.clipboardPermissionAvailable && this.clipboardPasteAvailable &&
-      !this.clipboardReadAllowed && this.fullscreen && !this.desktopToolsOpen;
+      !this.clipboardReadAllowed && this.fullscreen && !this.shutdownPrompt;
   }
 
   private async refreshFiles(): Promise<void> {
@@ -955,13 +946,14 @@ struct Index {
 
   private toggleTouchpad(): void {
     this.touchpadMode = !this.touchpadMode;
-    this.setDesktopToolsOpen(false);
     this.desktopInput.setTouchpad(this.touchpadMode);
+    this.focusDesktop();
   }
 
   private async closeWindows(): Promise<void> {
     if (this.shutdownPrompt) return;
     this.shutdownPrompt = true;
+    this.desktopInput.release();
     try {
       await this.confirmClosingWindows();
     } finally {
