@@ -13,7 +13,12 @@ static void transition_region(ID3D12GraphicsCommandList *list, ID3D12Resource *i
                                 .Transition = {.pResource = image, .StateBefore = before, .StateAfter = after}};
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
 }
-static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT format) {
+static int test_atlas;
+static int region_copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT format, int atlas) {
+    /* Center the original test region across perpendicular seams. The
+     * same staging data and readback oracle apply to both layouts. */
+    unsigned ay = atlas ? 14272 / 2 - 4 : 0;
+    unsigned bx = atlas ? 16384 / 2 - 12 : 0;
     ID3D12GraphicsCommandList *list = NULL;
     ID3D12CommandAllocator *allocator = NULL;
     ID3D12Fence *fence = NULL;
@@ -27,7 +32,7 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
     D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                              .Width = 17,
-                             .Height = 9,
+                             .Height = atlas ? 14272 : 9,
                              .DepthOrArraySize = 1,
                              .MipLevels = 1,
                              .SampleDesc = {1, 0},
@@ -35,9 +40,24 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
     OK(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &d,
                                             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
                                             (void **)&a));
-    d.Width = 31;
+    d.Width = atlas ? 16384 : 31;
     d.Height = 16;
-    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    d.Flags = atlas ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    unsigned bytes = format == DXGI_FORMAT_R8_UNORM ? 1 : 4;
+    unsigned pitch = atlas ? 16384 * bytes : 0;
+    if (atlas) {
+        D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &d);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+        UINT rows = 0;
+        UINT64 size = 0, row = 0;
+        ID3D12Device_GetCopyableFootprints(dev, &d, 0, 1, 0, &fp, &rows, &row, &size);
+        if (!info.Alignment || info.SizeInBytes == UINT64_MAX || info.SizeInBytes < pitch * 16 ||
+            fp.Footprint.Width != d.Width || fp.Footprint.Height != d.Height ||
+            fp.Footprint.RowPitch != pitch || rows != 16 || row != pitch || size != 16 * pitch) {
+            TRACE("FAIL atlas footprint format=%d rows=%u row=%llu size=%llu", (int)format, rows, row, size);
+            return 2;
+        }
+    }
     OK(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &d,
                                             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
                                             (void **)&b));
@@ -56,7 +76,7 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
                                             D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
                                             (void **)&upload));
     heap.Type = D3D12_HEAP_TYPE_READBACK;
-    d.Width = 8192;
+    d.Width = 8192 + pitch * 16;
     OK(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &d,
                                             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
                                             (void **)&read));
@@ -67,22 +87,31 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
     const D3D12_TEXTURE_COPY_LOCATION part = region_footprint(upload, format, 8192, 7, 5);
     const D3D12_TEXTURE_COPY_LOCATION out = region_footprint(read, format, 512, 39, 20);
     D3D12_BOX crop = {3, 2, 0, 20, 11, 1}, tile = {1, 1, 0, 15, 8, 1}, visible = {1, 2, 0, 30, 16, 1};
-    ID3D12GraphicsCommandList_CopyTextureRegion(list, &first, 0, 0, 0, &src, &crop);
-    ID3D12GraphicsCommandList_CopyTextureRegion(list, &second, 0, 0, 0, &full, NULL);
-    ID3D12GraphicsCommandList_CopyTextureRegion(list, &second, 19, 10, 0, &part, NULL);
+    tile.top += ay;
+    tile.bottom += ay;
+    visible.left += bx;
+    visible.right += bx;
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &first, 0, ay, 0, &src, &crop);
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &second, bx, 0, 0, &full, NULL);
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &second, bx + 19, 10, 0, &part, NULL);
     transition_region(list, a, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    ID3D12GraphicsCommandList_CopyTextureRegion(list, &second, 5, 4, 0, &first, &tile);
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &second, bx + 5, 4, 0, &first, &tile);
     transition_region(list, b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     ID3D12GraphicsCommandList_CopyBufferRegion(list, read, 0, upload, 16384, 8192);
     ID3D12GraphicsCommandList_CopyResource(list, mirror, b);
     transition_region(list, mirror, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     const D3D12_TEXTURE_COPY_LOCATION copy = {.pResource = mirror};
     ID3D12GraphicsCommandList_CopyTextureRegion(list, &out, 2, 2, 0, &copy, &visible);
+    if (atlas) {
+        D3D12_TEXTURE_COPY_LOCATION wide = region_footprint(read, format, 8192, 16384, 16);
+        wide.PlacedFootprint.Footprint.RowPitch = pitch;
+        ID3D12GraphicsCommandList_CopyTextureRegion(list, &wide, bx + 1, 2, 0, &copy, &visible);
+    }
     transition_region(list, mirror, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     transition_region(list, a, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     transition_region(list, b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     OK(ID3D12GraphicsCommandList_Close(list));
-    D3D12_RANGE empty = {0, 0}, range = {0, 8192};
+    D3D12_RANGE empty = {0, 0}, range = {0, 8192 + 16 * pitch};
     uint32_t *data = NULL;
     OK(ID3D12Resource_Map(upload, 0, &empty, (void **)&data));
     unsigned errors = 0;
@@ -96,7 +125,6 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
         uint8_t *actual = NULL;
         OK(ID3D12Resource_Map(read, 0, &range, (void **)&actual));
         /* Include odd offsets and row widths with one-byte footprints. */
-        unsigned bytes = format == DXGI_FORMAT_R8_UNORM ? 1 : 4;
         const uint8_t *source = (const uint8_t *)data;
         for (unsigned i = 0; i < 8192; ++i) {
             /* The destination origin is (2,2); its source starts at (1,2). */
@@ -109,6 +137,11 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
                 if (x >= 5 && x < 19 && y >= 4 && y < 11)
                     at = 512 + (y - 1) * 256 + (x - 1) * bytes;
                 at += i % bytes;
+                if (atlas) {
+                    unsigned wide = 8192 + y * pitch + (bx + x) * bytes + i % bytes;
+                    if (actual[wide] != source[at] && !errors++)
+                        TRACE("first wide read mismatch frame=%u x=%d y=%d", frame, x, y);
+                }
             }
             if (actual[i] != source[at] && !errors++)
                 TRACE("first region mismatch frame=%u byte=%u value=%02x expected=%02x", frame, i, actual[i],
@@ -125,6 +158,10 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
     ID3D12Resource_Release(mirror);
     ID3D12Resource_Release(read);
     ID3D12Resource_Release(upload);
-    TRACE("texture region %s format=%d words=4096 errors=%u", errors ? "FAIL" : "PASS", (int)format, errors);
+    TRACE("%s region %s format=%d words=4096 errors=%u", atlas ? "atlas" : "texture",
+          errors ? "FAIL" : "PASS", (int)format, errors);
     return errors ? 2 : 0;
+}
+static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT format) {
+    return region_copy_test(dev, queue, format, 0) || (test_atlas && region_copy_test(dev, queue, format, 1));
 }

@@ -54,6 +54,8 @@
  * transfer budget and maximum surface area do not grow with them. */
 #define PW12_ATLAS_8K 4194304u
 #define PW12_ATLAS_16K 8388608u
+/* A limited point-sampled atlas layout, independent of native 16K support. */
+#define PW12_FOLDED_ATLAS 16777216u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
 #define PW12_UPLOAD_BYTES (2u << 20)

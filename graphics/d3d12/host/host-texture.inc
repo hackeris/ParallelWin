@@ -37,6 +37,10 @@ static uint32_t cbv_register(unsigned index, D3D12_SHADER_VISIBILITY visibility)
         return mask << 16;
     return mask | (mask << 16);
 }
+static bool atlas_sampler(unsigned filter, unsigned u, unsigned v) {
+    return filter == D3D12_FILTER_MIN_MAG_MIP_POINT &&
+           u == D3D12_TEXTURE_ADDRESS_MODE_CLAMP && v == D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+}
 static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DESC1 *d) {
     if (d->NumParameters > PW12_MAX_PARAMETERS || (d->NumParameters && !d->pParameters) ||
         d->NumStaticSamplers > PW12_MAX_SAMPLERS || (d->NumStaticSamplers && !d->pStaticSamplers) ||
@@ -44,7 +48,7 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
         return OUT_OF_SCOPE;
     uint32_t cbvs = 0, samplers = 0;
     uint8_t textures[PW12_MAX_TEXTURES] = {0};
-    int srvs = 0;
+    unsigned srvs = 0, sampler_table = 0;
     unsigned binding_words = 0;
     for (unsigned i = 0; i < d->NumStaticSamplers; ++i) {
         const D3D12_STATIC_SAMPLER_DESC *sampler = d->pStaticSamplers + i;
@@ -106,9 +110,11 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
                             textures[reg] = 1;
                         }
                     }
-                    srvs = 1;
+                    srvs += range->NumDescriptors;
                     continue;
                 }
+                if (sampler)
+                    sampler_table = i + 1;
                 uint32_t mask = cbv ? cbv_register(range->BaseShaderRegister, p->ShaderVisibility)
                                     : ((1u << range->NumDescriptors) - 1u) << range->BaseShaderRegister;
                 uint32_t *used = sampler ? &samplers : &cbvs;
@@ -175,6 +181,17 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
     if ((samplers && !srvs) || (raw && (s->table_mask || s->constant_words || s->graphics_only_cbv)) ||
         s->constant_words + binding_words > (s->kind == PW12_ROOT ? root_word_limit : PW12_MAX_ROOT_WORDS))
         return OUT_OF_SCOPE;
+    /* Only a single texture/sampler pair is unambiguous without
+     * recovering descriptor indexing from the shader. */
+    if (srvs == 1 && __builtin_popcount(samplers) == 1) {
+        if (d->NumStaticSamplers) {
+            const D3D12_STATIC_SAMPLER_DESC *a = d->pStaticSamplers;
+            if (atlas_sampler(a->Filter, a->AddressU, a->AddressV))
+                s->atlas_sampler = UINT32_MAX;
+        } else {
+            s->atlas_sampler = sampler_table;
+        }
+    }
     return S_OK;
 }
 static HRESULT serialize_root(const request *r, const uint8_t *payload, unsigned bytes, response *out,
@@ -521,7 +538,8 @@ static void emit_texture_copy(ID3D12GraphicsCommandList *list, const command *c,
     bool destination = flags & (PW12_COPY_UPLOAD | PW12_COPY_IMAGE);
     D3D12_TEXTURE_COPY_LOCATION image = {.pResource = img->as.resource,
                                          .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    D3D12_TEXTURE_COPY_LOCATION other = {.pResource = get(c->other, 0)->as.resource,
+    struct slot *peer = get(c->other, 0);
+    D3D12_TEXTURE_COPY_LOCATION other = {.pResource = peer->as.resource,
                                          .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     if (!(flags & PW12_COPY_IMAGE)) {
         other.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -534,6 +552,27 @@ static void emit_texture_copy(ID3D12GraphicsCommandList *list, const command *c,
                                           .RowPitch = c->a[0]};
     }
     D3D12_BOX box = {c->box.left, c->box.top, 0, c->box.right, c->box.bottom, 1};
+    if (img->axis || peer->axis) {
+        struct pw12_tile a = {img->w, img->h, img->axis}, b = {peer->w, peer->h, peer->axis};
+        if (!(flags & PW12_COPY_REGION))
+            box = (D3D12_BOX){0, 0, 0, img->w, img->h, 1};
+        for (unsigned y = 0; y < box.bottom - box.top;) {
+            unsigned h = box.bottom - box.top - y;
+            for (unsigned x = 0; x < box.right - box.left;) {
+                unsigned w = box.right - box.left - x;
+                struct pw12_point from =
+                    pw12_tile_region(destination ? b : a, box.left + x, box.top + y, &w, &h);
+                struct pw12_point to =
+                    pw12_tile_region(destination ? a : b, c->a[4] + x, c->a[5] + y, &w, &h);
+                D3D12_BOX piece = {from.x, from.y, 0, from.x + w, from.y + h, 1};
+                ID3D12GraphicsCommandList_CopyTextureRegion(list, destination ? &image : &other,
+                                                            to.x, to.y, 0, destination ? &other : &image, &piece);
+                x += w;
+            }
+            y += h;
+        }
+        return;
+    }
     ID3D12GraphicsCommandList_CopyTextureRegion(list, destination ? &image : &other, c->a[4], c->a[5], 0,
                                                 destination ? &other : &image,
                                                 (flags & PW12_COPY_REGION) ? &box : NULL);

@@ -2,6 +2,7 @@
  * so clears, blending and shader writes agree on the sRGB transfer function.
  * Guest and host both check the resource family before binding any view. */
 #pragma once
+#include "atlas.h"
 static inline int opaque_color(unsigned format) {
     return format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
 }
@@ -102,8 +103,9 @@ static inline int pw12_image_extent(uint64_t width, unsigned height, unsigned fo
     if (width <= PW12_MAX_DIMENSION && height <= PW12_MAX_DIMENSION)
         return 1;
     unsigned edge = (features & PW12_ATLAS_16K) ? PW12_MAX_ATLAS_EDGE : (features & PW12_ATLAS_8K) ? 8192u : 0u;
-    return sampled && valid_color(format) && width <= edge && height <= edge &&
-           width * height <= PW12_MAX_DIMENSION * PW12_MAX_DIMENSION;
+    return sampled && valid_color(format) &&
+           ((width <= edge && height <= edge && width * height <= PW12_MAX_DIMENSION * PW12_MAX_DIMENSION) ||
+            pw12_atlas_axis(width, height, features) != PW12_LINEAR);
 }
 
 /* Both sides reject unsupported allocation requests before asking the

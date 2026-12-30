@@ -247,6 +247,7 @@ int main(int argc, char **argv) {
         test_timestamps |= !strcmp(argv[i], "--timestamps");
         test_shadow |= !strcmp(argv[i], "--shadow");
         test_placed |= !strcmp(argv[i], "--placed");
+        test_atlas |= !strcmp(argv[i], "--atlas");
     }
 #endif
     WCHAR path[32768];

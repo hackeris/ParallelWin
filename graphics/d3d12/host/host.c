@@ -9,6 +9,7 @@
 #include "vkd3d.h"
 #include "protocol.h"
 #include "formats.h"
+#include "atlas-spirv.h"
 #include "queue.h"
 #include "texture-index.h"
 #include <stdio.h>
@@ -43,6 +44,12 @@ extern uint32_t pw12_query_features(void);
 typedef struct pw12_req request;
 typedef struct pw12_reply response;
 typedef struct pw12_cmd command;
+struct atlas_pipelines {
+    ID3D12PipelineState *variants[2];
+    request desc;
+    unsigned size;
+    uint8_t payload[];
+};
 /* A unique submission serial for each of the few reusable in-flight
  * positions lets the daemon verify transitive dependencies without
  * installing another GPU fence or waiting on the CPU. */
@@ -78,6 +85,10 @@ struct slot {
     uint32_t root, param_count, param_type[PW12_MAX_PARAMETERS], initial_pso, element_end;
     uint32_t saved_count, saved_capacity;
     unsigned sampled, topology;
+    enum pw12_axis axis;
+    unsigned atlas_sampler;
+    struct atlas_pipelines *atlases;
+    bool recorded_atlas;
     unsigned table_mask, pixel_tables, table_prefix, table_kind[PW12_MAX_PARAMETERS],
         table_count[PW12_MAX_PARAMETERS];
     struct pw12_registers registers;
@@ -328,6 +339,8 @@ static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
         image_features |= PW12_ATLAS_8K;
     if (common_edge >= PW12_MAX_ATLAS_EDGE)
         image_features |= PW12_ATLAS_16K;
+    else if (common_edge >= 8192)
+        image_features |= PW12_FOLDED_ATLAS;
     /* Some devices expose BC1 through BC3 while textureCompressionBC is
      * false. Test each typed format instead of the whole BC family. */
     for (unsigned f = DXGI_FORMAT_BC1_UNORM; f <= DXGI_FORMAT_BC3_UNORM_SRGB; ++f) {
@@ -457,6 +470,12 @@ static void discard(struct slot *s) {
         ID3D12Fence_Release(s->retire);
     if (s->as.com)
         IUnknown_Release(s->as.com);
+    if (s->atlases) {
+        for (unsigned i = 0; i < 2; ++i)
+            if (s->atlases->variants[i])
+                ID3D12PipelineState_Release(s->atlases->variants[i]);
+        free(s->atlases);
+    }
     if (s->backing_id) {
         /* A released heap cannot be looked up through get(). Its slot
          * stays pinned until the last native placed image has retired. */
@@ -515,6 +534,19 @@ static D3D12_RESOURCE_DESC rgba(unsigned w, unsigned h, unsigned format) {
                                  .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                  .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
 }
+/* Allocation queries and creation must use the same physical dimensions.
+ * GetCopyableFootprints continues to describe the logical linear buffer. */
+static enum pw12_axis physical_image(D3D12_RESOURCE_DESC *d) {
+    enum pw12_axis axis = pw12_atlas_axis(d->Width, d->Height, image_features);
+    if (axis == PW12_FOLD_X) {
+        d->Width /= 2;
+        d->Height *= 2;
+    } else if (axis == PW12_FOLD_Y) {
+        d->Height /= 2;
+        d->Width *= 2;
+    }
+    return axis;
+}
 /* Request the driver's actual image requirements in the supplied order.
  * No resources, heaps or descriptor IDs are exposed by this query. */
 static HRESULT allocation_info(const request *r, const uint8_t *payload, unsigned bytes, response *out) {
@@ -547,6 +579,8 @@ static HRESULT allocation_info(const request *r, const uint8_t *payload, unsigne
             .SampleDesc = {1, 0},
             .Layout = a.format ? D3D12_TEXTURE_LAYOUT_UNKNOWN : D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             .Flags = (D3D12_RESOURCE_FLAGS)a.flags};
+        if (a.format)
+            physical_image(descs + i);
     }
     if (SUCCEEDED(hr)) {
         D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(device, 0, n, descs);
@@ -637,6 +671,7 @@ static HRESULT new_resource(const request *r, struct slot *s) {
                 return E_INVALIDARG;
             if (s->sampled) {
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                s->axis = physical_image(&desc);
                 if (r->a[6]) {
                     if (r->a[6] != 1 || !pw12_small_texture(s->format, s->w, s->h))
                         return E_INVALIDARG;
@@ -758,7 +793,7 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
         return root_create(r, s, payload, bytes);
     case PW12_GRAPHICS:
     case PW12_COMPUTE:
-        return pipeline_create(r, s, payload, bytes);
+        return pipeline_create(r, s, payload, bytes, PW12_LINEAR);
     case PW12_IMAGE:
     case PW12_READBACK:
     case PW12_BUFFER:
@@ -887,6 +922,7 @@ struct recording {
     struct slot *list, *allocator, *initial;
     const command *commands;
     unsigned count;
+    const uint8_t *axes;
 };
 static HRESULT begin_recording(struct recording *part, struct batch *b, struct command_state *st,
                                const command *cmds, D3D12_COMMAND_LIST_TYPE type, uint32_t id,
@@ -907,7 +943,7 @@ static HRESULT begin_recording(struct recording *part, struct batch *b, struct c
     if (initial)
         b->pinned[initial - slots] = 1;
     st->pso = initial;
-    *part = (struct recording){l, a, initial, cmds, 0};
+    *part = (struct recording){l, a, initial, cmds, 0, NULL};
     return S_OK;
 }
 static HRESULT end_recording(struct recording *part, const command *end) {
@@ -921,12 +957,17 @@ static HRESULT end_recording(struct recording *part, const command *end) {
 static HRESULT record_commands(const struct recording *part) {
     struct slot *l = part->list, *allocator = part->allocator, *initial = part->initial;
     const command *cmds = part->commands;
-    if (!l->recorded) {
+    /* Heap contents can change between executions of the same closed
+     * list. Keep the derived layout per draw separate from the immutable
+     * wire bytes. Re-record only when a pipeline selection changed. */
+    if (!l->recorded || l->recorded_atlas != !!part->axes ||
+        (part->axes && memcmp(l->saved + part->count, part->axes, part->count))) {
         if (l->saved_capacity < part->count) {
-            uint64_t growth = (part->count - l->saved_capacity) * sizeof(*cmds);
+            size_t stride = sizeof(*cmds) + !!(image_features & PW12_FOLDED_ATLAS);
+            uint64_t growth = (part->count - l->saved_capacity) * stride;
             if (!can_charge(growth))
                 return E_OUTOFMEMORY;
-            command *replacement = realloc(l->saved, part->count * sizeof(*cmds));
+            command *replacement = realloc(l->saved, part->count * stride);
             if (!replacement)
                 return E_OUTOFMEMORY;
             l->saved = replacement;
@@ -937,11 +978,27 @@ static HRESULT record_commands(const struct recording *part) {
         if (part->count)
             memcpy(l->saved, cmds, part->count * sizeof(*cmds));
         l->saved_count = part->count;
+        l->recorded = 0;
+        l->recorded_atlas = !!part->axes;
+        if (part->axes)
+            memcpy(l->saved + part->count, part->axes, part->count);
+        struct slot *pso = initial;
+        enum pw12_axis active = PW12_LINEAR;
         TRY(ID3D12GraphicsCommandList_Reset(l->as.list, allocator->as.allocator,
                                             initial ? initial->as.pso : NULL));
         for (unsigned i = 0; i < part->count; ++i) {
             const command *c = cmds + i;
             if (c->op > PW12_COPY_TEXTURE) {
+                if (part->axes) {
+                    if (c->op == PW12_PSO) {
+                        pso = pipeline(c->id);
+                        active = PW12_LINEAR;
+                    } else if ((c->op == PW12_DRAW || c->op == PW12_DRAW_INDEXED) && active != part->axes[i]) {
+                        active = part->axes[i];
+                        ID3D12GraphicsCommandList_SetPipelineState(
+                            l->as.list, active ? pso->atlases->variants[active - 1] : pso->as.pso);
+                    }
+                }
                 emit_command(l->as.list, c);
                 continue;
             }
@@ -1037,6 +1094,9 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     /* Only this daemon thread validates submissions. Jobs never escape
      * execute(), and each entry is fully initialized before use. */
     static struct index_job jobs[PW12_MAX_COMMANDS];
+    static uint8_t axes[PW12_MAX_COMMANDS];
+    if (image_features & PW12_FOLDED_ATLAS)
+        memset(axes, 0, r->a[1]);
     struct command_state st = {.jobs = jobs};
     struct recording parts[PW12_MAX_LISTS];
     unsigned count = 1;
@@ -1073,6 +1133,10 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
             return OUT_OF_SCOPE;
         if (c->op > PW12_COPY_TEXTURE) {
             TRY(validate_command(c, &st, b, states));
+            if ((c->op == PW12_DRAW || c->op == PW12_DRAW_INDEXED) && st.draw_axis) {
+                axes[i] = st.draw_axis;
+                parts[count - 1].axes = axes + (parts[count - 1].commands - cmds);
+            }
             continue;
         }
         struct slot *img = get(c->id, 0);

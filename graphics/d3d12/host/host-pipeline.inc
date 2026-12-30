@@ -106,7 +106,11 @@ static D3D12_BLEND opaque_blend(D3D12_BLEND factor) {
         return D3D12_BLEND_ZERO;
     return factor;
 }
-static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *payload, unsigned bytes) {
+typedef int (*pw12_shader_filter)(const uint32_t *, size_t, unsigned, uint32_t **, size_t *);
+extern HRESULT pw12_create_graphics_variant(ID3D12Device *, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *,
+                                            pw12_shader_filter, unsigned, ID3D12PipelineState **);
+static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *payload, unsigned bytes,
+                               enum pw12_axis axis) {
     struct slot *root = get(r->a[0], PW12_ROOT);
     if (!root || r->x > 1)
         return E_INVALIDARG;
@@ -253,7 +257,23 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     if (p.DSVFormat && !(format_caps(typed_caps, p.DSVFormat) & PW12_CAP_DEPTH))
         return OUT_OF_SCOPE;
     p.SampleDesc.Count = 1;
+    if (axis) {
+        HRESULT hr = pw12_create_graphics_variant(device, &p, pw12_atlas_shader, axis, &s->as.pso);
+        return hr == E_NOTIMPL ? OUT_OF_SCOPE : hr;
+    }
     TRY(ID3D12Device_CreateGraphicsPipelineState(device, &p, &IID_ID3D12PipelineState, (void **)&s->as.pso));
+    /* Preserve only eligible pipeline descriptions. Compile a variant
+     * on its first use, never once per texture or per draw. */
+    if ((image_features & PW12_FOLDED_ATLAS) && root->atlas_sampler && !depth_only) {
+        size_t charge = sizeof(struct atlas_pipelines) + bytes;
+        if (can_charge(charge) && (s->atlases = calloc(1, charge))) {
+            s->atlases->desc = *r;
+            s->atlases->size = bytes;
+            memcpy(s->atlases->payload, payload, bytes);
+            s->bytes += charge;
+            allocated += charge;
+        }
+    }
     /* A shared signature may declare b0 even when a particular pipeline
      * never reads a constant buffer in that stage. Keep every declared
      * binding for stages with CBV access or unavailable metadata. */
@@ -269,8 +289,10 @@ struct command_state {
     struct table_state {
         struct slot *constant;
         unsigned index, last, image_serial;
+        enum pw12_axis axis;
         int bound, pinned;
     } tables[PW12_MAX_PARAMETERS];
+    enum pw12_axis draw_axis;
     unsigned image_serial;
     uint32_t constants[PW12_MAX_ROOT_WORDS];
     struct slot *graphics_cbv[PW12_MAX_PARAMETERS], *compute_buffers[PW12_MAX_PARAMETERS];
@@ -293,6 +315,25 @@ struct command_state {
     unsigned scanned;
     uint64_t vertices, work;
 };
+static HRESULT prepare_atlas_draw(struct command_state *st) {
+    struct atlas_pipelines *a = st->pso->atlases;
+    unsigned sampler = st->graphics->atlas_sampler;
+    if (!a || !sampler)
+        return OUT_OF_SCOPE;
+    if (sampler != UINT32_MAX) {
+        /* use_table has validated the entire signature for this draw. */
+        const struct pw12_sampler *s = st->sampler_heap->samplers + st->tables[sampler - 1].index;
+        if (!atlas_sampler(s->filter, s->address_u, s->address_v))
+            return OUT_OF_SCOPE;
+    }
+    ID3D12PipelineState **pso = &a->variants[st->draw_axis - 1];
+    if (!*pso) {
+        struct slot alternate = {.kind = PW12_GRAPHICS};
+        TRY(pipeline_create(&a->desc, &alternate, a->payload, a->size, st->draw_axis));
+        *pso = alternate.as.pso;
+    }
+    return S_OK;
+}
 /* A volatile constant buffer can be copied and transitioned after binding.
  * Check its read state on each draw/dispatch, including implicitly promoted
  * COMMON buffers and multiple uses of the same root argument. */
@@ -319,6 +360,8 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
     struct slot *heap = sampler ? st->sampler_heap : st->view_heap;
     if (!table->bound || !heap)
         return E_INVALIDARG;
+    if (table->axis)
+        st->draw_axis = table->axis;
     if (table->constant &&
         !implicit_use(table->constant, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
         return E_INVALIDARG;
@@ -358,6 +401,8 @@ static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *st
         if (!view || view->kind != PW12_IMAGE ||
             !image_use(view, states, st->promoted, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
             return E_INVALIDARG;
+        if (view->axis)
+            return OUT_OF_SCOPE;
         b->pinned[view - slots] = 1;
         if (table->last == address)
             continue;
@@ -483,6 +528,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (s != (sampler ? st->sampler_heap : st->view_heap))
             return E_INVALIDARG;
         st->tables[param].constant = NULL;
+        st->tables[param].axis = PW12_LINEAR;
         for (unsigned i = 0; i < st->graphics->table_count[param]; ++i) {
             if (sampler) {
                 if (!s->samplers[c->aux + i].address_u)
@@ -499,6 +545,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
                 return E_INVALIDARG;
             if (cbv)
                 st->tables[param].constant = view;
+            else if (view->axis)
+                st->tables[param].axis = view->axis;
             b->pinned[view - slots] = 1;
         }
         st->tables[param].index = c->aux;
@@ -607,8 +655,11 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             st->constant_mask !=
                 (st->graphics->constant_words ? UINT64_MAX >> (64 - st->graphics->constant_words) : 0))
             return E_INVALIDARG;
+        st->draw_axis = PW12_LINEAR;
         for (uint32_t mask = st->graphics->table_mask; mask; mask &= mask - 1)
             TRY(use_table(st, b, states, __builtin_ctz(mask)));
+        if (st->draw_axis)
+            TRY(prepare_atlas_draw(st));
         if (c->a[0] > 65536 || c->a[1] > 1024)
             return OUT_OF_SCOPE;
         struct index_job job = {.draw = c,

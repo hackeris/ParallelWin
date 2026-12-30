@@ -3,9 +3,9 @@
 
 Set CDDA_ARCHIVE to the original graphics-only ZIP for an offline build.
 Run check-cdda.exe in the output directory. It starts a new tutorial in a
-unique user directory with the bundled RetroDays tileset. On devices with
-a 16K sampled-image limit and sufficient free memory, --ultimate tests the
-larger default graphics pack. Both checks require a 1024x640 client area.
+unique user directory with the bundled RetroDays tileset. With sufficient
+free memory, --ultimate tests the larger default graphics pack using
+native or folded atlases. Both checks require a 1024x640 client area.
 No game content is included in the driver or in the app.
 """
 import os
