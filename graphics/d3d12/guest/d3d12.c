@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "protocol.h"
+#include "formats.h"
 #include "com-methods.h"
 
 typedef struct pw12_req req;
@@ -61,7 +62,7 @@ struct obj {
         struct {
             D3D12_DESCRIPTOR_HEAP_DESC desc;
             uint32_t target[PW12_MAX_RTV];
-            uint8_t read_only[PW12_MAX_RTV];
+            uint8_t read_only[PW12_MAX_RTV], color_format[PW12_MAX_RTV];
             struct pw12_range *bindings;
         } heap;
         struct {
@@ -613,13 +614,20 @@ static void STDMETHODCALLTYPE Device_CreateRenderTargetView(ID3D12Device *This, 
     obj *heap = lookup_rtv(descriptor, &index);
     if (!heap || !kind_of(resource, PW12_IMAGE) ||
         ((obj *)resource)->resource.desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ||
-        (desc && (desc->Format != ((obj *)resource)->resource.desc.Format ||
+        (desc && (!color_view(((obj *)resource)->resource.desc.Format, desc->Format) ||
                   desc->ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D || desc->Texture2D.MipSlice ||
                   desc->Texture2D.PlaneSlice))) {
         O->fault = E_INVALIDARG;
         return;
     }
+    DXGI_FORMAT format =
+        desc && desc->Format != ((obj *)resource)->resource.desc.Format ? desc->Format : DXGI_FORMAT_UNKNOWN;
+    if (format && !(O->dev.features & PW12_TYPED_RTV)) {
+        O->fault = UNSUPPORTED;
+        return;
+    }
     heap->heap.target[index] = ((obj *)resource)->id;
+    heap->heap.color_format[index] = (uint8_t)format;
 }
 static void STDMETHODCALLTYPE Device_CreateDepthStencilView(ID3D12Device *This, ID3D12Resource *resource,
                                                             const D3D12_DEPTH_STENCIL_VIEW_DESC *desc,
@@ -644,8 +652,7 @@ static BOOL simple_resource(const D3D12_RESOURCE_DESC *d) {
 static BOOL valid_image(const D3D12_RESOURCE_DESC *d) {
     return simple_resource(d) && d->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
            d->Width <= PW12_MAX_DIMENSION && d->Height <= PW12_MAX_DIMENSION &&
-           d->Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
-           (d->Format == DXGI_FORMAT_R8G8B8A8_UNORM || d->Format == DXGI_FORMAT_B8G8R8A8_UNORM) &&
+           d->Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && valid_color(d->Format) &&
            (d->Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET || d->Flags == D3D12_RESOURCE_FLAG_NONE);
 }
 static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
@@ -861,6 +868,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ClearRenderTargetView(ID3D12Gr
     c->id = heap->heap.target[index];
     c->other = heap->id;
     c->aux = index;
+    c->a[4] = heap->heap.color_format[index];
     memcpy(c->rgba, color, sizeof(c->rgba));
 }
 static void STDMETHODCALLTYPE GraphicsCommandList_ClearDepthStencilView(ID3D12GraphicsCommandList *This,
@@ -933,7 +941,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyTextureRegion(ID3D12Graphi
     const obj *img = (obj *)image->pResource, *second = (obj *)other->pResource;
     const D3D12_RESOURCE_DESC *d = &img->resource.desc, *o = &second->resource.desc;
     cmd copy = {.op = PW12_COPY_TEXTURE, .id = img->id, .other = second->id};
-    if (d->Format != DXGI_FORMAT_R8G8B8A8_UNORM && d->Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+    if (!valid_color(d->Format)) {
         O->fault = UNSUPPORTED;
         return;
     }

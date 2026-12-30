@@ -10,7 +10,8 @@ static int pair_pipeline(ID3D12Device *dev, struct pair_pipeline *out, enum pair
     for (unsigned i = 0; i < 2; ++i) {
         D3D12_STATIC_SAMPLER_DESC *s = samplers + i;
         s->ShaderRegister = i;
-        s->ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        s->ShaderVisibility =
+            layout == MIXED_VIEWS ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL;
         s->Filter = (i == (layout == SEPARATE_VIEWS ? 0 : 1)) ? D3D12_FILTER_MIN_MAG_MIP_POINT
                                                               : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         s->AddressU = s->AddressV = s->AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -37,7 +38,9 @@ static int pair_pipeline(ID3D12Device *dev, struct pair_pipeline *out, enum pair
         D3D12_ROOT_PARAMETER1 parameters[2] = {0};
         for (unsigned i = 0; i < 2; ++i) {
             parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            parameters[i].ShaderVisibility = i ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+            /* Both tables and the immutable samplers use ALL in the mixed layout. */
+            parameters[i].ShaderVisibility =
+                layout == MIXED_VIEWS ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL;
             parameters[i].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE1){1, ranges + i};
         }
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc = {.Version = D3D_ROOT_SIGNATURE_VERSION_1_1,

@@ -183,7 +183,7 @@ static int exercise(create_fn create) {
             return rc;
     }
     if (pair_test(dev, queue, 0) || pair_test(dev, queue, 1) || pitch_test(dev, queue) ||
-        mrt_test(dev, queue) || copy_test(dev, queue))
+        mrt_test(dev, queue, 0) || mrt_test(dev, queue, 1) || copy_test(dev, queue))
         return 2;
     if (region_test(dev, queue, DXGI_FORMAT_R8G8B8A8_UNORM) ||
         region_test(dev, queue, DXGI_FORMAT_B8G8R8A8_UNORM))

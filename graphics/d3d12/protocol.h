@@ -10,6 +10,9 @@
  * separate RESET_LIST operation. */
 #define PW12_BATCHED_EXECUTE 1u
 #define PW12_BATCHED_ROWS 2u
+/* CLEAR, RTV and RTV_PAIR consume optional first and second RTV format
+ * overrides in a[4] and a[5]. Zero keeps the image format. */
+#define PW12_TYPED_RTV 4u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 #define PW12_MAX_COMMANDS 256u
@@ -118,7 +121,7 @@ enum pw12_command {
  * at a[2]. Each 32-bit lane of x holds flags or a root constant count.
  * The corresponding lane of y holds a descriptor range offset, or the
  * shader visibility for a direct constant buffer. An optional
- * immutable pixel sampler follows the header. Register space is zero. */
+ * immutable sampler follows the header. Register space is zero. */
 /* The optional serializer suffix records the exact type and size of each
  * range when a mixed table layout or adjacent texture pair is requested.
  * A legacy single-view packet omits this suffix. */
@@ -127,6 +130,12 @@ enum pw12_command {
 struct pw12_tables {
     uint32_t type[2], count[2];
 };
+/* Optional suffix after pw12_tables. Set bits preserve ALL visibility
+ * instead of the legacy per-kind defaults (SRV/sampler pixel, CBV vertex).
+ * A host without this extension rejects the longer payload. */
+struct pw12_visibility {
+    uint32_t all_tables, all_samplers;
+};
 struct pw12_sampler {
     uint32_t filter, address_u, address_v, address_w;
     float mip_bias;
@@ -134,6 +143,9 @@ struct pw12_sampler {
     float min_lod, max_lod;
     uint32_t shader_register;
 };
+#define PW12_MAX_ROOT_PAYLOAD                                                                                  \
+    (PW12_MAX_SAMPLERS * sizeof(struct pw12_sampler) + sizeof(struct pw12_tables) +                            \
+     sizeof(struct pw12_visibility))
 /* An execute packet carries commands followed by a range array and the
  * ranges' concatenated bytes. Header a[2] and a[3] store the number of ranges
  * and total data size. This is also the local binding for a CBV. A sampled
@@ -152,7 +164,7 @@ struct pw12_view_write {
     uint32_t heap, index;
     struct pw12_range binding;
 };
-/* Texture tables use pixel-visible static samplers. A vertex constant
+/* Texture tables use static samplers. A constant
  * buffer occupies a separate root parameter. */
 #define PW12_ROOT_FLAGS                                                                                        \
     (D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |                                            \

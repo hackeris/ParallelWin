@@ -12,16 +12,20 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     r.a[1] = desc->Flags;
     r.a[6] = version;
     r.a[7] = desc->NumStaticSamplers;
-    uint8_t payload[PW12_MAX_SAMPLERS * sizeof(struct pw12_sampler) + sizeof(struct pw12_tables)];
+    uint8_t payload[PW12_MAX_ROOT_PAYLOAD];
     unsigned bytes = 0;
     struct pw12_tables tables = {0};
+    struct pw12_visibility visibility = {0};
     int extended = 0;
     for (unsigned i = 0; i < desc->NumStaticSamplers; ++i) {
         if (!desc->NumParameters)
             return E_INVALIDARG;
         const D3D12_STATIC_SAMPLER_DESC *s = desc->pStaticSamplers + i;
-        if (s->RegisterSpace || s->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL)
+        if (s->RegisterSpace || (s->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL &&
+                                 s->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL))
             return UNSUPPORTED;
+        if (s->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL)
+            visibility.all_samplers |= 1u << i;
         struct pw12_sampler value = {s->Filter,     s->AddressU,      s->AddressV,       s->AddressW,
                                      s->MipLODBias, s->MaxAnisotropy, s->ComparisonFunc, s->BorderColor,
                                      s->MinLOD,     s->MaxLOD,        s->ShaderRegister};
@@ -38,10 +42,13 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
             const D3D12_DESCRIPTOR_RANGE1 *d = p->DescriptorTable.pDescriptorRanges;
             int texture = d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             if ((!texture && d->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) || d->RegisterSpace ||
-                p->ShaderVisibility !=
-                    (texture ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX) ||
+                (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
+                 p->ShaderVisibility !=
+                     (texture ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX)) ||
                 !d->NumDescriptors || d->NumDescriptors > (texture ? PW12_MAX_TEXTURES : 1u))
                 return UNSUPPORTED;
+            if (p->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL)
+                visibility.all_tables |= 1u << i;
             tables.type[i] = d->RangeType;
             tables.count[i] = d->NumDescriptors;
             extended |= d->NumDescriptors != 1 || texture != (desc->NumStaticSamplers != 0);
@@ -70,9 +77,14 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     if (!blob)
         return E_OUTOFMEMORY;
     reply result;
-    if (extended) {
+    int visible_all = visibility.all_tables || visibility.all_samplers;
+    if (extended || visible_all) {
         memcpy(payload + bytes, &tables, sizeof(tables));
         bytes += sizeof(tables);
+        if (visible_all) {
+            memcpy(payload + bytes, &visibility, sizeof(visibility));
+            bytes += sizeof(visibility);
+        }
     }
     HRESULT hr = send_bytes(r, bytes ? payload : NULL, bytes, &result, blob->data);
     if (FAILED(hr)) {

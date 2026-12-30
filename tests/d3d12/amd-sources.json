@@ -1,0 +1,25 @@
+{
+  "repository": "GPUOpen-LibrariesAndSDKs/HelloD3D12",
+  "revision": "3348a07ff93eb2bacb31c4d72c098125653ae62a",
+  "files": {
+    "LICENSE.txt": "0d244afd5ab03f10e052eb21a5a8219788752b44c2f2c9acbf9ff4febd872c1a",
+    "hellod3d12/src/D3D12AnimatedQuad.cpp": "f66e214446ea29d07b34f317e6cf7da16c1aca155f56869a11323716c9642b05",
+    "hellod3d12/src/D3D12AnimatedQuad.h": "936bc57ae98fc7c42c4a731f78b2751077eb69905d37ef83e4ed63eeb78e73d6",
+    "hellod3d12/src/D3D12Quad.cpp": "abf3363b81edc4cead3f96858e51b5c0abec635c831cde4cc8f668046e23d369",
+    "hellod3d12/src/D3D12Quad.h": "8721a70cfbf3cbc5b755ea714858ae1a3f387bd0ece2b211e94cd51f62dbcd1a",
+    "hellod3d12/src/D3D12Sample.cpp": "a066d5ae1a271bc2554b09882682313588d1f43eb06f5ee0cc720c120913499d",
+    "hellod3d12/src/D3D12Sample.h": "5851fdbafd0bc944933bb9891928cd9cf3a3d38e2f10b8c7ca25c31ca17b4f51",
+    "hellod3d12/src/D3D12TexturedQuad.cpp": "7af65dfc5004e43fd45b90d52beb1cf4434768d202b281f9d33f6442c72f6449",
+    "hellod3d12/src/D3D12TexturedQuad.h": "dc5d1a9c4a2134a1bedb8779815cc9a7c0bfb41c9ca304817060a9ea239ad96e",
+    "hellod3d12/src/ImageIO.cpp": "72fcd56d583e2a848a461f302786e2d9d8a7ebdef7243c624905dfd7997c33b4",
+    "hellod3d12/src/ImageIO.h": "b0866df47796b1e3b3171588b7ce460ad665e739ade339871aa9922476326d8a",
+    "hellod3d12/src/Main.cpp": "e820340e707887dfd20c07b4a276a16462a50b539d97359e430f628fedda65a9",
+    "hellod3d12/src/RubyTexture.h": "b2e97cb95ad015eb9bbb7d80a010ab0b9e0946459f99713bb276fd3f91759d36",
+    "hellod3d12/src/Shaders.h": "ec1ce98488a1c8002b3ec7c897c0441fa84103df50239e7fa0d748aed3347fa2",
+    "hellod3d12/src/Utility.cpp": "6d17c2890eb6d392ce270bb85d2522fab45ef613c19b9ecab72e71662f444f7e",
+    "hellod3d12/src/Utility.h": "9d98f70de6782fe03af3f6d930491423c011b663194885a6fde9001ba46efdf2",
+    "hellod3d12/src/Window.cpp": "d502f44dde3415f1f7d202245803ff9b66708ebcfe9c57126d07339caf029cd0",
+    "hellod3d12/src/Window.h": "bf18c07c056929ca88ff17dbe82a0c65a84dbbac41b3b288dde249dbd341ce11",
+    "hellod3d12/src/d3dx12.h": "6e49c8fb1c08a577b62dee19aa0e4e8667eedb283b87cd1dd410995be6a28c9e"
+  }
+}

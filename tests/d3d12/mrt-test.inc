@@ -1,13 +1,21 @@
 /* First draw on the left using shared blending. A second draw covers both
  * halves but depth testing keeps its independent masks on the right. */
-static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
-    TRACE("test multiple render targets");
+static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int srgb) {
+    TRACE("test multiple render targets srgb=%d", srgb);
     enum { width = 32, height = 16, stride = 256, attachment_size = height * stride };
     const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM};
     ID3D12RootSignature *root = NULL;
     ID3DBlob *blob = NULL;
-    D3D12_ROOT_SIGNATURE_DESC empty = {0};
-    OK(serialize(&empty, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, NULL));
+    /* The same shader can run with a larger signature. Neither stage reads
+     * constants, so no command needs to set the extra vertex b0. */
+    D3D12_ROOT_PARAMETER unused = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV,
+                                   .ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX};
+    D3D12_ROOT_SIGNATURE_DESC signature = {0};
+    if (srgb) {
+        signature.NumParameters = 1;
+        signature.pParameters = &unused;
+    }
+    OK(serialize(&signature, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, NULL));
     OK(ID3D12Device_CreateRootSignature(dev, 0, ID3D10Blob_GetBufferPointer(blob),
                                         ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature,
                                         (void **)&root));
@@ -21,6 +29,10 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
                                             .RTVFormats = {formats[0], formats[1]},
                                             .SampleDesc = {1, 0},
                                             .DSVFormat = DXGI_FORMAT_D32_FLOAT};
+    if (srgb) {
+        p.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        p.RTVFormats[1] = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    }
     p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     p.RasterizerState.DepthClipEnable = TRUE;
@@ -61,7 +73,9 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
         OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &d,
                                                 D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource,
                                                 (void **)&color[i]));
-        ID3D12Device_CreateRenderTargetView(dev, color[i], NULL, views[i]);
+        D3D12_RENDER_TARGET_VIEW_DESC view = {.Format = p.RTVFormats[i],
+                                              .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D};
+        ID3D12Device_CreateRenderTargetView(dev, color[i], srgb ? &view : NULL, views[i]);
     }
     ID3D12Device_CopyDescriptors(dev, 1, &next, NULL, 1, views + 1, NULL, hd.Type);
     props.Type = D3D12_HEAP_TYPE_READBACK;
@@ -127,19 +141,31 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
         D3D12_RANGE range = {0, 2 * attachment_size};
         uint32_t *actual = NULL;
         OK(ID3D12Resource_Map(read, 0, &range, (void **)&actual));
-        const uint32_t expected[2][2] = {{0xffaa5555, 0xaaff00ff}, {0xffaa55aa, 0xffaaff00}};
+        const uint32_t linear[2][2] = {{0xffaa5555, 0xaaff00ff}, {0xffaa55aa, 0xffaaff00}};
+        /* sRGB encodes one third as 156 and two thirds as 213. Alpha
+         * remains linear, including independent writes on the right. */
+        const uint32_t encoded[2][2] = {{0xffd59c9c, 0xaaff00ff}, {0xffd59cd5, 0xffd5ff00}};
+        const uint32_t (*expected)[2] = srgb ? encoded : linear;
         for (unsigned i = 0; i < 2; ++i) {
             const uint32_t *data = actual + i * attachment_size / 4;
-            TRACE("MRT frame=%u format=%u left=%08x right=%08x", frame, (unsigned)formats[i], data[0],
+            TRACE("MRT frame=%u format=%u left=%08x right=%08x", frame, (unsigned)p.RTVFormats[i], data[0],
                   data[width - 1]);
             for (unsigned y = 0; y < height; ++y)
-                for (unsigned x = 0; x < width; ++x)
-                    errors += data[y * stride / 4 + x] != expected[i][x >= width / 2];
+                for (unsigned x = 0; x < width; ++x) {
+                    uint32_t actual_pixel = data[y * stride / 4 + x], ref = expected[i][x >= width / 2];
+                    int mismatch = actual_pixel >> 24 != ref >> 24;
+                    for (unsigned shift = 0; shift < 24; shift += 8) {
+                        int delta = (int)((actual_pixel >> shift) & 255) - (int)((ref >> shift) & 255);
+                        mismatch |= delta < -srgb || delta > srgb;
+                    }
+                    errors += mismatch;
+                }
         }
         D3D12_RANGE none = {0, 0};
         ID3D12Resource_Unmap(read, 0, &none);
     }
-    TRACE("MRT %s pixels=%u errors=%u", errors ? "FAIL" : "PASS", 4u * width * height, errors);
+    TRACE("MRT%s %s pixels=%u errors=%u", srgb ? " sRGB" : "", errors ? "FAIL" : "PASS", 4u * width * height,
+          errors);
     ID3D12GraphicsCommandList_Release(list);
     ID3D12CommandAllocator_Release(allocator);
     ID3D12Fence_Release(fence);

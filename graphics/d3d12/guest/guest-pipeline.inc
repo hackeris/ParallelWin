@@ -258,6 +258,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_OMSetRenderTargets(
     if (!c)
         return;
     c->id = h->heap.target[index];
+    c->a[4] = h->heap.color_format[index];
     c->other = h->id;
     c->aux = index;
     if (render_target_descriptor_count == 2) {
@@ -274,6 +275,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_OMSetRenderTargets(
             return;
         }
         c->second.image = next->heap.target[index];
+        c->a[5] = next->heap.color_format[index];
         c->second.heap = next->id;
         c->second.index = index;
     }

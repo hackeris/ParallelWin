@@ -1,3 +1,4 @@
+extern VkShaderStageFlags pw12_constant_buffer_stages(ID3D12PipelineState *iface);
 /* Guest command batches and shader blobs are copied before validation.
  * Preflight checks IDs, resource states and descriptor slots before recording. */
 static uint32_t read_le32(const uint8_t *p) {
@@ -200,7 +201,15 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     p.NumRenderTargets = s->second_format ? 2 : 1;
     p.RTVFormats[0] = (DXGI_FORMAT)s->format;
     p.SampleDesc.Count = 1;
-    return ID3D12Device_CreateGraphicsPipelineState(device, &p, &IID_ID3D12PipelineState, (void **)&s->as.pso);
+    TRY(ID3D12Device_CreateGraphicsPipelineState(device, &p, &IID_ID3D12PipelineState, (void **)&s->as.pso));
+    /* A shared signature may declare b0 even when a particular pipeline
+     * never reads a constant buffer in that stage. Keep every declared
+     * binding for stages with CBV access or unavailable metadata. */
+    VkShaderStageFlags required = pw12_constant_buffer_stages(s->as.pso);
+    for (unsigned i = 0; i < root->param_count; ++i)
+        if (root->cbv_stages[i] & required)
+            s->cbv_mask |= 1u << i;
+    return S_OK;
 }
 #include "host-upload.inc"
 struct command_state {
@@ -211,7 +220,7 @@ struct command_state {
         int pinned;
     } tables[2];
     struct slot *dsv;
-    unsigned depth_read_only;
+    unsigned depth_read_only, rtv_format, second_format;
     struct slot *index_buffer, *vertex_buffer;
     unsigned vertex_offset, copy_bytes;
     uint8_t promoted[PW12_MAX_OBJECTS];
@@ -316,23 +325,25 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
     case PW12_RTV_PAIR:
     case PW12_RTV:
         st->second = NULL;
+        st->second_format = DXGI_FORMAT_UNKNOWN;
         st->dsv = NULL;
         st->depth_read_only = 0;
         if (c->op == PW12_RTV && !c->id && !c->other && !c->a[0]) {
             st->rtv = NULL;
             return S_OK;
         }
-        if (!s || s->kind != PW12_IMAGE || !valid_color(s->format) || s->sampled || !other ||
+        if (!s || s->kind != PW12_IMAGE || !color_view(s->format, c->a[4]) || s->sampled || !other ||
             other->kind != PW12_HEAP || other->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
             c->aux >= other->w)
             return E_INVALIDARG;
         if (c->op == PW12_RTV_PAIR) {
             struct slot *t = get(c->second.image, PW12_IMAGE), *h = get(c->second.heap, PW12_HEAP);
-            if (!t || !valid_color(t->format) || t->sampled || t == s || t->w != s->w || t->h != s->h || !h ||
-                h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || c->second.index >= h->w ||
+            if (!t || !color_view(t->format, c->a[5]) || t->sampled || t == s || t->w != s->w || t->h != s->h ||
+                !h || h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || c->second.index >= h->w ||
                 (h == other && c->second.index == c->aux))
                 return E_INVALIDARG;
             st->second = t;
+            st->second_format = color_view(t->format, c->a[5]);
             b->pinned[t - slots] = b->pinned[h - slots] = 1;
         }
         if (c->a[0]) {
@@ -345,6 +356,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             b->pinned[d - slots] = b->pinned[h - slots] = 1;
         }
         st->rtv = s;
+        st->rtv_format = color_view(s->format, c->a[4]);
         b->pinned[other - slots] = 1;
         break;
     case PW12_VERTEX_BUFFER:
@@ -374,11 +386,11 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
     case PW12_DRAW_INDEXED:
     case PW12_DRAW:
         if (!st->pso || st->pso->kind != PW12_GRAPHICS || !st->graphics ||
-            get(st->pso->root, PW12_ROOT) != st->graphics || !st->rtv || st->rtv->format != st->pso->format ||
+            get(st->pso->root, PW12_ROOT) != st->graphics || !st->rtv || st->rtv_format != st->pso->format ||
             states[st->rtv - slots] != D3D12_RESOURCE_STATE_RENDER_TARGET || !st->viewport || !st->scissor ||
             !st->topology)
             return E_INVALIDARG;
-        if ((st->second ? st->second->format : DXGI_FORMAT_UNKNOWN) != st->pso->second_format ||
+        if (st->second_format != st->pso->second_format ||
             (st->second && states[st->second - slots] != D3D12_RESOURCE_STATE_RENDER_TARGET))
             return E_INVALIDARG;
         if ((st->dsv ? st->dsv->format : DXGI_FORMAT_UNKNOWN) != st->pso->depth_format)
@@ -389,7 +401,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (states[st->dsv - slots] != expected || (st->depth_read_only && st->pso->depth_writes))
                 return E_INVALIDARG;
         }
-        if (st->cbv_mask != st->graphics->cbv_mask ||
+        if ((st->cbv_mask & st->pso->cbv_mask) != st->pso->cbv_mask ||
             st->constant_mask != (1ull << st->graphics->constant_words) - 1)
             return E_INVALIDARG;
         for (unsigned param = 0; param < st->graphics->param_count; ++param) {
@@ -528,9 +540,12 @@ static D3D12_CPU_DESCRIPTOR_HANDLE attachment_handle(uint32_t heap_id, unsigned 
     cpu.ptr += index * ID3D12Device_GetDescriptorHandleIncrementSize(device, heap->heap_type);
     return cpu;
 }
-static D3D12_CPU_DESCRIPTOR_HANDLE color_handle(struct slot *image, uint32_t heap_id, unsigned index) {
+static D3D12_CPU_DESCRIPTOR_HANDLE color_handle(struct slot *image, uint32_t heap_id, unsigned index,
+                                                unsigned format) {
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = attachment_handle(heap_id, index);
-    ID3D12Device_CreateRenderTargetView(device, image->as.resource, NULL, cpu);
+    D3D12_RENDER_TARGET_VIEW_DESC desc = {.Format = (DXGI_FORMAT)format,
+                                          .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D};
+    ID3D12Device_CreateRenderTargetView(device, image->as.resource, format ? &desc : NULL, cpu);
     return cpu;
 }
 static D3D12_CPU_DESCRIPTOR_HANDLE depth_handle(struct slot *image, uint32_t heap_id, unsigned index,
@@ -599,9 +614,9 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
             break;
         }
         D3D12_CPU_DESCRIPTOR_HANDLE rtv[2], dsv;
-        rtv[0] = color_handle(s, c->other, c->aux);
+        rtv[0] = color_handle(s, c->other, c->aux, c->a[4]);
         if (c->op == PW12_RTV_PAIR)
-            rtv[1] = color_handle(get(c->second.image, PW12_IMAGE), c->second.heap, c->second.index);
+            rtv[1] = color_handle(get(c->second.image, PW12_IMAGE), c->second.heap, c->second.index, c->a[5]);
         if (c->a[0])
             dsv = depth_handle(get(c->a[0], PW12_IMAGE), c->a[1], c->a[2], c->a[3]);
         ID3D12GraphicsCommandList_OMSetRenderTargets(list, c->op == PW12_RTV_PAIR ? 2 : 1, rtv, FALSE,

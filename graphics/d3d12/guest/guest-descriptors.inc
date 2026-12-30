@@ -37,7 +37,8 @@ static HRESULT descriptor_layout(struct descriptor_ranges ranges, D3D12_DESCRIPT
                 if (heap->heap.bindings)
                     w->binding = heap->heap.bindings[index];
                 else
-                    w->binding = (struct pw12_range){heap->heap.target[index], heap->heap.read_only[index], 0};
+                    w->binding = (struct pw12_range){heap->heap.target[index], heap->heap.read_only[index],
+                                                     heap->heap.color_format[index]};
                 if (!w->binding.resource)
                     return E_INVALIDARG;
             } else {
@@ -79,6 +80,7 @@ static HRESULT copy_descriptors(obj *device, struct descriptor_ranges dst, struc
         else {
             heap->heap.target[w->index] = w->binding.resource;
             heap->heap.read_only[w->index] = (uint8_t)w->binding.offset;
+            heap->heap.color_format[w->index] = (uint8_t)w->binding.size;
         }
     }
     return S_OK;

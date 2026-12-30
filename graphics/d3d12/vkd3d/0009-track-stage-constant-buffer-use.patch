@@ -1,0 +1,88 @@
+--- a/include/vkd3d_shader.h
++++ b/include/vkd3d_shader.h
+@@ -60,4 +60,7 @@
+     VKD3D_SHADER_META_FLAG_USES_SUBGROUP_SIZE = 1 << 1,
+     VKD3D_SHADER_META_FLAG_USES_NATIVE_16BIT_OPERATIONS = 1 << 2,
++    /* Positive evidence is required before the bridge may omit a binding.
++     * Older cache entries and replacement shaders keep their requirements. */
++    VKD3D_SHADER_META_FLAG_NO_CBV = 1 << 3,
+ };
+ 
+--- a/libs/vkd3d-shader/vkd3d_shader_main.c
++++ b/libs/vkd3d-shader/vkd3d_shader_main.c
+@@ -329,4 +329,5 @@
+     struct vkd3d_shader_scan_info scan_info;
+     struct vkd3d_shader_parser parser;
++    bool has_cbv = false;
+     vkd3d_shader_hash_t hash;
+     int ret;
+@@ -407,4 +408,7 @@
+         }
+ 
++        if (instruction.handler_idx == VKD3DSIH_DCL_CONSTANT_BUFFER)
++            has_cbv = true;
++
+         if ((ret = vkd3d_dxbc_compiler_handle_instruction(spirv_compiler, &instruction)) < 0)
+             break;
+@@ -413,4 +417,7 @@
+     if (ret >= 0)
+         ret = vkd3d_dxbc_compiler_generate_spirv(spirv_compiler, spirv);
++
++    if (ret == VKD3D_OK && !has_cbv)
++        spirv->meta.flags |= VKD3D_SHADER_META_FLAG_NO_CBV;
+ 
+     if (ret == 0)
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -120,4 +120,5 @@
+     const struct vkd3d_shader_interface_local_info *shader_interface_local_info;
+     unsigned int num_root_descriptors;
++    bool has_cbv;
+ };
+ 
+@@ -422,7 +423,8 @@
+ {
+     const struct vkd3d_shader_interface_info *shader_interface_info;
+-    const struct vkd3d_dxil_remap_userdata *remap = userdata;
++    struct vkd3d_dxil_remap_userdata *remap = userdata;
+     unsigned int i;
+ 
++    remap->has_cbv = true;
+     shader_interface_info = remap->shader_interface_info;
+ 
+@@ -825,4 +827,5 @@
+     remap_userdata.shader_interface_info = shader_interface_info;
+     remap_userdata.shader_interface_local_info = NULL;
++    remap_userdata.has_cbv = false;
+     remap_userdata.num_root_descriptors = num_root_descriptors;
+ 
+@@ -866,4 +869,6 @@
+             &spirv->meta.cs_workgroup_size[1],
+             &spirv->meta.cs_workgroup_size[2]);
++    if (!remap_userdata.has_cbv)
++        spirv->meta.flags |= VKD3D_SHADER_META_FLAG_NO_CBV;
+     dxil_spv_converter_get_patch_vertex_count(converter, &spirv->meta.patch_vertex_count);
+     dxil_spv_converter_get_compute_required_wave_size(converter, &spirv->meta.cs_required_wave_size);
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -3965,4 +3965,20 @@
+     else
+         return false;
++}
++
++/* Internal bridge helper. Never infer shader use from a root signature:
++ * the same signature can serve several graphics pipelines. */
++VkShaderStageFlags pw12_constant_buffer_stages(ID3D12PipelineState *iface);
++VkShaderStageFlags pw12_constant_buffer_stages(ID3D12PipelineState *iface)
++{
++    const struct d3d12_pipeline_state *state = impl_from_ID3D12PipelineState(iface);
++    VkShaderStageFlags required = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
++    unsigned int i;
++
++    if (state->vk_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
++        for (i = 0; i < state->graphics.stage_count; ++i)
++            if (state->graphics.code[i].meta.flags & VKD3D_SHADER_META_FLAG_NO_CBV)
++                required &= ~state->graphics.stages[i].stage;
++    return required;
+ }
+ 

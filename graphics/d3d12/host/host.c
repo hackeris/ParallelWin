@@ -8,6 +8,7 @@
 #define VK_NO_PROTOTYPES
 #include "vkd3d.h"
 #include "protocol.h"
+#include "formats.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,7 @@ struct slot {
     unsigned sampled;
     unsigned table_mask, table_resource[2], table_count[2];
     unsigned constant_words, constant_index, cbv_mask, graphics_only_cbv;
+    VkShaderStageFlags cbv_stages[2];
     D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
     unsigned second_format, depth_format, depth_writes;
     struct pw12_range *views;
@@ -156,7 +158,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     }
     out->id = 1;
     out->a[0] = ID3D12Device_GetNodeCount(device);
-    out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS;
+    out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV;
     for (unsigned i = 0; i < 4; ++i)
         out->a[i + 1] = ID3D12Device_GetDescriptorHandleIncrementSize(device, (D3D12_DESCRIPTOR_HEAP_TYPE)i);
     return S_OK;
@@ -221,9 +223,6 @@ static void collect(void) {
 }
 static int dimensions(unsigned w, unsigned h) {
     return w && h && w <= PW12_MAX_DIMENSION && h <= PW12_MAX_DIMENSION;
-}
-static int valid_color(unsigned format) {
-    return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM;
 }
 static D3D12_RESOURCE_DESC rgba(unsigned w, unsigned h, unsigned format) {
     return (D3D12_RESOURCE_DESC){.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -507,7 +506,7 @@ static HRESULT submit_recording(const request *r, const command *cmds, struct sl
             }
             struct slot *img = get(c->id, 0);
             if (c->op == PW12_CLEAR) {
-                D3D12_CPU_DESCRIPTOR_HANDLE cpu = color_handle(img, c->other, c->aux);
+                D3D12_CPU_DESCRIPTOR_HANDLE cpu = color_handle(img, c->other, c->aux, c->a[4]);
                 ID3D12GraphicsCommandList_ClearRenderTargetView(l->as.list, cpu, c->rgba, 0, NULL);
             } else if (c->op == PW12_TRANSITION) {
                 D3D12_RESOURCE_BARRIER brr = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -609,8 +608,9 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
         switch (c->op) {
         case PW12_CLEAR: {
             struct slot *h = get(c->other, PW12_HEAP);
-            if (!h || h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || !valid_color(img->format) ||
-                c->aux >= h->w || *state != D3D12_RESOURCE_STATE_RENDER_TARGET)
+            if (!h || h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || img->sampled ||
+                !color_view(img->format, c->a[4]) || c->aux >= h->w ||
+                *state != D3D12_RESOURCE_STATE_RENDER_TARGET)
                 return E_INVALIDARG;
             for (unsigned j = 0; j < 4; ++j)
                 if (!isfinite(c->rgba[j]))
@@ -775,7 +775,7 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
         if (n <= sizeof(r))
             return -1;
     } else if (r.op == PW12_SERIALIZE) {
-        if (n > sizeof(r) + PW12_MAX_SAMPLERS * sizeof(struct pw12_sampler) + sizeof(struct pw12_tables))
+        if (n > sizeof(r) + PW12_MAX_ROOT_PAYLOAD)
             return -1;
     } else if (n != sizeof(r))
         return -1;
