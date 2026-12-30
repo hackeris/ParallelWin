@@ -20,6 +20,7 @@
 extern PFN_vkGetInstanceProcAddr pw_begin(FILE *, PFN_vkGetInstanceProcAddr);
 extern int pw_finish(void);
 extern int pw_supported(void);
+extern _Bool pw12_sampler_heaps_supported(ID3D12Device *iface);
 extern int pw_independent_blend(void);
 #define ABI __attribute__((visibility("default")))
 #define TRY(call)                                                                                              \
@@ -52,15 +53,16 @@ struct slot {
     uint32_t w, h, allocator, recorded, state, format, last_queue;
     uint64_t allocator_epoch;
     uint64_t bytes, serial;
-    uint32_t root, param_count, param_type[2], initial_pso, element_end;
+    uint32_t root, param_count, param_type[PW12_MAX_PARAMETERS], initial_pso, element_end;
     uint32_t saved_count, saved_capacity;
     unsigned sampled;
-    unsigned table_mask, table_resource[2], table_count[2];
+    unsigned table_mask, table_resource[PW12_MAX_PARAMETERS], table_count[PW12_MAX_PARAMETERS];
     unsigned constant_words, constant_index, cbv_mask, graphics_only_cbv;
-    VkShaderStageFlags cbv_stages[2];
+    VkShaderStageFlags cbv_stages[PW12_MAX_PARAMETERS];
     D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
     unsigned second_format, depth_format, depth_writes;
     struct pw12_range *views;
+    struct pw12_sampler *samplers;
     struct index_bounds *index_cache;
     struct ranges *ranges;
     uint8_t *initialized;
@@ -159,6 +161,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->id = 1;
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV;
+    if (pw12_sampler_heaps_supported(device))
+        out->a[5] |= PW12_SAMPLER_HEAPS;
     for (unsigned i = 0; i < 4; ++i)
         out->a[i + 1] = ID3D12Device_GetDescriptorHandleIncrementSize(device, (D3D12_DESCRIPTOR_HEAP_TYPE)i);
     return S_OK;
@@ -190,6 +194,7 @@ static void discard(struct slot *s) {
     IUnknown_Release(s->as.com);
     free(s->saved);
     free(s->views);
+    free(s->samplers);
     free(s->index_cache);
     release_ranges(s->ranges);
     if (s->initialized) {
@@ -386,10 +391,15 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
         return new_resource(r, s);
     case PW12_HEAP: {
         s->w = r->a[1] ? r->a[1] : 1;
-        const int shader_visible = r->a[2] == PW12_HEAP_VIEWS;
-        if (r->a[2] > PW12_HEAP_DSV || r->a[0] > 1 || s->w > (shader_visible ? PW12_MAX_VIEWS : PW12_MAX_RTV))
+        const int sampler = r->a[2] == PW12_HEAP_SAMPLERS;
+        const int shader_visible = sampler || r->a[2] == PW12_HEAP_VIEWS;
+        if (r->a[2] > PW12_HEAP_SAMPLERS || r->a[0] > 1 ||
+            s->w > (shader_visible ? PW12_MAX_VIEWS : PW12_MAX_RTV))
             return E_INVALIDARG;
-        s->heap_type = shader_visible             ? D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        if (sampler && !pw12_sampler_heaps_supported(device))
+            return OUT_OF_SCOPE;
+        s->heap_type = sampler                    ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+                       : shader_visible           ? D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
                        : r->a[2] == PW12_HEAP_DSV ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV
                                                   : D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         D3D12_DESCRIPTOR_HEAP_DESC d = {.Type = s->heap_type,
@@ -399,8 +409,11 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
                                         .NumDescriptors = s->w};
         TRY(ID3D12Device_CreateDescriptorHeap(device, &d, &IID_ID3D12DescriptorHeap, (void **)&s->as.heap));
         if (shader_visible) {
-            s->views = calloc(s->w, sizeof(*s->views));
-            if (!s->views)
+            if (sampler)
+                s->samplers = calloc(s->w, sizeof(*s->samplers));
+            else
+                s->views = calloc(s->w, sizeof(*s->views));
+            if (!s->views && !s->samplers)
                 return E_OUTOFMEMORY;
             if (!pw_supported())
                 return OUT_OF_SCOPE;
@@ -694,6 +707,8 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const com
         return ID3D12Device_GetDeviceRemovedReason(device);
     if (r->op == PW12_EXECUTE)
         return execute(r, cmds, payload + r->a[1] * sizeof(*cmds));
+    if (r->op == PW12_WRITE_SAMPLERS)
+        return write_samplers(r, payload, payload_bytes);
     if (r->op == PW12_WRITE_VIEWS)
         return write_views(r, payload, payload_bytes);
     if (r->op == PW12_FENCE_ARM)
@@ -771,7 +786,7 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
             n != sizeof(r) + r.a[1] * sizeof(command) + r.a[2] * sizeof(struct pw12_range) + r.a[3])
             return -1;
     } else if (r.op == PW12_ROOT || r.op == PW12_GRAPHICS || r.op == PW12_COMPUTE || r.op == PW12_PUBLISH ||
-               r.op == PW12_PUBLISH_ROWS || r.op == PW12_WRITE_VIEWS) {
+               r.op == PW12_PUBLISH_ROWS || r.op == PW12_WRITE_VIEWS || r.op == PW12_WRITE_SAMPLERS) {
         if (n <= sizeof(r))
             return -1;
     } else if (r.op == PW12_SERIALIZE) {

@@ -13,6 +13,9 @@
 /* CLEAR, RTV and RTV_PAIR consume optional first and second RTV format
  * overrides in a[4] and a[5]. Zero keeps the image format. */
 #define PW12_TYPED_RTV 4u
+/* SET_HEAP selects a resource heap in id and a sampler heap in other.
+ * The two heap types are independent and either field may be zero. */
+#define PW12_SAMPLER_HEAPS 8u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 #define PW12_MAX_COMMANDS 256u
@@ -65,9 +68,10 @@ enum pw12_op {
     /* x = byte offset, a[0..1] = pitch and packed bytes per row. */
     PW12_PUBLISH_ROWS,
     /* CPU-staged descriptors. a[0] entries target shader-visible slots. */
-    PW12_WRITE_VIEWS
+    PW12_WRITE_VIEWS,
+    PW12_WRITE_SAMPLERS
 };
-enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV };
+enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV, PW12_HEAP_SAMPLERS };
 enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };
 /* Optional pipeline state follows the input layout. Graphics request
  * a[5] already uses bits 0 and 1 for rasterizer settings. */
@@ -125,8 +129,14 @@ enum pw12_command {
 /* The optional serializer suffix records the exact type and size of each
  * range when a mixed table layout or adjacent texture pair is requested.
  * A legacy single-view packet omits this suffix. */
+#define PW12_MAX_PARAMETERS 4u
 #define PW12_MAX_TEXTURES 2u
 #define PW12_MAX_SAMPLERS 2u
+/* The first two parameters use the original fixed header. Longer roots
+ * append each extra parameter after the view and visibility records. */
+struct pw12_parameter {
+    uint32_t parameter, reg, value, offset, type, count;
+};
 struct pw12_tables {
     uint32_t type[2], count[2];
 };
@@ -143,9 +153,13 @@ struct pw12_sampler {
     float min_lod, max_lod;
     uint32_t shader_register;
 };
+struct pw12_sampler_write {
+    uint32_t heap, index;
+    struct pw12_sampler sampler;
+};
 #define PW12_MAX_ROOT_PAYLOAD                                                                                  \
     (PW12_MAX_SAMPLERS * sizeof(struct pw12_sampler) + sizeof(struct pw12_tables) +                            \
-     sizeof(struct pw12_visibility))
+     sizeof(struct pw12_visibility) + (PW12_MAX_PARAMETERS - 2) * sizeof(struct pw12_parameter))
 /* An execute packet carries commands followed by a range array and the
  * ranges' concatenated bytes. Header a[2] and a[3] store the number of ranges
  * and total data size. This is also the local binding for a CBV. A sampled

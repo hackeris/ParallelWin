@@ -7,6 +7,7 @@
 #include <initguid.h>
 #include <d3d12.h>
 #include <stdint.h>
+#include <math.h>
 #include <stddef.h>
 #include "protocol.h"
 #include "formats.h"
@@ -64,6 +65,7 @@ struct obj {
             uint32_t target[PW12_MAX_RTV];
             uint8_t read_only[PW12_MAX_RTV], color_format[PW12_MAX_RTV];
             struct pw12_range *bindings;
+            struct pw12_sampler *samplers;
         } heap;
         struct {
             D3D12_RESOURCE_DESC desc;
@@ -79,7 +81,8 @@ struct obj {
             struct bundle_use *uses;
             volatile LONG pending;
             D3D12_COMMAND_LIST_TYPE type;
-            uint32_t allocator, initial_pso, heap;
+            uint32_t allocator, initial_pso, heap, sampler_heap;
+            BOOL heaps_set;
             uint64_t epoch, serial;
         } list;
     };
@@ -276,6 +279,7 @@ static ULONG release(obj *v) {
         if (staging)
             ReleaseSRWLockExclusive(&device_lock);
         free_bytes(v->heap.bindings);
+        free_bytes(v->heap.samplers);
     }
     if (v->kind == PW12_LIST) {
         end_recording(v);
@@ -517,6 +521,14 @@ static HRESULT STDMETHODCALLTYPE Device_CreateFence(ID3D12Device *This, UINT64 i
     r.x = initial_value;
     return CHILD(Fence, r, riid, fence);
 }
+static BOOL allocate_descriptors(obj *v, const D3D12_DESCRIPTOR_HEAP_DESC *desc) {
+    if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        v->heap.samplers = alloc_bytes(desc->NumDescriptors * sizeof(*v->heap.samplers));
+        return v->heap.samplers != NULL;
+    }
+    v->heap.bindings = alloc_bytes(desc->NumDescriptors * sizeof(*v->heap.bindings));
+    return v->heap.bindings != NULL;
+}
 static HRESULT create_staging_heap(obj *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out) {
     if (out)
         *out = NULL;
@@ -527,8 +539,7 @@ static HRESULT create_staging_heap(obj *dev, const D3D12_DESCRIPTOR_HEAP_DESC *d
     obj *v = alloc_bytes(sizeof(*v));
     if (!v)
         return E_OUTOFMEMORY;
-    v->heap.bindings = alloc_bytes(desc->NumDescriptors * sizeof(*v->heap.bindings));
-    if (!v->heap.bindings) {
+    if (!allocate_descriptors(v, desc)) {
         free_bytes(v);
         return E_OUTOFMEMORY;
     }
@@ -546,6 +557,7 @@ static HRESULT create_staging_heap(obj *dev, const D3D12_DESCRIPTOR_HEAP_DESC *d
     }
     ReleaseSRWLockExclusive(&device_lock);
     free_bytes(v->heap.bindings);
+    free_bytes(v->heap.samplers);
     free_bytes(v);
     return E_OUTOFMEMORY;
 }
@@ -554,8 +566,11 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
                                                              REFIID riid, void **descriptor_heap) {
     if (!desc || !desc->NumDescriptors || desc->NodeMask > 1)
         return E_INVALIDARG;
-    BOOL srv = desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    if (srv) {
+    BOOL sampler = desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    BOOL views = desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || sampler;
+    if (sampler && !(O->dev.features & PW12_SAMPLER_HEAPS))
+        return UNSUPPORTED;
+    if (views) {
         if (desc->Flags && desc->Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
             return UNSUPPORTED;
         if (desc->NumDescriptors > PW12_MAX_VIEWS)
@@ -566,24 +581,22 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
     UINT stride = O->dev.strides[desc->Type];
     if (!stride || desc->NumDescriptors > 65536u / stride)
         return E_INVALIDARG;
-    if (srv && !desc->Flags)
+    if (views && !desc->Flags)
         return create_staging_heap(O, desc, riid, descriptor_heap);
     req r = MAKE(PW12_HEAP, 0);
     r.a[0] = desc->NodeMask;
     r.a[1] = desc->NumDescriptors;
-    r.a[2] = srv                                            ? PW12_HEAP_VIEWS
+    r.a[2] = sampler                                        ? PW12_HEAP_SAMPLERS
+             : views                                        ? PW12_HEAP_VIEWS
              : desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV ? PW12_HEAP_DSV
                                                             : PW12_HEAP_RTV;
     HRESULT hr = CHILD(DescriptorHeap, r, riid, descriptor_heap);
     if (hr == S_OK) {
         obj *v = *descriptor_heap;
-        if (srv) {
-            v->heap.bindings = alloc_bytes(desc->NumDescriptors * sizeof(*v->heap.bindings));
-            if (!v->heap.bindings) {
-                release(v);
-                *descriptor_heap = NULL;
-                return E_OUTOFMEMORY;
-            }
+        if (views && !allocate_descriptors(v, desc)) {
+            release(v);
+            *descriptor_heap = NULL;
+            return E_OUTOFMEMORY;
         }
         v->heap.desc = *desc;
         descriptor_heaps[v->id % 256] = v;
@@ -835,7 +848,8 @@ static HRESULT STDMETHODCALLTYPE GraphicsCommandList_Reset(ID3D12GraphicsCommand
         O->list.bundle_allocator = NULL;
     }
     release_bundle_uses(O, TRUE);
-    O->list.heap = 0;
+    O->list.heap = O->list.sampler_heap = 0;
+    O->list.heaps_set = FALSE;
     O->list.recording_allocator = owner;
     O->list.count = 0;
     O->list.closed = FALSE;
@@ -1028,7 +1042,14 @@ static HRESULT submit_mapped(req request, const obj *list) {
             n = (uint64_t)c->a[0] * step;
         } else if (c->op == PW12_SET_TABLE) {
             obj *heap = id % 256 < PW12_MAX_OBJECTS ? descriptor_heaps[id % 256] : NULL;
-            if (!heap || heap->id != id || !heap->heap.bindings || c->aux >= heap->heap.desc.NumDescriptors)
+            if (!heap || heap->id != id || c->aux >= heap->heap.desc.NumDescriptors)
+                return E_INVALIDARG;
+            if (heap->heap.samplers) {
+                if (!heap->heap.samplers[c->aux].address_u)
+                    return E_INVALIDARG;
+                continue;
+            }
+            if (!heap->heap.bindings)
                 return E_INVALIDARG;
             const struct pw12_range *binding = heap->heap.bindings + c->aux;
             if (!binding->size)

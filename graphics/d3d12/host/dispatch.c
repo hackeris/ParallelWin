@@ -71,6 +71,8 @@ static VkResult VKAPI_CALL p_vkAllocateDescriptorSets(VkDevice dev, const VkDesc
 }
 static int null_update(const VkWriteDescriptorSet *w, unsigned i) {
     switch (w->descriptorType) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+        return !w->pImageInfo[i].sampler;
     case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
     case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
     case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:

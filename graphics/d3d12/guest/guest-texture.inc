@@ -3,7 +3,7 @@
  * vkd3d-proton serializes the actual versioned DXBC on the renderer side. */
 static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_ROOT_SIGNATURE_VERSION version,
                                    ID3DBlob **out) {
-    if (!desc || desc->NumParameters > 2 || desc->NumStaticSamplers > PW12_MAX_SAMPLERS ||
+    if (!desc || desc->NumParameters > PW12_MAX_PARAMETERS || desc->NumStaticSamplers > PW12_MAX_SAMPLERS ||
         (desc->NumParameters && !desc->pParameters) || (desc->NumStaticSamplers && !desc->pStaticSamplers) ||
         (desc->Flags & ~PW12_ROOT_FLAGS))
         return E_INVALIDARG;
@@ -16,7 +16,8 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     unsigned bytes = 0;
     struct pw12_tables tables = {0};
     struct pw12_visibility visibility = {0};
-    int extended = 0;
+    int extended = desc->NumParameters > 2;
+    struct pw12_parameter extra[PW12_MAX_PARAMETERS - 2] = {0};
     for (unsigned i = 0; i < desc->NumStaticSamplers; ++i) {
         if (!desc->NumParameters)
             return E_INVALIDARG;
@@ -34,13 +35,13 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     }
     for (unsigned i = 0; i < desc->NumParameters; i++) {
         const D3D12_ROOT_PARAMETER1 *p = desc->pParameters + i;
-        r.a[2 + 2 * i] = p->ParameterType;
-        unsigned shift = 32 * i;
+        struct pw12_parameter arg = {.parameter = p->ParameterType};
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
             if (p->DescriptorTable.NumDescriptorRanges != 1 || !p->DescriptorTable.pDescriptorRanges)
                 return UNSUPPORTED;
             const D3D12_DESCRIPTOR_RANGE1 *d = p->DescriptorTable.pDescriptorRanges;
-            int texture = d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            int texture = d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+                          d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             if ((!texture && d->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) || d->RegisterSpace ||
                 (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
                  p->ShaderVisibility !=
@@ -49,29 +50,39 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
                 return UNSUPPORTED;
             if (p->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL)
                 visibility.all_tables |= 1u << i;
-            tables.type[i] = d->RangeType;
-            tables.count[i] = d->NumDescriptors;
+            arg.type = d->RangeType;
+            arg.count = d->NumDescriptors;
+            extended |= d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             extended |= d->NumDescriptors != 1 || texture != (desc->NumStaticSamplers != 0);
-            r.a[3 + 2 * i] = d->BaseShaderRegister;
-            r.x |= (uint64_t)d->Flags << shift;
-            r.y |= (uint64_t)d->OffsetInDescriptorsFromTableStart << shift;
+            arg.reg = d->BaseShaderRegister;
+            arg.value = d->Flags;
+            arg.offset = d->OffsetInDescriptorsFromTableStart;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             if (p->Constants.RegisterSpace || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)
                 return UNSUPPORTED;
-            r.a[3 + 2 * i] = p->Constants.ShaderRegister;
-            r.x |= (uint64_t)p->Constants.Num32BitValues << shift;
+            arg.reg = p->Constants.ShaderRegister;
+            arg.value = p->Constants.Num32BitValues;
         } else {
             if (p->Descriptor.RegisterSpace)
                 return UNSUPPORTED;
             if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV)
-                r.y |= (uint64_t)p->ShaderVisibility << shift;
+                arg.offset = p->ShaderVisibility;
             else if ((p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_SRV &&
                       p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_UAV) ||
                      p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
                 return UNSUPPORTED;
-            r.a[3 + 2 * i] = p->Descriptor.ShaderRegister;
-            r.x |= (uint64_t)p->Descriptor.Flags << shift;
+            arg.reg = p->Descriptor.ShaderRegister;
+            arg.value = p->Descriptor.Flags;
         }
+        if (i < 2) {
+            r.a[2 + 2 * i] = arg.parameter;
+            r.a[3 + 2 * i] = arg.reg;
+            r.x |= (uint64_t)arg.value << (32 * i);
+            r.y |= (uint64_t)arg.offset << (32 * i);
+            tables.type[i] = arg.type;
+            tables.count[i] = arg.count;
+        } else
+            extra[i - 2] = arg;
     }
     pw12_blob *blob = alloc_bytes(sizeof(*blob) + PW12_MAX_READ);
     if (!blob)
@@ -81,9 +92,14 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     if (extended || visible_all) {
         memcpy(payload + bytes, &tables, sizeof(tables));
         bytes += sizeof(tables);
-        if (visible_all) {
+        if (visible_all || desc->NumParameters > 2) {
             memcpy(payload + bytes, &visibility, sizeof(visibility));
             bytes += sizeof(visibility);
+            if (desc->NumParameters > 2) {
+                unsigned n = (desc->NumParameters - 2) * sizeof(*extra);
+                memcpy(payload + bytes, extra, n);
+                bytes += n;
+            }
         }
     }
     HRESULT hr = send_bytes(r, bytes ? payload : NULL, bytes, &result, blob->data);
@@ -105,11 +121,11 @@ HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *d,
     if (!out)
         return E_POINTER;
     *out = NULL;
-    if (!d || version != D3D_ROOT_SIGNATURE_VERSION_1 || d->NumParameters > 2 ||
+    if (!d || version != D3D_ROOT_SIGNATURE_VERSION_1 || d->NumParameters > PW12_MAX_PARAMETERS ||
         (d->NumParameters && !d->pParameters))
         return E_INVALIDARG;
-    D3D12_ROOT_PARAMETER1 params[2] = {0};
-    D3D12_DESCRIPTOR_RANGE1 range[2] = {0};
+    D3D12_ROOT_PARAMETER1 params[PW12_MAX_PARAMETERS] = {0};
+    D3D12_DESCRIPTOR_RANGE1 range[PW12_MAX_PARAMETERS] = {0};
     D3D12_ROOT_SIGNATURE_DESC1 v = {.Flags = d->Flags,
                                     .NumParameters = d->NumParameters,
                                     .pParameters = params,
@@ -218,29 +234,113 @@ static void STDMETHODCALLTYPE Device_CreateShaderResourceView(ID3D12Device *This
     }
     write_view(O, heap, index, PW12_WRITE_SRV, (struct pw12_range){.resource = ((obj *)resource)->id});
 }
-static void STDMETHODCALLTYPE GraphicsCommandList_SetDescriptorHeaps(ID3D12GraphicsCommandList *This,
-                                                                     UINT count,
-                                                                     ID3D12DescriptorHeap *const *heaps) {
-    if (count != 1 || !heaps || !kind_of(*heaps, PW12_HEAP) ||
-        ((obj *)*heaps)->heap.desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-        ((obj *)*heaps)->heap.desc.Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+static BOOL encode_sampler(struct pw12_sampler *value, const D3D12_SAMPLER_DESC *desc) {
+    if (!desc || ((unsigned)desc->Filter & ~(unsigned)D3D12_FILTER_MIN_MAG_MIP_LINEAR) ||
+        desc->AddressU < D3D12_TEXTURE_ADDRESS_MODE_WRAP ||
+        desc->AddressU > D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+        desc->AddressV < D3D12_TEXTURE_ADDRESS_MODE_WRAP ||
+        desc->AddressV > D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+        desc->AddressW < D3D12_TEXTURE_ADDRESS_MODE_WRAP ||
+        desc->AddressW > D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+        desc->ComparisonFunc < D3D12_COMPARISON_FUNC_NEVER ||
+        desc->ComparisonFunc > D3D12_COMPARISON_FUNC_ALWAYS || !isfinite(desc->MinLOD) ||
+        !isfinite(desc->MaxLOD) || desc->MinLOD > desc->MaxLOD || !isfinite(desc->MipLODBias) ||
+        fabsf(desc->MipLODBias) > 15.99f || desc->MaxAnisotropy > 16)
+        return FALSE;
+    D3D12_STATIC_BORDER_COLOR color = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+    if (desc->AddressU == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+        desc->AddressV == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+        desc->AddressW == D3D12_TEXTURE_ADDRESS_MODE_BORDER) {
+        const float *c = desc->BorderColor;
+        if (c[0] == 0 && c[1] == 0 && c[2] == 0 && (c[3] == 0 || c[3] == 1)) {
+            if (c[3])
+                color = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+        } else if (c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1)
+            color = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
+        else
+            return FALSE;
+    }
+    *value = (struct pw12_sampler){desc->Filter,
+                                   desc->AddressU,
+                                   desc->AddressV,
+                                   desc->AddressW,
+                                   desc->MipLODBias,
+                                   desc->MaxAnisotropy,
+                                   desc->ComparisonFunc,
+                                   color,
+                                   desc->MinLOD,
+                                   desc->MaxLOD,
+                                   0};
+    return TRUE;
+}
+static void STDMETHODCALLTYPE Device_CreateSampler(ID3D12Device *This, const D3D12_SAMPLER_DESC *desc,
+                                                   D3D12_CPU_DESCRIPTOR_HANDLE descriptor) {
+    uint32_t index;
+    obj *heap = lookup_descriptor(descriptor.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, &index);
+    if (!heap) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    struct pw12_sampler_write w = {.heap = heap->id, .index = index};
+    if (!encode_sampler(&w.sampler, desc)) {
         O->fault = UNSUPPORTED;
         return;
     }
-    uint32_t id = ((obj *)*heaps)->id;
-    if (O->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE && O->list.heap && O->list.heap != id) {
+    if (!memcmp(heap->heap.samplers + index, &w.sampler, sizeof(w.sampler)))
+        return;
+    if (heap->heap.desc.Flags) {
+        req r = MAKE(PW12_WRITE_SAMPLERS, O->id);
+        r.a[0] = 1;
+        HRESULT hr = send_bytes(r, &w, sizeof(w), NULL, NULL);
+        if (FAILED(hr)) {
+            O->fault = hr;
+            return;
+        }
+    }
+    heap->heap.samplers[index] = w.sampler;
+}
+static void STDMETHODCALLTYPE GraphicsCommandList_SetDescriptorHeaps(ID3D12GraphicsCommandList *This,
+                                                                     UINT count,
+                                                                     ID3D12DescriptorHeap *const *heaps) {
+    uint32_t resource = 0, sampler = 0;
+    if (count > 2 || (count && !heaps)) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    for (UINT i = 0; i < count; ++i) {
+        obj *h = (obj *)heaps[i];
+        if (!kind_of(h, PW12_HEAP) || h->heap.desc.Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+            O->fault = E_INVALIDARG;
+            return;
+        }
+        if (h->heap.bindings && !resource)
+            resource = h->id;
+        else if (h->heap.samplers && !sampler)
+            sampler = h->id;
+        else {
+            O->fault = E_INVALIDARG;
+            return;
+        }
+    }
+    if (O->list.type == D3D12_COMMAND_LIST_TYPE_BUNDLE && O->list.heaps_set &&
+        (O->list.heap != resource || O->list.sampler_heap != sampler)) {
         O->fault = E_INVALIDARG;
         return;
     }
     cmd *c = record(O, PW12_SET_HEAP);
-    if (c)
-        c->id = O->list.heap = id;
+    if (c) {
+        c->id = O->list.heap = resource;
+        c->other = O->list.sampler_heap = sampler;
+        O->list.heaps_set = TRUE;
+    }
 }
 static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRootDescriptorTable(
     ID3D12GraphicsCommandList *This, UINT root_parameter_index, D3D12_GPU_DESCRIPTOR_HANDLE base) {
     uint32_t index;
     obj *heap = lookup_descriptor(base.ptr, GPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &index);
-    if (!heap || root_parameter_index >= 2) {
+    if (!heap)
+        heap = lookup_descriptor(base.ptr, GPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, &index);
+    if (!heap || root_parameter_index >= PW12_MAX_PARAMETERS) {
         O->fault = E_INVALIDARG;
         return;
     }
@@ -257,7 +357,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRoot32BitConstants(
                                                                                 UINT constant_count,
                                                                                 const void *data,
                                                                                 UINT dst_offset) {
-    if (root_parameter_index >= 2 || dst_offset > PW12_MAX_ROOT_WORDS ||
+    if (root_parameter_index >= PW12_MAX_PARAMETERS || dst_offset > PW12_MAX_ROOT_WORDS ||
         constant_count > PW12_MAX_ROOT_WORDS - dst_offset || (constant_count && !data)) {
         O->fault = E_INVALIDARG;
         return;

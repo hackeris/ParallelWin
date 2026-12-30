@@ -329,7 +329,7 @@ static void record_address(obj *list, unsigned index, uint64_t address, unsigned
     c->a[1] = type;
 }
 static void record_cbv(obj *list, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address, BOOL compute) {
-    if (index >= 2 || !address || address % PW12_CBV_ALIGNMENT) {
+    if (index >= PW12_MAX_PARAMETERS || !address || address % PW12_CBV_ALIGNMENT) {
         list->fault = E_INVALIDARG;
         return;
     }

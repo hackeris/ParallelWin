@@ -213,12 +213,12 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
 }
 #include "host-upload.inc"
 struct command_state {
-    struct slot *pso, *graphics, *compute, *rtv, *second, *view_heap;
+    struct slot *pso, *graphics, *compute, *rtv, *second, *view_heap, *sampler_heap;
     struct {
         struct slot *view[PW12_MAX_TEXTURES];
         unsigned index;
         int pinned;
-    } tables[2];
+    } tables[PW12_MAX_PARAMETERS];
     struct slot *dsv;
     unsigned depth_read_only, rtv_format, second_format;
     struct slot *index_buffer, *vertex_buffer;
@@ -279,12 +279,18 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         st->topology = 1;
         return S_OK;
     case PW12_SET_HEAP:
-        if (!s || s->kind != PW12_HEAP || !s->views)
+        if ((c->id && (!s || s->kind != PW12_HEAP || !s->views)) ||
+            (c->other && (!other || other->kind != PW12_HEAP || !other->samplers)))
             return E_INVALIDARG;
-        if (st->view_heap != s)
+        if (st->view_heap != s || st->sampler_heap != other)
             memset(st->tables, 0, sizeof(st->tables));
         st->view_heap = s;
-        break;
+        st->sampler_heap = other;
+        if (s)
+            b->pinned[s - slots] = 1;
+        if (other)
+            b->pinned[other - slots] = 1;
+        return S_OK;
     case PW12_ROOT_CONSTANTS:
         if (!st->graphics || !st->graphics->constant_words || c->id != st->graphics->constant_index ||
             !c->aux || c->aux > sizeof(c->a) / sizeof(*c->a) || c->other > st->graphics->constant_words ||
@@ -294,11 +300,20 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         return S_OK;
     case PW12_SET_TABLE: {
         unsigned param = c->a[0];
-        if (!s || s != st->view_heap || !st->graphics || param >= 2 ||
+        if (!s || !st->graphics || param >= st->graphics->param_count ||
             !(st->graphics->table_mask & (1u << param)) || c->aux >= s->w ||
             st->graphics->table_count[param] > s->w - c->aux)
             return E_INVALIDARG;
+        int sampler = st->graphics->table_resource[param] == PW12_HEAP;
+        if (s != (sampler ? st->sampler_heap : st->view_heap))
+            return E_INVALIDARG;
         for (unsigned i = 0; i < st->graphics->table_count[param]; ++i) {
+            if (sampler) {
+                if (!s->samplers[c->aux + i].address_u)
+                    return E_INVALIDARG;
+                st->tables[param].view[i] = s;
+                continue;
+            }
             struct slot *view = get(s->views[c->aux + i].resource, st->graphics->table_resource[param]);
             if (!view || (view->kind == PW12_IMAGE && !view->sampled))
                 return E_INVALIDARG;
@@ -408,12 +423,13 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             unsigned count = st->graphics->table_count[param];
             if (!count)
                 continue;
+            int sampler = st->graphics->table_resource[param] == PW12_HEAP;
             unsigned state = st->graphics->table_resource[param] == PW12_IMAGE
                                  ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                                  : D3D12_RESOURCE_STATE_GENERIC_READ;
             for (unsigned i = 0; i < count; ++i) {
                 struct slot *view = st->tables[param].view[i];
-                if (!view || states[view - slots] != state)
+                if (!view || (sampler ? view != st->sampler_heap : states[view - slots] != state))
                     return E_INVALIDARG;
             }
             /* One reference per table binding, independent of draw count.
@@ -421,7 +437,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (!st->tables[param].pinned) {
                 if (b->view_count >= PW12_MAX_COMMANDS)
                     return E_INVALIDARG;
-                b->views[b->view_count].heap = st->view_heap;
+                b->views[b->view_count].heap = sampler ? st->sampler_heap : st->view_heap;
                 b->views[b->view_count].index = st->tables[param].index;
                 b->views[b->view_count++].count = count;
                 st->tables[param].pinned = 1;
@@ -584,17 +600,23 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
     case PW12_TOPOLOGY:
         ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         break;
-    case PW12_SET_HEAP:
-        ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &s->as.heap);
+    case PW12_SET_HEAP: {
+        ID3D12DescriptorHeap *heaps[2];
+        unsigned n = 0;
+        if (s)
+            heaps[n++] = s->as.heap;
+        if (c->other)
+            heaps[n++] = get(c->other, PW12_HEAP)->as.heap;
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(list, n, heaps);
         break;
+    }
     case PW12_ROOT_CONSTANTS:
         ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(list, c->id, c->aux, c->a, c->other);
         break;
     case PW12_SET_TABLE: {
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         s->as.heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s->as.heap, &gpu);
-        gpu.ptr += (uint64_t)c->aux * ID3D12Device_GetDescriptorHandleIncrementSize(
-                                          device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        gpu.ptr += (uint64_t)c->aux * ID3D12Device_GetDescriptorHandleIncrementSize(device, s->heap_type);
         ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, c->a[0], gpu);
         break;
     }

@@ -34,7 +34,11 @@ static HRESULT descriptor_layout(struct descriptor_ranges ranges, D3D12_DESCRIPT
             unsigned index = first + j;
             struct pw12_view_write *w = writes + at++;
             if (source) {
-                if (heap->heap.bindings)
+                if (heap->heap.samplers) {
+                    if (!heap->heap.samplers[index].address_u)
+                        return E_INVALIDARG;
+                    w->binding = (struct pw12_range){heap->id, index, 0};
+                } else if (heap->heap.bindings)
                     w->binding = heap->heap.bindings[index];
                 else
                     w->binding = (struct pw12_range){heap->heap.target[index], heap->heap.read_only[index],
@@ -49,10 +53,52 @@ static HRESULT descriptor_layout(struct descriptor_ranges ranges, D3D12_DESCRIPT
     }
     return at == total ? S_OK : E_INVALIDARG;
 }
+/* Samplers have no backing resource. Snapshot their full description from
+ * the source CPU heap before changing any destination descriptor. */
+static HRESULT copy_samplers(obj *device, const struct pw12_view_write *layout, UINT count) {
+    struct pw12_sampler_write local[16];
+    struct pw12_sampler_write *batch = count <= 16 ? local : alloc_bytes(count * sizeof(*batch));
+    if (!batch)
+        return E_OUTOFMEMORY;
+    UINT visible = 0;
+    BOOL changed = FALSE;
+    for (UINT i = 0; i < count; ++i) {
+        const struct pw12_view_write *entry = layout + i;
+        obj *src = descriptor_heaps[entry->binding.resource % DESCRIPTOR_SLOTS];
+        obj *dst = descriptor_heaps[entry->heap % DESCRIPTOR_SLOTS];
+        struct pw12_sampler_write w = {entry->heap, entry->index, src->heap.samplers[entry->binding.offset]};
+        if (dst->heap.desc.Flags) {
+            if (memcmp(dst->heap.samplers + w.index, &w.sampler, sizeof(w.sampler)))
+                changed = TRUE;
+            if (i != visible)
+                batch[i] = batch[visible];
+            batch[visible++] = w;
+        } else
+            batch[i] = w;
+    }
+    HRESULT hr = S_OK;
+    if (changed) {
+        req r = MAKE(PW12_WRITE_SAMPLERS, device->id);
+        r.a[0] = visible;
+        hr = send_bytes(r, batch, visible * sizeof(*batch), NULL, NULL);
+    }
+    if (SUCCEEDED(hr)) {
+        for (UINT i = 0; i < count; ++i) {
+            const struct pw12_sampler_write *w = batch + i;
+            obj *heap = descriptor_heaps[w->heap % DESCRIPTOR_SLOTS];
+            heap->heap.samplers[w->index] = w->sampler;
+        }
+    }
+    if (batch != local)
+        free_bytes(batch);
+    return hr;
+}
 static HRESULT copy_descriptors(obj *device, struct descriptor_ranges dst, struct descriptor_ranges src,
                                 D3D12_DESCRIPTOR_HEAP_TYPE type, struct pw12_view_write *writes, UINT count) {
     TRY(descriptor_layout(src, type, TRUE, writes, count));
     TRY(descriptor_layout(dst, type, FALSE, writes, count));
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+        return copy_samplers(device, writes, count);
     /* Put the shader-visible updates first. CPU-to-CPU copies and repeated
      * copies of unchanged descriptors need no renderer round trip. */
     unsigned visible = 0;
@@ -91,7 +137,7 @@ static void STDMETHODCALLTYPE Device_CopyDescriptors(ID3D12Device *This, UINT ds
                                                      const D3D12_CPU_DESCRIPTOR_HANDLE *src_handles,
                                                      const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV &&
-        type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+        type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV && type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
         O->fault = UNSUPPORTED;
         return;
     }

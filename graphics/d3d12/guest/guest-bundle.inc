@@ -44,7 +44,7 @@ static HRESULT validate_bundle(const obj *bundle) {
      * from the parent. The PSO and primitive topology cannot. A bundle
      * changing a root argument must first specify the corresponding root. */
     BOOL topology = FALSE, pso = bundle->list.initial_pso != 0, graphics = FALSE, compute = FALSE;
-    uint32_t heap = 0;
+    uint32_t heap = 0, sampler_heap = 0;
     for (unsigned i = 0; i < bundle->list.count; ++i) {
         const cmd *c = bundle->list.commands + i;
         switch (c->op) {
@@ -62,9 +62,10 @@ static HRESULT validate_bundle(const obj *bundle) {
             break;
         case PW12_SET_HEAP:
             heap = c->id;
+            sampler_heap = c->other;
             break;
         case PW12_SET_TABLE:
-            if (!graphics || !heap || c->id != heap)
+            if (!graphics || !c->id || (c->id != heap && c->id != sampler_heap))
                 return E_INVALIDARG;
             break;
         case PW12_ROOT_CBV:
@@ -128,7 +129,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ExecuteBundle(ID3D12GraphicsCo
     if (O->list.closed || !kind_of(bundle, PW12_LIST) || bundle->list.type != D3D12_COMMAND_LIST_TYPE_BUNDLE ||
         FAILED(bundle->fault) || !bundle->list.closed || !bundle->list.bundle_allocator ||
         bundle->list.bundle_allocator->allocator.epoch != bundle->list.epoch ||
-        (bundle->list.heap && bundle->list.heap != O->list.heap)) {
+        (bundle->list.heaps_set &&
+         (bundle->list.heap != O->list.heap || bundle->list.sampler_heap != O->list.sampler_heap))) {
         O->fault = E_INVALIDARG;
         return;
     }
