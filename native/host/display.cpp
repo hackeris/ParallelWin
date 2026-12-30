@@ -55,6 +55,32 @@ struct CopyStatistics {
     uint64_t copy_races = 0;
 };
 
+// The window owns buffer circulation. Keep only a bounded number of our
+// NativeBuffer references and virtual mappings, never a requested buffer.
+// Every access still requires a new request and a signaled release fence.
+struct NativeMapping {
+    OH_NativeBuffer* native = nullptr;
+    const BufferHandle* handle = nullptr;
+    void* address = nullptr;
+    uint32_t id = 0;
+    int fd = -1, width = 0, height = 0, stride = 0, size = 0;
+    uint64_t usage = 0;
+
+    bool matches(OH_NativeBuffer* buffer, const BufferHandle& h, uint32_t seq) const {
+        return native == buffer && id == seq && handle == &h && address == h.virAddr &&
+               fd == h.fd && width == h.width && height == h.height && stride == h.stride &&
+               size == h.size && usage == h.usage;
+    }
+
+    void release() {
+        if (!native) return;
+        OH_NativeBuffer_Unmap(native);
+        OH_NativeBuffer_Unreference(native);
+        *this = {};
+    }
+};
+std::array<NativeMapping, 4> mappings{};
+
 struct PreparedFrame {
     OHNativeWindowBuffer* buffer = nullptr;
     BufferVersion* version = nullptr;
@@ -106,6 +132,7 @@ long long monotonic_us()
 
 void reset_buffer_versions()
 {
+    for (auto& slot : mappings) slot.release();
     buffer_versions = {};
     next_buffer_version = 0;
 }
@@ -341,6 +368,38 @@ BufferVersion& buffer_version(uint32_t id)
     return entry;
 }
 
+int map_pixels(OH_NativeBuffer* native, const BufferHandle& handle, uint32_t id,
+               void*& pixels, bool& retained)
+{
+    NativeMapping* available = nullptr;
+    for (auto& slot : mappings) {
+        if (slot.native && (slot.native == native || slot.id == id)) {
+            if (slot.matches(native, handle, id)) {
+                pixels = slot.address;
+                retained = true;
+                return 0;
+            }
+            // A replaced allocation must not inherit the old damage history.
+            for (auto& entry : buffer_versions)
+                if (entry.id == slot.id || entry.id == id) entry.sequence = 0;
+            slot.release();
+        }
+        if (!slot.native) available = &slot;
+    }
+    const int rc = OH_NativeBuffer_Map(native, &pixels);
+    // Keep CPU_WRITE and always submit via FlushBuffer. Leave explicit cache
+    // modes and nonstandard mappings on the per-request Map/Unmap path.
+    if (rc == 0 && pixels && available && pixels == handle.virAddr &&
+        (handle.usage & NATIVEBUFFER_USAGE_CPU_WRITE) &&
+        !(handle.usage & (NATIVEBUFFER_USAGE_MEM_MMZ_CACHE | NATIVEBUFFER_USAGE_CPU_READ_OFTEN)) &&
+        OH_NativeBuffer_Reference(native) == 0) {
+        *available = {native, &handle, pixels, id, handle.fd, handle.width, handle.height,
+                      handle.stride, handle.size, handle.usage};
+        retained = true;
+    }
+    return rc;
+}
+
 bool same_frame(uint64_t epoch)
 {
     if (!damage_history) return true;
@@ -405,7 +464,13 @@ bool prepare_frame()
     OH_NativeBuffer* native = nullptr;
     void* pixels = nullptr;
     if (rc == 0) rc = OH_NativeBuffer_FromNativeWindowBuffer(buffer, &native);
-    if (rc == 0) rc = OH_NativeBuffer_Map(native, &pixels);
+    bool retained = false;
+    uint32_t id = 0;
+    if (rc == 0 && !native) rc = -EFAULT;
+    if (rc == 0) {
+        id = OH_NativeBuffer_GetSeqNum(native);
+        rc = map_pixels(native, *handle, id, pixels, retained);
+    }
     BufferVersion* version = nullptr;
     uint64_t copied_bytes = 0;
     uint64_t full_bytes = 0;
@@ -424,7 +489,7 @@ bool prepare_frame()
         } else if (frame_ready()) {
             pnt_desktop::DamageRegions regions{};
             if (incremental) {
-                version = &buffer_version(OH_NativeBuffer_GetSeqNum(native));
+                version = &buffer_version(id);
                 regions = pnt_desktop::updates_since(*damage_history, version->sequence,
                                                       sequence, frame.width, frame.height);
                 copy_reason = version->sequence ? "history_gap" : "no_version";
@@ -442,9 +507,10 @@ bool prepare_frame()
             consistent = same_frame(epoch);
             if (!consistent && copy_trace >= 0) ++copy_statistics.copy_races;
         }
-        rc = OH_NativeBuffer_Unmap(native);
+        if (!retained) rc = OH_NativeBuffer_Unmap(native);
         if (rc == 0 && (!copied_bytes || !consistent || !frame_ready())) rc = -EAGAIN;
     } else if (rc == 0) {
+        OH_NativeBuffer_Unmap(native);
         rc = -EFAULT;
     }
     if (rc != 0) {
@@ -554,11 +620,11 @@ void end()
 void surface(const std::string& id)
 {
     discard_prepared_frame();
+    reset_buffer_versions();
     if (window) OH_NativeWindow_DestroyNativeWindow(window);
     window = nullptr;
     seen = UINT64_MAX;
     buffer_size = {};
-    reset_buffer_versions();
     if (id.empty()) return;
     char* end = nullptr;
     const uint64_t surface_id = std::strtoull(id.c_str(), &end, 10);
@@ -579,7 +645,10 @@ void set_visible(bool value)
 {
     visible = value;
     if (visible) notify_frame();
-    else discard_prepared_frame();
+    else {
+        discard_prepared_frame();
+        reset_buffer_versions();
+    }
 }
 
 void resize(int width, int height)

@@ -34,6 +34,7 @@ LOCAL = {
     "gl-present": (GL, "GL_PRESENT_OK"),
     "gl-cover": (GL, "GL_OCCLUSION_OK"),
     "gl-sparse": (GL, "GL_SPARSE_OK"),
+    "gdi-caret": (WIN, "GDI_CARET_OK checks=67"),
     "d3d8": (WIN, "D3D8_OK"),
     "d3d10": (("d3d10", "d3dcompiler_47", "dxgi", "uuid", *WIN), "D3D10_OK"),
     "d3d11-stream-output": (("d3d11", "d3dcompiler_47"), "D3D11_STREAM_OUTPUT_OK"),
