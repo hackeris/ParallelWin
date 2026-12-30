@@ -86,6 +86,8 @@ for arch in aarch64 x86_64 x86; do
     tests/desktop-api.cpp -luser32 -limm32 -o "out/probes/DesktopApi-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/gdi-mapping.cpp -lgdi32 -luser32 -o "out/probes/GdiMapping-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
+    tests/d3dkmt-device-state.cpp -lgdi32 -o "out/probes/D3dKmtDeviceState-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
     tests/pipe-inherit.cpp -o "out/probes/PipeInherit-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
@@ -156,6 +158,8 @@ done
 在三个架构上运行 [LocalPipe](../tests/local-pipe.cpp)。本机管道两端的进程号应正确，查询远程计算机名时应得到 `ERROR_PIPE_LOCAL`（229）。在完整桌面中加 `--workstation` 复测，确认 Windows 工作站服务能响应本机查询，输出 `local workstation status=0` 和 `LOCAL_PIPE_OK`。
 
 运行三个架构的 [DesktopApi](../tests/desktop-api.cpp)。当前触屏和触控板手势在宿主转换为鼠标输入，Windows 应能成功枚举并返回零个数字化仪，自动旋转查询应报告 `AR_NOSENSOR`。探针还检查通知注册、窗口销毁、线程和进程的 IME 禁用请求，以及窗口额外数据中两字节写入的边界。成功输出 `DESKTOP_API_OK`。
+
+分别运行三个架构的 [D3dKmtDeviceState](../tests/d3dkmt-device-state.cpp)，确认输出 `D3DKMT_DEVICE_STATE_OK`。探针在每个适配器上自建两个逻辑设备。一个被显式标记出错后，已创建的上下文和新建上下文请求都应返回 `STATUS_DEVICE_REMOVED`，另一个设备仍能工作。检查通用错误和驱动错误两条路径，避免误报整个桌面发生重置。
 
 在同一桌面上运行三个架构的 [GdiMapping](../tests/gdi-mapping.cpp)。它从当前分辨率和显示尺寸计算预期映射，测试公制、英制、缇、等比和非等比坐标，以及世界变换、原点和正反向换算。裁剪复制和重叠复制均应显示 `missed=0`，最终输出 `GDI_MAPPING_OK`。同时回归上游 `points`、`mirrored`、`textscale` 和下文的 DirectWrite 测试。
 

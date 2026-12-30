@@ -1,0 +1,243 @@
+diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
+--- a/kernel/src/win32k/dxgk.cpp
++++ b/kernel/src/win32k/dxgk.cpp
+@@ -534,17 +534,27 @@
+     if (!p || !is_adapter(*gp<u32>(p))) return st::INVALID_PARAMETER;
+     auto o = std::make_shared<Object>();
+     o->type = Object::Device;
++    o->device_error = std::make_shared<std::atomic<u32>>(0);
+     *gp<u32>(p + 0xC) = add(o);
+     return st::SUCCESS;
+ }
+-NTSYS(NtGdiDdDDIDestroyDevice) { return c.arg(0) && drop(*gp<u32>(c.arg(0))) ? st::SUCCESS : st::INVALID_PARAMETER; }
++NTSYS(NtGdiDdDDIDestroyDevice) {
++    const u64 p = c.arg(0);
++    if (!p || !AddressSpace::get().readable(p, sizeof(u32))) return st::INVALID_PARAMETER;
++    const u32 handle = *gp<u32>(p);
++    if (!find(handle, Object::Device) || !drop(handle)) return st::INVALID_PARAMETER;
++    return st::SUCCESS;
++}
+ 
+ // D3DKMT_CREATECONTEXT {hDevice, node, engine, flags, data*, size, hint, hContext@0x20 out, ...}
+ NTSYS(NtGdiDdDDICreateContext) {
+     u64 p = c.arg(0);
+-    if (!p || !find(*gp<u32>(p), Object::Device)) return st::INVALID_PARAMETER;
++    auto device = p ? find(*gp<u32>(p), Object::Device) : nullptr;
++    if (!device) return st::INVALID_PARAMETER;
++    if (device->stopped()) return kDeviceRemoved;
+     auto o = std::make_shared<Object>();
+     o->type = Object::Context;
++    o->device_error = device->device_error;
+     o->size = kBuffers;
+     o->owned = nt_success(AddressSpace::get().allocate(o->memory, o->size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+     if (!o->owned) return st::NO_MEMORY;
+@@ -565,7 +575,9 @@
+ // size@0x28, count@0x2C, infos*@0x30, flags@0x38}; info {hAllocation, memory*@8, data*@0x10, size@0x18, ...}
+ NTSYS(NtGdiDdDDICreateAllocation) {
+     u64 p = c.arg(0);
+-    if (!p || !find(*gp<u32>(p), Object::Device)) return st::INVALID_PARAMETER;
++    auto device = p ? find(*gp<u32>(p), Object::Device) : nullptr;
++    if (!device) return st::INVALID_PARAMETER;
++    if (device->stopped()) return kDeviceRemoved;
+     u32 n = *gp<u32>(p + 0x2C), flags = *gp<u32>(p + 0x38);
+     u64 infos = *gp<u64>(p + 0x30);
+     if (flags & ~1u) PN_INFO("[dxgk] allocation flags %x", flags);
+@@ -858,6 +870,7 @@
+     u32 flags = p ? *gp<u32>(p + 0x58) : 0;
+     PN_TRACE("    present to %llx, flags %x, interval %u, %u rects", p ? *gp<u64>(p + 8) : 0, flags, p ? *gp<u32>(p + 0x54) : 0, p ? *gp<u32>(p + 0x40) : 0);
+     if (!ctx || !src || !src->memory) return st::INVALID_PARAMETER;
++    if (ctx->stopped()) return kDeviceRemoved;
+     auto& a = src->what;
+     // DXGI formats: B8G8R8A8, B8G8R8X8 and R8G8B8A8, each with their sRGB and typeless kin.
+     bool bgra = (a.format >= 87 && a.format <= 88) || (a.format >= 90 && a.format <= 93), rgba = a.format >= 27 && a.format <= 29;
+@@ -870,8 +883,9 @@
+     PN_TRACE("    from %d,%d,%d,%d to %d,%d,%d,%d", from.left, from.top, from.right, from.bottom, to.left, to.top, to.right, to.bottom);
+     {
+         std::unique_lock lk(g_mu);  // the frame has to be drawn
+-        if (!g_work_done.wait_for(lk, std::chrono::milliseconds(500), [&] { return ctx->pending == 0 && ctx->work.empty(); }))
++        if (!g_work_done.wait_for(lk, std::chrono::milliseconds(500), [&] { return ctx->stopped() || (!ctx->pending && ctx->work.empty()); }))
+             PN_INFO("[dxgk] a frame is not ready after 500 ms");
++        if (ctx->stopped()) return kDeviceRemoved;
+     }
+     std::vector<u32> made;
+     if (other_bits) to_8_bits(a, src->memory, made);
+@@ -981,6 +995,7 @@
+     u64 p = c.arg(0);
+     auto o = p ? find(*gp<u32>(p), Object::Context) : nullptr;
+     if (!o) return st::INVALID_PARAMETER;
++    if (o->stopped()) return kDeviceRemoved;
+     // d3d10warp.dll draws by itself, on threads of its own. What it sends is SYNC {size, event,
+     // event}, the events nought when nobody has to wait, and it looks for SYAK in the same place.
+     u32* command = gp<u32>(o->memory + gp<u32>(p)[1]);
+@@ -1003,12 +1018,33 @@
+     return st::SUCCESS;
+ }
+ 
++// D3DKMT_MARKDEVICEASERROR {hDevice, Reason}. A runtime can explicitly
++// stop just its own device. This is not an adapter reset or a DMA fault.
++// Already submitted work may retire, including WARP completion callbacks.
++NTSYS(NtGdiDdDDIMarkDeviceAsError) {
++    const u64 p = c.arg(0);
++    if (!p || !AddressSpace::get().readable(p, 8)) return st::INVALID_PARAMETER;
++    const u32 handle = gp<u32>(p)[0], reason = gp<u32>(p)[1];
++    if (reason != 0x80000000 && reason != 0x80000006) return st::INVALID_PARAMETER;  // GENERIC, DRIVER_ERROR
++    {
++        std::lock_guard lk(g_mu);
++        auto device = find_locked(handle, Object::Device);
++        if (!device) return st::INVALID_PARAMETER;
++        if (!device->stopped()) device->device_error->store(reason, std::memory_order_release);
++    }
++    g_work_done.notify_all();
++    return st::SUCCESS;
++}
++
+ // D3DKMT_GETDEVICESTATE {hDevice, type, state}
+ NTSYS(NtGdiDdDDIGetDeviceState) {
+-    u64 p = c.arg(0);
+-    if (!p || !find(*gp<u32>(p), Object::Device)) return st::INVALID_PARAMETER;
++    const u64 p = c.arg(0);
++    auto& vm = AddressSpace::get();
++    if (!p || !vm.readable(p, 8) || !vm.writable(p + 8, 4)) return st::INVALID_PARAMETER;
++    auto device = find(*gp<u32>(p), Object::Device);
++    if (!device) return st::INVALID_PARAMETER;
+     switch (gp<u32>(p)[1]) {
+-    case 1: gp<u32>(p)[2] = 1; return st::SUCCESS;  // execution: active
++    case 1: gp<u32>(p)[2] = device->stopped() ? 4 : 1; return st::SUCCESS;  // STOPPED / ACTIVE
+     case 3: gp<u32>(p)[2] = 0; return st::SUCCESS;  // reset: none happened
+     }
+     PN_INFO("[dxgk] device state %u is not known", gp<u32>(p)[1]);
+diff --git a/kernel/src/win32k/dxgk.hpp b/kernel/src/win32k/dxgk.hpp
+--- a/kernel/src/win32k/dxgk.hpp
++++ b/kernel/src/win32k/dxgk.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ // What the D3DKMT handles of this process name: shared by dxgk.cpp and dxgk_work.cpp.
++#include <atomic>
+ #include <condition_variable>
+ #include <deque>
+ #include <memory>
+@@ -12,6 +13,7 @@
+ namespace pn::win32k::dxgk {
+ 
+ struct Object;
++constexpr NTSTATUS kDeviceRemoved = 0xC00002B6;  // STATUS_DEVICE_REMOVED
+ 
+ u64 next_vertical_blank();  // CLOCK_MONOTONIC, in nanoseconds
+ void wait_for_vertical_blank();
+@@ -28,6 +30,10 @@
+ 
+ struct Object {
+     enum Type { Device, Context, Resource, Allocation, Fence, PagingQueue, KeyedMutex } type;
++    // Only a device and its contexts share execution state. In particular
++    // a shared allocation or fence need not belong to a single device.
++    std::shared_ptr<std::atomic<u32>> device_error;
++    bool stopped() const { return device_error && device_error->load(std::memory_order_acquire); }
+     // An allocation. d3d10warp.dll describes what it wants to the driver in this form.
+     struct {
+         u32 kind, width, height, depth, format, pitch, size, mips;
+diff --git a/kernel/src/win32k/dxgk_work.cpp b/kernel/src/win32k/dxgk_work.cpp
+--- a/kernel/src/win32k/dxgk_work.cpp
++++ b/kernel/src/win32k/dxgk_work.cpp
+@@ -156,16 +156,17 @@
+ }
+ 
+ // A context of the older model has no queue. What it was given has to be done first.
+-void give(const std::shared_ptr<Object>& ctx, Work w) {
++NTSTATUS give(const std::shared_ptr<Object>& ctx, Work w) {
+     PN_TRACE("    context %p: work of kind %d (value %llu) behind %zu", static_cast<void*>(ctx.get()), w.kind,
+              w.values.empty() ? 0ull : static_cast<unsigned long long>(w.values[0]), ctx->work.size());
+     if (!ctx->queued) {
+         std::unique_lock lk(g_mu);
+-        g_work_done.wait_for(lk, std::chrono::milliseconds(500), [&] { return ctx->pending == 0; });
++        g_work_done.wait_for(lk, std::chrono::milliseconds(500), [&] { return ctx->stopped() || !ctx->pending; });
+     }
+     std::vector<std::shared_ptr<pn::Event>> set;
+     {
+         std::lock_guard lk(g_mu);
++        if (ctx->stopped()) return kDeviceRemoved;
+         if (ctx->queued) {
+             ctx->work.push_back(std::move(w));
+         } else {
+@@ -175,7 +176,7 @@
+                 std::call_once(once, [] { std::thread(do_later).detach(); });
+                 g_later.push_back({serial, std::move(w)});
+                 g_more_later.notify_one();
+-                return;
++                return st::SUCCESS;
+             }
+             do_now(w, set);
+         }
+@@ -183,6 +184,7 @@
+         set.insert(set.end(), more.begin(), more.end());
+     }
+     set_all(set);
++    return st::SUCCESS;
+ }
+ 
+ }  // namespace
+@@ -205,9 +207,12 @@
+ // D3DKMT_CREATECONTEXTVIRTUAL {hDevice, node, engine, flags, data*@0x10, size, hint, hContext@0x20 out}
+ NTSYS(NtGdiDdDDICreateContextVirtual) {
+     u64 p = c.arg(0);
+-    if (!p || !find(*gp<u32>(p), Object::Device)) return st::INVALID_PARAMETER;
++    auto device = p ? find(*gp<u32>(p), Object::Device) : nullptr;
++    if (!device) return st::INVALID_PARAMETER;
++    if (device->stopped()) return kDeviceRemoved;
+     auto o = std::make_shared<Object>();
+     o->type = Object::Context;
++    o->device_error = device->device_error;
+     o->queued = true;
+     *gp<u32>(p + 0x20) = add(o);
+     std::lock_guard lk(g_mu);
+@@ -218,7 +223,9 @@
+ // D3DKMT_CREATEPAGINGQUEUE {hDevice, priority, hPagingQueue@8 out, hSyncObject@0xC out, fence value*@0x10 out, adapter}
+ NTSYS(NtGdiDdDDICreatePagingQueue) {
+     u64 p = c.arg(0);
+-    if (!p || !find(*gp<u32>(p), Object::Device)) return st::INVALID_PARAMETER;
++    auto device = p ? find(*gp<u32>(p), Object::Device) : nullptr;
++    if (!device) return st::INVALID_PARAMETER;
++    if (device->stopped()) return kDeviceRemoved;
+     auto q = std::make_shared<Object>(), f = std::make_shared<Object>();
+     q->type = Object::PagingQueue;
+     f->type = Object::Fence; f->monitored = true;
+@@ -249,6 +256,7 @@
+     u64 data = *gp<u64>(p + 0x120);
+     auto ctx = n ? find(*gp<u32>(p + 0x1C), Object::Context) : nullptr;
+     if (!ctx) return st::INVALID_PARAMETER;
++    if (ctx->stopped()) return kDeviceRemoved;
+     if (n > 1) PN_INFO("[dxgk] commands for %u contexts are not known", n);
+     // WARP's own part of the data: {"SYNC", size, ..., value@0x18, address@0x20}. It starts on the commands
+     // when the value is there.
+@@ -260,8 +268,7 @@
+             break;
+         }
+     if (!w.start) PN_INFO("[dxgk] commands without a value to start them");
+-    give(ctx, std::move(w));
+-    return st::SUCCESS;
++    return give(ctx, std::move(w));
+ }
+ 
+ // ---- fences -------------------------------------------------------------------------------
+@@ -317,10 +324,10 @@
+     if (!ctx) return st::INVALID_PARAMETER;
+     Work w{kind, {}, {}, nullptr};
+     // The GPU does the work of all contexts in the order it came, so that what one waits for is done.
++    if (ctx->stopped()) return kDeviceRemoved;
+     if (!ctx->queued && kind == Work::Wait) return st::SUCCESS;
+     if (!read_fences(gp<u32>(p)[1], *gp<u64>(p + 8), *gp<u64>(p + 0x10), w)) return st::INVALID_PARAMETER;
+-    give(ctx, std::move(w));
+-    return st::SUCCESS;
++    return give(ctx, std::move(w));
+ }
+ NTSYS(NtGdiDdDDIWaitForSynchronizationObjectFromGpu) { return from_gpu(c.arg(0), Work::Wait); }
+ NTSYS(NtGdiDdDDISignalSynchronizationObjectFromGpu) { return from_gpu(c.arg(0), Work::Signal); }
+@@ -344,7 +351,8 @@
+         auto ctx = find(gp<u32>(*gp<u64>(p + 0x18))[i], Object::Context);
+         if (!ctx) return st::INVALID_PARAMETER;
+         if (n > 1) PN_INFO("[dxgk] a signal by %u contexts is not known", n);
+-        give(ctx, w);
++        const NTSTATUS status = give(ctx, w);
++        if (!nt_success(status)) return status;
+     }
+     return st::SUCCESS;
+ }
