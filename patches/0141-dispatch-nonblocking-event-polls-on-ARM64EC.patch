@@ -1,0 +1,101 @@
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -58,7 +58,7 @@
+ using Stub = std::pair<u64, u32>;
+ using Stubs = std::vector<Stub>;
+ constexpr u64 kVeneerSize = 32, kVeneerFault = 16;
+-enum class DirectNt : u8 { None, Poll, QueryKey, QueryValue, Native, CallbackReturn, Win32kLeaf };
++enum class DirectNt : u8 { None, Poll, FramedPoll, QueryKey, QueryValue, Native, CallbackReturn, Win32kLeaf };
+ 
+ struct DirectService {
+     u32 number;
+@@ -135,7 +135,7 @@
+         std::getenv("POCKETNT_COUNT") || std::getenv("POCKETNT_WATCH");
+     static const bool nt = std::getenv("POCKETNT_NT_DIRECT");
+     static const bool win32k = std::getenv("POCKETNT_WIN32K_DIRECT");
+-    return (index == 0 ? nt : index == 1 && win32k) && !measured && !g_ec && !g_wow && g_verbose < 2;
++    return (index == 0 ? nt : index == 1 && win32k) && !measured && (!g_ec || index == 0) && !g_wow && g_verbose < 2;
+ }
+ 
+ bool native_dispatch_enabled() {
+@@ -276,13 +276,14 @@
+         dispatch_native_service(number, context);
+         return 1;
+     }
+-    if (nt == DirectNt::Poll) {
++    if (nt == DirectNt::Poll || nt == DirectNt::FramedPoll) {
+         if (!try_poll(*th, args[0], args[1], args[2], args[0])) return 0;
+         startup.complete();
+         static std::atomic<bool> announced{false};
+         if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
+-            PN_INFO("[nt] direct ARM64 event polling active");
+-        return 1;
++            PN_INFO("[nt] direct event polling active");
++        // A framed EC stub must run its transition epilogue, even on a hit.
++        return nt == DirectNt::FramedPoll ? 2 : 1;
+     }
+     if (nt != DirectNt::Win32kLeaf) {
+         if (!try_query_registry(args, nt == DirectNt::QueryValue, args[0])) return 0;
+@@ -327,8 +328,14 @@
+     std::vector<std::pair<u64, DirectService>> leaves;
+     for (const auto& site : sites) {
+         const DirectNt kind = classify_direct_service(site.second);
+-        if (kind != DirectNt::None && AddressSpace::get().readable(site.first + 4, 4) &&
+-            *gp<u32>(site.first + 4) == 0xD65F03C0) leaves.emplace_back(site.first, DirectService{site.second, kind});
++        if (kind == DirectNt::None || (g_ec && kind != DirectNt::Poll)) continue;
++        if (!AddressSpace::get().readable(site.first + 4, 4)) continue;
++        const u32 next = *gp<u32>(site.first + 4);
++        if (next == 0xD65F03C0)
++            leaves.emplace_back(site.first, DirectService{site.second, kind});
++        else if (g_ec && next == 0xF94003E9)
++            // bind_ec_stubs already checked the corresponding transition prologue.
++            leaves.emplace_back(site.first, DirectService{site.second, DirectNt::FramedPoll});
+     }
+     if (leaves.empty()) return {};
+ 
+@@ -346,13 +353,18 @@
+         const u64 veneer = code + i * kVeneerSize;
+         const i64 offset = static_cast<i64>(veneer) - static_cast<i64>(site);
+         if (offset < -(1ll << 27) || offset >= (1ll << 27)) continue;
++        // The instruction after the fallback trap is also the continuation
++        // for a successful framed poll. Resume at the original PC + 4 so the
++        // Windows stub restores its own stack and checks its transition state.
++        const i64 resume = static_cast<i64>(site + 4) - static_cast<i64>(veneer + kVeneerFault + 4);
++        if (resume < -(1ll << 27) || resume >= (1ll << 27)) continue;
+         const u32 insns[] = {
+             0x580000d0,  // ldr x16, address at +24
+             0x10000071,  // adr x17, fault at +16
+             0xd61f0200,  // br x16
+             0xd503201f,  // nop
+             syscall_trap_instruction(),
+-            0xd65f03c0,  // ret
++            service.kind == DirectNt::FramedPoll ? 0x14000000u | (static_cast<u32>(resume / 4) & 0x03ffffff) : 0xd65f03c0u,
+         };
+         std::memcpy(gp<void>(veneer), insns, sizeof(insns));
+         *gp<u64>(veneer + 24) = reinterpret_cast<u64>(pn_win32k_leaf_entry);
+@@ -367,6 +379,9 @@
+         vm.free(code, released, MEM_RELEASE);
+         return {};
+     }
++    // A suspended EC syscall can resume (including after an APC) at the
++    // instruction following the trap. The emulator must see native code.
++    if (g_ec) ec_mark(code, bytes, true);
+     bindings.veneer_base = code;
+     bindings.direct = std::move(direct);
+     return branches;
+diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
+--- a/kernel/src/win32k_leaf.S
++++ b/kernel/src/win32k_leaf.S
+@@ -118,8 +118,11 @@
+     ldp     x0, x1, [x13, #0]
+     mov     sp, x12
+     cbz     x16, .Lfallback
++    tbnz    x16, #1, .Lresume_ec
+     msr     nzcv, x15
+     ret
++.Lresume_ec:
++    add     x17, x17, #4  // skip the trap and branch back to the ARM64EC epilogue
+ .Lfallback:
+     msr     nzcv, x15
+     br      x17
