@@ -1,0 +1,14 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -2609,6 +2609,10 @@
+         auto& s = g_counting[q.pool()];
+         if (!s) {
+             if (!g_counts[q.pool()]) continue;
++            // Maleoon can lose the preceding stream result if the next
++            // query begins before the capture's memory barrier. Move the
++            // existing render_to barrier ahead of the query, once per slot.
++            if (q.pool() == StreamPool && g_props.vendorID == 0x19E5) before_use();
+             s = std::make_shared<QuerySlot>(q.pool(), g_cmd);
+             later([s] {});  // the commands name it, whoever still asks for the result
+             vkCmdBeginQuery(g_cmd, s->in, s->at, s->pool == OcclusionPool && g_can.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
