@@ -172,7 +172,13 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode \
 
 将 `SDL3_SDK` 设为解压后的 SDL 3.2.30 Windows SDK。各架构使用同架构的 `SDL3.dll`，与探针放在同一目录。 [SDL 官方发行包](https://github.com/libsdl-org/SDL/releases/tag/release-3.2.30)
 
+下面的命令同时构建 SDL Renderer 和 SDL GPU 两组用例。SDL GPU 通过 Vulkan 提交着色器，需要 `glslangValidator` 生成 SPIR-V 头文件。
+
 ```bash
+mkdir -p out/probes
+for stage in vert frag; do
+  glslangValidator -V "tests/sdl3-gpu.$stage" --vn "$stage" -o "out/probes/sdl3-gpu-$stage.h"
+done
 for cpu in aarch64 x86_64 x86; do
   lib=x86
   if [[ "$cpu" == aarch64 ]]; then lib=arm64; fi
@@ -181,8 +187,12 @@ for cpu in aarch64 x86_64 x86; do
   mkdir -p "$dest"
   zig cc -target "$cpu-windows-gnu" -O2 -I "${SDL3_SDK:?}/include" \
     tests/sdl3-renderer.c "$SDL3_SDK/lib/$lib/SDL3.lib" -o "$dest/Renderer.exe"
+  zig cc -target "$cpu-windows-gnu" -std=c11 -O2 -I "$SDL3_SDK/include" -I out/probes \
+    tests/sdl3-gpu.c "$SDL3_SDK/lib/$lib/SDL3.lib" -luser32 -lgdi32 -o "$dest/Draw.exe"
   cp "$SDL3_SDK/lib/$lib/SDL3.dll" "$dest/"
 done
 ```
 
-在开启图形加速的 Windows 会话中，分别传入 `direct3d11`、`opengl`、`vulkan`。日志中的 `SDL_RENDERER_OK` 表示流式纹理更新、离屏像素读回、上屏与缩放通过。
+在开启图形加速的 Windows 会话中，运行 `Renderer.exe`，分别传入 `direct3d11`、`opengl`、`vulkan`。日志中的 `SDL_RENDERER_OK` 表示流式纹理更新、离屏像素读回、上屏与缩放通过。
+
+运行 `Draw.exe` 不需要参数。它通过 SDL GPU 的 Vulkan 后端上传带行距的纹理，交替更换着色器参数，提交绘制并等待栅栏。窗口调整大小前后共检查 8 帧的裁剪边缘与内部像素，通过时输出 `SDL_GPU_OK`。
