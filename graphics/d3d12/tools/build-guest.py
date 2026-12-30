@@ -58,6 +58,38 @@ def run(*cmd):
     subprocess.run([str(x) for x in cmd], cwd=work, env=env, check=True)
 
 
+def root_codec(cpu, common):
+    # The codec uses the host build's generated Windows headers, never its
+    # native objects. Only the descriptor, blob and DXBC routines go in the PE.
+    source = Path(env["VKD3D_SRC"])
+    generated = source.parent / "arm64"
+    headers = generated / "libs/vkd3d-common/libvkd3d_common.a.p"
+    files = [
+        "vkd3d/vkd3d_main.c",
+        "vkd3d/utils.c",
+        "vkd3d-shader/dxbc.c",
+        "vkd3d-shader/checksum.c",
+        "vkd3d-shader/vkd3d_shader_main.c",
+        "vkd3d-common/memory.c",
+        "vkd3d-common/debug.c",
+    ]
+    objects = []
+    for path in files:
+        obj = work / f"root-{cpu}-{Path(path).stem}.obj"
+        run(
+            *zig, "cc", "-std=gnu11", *common,
+            "-DPW12_ROOT_CODEC_ONLY", "-DVKD3D_BUILD_STANDALONE_D3D12",
+            "-DVKD3D_NO_TRACE_MESSAGES", "-DVKD3D_NO_DEBUG_MESSAGES",
+            "-DNDEBUG", "-ffunction-sections", "-fdata-sections",
+            "-I" + str(generated), "-I" + str(headers),
+            "-I" + str(source / "include"), "-I" + str(source / "include/private"),
+            "-I" + str(source / "subprojects/Vulkan-Headers/include"),
+            "-c", source / "libs" / path, "-o", obj,
+        )
+        objects.append(obj)
+    return objects
+
+
 def find_dxc():
     if env.get("DXC"):
         path = shutil.which(env["DXC"])
@@ -100,9 +132,11 @@ for cpu in ("aarch64", "x86_64"):
         *common,
         "-shared",
         "-s",
+        "-Wl,--gc-sections",
         guest / "d3d12.c",
         guest / "d3d12.def",
         obj,
+        *root_codec(cpu, common),
         "-o",
         target / "d3d12.dll",
         "-luuid",

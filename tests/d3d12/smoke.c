@@ -33,6 +33,7 @@ static FILE *logfile;
 #include "indirect-test.inc"
 #include "pipeline-test.inc"
 #include "texture-test.inc"
+#include "root-test.inc"
 #include "constant-test.inc"
 #include "index-test.inc"
 #include "region-test.inc"
@@ -300,6 +301,10 @@ int main(int argc, char **argv) {
     if (!serialize || !serialize_versioned) {
         TRACE("FAIL serialize export");
         return 3;
+    }
+    if (root_codec_test(dll)) {
+        TRACE("FAIL root codec");
+        return 2;
     }
 #endif
     int rc = exercise(create);

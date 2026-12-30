@@ -1,37 +1,5 @@
 /* Serialized root signatures and shader bytes are copied to the host once,
  * at object creation. All recorded commands use generation-checked IDs. */
-typedef struct pw12_blob {
-    ID3D10BlobVtbl *table;
-    LONG refs;
-    size_t size;
-    unsigned char data[];
-} pw12_blob;
-static HRESULT STDMETHODCALLTYPE blob_query(ID3D10Blob *self, REFIID iid, void **out) {
-    if (!out)
-        return E_POINTER;
-    *out = NULL;
-    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_ID3D10Blob))
-        return E_NOINTERFACE;
-    *out = self;
-    InterlockedIncrement(&((pw12_blob *)self)->refs);
-    return S_OK;
-}
-static ULONG STDMETHODCALLTYPE blob_addref(ID3D10Blob *self) {
-    return InterlockedIncrement(&((pw12_blob *)self)->refs);
-}
-static ULONG STDMETHODCALLTYPE blob_release(ID3D10Blob *self) {
-    ULONG n = InterlockedDecrement(&((pw12_blob *)self)->refs);
-    if (!n)
-        free_bytes(self);
-    return n;
-}
-static void *STDMETHODCALLTYPE blob_ptr(ID3D10Blob *self) {
-    return ((pw12_blob *)self)->data;
-}
-static SIZE_T STDMETHODCALLTYPE blob_size(ID3D10Blob *self) {
-    return ((pw12_blob *)self)->size;
-}
-static ID3D10BlobVtbl blob_vtbl = {blob_query, blob_addref, blob_release, blob_ptr, blob_size};
 static HRESULT STDMETHODCALLTYPE Device_CreateRootSignature(ID3D12Device *This, UINT node_mask,
                                                             const void *bytecode, SIZE_T bytecode_length,
                                                             REFIID riid, void **root_signature) {

@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include "protocol.h"
 #include "formats.h"
 #include "queue.h"
@@ -159,8 +160,6 @@ static HRESULT send_packet(req r, const void *items, uint32_t n, const struct up
         }
     }
     uint32_t count = sizeof(reply) + (r.op == PW12_MAP ? (uint32_t)r.y : 0);
-    if (r.op == PW12_SERIALIZE)
-        count = PW12_MAX_BYTES;
     if (count > PW12_MAX_BYTES)
         return E_INVALIDARG;
     reply scratch, *resp = &scratch;
@@ -220,10 +219,6 @@ static HRESULT send_packet(req r, const void *items, uint32_t n, const struct up
     if (ok && got >= sizeof(*resp) && resp->magic == PW12_QUERY && resp->version == PW12_VERSION) {
         hr = (HRESULT)resp->hr;
         if (SUCCEEDED(hr)) {
-            if (r.op == PW12_SERIALIZE && got <= count && got > sizeof(reply)) {
-                count = got;
-                resp->a[0] = got - sizeof(reply);
-            }
             if (got != count)
                 hr = LOST;
             else {
@@ -1823,6 +1818,7 @@ HRESULT WINAPI ParallelWinD3D12ObjectV1(IUnknown *object, UINT kind, UINT *id) {
 }
 #include "guest-query.inc"
 #include "guest-indirect.inc"
+#include "guest-root.inc"
 #include "guest-pipeline.inc"
 #include "guest-texture.inc"
 #include "guest-descriptors.inc"
