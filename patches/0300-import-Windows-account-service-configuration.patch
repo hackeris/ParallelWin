@@ -1,0 +1,39 @@
+diff --git a/setup/main.cpp b/setup/main.cpp
+--- a/setup/main.cpp
++++ b/setup/main.cpp
+@@ -37,6 +37,7 @@
+ // ... and whole files and directories. {lang} is the language of the edition.
+ const char* const kParts[] = {
+     "Windows/Cursors", "Windows/Fonts", "Windows/Globalization", "Windows/Registration", "Windows/Branding",
++    "Windows/IdentityCRL",  // the Microsoft Account Sign-in Assistant reads its configuration here
+     "Windows/ShellComponents", "Windows/ShellExperiences", "Windows/SystemResources", "Windows/Web",
+     "Windows/resources", "Windows/en-US", "Windows/{lang}", "Windows/explorer.exe", "Windows/notepad.exe",
+     "Windows/regedit.exe", "Windows/WindowsShell.Manifest", "Windows/System32/en-US", "Windows/System32/{lang}",
+diff --git a/scripts/make_rootfs.py b/scripts/make_rootfs.py
+--- a/scripts/make_rootfs.py
++++ b/scripts/make_rootfs.py
+@@ -56,9 +56,9 @@
+ 
+ # .NET Framework as ARM64 code, its assemblies, PowerShell, the snap-ins, the management classes and
+ # the sounds, the colour profiles; the same .NET Framework for x64 programs, the lists that sign Windows' files, and what
+-# Windows Update's agent needs.
++# Windows Update's agent needs. The sign-in assistant needs the IdentityCRL configuration.
+ # Extracted on their own, so that a stage made before they were wanted gets them too.
+-LATER = """Microsoft.NET/FrameworkArm64 Microsoft.NET/assembly/GAC_MSIL Microsoft.NET/assembly/GAC_Arm64
++LATER = """IdentityCRL Microsoft.NET/FrameworkArm64 Microsoft.NET/assembly/GAC_MSIL Microsoft.NET/assembly/GAC_Arm64
+ assembly/GAC_MSIL assembly/GAC_Arm64 assembly/GAC_64 System32/WindowsPowerShell System32/wbem Media System32/spool/drivers/color
+ Microsoft.NET/Framework64 Microsoft.NET/assembly/GAC_64 System32/CatRoot System32/catroot2
+ UUS/uusp.json UUS/arm64/UusBrain.dll UUS/arm64/wuapicore.dll UUS/arm64/wupscore.dll UUS/arm64/wutrust.dll
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -1135,7 +1135,8 @@
+     }
+     // The RPC mapper can launch these services on demand. Keep the trigger
+     // records from the image, including the interface IDs for its Windows build.
+-    if (!same_name(n.name, u"Schedule") && !same_name(n.name, u"sppsvc")) erase_kids_named(n, u"TRIGGERINFO");
++    if (!same_name(n.name, u"Schedule") && !same_name(n.name, u"sppsvc") && !same_name(n.name, u"wlidsvc"))
++        erase_kids_named(n, u"TRIGGERINFO");
+     u32 value;
+     std::memcpy(&value, start->data.data(), 4);
+     value = clamped_service_start(n, value);
