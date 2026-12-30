@@ -175,6 +175,28 @@ done
 | `manifest-files.exe` | `ManifestFilesProbe.txt` | `MANIFEST_FILES_OK`，仅清单中声明的同目录 DLL 能在受限搜索中加载 |
 | `manifest-load-from.exe` | 输出到控制台 | `MANIFEST_LOAD_FROM_OK`，清单中的环境变量目录和绝对路径都生效，x86 在会话日志中对应 SysWOW64 |
 
+### Office 启动和阅读
+
+在构建机上生成三个不含宏的文档，并按需要编译 [服务连接探针](../tests/office/service.cpp)。
+
+```bash
+python3 -m venv out/office-env
+out/office-env/bin/python -m pip install python-docx==1.2.0 python-pptx==1.0.2 xlsxwriter==3.3.7
+out/office-env/bin/python tests/office/documents.py out/office
+for arch in aarch64 x86_64 x86; do
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -s tests/office/service.cpp \
+    -ladvapi32 -o "out/office/OfficeService-$arch.exe"
+done
+```
+
+将 `out/office` 放入共享盘。记录 Windows、Office 的版本和架构，保留原有的授权与策略设置。每个应用先从开始菜单单独启动，等待首页加载并确认可操作，再退出并从资源管理器双击对应文档。重启 Windows 后再测一次。出现要求修复后关闭的弹窗、白屏、切页无响应或异常退出均判为失败，即使已经画出首页或进程退出码为 0。
+
+- PowerPoint 打开 `PWRead.pptx`，依次点选蓝色「山川」、绿色「森林」、棕色「云霞」并返回首页。按 F5 放映，前后翻页，按 Esc 返回窗口。
+- Word 打开 `PWRead.docx`，核对首页「春风」和末页「冬雪」，共四页。用 Ctrl+End 和 Ctrl+Home 往返。
+- Excel 打开 `PWRead.xlsx`，在「平行窗」工作表滚动到第 160 行，核对 D160 为 159000，再回到首行。
+
+若启动报错，在命令提示符中单独运行 `OfficeService-aarch64.exe`。探针仅通过系统 DLL 的 [SLOpen](https://learn.microsoft.com/windows/win32/api/slpublic/nf-slpublic-slopen) 和 SLClose 打开、关闭连接，并记录调用前后的服务状态。成功输出 `SERVICE_CONNECTION_OK`。如失败，记录 HRESULT 和 `sc query sppsvc` 的退出码。服务可连接、应用能阅读和授权账户能编辑分开验收。
+
 ### 文件保存、替换和刷盘
 
 ```bash
