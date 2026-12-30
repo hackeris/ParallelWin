@@ -1,0 +1,173 @@
+diff --git a/kernel/src/nt/power.cpp b/kernel/src/nt/power.cpp
+--- a/kernel/src/nt/power.cpp
++++ b/kernel/src/nt/power.cpp
+@@ -2,8 +2,10 @@
+ // SetThreadExecutionState and PowerSetRequest, and the display is told whether the screen has to stay on. A thread's request
+ // ends with the thread, a request object's with its last handle, and all of them with the process.
+ #include "power.hpp"
++#include "wnf.hpp"
+ 
+ #include <cstring>
++#include <iterator>
+ #include <mutex>
+ 
+ #include "../hostinfo.hpp"
+@@ -134,21 +136,86 @@
+     return st::SUCCESS;
+ }
+ 
++namespace {
++
++// PocketNT bee31c68 and its follow-up: Windows subscribes to a WNF state
++// for each setting. Read the host's saver, display and standby flags as well
++// as the original battery fields. Each setting has its own change stamp.
++struct PowerSetting {
++    u32 guid[4];
++    u32 (*value)(u32 state);
++};
++
++constexpr PowerSetting kSettings[] = {
++    {{0x5D3E9A59, 0x4B00E9D5, 0x34FFBDA6, 0x486551FF}, [](u32 b) { return u32((b & 0x300) == 0x100); }},  // AC 0, battery 1
++    {{0xA7AD8041, 0x4CAEB45A, 0xCBEEA387, 0xE1A968B4}, [](u32 b) { return b & 0x100 ? b & 255 : 100u; }},  // percentage
++    {{0xE00958C0, 0x4ACEC213, 0xCCFE77AC, 0xA5EE2EED}, [](u32 b) { return (b >> 12) & 1; }},  // saver
++    {{0x6FE69556, 0x47A0704A, 0x8DC2248F, 0x47DA6F93}, [](u32 b) { return u32(!(b & 0x2000)); }},  // console display
++    {{0x02731015, 0x45264510, 0xA1E5E699, 0xEA1ABD7E}, [](u32 b) { return u32(!(b & 0x2000)); }},  // monitor
++    {{0x2B84C20E, 0x4DDFAD23, 0xFF05DB93, 0xA5FC7EBD}, [](u32 b) { return u32(!(b & 0x2000)); }},  // session display
++    {{0xE1233993, 0x470FEAA4, 0x51A3E79D, 0x71FBB6C1}, [](u32 b) { return (b >> 14) & 1; }},  // standby
++};
++
++void publish_setting(u32 index, u32 value, bool initial) {
++    // Both AC and DC slots carry the current reading. Windows only calls
++    // the subscriber when the first word is non-zero and has changed.
++    const u32 data[13] = {value + 1, sizeof value, value, value + 1, sizeof value, value};
++    // A late registration must not replace a newer host update or wake
++    // other subscribers. Seed the initial reading only at stamp zero.
++    const u32 zero = 0;
++    wnf_publish(wnf_fixed_name(index), reinterpret_cast<const u8*>(data), sizeof data, initial ? &zero : nullptr);
++}
++
++u64 setting_state(const void* guid) {
++    for (u32 i = 0; i < std::size(kSettings); ++i) {
++        if (std::memcmp(kSettings[i].guid, guid, sizeof kSettings[i].guid)) continue;
++        publish_setting(i, kSettings[i].value(display().battery.load()), true);
++        return wnf_fixed_name(i);
++    }
++    return wnf_fixed_name(std::size(kSettings));  // no readings for unmodelled devices
++}
++
++}  // namespace
++
++void power_changed(u32 state) {
++    const u32 before = display().battery.exchange(state);
++    if (before == state) return;
++    for (u32 i = 0; i < std::size(kSettings); ++i) {
++        const u32 value = kSettings[i].value(state);
++        if (value != kSettings[i].value(before)) publish_setting(i, value, false);
++    }
++}
++
+ // NtPowerInformation(Level, In, InLength, Out, OutLength). Questions that are not here get zeros (no sleep
+ // states), and orders are obeyed by doing nothing.
+ NTSYS(NtPowerInformation) {
+     constexpr u32 ProcessorInformation = 11, ProcessorInformationEx = 46, SystemExecutionState = 16, PowerRequestCreate = 43, PowerRequestAction = 44, PlmPowerRequestCreate = 72;
+     const u32 level = c.arg32(0), len = c.arg(3) ? c.arg32(4) : 0;
+     PN_TRACE("    power level 0x%x, %u bytes in, %u out", level, c.arg32(2), len);
++    if (level == 58) {  // PowerSettingNotificationName
++        if (!c.arg(1) || c.arg32(2) < 16) return st::INVALID_PARAMETER;
++        if (len < 8) return st::BUFFER_TOO_SMALL;
++        put_word(c.arg(3), setting_state(gp<void>(c.arg(1))));
++        return st::SUCCESS;
++    }
+     if (len) std::memset(gp<void>(c.arg(3)), 0, len);
++    if (level == 4) {  // SystemPowerCapabilities
++        if (len < 76) return st::BUFFER_TOO_SMALL;
++        // SYSTEM_POWER_CAPABILITIES.SystemBatteriesPresent. No guest sleep
++        // states or firmware capacity scales are advertised.
++        gp<u8>(c.arg(3))[30] = !!(display().battery.load() & 0x100);
++        return st::SUCCESS;
++    }
+     if (level == 5) {  // SystemBatteryState
+         if (len < 32) return st::BUFFER_TOO_SMALL;
+         const u32 b = display().battery.load();
+         if (b & 0x100) {
+-            // Android gives us a percentage, not a charge rate or an estimate of time left.
++            // The host provides a percentage. Charge rate and remaining time are unknown.
+             const u32 flags = ((b >> 9) & 1) | 0x100 | (((b >> 10) & 1) << 16) | (((b >> 11) & 1) << 24);
+             const u32 state[8] = {flags, 0, 100, b & 255, 0x80000000u, 0xffffffffu, 0, 0};
+             std::memcpy(gp<void>(c.arg(3)), state, sizeof state);
++        } else {
++            *gp<u8>(c.arg(3)) = 1;  // AcOnLine for a desktop without a battery
+         }
+         return st::SUCCESS;
+     }
+@@ -159,7 +226,6 @@
+     }
+     if ((level == PowerRequestCreate || level == PlmPowerRequestCreate) && len >= 8)
+         put_word(c.arg(3), handles().insert(std::make_shared<PowerRequest>(), 0x1F0003));
+-    if (level == 0x3A && len >= 8) put_word(c.arg(3), handles().insert(std::make_shared<Event>(true, false), 0x1F0003));
+     if (level == ProcessorInformation || level == ProcessorInformationEx) {  // {number, MHz at most, now, allowed, deepest idle state, the one now} of each
+         const auto cpus = cpu_times();
+         for (u32 i = 0; i < cpus.size() && (i + 1) * 24 <= len; ++i) {
+diff --git a/kernel/src/nt/power.hpp b/kernel/src/nt/power.hpp
+--- a/kernel/src/nt/power.hpp
++++ b/kernel/src/nt/power.hpp
+@@ -11,5 +11,6 @@
+ u32 power_required(u64 now);      // what the session's programs need together; now: win32k::now_ms()
+ void power_reap();                // forgets processes that died
+ void power_thread_gone(Thread& th);
++void power_changed(u32 state);    // source, capacity, display and power mode from the session host
+ 
+ }  // namespace pn
+diff --git a/kernel/src/nt/wnf.cpp b/kernel/src/nt/wnf.cpp
+--- a/kernel/src/nt/wnf.cpp
++++ b/kernel/src/nt/wnf.cpp
+@@ -132,6 +132,10 @@
+     if (self) notify_self();
+     return st::SUCCESS;
+ }
++
++// Fixed names shared with the Windows power APIs, including 32-bit callers.
++// Allocated WNF names use the full 64 bits and live in a separate range.
++u64 wnf_fixed_name(u32 number) { return static_cast<u32>((1 | number << 11) ^ kNameKey); }
+ 
+ u64 wnf_new_name(u32 lifetime, u32 scope) {
+     Shared& sh = shared();
+diff --git a/kernel/src/nt/wnf.hpp b/kernel/src/nt/wnf.hpp
+--- a/kernel/src/nt/wnf.hpp
++++ b/kernel/src/nt/wnf.hpp
+@@ -4,6 +4,7 @@
+ namespace pn {
+ 
+ // States with a name that processes subscribe to (nt/wnf.cpp), for the kernel's own news.
++u64 wnf_fixed_name(u32 number);
+ u64 wnf_new_name(u32 lifetime, u32 scope);
+ void wnf_forget(u64 name);
+ NTSTATUS wnf_publish(u64 name, const u8* data, u32 size, const u32* stamp = nullptr);  // only if it was published `stamp` times
+diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
+--- a/kernel/src/win32k/host.cpp
++++ b/kernel/src/win32k/host.cpp
+@@ -1463,8 +1463,8 @@
+     if (line[0] == 'j') return input_line(line);  // a controller is there before the desktop is
+     if (from && line[0] == 'B') {
+         unsigned state;
+-        if (std::sscanf(line.c_str(), "B %u", &state) == 1 && state < 4096 && (state & 255) <= 100)
+-            display().battery = state;
++        if (std::sscanf(line.c_str(), "B %u", &state) == 1 && state < 0x8000 && (state & 255) <= 100)
++            power_changed(state);
+         return;
+     }
+     if (from && line[0] == 'o') {
+diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -605,7 +605,9 @@
+     std::atomic<u32> accounts{0};  // nt/accounts.cpp: kAccounts...
+     std::atomic<u32> theme{0};     // the visual style: 1 wanted, 2 being loaded, 3 done
+     std::atomic<u32> ending{0};    // the session: 1 shut down, 2 restart
+-    std::atomic<u32> battery{0};  // percentage, then present, online, charging, discharging in bits 8..11
++    // B: percentage in bits 0..7, then present, online, charging, discharging,
++    // power saver, screen off and standby in bits 8..14.
++    std::atomic<u32> battery{0};
+     DisplayRequest requests[32];
+     std::atomic<u32> said{0};      // `message` is for the display
+     char message[4096];

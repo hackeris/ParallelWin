@@ -364,6 +364,19 @@ napi_value launch(napi_env env, napi_callback_info info)
     return result;
 }
 
+napi_value set_power_state(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    uint32_t state = 0;
+    const bool sent = argc == 1 && napi_get_value_uint32(env, arg, &state) == napi_ok &&
+                      state < 0x8000 && (state & 255) <= 100 && display::send_line("B " + std::to_string(state));
+    napi_value result = nullptr;
+    napi_get_boolean(env, sent, &result);
+    return result;
+}
+
 napi_value pointer(napi_env env, napi_callback_info info)
 {
     size_t argc = 3;
@@ -534,6 +547,7 @@ napi_value setup_exports(napi_env env, napi_value exports)
         {"stop", nullptr, stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, poll, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"desktopReady", nullptr, desktop_ready, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setPowerState", nullptr, set_power_state, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"presentFrame", nullptr, present_frame, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onFrameAvailable", nullptr, on_frame_available, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSurface", nullptr, surface, nullptr, nullptr, nullptr, napi_default, nullptr},

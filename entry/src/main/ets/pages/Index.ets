@@ -8,6 +8,7 @@ import { DesktopClipboard, hasClipboardReadDeclaration, loadClipboardSync } from
 import { DesktopIme } from '../desktop/DesktopIme';
 import { DesktopInput } from '../desktop/DesktopInput';
 import { DesktopKeyboard } from '../desktop/DesktopKeyboard';
+import { DesktopPower } from '../desktop/DesktopPower';
 import { DesktopTools } from '../desktop/DesktopTools';
 import { GraphicsMode, graphicsPreference, hasBundledZink, hasWow64, installGraphicsDrivers, installSystemComponents,
   resolveGraphics, saveGraphicsSetting } from '../windows/GuestComponents';
@@ -154,6 +155,7 @@ struct Index {
     });
   private controller: DesktopSurface = new DesktopSurface(() => this.scheduleDesktopResize());
   private ime: DesktopIme = new DesktopIme();
+  private desktopPower: DesktopPower = new DesktopPower();
   private desktopFocused: boolean = false;
   private desktopFocusRequested: boolean = false;
   private pageVisible: boolean = true;
@@ -222,6 +224,7 @@ struct Index {
     this.clipboard.setActive(false);
     this.desktopInput.release();
     this.desktopInput.gamepads.session(false);
+    this.desktopPower.session(false);
     nt.stop();
   }
 
@@ -241,6 +244,7 @@ struct Index {
     this.pageVisible = true;
     this.scheduleDesktopResize();
     void this.desktopInput.gamepads.refresh();
+    this.desktopPower.refresh();
     if (this.opening && this.startupDeadline) this.startupDeadline = Date.now() + STARTUP_TIMEOUT_MS;
     nt.setDesktopVisible(this.fullscreen || this.opening);
     if (this.fullscreen) this.focusDesktop();
@@ -301,6 +305,7 @@ struct Index {
 
   private tick(): void {
     const state = nt.poll();
+    this.desktopPower.session(state === 1 || state === 2);
     // Keep the same controller slots while reconnecting to a running session.
     if (state !== 1) this.desktopInput.gamepads.session(state === 2);
     if (state === 2 && this.desktopFocusRequested && this.fullscreen && this.pageVisible && !this.shutdownPrompt) {

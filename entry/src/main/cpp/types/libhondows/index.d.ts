@@ -12,6 +12,7 @@ export const desktopReady: () => boolean;
 export const presentFrame: () => boolean;
 export const onFrameAvailable: (callback?: () => void) => void;
 export const setDesktopVisible: (visible: boolean) => void;
+export const setPowerState: (state: number) => boolean;
 export const setSurface: (id: string) => void;
 export const resizeDesktop: (width: number, height: number) => void;
 export const launch: (program: string, argument?: string) => boolean;
