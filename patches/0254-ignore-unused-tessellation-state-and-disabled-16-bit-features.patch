@@ -1,0 +1,27 @@
+diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
+--- a/driver/vulkan/icd_graphics.hpp
++++ b/driver/vulkan/icd_graphics.hpp
+@@ -29,8 +29,10 @@
+ 
+ VkResult create_graphics_pipeline(VkInstance device, uint64_t cache, const VkGraphicsPipelineCreateInfoAbi& ci,
+                                   uint64_t* out) {
++    // Vertex/fragment pipelines ignore pTessellationState even when
++    // applications supply it. Actual shader stages are checked below.
+     if ((ci.flags & ~3u) || !ci.stageCount || ci.stageCount > 2 || !ci.pStages || !ci.pInputAssemblyState || !ci.pViewportState ||
+-        !ci.pRasterizationState || !ci.pMultisampleState || ci.pTessellationState)
++        !ci.pRasterizationState || !ci.pMultisampleState)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+     auto* dev = static_cast<DeviceObject*>(device);
+     DeviceObject::PassUse use{};
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -61,6 +61,8 @@
+ size_t disabled_bytes(uint32_t type) {
+     switch (type) {
+     case descriptor_indexing: return 20 * sizeof(VkBool32);
++    case 1000082000: return 2 * sizeof(VkBool32);  // VkPhysicalDeviceShaderFloat16Int8Features
++    case 1000083000: return 4 * sizeof(VkBool32);  // VkPhysicalDevice16BitStorageFeatures
+     default: return 0;
+     }
+ }

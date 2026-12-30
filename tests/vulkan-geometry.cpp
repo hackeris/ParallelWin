@@ -246,6 +246,11 @@ constexpr uint32_t frag_shader[] = {
     pi.pVertexInputState=&vertices;pi.pInputAssemblyState=&assembly;pi.pViewportState=&views;
     pi.pRasterizationState=&raster;pi.pMultisampleState=&samples;pi.pColorBlendState=&blend;pi.pDynamicState=&dynamic;
     VkGraphicsPipelineCreateInfo infos[]{pi,pi};
+    // Some engines initialize this structure for all pipelines. There is
+    // no tessellation stage and the pointer is ignored by Vulkan.
+    VkPipelineTessellationStateCreateInfo tess{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
+    tess.patchControlPoints=3;
+    infos[0].pTessellationState=&tess;
     VkPipeline pipelines[2]{};
     OK(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,2,infos,nullptr,pipelines));
     EXPECT(pipelines[0] && pipelines[1]);

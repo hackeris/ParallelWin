@@ -56,7 +56,11 @@ static int test(PFN_vkGetInstanceProcAddr proc,const char* path,bool extension,b
     Checked<VkPhysicalDeviceDescriptorIndexingFeatures> indexing;
     Checked<VkPhysicalDeviceShaderDrawParametersFeatures> draw;
     draw.value={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};
-    indexing.value={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,&draw.value};
+    Checked<VkPhysicalDeviceShaderFloat16Int8Features> arithmetic;
+    arithmetic.value={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,&draw.value};
+    Checked<VkPhysicalDevice16BitStorageFeatures> storage;
+    storage.value={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,&arithmetic.value};
+    indexing.value={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,&storage.value};
     Checked<VkPhysicalDeviceFeatures2> f;
     f.value={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&indexing.value};
     if(extension) {
@@ -67,11 +71,16 @@ static int test(PFN_vkGetInstanceProcAddr proc,const char* path,bool extension,b
         indexing.value.shaderSampledImageArrayNonUniformIndexing=VK_TRUE;
         indexing.value.descriptorBindingPartiallyBound=VK_TRUE;
         indexing.value.runtimeDescriptorArray=VK_TRUE;
+        storage.value.storageBuffer16BitAccess=storage.value.storageInputOutput16=VK_TRUE;
+        arithmetic.value.shaderFloat16=arithmetic.value.shaderInt8=VK_TRUE;
         draw.value.shaderDrawParameters=!hasDraw;
         vkGetPhysicalDeviceFeatures2KHR(pd,&f.value);
         EXPECT(f.intact()&&indexing.intact()&&draw.intact());
         EXPECT(f.value.sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2&&f.value.pNext==&indexing.value);
-        EXPECT(indexing.value.pNext==&draw.value&&!draw.value.pNext);
+        EXPECT(indexing.value.pNext==&storage.value && storage.intact() && arithmetic.intact());
+        EXPECT(storage.value.pNext==&arithmetic.value && arithmetic.value.pNext==&draw.value && !draw.value.pNext);
+        EXPECT(!storage.value.storageBuffer16BitAccess && !storage.value.storageInputOutput16);
+        EXPECT(!arithmetic.value.shaderFloat16 && !arithmetic.value.shaderInt8);
         EXPECT(!std::memcmp(&f.value.features,&core,sizeof(core)));
         EXPECT(!indexing.value.shaderSampledImageArrayNonUniformIndexing&&!indexing.value.descriptorBindingPartiallyBound&&
                !indexing.value.runtimeDescriptorArray&&draw.value.shaderDrawParameters==hasDraw);
@@ -130,6 +139,15 @@ static int test(PFN_vkGetInstanceProcAddr proc,const char* path,bool extension,b
         draw.value.shaderDrawParameters=VK_TRUE;
         EXPECT(vkCreateDevice(pd,&di,nullptr,&device)==VK_ERROR_FEATURE_NOT_PRESENT&&!device);
         draw.value.shaderDrawParameters=VK_FALSE;
+        // Unsupported records with no requested bits are harmless. Never
+        // accept actual feature requests simply because their type is known.
+        for(auto* bit:{&arithmetic.value.shaderFloat16,&arithmetic.value.shaderInt8,
+                       &storage.value.storageBuffer16BitAccess,&storage.value.uniformAndStorageBuffer16BitAccess,
+                       &storage.value.storagePushConstant16,&storage.value.storageInputOutput16}) {
+            *bit=VK_TRUE;
+            EXPECT(vkCreateDevice(pd,&di,nullptr,&device)==VK_ERROR_FEATURE_NOT_PRESENT&&!device);
+            *bit=VK_FALSE;
+        }
     }
     di.enabledExtensionCount=hasDraw?2:1;
     draw.value.shaderDrawParameters=hasDraw&&extension;
