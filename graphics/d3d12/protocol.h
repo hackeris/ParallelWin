@@ -21,6 +21,9 @@
 #define PW12_DEPTH_MIPS 16u
 #define PW12_FENCE_GROUPS 32u
 #define PW12_LONG_LISTS 64u
+/* EXECUTE.a[7] reports the optional packed byte count. It is mutually
+ * exclusive with fragments and excludes the inline upload ranges. */
+#define PW12_PACKED_LISTS 128u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 /* A small list and its inline upload ranges travel in the original

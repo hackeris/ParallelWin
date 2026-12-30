@@ -261,7 +261,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->x = object_limit == PW12_MAX_OBJECTS ? PW12_OBJECT_SLOTS : PW12_LEGACY_SLOTS;
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
-                PW12_FENCE_GROUPS | PW12_LONG_LISTS;
+                PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS;
     out->a[6] = sampled_blocks;
     out->a[7] = resource_views;
     if (pw12_sampler_heaps_supported(device))
@@ -813,6 +813,31 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     finish_copies(&tx, SUCCEEDED(hr));
     return hr;
 }
+/* Never read past the packed command area into the attached updates.
+ * Decoded commands go through the same validation as raw commands. */
+static HRESULT unpack_commands(command *dst, unsigned count, const uint8_t *src, unsigned bytes) {
+    memset(dst, 0, count * sizeof(*dst));
+    unsigned pos = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t header;
+        if (bytes - pos < 4)
+            return E_INVALIDARG;
+        memcpy(&header, src + pos, 4);
+        pos += 4;
+        if (header & (1u << 16))
+            return E_INVALIDARG;
+        dst[i].op = header & UINT16_MAX;
+        uint32_t mask = header >> 16;
+        while (mask) {
+            if (bytes - pos < 4)
+                return E_INVALIDARG;
+            memcpy((uint8_t *)&dst[i] + 4 * __builtin_ctz(mask), src + pos, 4);
+            pos += 4;
+            mask &= mask - 1;
+        }
+    }
+    return pos == bytes ? S_OK : E_INVALIDARG;
+}
 /* Reassemble the CPU recording before touching an allocator, changing
  * image states or submitting any work. Prefix chunks cannot hold references
  * to native objects, and neither a released ID nor another recording can
@@ -825,6 +850,14 @@ static HRESULT record_chunk(const request *r, const uint8_t *payload) {
     const int final = r->op == PW12_EXECUTE;
     unsigned offset = r->a[6], n = final ? r->a[1] - offset : PW12_PACKET_COMMANDS;
     command *commands = incoming;
+    if (r->a[7]) {
+        if (n <= PW12_PACKET_COMMANDS)
+            commands = single;
+        else
+            written = 0;
+        TRY(unpack_commands(commands, n, payload, r->a[7]));
+        return execute(r, commands, payload + r->a[7]);
+    }
     if (final && !offset)
         commands = single;
     else if (!offset) {
@@ -950,16 +983,20 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
     if (r.magic != PW12_QUERY || r.version != PW12_VERSION)
         return -1;
     if (r.op == PW12_EXECUTE || r.op == PW12_RECORD_CHUNK) {
-        if (r.a[1] > PW12_MAX_COMMANDS || r.a[6] > r.a[1] || r.a[6] % PW12_PACKET_COMMANDS || r.a[7])
+        if (r.a[1] > PW12_MAX_COMMANDS || r.a[6] > r.a[1] || r.a[6] % PW12_PACKET_COMMANDS)
             return -1;
         unsigned left = r.a[1] - r.a[6];
+        unsigned command_bytes = r.a[7] ? r.a[7] : left * sizeof(command);
+        if (r.a[7] && (r.a[6] || r.op != PW12_EXECUTE || (r.a[7] & 3u) || r.a[7] < 4 * left ||
+                       r.a[7] > left * sizeof(command)))
+            return -1;
         if (r.op == PW12_RECORD_CHUNK) {
             if (left <= PW12_PACKET_COMMANDS || r.a[2] || r.a[3] ||
                 n != sizeof(r) + PW12_PACKET_COMMANDS * sizeof(command))
                 return -1;
-        } else if ((!left && r.a[6]) || left > PW12_PACKET_COMMANDS || r.a[2] > r.a[1] ||
+        } else if ((!left && r.a[6]) || command_bytes > PW12_MAX_READ || r.a[2] > r.a[1] ||
                    r.a[2] > PW12_INLINE_COMMANDS || r.a[3] > PW12_MAX_READ || (!r.a[2] && r.a[3]) ||
-                   n != sizeof(r) + left * sizeof(command) + r.a[2] * sizeof(struct pw12_range) + r.a[3])
+                   n != sizeof(r) + command_bytes + r.a[2] * sizeof(struct pw12_range) + r.a[3])
             return -1;
     } else if (r.op == PW12_ROOT || r.op == PW12_GRAPHICS || r.op == PW12_COMPUTE || r.op == PW12_PUBLISH ||
                r.op == PW12_PUBLISH_ROWS || r.op == PW12_WRITE_VIEWS || r.op == PW12_WRITE_SAMPLERS ||

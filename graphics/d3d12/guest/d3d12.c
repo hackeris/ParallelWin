@@ -1118,6 +1118,29 @@ static void add_upload(struct upload_range *ranges, unsigned *count, obj *resour
     }
     ranges[(*count)++] = (struct upload_range){.resource = resource, .begin = begin, .end = end};
 }
+/* The command fields are 16 DWORDs. A sprite typically needs only three.
+ * Encode the opcode and the presence of words 1..15 in a single DWORD,
+ * followed by the nonzero words, preserving float and 64-bit bit patterns.
+ * Fall back to full fragments if the recording cannot fit in one packet. */
+static unsigned pack_commands(uint32_t *dst, const cmd *commands, unsigned count) {
+    unsigned pos = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (pos + 16 > PW12_MAX_READ / 4 || commands[i].op > UINT16_MAX)
+            return 0;
+        unsigned at = pos++;
+        uint32_t header = commands[i].op;
+        for (unsigned word = 1; word < 16; ++word) {
+            uint32_t value;
+            memcpy(&value, (const uint8_t *)&commands[i] + 4 * word, 4);
+            if (value) {
+                header |= 1u << (16 + word);
+                dst[pos++] = value;
+            }
+        }
+        dst[at] = header;
+    }
+    return pos * 4;
+}
 static HRESULT send_recording(req request, const cmd *commands, unsigned prefix, uint32_t bytes,
                               const struct upload_range *ranges, unsigned attached) {
     while (request.a[6] < prefix) {
@@ -1128,7 +1151,7 @@ static HRESULT send_recording(req request, const cmd *commands, unsigned prefix,
     request.op = PW12_EXECUTE;
     return send_packet(request, commands + prefix, bytes, ranges, attached, NULL, NULL);
 }
-static HRESULT prepare_submission(req request, const obj *list, struct upload_range *ranges) {
+static HRESULT prepare_submission(req request, const obj *list, struct upload_range *ranges, uint32_t *packed) {
     const cmd *index_view = NULL;
     unsigned count = 0;
     for (unsigned i = 0; i < list->list.count; i++) {
@@ -1207,7 +1230,9 @@ static HRESULT prepare_submission(req request, const obj *list, struct upload_ra
     }
     unsigned prefix =
         list->list.count ? ((list->list.count - 1) / PW12_PACKET_COMMANDS) * PW12_PACKET_COMMANDS : 0;
-    uint32_t command_bytes = (list->list.count - prefix) * sizeof(cmd);
+    if (packed && (list->owner->dev.features & PW12_PACKED_LISTS))
+        request.a[7] = pack_commands(packed, list->list.commands, list->list.count);
+    uint32_t command_bytes = request.a[7] ? request.a[7] : (list->list.count - prefix) * sizeof(cmd);
     uint32_t remaining = (list->owner->dev.features & PW12_BATCHED_EXECUTE) ? PW12_MAX_READ - command_bytes : 0;
     unsigned attached = 0;
     for (unsigned i = 0; i < count; i++) {
@@ -1242,7 +1267,9 @@ static HRESULT prepare_submission(req request, const obj *list, struct upload_ra
     static SRWLOCK recording_lock = SRWLOCK_INIT;
     if (prefix)
         AcquireSRWLockExclusive(&recording_lock);
-    HRESULT hr = send_recording(request, list->list.commands, prefix, command_bytes, ranges, attached);
+    HRESULT hr = request.a[7]
+                     ? send_packet(request, packed, command_bytes, ranges, attached, NULL, NULL)
+                     : send_recording(request, list->list.commands, prefix, command_bytes, ranges, attached);
     if (prefix)
         ReleaseSRWLockExclusive(&recording_lock);
     return hr;
@@ -1250,11 +1277,12 @@ static HRESULT prepare_submission(req request, const obj *list, struct upload_ra
 static HRESULT submit_mapped(req request, const obj *list) {
     struct upload_range local[PW12_INLINE_COMMANDS];
     if (list->list.count <= PW12_INLINE_COMMANDS)
-        return prepare_submission(request, list, local);
-    struct upload_range *ranges = HeapAlloc(GetProcessHeap(), 0, list->list.count * sizeof(*ranges));
+        return prepare_submission(request, list, local, NULL);
+    struct upload_range *ranges =
+        HeapAlloc(GetProcessHeap(), 0, list->list.count * sizeof(*ranges) + PW12_MAX_READ);
     if (!ranges)
         return E_OUTOFMEMORY;
-    HRESULT hr = prepare_submission(request, list, ranges);
+    HRESULT hr = prepare_submission(request, list, ranges, (uint32_t *)(ranges + list->list.count));
     free_bytes(ranges);
     return hr;
 }
