@@ -1,0 +1,19 @@
+diff --git a/kernel/src/win32k/fontsvc.cpp b/kernel/src/win32k/fontsvc.cpp
+--- a/kernel/src/win32k/fontsvc.cpp
++++ b/kernel/src/win32k/fontsvc.cpp
+@@ -128,9 +128,13 @@
+     u64 str = c.arg(1), out = c.arg(3);
+     u32 n = c.arg32(2);
+     if (!str || !out) return f->file->num_glyphs;
++    // GGI_MARK_NONEXISTING_GLYPHS asks about the selected face. A linked
++    // glyph can be drawn by GDI but has no index in this font's tables.
++    const bool mark = (c.arg32(4) & 1) != 0;
+     for (u32 i = 0; i < n; ++i) {
+-        u16 g = f->glyph_id(gp<char16_t>(str)[i], false);
+-        gp<u16>(out)[i] = !g && (c.arg32(4) & 1) ? 0xFFFF : g;  // GGI_MARK_NONEXISTING_GLYPHS
++        const u16 ch = gp<char16_t>(str)[i];
++        const u16 g = mark ? f->file->glyph_index(ch) : f->glyph_id(ch, false);
++        gp<u16>(out)[i] = mark && (!g || g >= f->file->num_glyphs) ? 0xFFFF : g;
+     }
+     return n;
+ }
