@@ -155,6 +155,9 @@ int main() {
         EXPECT(props.limits.maxFragmentCombinedOutputResources);
     }
     other.vertexPipelineStoresAndAtomics = other.fragmentStoresAndAtomics = VK_FALSE;
+    EXPECT(features.shaderStorageImageExtendedFormats <= VK_TRUE);
+    if (features.shaderStorageImageExtendedFormats) EXPECT(props.limits.maxPerStageDescriptorStorageImages > 0);
+    other.shaderStorageImageExtendedFormats = VK_FALSE;
     const VkPhysicalDeviceFeatures zero{};
     EXPECT(!std::memcmp(&other, &zero, sizeof(zero)));
     VkQueueFamilyProperties q{};
@@ -239,12 +242,14 @@ int main() {
     features.geometryShader = VK_TRUE;
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
     features.geometryShader = VK_FALSE;
-    for (auto* bit : {&features.vertexPipelineStoresAndAtomics, &features.fragmentStoresAndAtomics}) {
+    for (auto* bit : {&features.vertexPipelineStoresAndAtomics, &features.fragmentStoresAndAtomics,
+                      &features.shaderStorageImageExtendedFormats}) {
         if (*bit) continue;
         *bit = VK_TRUE;
         EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
         *bit = VK_FALSE;
     }
+    std::printf("Storage image extended formats %u\n", features.shaderStorageImageExtendedFormats);
     std::printf("Graphics storage vertex %u fragment %u\n",
                 features.vertexPipelineStoresAndAtomics, features.fragmentStoresAndAtomics);
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);

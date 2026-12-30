@@ -1,0 +1,71 @@
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -69,6 +69,20 @@
+     }
+     return true;
+ }
++
++// Vulkan 1.0 storage image extended formats. The feature guarantees
++// optimal-tiling storage support for the entire group. Even without that
++// guarantee, each format and its texel buffer path are queried separately.
++static constexpr VkFormat extended_storage[] = {
++    VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R16_SFLOAT,
++    VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
++    VK_FORMAT_R16G16_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R8_UNORM,
++    VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R8G8_SNORM,
++    VK_FORMAT_R16_SNORM, VK_FORMAT_R8_SNORM,
++    VK_FORMAT_R16G16_SINT, VK_FORMAT_R8G8_SINT, VK_FORMAT_R16_SINT, VK_FORMAT_R8_SINT,
++    VK_FORMAT_A2B10G10R10_UINT_PACK32, VK_FORMAT_R16G16_UINT, VK_FORMAT_R8G8_UINT,
++    VK_FORMAT_R16_UINT, VK_FORMAT_R8_UINT,
++};
+ 
+ // Expose a feature only when its complete path is present in the bridge.
+ // Other core features remain false even if the host driver advertises them.
+@@ -102,6 +116,7 @@
+         compression_family(device, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_EAC_R11G11_SNORM_BLOCK);
+     supported.textureCompressionASTC_LDR = native.textureCompressionASTC_LDR &&
+         compression_family(device, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
++    supported.shaderStorageImageExtendedFormats = native.shaderStorageImageExtendedFormats;
+     supported.shaderSampledImageArrayDynamicIndexing = native.shaderSampledImageArrayDynamicIndexing;
+     supported.occlusionQueryPrecise = native.occlusionQueryPrecise;
+     return supported;
+@@ -508,6 +523,14 @@
+             if (it == queues.end()) continue;
+             st->graphics_family = static_cast<u32>(it - queues.begin());
+             st->queue = *it;
++            if (st->features.shaderStorageImageExtendedFormats) {
++                for (auto format : extended_storage) {
++                    if (!(format_properties(*st, format).optimal_features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
++                        st->features.shaderStorageImageExtendedFormats = VK_FALSE;
++                        break;
++                    }
++                }
++            }
+             // Storage images and texel buffers use the same bridge route as
+             // compute. Check both mandatory atomic formats on that route.
+             if (st->features.vertexPipelineStoresAndAtomics || st->features.fragmentStoresAndAtomics) {
+@@ -676,6 +699,9 @@
+         if (pd.compute()) {
+             switch (format) {
+             case VK_FORMAT_R32G32B32A32_SFLOAT:
++            case VK_FORMAT_R32G32_SFLOAT:
++            case VK_FORMAT_R32G32_SINT:
++            case VK_FORMAT_R32G32_UINT:
+             case VK_FORMAT_R16G16B16A16_SFLOAT:
+             case VK_FORMAT_R32_SFLOAT:
+             case VK_FORMAT_R8G8B8A8_UNORM:
+@@ -695,7 +721,12 @@
+                 images |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+                 buffers |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+                 break;
+-            default: break;
++            default:
++                if (std::find(std::begin(extended_storage), std::end(extended_storage), format) != std::end(extended_storage)) {
++                    images |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
++                    buffers |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
++                }
++                break;
+             }
+         }
+         return {p.linearTilingFeatures & images, p.optimalTilingFeatures & images, p.bufferFeatures & buffers};
