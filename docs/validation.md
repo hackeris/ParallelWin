@@ -73,6 +73,8 @@ zig c++ -target aarch64-windows-gnu -O2 -Wl,--subsystem,windows \
 zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o out/probes/X64.exe
 for arch in x86 x86_64; do
   zig c++ -target "$arch"-windows-gnu -O2 tests/translated-unaligned.cpp -o "out/probes/Unaligned-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -s -fno-exceptions -fno-rtti \
+    tests/translated-order.cpp -o "out/probes/Order-$arch.exe"
 done
 zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o out/probes/X86.exe -luser32
 for arch in aarch64 x86_64 x86; do
@@ -111,6 +113,8 @@ done
 将每个 [ThreadInit](../tests/thread-init.cpp) 探针和同名 DLL 放在同一目录。运行探针，确认DLL 对普通线程各收到一次 `DLL_THREAD_ATTACH` 和 `DLL_THREAD_DETACH` 通知，指定 `SKIP_THREAD_ATTACH` 时两项均为零。ARM64 另测 `SKIP_LOADER_INIT`。三种架构都应输出 `THREAD_INIT_OK`。
 
 在 Windows 命令行运行 x86 和 x64 版[非对齐访问探针](../tests/translated-unaligned.cpp)。分别检查 4 字节和 8 字节读写，覆盖对齐、块内非对齐、跨 16 字节边界、跨页和重新对齐。每组运行两轮，所有行应显示 `result=ok`，退出码为 0。同一设备上比较第二轮的单次读写耗时（纳秒），第一轮可能包含翻译和异常处理开销。
+
+分别运行 `Order-x86.exe` 和 `Order-x86_64.exe`。两个线程在同一读写位置交替处理对齐、非对齐和跨页数据，独立核对传递的值和原子计数。两次都应输出 `ORDER OK`、`turns=32768` 和 `first_error=0`。
 
 `MessageWait.exe` 结果写到 C 盘的 `MessageWaitProbe.txt`，覆盖零超时、线程消息、事件唤醒和自动重置事件消费。x64 探针检查线程创建和正常退出。x86 探针检查架构信息、窗口回调及启动另一个 x86 进程，父进程退出码为 0，内部测试子进程刻意以 `0x49` 退出。
 

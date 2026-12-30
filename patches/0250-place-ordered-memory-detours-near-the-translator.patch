@@ -1,0 +1,130 @@
+diff --git a/kernel/src/unaligned.hpp b/kernel/src/unaligned.hpp
+--- a/kernel/src/unaligned.hpp
++++ b/kernel/src/unaligned.hpp
+@@ -14,6 +14,8 @@
+ // Memory was reserved. If it is as much as the translator reserves for its code, room for detours is kept right behind it: later, the
+ // program's own memory is there, and nothing is free within reach of a jump.
+ void room_for_detours(u64 base, u64 size);
++// Translators with different reservation sizes can also be recognized at their first executable commit.
++void room_for_translated_code(u64 pc);
+ // Whether another thread has put a detour at pc since this one's signal: then the instruction is to run again.
+ bool has_detour(u64 pc);
+ // The translator does some of x64's locked instructions, LOCK INC and ADD among them, with a load and a store that are
+diff --git a/kernel/src/unaligned.cpp b/kernel/src/unaligned.cpp
+--- a/kernel/src/unaligned.cpp
++++ b/kernel/src/unaligned.cpp
+@@ -21,12 +21,13 @@
+ 
+ constexpr u32 kDetour = 16, kPoolBytes = 256 << 10, kPools = 32;
+ constexpr u32 kOften = 32;              // so many times at one place, and it is worth a detour
+-constexpr u64 kCache = u64(128) << 20;  // what the translator reserves for its code, in one piece
++constexpr u64 kCache = u64(128) << 20;  // one known size of the translator cache and the reach of B
+ constexpr i64 kReach = i64(kCache) - 0x100;  // of a jump, less a little
+ 
+ struct Pool {
+     std::atomic<u64> start{0};
+     std::atomic<u32> used{0};  // bytes
++    u32 capacity = 0;  // immutable once start is published
+ };
+ Pool g_pools[kPools];
+ std::mutex g_lock;
+@@ -72,7 +73,7 @@
+     for (Pool& p : g_pools) {
+         const u64 start = p.start.load();
+         if (!start) return false;
+-        if (at >= start && at < start + kPoolBytes) return true;
++        if (at >= start && at < start + p.capacity) return true;
+     }
+     return false;
+ }
+@@ -82,13 +83,22 @@
+     near.lowest = lowest;
+     near.highest = highest;
+     u64 start = 0, size = kPoolBytes;
+-    if (!nt_success(AddressSpace::get().allocate(start, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE, near))) return 0;
++    auto allocate = [&] {
++        return nt_success(AddressSpace::get().allocate(start, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE, near));
++    };
++    if (!allocate()) {
++        // A fragmented address space may have only one allocation granule left in reach.
++        start = 0;
++        size = kAllocationGranularity;
++        if (!allocate()) return 0;
++    }
++    p.capacity = u32(size);
+     p.start.store(start);
+     return start;
+ }
+ 
+ // Room for one more that pc can jump to, or 0.
+-u64 room_near(u64 pc) {
++u64 room_near(u64 pc, bool take = true) {
+     static std::unordered_map<u64, u32> none;  // where nothing was free, by 16 MB: the search is slow, and seldom has another result later
+     for (Pool& p : g_pools) {
+         u64 start = p.start.load();
+@@ -99,8 +109,8 @@
+         }
+         const u32 used = p.used.load();  // under g_lock
+         const i64 way = i64(start + used - pc);
+-        if (used >= kPoolBytes || way <= -kReach || way >= kReach) continue;
+-        p.used.store(used + kDetour);
++        if (used >= p.capacity || way <= -kReach || way >= kReach) continue;
++        if (take) p.used.store(used + kDetour);
+         return start + used;
+     }
+     return 0;
+@@ -185,6 +195,25 @@
+     }
+ }
+ 
++void room_for_translated_code(u64 pc) {
++    if (!(g_ec || g_wow)) return;
++    // A cache can be smaller than kCache. By the time the first hot
++    // unaligned access occurs, an application's heaps may occupy the
++    // entire branch range. Reuse a nearby pool without taking a slot.
++    for (Pool& p : g_pools) {
++        const u64 start = p.start.load();
++        if (!start) break;
++        const u32 used = p.used.load();
++        const i64 way = i64(start + used - pc);
++        if (used < p.capacity && way > -kReach && way < kReach) return;
++    }
++    MemInfo info{};
++    if (!AddressSpace::get().query(pc, info) || info.Type != MEM_PRIVATE || info.AllocationProtect != PAGE_NOACCESS ||
++        info.State != MEM_COMMIT || info.Protect != PAGE_EXECUTE_READWRITE) return;
++    std::lock_guard lk(g_lock);
++    room_near(pc, false);
++}
++
+ void unaligned_again(u64 pc) {
+     u32 w = word_at(pc);
+     if (!is_load(w) && !is_store(w)) return;
+diff --git a/kernel/src/nt/vm.cpp b/kernel/src/nt/vm.cpp
+--- a/kernel/src/nt/vm.cpp
++++ b/kernel/src/nt/vm.cpp
+@@ -55,6 +55,9 @@
+     PN_TRACE("    memory %llx, %llx bytes", (unsigned long long)b, (unsigned long long)s);
+     if (nt_success(r)) {
+         if (c.arg32(4) & MEM_RESERVE) room_for_detours(b, s);
++        // The translator can add PAGE_TARGETS_INVALID to an executable
++        // commit. Match the base protection and recheck the committed region.
++        if ((c.arg32(4) & MEM_COMMIT) && (c.arg32(5) & 0xFF) == PAGE_EXECUTE_READWRITE) room_for_translated_code(b);
+         *base = b;
+         *size = s;
+     }
+@@ -88,6 +91,7 @@
+     if (nt_success(r)) {
+         if (ec) ec_mark(b, s, true);
+         if (c.arg32(3) & MEM_RESERVE) room_for_detours(b, s);
++        if ((c.arg32(3) & MEM_COMMIT) && (c.arg32(4) & 0xFF) == PAGE_EXECUTE_READWRITE) room_for_translated_code(b);
+         *base = b;
+         *size = s;
+     }
+@@ -149,6 +153,7 @@
+         *base = b;
+         *size = s;
+         *old = o;
++        if ((c.arg32(3) & 0xFF) == PAGE_EXECUTE_READWRITE) room_for_translated_code(b);
+     }
+     return r;
+ }
