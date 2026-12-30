@@ -38,6 +38,11 @@ for spec in sys.argv[1:]:
             extra += ["-ffile-prefix-map=" + str(gp) + "=guest/vulkan", "-I" + str(gp)]
         subprocess.run(flags + extra + ["-c", str(src), "-o", str(obj)], cwd=build, check=True)
 
+    # Reuse the shader parser already linked into vkd3d-proton.
+    shader = next(shlex.split(c) for c in commands if c.endswith("/vkd3d_shader_main.c"))
+    indices = dst / "texture-index.o"
+    compile_object(shader[: shader.index("-MD")], root / "texture-index.c", indices)
+    link[1:1] = [str(indices)]
     sources = [root / "host.c", root / "dispatch.c"]
     if gp:
         cc.append("-DPW12_USE_GP=1")

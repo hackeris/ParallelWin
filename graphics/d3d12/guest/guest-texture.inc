@@ -13,7 +13,8 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     r.a[6] = version;
     r.a[7] = desc->NumStaticSamplers;
     uint8_t payload[PW12_MAX_ROOT_PAYLOAD];
-    unsigned bytes = 0;
+    struct pw12_texture_range tail[PW12_MAX_PARAMETERS];
+    unsigned bytes = 0, appended = 0;
     struct pw12_tables tables = {0};
     struct pw12_visibility visibility = {0};
     int extended = desc->NumParameters > 2;
@@ -37,16 +38,29 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
         const D3D12_ROOT_PARAMETER1 *p = desc->pParameters + i;
         struct pw12_parameter arg = {.parameter = p->ParameterType};
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-            if (p->DescriptorTable.NumDescriptorRanges != 1 || !p->DescriptorTable.pDescriptorRanges)
+            if (!p->DescriptorTable.NumDescriptorRanges || p->DescriptorTable.NumDescriptorRanges > 2 ||
+                !p->DescriptorTable.pDescriptorRanges)
                 return UNSUPPORTED;
             const D3D12_DESCRIPTOR_RANGE1 *d = p->DescriptorTable.pDescriptorRanges;
+            if (p->DescriptorTable.NumDescriptorRanges == 2) {
+                if (d->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
+                    d[1].RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV || d[1].RegisterSpace)
+                    return UNSUPPORTED;
+                r.a[6] |= 1u << (PW12_SECOND_RANGE_SHIFT + i);
+                tail[appended++] =
+                    (struct pw12_texture_range){d[1].NumDescriptors, d[1].BaseShaderRegister, d[1].Flags,
+                                                d[1].OffsetInDescriptorsFromTableStart};
+                extended = 1;
+            }
             int texture = d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
                           d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             if ((!texture && d->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) || d->RegisterSpace ||
                 (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
                  p->ShaderVisibility !=
                      (texture ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX)) ||
-                !d->NumDescriptors || d->NumDescriptors > (texture ? PW12_MAX_TEXTURES : 1u))
+                !d->NumDescriptors ||
+                (d->NumDescriptors > (texture ? PW12_MAX_TEXTURES : 1u) &&
+                 !(d->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && d->NumDescriptors == UINT32_MAX)))
                 return UNSUPPORTED;
             if (p->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL)
                 visibility.all_tables |= 1u << i;
@@ -106,6 +120,10 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
             }
         }
     }
+    if (appended) {
+        memcpy(payload + bytes, tail, appended * sizeof(*tail));
+        bytes += appended * sizeof(*tail);
+    }
     HRESULT hr = send_bytes(r, bytes ? payload : NULL, bytes, &result, blob->data);
     if (FAILED(hr)) {
         free_bytes(blob);
@@ -129,7 +147,7 @@ HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *d,
         (d->NumParameters && !d->pParameters))
         return E_INVALIDARG;
     D3D12_ROOT_PARAMETER1 params[PW12_MAX_PARAMETERS] = {0};
-    D3D12_DESCRIPTOR_RANGE1 range[PW12_MAX_PARAMETERS] = {0};
+    D3D12_DESCRIPTOR_RANGE1 range[PW12_MAX_PARAMETERS][2] = {0};
     D3D12_ROOT_SIGNATURE_DESC1 v = {.Flags = d->Flags,
                                     .NumParameters = d->NumParameters,
                                     .pParameters = params,
@@ -140,16 +158,19 @@ HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *d,
         params[i].ParameterType = p->ParameterType;
         params[i].ShaderVisibility = p->ShaderVisibility;
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-            if (p->DescriptorTable.NumDescriptorRanges != 1 || !p->DescriptorTable.pDescriptorRanges)
+            if (!p->DescriptorTable.NumDescriptorRanges || p->DescriptorTable.NumDescriptorRanges > 2 ||
+                !p->DescriptorTable.pDescriptorRanges)
                 return UNSUPPORTED;
             const D3D12_DESCRIPTOR_RANGE *src = p->DescriptorTable.pDescriptorRanges;
-            range[i] = (D3D12_DESCRIPTOR_RANGE1){src->RangeType,
-                                                 src->NumDescriptors,
-                                                 src->BaseShaderRegister,
-                                                 src->RegisterSpace,
-                                                 D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
-                                                 src->OffsetInDescriptorsFromTableStart};
-            params[i].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE1){1, &range[i]};
+            for (unsigned j = 0; j < p->DescriptorTable.NumDescriptorRanges; ++j)
+                range[i][j] = (D3D12_DESCRIPTOR_RANGE1){src[j].RangeType,
+                                                        src[j].NumDescriptors,
+                                                        src[j].BaseShaderRegister,
+                                                        src[j].RegisterSpace,
+                                                        D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+                                                        src[j].OffsetInDescriptorsFromTableStart};
+            params[i].DescriptorTable =
+                (D3D12_ROOT_DESCRIPTOR_TABLE1){p->DescriptorTable.NumDescriptorRanges, range[i]};
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             params[i].Constants = p->Constants;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV ||

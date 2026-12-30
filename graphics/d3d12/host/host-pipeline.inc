@@ -125,6 +125,13 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
                      PW12_PSO_POINT | PW12_PSO_LINE)) ||
         ((r->a[5] & PW12_PSO_POINT) && (r->a[5] & PW12_PSO_LINE)) || r->a[7] > 15)
         return E_INVALIDARG;
+    /* Without native nullDescriptor an unchecked, dynamically indexed
+     * array could read an uninitialized slot. Resolve the index expressions
+     * once here and validate only those entries at each draw. */
+    if (root->registers.table &&
+        (!pw12_texture_indices(payload, r->a[2], 1, &root->registers, &s->samples) ||
+         !pw12_texture_indices(payload + r->a[2], r->a[3], 0, &root->registers, &s->samples)))
+        return OUT_OF_SCOPE;
     s->format = r->a[1];
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p = {.pRootSignature = root->as.root, .NodeMask = (UINT)r->x};
     const uint8_t *output_state = payload + bytes - extra;
@@ -229,11 +236,12 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
 #include "host-upload.inc"
 struct command_state {
     struct slot *pso, *graphics, *compute, *rtv, *second, *view_heap, *sampler_heap;
-    struct {
-        struct slot *view[PW12_MAX_TEXTURES];
-        unsigned index;
-        int pinned;
+    struct table_state {
+        struct slot *view[1 + PW12_MAX_TEXTURES];
+        unsigned index, last;
+        int bound, pinned;
     } tables[PW12_MAX_PARAMETERS];
+    uint32_t constants[PW12_MAX_ROOT_WORDS];
     struct slot *graphics_cbv[PW12_MAX_PARAMETERS], *compute_cbv[PW12_MAX_PARAMETERS];
     struct slot *dsv;
     unsigned depth_read_only, rtv_format, second_format;
@@ -259,6 +267,55 @@ static int use_constants(struct slot *const *buffers, uint32_t mask, struct comm
         mask &= mask - 1;
     }
     return 1;
+}
+static HRESULT use_table(struct command_state *st, struct batch *b, uint32_t *states, unsigned param) {
+    struct table_state *table = &st->tables[param];
+    unsigned count = st->graphics->table_count[param];
+    int sampler = st->graphics->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    struct slot *heap = sampler ? st->sampler_heap : st->view_heap;
+    if (!table->bound || !heap)
+        return E_INVALIDARG;
+    for (unsigned i = 0; i < count && !sampler; ++i) {
+        struct slot *view = table->view[i];
+        if (view->kind == PW12_IMAGE
+                ? states[view - slots] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                : !buffer_use(view, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+            return E_INVALIDARG;
+    }
+    if (count && !table->pinned) {
+        if (b->view_count >= PW12_MAX_COMMANDS)
+            return OUT_OF_SCOPE;
+        b->views[b->view_count].heap = heap;
+        b->views[b->view_count].index = table->index;
+        b->views[b->view_count++].count = count;
+        table->pinned = 1;
+    }
+    if (!(st->graphics->registers.table & (1u << param)))
+        return S_OK;
+    /* Dynamic accesses use the current root constants. Avoid scanning
+     * or locking unused portions of a potentially large descriptor heap. */
+    const struct pw12_samples *samples = &st->pso->samples;
+    for (unsigned i = 0; i < samples->count; ++i) {
+        int word = samples->index[i].word;
+        uint64_t address = (uint64_t)table->index + count + samples->index[i].offset;
+        if (word >= 0)
+            address += st->constants[word];
+        if (address >= heap->w)
+            return E_INVALIDARG;
+        struct slot *view = view_resource(heap->views[address]);
+        if (!view || view->kind != PW12_IMAGE ||
+            states[view - slots] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+            return E_INVALIDARG;
+        b->pinned[view - slots] = 1;
+        if (table->last == address)
+            continue;
+        if (b->view_count >= PW12_MAX_COMMANDS)
+            return OUT_OF_SCOPE;
+        b->views[b->view_count].heap = heap;
+        b->views[b->view_count].index = table->last = address;
+        b->views[b->view_count++].count = 1;
+    }
+    return S_OK;
 }
 static HRESULT validate_command(const command *c, struct command_state *st, struct batch *b, uint32_t *states) {
     struct slot *s = get(c->id, 0);
@@ -299,7 +356,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         return S_OK;
     }
     case PW12_SCISSOR:
-        if (c->a[0] > c->a[2] || c->a[1] > c->a[3] || c->a[2] > 32767 || c->a[3] > 32767)
+        if ((LONG)c->a[0] > (LONG)c->a[2] || (LONG)c->a[1] > (LONG)c->a[3])
             return E_INVALIDARG;
         st->scissor = 1;
         return S_OK;
@@ -338,6 +395,9 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             c->aux > sizeof(c->a) / sizeof(*c->a) || c->other > st->graphics->constant_size[c->id] ||
             c->aux > st->graphics->constant_size[c->id] - c->other)
             return E_INVALIDARG;
+        if (st->graphics->registers.table)
+            memcpy(st->constants + st->graphics->constant_start[c->id] + c->other, c->a,
+                   c->aux * sizeof(*c->a));
         st->constant_mask |= ((1ull << c->aux) - 1) << (st->graphics->constant_start[c->id] + c->other);
         return S_OK;
     case PW12_SET_TABLE: {
@@ -357,7 +417,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
                 continue;
             }
             struct slot *view = view_resource(s->views[c->aux + i]);
-            int cbv = st->graphics->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+            int cbv = st->graphics->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
+                      (!i && (st->graphics->table_prefix & (1u << param)));
             if (!view || cbv != constant_resource(view) ||
                 (view->kind == PW12_IMAGE && view->format == DXGI_FORMAT_D32_FLOAT))
                 return E_INVALIDARG;
@@ -365,6 +426,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             b->pinned[view - slots] = 1;
         }
         st->tables[param].index = c->aux;
+        st->tables[param].bound = 1;
+        st->tables[param].last = UINT32_MAX;
         st->tables[param].pinned = 0;
         break;
     }
@@ -465,32 +528,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             st->constant_mask !=
                 (st->graphics->constant_words ? UINT64_MAX >> (64 - st->graphics->constant_words) : 0))
             return E_INVALIDARG;
-        for (unsigned param = 0; param < st->graphics->param_count; ++param) {
-            unsigned count = st->graphics->table_count[param];
-            if (!count)
-                continue;
-            int sampler = st->graphics->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-            for (unsigned i = 0; i < count; ++i) {
-                struct slot *view = st->tables[param].view[i];
-                if (!view || (sampler && view != st->sampler_heap))
-                    return E_INVALIDARG;
-                if (!sampler && (view->kind == PW12_IMAGE
-                                     ? states[view - slots] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-                                     : !buffer_use(view, states, st->promoted,
-                                                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)))
-                    return E_INVALIDARG;
-            }
-            /* One reference per table binding, independent of draw count.
-             * Protect every slot in the range until queue retirement. */
-            if (!st->tables[param].pinned) {
-                if (b->view_count >= PW12_MAX_COMMANDS)
-                    return E_INVALIDARG;
-                b->views[b->view_count].heap = sampler ? st->sampler_heap : st->view_heap;
-                b->views[b->view_count].index = st->tables[param].index;
-                b->views[b->view_count++].count = count;
-                st->tables[param].pinned = 1;
-            }
-        }
+        for (uint32_t mask = st->graphics->table_mask; mask; mask &= mask - 1)
+            TRY(use_table(st, b, states, __builtin_ctz(mask)));
         if (c->a[0] > 65536 || c->a[1] > 1024)
             return OUT_OF_SCOPE;
         struct index_job job = {.draw = c,
@@ -643,7 +682,15 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
         break;
     }
     case PW12_SCISSOR: {
-        D3D12_RECT sc = {(LONG)c->a[0], (LONG)c->a[1], (LONG)c->a[2], (LONG)c->a[3]};
+        /* D3D12 rectangles use signed coordinates. Vulkan requires
+         * nonnegative offsets and signed-safe offset + extent. Intersect
+         * with the largest target before subtracting, including empty clips. */
+        LONG edge[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            LONG x = (LONG)c->a[i];
+            edge[i] = x<0 ? 0 : x>(LONG) PW12_MAX_DIMENSION ? (LONG)PW12_MAX_DIMENSION : x;
+        }
+        D3D12_RECT sc = {edge[0], edge[1], edge[2], edge[3]};
         ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
         break;
     }

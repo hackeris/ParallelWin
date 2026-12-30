@@ -174,7 +174,7 @@ enum pw12_command {
  * range when a mixed table layout or adjacent texture pair is requested.
  * A legacy single-view packet omits this suffix. */
 #define PW12_MAX_PARAMETERS 6u
-#define PW12_MAX_TEXTURES 2u
+#define PW12_MAX_TEXTURES 16u
 #define PW12_MAX_SAMPLERS 2u
 /* The first two parameters use the original fixed header. Longer roots
  * append each extra parameter after the view and visibility records. */
@@ -201,9 +201,17 @@ struct pw12_sampler_write {
     uint32_t heap, index;
     struct pw12_sampler sampler;
 };
+/* Bits above the version byte in SERIALIZE a[6] name the tables
+ * followed by an SRV range. Their suffixes are in root-parameter order.
+ * A host that only understands a single range rejects the new version. */
+#define PW12_SECOND_RANGE_SHIFT 8u
+struct pw12_texture_range {
+    uint32_t count, reg, flags, offset;
+};
 #define PW12_MAX_ROOT_PAYLOAD                                                                                  \
     (PW12_MAX_SAMPLERS * sizeof(struct pw12_sampler) + sizeof(struct pw12_tables) +                            \
-     sizeof(struct pw12_visibility) + (PW12_MAX_PARAMETERS - 2) * sizeof(struct pw12_parameter))
+     sizeof(struct pw12_visibility) + (PW12_MAX_PARAMETERS - 2) * sizeof(struct pw12_parameter) +              \
+     PW12_MAX_PARAMETERS * sizeof(struct pw12_texture_range))
 /* An execute packet carries commands followed by a range array and the
  * ranges' concatenated bytes. Header a[2] and a[3] store the number of ranges
  * and total data size. This is also the local binding for a CBV. A sampled

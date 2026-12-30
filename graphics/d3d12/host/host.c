@@ -9,6 +9,7 @@
 #include "vkd3d.h"
 #include "protocol.h"
 #include "formats.h"
+#include "texture-index.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,7 +57,9 @@ struct slot {
     uint32_t root, param_count, param_type[PW12_MAX_PARAMETERS], initial_pso, element_end;
     uint32_t saved_count, saved_capacity;
     unsigned sampled, topology;
-    unsigned table_mask, table_kind[PW12_MAX_PARAMETERS], table_count[PW12_MAX_PARAMETERS];
+    unsigned table_mask, table_prefix, table_kind[PW12_MAX_PARAMETERS], table_count[PW12_MAX_PARAMETERS];
+    struct pw12_registers registers;
+    struct pw12_samples samples;
     unsigned constant_words, cbv_mask, graphics_only_cbv;
     uint8_t constant_start[PW12_MAX_PARAMETERS], constant_size[PW12_MAX_PARAMETERS];
     VkShaderStageFlags cbv_stages[PW12_MAX_PARAMETERS];
