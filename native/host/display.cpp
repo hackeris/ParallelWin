@@ -54,6 +54,7 @@ struct CopyStatistics {
     uint64_t idle_checks = 0;
     uint64_t write_waits = 0;
     uint64_t copy_races = 0;
+    uint64_t gpu_busy = 0;
 };
 
 // The window owns buffer circulation. Keep only a bounded number of our
@@ -83,8 +84,9 @@ struct NativeMapping {
 std::array<NativeMapping, 4> mappings{};
 
 struct PreparedFrame {
-    bool texture = false;
-    bool ready() const { return buffer || texture; }
+    bool accelerated = false;
+    bool persistent = false;
+    bool ready() const { return buffer || accelerated; }
     OHNativeWindowBuffer* buffer = nullptr;
     BufferVersion* version = nullptr;
     uint64_t sequence = 0;
@@ -587,7 +589,7 @@ void open_window()
     if (!configure_window() && use_gles) cpu_fallback();
 }
 
-gles::Result prepare_texture()
+gles::Result prepare_gles()
 {
     const auto began = trace_timing ? monotonic_us() : 0;
     if (!damage_history) return gles::Result::Failed;
@@ -611,20 +613,26 @@ gles::Result prepare_texture()
         updates = pnt_desktop::updates_since(*damage_history, seen, sequence, frame.width, frame.height);
     const auto* src = static_cast<const uint8_t*>(mapping) + pixel_offset;
     const auto stable = [](uint64_t e) { return same_frame(e) && frame_ready(); };
-    uint64_t copied = 0;
-    const auto result = gles::prepare(window, frame.width, frame.height, src, updates, epoch, stable, copied);
+    gles::Upload upload;
+    const auto result = gles::prepare(window, frame.width, frame.height, src, updates, epoch, stable, upload);
+    if (result == gles::Result::Busy) {
+        // No pixels were touched. Preserve the last sequence and retry on VSync.
+        if (copy_trace >= 0) ++copy_statistics.gpu_busy;
+        return result;
+    }
     const auto full = uint64_t(frame.width) * frame.height * 4;
     if (result == gles::Result::Changed) {
         // Keep the last successful sequence for partial uploads. Retrying
         // from it replays every rectangle the interrupted upload touched.
-        if (!updates.count || copied == full) seen = UINT64_MAX;
+        if (!updates.count || upload.copied_bytes == full) seen = UINT64_MAX;
         if (copy_trace >= 0) ++copy_statistics.copy_races;
     }
     if (result != gles::Result::Ready) return result;
 
-    prepared.texture = true;
+    prepared.accelerated = true;
+    prepared.persistent = upload.persistent;
     prepared.sequence = sequence;
-    prepared.copied_bytes = copied;
+    prepared.copied_bytes = upload.copied_bytes;
     prepared.full_bytes = full;
     prepared.reason = updates.count ? "damage" : copy_full_frame ? "forced" : "refresh";
     prepared.regions = updates.count ? updates.count : 1;
@@ -638,7 +646,7 @@ gles::Result prepare_texture()
 bool prepare_frame()
 {
     if (use_gles) {
-        const auto result = prepare_texture();
+        const auto result = prepare_gles();
         if (result != gles::Result::Failed) return result == gles::Result::Ready;
         cpu_fallback();
         if (!has_new_frame()) return false;
@@ -657,7 +665,7 @@ void notify_frame()
 void submit_frame()
 {
     auto began = trace_timing ? monotonic_us() : 0;
-    if (prepared.texture) {
+    if (prepared.accelerated) {
         if (!frame_ready()) {
             discard_prepared_frame();
             seen = UINT64_MAX;
@@ -681,13 +689,15 @@ void submit_frame()
         const auto finished = monotonic_us();
         dprintf(copy_trace,
                 "frame time_us=%lld sequence=%llu submit_us=%lld queue_us=%lld copied_bytes=%llu"
-                " reason=%s regions=%u checks=%llu backend=%s source=%dx%d waits=%llu races=%llu\n",
+                " reason=%s regions=%u checks=%llu backend=%s source=%dx%d waits=%llu races=%llu upload=%s gpu_busy=%llu\n",
                 finished, static_cast<unsigned long long>(prepared.sequence), prepared.prepare_us + finished - began,
                 began - prepared.prepared_us, static_cast<unsigned long long>(prepared.copied_bytes),
                 prepared.reason, prepared.regions,
-                static_cast<unsigned long long>(copy_statistics.frame_checks), prepared.texture ? "gles" : "cpu",
+                static_cast<unsigned long long>(copy_statistics.frame_checks), prepared.accelerated ? "gles" : "cpu",
                 frame.width, frame.height, static_cast<unsigned long long>(copy_statistics.write_waits),
-                static_cast<unsigned long long>(copy_statistics.copy_races));
+                static_cast<unsigned long long>(copy_statistics.copy_races),
+                prepared.persistent ? "storage" : prepared.accelerated ? "texture" : "window",
+                static_cast<unsigned long long>(copy_statistics.gpu_busy));
     }
     if (copy_trace >= 0) {
         ++copy_statistics.frames;
@@ -731,7 +741,7 @@ void end()
     if (copy_trace >= 0) {
         dprintf(copy_trace,
                 "mode=%s frames=%llu partial=%llu copied_bytes=%llu full_bytes=%llu checks=%llu idle_checks=%llu"
-                " write_waits=%llu copy_races=%llu\n",
+                " write_waits=%llu copy_races=%llu gpu_busy=%llu\n",
                 copy_full_frame ? "full" : "damage", static_cast<unsigned long long>(copy_statistics.frames),
                 static_cast<unsigned long long>(copy_statistics.partial),
                 static_cast<unsigned long long>(copy_statistics.copied_bytes),
@@ -739,7 +749,8 @@ void end()
                 static_cast<unsigned long long>(copy_statistics.frame_checks),
                 static_cast<unsigned long long>(copy_statistics.idle_checks),
                 static_cast<unsigned long long>(copy_statistics.write_waits),
-                static_cast<unsigned long long>(copy_statistics.copy_races));
+                static_cast<unsigned long long>(copy_statistics.copy_races),
+                static_cast<unsigned long long>(copy_statistics.gpu_busy));
         close(copy_trace);
         copy_trace = -1;
     }

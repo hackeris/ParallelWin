@@ -14,6 +14,7 @@ WRAPPERS = (
     "eglCreateWindowSurface", "eglSwapBuffers", "glTexSubImage2D", "eglQueryAPI", "eglChooseConfig",
     "eglCreateContext", "eglMakeCurrent", "eglSwapInterval", "eglDestroySurface", "eglQuerySurface",
     "glGetIntegerv", "glCreateShader", "glCheckFramebufferStatus", "glTexStorage2D",
+    "glMapBufferRange", "glClientWaitSync",
 )
 
 
@@ -35,7 +36,7 @@ def main():
         if libdir:
             env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [libdir, env.get("LD_LIBRARY_PATH")]))
         cmd = [
-            os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare",
+            os.environ.get("CXX", "c++"), "-std=c++20", "-pthread", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare",
             "-I", HERE / "mock", "-I", common, "-I", native / "host", "-I", native / "audio",
             HERE / "desktop-gles.cpp", native / "host/desktop_gl.cpp", "-o", exe, *libs,
             *("-Wl,--wrap=" + name for name in WRAPPERS),

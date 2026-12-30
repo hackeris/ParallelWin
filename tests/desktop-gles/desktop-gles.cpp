@@ -2,7 +2,7 @@
 // No connected device is needed. Run with the accompanying Python launcher.
 #include "display.cpp"
 #include <EGL/egl.h>
-#include <GLES3/gl3.h>
+#include <GLES3/gl31.h>
 #define Region XRegion
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -18,8 +18,13 @@ using namespace pnt_desktop;
 static DamageHistory hist{};
 bool change = false, fail_swap = false, fail_attach = false;
 unsigned int swaps = 0, parts = 0, full = 0;
+bool testStorage = false;
+unsigned persistentMaps = 0;
 enum class Fault {
     Clean,
+    Map,
+    Busy,
+    Wait,
     Api,
     Config,
     Context,
@@ -34,13 +39,14 @@ enum class Fault {
     Interval,
     Size,
     Detach,
-    Restore,
-    LostRestore,
+    Unbind,
     Change
 };
 static Fault fault = Fault::Clean;
 static EGLContext caller = EGL_NO_CONTEXT;
-static unsigned restoreFailures = 0;
+static std::thread::id eventThread;
+static unsigned workerBindings = 0;
+static unsigned liveSurfaces = 0;
 bool trigger(Fault target) {
     if (fault != target) return false;
     fault = Fault::Clean;
@@ -61,13 +67,12 @@ extern "C" EGLContext __wrap_eglCreateContext(EGLDisplay d, EGLConfig c, EGLCont
 }
 extern "C" EGLBoolean __real_eglMakeCurrent(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
 extern "C" EGLBoolean __wrap_eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext context) {
-    if (context != EGL_NO_CONTEXT) {
-        if (context == caller && restoreFailures > 0) {
-            --restoreFailures;
-            return EGL_FALSE;
-        }
-        if (context != caller && trigger(Fault::Bind)) return EGL_FALSE;
+    if (context != EGL_NO_CONTEXT && context != caller && caller != EGL_NO_CONTEXT) {
+        assert(std::this_thread::get_id() != eventThread);
+        ++workerBindings;
+        if (trigger(Fault::Bind)) return EGL_FALSE;
     }
+    if (context == EGL_NO_CONTEXT && trigger(Fault::Unbind)) return EGL_FALSE;
     return __real_eglMakeCurrent(d, draw, read, context);
 }
 extern "C" EGLBoolean __real_eglSwapInterval(EGLDisplay, EGLint);
@@ -78,7 +83,12 @@ extern "C" EGLBoolean __wrap_eglSwapInterval(EGLDisplay d, EGLint interval) {
 extern "C" EGLBoolean __real_eglDestroySurface(EGLDisplay, EGLSurface);
 extern "C" EGLBoolean __wrap_eglDestroySurface(EGLDisplay d, EGLSurface surface) {
     if (trigger(Fault::Detach)) return EGL_FALSE;
-    return __real_eglDestroySurface(d, surface);
+    EGLBoolean ok = __real_eglDestroySurface(d, surface);
+    if (ok && std::this_thread::get_id() != eventThread) {
+        assert(liveSurfaces);
+        --liveSurfaces;
+    }
+    return ok;
 }
 extern "C" EGLBoolean __real_eglQuerySurface(EGLDisplay, EGLSurface, EGLint, EGLint *);
 extern "C" EGLBoolean __wrap_eglQuerySurface(EGLDisplay d, EGLSurface s, EGLint attr, EGLint *value) {
@@ -92,7 +102,24 @@ extern "C" void __wrap_glGetIntegerv(GLenum key, GLint *value) {
     __real_glGetIntegerv(key, value);
     if (key == GL_MAX_TEXTURE_SIZE && trigger(Fault::Texture)) value[0] = 64;
     if (key == GL_MAX_VIEWPORT_DIMS && trigger(Fault::Viewport)) value[1] = 64;
+    if (key == GL_MINOR_VERSION && !testStorage) value[0] = 0;
     if (key == GL_MAJOR_VERSION && trigger(Fault::Version)) value[0] = 2;
+}
+
+extern "C" void* __real_glMapBufferRange(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+extern "C" void* __wrap_glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr size, GLbitfield access) {
+    assert(testStorage && target == GL_SHADER_STORAGE_BUFFER);
+    if (trigger(Fault::Map)) return nullptr;
+    auto* ptr = __real_glMapBufferRange(target, offset, size, access);
+    if (ptr) ++persistentMaps;
+    return ptr;
+}
+extern "C" GLenum __real_glClientWaitSync(GLsync, GLbitfield, GLuint64);
+extern "C" GLenum __wrap_glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
+    assert(testStorage && !flags && !timeout);
+    if (trigger(Fault::Busy)) return GL_TIMEOUT_EXPIRED;
+    if (trigger(Fault::Wait)) return GL_WAIT_FAILED;
+    return __real_glClientWaitSync(sync, flags, timeout);
 }
 extern "C" GLuint __real_glCreateShader(GLenum);
 extern "C" GLuint __wrap_glCreateShader(GLenum kind) {
@@ -115,10 +142,17 @@ extern "C" EGLSurface __wrap_eglCreateWindowSurface(EGLDisplay display, EGLConfi
         fail_attach = false;
         return EGL_NO_SURFACE;
     }
-    return __real_eglCreateWindowSurface(display, config, window, attrs);
+    EGLSurface result = __real_eglCreateWindowSurface(display, config, window, attrs);
+    if (result != EGL_NO_SURFACE) {
+        assert(std::this_thread::get_id() != eventThread);
+        ++liveSurfaces;
+    }
+    return result;
 }
 extern "C" EGLBoolean __real_eglSwapBuffers(EGLDisplay, EGLSurface);
 extern "C" EGLBoolean __wrap_eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
+    assert(std::this_thread::get_id() != eventThread);
+    assert(eglGetCurrentContext() != EGL_NO_CONTEXT && eglGetCurrentContext() != caller);
     if (fail_swap) {
         fail_swap = false;
         return EGL_FALSE;
@@ -165,6 +199,8 @@ template <class Pixel> void check_image(Display *connection, Window win, int wid
 int main() {
     using namespace test;
 
+    eventThread = std::this_thread::get_id();
+    assert(XInitThreads());
     auto *x = XOpenDisplay(nullptr);
     assert(x);
     auto display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -277,21 +313,21 @@ int main() {
             const auto seen_before = d::seen;
             assert(d::present_frame());
             check();
-            assert(!change && swaps == before && !d::prepared.texture && d::seen == seen_before);
+            assert(!change && swaps == before && !d::prepared.accelerated && d::seen == seen_before);
             raw[w * 0 + update.rects[0].top * sw + update.rects[0].left] ^= 0x0ff1e230;
             ++races;
         }
         d::frame_available = [] {};
         d::notify_frame();
         d::frame_available = nullptr;
-        assert(d::prepared.texture);
+        assert(d::prepared.accelerated);
         if (i % 17 == 0) {
             d::set_visible(false);
-            assert(!d::prepared.texture);
+            assert(!d::prepared.accelerated);
             d::set_visible(true);
-            d::prepare_texture();
+            d::prepare_gles();
         }
-        assert(d::prepared.texture);
+        assert(d::prepared.accelerated);
         raw[0] ^= 0x00ffffff;
         ++hist.epoch;
         assert(d::present_frame());
@@ -323,36 +359,29 @@ int main() {
         check();
         assert(!d::use_gles && flushes == i + 1);
     }
-    // Exercise real Mesa failure paths and binding restoration independently of app tracing.
+    // Exercise EGL failures independently of app tracing.
     XResizeWindow(x, win, w, h);
     XSync(x, False);
     for (auto f : {Fault::Api, Fault::Config, Fault::Context, Fault::Bind, Fault::Shaders, Fault::Version,
                    Fault::Texture, Fault::Viewport, Fault::Storage, Fault::Upload, Fault::Incomplete, Fault::Interval,
-                   Fault::Size, Fault::Detach, Fault::Restore, Fault::LostRestore}) {
+                   Fault::Size, Fault::Detach, Fault::Unbind}) {
         d::use_gles = true;
         d::open_window();
         assert(windows == 1);
         ++hdr.sequence;
         hist.epoch += 2;
         const int prior = flushes;
-        if (f == Fault::Size || f == Fault::Detach) {
-            assert(d::prepare_frame() && d::prepared.texture);
-            if (f == Fault::Detach) {
+        if (f == Fault::Size || f == Fault::Detach || f == Fault::Unbind) {
+            assert(d::prepare_frame() && d::prepared.accelerated);
+            if (f == Fault::Detach || f == Fault::Unbind) {
                 d::discard_prepared_frame();
                 d::buffer_size = {};
             }
         }
-        if (f == Fault::Restore) restoreFailures = 1;
-        else if (f == Fault::LostRestore) restoreFailures = 2;
-        else fault = f;
+        fault = f;
         assert(d::present_frame());
-        assert(fault == Fault::Clean && !restoreFailures);
+        assert(fault == Fault::Clean);
         assert(!d::use_gles && flushes == prior + 1 && !d::prepared.ready());
-        if (f == Fault::LostRestore) {
-            // A caller context that the driver repeatedly refuses is never destroyed.
-            assert(eglGetCurrentContext() == EGL_NO_CONTEXT);
-            assert(eglMakeCurrent(display, draw, read, context));
-        }
         check();
         d::set_visible(false);
         d::set_visible(true);
@@ -368,13 +397,15 @@ int main() {
     assert(d::present_frame() && fault == Fault::Clean && swaps == oldswaps);
     assert(d::present_frame() && swaps == oldswaps + 1);
     check();
-    // Release on the previous binding owner and refuse drawing on another thread.
+    // No rebinding on the fast path. Only the event loop can submit a frame.
+    const auto bindings = workerBindings;
     ++hdr.sequence;
     hist.epoch += 2;
-    assert(d::prepare_frame() && d::prepared.texture);
+    assert(d::prepare_frame() && d::prepared.accelerated);
     std::thread other([] { assert(!d::gles::submit(test::w, test::h)); });
     other.join();
     assert(d::present_frame());
+    assert(bindings && bindings == workerBindings);
     check();
     // A second mapping can replace a prepared frame. It must force a full upload
     // before any bytes from the previous geometry can reach the new desktop.
@@ -405,7 +436,7 @@ int main() {
         XResizeWindow(x, win, width, height);
         XSync(x, False);
         map(width, height, 19);
-        assert(d::prepare_frame() && d::prepared.texture);
+        assert(d::prepare_frame() && d::prepared.accelerated);
         map(width, height, 67);
         assert(d::present_frame() && d::use_gles);
         check();
@@ -435,7 +466,7 @@ int main() {
     d::end();
     std::ifstream log("display.log");
     std::string data((std::istreambuf_iterator<char>(log)), {});
-    assert(data.find("backend=gles") != std::string::npos);
+    assert(data.find("backend=gles") != std::string::npos && data.find("upload=texture") != std::string::npos);
     std::ofstream("trace.display") << "3\n";
     d::begin("compatible", ".", false);
     assert(!d::use_gles);
@@ -453,9 +484,104 @@ int main() {
     map(w, h, 67);
     assert(d::present_frame() && d::use_gles);
     assert(eglGetCurrentContext() == EGL_NO_CONTEXT);
+    for (auto f : {Fault::Unbind, Fault::Detach}) {
+        assert(liveSurfaces == 1);
+        fault = f;
+        d::set_visible(false);
+        assert(fault == Fault::Clean && !liveSurfaces);
+        d::set_visible(true);
+        assert(d::present_frame() && d::use_gles);
+    }
     d::end();
+    assert(!liveSurfaces);
     assert(eglGetCurrentContext() == EGL_NO_CONTEXT);
     assert(eglMakeCurrent(display, draw, read, context));
+    check();
+    // Render directly out of persistently mapped storage. A failed map
+    // falls back to the GLES 3.0 texture without losing the desktop.
+    testStorage = true;
+    for (auto f : {Fault::Shaders, Fault::Map, Fault::Clean}) {
+        d::begin("on", ".", true);
+        map(w, h, 71);
+        fault = f;
+        assert(d::present_frame() && d::use_gles && fault == Fault::Clean);
+        check();
+        XSync(x, False);
+        check_image(x, win, w, h, [](int i) { return uint32_t(i) * 0x23b4d9u + 71; });
+        verified += w * h;
+        assert(persistentMaps == unsigned(f == Fault::Clean));
+        d::end();
+    }
+    d::begin("on", ".", true);
+    map(w, h, 11);
+    assert(d::present_frame() && d::use_gles);
+    assert(persistentMaps == 2);
+    // A busy GPU is distinct from a write race. In both cases retrying must
+    // be possible without exposing a partially updated desktop.
+    const auto published = d::seen;
+    const auto previous = swaps;
+    fault = Fault::Busy;
+    assert(d::prepare_gles() == d::gles::Result::Busy && fault == Fault::Clean);
+    assert(d::seen == published && swaps == previous && !d::prepared.ready());
+    assert(d::copy_statistics.gpu_busy == 1 && !d::copy_statistics.copy_races);
+    std::vector<uint32_t> pixels(w * h);
+    for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = i * 0x23b4d9u + 11;
+    const auto rect = DamageRect{57, 17, 130, 42};
+    DamageRegions regions{};
+    regions.count = 1;
+    regions.rects[0] = rect;
+    d::gles::Upload upload;
+    auto update_buffer = [&](bool (*stable)(uint64_t)) {
+        return d::gles::prepare(d::window, w, h, reinterpret_cast<const uint8_t*>(pixels.data()),
+                                regions, 0, stable, upload);
+    };
+    auto stable = [](uint64_t) { return true; };
+    fault = Fault::Busy;
+    using UploadResult = d::gles::Result;
+    assert(update_buffer(stable) == UploadResult::Busy && !upload.copied_bytes && upload.persistent && fault == Fault::Clean);
+    XSync(x, False);
+    check_image(x, win, w, h, [&](int i) { return pixels[i]; });
+    const unsigned bytes = (rect.right - rect.left) * (rect.bottom - rect.top) * 4;
+    pixels[w * 18 + 76] = 0x123456;
+    // A write concurrent with the upload invalidates the whole attempt.
+    auto racing = [](uint64_t) { static unsigned calls = 0; return ++calls == 1; };
+    for (unsigned i = 0; ; ++i) {
+        assert(i < 100);
+        auto result = update_buffer(racing);
+        assert(result == UploadResult::Changed || result == UploadResult::Busy);
+        if (upload.copied_bytes) break;
+        usleep(1000);
+    }
+    assert(upload.copied_bytes == bytes);
+    pixels[w * 18 + 76] = 0xabcdef;
+    assert(update_buffer(stable) == UploadResult::Ready && upload.copied_bytes == bytes && upload.persistent);
+    assert(d::gles::submit(w, h));
+    XSync(x, False);
+    check_image(x, win, w, h, [&](int i) { return pixels[i]; });
+    verified += 2 * w * h;
+    fault = Fault::Wait;
+    assert(update_buffer(stable) == UploadResult::Failed && !upload.copied_bytes && fault == Fault::Clean);
+    d::end();
+    std::ifstream storage("display.log");
+    data.assign((std::istreambuf_iterator<char>(storage)), {});
+    assert(data.find("upload=storage") != std::string::npos && data.find("gpu_busy=1") != std::string::npos);
+    // Resize while a draw is pending, then force the new mapping to
+    // fail. The replacement texture must contain the new frame in full.
+    d::begin("on", ".", true);
+    for (auto [width, height] : {std::pair{w, h}, {h, w}, {3120, 2080}, {w, h}}) {
+        XResizeWindow(x, win, width, height);
+        XSync(x, False);
+        map(width, height, 37);
+        if (width == 3120) fault = Fault::Map;
+        assert(d::present_frame() && d::use_gles && fault == Fault::Clean);
+        check();
+        XSync(x, False);
+        check_image(x, win, width, height, [](int i) { return uint32_t(i) * 0x23b4d9u + 37; });
+        verified += width * height;
+    }
+    assert(persistentMaps == 4);
+    d::end();
+    testStorage = false;
     check();
     // Older frame metadata cannot protect an asynchronous upload.
     d::begin("older", ".", true);
