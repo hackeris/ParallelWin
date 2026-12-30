@@ -620,7 +620,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
         r.a[4] = sampled ? PW12_SAMPLED : PW12_COLOR;
     } else if (heap_properties->Type == D3D12_HEAP_TYPE_READBACK &&
                initial_state == D3D12_RESOURCE_STATE_COPY_DEST &&
-               desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width <= PW12_MAX_READ &&
+               desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width <= PW12_MAX_UPLOAD &&
                desc->Height == 1 && desc->Format == DXGI_FORMAT_UNKNOWN &&
                desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR && !desc->Flags) {
         r.op = PW12_READBACK;
@@ -1064,23 +1064,30 @@ static HRESULT STDMETHODCALLTYPE Resource_Map(ID3D12Resource *This, UINT sub_res
                                               const D3D12_RANGE *read_range, void **data) {
     if (data)
         *data = NULL;
-    if (sub_resource || (O->kind != PW12_READBACK && O->kind != PW12_UPLOAD) || !data)
+    if (sub_resource || (O->kind != PW12_READBACK && O->kind != PW12_UPLOAD))
         return E_INVALIDARG;
     uint64_t begin = read_range ? read_range->Begin : 0,
              end = read_range ? read_range->End : O->resource.desc.Width;
-    if (end > O->resource.desc.Width || begin > end)
+    if (end > begin && end > O->resource.desc.Width)
         return E_INVALIDARG;
     if (!O->resource.data)
         O->resource.data = alloc_bytes((size_t)O->resource.desc.Width);
     if (!O->resource.data)
         return E_OUTOFMEMORY;
-    if (end > begin && O->kind == PW12_READBACK) {
-        req r = MAKE(PW12_MAP, O->id);
-        r.x = begin;
-        r.y = end - begin;
-        TRY(send_bytes(r, NULL, 0, NULL, O->resource.data + begin));
+    /* The transport's per-reply bound is independent of the resource
+     * extent. Refresh the requested interval in the same guest allocation
+     * on every Map, including nested calls with different read ranges. */
+    if (O->kind == PW12_READBACK) {
+        while (begin < end) {
+            req r = MAKE(PW12_MAP, O->id);
+            r.x = begin;
+            r.y = end - begin > PW12_MAX_READ ? PW12_MAX_READ : end - begin;
+            TRY(send_bytes(r, NULL, 0, NULL, O->resource.data + begin));
+            begin += r.y;
+        }
     }
-    *data = O->resource.data;
+    if (data)
+        *data = O->resource.data;
     O->resource.maps++;
     mapped_buffers[O->id % 256] = O;
     return S_OK;
@@ -1092,8 +1099,10 @@ static void STDMETHODCALLTYPE Resource_Unmap(ID3D12Resource *This, UINT sub_reso
         return;
     }
     if (O->kind == PW12_UPLOAD) {
-        O->fault = publish(O, written_range ? written_range->Begin : 0,
-                           written_range ? written_range->End : O->resource.desc.Width);
+        O->fault = written_range && written_range->End <= written_range->Begin
+                       ? S_OK
+                       : publish(O, written_range ? written_range->Begin : 0,
+                                 written_range ? written_range->End : O->resource.desc.Width);
         if (FAILED(O->fault))
             O->owner->fault = O->fault;
     } else if (!written_range || written_range->End > written_range->Begin)

@@ -54,30 +54,50 @@ static void append_span(struct ranges *map, struct span next) {
         ++next.source->refs;
     map->spans[map->count++] = next;
 }
-/* A replacement splits at most one old interval in two. All offsets have
- * already passed the resource-size checks, and are at most 64 MiB. */
-static HRESULT replace_range(const struct ranges *old, struct span add, struct ranges **result) {
+/* Splice only the copied byte interval. A GPU-to-GPU transfer refers
+ * directly to the original upload spans, so no readback or chains of
+ * intermediate DEFAULT resources are needed, even after repeated copies.
+ * The caller checks coverage and bounds before translating offsets. */
+static HRESULT splice_ranges(const struct ranges *old, unsigned dst, const struct span *spans, unsigned count,
+                             unsigned begin, unsigned end, struct ranges **result) {
     unsigned n = old ? old->count : 0;
-    struct ranges *map = malloc(sizeof(*map) + (n + 2) * sizeof(struct span));
+    /* At most one existing span is split into two. */
+    struct ranges *map = malloc(sizeof(*map) + (n + count + 1) * sizeof(struct span));
     if (!map)
         return E_OUTOFMEMORY;
     map->count = 0;
     for (unsigned i = 0; i < n; ++i) {
         struct span span = old->spans[i];
-        if (span.begin >= add.begin)
+        if (span.begin >= dst)
             break;
-        if (span.end > add.begin)
-            span.end = add.begin;
+        if (span.end > dst)
+            span.end = dst;
         append_span(map, span);
     }
-    append_span(map, add);
+    for (unsigned i = 0; i < count; ++i) {
+        struct span span = spans[i];
+        if (span.begin >= end)
+            break;
+        if (span.end <= begin)
+            continue;
+        if (span.begin < begin) {
+            span.offset += begin - span.begin;
+            span.begin = begin;
+        }
+        if (span.end > end)
+            span.end = end;
+        span.begin = dst + (span.begin - begin);
+        span.end = dst + (span.end - begin);
+        append_span(map, span);
+    }
+    unsigned last = dst + (end - begin);
     for (unsigned i = 0; i < n; ++i) {
         struct span span = old->spans[i];
-        if (span.end <= add.end)
+        if (span.end <= last)
             continue;
-        if (span.begin < add.end) {
-            span.offset += add.end - span.begin;
-            span.begin = add.end;
+        if (span.begin < last) {
+            span.offset += last - span.begin;
+            span.begin = last;
         }
         append_span(map, span);
     }
@@ -87,6 +107,9 @@ static HRESULT replace_range(const struct ranges *old, struct span add, struct r
     }
     *result = map;
     return S_OK;
+}
+static HRESULT replace_range(const struct ranges *old, struct span add, struct ranges **result) {
+    return splice_ranges(old, add.begin, &add, 1, add.begin, add.end, result);
 }
 static HRESULT access_span(const struct span *span, unsigned start, unsigned end, const uint8_t **out) {
     struct upload_source *src = span->source;

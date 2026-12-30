@@ -326,6 +326,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     ID3D12Resource_Release(dest);
     if (geometry.read)
         ID3D12Resource_Release(geometry.read);
+    if (geometry.intermediate)
+        ID3D12Resource_Release(geometry.intermediate);
     if (geometry.buffer)
         ID3D12Resource_Release(geometry.buffer);
     if (upload)

@@ -471,7 +471,10 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             c->a[0] > other->w - c->a[1])
             return E_INVALIDARG;
         if (other->kind == PW12_GEOMETRY) {
-            if (s->kind != PW12_UPLOAD ||
+            if (s == other ||
+                (s->kind != PW12_UPLOAD &&
+                 (s->kind != PW12_GEOMETRY ||
+                  !buffer_use(s, states, st->promoted, D3D12_RESOURCE_STATE_COPY_SOURCE))) ||
                 !buffer_use(other, states, st->promoted, D3D12_RESOURCE_STATE_COPY_DEST))
                 return E_INVALIDARG;
             if (c->a[0] > PW12_MAX_UPLOAD - st->copy_bytes)

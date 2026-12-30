@@ -341,9 +341,11 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyBufferRegion(ID3D12Graphic
                                                                    UINT64 src_offset, UINT64 byte_count) {
     int upload = kind_of(src_buffer, PW12_UPLOAD);
     int to_default = kind_of(dst_buffer, PW12_GEOMETRY);
-    if (!(to_default ? upload
-                     : kind_of(dst_buffer, PW12_READBACK) && (upload || kind_of(src_buffer, PW12_BUFFER) ||
-                                                              kind_of(src_buffer, PW12_GEOMETRY)))) {
+    int geometry = kind_of(src_buffer, PW12_GEOMETRY);
+    if (src_buffer == dst_buffer ||
+        !(to_default ? upload || geometry
+                     : kind_of(dst_buffer, PW12_READBACK) &&
+                           (upload || kind_of(src_buffer, PW12_BUFFER) || geometry))) {
         O->fault = E_INVALIDARG;
         return;
     }
@@ -366,6 +368,33 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyBufferRegion(ID3D12Graphic
     c->offset = src_offset;
 }
 
+/* All textures accepted by CreateCommittedResource currently have one
+ * subresource. Lower a whole-resource copy to that single region only
+ * after checking the stricter identity, mapping and size requirements. */
+static void STDMETHODCALLTYPE GraphicsCommandList_CopyResource(ID3D12GraphicsCommandList *This,
+                                                               ID3D12Resource *dst_resource,
+                                                               ID3D12Resource *src_resource) {
+    int texture = kind_of(src_resource, PW12_IMAGE);
+    if (dst_resource == src_resource ||
+        !(texture ? kind_of(dst_resource, PW12_IMAGE)
+                  : (kind_of(src_resource, PW12_UPLOAD) || kind_of(src_resource, PW12_BUFFER) ||
+                     kind_of(src_resource, PW12_GEOMETRY)) &&
+                        (kind_of(dst_resource, PW12_GEOMETRY) || kind_of(dst_resource, PW12_READBACK)))) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    obj *src = (obj *)src_resource, *dst = (obj *)dst_resource;
+    const D3D12_RESOURCE_DESC *a = &src->resource.desc, *b = &dst->resource.desc;
+    if (src->resource.maps || dst->resource.maps || a->Width != b->Width || a->Height != b->Height) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    if (texture) {
+        D3D12_TEXTURE_COPY_LOCATION source = {.pResource = src_resource}, target = {.pResource = dst_resource};
+        GraphicsCommandList_CopyTextureRegion(This, &target, 0, 0, 0, &source, NULL);
+    } else
+        GraphicsCommandList_CopyBufferRegion(This, dst_resource, 0, src_resource, 0, a->Width);
+}
 static void STDMETHODCALLTYPE GraphicsCommandList_IASetVertexBuffers(ID3D12GraphicsCommandList *This,
                                                                      UINT start_slot, UINT view_count,
                                                                      const D3D12_VERTEX_BUFFER_VIEW *views) {

@@ -148,23 +148,28 @@ struct geometry_transaction {
 static HRESULT stage_copy(struct geometry_transaction *tx, const command *c) {
     struct slot *src = get(c->id, 0), *dst = get(c->other, 0);
     unsigned start = (unsigned)c->offset, end = start + c->a[0];
-    if (src->kind == PW12_GEOMETRY)
-        return covers(src->ranges, start, end) ? S_OK : E_INVALIDARG;
+    int from_geometry = src->kind == PW12_GEOMETRY;
+    if (from_geometry && !covers(src->ranges, start, end))
+        return E_INVALIDARG;
     if (dst->kind != PW12_GEOMETRY)
         return S_OK;
-    if (!upload_known(src, start, end))
-        return E_INVALIDARG;
-    if (!src->origin) {
-        src->origin = calloc(1, sizeof(*src->origin));
-        if (!src->origin)
-            return E_OUTOFMEMORY;
-        src->origin->resource = src->as.resource;
-        ID3D12Resource_AddRef(src->as.resource);
-        src->origin->refs = 1;
-    }
-    struct span add = {c->a[1], c->a[1] + c->a[0], start, src->origin};
     struct ranges *next;
-    TRY(replace_range(dst->ranges, add, &next));
+    if (from_geometry) {
+        TRY(splice_ranges(dst->ranges, c->a[1], src->ranges->spans, src->ranges->count, start, end, &next));
+    } else {
+        if (!upload_known(src, start, end))
+            return E_INVALIDARG;
+        if (!src->origin) {
+            src->origin = calloc(1, sizeof(*src->origin));
+            if (!src->origin)
+                return E_OUTOFMEMORY;
+            src->origin->resource = src->as.resource;
+            ID3D12Resource_AddRef(src->as.resource);
+            src->origin->refs = 1;
+        }
+        struct span add = {c->a[1], c->a[1] + c->a[0], start, src->origin};
+        TRY(replace_range(dst->ranges, add, &next));
+    }
     unsigned i = dst - slots;
     if (tx->changed[i])
         release_ranges(dst->ranges);
@@ -173,7 +178,7 @@ static HRESULT stage_copy(struct geometry_transaction *tx, const command *c) {
         tx->changed[i] = 1;
     }
     dst->ranges = next;
-    invalidate_indices(dst, add.begin, c->a[0]);
+    invalidate_indices(dst, c->a[1], c->a[0]);
     return S_OK;
 }
 static void finish_copies(struct geometry_transaction *tx, int accept) {

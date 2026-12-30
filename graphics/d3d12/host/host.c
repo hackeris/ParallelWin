@@ -293,7 +293,7 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         bytes = ((uint64_t)s->w * s->h * 4u + 65535) & ~65535ull;
     } else {
         int geometry = s->kind == PW12_GEOMETRY;
-        if (!r->x || r->x > ((geometry || s->kind == PW12_UPLOAD) ? PW12_MAX_UPLOAD : PW12_MAX_READ))
+        if (!r->x || r->x > (s->kind == PW12_BUFFER ? PW12_MAX_READ : PW12_MAX_UPLOAD))
             return E_INVALIDARG;
         if (geometry && !valid_geometry_state(r->a[0]))
             return OUT_OF_SCOPE;
@@ -728,7 +728,7 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const com
         out->x = ID3D12Fence_GetCompletedValue(s->as.fence);
         return S_OK;
     case PW12_MAP: {
-        if (s->kind != PW12_READBACK || r->x > s->w || r->y > s->w - r->x || !r->y)
+        if (s->kind != PW12_READBACK || r->x > s->w || r->y > s->w - r->x || !r->y || r->y > PW12_MAX_READ)
             return E_INVALIDARG;
         D3D12_RANGE range = {(SIZE_T)r->x, (SIZE_T)(r->x + r->y)};
         void *data = NULL;

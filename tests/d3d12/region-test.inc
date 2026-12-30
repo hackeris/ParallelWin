@@ -23,7 +23,7 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
                                       &IID_ID3D12GraphicsCommandList, (void **)&list));
     OK(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence));
 
-    ID3D12Resource *a = NULL, *b = NULL, *upload = NULL, *read = NULL;
+    ID3D12Resource *a = NULL, *b = NULL, *mirror = NULL, *upload = NULL, *read = NULL;
     D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                              .Width = 17,
@@ -41,6 +41,9 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
     OK(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &d,
                                             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
                                             (void **)&b));
+    OK(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &d,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+                                            (void **)&mirror));
     d = (D3D12_RESOURCE_DESC){.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
                               .Width = 24576,
                               .Height = 1,
@@ -71,7 +74,11 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
     ID3D12GraphicsCommandList_CopyTextureRegion(list, &second, 5, 4, 0, &first, &tile);
     transition_region(list, b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     ID3D12GraphicsCommandList_CopyBufferRegion(list, read, 0, upload, 16384, 8192);
-    ID3D12GraphicsCommandList_CopyTextureRegion(list, &out, 2, 2, 0, &second, &visible);
+    ID3D12GraphicsCommandList_CopyResource(list, mirror, b);
+    transition_region(list, mirror, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    const D3D12_TEXTURE_COPY_LOCATION copy = {.pResource = mirror};
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &out, 2, 2, 0, &copy, &visible);
+    transition_region(list, mirror, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     transition_region(list, a, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     transition_region(list, b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     OK(ID3D12GraphicsCommandList_Close(list));
@@ -111,6 +118,7 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
     ID3D12Fence_Release(fence);
     ID3D12Resource_Release(a);
     ID3D12Resource_Release(b);
+    ID3D12Resource_Release(mirror);
     ID3D12Resource_Release(read);
     ID3D12Resource_Release(upload);
     TRACE("texture region %s format=%d words=4096 errors=%u", errors ? "FAIL" : "PASS", (int)format, errors);

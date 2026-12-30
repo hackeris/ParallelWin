@@ -3,7 +3,7 @@
  * Copy the index stream from disjoint staging regions to test range joins. */
 enum { VB_OFFSET = 128, IB_OFFSET = 65536 + 16 };
 struct geometry_test {
-    ID3D12Resource *buffer, *read;
+    ID3D12Resource *buffer, *read, *intermediate;
     D3D12_GPU_VIRTUAL_ADDRESS base;
 };
 static int create_geometry(ID3D12Device *dev, struct geometry_test *test, D3D12_VERTEX_BUFFER_VIEW *vb,
@@ -26,8 +26,12 @@ static int create_geometry(ID3D12Device *dev, struct geometry_test *test, D3D12_
     vb->BufferLocation = test->base + VB_OFFSET;
     if (indices->upload) {
         indices->view.BufferLocation = test->base + IB_OFFSET;
-        heap.Type = D3D12_HEAP_TYPE_READBACK;
         d.Width = 256;
+        if (indices->mapped)
+            OK(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &d,
+                                                    D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
+                                                    (void **)&test->intermediate));
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
         OK(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &d,
                                                 D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
                                                 (void **)&test->read));
@@ -53,9 +57,18 @@ static void upload_geometry(ID3D12GraphicsCommandList *list, struct geometry_tes
     else
         ID3D12GraphicsCommandList_CopyBufferRegion(list, test->buffer, VB_OFFSET, vertices, 0, vb_size);
     if (indices->upload) {
-        ID3D12GraphicsCommandList_CopyBufferRegion(list, test->buffer, IB_OFFSET, indices->upload, 16, 8);
-        ID3D12GraphicsCommandList_CopyBufferRegion(list, test->buffer, IB_OFFSET + 8, indices->upload, 104,
+        /* For R32, chain both source fragments through one GPU copy before
+         * drawing. Reusing the upload must not change the previous indices. */
+        ID3D12Resource *dst = dynamic ? test->intermediate : test->buffer;
+        unsigned first = dynamic ? 32 : IB_OFFSET;
+        ID3D12GraphicsCommandList_CopyBufferRegion(list, dst, first, indices->upload, 16, 8);
+        ID3D12GraphicsCommandList_CopyBufferRegion(list, dst, first + 8, indices->upload, 104,
                                                    dynamic ? 28 : 12);
+        if (dynamic) {
+            transition_region(list, dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            ID3D12GraphicsCommandList_CopyBufferRegion(list, test->buffer, IB_OFFSET, dst, first, 36);
+            transition_region(list, dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
     }
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     barrier.Transition.StateAfter = readable;

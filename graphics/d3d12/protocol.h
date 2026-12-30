@@ -22,8 +22,8 @@
 /* This backend supports one vertex constant block and one descriptor table
  * within the Vulkan minimum 128-byte push-constant budget. */
 #define PW12_MAX_ROOT_WORDS 32u
-/* A complete 4096 x 4096 RGBA upload fits in one guest staging buffer.
- * Transfer it in bounded messages without changing the transport ABI. */
+/* An upload or readback staging buffer can hold a full 4096 x 4096 RGBA
+ * surface. Each message is still bounded by PW12_MAX_READ payload bytes. */
 #define PW12_MAX_UPLOAD (PW12_MAX_DIMENSION * PW12_MAX_DIMENSION * 4u)
 #define PW12_MAX_VIEWS 1024u
 #define PW12_MAX_GEOMETRY_RANGES 1024u
