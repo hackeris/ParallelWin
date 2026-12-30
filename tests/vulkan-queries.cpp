@@ -277,6 +277,8 @@ constexpr uint32_t frag_shader[] = {
             for(uint32_t i=2;i<6;++i)vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestamps,i);
             vkCmdCopyQueryPoolResults(cmd,timestamps,1,4,output,0,8,wide|wait);
             vkCmdCopyQueryPoolResults(cmd,timestamps,0,6,output,256,24,wide|wait|avail);
+            vkCmdCopyQueryPoolResults(cmd,timestamps,0,6,output,1536,12,wait|avail);
+            vkCmdCopyQueryPoolResults(cmd,timestamps,0,6,output,3080,16,wide|wait|avail);
         }
         vkCmdCopyQueryPoolResults(cmd,occ,0,2,output,1024,24,wide|wait|avail);
         vkCmdCopyQueryPoolResults(cmd,occ,5,1,output,2048,16,wide|avail);
@@ -314,10 +316,19 @@ constexpr uint32_t frag_shader[] = {
         if(timestamps) {
             Result ticks[6];std::memset(ticks,0xa7,sizeof(ticks));
             OK(vkGetQueryPoolResults(device,timestamps,0,6,sizeof(ticks),ticks,24,wide|avail|wait));
+            uint32_t words[6][3];std::memset(words,0xa7,sizeof(words));
+            OK(vkGetQueryPoolResults(device,timestamps,0,6,sizeof(words),words,12,wait|avail));
             for(unsigned i=0;i<6;++i) {
                 Result r{};std::memcpy(&r,data+256+24*i,24);
                 EXPECT(ticks[i].ready && ticks[i].pad==sentinel);
                 EXPECT(r.value==ticks[i].value && r.ready && r.pad==sentinel);
+                uint32_t gpu[3];std::memcpy(gpu,data+1536+i*12,sizeof(gpu));
+                // Vulkan 1.0 permits either saturation or wrap on 32-bit overflow.
+                auto valid=[&](uint32_t v) {return v==uint32_t(ticks[i].value) || (v==UINT32_MAX && ticks[i].value>UINT32_MAX);};
+                EXPECT(valid(gpu[0]) && valid(words[i][0]) && gpu[1] && words[i][1]);
+                EXPECT(gpu[2]==0xa7a7a7a7 && words[i][2]==0xa7a7a7a7);
+                uint64_t offset[2];std::memcpy(offset,data+3080+i*16,sizeof(offset));
+                EXPECT(offset[0]==ticks[i].value && offset[1]);
             }
             for(unsigned i=0;i<4;++i) {
                 uint64_t value;std::memcpy(&value,data+i*8,8);
@@ -325,7 +336,7 @@ constexpr uint32_t frag_shader[] = {
             }
             EXPECT(ticks[5].value!=ticks[0].value);
         }
-        std::printf("Query round %u visible %llu empty %llu %u results, padding, unavailable, timestamp and GPU copy OK\n",
+        std::printf("Query round %u visible %llu empty %llu %u results, padding, unavailable, 32/64-bit timestamps and GPU copy OK\n",
                     round,(unsigned long long)first[0].value,(unsigned long long)first[1].value,entries);
         OK(vkResetCommandPool(device,pool,0));
     }

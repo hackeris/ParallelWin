@@ -1,0 +1,453 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 13;
++constexpr u32 kProtocolVersion = 14;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -375,7 +375,7 @@
+ static_assert(kRecordChunk % 8 == 0 && kRecordChunk <= kMaxCommandBytes);
+ 
+ enum class RecordOp : u32 {
+-    BeginPass, EndPass, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
++    BeginPass, EndPass, ExecuteCommands, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
+     Dispatch, DispatchIndirect, BindDescriptors, PushConstants, SetLineWidth, SetDepthBias, SetBlendConstants, ClearAttachment, DrawIndirect, DrawIndexedIndirect,
+     SetEvent, ResetEvent, WaitEvents,
+     BeginQuery, EndQuery, ResetQueryPool, CopyQueryPoolResults, WriteTimestamp,
+@@ -885,9 +885,16 @@
+     u64 device;
+     u64 cmd;
+     u32 flags;
+-    u32 reserved;
+-};
+-static_assert(sizeof(BeginCmdBufReq) == 24);
++    u32 secondary;  // followed by CommandInheritance for secondary recordings
++};
++struct CommandInheritance {
++    u64 render_pass, framebuffer;
++    u32 subpass, reserved;
++};
++struct ExecuteReq {
++    u32 count, reserved;  // followed by command buffer IDs
++};
++static_assert(sizeof(BeginCmdBufReq) == 24 && sizeof(CommandInheritance) == 24 && sizeof(ExecuteReq) == 8);
+ 
+ struct CmdBeginRenderPassReq {
+     u64 device;
+@@ -898,7 +905,7 @@
+     i32 y;
+     u32 width;
+     u32 height;
+-    u32 clear_count, reserved;  // then clear_count VkClearValue entries
++    u32 clear_count, contents;  // then clear_count VkClearValue entries
+ };
+ static_assert(sizeof(CmdBeginRenderPassReq) == 56);
+ 
+diff --git a/driver/vulkan/icd_attachments.hpp b/driver/vulkan/icd_attachments.hpp
+--- a/driver/vulkan/icd_attachments.hpp
++++ b/driver/vulkan/icd_attachments.hpp
+@@ -81,13 +81,13 @@
+ void VKAPI_CALL pnt_vkCmdBeginRenderPass(VkInstance cmd, const VkRenderPassBeginInfoAbi* bi, uint32_t contents) {
+     if (!cmd || !bi) return;
+     auto* obj = static_cast<CommandObject*>(cmd);
+-    if (contents) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
++    if (obj->secondary || contents > 1) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
+     if (bi->clearValueCount && !bi->pClearValues) return obj->fail(VK_ERROR_INITIALIZATION_FAILED);
+     // Clear values beyond the highest possible attachment are ignored.
+     const auto count = std::min(bi->clearValueCount, pntvk::kMaxPassAttachments);
+     const pntvk::CmdBeginRenderPassReq req{obj->owner_device, obj->remote_handle, bi->renderPass, bi->framebuffer,
+                                           bi->renderArea.offset.x, bi->renderArea.offset.y, bi->renderArea.extent.width,
+-                                          bi->renderArea.extent.height, count, 0};
++                                          bi->renderArea.extent.height, count, contents};
+     const auto bytes = count * sizeof(VkClearValueAbi);
+     if (auto* out = obj->append(pntvk::RecordOp::BeginPass, req, bytes))
+         if (bytes) std::memcpy(out, bi->pClearValues, bytes);
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -1169,7 +1169,21 @@
+     int32_t basePipelineIndex;
+ };
+ struct VkCommandBufferAllocateInfoAbi { uint32_t sType; const void* pNext; uint64_t commandPool; uint32_t level; uint32_t commandBufferCount; };
+-struct VkCommandBufferBeginInfoAbi { uint32_t sType; const void* pNext; VkFlags flags; const void* pInheritanceInfo; };
++struct VkCommandBufferInheritanceInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint64_t renderPass;
++    uint32_t subpass;
++    uint64_t framebuffer;
++    VkBool32 occlusionQueryEnable;
++    VkFlags queryFlags, pipelineStatistics;
++};
++struct VkCommandBufferBeginInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    const VkCommandBufferInheritanceInfoAbi* pInheritanceInfo;
++};
+ struct VkClearValueAbi { float color[4]; };
+ struct VkRenderPassBeginInfoAbi {
+     uint32_t sType;
+@@ -1245,7 +1259,7 @@
+ VkResult VKAPI_CALL pnt_vkAllocateCommandBuffers(VkInstance device, const VkCommandBufferAllocateInfoAbi* ai, VkInstance* pCmds) {
+     if (!device || !ai || !pCmds || !ai->commandBufferCount) return VK_ERROR_INITIALIZATION_FAILED;
+     std::fill_n(pCmds, ai->commandBufferCount, nullptr);
+-    if (ai->level) return VK_ERROR_FEATURE_NOT_PRESENT;  // no secondary command execution
++    if (ai->level > 1) return VK_ERROR_FEATURE_NOT_PRESENT;
+     auto* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* dev = static_cast<DeviceObject*>(device);
+@@ -1254,6 +1268,7 @@
+         obj->client = c;
+         obj->owner_device = dev->remote_handle;
+         obj->pool = ai->commandPool;
++        obj->secondary = ai->level == 1;
+         if (!c->allocate_command_buffer(dev->remote_handle, ai->commandPool, ai->level, obj->remote_handle)) {
+             for (uint32_t j = 0; j < i; ++j) {
+                 if (auto old = g_commands.remove(pCmds[j], dev->remote_handle, ai->commandPool))
+@@ -1291,8 +1306,25 @@
+     if (!cmd || !bi) return VK_ERROR_INITIALIZATION_FAILED;
+     auto obj = g_commands.get(cmd);
+     if (!obj) return VK_ERROR_INITIALIZATION_FAILED;
+-    if (!obj->client->begin_command_buffer(obj->owner_device, obj->remote_handle, bi->flags))
++    if (bi->flags & ~7u) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (obj->secondary) {
++        const auto* info = bi->pInheritanceInfo;
++        if (!info) return VK_ERROR_INITIALIZATION_FAILED;
++        if (info->pNext || info->occlusionQueryEnable) return VK_ERROR_FEATURE_NOT_PRESENT;
++        pntvk::CommandInheritance inheritance{};
++        if (bi->flags & 2u) {  // RENDER_PASS_CONTINUE
++            inheritance.render_pass = info->renderPass;
++            inheritance.framebuffer = info->framebuffer;  // may be null for a compatible framebuffer
++            inheritance.subpass = info->subpass;
++        }
++        ObjectQuery query;
++        query.append(pntvk::BeginCmdBufReq{obj->owner_device, obj->remote_handle, bi->flags, 1});
++        query.append(inheritance);
++        const auto rc = query.send(pntvk::Op::BeginCommandBuffer, nullptr, 0);
++        if (rc != VK_SUCCESS) return rc;
++    } else if (!obj->client->begin_command_buffer(obj->owner_device, obj->remote_handle, bi->flags)) {
+         return VK_ERROR_INITIALIZATION_FAILED;
++    }
+     obj->reset(false);
+     obj->recording = true;
+     return VK_SUCCESS;
+@@ -1308,6 +1340,16 @@
+     if (obj->status != VK_SUCCESS) return obj->status;
+     obj->executable = obj->client->end_command_buffer(obj->owner_device, obj->remote_handle);
+     return obj->executable ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
++}
++
++void VKAPI_CALL pnt_vkCmdExecuteCommands(VkInstance cmd, uint32_t count, VkInstance const* secondary) {
++    if (!cmd) return;
++    auto* obj = static_cast<CommandObject*>(cmd);
++    if (obj->secondary || !count || !secondary) return obj->fail(VK_ERROR_INITIALIZATION_FAILED);
++    auto* out = obj->append(pntvk::RecordOp::ExecuteCommands, pntvk::ExecuteReq{count, 0},
++                            uint64_t(count) * sizeof(uint64_t));
++    if (out && !g_commands.encode(obj->owner_device, secondary, count, out, true))
++        obj->fail(VK_ERROR_INITIALIZATION_FAILED);
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdEndRenderPass(VkInstance cmd) {
+@@ -1624,6 +1666,8 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEndCommandBuffer);
+     if (std::strcmp(name, "vkCmdBeginRenderPass") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBeginRenderPass);
++    if (std::strcmp(name, "vkCmdExecuteCommands") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdExecuteCommands);
+     if (std::strcmp(name, "vkCmdEndRenderPass") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdEndRenderPass);
+     if (std::strcmp(name, "vkCmdBindPipeline") == 0)
+diff --git a/driver/vulkan/icd_recording.hpp b/driver/vulkan/icd_recording.hpp
+--- a/driver/vulkan/icd_recording.hpp
++++ b/driver/vulkan/icd_recording.hpp
+@@ -2,6 +2,7 @@
+ // retain caller pointers after a vkCmd* call, including pData and barriers.
+ struct CommandObject : DispatchableObject {
+     uint64_t pool = 0;
++    bool secondary = false;
+     pntvk::IcdClient* client = nullptr;
+     std::vector<uint8_t> packet;
+     VkResult status = VK_SUCCESS;
+@@ -70,13 +71,14 @@
+     std::mutex mu;
+     std::unordered_map<CommandObject*, std::shared_ptr<CommandObject>> live;
+ public:
+-    bool encode(uint64_t device, VkInstance const* commands, uint32_t count, uint8_t*& dst) {
++    bool encode(uint64_t device, VkInstance const* commands, uint32_t count, uint8_t*& dst, bool secondary = false) {
+         std::lock_guard lk(mu);
+         for (uint32_t i = 0; i < count; ++i) {
+             auto it = live.find(static_cast<CommandObject*>(commands[i]));
+             if (it == live.end()) return false;
+             const auto& obj = *it->second;
+-            if (obj.owner_device != device || !obj.executable || obj.recording || obj.status != VK_SUCCESS) return false;
++            if (obj.owner_device != device || obj.secondary != secondary ||
++                !obj.executable || obj.recording || obj.status != VK_SUCCESS) return false;
+             std::memcpy(dst, &obj.remote_handle, sizeof(obj.remote_handle));
+             dst += sizeof(obj.remote_handle);
+         }
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -153,7 +153,41 @@
+     VkDevice device = VK_NULL_HANDLE;
+     VkCommandPool pool = VK_NULL_HANDLE;
+     VkCommandBuffer cmd = VK_NULL_HANDLE;
+-    bool recording = false, executable = false;
++    bool recording = false, executable = false, secondary = false;
++    u32 flags = 0;
++    CommandInheritance inheritance{};
++    u64 active_framebuffer = 0;
++    u32 subpass = 0, contents = 0;
++
++    // Reset, re-recording or freeing a secondary invalidates earlier
++    // primaries using it. Do not keep the secondary or its pool alive.
++    struct Child { std::weak_ptr<CommandBufferState> state; u64 revision; };
++    std::vector<Child> children;
++    u64 revision = 0;
++
++    bool children_valid() const {
++        for (const auto& child : children) {
++            auto s = child.state.lock();
++            if (!s || !s->executable || child.revision != s->revision) return false;
++        }
++        return true;
++    }
++
++    bool can_submit() const {
++        return !secondary && !recording && executable && children_valid();
++    }
++
++    void invalidate() {
++        ++revision;
++        children.clear();
++        usage.reset();
++        clear_fragments();
++        active_framebuffer = 0;
++        contents = subpass = flags = 0;
++        inheritance = {};
++        recording = executable = false;
++    }
++
+     u32 received = 0;
+     std::vector<u8> fragments;
+ 
+@@ -1198,10 +1232,7 @@
+             if (vkResetCommandPool(st->device, st->pool, req.flags) != VK_SUCCESS) return -1;
+             command_buffers.for_each([&](CommandBufferState& cs) {
+                 if (cs.owner_device != req.device || cs.pool != st->pool) return;
+-                cs.recording = false;
+-                cs.executable = false;
+-                cs.usage.reset();
+-                cs.clear_fragments();
++                cs.invalidate();
+             });
+             return 0;
+         }
+@@ -1487,7 +1518,7 @@
+             AllocateCmdBufReq req{};
+             std::memcpy(&req, in, sizeof(req));
+             auto ps = command_pools.get(req.command_pool);
+-            if (!ps || ps->owner_device != req.device) return -1;
++            if (!ps || ps->owner_device != req.device || req.level > VK_COMMAND_BUFFER_LEVEL_SECONDARY) return -1;
+             VkCommandBufferAllocateInfo ai{};
+             ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+             ai.commandPool = ps->pool;
+@@ -1500,6 +1531,7 @@
+             st->device = ps->device;
+             st->pool = ps->pool;
+             st->cmd = cmd;
++            st->secondary = ai.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+             const u64 h = command_buffers.insert(std::move(st));
+             if (!h) { vkFreeCommandBuffers(ps->device, ps->pool, 1, &cmd); return -1; }
+             out.resize(sizeof(u64));
+@@ -1527,17 +1559,37 @@
+             if (!st || st->owner_device != req.device) return -1;
+             if (op == Op::ResetCommandBuffer) {
+                 if (vkResetCommandBuffer(st->cmd, req.flags) != VK_SUCCESS) return -1;
+-                st->recording = false;
+-            } else {
+-                VkCommandBufferBeginInfo bi{};
+-                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+-                bi.flags = req.flags;
+-                if (vkBeginCommandBuffer(st->cmd, &bi) != VK_SUCCESS) return -1;
+-                st->recording = true;
+-            }
+-            st->executable = false;
+-            st->usage.reset();
+-            st->clear_fragments();
++                st->invalidate();
++                return 0;
++            }
++            if (req.secondary != u32(st->secondary) || (req.flags & ~7u) ||
++                in_size != sizeof(req) + (st->secondary ? sizeof(CommandInheritance) : 0)) return -1;
++            VkCommandBufferBeginInfo bi{};
++            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++            bi.flags = req.flags;
++            VkCommandBufferInheritanceInfo inherited{};
++            CommandInheritance context{};
++            if (st->secondary) {
++                std::memcpy(&context, in + sizeof(req), sizeof(context));
++                bi.pInheritanceInfo = &inherited;
++                inherited.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
++                if (req.flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) {
++                    auto pass = render_passes.get(context.render_pass);
++                    if (!pass || pass->owner_device != req.device || context.subpass) return -1;
++                    inherited.renderPass = pass->rp;
++                    inherited.subpass = context.subpass;
++                    if (context.framebuffer) {
++                        auto fb = framebuffers.get(context.framebuffer);
++                        if (!fb || fb->owner_device != req.device) return -1;
++                        inherited.framebuffer = fb->fb;
++                    }
++                }
++            }
++            if (vkBeginCommandBuffer(st->cmd, &bi) != VK_SUCCESS) return -1;
++            st->invalidate();
++            st->recording = true;
++            st->inheritance = context;
++            st->flags = req.flags;
+             return 0;
+         }
+         case Op::EndCommandBuffer: {
+@@ -1546,7 +1598,7 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto st = command_buffers.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
+-            if (!st->recording || st->received) return -1;
++            if (!st->recording || st->received || st->active_framebuffer || !st->children_valid()) return -1;
+             st->recording = false;
+             st->usage.finish();
+             st->executable = vkEndCommandBuffer(st->cmd) == VK_SUCCESS;
+@@ -1559,7 +1611,8 @@
+             auto cs = command_buffers.get(req.cmd);
+             auto rps = render_passes.get(req.render_pass);
+             auto fbs = framebuffers.get(req.framebuffer);
+-            if (!cs || !rps || !fbs) return -1;
++            if (!cs || !rps || !fbs || cs->secondary || cs->active_framebuffer ||
++                req.contents > VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS) return -1;
+             if (cs->owner_device != req.device || rps->owner_device != req.device || fbs->owner_device != req.device) return -1;
+             if (req.clear_count > kMaxPassAttachments ||
+                 in_size - sizeof(req) != req.clear_count * sizeof(VkClearValue)) return -1;
+@@ -1576,7 +1629,10 @@
+                 cs->usage.reads.add(range);
+                 cs->usage.writes.add(range);
+             }
+-            vkCmdBeginRenderPass(cs->cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
++            vkCmdBeginRenderPass(cs->cmd, &bi, VkSubpassContents(req.contents));
++            cs->active_framebuffer = req.framebuffer;
++            cs->contents = req.contents;
++            cs->subpass = 0;
+             return 0;
+         }
+         case Op::CmdEndRenderPass: {
+@@ -1584,8 +1640,9 @@
+             DestroyResourceReq req{};
+             std::memcpy(&req, in, sizeof(req));
+             auto cs = command_buffers.get(req.handle);
+-            if (!cs || cs->owner_device != req.device) return -1;
++            if (!cs || cs->owner_device != req.device || !cs->active_framebuffer) return -1;
+             vkCmdEndRenderPass(cs->cmd);
++            cs->active_framebuffer = 0;
+             return 0;
+         }
+         case Op::CmdBindPipeline: {
+@@ -1635,7 +1692,7 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto dev = devices.get(req.device);
+             auto cs = command_buffers.get(req.cmd);
+-            if (!dev || (req.cmd && (!cs || cs->owner_device != req.device))) return -1;
++            if (!dev || (req.cmd && (!cs || cs->owner_device != req.device || !cs->can_submit()))) return -1;
+             VkFence fence = VK_NULL_HANDLE;
+             if (req.fence) {
+                 auto fs = fences.get(req.fence);
+diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
+--- a/driver/vulkan/memory_use.hpp
++++ b/driver/vulkan/memory_use.hpp
+@@ -126,6 +126,16 @@
+         events.clear();
+         reads.spans.clear();
+         writes.spans.clear();
++        discard_bindings();
++    }
++
++    void include(const CommandUsage& other) {
++        for (auto span : other.reads.spans) reads.add(span);
++        for (auto span : other.writes.spans) writes.add(span);
++        events.insert(events.end(), other.events.begin(), other.events.end());
++    }
++
++    void discard_bindings() {
+         attributes.clear();
+         vertices.clear();
+         indices = {};
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -256,8 +256,40 @@
+         return true;
+     }
+ 
++    bool execute_commands(RecordReader r) {
++        ExecuteReq q{};
++        if (!r.take(q) || !q.count || u64(q.count) * sizeof(u64) != r.left) return false;
++        auto parent = host.command_buffers.get(batch.cmd);
++        if (!parent || parent->secondary ||
++            (parent->active_framebuffer && parent->contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) return false;
++        std::vector<VkCommandBuffer> commands(q.count);
++        for (auto& handle : commands) {
++            u64 id;
++            if (!r.take(id)) return false;
++            auto child = host.command_buffers.get(id);
++            if (!child || child->owner_device != batch.device || !child->secondary ||
++                child->recording || !child->executable) return false;
++            const bool continuation = child->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
++            if (continuation != bool(parent->active_framebuffer)) return false;
++            // Compatible render passes may be distinct handles. A specified
++            // framebuffer, on the other hand, must be the one in use.
++            if (continuation && (child->inheritance.subpass != parent->subpass ||
++                (child->inheritance.framebuffer && child->inheritance.framebuffer != parent->active_framebuffer)))
++                return false;
++            if (!(child->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ++child->revision;
++            parent->children.push_back({child, child->revision});
++            usage.include(child->usage);
++            handle = child->cmd;
++        }
++        vkCmdExecuteCommands(cmd, q.count, commands.data());
++        // Primary bindings are undefined after executing secondary commands.
++        usage.discard_bindings();
++        return true;
++    }
++
+     bool record(RecordOp op, RecordReader r) {
+         switch (op) {
++        case RecordOp::ExecuteCommands: return execute_commands(r);
+         case RecordOp::BeginPass: return existing<CmdBeginRenderPassReq>(Op::CmdBeginRenderPass, r);
+         case RecordOp::EndPass: return existing<DestroyResourceReq>(Op::CmdEndRenderPass, r);
+         case RecordOp::BindPipeline: return existing<CmdBindPipelineReq>(Op::CmdBindPipeline, r);
+diff --git a/driver/vulkan/submission.hpp b/driver/vulkan/submission.hpp
+--- a/driver/vulkan/submission.hpp
++++ b/driver/vulkan/submission.hpp
+@@ -51,15 +51,12 @@
+                 u64 id = 0;
+                 if (!r.take(id)) return VK_ERROR_INITIALIZATION_FAILED;
+                 auto cmd = host.command_buffers.get(id);
+-                if (!cmd || cmd->owner_device != handle || cmd->recording || !cmd->executable)
+-                    return VK_ERROR_INITIALIZATION_FAILED;
++                if (!cmd || cmd->owner_device != handle || !cmd->can_submit()) return VK_ERROR_INITIALIZATION_FAILED;
+                 commands[c++] = cmd->cmd;
+                 if (q.commands == 1) {
+                     single = std::move(cmd);
+                 } else {
+-                    for (auto span : cmd->usage.reads.spans) combined.reads.add(span);
+-                    for (auto span : cmd->usage.writes.spans) combined.writes.add(span);
+-                    combined.events.insert(combined.events.end(), cmd->usage.events.begin(), cmd->usage.events.end());
++                    combined.include(cmd->usage);
+                 }
+             }
+             for (u32 i = 0; i < entry.signals; ++i) {
