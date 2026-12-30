@@ -1,0 +1,18 @@
+diff --git a/driver/umd/client.cpp b/driver/umd/client.cpp
+--- a/driver/umd/client.cpp
++++ b/driver/umd/client.cpp
+@@ -40,6 +40,14 @@
+     u32 b = 0;
+     u64 p = 0;
+     if (!g_escape || !escape(gpu::Escape::Connect, 0, b, p)) return false;
++    // DXGI unloads a UMD after the last device is released. The kernel
++    // keeps this process's renderer, ring, object namespace and completed
++    // serial alive. A newly loaded Client would start again at serial one
++    // and consume readbacks before the GPU has written them. Keep the same
++    // client and arena allocator when the application reopens the adapter.
++    HMODULE self = nullptr;
++    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                            reinterpret_cast<LPCWSTR>(&g_escape), &self)) return false;
+     header_ = reinterpret_cast<gpu::Header*>(p);
+     ring_ = reinterpret_cast<u8*>(p) + gpu::kHeader;
+     head_ = header_->head;
