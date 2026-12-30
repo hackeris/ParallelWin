@@ -1,0 +1,691 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 14;
++constexpr u32 kProtocolVersion = 15;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -359,8 +359,7 @@
+ static_assert(sizeof(DescriptorReq) + sizeof(DescriptorWrite) + kMaxSlotsPerSet * sizeof(DescriptorValue) <= kMaxQueryBytes);
+ 
+ inline constexpr bool supported_descriptor(u32 type) {
+-    // All Vulkan 1.0 types except input attachments.
+-    return type <= 9;
++    return type <= 10;  // Vulkan 1.0 through VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+ }
+ 
+ // A command buffer is externally synchronized by Vulkan. Each packet belongs
+@@ -375,7 +374,7 @@
+ static_assert(kRecordChunk % 8 == 0 && kRecordChunk <= kMaxCommandBytes);
+ 
+ enum class RecordOp : u32 {
+-    BeginPass, EndPass, ExecuteCommands, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
++    BeginPass, NextSubpass, EndPass, ExecuteCommands, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
+     Dispatch, DispatchIndirect, BindDescriptors, PushConstants, SetLineWidth, SetDepthBias, SetBlendConstants, ClearAttachment, DrawIndirect, DrawIndexedIndirect,
+     SetEvent, ResetEvent, WaitEvents,
+     BeginQuery, EndQuery, ResetQueryPool, CopyQueryPoolResults, WriteTimestamp,
+@@ -785,7 +784,7 @@
+ constexpr u32 kClearRectBytes = 24, kClearAttachmentBytes = 24;
+ constexpr u32 kAttachmentBytes = 36, kAttachmentRefBytes = 8, kClearValueBytes = 16;
+ constexpr u32 kMaxColorAttachments = 1;
+-constexpr u32 kMaxPassAttachments = 2 * kMaxColorAttachments + 1;  // colors, resolves and depth/stencil
++constexpr u32 kMaxPassAttachments = kMaxQueryBytes / kAttachmentBytes;
+ constexpr bool sample_bit(u32 value) {
+     return value && value <= 64 && !(value & (value - 1));
+ }
+@@ -838,14 +837,25 @@
+ };
+ static_assert(sizeof(GraphicsState) == 168);
+ 
+-// Followed by VkAttachmentDescription[], color, optional resolve and depth
+-// VkAttachmentReference[], then VkSubpassDependency[].
++// VkAttachmentDescription[], then each subpass and its arrays, followed
++// by VkSubpassDependency[]. All references are indices, never pointers.
+ struct CreateRenderPassReq {
+     u64 device;
+-    u32 attachment_count, dependency_count;
+-    u32 color_count, has_resolve, has_depth, reserved;
+-};
+-static_assert(sizeof(CreateRenderPassReq) == 32);
++    u32 attachment_count, dependency_count, subpass_count, reserved;
++};
++struct AttachmentWire {
++    u32 flags, format, samples, load, store, stencil_load, stencil_store, initial, final;
++};
++static_assert(sizeof(AttachmentWire) == kAttachmentBytes);
++struct SubpassReq {
++    // VkAttachmentReference[] for inputs, colors, resolves and depth, then
++    // u32[] for attachments preserved across this subpass.
++    u32 input_count, color_count, has_resolve, has_depth, preserve_count, reserved;
++};
++struct NextSubpassReq {
++    u32 contents, reserved;
++};
++static_assert(sizeof(CreateRenderPassReq) == 24 && sizeof(SubpassReq) == 24 && sizeof(NextSubpassReq) == 8);
+ 
+ struct CreateFramebufferReq {
+     u64 device, render_pass;
+@@ -867,7 +877,7 @@
+     u32 front_face;
+     float line_width;
+     u32 color_write_mask;
+-    u32 reserved;
++    u32 subpass;
+     GraphicsState state;
+     u64 cache;
+ };
+@@ -1215,6 +1225,8 @@
+     u32 max_descriptor_set_storage_buffers;
+     u32 max_descriptor_set_storage_buffers_dynamic;
+     u32 max_descriptor_set_sampled_images;
++    u32 max_per_stage_input_attachments;
++    u32 max_descriptor_set_input_attachments;
+     float max_sampler_lod_bias;
+     i32 min_texel_offset;
+     u32 max_texel_offset;
+@@ -1223,7 +1235,7 @@
+     u32 reserved;
+     u64 min_texel_buffer_offset_alignment;
+ };
+-static_assert(sizeof(DescriptorLimitsPayload) == 96);
++static_assert(sizeof(DescriptorLimitsPayload) == 104);
+ 
+ struct PhysicalDevicePropsPayload {
+     u32 api_version;
+@@ -1242,7 +1254,7 @@
+     DescriptorLimitsPayload descriptors;
+     ComputeLimits compute;
+ };
+-static_assert(sizeof(PhysicalDevicePropsPayload) == 640);
++static_assert(sizeof(PhysicalDevicePropsPayload) == 648);
+ 
+ struct QueueFamilyPropsPayload {
+     u32 queue_flags;
+diff --git a/driver/vulkan/attachments.hpp b/driver/vulkan/attachments.hpp
+--- a/driver/vulkan/attachments.hpp
++++ b/driver/vulkan/attachments.hpp
+@@ -4,57 +4,120 @@
+ static_assert(sizeof(VkClearValue) == kClearValueBytes);
+ 
+ struct PassPacket {
++    struct References {
++        std::vector<VkAttachmentReference> inputs, colors, resolves;
++        VkAttachmentReference depth{};
++        std::vector<u32> preserved;
++    };
+     VkRenderPassCreateInfo info{};
+-    VkSubpassDescription sub{};
+     std::vector<VkAttachmentDescription> attachments;
+-    std::vector<VkAttachmentReference> colors, resolves;
+-    u32 samples = 0;
+-    VkAttachmentReference depth{};
++    std::vector<VkSubpassDescription> subpasses;
++    std::vector<References> refs;
++    std::vector<SubpassState> states;
+     std::vector<VkSubpassDependency> dependencies;
+ 
+-    bool decode(RecordReader arrays, const CreateRenderPassReq& req) {
+-        if (req.attachment_count > kMaxPassAttachments || req.color_count > kMaxColorAttachments ||
+-            req.has_depth > 1 || req.has_resolve > 1 || !arrays.array(req.attachment_count, attachments) ||
+-            !arrays.array(req.color_count, colors) || (req.has_resolve && !arrays.array(req.color_count, resolves)) ||
+-            (req.has_depth && !arrays.take(depth)) ||
+-            !arrays.array(req.dependency_count, dependencies) || arrays.left) return false;
+-        for (auto& a : attachments) {
+-            if (!sample_bit(a.samples) || (a.flags & ~VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT)) return false;
+-            a.initialLayout = bridge_layout(a.initialLayout);
+-            a.finalLayout = bridge_layout(a.finalLayout);
+-        }
++    // The wire uses integers even for enums. Validate the Vulkan 1.0 ranges
++    // before constructing native enums, also for truncated or corrupt packets.
++    bool description(RecordReader& arrays, VkAttachmentDescription& out) {
++        AttachmentWire a{};
++        if (!arrays.take(a) || !a.format || a.format > VK_FORMAT_D32_SFLOAT_S8_UINT ||
++            !sample_bit(a.samples) || (a.flags & ~VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT) ||
++            a.load > VK_ATTACHMENT_LOAD_OP_DONT_CARE || a.store > VK_ATTACHMENT_STORE_OP_DONT_CARE ||
++            a.stencil_load > VK_ATTACHMENT_LOAD_OP_DONT_CARE || a.stencil_store > VK_ATTACHMENT_STORE_OP_DONT_CARE ||
++            (a.initial > VK_IMAGE_LAYOUT_PREINITIALIZED && a.initial != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) ||
++            !a.final || (a.final >= VK_IMAGE_LAYOUT_PREINITIALIZED && a.final != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR))
++            return false;
++        out = {a.flags, VkFormat(a.format), VkSampleCountFlagBits(a.samples),
++               VkAttachmentLoadOp(a.load), VkAttachmentStoreOp(a.store),
++               VkAttachmentLoadOp(a.stencil_load), VkAttachmentStoreOp(a.stencil_store),
++               bridge_layout(a.initial), bridge_layout(a.final)};
++        return true;
++    }
++
++    bool reference(RecordReader& arrays, VkAttachmentReference& out) {
++        u32 index, layout;
++        if (!arrays.take(index) || !arrays.take(layout)) return false;
++        if (index == VK_ATTACHMENT_UNUSED) layout = VK_IMAGE_LAYOUT_UNDEFINED;
++        else if (index >= attachments.size() || !layout || layout > VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
++        out = {index, VkImageLayout(layout)};
++        return true;
++    }
++
++    bool references(RecordReader& arrays, u32 count, std::vector<VkAttachmentReference>& out) {
++        if (count > arrays.left / kAttachmentRefBytes) return false;
++        out.resize(count);
++        for (auto& ref : out)
++            if (!reference(arrays, ref)) return false;
++        return true;
++    }
++
++    bool decode_subpass(RecordReader& arrays, u32 index) {
++        SubpassReq req{};
++        auto& r = refs[index];
++        if (!arrays.take(req) || req.color_count > kMaxColorAttachments || req.input_count > kMaxSlotsPerSet ||
++            req.has_depth > 1 || req.has_resolve > 1 || !references(arrays, req.input_count, r.inputs) ||
++            !references(arrays, req.color_count, r.colors) || (req.has_resolve && !references(arrays, req.color_count, r.resolves)) ||
++            (req.has_depth && !reference(arrays, r.depth)) || !arrays.array(req.preserve_count, r.preserved)) return false;
++        for (auto p : r.preserved)
++            if (p >= attachments.size()) return false;
++        auto& state = states[index];
++        auto& sub = subpasses[index];
+         for (u32 i = 0; i < req.color_count; ++i) {
+-            const auto index = colors[i].attachment;
+-            if (req.has_resolve && resolves[i].attachment != VK_ATTACHMENT_UNUSED) {
+-                const auto target = resolves[i].attachment;
+-                if (target >= attachments.size() || index >= attachments.size() ||
+-                    attachments[index].samples == VK_SAMPLE_COUNT_1_BIT ||
++            const auto source = r.colors[i].attachment;
++            if (req.has_resolve && r.resolves[i].attachment != VK_ATTACHMENT_UNUSED) {
++                const auto target = r.resolves[i].attachment;
++                if (source == VK_ATTACHMENT_UNUSED ||
++                    attachments[source].samples == VK_SAMPLE_COUNT_1_BIT ||
+                     attachments[target].samples != VK_SAMPLE_COUNT_1_BIT ||
+-                    attachments[index].format != attachments[target].format) return false;
++                    attachments[source].format != attachments[target].format) return false;
+             }
+-            if (index == VK_ATTACHMENT_UNUSED) continue;
+-            if (index >= attachments.size() || attachments[index].format >= VK_FORMAT_D16_UNORM ||
+-                (samples && samples != attachments[index].samples)) return false;
+-            samples = attachments[index].samples;
++            if (source == VK_ATTACHMENT_UNUSED) continue;
++            if (attachments[source].format >= VK_FORMAT_D16_UNORM ||
++                (state.samples && state.samples != attachments[source].samples)) return false;
++            state.samples = attachments[source].samples;
++            state.color_count = req.color_count;
+         }
+         if (req.has_depth) {
+-            if (depth.attachment >= attachments.size() || attachments[depth.attachment].format < VK_FORMAT_D16_UNORM ||
+-                attachments[depth.attachment].format > VK_FORMAT_D32_SFLOAT_S8_UINT ||
+-                (samples && samples != attachments[depth.attachment].samples)) return false;
+-            samples = attachments[depth.attachment].samples;
+-            sub.pDepthStencilAttachment = &depth;
++            const auto depth = r.depth.attachment;
++            if (depth == VK_ATTACHMENT_UNUSED || attachments[depth].format < VK_FORMAT_D16_UNORM ||
++                (state.samples && state.samples != attachments[depth].samples)) return false;
++            state.samples = attachments[depth].samples;
++            state.has_depth = true;
++            sub.pDepthStencilAttachment = &r.depth;
+         }
+         sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
++        sub.inputAttachmentCount = req.input_count;
++        sub.pInputAttachments = r.inputs.data();
+         sub.colorAttachmentCount = req.color_count;
+-        sub.pColorAttachments = colors.data();
+-        sub.pResolveAttachments = req.has_resolve ? resolves.data() : nullptr;
++        sub.pColorAttachments = r.colors.data();
++        sub.pResolveAttachments = req.has_resolve ? r.resolves.data() : nullptr;
++        sub.preserveAttachmentCount = req.preserve_count;
++        sub.pPreserveAttachments = r.preserved.data();
++        return true;
++    }
++
++    bool decode(RecordReader arrays, const CreateRenderPassReq& req) {
++        if (req.attachment_count > kMaxPassAttachments || req.attachment_count > arrays.left / kAttachmentBytes) return false;
++        attachments.resize(req.attachment_count);
++        for (auto& a : attachments)
++            if (!description(arrays, a)) return false;
++        if (!req.subpass_count || req.subpass_count > arrays.left / sizeof(SubpassReq)) return false;
++        subpasses.resize(req.subpass_count);
++        refs.resize(req.subpass_count);
++        states.resize(req.subpass_count);
++        for (u32 i = 0; i < req.subpass_count; ++i)
++            if (!decode_subpass(arrays, i)) return false;
++        if (!arrays.array(req.dependency_count, dependencies) || arrays.left) return false;
++        for (const auto& d : dependencies)
++            if ((d.srcSubpass != VK_SUBPASS_EXTERNAL && d.srcSubpass >= req.subpass_count) ||
++                (d.dstSubpass != VK_SUBPASS_EXTERNAL && d.dstSubpass >= req.subpass_count)) return false;
+         info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+         info.dependencyCount = req.dependency_count;
+         info.pDependencies = dependencies.data();
+         info.attachmentCount = req.attachment_count;
+         info.pAttachments = attachments.data();
+-        info.subpassCount = 1;
+-        info.pSubpasses = &sub;
++        info.subpassCount = req.subpass_count;
++        info.pSubpasses = subpasses.data();
+         return true;
+     }
+ };
+diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
+--- a/driver/vulkan/descriptors.hpp
++++ b/driver/vulkan/descriptors.hpp
+@@ -114,7 +114,7 @@
+             w.dstArrayElement = wire.element;
+             w.descriptorType = VkDescriptorType(wire.type);
+             w.descriptorCount = wire.count;
+-            if (wire.type <= VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
++            if (wire.type <= VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || wire.type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                 images.reserve(capacity);
+                 const size_t start = images.size();
+                 images.resize(start + wire.count);
+diff --git a/driver/vulkan/icd_attachments.hpp b/driver/vulkan/icd_attachments.hpp
+--- a/driver/vulkan/icd_attachments.hpp
++++ b/driver/vulkan/icd_attachments.hpp
+@@ -7,52 +7,59 @@
+ VkResult VKAPI_CALL pnt_vkCreateRenderPass(VkInstance device, const VkRenderPassCreateInfoAbi* ci, const void*, uint64_t* out) {
+     if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
+     *out = 0;
+-    if (ci->flags || ci->attachmentCount > pntvk::kMaxPassAttachments || ci->subpassCount != 1 || !ci->pSubpasses)
+-        return VK_ERROR_FEATURE_NOT_PRESENT;
+-    if (ci->attachmentCount && !ci->pAttachments) return VK_ERROR_INITIALIZATION_FAILED;
+-    const auto& sub = ci->pSubpasses[0];
+-    if (sub.flags || sub.pipelineBindPoint || sub.preserveAttachmentCount || sub.inputAttachmentCount ||
+-        sub.colorAttachmentCount > pntvk::kMaxColorAttachments)
+-        return VK_ERROR_FEATURE_NOT_PRESENT;
+-    if (sub.colorAttachmentCount && !sub.pColorAttachments) return VK_ERROR_INITIALIZATION_FAILED;
++    if (ci->flags || ci->attachmentCount > pntvk::kMaxPassAttachments) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (!ci->subpassCount || !ci->pSubpasses || (ci->attachmentCount && !ci->pAttachments))
++        return VK_ERROR_INITIALIZATION_FAILED;
++    if (ci->subpassCount > pntvk::kMaxQueryBytes / sizeof(pntvk::SubpassReq)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+     for (uint32_t i = 0; i < ci->attachmentCount; ++i)
+         if ((ci->pAttachments[i].flags & ~1u) || !pntvk::sample_bit(ci->pAttachments[i].samples)) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    const bool resolve = sub.colorAttachmentCount && sub.pResolveAttachments;
+-    DeviceObject::PassUse use{};
+     const auto valid = [&](uint32_t index, bool depth) {
+         if (index >= ci->attachmentCount) return false;
+         const auto format = ci->pAttachments[index].format;
+         // D16_UNORM through D32_SFLOAT_S8_UINT, following the color formats.
+         return depth ? format >= 124 && format <= 130 : format && format < 124;
+     };
+-    for (uint32_t i = 0; i < sub.colorAttachmentCount; ++i) {
+-        const auto index = sub.pColorAttachments[i].attachment;
+-        if (resolve && sub.pResolveAttachments[i].attachment != ~0u) {
+-            const auto target = sub.pResolveAttachments[i].attachment;
+-            if (!valid(index, false) || !valid(target, false) || ci->pAttachments[index].samples == 1 ||
+-                ci->pAttachments[target].samples != 1 || ci->pAttachments[index].format != ci->pAttachments[target].format)
+-                return VK_ERROR_FEATURE_NOT_PRESENT;
+-        }
+-        if (index == ~0u) continue;
+-        if (!valid(index, false)) return VK_ERROR_FEATURE_NOT_PRESENT;
+-        use.color = true;
+-    }
+-    use.depth = sub.pDepthStencilAttachment && sub.pDepthStencilAttachment->attachment != ~0u;
+-    if (use.depth && !valid(sub.pDepthStencilAttachment->attachment, true)) return VK_ERROR_FEATURE_NOT_PRESENT;
+-
+     ObjectQuery query;
+     query.append(pntvk::CreateRenderPassReq{handle_of(device), ci->attachmentCount, ci->dependencyCount,
+-                                             sub.colorAttachmentCount, resolve, use.depth, 0});
++                                             ci->subpassCount, 0});
+     query.append_bytes(ci->pAttachments, uint64_t(ci->attachmentCount) * pntvk::kAttachmentBytes);
+-    query.append_bytes(sub.pColorAttachments, uint64_t(sub.colorAttachmentCount) * pntvk::kAttachmentRefBytes);
+-    if (resolve) query.append_bytes(sub.pResolveAttachments, uint64_t(sub.colorAttachmentCount) * pntvk::kAttachmentRefBytes);
+-    if (use.depth) query.append(*sub.pDepthStencilAttachment);
++    std::vector<DeviceObject::PassUse> uses(ci->subpassCount);
++    for (uint32_t i = 0; i < ci->subpassCount; ++i) {
++        const auto& sub = ci->pSubpasses[i];
++        if (sub.flags || sub.pipelineBindPoint || sub.colorAttachmentCount > pntvk::kMaxColorAttachments ||
++            sub.inputAttachmentCount > pntvk::kMaxSlotsPerSet) return VK_ERROR_FEATURE_NOT_PRESENT;
++        if (sub.colorAttachmentCount && !sub.pColorAttachments) return VK_ERROR_INITIALIZATION_FAILED;
++        auto& use = uses[i];
++        const bool resolve = sub.colorAttachmentCount && sub.pResolveAttachments;
++        for (uint32_t c = 0; c < sub.colorAttachmentCount; ++c) {
++            const auto source = sub.pColorAttachments[c].attachment;
++            if (resolve && sub.pResolveAttachments[c].attachment != ~0u) {
++                const auto target = sub.pResolveAttachments[c].attachment;
++                if (!valid(source, false) || !valid(target, false) || ci->pAttachments[source].samples == 1 ||
++                    ci->pAttachments[target].samples != 1 || ci->pAttachments[source].format != ci->pAttachments[target].format)
++                    return VK_ERROR_FEATURE_NOT_PRESENT;
++            }
++            if (source == ~0u) continue;
++            if (!valid(source, false)) return VK_ERROR_FEATURE_NOT_PRESENT;
++            use.color = true;
++        }
++        use.depth = sub.pDepthStencilAttachment && sub.pDepthStencilAttachment->attachment != ~0u;
++        if (use.depth && !valid(sub.pDepthStencilAttachment->attachment, true)) return VK_ERROR_FEATURE_NOT_PRESENT;
++        query.append(pntvk::SubpassReq{sub.inputAttachmentCount, sub.colorAttachmentCount, resolve,
++                                        use.depth, sub.preserveAttachmentCount, 0});
++        query.append_bytes(sub.pInputAttachments, uint64_t(sub.inputAttachmentCount) * pntvk::kAttachmentRefBytes);
++        query.append_bytes(sub.pColorAttachments, uint64_t(sub.colorAttachmentCount) * pntvk::kAttachmentRefBytes);
++        if (resolve) query.append_bytes(sub.pResolveAttachments, uint64_t(sub.colorAttachmentCount) * pntvk::kAttachmentRefBytes);
++        if (use.depth) query.append(*sub.pDepthStencilAttachment);
++        query.append_bytes(sub.pPreserveAttachments, uint64_t(sub.preserveAttachmentCount) * sizeof(uint32_t));
++        if (query.status != VK_SUCCESS) return query.status;
++    }
+     query.append_bytes(ci->pDependencies, uint64_t(ci->dependencyCount) * pntvk::kDependencyBytes);
+     auto result = query.create(pntvk::Op::CreateRenderPass, out);
+     if (result == VK_SUCCESS) {
+         auto* dev = static_cast<DeviceObject*>(device);
+         std::lock_guard lk(dev->passes_mu);
+-        dev->passes[*out] = use;
++        dev->passes.emplace(*out, std::move(uses));
+     }
+     return result;
+ }
+@@ -91,6 +98,13 @@
+     const auto bytes = count * sizeof(VkClearValueAbi);
+     if (auto* out = obj->append(pntvk::RecordOp::BeginPass, req, bytes))
+         if (bytes) std::memcpy(out, bi->pClearValues, bytes);
++}
++
++void VKAPI_CALL pnt_vkCmdNextSubpass(VkInstance cmd, uint32_t contents) {
++    if (!cmd) return;
++    auto* obj = static_cast<CommandObject*>(cmd);
++    if (obj->secondary || contents > 1) return obj->fail(VK_ERROR_FEATURE_NOT_PRESENT);
++    obj->append(pntvk::RecordOp::NextSubpass, pntvk::NextSubpassReq{contents, 0});
+ }
+ 
+ struct VkStencilOpStateAbi {
+diff --git a/driver/vulkan/icd_descriptors.hpp b/driver/vulkan/icd_descriptors.hpp
+--- a/driver/vulkan/icd_descriptors.hpp
++++ b/driver/vulkan/icd_descriptors.hpp
+@@ -217,7 +217,7 @@
+         query.append(DescriptorWrite{w.dstSet, w.dstBinding, w.dstArrayElement, w.descriptorType, w.descriptorCount});
+         for (uint32_t j = 0; j < w.descriptorCount; ++j) {
+             DescriptorValue value{};
+-            if (w.descriptorType <= 3) {
++            if (w.descriptorType <= 3 || w.descriptorType == 10) {
+                 if (!w.pImageInfo) return false;
+                 const auto& im = w.pImageInfo[j];
+                 // An immutable sampler is ignored. Transport its representation
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -79,7 +79,7 @@
+     // subpass. Keep the minimal metadata here, off the draw/record path.
+     struct PassUse { bool color, depth; };
+     std::mutex passes_mu;
+-    std::unordered_map<uint64_t, PassUse> passes;
++    std::unordered_map<uint64_t, std::vector<PassUse>> passes;
+     std::atomic<bool> update_failed{false};
+     std::mutex views_mu;
+     std::unordered_map<uint64_t, void*> views;
+@@ -517,6 +517,8 @@
+     l.maxDescriptorSetStorageBuffers = p.descriptors.max_descriptor_set_storage_buffers;
+     l.maxDescriptorSetStorageBuffersDynamic = p.descriptors.max_descriptor_set_storage_buffers_dynamic;
+     l.maxDescriptorSetSampledImages = p.descriptors.max_descriptor_set_sampled_images;
++    l.maxPerStageDescriptorInputAttachments = p.descriptors.max_per_stage_input_attachments;
++    l.maxDescriptorSetInputAttachments = p.descriptors.max_descriptor_set_input_attachments;
+     l.maxSamplerLodBias = p.descriptors.max_sampler_lod_bias;
+     l.minTexelOffset = p.descriptors.min_texel_offset;
+     l.maxTexelOffset = p.descriptors.max_texel_offset;
+@@ -558,7 +560,7 @@
+     l.optimalBufferCopyOffsetAlignment = p.graphics.optimal_buffer_copy_offset_alignment;
+     l.optimalBufferCopyRowPitchAlignment = p.graphics.optimal_buffer_copy_row_pitch_alignment;
+     l.nonCoherentAtomSize = p.graphics.non_coherent_atom_size;
+-    // One graphics subpass, with an optional multisample resolve.
++    // Each subpass supports one color output, with an optional resolve.
+     l.maxFragmentOutputAttachments = 1;
+     l.maxFragmentCombinedOutputResources = 1;
+     l.maxDrawIndirectCount = 1;
+@@ -844,7 +846,7 @@
+     *pImage = 0;
+     // No sparse images or shaderStorageImageMultisample. Multisampled
+     // images are 2D, optimal tiled, non-cube, with one mip level.
+-    if ((ci->flags & ~0x18u) || !pntvk::sample_bit(ci->samples) || ci->sharingMode || (ci->usage & ~0x7fu))
++    if ((ci->flags & ~0x18u) || !pntvk::sample_bit(ci->samples) || ci->sharingMode || (ci->usage & ~0xffu))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+     if (ci->samples != 1 && (ci->imageType != 1 || ci->tiling || ci->mipLevels != 1 ||
+                              (ci->flags & 0x10u) || (ci->usage & 8u))) return VK_ERROR_FEATURE_NOT_PRESENT;
+@@ -1668,6 +1670,8 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBeginRenderPass);
+     if (std::strcmp(name, "vkCmdExecuteCommands") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdExecuteCommands);
++    if (std::strcmp(name, "vkCmdNextSubpass") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdNextSubpass);
+     if (std::strcmp(name, "vkCmdEndRenderPass") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdEndRenderPass);
+     if (std::strcmp(name, "vkCmdBindPipeline") == 0)
+diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
+--- a/driver/vulkan/icd_graphics.hpp
++++ b/driver/vulkan/icd_graphics.hpp
+@@ -30,15 +30,15 @@
+ VkResult create_graphics_pipeline(VkInstance device, uint64_t cache, const VkGraphicsPipelineCreateInfoAbi& ci,
+                                   uint64_t* out) {
+     if ((ci.flags & ~3u) || !ci.stageCount || ci.stageCount > 2 || !ci.pStages || !ci.pInputAssemblyState || !ci.pViewportState ||
+-        !ci.pRasterizationState || !ci.pMultisampleState || ci.pTessellationState || ci.subpass)
++        !ci.pRasterizationState || !ci.pMultisampleState || ci.pTessellationState)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+     auto* dev = static_cast<DeviceObject*>(device);
+     DeviceObject::PassUse use{};
+     {
+         std::lock_guard lk(dev->passes_mu);
+         auto it = dev->passes.find(ci.renderPass);
+-        if (it == dev->passes.end()) return VK_ERROR_INITIALIZATION_FAILED;
+-        use = it->second;
++        if (it == dev->passes.end() || ci.subpass >= it->second.size()) return VK_ERROR_INITIALIZATION_FAILED;
++        use = it->second[ci.subpass];
+     }
+     pntvk::GraphicsState state{};
+     state.flags = ci.flags;  // disable optimization or allow derivatives, not a derivative itself
+@@ -110,7 +110,7 @@
+                                               {vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth},
+                                               sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height,
+                                               ci.pInputAssemblyState->topology, raster.cullMode, raster.frontFace, width,
+-                                              color.colorWriteMask, 0, state, cache};
++                                              color.colorWriteMask, ci.subpass, state, cache};
+     ObjectQuery query;
+     query.append(req);
+     if (vertices) {
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -116,13 +116,17 @@
+     VkCommandPool pool = VK_NULL_HANDLE;
+ };
+ 
++struct SubpassState {
++    u32 color_count = 0, samples = 0;
++    bool has_depth = false;
++};
++
+ struct RenderPassState {
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkRenderPass rp = VK_NULL_HANDLE;
+-    u32 attachment_count = 0, color_count = 0;
+-    bool has_depth = false;
+-    u32 samples = 0;
++    u32 attachment_count = 0;
++    std::vector<SubpassState> subpasses;
+ };
+ 
+ struct FramebufferState {
+@@ -157,7 +161,7 @@
+     u32 flags = 0;
+     CommandInheritance inheritance{};
+     u64 active_framebuffer = 0;
+-    u32 subpass = 0, contents = 0;
++    u32 subpass = 0, subpass_count = 0, contents = 0;
+ 
+     // Reset, re-recording or freeing a secondary invalidates earlier
+     // primaries using it. Do not keep the secondary or its pool alive.
+@@ -183,7 +187,7 @@
+         usage.reset();
+         clear_fragments();
+         active_framebuffer = 0;
+-        contents = subpass = flags = 0;
++        contents = subpass = subpass_count = flags = 0;
+         inheritance = {};
+         recording = executable = false;
+     }
+@@ -224,6 +228,7 @@
+     HandleTable<SemaphoreState> semaphores;
+     HandleTable<CommandPoolState> command_pools;
+     HandleTable<RenderPassState> render_passes;
++    std::vector<VkClearValue> clear_values;  // reused by serial render pass commands
+     HandleTable<FramebufferState> framebuffers;
+     HandleTable<PipelineLayoutState> pipeline_layouts;
+     DescriptorResources descriptors;
+@@ -368,7 +373,8 @@
+         constexpr ImageFormatReply unsupported{{}, VK_ERROR_FORMAT_NOT_SUPPORTED, 0};
+         constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+-                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
++                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
++                              VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+         constexpr u32 flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+         if (!req.usage || (req.usage & ~usage) || (req.flags & ~flags) || req.type > VK_IMAGE_TYPE_3D ||
+             req.tiling > VK_IMAGE_TILING_LINEAR) return unsupported;
+@@ -376,6 +382,8 @@
+         const auto features = req.tiling == VK_IMAGE_TILING_LINEAR ? props.linear_features : props.optimal_features;
+         if (!features || ((req.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) ||
+             ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) ||
++            ((req.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
++             !(features & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))) ||
+             ((req.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+              !(features & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) ||
+             ((req.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))
+@@ -532,6 +540,8 @@
+             p.descriptors.max_descriptor_set_storage_buffers = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetStorageBuffers);
+             p.descriptors.max_descriptor_set_storage_buffers_dynamic = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetStorageBuffersDynamic);
+             p.descriptors.max_descriptor_set_sampled_images = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetSampledImages);
++            p.descriptors.max_per_stage_input_attachments = std::min(kMaxSlotsPerSet, limits.maxPerStageDescriptorInputAttachments);
++            p.descriptors.max_descriptor_set_input_attachments = std::min(kMaxSlotsPerSet, limits.maxDescriptorSetInputAttachments);
+             p.descriptors.max_sampler_lod_bias = limits.maxSamplerLodBias;
+             p.descriptors.min_texel_offset = limits.minTexelOffset;
+             p.descriptors.max_texel_offset = limits.maxTexelOffset;
+@@ -1263,9 +1273,7 @@
+             st->device = dev->device;
+             st->rp = rp;
+             st->attachment_count = req.attachment_count;
+-            st->color_count = req.color_count;
+-            st->has_depth = req.has_depth;
+-            st->samples = packet.samples;
++            st->subpasses = std::move(packet.states);
+             const u64 h = render_passes.insert(std::move(st));
+             if (!h) { vkDestroyRenderPass(dev->device, rp, nullptr); return -1; }
+             out.resize(sizeof(u64));
+@@ -1291,7 +1299,7 @@
+                 !req.width || !req.height || !req.layers) return -1;
+             RecordReader arrays{in + sizeof(req), u32(in_size - sizeof(req))};
+             auto st = std::make_shared<FramebufferState>();
+-            VkImageView views[kMaxPassAttachments]{};
++            std::vector<VkImageView> views(req.attachment_count);
+             for (u32 i = 0; i < req.attachment_count; ++i) {
+                 u64 h;
+                 if (!arrays.take(h)) return -1;
+@@ -1305,7 +1313,7 @@
+             fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+             fci.renderPass = rps->rp;
+             fci.attachmentCount = req.attachment_count;
+-            fci.pAttachments = views;
++            fci.pAttachments = views.data();
+             fci.width = req.width;
+             fci.height = req.height;
+             fci.layers = req.layers;
+@@ -1388,7 +1396,8 @@
+             auto los = pipeline_layouts.get(req.layout);
+             auto vsh = shaders.get(req.vert_shader);
+             auto fsh = shaders.get(req.frag_shader);
+-            if (!rps || !los || !vsh || (req.frag_shader && !fsh)) return -1;
++            if (!rps || req.subpass >= rps->subpasses.size() || !los || !vsh || (req.frag_shader && !fsh)) return -1;
++            const auto& sub = rps->subpasses[req.subpass];
+             if (rps->owner_device != req.device || los->owner_device != req.device ||
+                 vsh->owner_device != req.device || (fsh && fsh->owner_device != req.device)) return -1;
+             VkPipelineShaderStageCreateInfo stages[2]{};
+@@ -1439,7 +1448,7 @@
+             rs.depthBiasSlopeFactor = state.bias_slope;
+             VkPipelineMultisampleStateCreateInfo ms{};
+             ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+-            if (!sample_bit(state.samples) || (rps->samples && state.samples != rps->samples)) return -1;
++            if (!sample_bit(state.samples) || (sub.samples && state.samples != sub.samples)) return -1;
+             ms.rasterizationSamples = VkSampleCountFlagBits(state.samples);
+             ms.pSampleMask = state.sample_mask;
+             ms.alphaToCoverageEnable = state.alpha_to_coverage;
+@@ -1454,7 +1463,7 @@
+             cba.colorWriteMask = req.color_write_mask;
+             VkPipelineColorBlendStateCreateInfo cb{};
+             cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+-            cb.attachmentCount = rps->color_count;
++            cb.attachmentCount = sub.color_count;
+             cb.pAttachments = &cba;
+             std::memcpy(cb.blendConstants, state.blend_constants, sizeof(cb.blendConstants));
+             const auto depth = decode_depth_stencil(state.depth_stencil);
+@@ -1475,10 +1484,11 @@
+             pci.pViewportState = &vps;
+             pci.pRasterizationState = &rs;
+             pci.pMultisampleState = &ms;
+-            pci.pColorBlendState = rps->color_count ? &cb : nullptr;
+-            pci.pDepthStencilState = rps->has_depth ? &depth : nullptr;
++            pci.pColorBlendState = sub.color_count ? &cb : nullptr;
++            pci.pDepthStencilState = sub.has_depth ? &depth : nullptr;
+             pci.layout = los->layout;
+             pci.renderPass = rps->rp;
++            pci.subpass = req.subpass;
+             VkPipeline pl = VK_NULL_HANDLE;
+             const auto cache = pipeline_objects.get(req.device, req.cache);
+             if (req.cache && !cache) return -1;
+@@ -1575,7 +1585,7 @@
+                 inherited.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+                 if (req.flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) {
+                     auto pass = render_passes.get(context.render_pass);
+-                    if (!pass || pass->owner_device != req.device || context.subpass) return -1;
++                    if (!pass || pass->owner_device != req.device || context.subpass >= pass->subpasses.size()) return -1;
+                     inherited.renderPass = pass->rp;
+                     inherited.subpass = context.subpass;
+                     if (context.framebuffer) {
+@@ -1616,15 +1626,15 @@
+             if (cs->owner_device != req.device || rps->owner_device != req.device || fbs->owner_device != req.device) return -1;
+             if (req.clear_count > kMaxPassAttachments ||
+                 in_size - sizeof(req) != req.clear_count * sizeof(VkClearValue)) return -1;
+-            VkClearValue clear[kMaxPassAttachments]{};
+-            if (req.clear_count) std::memcpy(clear, in + sizeof(req), req.clear_count * sizeof(VkClearValue));
++            if (clear_values.size() < req.clear_count) clear_values.resize(req.clear_count);
++            if (req.clear_count) std::memcpy(clear_values.data(), in + sizeof(req), req.clear_count * sizeof(VkClearValue));
+             VkRenderPassBeginInfo bi{};
+             bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+             bi.renderPass = rps->rp;
+             bi.framebuffer = fbs->fb;
+             bi.renderArea = {{req.x, req.y}, {req.width, req.height}};
+             bi.clearValueCount = req.clear_count;
+-            bi.pClearValues = clear;
++            bi.pClearValues = clear_values.data();
+             for (const auto& range : fbs->ranges) {
+                 cs->usage.reads.add(range);
+                 cs->usage.writes.add(range);
+@@ -1633,6 +1643,7 @@
+             cs->active_framebuffer = req.framebuffer;
+             cs->contents = req.contents;
+             cs->subpass = 0;
++            cs->subpass_count = u32(rps->subpasses.size());
+             return 0;
+         }
+         case Op::CmdEndRenderPass: {
+@@ -1640,7 +1651,8 @@
+             DestroyResourceReq req{};
+             std::memcpy(&req, in, sizeof(req));
+             auto cs = command_buffers.get(req.handle);
+-            if (!cs || cs->owner_device != req.device || !cs->active_framebuffer) return -1;
++            if (!cs || cs->owner_device != req.device || !cs->active_framebuffer ||
++                cs->subpass + 1 != cs->subpass_count) return -1;
+             vkCmdEndRenderPass(cs->cmd);
+             cs->active_framebuffer = 0;
+             return 0;
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -291,6 +291,16 @@
+         switch (op) {
+         case RecordOp::ExecuteCommands: return execute_commands(r);
+         case RecordOp::BeginPass: return existing<CmdBeginRenderPassReq>(Op::CmdBeginRenderPass, r);
++        case RecordOp::NextSubpass: {
++            NextSubpassReq q{};
++            if (!r.take(q) || r.left || q.contents > VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS) return false;
++            auto parent = host.command_buffers.get(batch.cmd);
++            if (!parent || !parent->active_framebuffer || parent->subpass + 1 >= parent->subpass_count) return false;
++            vkCmdNextSubpass(cmd, VkSubpassContents(q.contents));
++            ++parent->subpass;
++            parent->contents = q.contents;
++            return true;
++        }
+         case RecordOp::EndPass: return existing<DestroyResourceReq>(Op::CmdEndRenderPass, r);
+         case RecordOp::BindPipeline: return existing<CmdBindPipelineReq>(Op::CmdBindPipeline, r);
+         case RecordOp::Draw: return existing<CmdDrawReq>(Op::CmdDraw, r);
