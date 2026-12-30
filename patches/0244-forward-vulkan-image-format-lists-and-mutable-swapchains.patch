@@ -1,0 +1,631 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 26;
++constexpr u32 kProtocolVersion = 27;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -490,6 +490,31 @@
+ };
+ static_assert(sizeof(FormatQuery) == 32);
+ 
++// VkImageFormatListCreateInfo is a set of allowed views. Compress the
++// exposed VkFormat range into six words, independent of duplicate entries
++// and pointer size. Only packets with an explicit list carry this suffix.
++constexpr u32 kLastImageFormat = 184;  // VK_FORMAT_ASTC_12x12_SRGB_BLOCK
++struct ViewFormats {
++    u32 words[6];
++    bool add(u32 format) {
++        if (!format || format > kLastImageFormat) return false;
++        words[(format - 1) / 32] |= 1u << ((format - 1) % 32);
++        return true;
++    }
++    bool has(u32 format) const {
++        return format && format <= kLastImageFormat && (words[(format - 1) / 32] & (1u << ((format - 1) % 32)));
++    }
++    bool any() const {
++        for (u32 word : words) if (word) return true;
++        return false;
++    }
++};
++struct ImageFormatQuery {
++    FormatQuery base;
++    ViewFormats views;
++};
++static_assert(sizeof(ViewFormats) == 24 && sizeof(ImageFormatQuery) == 56);
++
+ // Both properties structures match the fixed Vulkan 1.0 ABI on all guest ISAs.
+ struct FormatProperties {
+     u32 linear_features, optimal_features, buffer_features;
+@@ -531,6 +556,10 @@
+ constexpr u32 kDedicatedAllocation = 1u << 5;
+ constexpr u32 kBindMemory2 = 1u << 6;
+ constexpr u32 kMaintenance2 = 1u << 7;
++constexpr u32 kImageFormatList = 1u << 8;
++constexpr u32 kMutableSwapchain = 1u << 9;
++constexpr u32 kMutableDependencies = kSwapchain | kMaintenance2 | kImageFormatList;
++constexpr u32 kImageCreateMutableFormat = 0x08;
+ constexpr u32 kImageCreateBlockTexelViewCompatible = 0x80;
+ constexpr u32 kImageCreateExtendedUsage = 0x100;
+ constexpr u32 kImageCreateAlias = 0x400;
+@@ -775,9 +804,14 @@
+     u32 usage;
+     u32 sharing_mode;
+     u32 initial_layout;
+-    u32 flags, reserved;
++    u32 flags, presentable;  // Win32 presentation uses an internal transfer-source layout
+ };
+ static_assert(sizeof(CreateImageReq) == 64);
++struct ImageWithFormatsReq {
++    CreateImageReq base;
++    ViewFormats views;
++};
++static_assert(sizeof(ImageWithFormatsReq) == 88);
+ 
+ struct CreateImageViewReq {
+     u64 device;
+diff --git a/driver/vulkan/icd_client.cpp b/driver/vulkan/icd_client.cpp
+--- a/driver/vulkan/icd_client.cpp
++++ b/driver/vulkan/icd_client.cpp
+@@ -184,11 +184,13 @@
+     return bind_memory(op, &req, 1, result) && !result;
+ }
+ 
+-bool IcdClient::create_image(const CreateImageReq& req, u64& out_handle) {
++bool IcdClient::create_image(const CreateImageReq& req, const ViewFormats& views, u64& out_handle) {
+     out_handle = 0;
+     if (!req.device || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers) return false;
+     u32 written = 0;
+-    return query(Op::CreateImage, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
++    const ImageWithFormatsReq packet{req, views};
++    const u32 size = views.any() ? sizeof(packet) : sizeof(req);
++    return query(Op::CreateImage, &packet, size, &out_handle, sizeof(out_handle), &written) &&
+            written == sizeof(out_handle) && out_handle != 0;
+ }
+ 
+diff --git a/driver/vulkan/icd_client.hpp b/driver/vulkan/icd_client.hpp
+--- a/driver/vulkan/icd_client.hpp
++++ b/driver/vulkan/icd_client.hpp
+@@ -50,7 +50,7 @@
+     bool free_memory(u64 device, u64 handle);
+     bool bind_memory(Op op, const BindMemoryReq* req, u32 count, i32& result);
+     bool bind_memory(Op op, const BindMemoryReq& req);
+-    bool create_image(const CreateImageReq& req, u64& out_handle);
++    bool create_image(const CreateImageReq& req, const ViewFormats& views, u64& out_handle);
+     bool destroy_image(u64 device, u64 handle);
+     bool get_image_memory_requirements(u64 device, u64 image, MemoryRequirementsPayload& out_req);
+     bool create_image_view(const CreateImageViewReq& req, u64& out_handle);
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -433,6 +433,38 @@
+     return (instance.available_device_extensions & bit) != 0;
+ }
+ 
++namespace feature_chain {
++struct Header {
++    uint32_t sType;
++    void* pNext;
++};
++}  // namespace feature_chain
++
++template<class T>
++const T* find_input(const void* chain, uint32_t type) {
++    using feature_chain::Header;
++    for (auto* node = static_cast<const Header*>(chain); node; node = static_cast<const Header*>(node->pNext))
++        if (node->sType == type) return reinterpret_cast<const T*>(node);
++    return nullptr;
++}
++
++struct VkImageFormatListCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint32_t viewFormatCount;
++    const uint32_t* pViewFormats;
++};
++
++bool collect_view_formats(const void* chain, uint32_t extensions, bool mutable_format, pntvk::ViewFormats& out) {
++    if (!(extensions & pntvk::kImageFormatList)) return true;
++    const auto* list = find_input<VkImageFormatListCreateInfoAbi>(chain, 1000147000);
++    if (!list || !list->viewFormatCount) return true;
++    if (!list->pViewFormats || (!mutable_format && list->viewFormatCount > 1)) return false;
++    for (uint32_t i = 0; i < list->viewFormatCount; ++i)
++        if (!out.add(list->pViewFormats[i])) return false;
++    return true;
++}
++
+ #include "icd_wsi.hpp"
+ 
+ constexpr VkExtensionProperties instance_exts[] = {
+@@ -479,6 +511,8 @@
+     {pntvk::kDedicatedAllocation, {"VK_KHR_dedicated_allocation", 3}},
+     {pntvk::kBindMemory2, {"VK_KHR_bind_memory2", 1}},
+     {pntvk::kMaintenance2, {"VK_KHR_maintenance2", 1}},
++    {pntvk::kImageFormatList, {"VK_KHR_image_format_list", 1}},
++    {pntvk::kMutableSwapchain, {"VK_KHR_swapchain_mutable_format", 1}},
+ };
+ 
+ uint32_t supported_device_extensions(const PhysicalObject& gpu) {
+@@ -573,20 +607,28 @@
+         written == sizeof(props)) *out = props;
+ }
+ 
+-VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, uint32_t format, uint32_t type,
+-                                                                uint32_t tiling, VkFlags usage, VkFlags flags,
+-                                                                pntvk::ImageFormatProperties* out) {
++VkResult image_format_query(VkPhysicalDevice pd, uint32_t format, uint32_t type, uint32_t tiling,
++                            VkFlags usage, VkFlags flags, const void* chain, pntvk::ImageFormatProperties* out) {
+     if (!out) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+     *out = {};
+     auto* c = get_client();
+     if (!c || !pd || !format) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+-    const pntvk::FormatQuery query{handle_of(pd), format, type, tiling, usage, flags, 0};
++    pntvk::ImageFormatQuery query{{handle_of(pd), format, type, tiling, usage, flags, 0}, {}};
++    if (!collect_view_formats(chain, static_cast<const PhysicalObject*>(pd)->extensions,
++                              flags & pntvk::kImageCreateMutableFormat, query.views)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    const uint32_t size = query.views.any() ? sizeof(query) : sizeof(query.base);
+     pntvk::ImageFormatReply reply{};
+     uint32_t written = 0;
+-    if (!c->query(pntvk::Op::GetImageFormatProperties, &query, sizeof(query), &reply, sizeof(reply), &written) ||
++    if (!c->query(pntvk::Op::GetImageFormatProperties, &query, size, &reply, sizeof(reply), &written) ||
+         written != sizeof(reply)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+     if (reply.result == VK_SUCCESS) *out = reply.properties;
+     return reply.result;
++}
++
++VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, uint32_t format, uint32_t type,
++                                                                uint32_t tiling, VkFlags usage, VkFlags flags,
++                                                                pntvk::ImageFormatProperties* out) {
++    return image_format_query(pd, format, type, tiling, usage, flags, nullptr, out);
+ }
+ 
+ void VKAPI_CALL pnt_vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice, uint32_t, uint32_t, uint32_t,
+@@ -789,6 +831,9 @@
+             }
+             req.extensions |= bit;
+         }
++        if ((req.extensions & pntvk::kMutableSwapchain) &&
++            (req.extensions & pntvk::kMutableDependencies) != pntvk::kMutableDependencies)
++            return VK_ERROR_EXTENSION_NOT_PRESENT;
+         if ((req.extensions & pntvk::kDedicatedAllocation) && !(req.extensions & pntvk::kMemoryRequirements2))
+             return VK_ERROR_EXTENSION_NOT_PRESENT;
+         if (ci->queueCreateInfoCount != 1 || !ci->pQueueCreateInfos) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -961,7 +1006,7 @@
+     const bool slices = (dev->extensions & pntvk::kMaintenance1) && ci->imageType == 2 && ci->arrayLayers == 1;
+     const uint32_t extended = (dev->extensions & pntvk::kMaintenance2) ?
+         pntvk::kImageCreateBlockTexelViewCompatible | pntvk::kImageCreateExtendedUsage : 0u;
+-    const uint32_t flags = extended | 0x08u | (ci->imageType == 1 ? 0x10u : 0u) |
++    const uint32_t flags = extended | pntvk::kImageCreateMutableFormat | (ci->imageType == 1 ? 0x10u : 0u) |
+                            (slices ? pntvk::kImageCreate2DArrayCompatible : 0u) |
+                            ((dev->extensions & pntvk::kBindMemory2) ? pntvk::kImageCreateAlias : 0u);
+     if ((ci->flags & ~flags) || !pntvk::sample_bit(ci->samples) || ci->sharingMode || (ci->usage & ~0xffu))
+@@ -974,7 +1019,10 @@
+                              ci->extent.depth, ci->mipLevels, ci->arrayLayers, ci->samples, ci->tiling, ci->usage,
+                              ci->sharingMode, ci->initialLayout, ci->flags, 0};
+     pntvk::u64 handle = 0;
+-    if (!c->create_image(req, handle)) return VK_ERROR_INITIALIZATION_FAILED;
++    pntvk::ViewFormats views{};
++    if (!collect_view_formats(ci->pNext, dev->extensions, ci->flags & pntvk::kImageCreateMutableFormat, views))
++        return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    if (!c->create_image(req, views, handle)) return VK_ERROR_INITIALIZATION_FAILED;
+     *pImage = handle;
+     return VK_SUCCESS;
+ }
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -48,11 +48,6 @@
+ constexpr uint32_t loader_device = 48, features2 = 1000059000;
+ constexpr uint32_t shader_draw_parameters = 1000063000, descriptor_indexing = 1000161001;
+ 
+-struct Header {
+-    uint32_t sType;
+-    void* pNext;
+-};
+-
+ // Apps can query unsupported extension flags, then
+ // reuse the same zeroed feature chain when creating a device. Neither a
+ // disabled feature nor a loader record is a request to enable an extension.
+@@ -88,14 +83,6 @@
+     return true;
+ }
+ }  // namespace feature_chain
+-
+-template<class T>
+-const T* find_input(const void* chain, uint32_t type) {
+-    using feature_chain::Header;
+-    for (auto* node = static_cast<const Header*>(chain); node; node = static_cast<const Header*>(node->pNext))
+-        if (node->sType == type) return reinterpret_cast<const T*>(node);
+-    return nullptr;
+-}
+ 
+ void VKAPI_CALL pnt_vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2Abi* out) {
+     if (!out) return;
+@@ -133,8 +120,8 @@
+ VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice pd,
+         const VkPhysicalDeviceImageFormatInfo2Abi* info, VkImageFormatProperties2Abi* out) {
+     if (!info || !out) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+-    return pnt_vkGetPhysicalDeviceImageFormatProperties(pd, info->format, info->type, info->tiling,
+-                                                        info->usage, info->flags, &out->imageFormatProperties);
++    return image_format_query(pd, info->format, info->type, info->tiling, info->usage, info->flags,
++                              info->pNext, &out->imageFormatProperties);
+ }
+ 
+ void VKAPI_CALL pnt_vkGetPhysicalDeviceQueueFamilyProperties2KHR(VkPhysicalDevice pd, uint32_t* count,
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+--- a/driver/vulkan/icd_wsi.hpp
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -203,7 +203,8 @@
+     // The FIFO owns one private transfer buffer. CPU reads touch every
+     // pixel, so prefer cached memory even when an invalidate is necessary.
+     // Swapchain images themselves remain device-local and unmapped.
+-    bool allocate(IcdClient& c, const DeviceObject& dev, const SwapchainCreateInfo& ci) {
++    bool allocate(IcdClient& c, const DeviceObject& dev, const SwapchainCreateInfo& ci,
++                  const pntvk::ViewFormats& views, bool mutable_format) {
+         device = dev.remote_handle;
+         size = ci.imageExtent;
+         format = ci.imageFormat;
+@@ -244,10 +245,13 @@
+                 !c.bind_memory(Op::BindBufferMemory, {device, buffer, staging, 0})) return false;
+         }
+ 
+-        const pntvk::CreateImageReq create{device, 1, format, size.width, size.height, 1, 1, 1, 1, 0, ci.imageUsage | kTransferSrc, 0, 0, 0, 0};
++        // Present reads the original format. Only application views vary.
++        const u32 flags = mutable_format ? pntvk::kImageCreateMutableFormat | pntvk::kImageCreateExtendedUsage : 0;
++        const pntvk::CreateImageReq create{device, 1, format, size.width, size.height, 1, 1, 1, 1, 0,
++                                          ci.imageUsage | kTransferSrc, 0, 0, flags, 1};
+         images.resize(ci.minImageCount);
+         for (Image& im : images) {
+-            if (!c.create_image(create, im.image) || !c.get_image_memory_requirements(device, im.image, req) ||
++            if (!c.create_image(create, views, im.image) || !c.get_image_memory_requirements(device, im.image, req) ||
+                 !allocate_for(req, 0, device_local, im.image, im.memory) ||
+                 !c.bind_memory(Op::BindImageMemory, {device, im.image, im.memory, 0}) ||
+                 !c.allocate_command_buffer(device, pool, 0, im.copy) || !c.begin_command_buffer(device, im.copy, 0))
+@@ -313,7 +317,14 @@
+     bool available = false;
+     for (u32 i = 0; i < std::size(kPresentFormats); ++i)
+         if (ci->imageFormat == kPresentFormats[i] && (dev->support.formats & (1u << i))) available = true;
+-    if (!available || ci->flags || ci->minImageCount < kMinImages || ci->minImageCount > kMaxImages ||
++    constexpr u32 mutable_bit = 0x4;  // VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR
++    const bool mutable_format = (ci->flags & mutable_bit) != 0;
++    pntvk::ViewFormats views{};
++    if (!available || (ci->flags & ~mutable_bit) ||
++        (mutable_format && !(dev->extensions & pntvk::kMutableSwapchain)) ||
++        !collect_view_formats(ci->pNext, dev->extensions, mutable_format, views) ||
++        (mutable_format && !views.has(ci->imageFormat)) ||
++        ci->minImageCount < kMinImages || ci->minImageCount > kMaxImages ||
+         ci->imageColorSpace != kSrgbNonlinear || ci->imageArrayLayers != 1 || !ci->imageUsage || (ci->imageUsage & ~dev->support.usage) ||
+         ci->imageSharingMode || ci->preTransform != kIdentity || ci->compositeAlpha != kOpaque || ci->presentMode != kFifo)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+@@ -322,7 +333,7 @@
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto chain = std::make_shared<Swapchain>();
+     chain->surface = surface;
+-    if (!chain->allocate(*c, *dev, *ci)) {
++    if (!chain->allocate(*c, *dev, *ci, views, mutable_format)) {
+         chain->release(*c);
+         return c->is_lost() ? VK_ERROR_DEVICE_LOST : kOutOfDeviceMemory;
+     }
+diff --git a/driver/vulkan/image_formats.hpp b/driver/vulkan/image_formats.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/image_formats.hpp
+@@ -0,0 +1,76 @@
++// Image-format lists are native in 1.2 and available on some 1.1 devices.
++// The guest has its own Win32 swapchain and never requests a platform WSI
++// extension from the native device.
++struct ImageFormatApi {
++    PFN_vkGetPhysicalDeviceImageFormatProperties2 query = nullptr;
++    bool khr = false;
++
++    bool load(VkInstance instance, VkPhysicalDevice pd, u32 version) {
++        if (version < VK_API_VERSION_1_1) return false;
++        khr = version < VK_API_VERSION_1_2;
++        if (khr) {
++            u32 count = 0;
++            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &count, nullptr) != VK_SUCCESS) return false;
++            std::vector<VkExtensionProperties> extensions(count);
++            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &count, extensions.data()) != VK_SUCCESS) return false;
++            if (std::none_of(extensions.begin(), extensions.end(), [](const auto& ext) {
++                return !std::strcmp(ext.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
++            })) return false;
++        }
++        query = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
++            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceImageFormatProperties2"));
++        return query != nullptr;
++    }
++};
++
++struct ImageFormatList {
++    VkImageFormatListCreateInfo info{};
++    VkFormat native[kLastImageFormat];
++
++    static bool compatible(VkFormat base, VkFormat view, VkImageCreateFlags flags) {
++        if (base == view) return true;
++        if (const auto size = texel_bytes(base)) return size == texel_bytes(view);
++        const auto block = compressed_block(base);
++        if (!block.bytes) return false;
++        constexpr u32 first = VK_FORMAT_BC1_RGB_UNORM_BLOCK;
++        if (u32(view) == first + ((u32(base) - first) ^ 1u)) return true;
++        return (flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) && texel_bytes(view) == block.bytes;
++    }
++
++    bool decode(u32 extensions, u32 base, VkImageCreateFlags flags, const ViewFormats& views) {
++        static_assert(kLastImageFormat == VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
++        static_assert(kImageCreateMutableFormat == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
++        if (!views.any()) return true;
++        if (!(extensions & kImageFormatList) || !base || base > kLastImageFormat ||
++            (views.words[kLastImageFormat / 32] >> (kLastImageFormat % 32))) return false;
++        info.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
++        info.pViewFormats = native;
++        for (u32 f = 1; f <= kLastImageFormat; ++f) {
++            if (!views.has(f)) continue;
++            if (!compatible(VkFormat(base), VkFormat(f), flags)) return false;
++            native[info.viewFormatCount++] = VkFormat(f);
++        }
++        return info.viewFormatCount <= 1 || (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
++    }
++
++    VkResult properties(const ImageFormatApi& api, VkPhysicalDevice pd, const FormatQuery& req,
++                        VkImageFormatProperties& out) const {
++        if (!info.viewFormatCount)
++            return vkGetPhysicalDeviceImageFormatProperties(pd, VkFormat(req.format), VkImageType(req.type),
++                                                            VkImageTiling(req.tiling), req.usage, req.flags, &out);
++        if (!api.query) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        VkPhysicalDeviceImageFormatInfo2 input{};
++        input.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
++        input.pNext = &info;
++        input.format = VkFormat(req.format);
++        input.type = VkImageType(req.type);
++        input.tiling = VkImageTiling(req.tiling);
++        input.usage = req.usage;
++        input.flags = req.flags;
++        VkImageFormatProperties2 result{};
++        result.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
++        const auto rc = api.query(pd, &input, &result);
++        if (rc == VK_SUCCESS) out = result.imageFormatProperties;
++        return rc;
++    }
++};
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -105,7 +105,12 @@
+     return supported;
+ }
+ 
++#include "mapped_memory.hpp"
++#include "memory_use.hpp"
++#include "image_formats.hpp"
++
+ struct PhysicalDeviceState {
++    ImageFormatApi format_api;
+     cube_array::Support shadow;
+     VkPhysicalDevice device = VK_NULL_HANDLE;
+     VkPhysicalDeviceProperties props{};
+@@ -119,9 +124,7 @@
+     bool compute() const { return queue.queueFlags & VK_QUEUE_COMPUTE_BIT; }
+ };
+ 
+-#include "mapped_memory.hpp"
+ #include "memory_requirements.hpp"
+-#include "memory_use.hpp"
+ #include "transfer_scratch.hpp"
+ #include "native_present.hpp"
+ 
+@@ -177,6 +180,8 @@
+     VkImageType type = VK_IMAGE_TYPE_2D;
+     VkImageCreateFlags flags = 0;
+     VkImageUsageFlags usage = 0;
++    ViewFormats views{};
++    bool presentable = false;
+     u32 mips = 1, layers = 1;
+ 
+     u32 mip_depth(u32 level) const {
+@@ -420,6 +425,8 @@
+             st->device = pd;
+             vkGetPhysicalDeviceProperties(pd, &st->props);
+             st->features = supported_features(pd, st->props);
++            if (st->format_api.load(instance, pd, std::min(api_version, st->props.apiVersion)))
++                st->extensions |= kImageFormatList;
+             if (std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_1) {
+                 // Core 1.1 accepts SPV_KHR_storage_buffer_storage_class without
+                 // extra device features. SPIR-V 1.0 modules pass through as-is.
+@@ -675,7 +682,8 @@
+         return flags;
+     }
+ 
+-    static bool supports_image_usage(const PhysicalDeviceState& pd, const FormatQuery& req) {
++    static bool supports_image_usage(const PhysicalDeviceState& pd, const FormatQuery& req,
++                                     const VkImageFormatListCreateInfo& views) {
+         if (!req.format || req.format > VK_FORMAT_ASTC_12x12_SRGB_BLOCK) return false;
+         auto features = [&](u32 format) {
+             const auto props = format_properties(pd, format);
+@@ -691,10 +699,16 @@
+         if (req.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) needed |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+         if (req.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) needed |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+         constexpr auto input = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+-        u32 have = features(req.format);
++        u32 have = 0;
+         auto supported = [&] {
+             return have && (have & needed) == needed && (!(req.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) || (have & input));
+         };
++        if ((req.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) && views.viewFormatCount) {
++            // A supplied list restricts which views may contribute usage.
++            for (u32 i = 0; i < views.viewFormatCount; ++i) have |= features(views.pViewFormats[i]);
++            return supported();
++        }
++        have = features(req.format);
+         if (supported()) return true;
+         if (!(req.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) || !(req.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+             return false;
+@@ -721,7 +735,8 @@
+         return false;
+     }
+ 
+-    static ImageFormatReply image_format_properties(const PhysicalDeviceState& pd, const FormatQuery& req) {
++    static ImageFormatReply image_format_properties(const PhysicalDeviceState& pd, const FormatQuery& req,
++                                                      const ViewFormats& views) {
+         constexpr ImageFormatReply unsupported{{}, VK_ERROR_FORMAT_NOT_SUPPORTED, 0};
+         constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+@@ -730,10 +745,11 @@
+         const auto flags = image_flags(req.type, pd.extensions);
+         if (!req.usage || (req.usage & ~usage) || (req.flags & ~flags) || req.type > VK_IMAGE_TYPE_3D ||
+             req.tiling > VK_IMAGE_TILING_LINEAR) return unsupported;
+-        if (!supports_image_usage(pd, req)) return unsupported;
++        ImageFormatList list;
++        if (!list.decode(pd.extensions, req.format, req.flags, views) || !supports_image_usage(pd, req, list.info))
++            return unsupported;
+         VkImageFormatProperties p{};
+-        const auto rc = vkGetPhysicalDeviceImageFormatProperties(pd.device, VkFormat(req.format), VkImageType(req.type),
+-                                                                 VkImageTiling(req.tiling), req.usage, req.flags, &p);
++        const auto rc = list.properties(pd.format_api, pd.device, req, p);
+         if (rc != VK_SUCCESS) return {{}, rc, 0};
+         u32 samples = sample_counts(pd.props.limits, p.sampleCounts);
+         if ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) || req.type != VK_IMAGE_TYPE_2D ||
+@@ -742,6 +758,26 @@
+         if (!samples) return unsupported;
+         return {{p.maxExtent.width, p.maxExtent.height, p.maxExtent.depth, p.maxMipLevels, p.maxArrayLayers,
+                  samples, std::min<u64>(p.maxResourceSize, kMaxMemoryMapBytes)}, VK_SUCCESS, 0};
++    }
++
++    static bool mutable_swapchain(const PhysicalDeviceState& pd, const PresentSupport& caps) {
++        constexpr u32 required = kMaintenance2 | kImageFormatList;
++        if (!caps.formats || (pd.extensions & required) != required) return false;
++        // Check UNORM/sRGB pairs against the same usages and size limits as
++        // Win32 presentation, not just the native driver's extension names.
++        for (u32 i = 0; i < std::size(kPresentFormats); ++i) {
++            if (!(caps.formats & (1u << i))) continue;
++            ViewFormats views{};
++            views.add(kPresentFormats[i]);
++            if (caps.formats & (1u << (i ^ 1u))) views.add(kPresentFormats[i ^ 1u]);
++            const FormatQuery req{0, kPresentFormats[i], VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, caps.usage,
++                                  VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0};
++            const auto result = image_format_properties(pd, req, views);
++            if (result.result != VK_SUCCESS || result.properties.max_width < caps.max_width ||
++                result.properties.max_height < caps.max_height || !(result.properties.sample_counts & VK_SAMPLE_COUNT_1_BIT))
++                return false;
++        }
++        return true;
+     }
+ 
+     static PresentSupport present_support(const PhysicalDeviceState& pd) {
+@@ -867,7 +903,9 @@
+             if (device_info.empty()) {
+                 for (auto h : physical_handles) {
+                     auto pd = physicals.get(h);
+-                    device_info.push_back({h, pd->extensions, pd->point_clipping, present_support(*pd)});
++                    const auto caps = present_support(*pd);
++                    if (mutable_swapchain(*pd, caps)) pd->extensions |= kMutableSwapchain;
++                    device_info.push_back({h, pd->extensions, pd->point_clipping, caps});
+                 }
+             }
+             out.resize(device_info.size() * sizeof(PhysicalDeviceInfo));
+@@ -1023,9 +1061,11 @@
+         }
+         case Op::GetFormatProperties:
+         case Op::GetImageFormatProperties: {
+-            if (in_size != sizeof(FormatQuery)) return -1;
+-            FormatQuery req{};
+-            std::memcpy(&req, in, sizeof(req));
++            if (in_size != sizeof(FormatQuery) &&
++                (op != Op::GetImageFormatProperties || in_size != sizeof(ImageFormatQuery))) return -1;
++            ImageFormatQuery packet{};
++            std::memcpy(&packet, in, in_size);
++            const auto& req = packet.base;
+             auto pd = physicals.get(req.physical_device);
+             if (!pd) return -1;
+             if (op == Op::GetFormatProperties) {
+@@ -1033,7 +1073,7 @@
+                 out.resize(sizeof(result));
+                 std::memcpy(out.data(), &result, sizeof(result));
+             } else {
+-                const auto result = image_format_properties(*pd, req);
++                const auto result = image_format_properties(*pd, req, packet.views);
+                 out.resize(sizeof(result));
+                 std::memcpy(out.data(), &result, sizeof(result));
+             }
+@@ -1065,6 +1105,8 @@
+                 return 0;
+             };
+             if (req.extensions & ~(pd->extensions | kSwapchain)) return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
++            if ((req.extensions & kMutableSwapchain) && (req.extensions & kMutableDependencies) != kMutableDependencies)
++                return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+             PhysicalDeviceFeaturesPayload available{};
+             std::memcpy(&available, &pd->features, sizeof(available));
+             for (u32 i = 0; i < 55; ++i)
+@@ -1085,7 +1127,9 @@
+             VkDevice dev = VK_NULL_HANDLE;
+             dci.pEnabledFeatures = &enabled;
+             VkPhysicalDeviceShaderDrawParametersFeatures draw{};
+-            const char* extensions[2]{};
++            const char* extensions[3]{};
++            if ((req.extensions & kImageFormatList) && pd->format_api.khr)
++                extensions[dci.enabledExtensionCount++] = VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME;
+             VkPhysicalDeviceBufferDeviceAddressFeatures address{};
+             if (req.extensions & kShaderDrawParameters) {
+                 draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+@@ -1493,13 +1537,16 @@
+             return 0;
+         }
+         case Op::CreateImage: {
+-            if (in_size < sizeof(CreateImageReq)) return -1;
+-            CreateImageReq req{};
+-            std::memcpy(&req, in, sizeof(req));
++            if (in_size != sizeof(CreateImageReq) && in_size != sizeof(ImageWithFormatsReq)) return -1;
++            ImageWithFormatsReq packet{};
++            std::memcpy(&packet, in, in_size);
++            const auto& req = packet.base;
+             auto dev = devices.get(req.device);
+             if (!dev || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers ||
+                 req.image_type > VK_IMAGE_TYPE_3D || (req.image_type == VK_IMAGE_TYPE_3D && req.array_layers != 1) ||
+                 (req.flags & ~image_flags(req.image_type, dev->extensions))) return -1;
++            if (req.presentable && (req.presentable != 1 || !(dev->extensions & kSwapchain) ||
++                                    !(req.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) return -1;
+             if ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !dev->physical->compute()) return -1;
+             if (!sample_bit(req.samples)) return -1;
+             if (req.samples != VK_SAMPLE_COUNT_1_BIT &&
+@@ -1507,6 +1554,9 @@
+                  (req.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) || (req.usage & VK_IMAGE_USAGE_STORAGE_BIT))) return -1;
+             VkImageCreateInfo ici{};
+             ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
++            ImageFormatList list;
++            if (!list.decode(dev->extensions, req.format, req.flags, packet.views)) return -1;
++            if (list.info.viewFormatCount) ici.pNext = &list.info;
+             ici.flags = req.flags;
+             ici.imageType = static_cast<VkImageType>(req.image_type);
+             ici.format = static_cast<VkFormat>(req.format);
+@@ -1528,6 +1578,8 @@
+             st->type = ici.imageType;
+             st->flags = ici.flags;
+             st->usage = ici.usage;
++            st->views = packet.views;
++            st->presentable = req.presentable != 0;
+             st->mips = ici.mipLevels;
+             st->layers = ici.arrayLayers;
+             st->linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
+@@ -1574,6 +1626,7 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto ist = images.get(req.image);
+             if (!ist || ist->owner_device != req.device) return -1;
++            if (ist->views.any() && !ist->views.has(req.format)) return -1;
+             // For 2D views into a volume, baseArrayLayer selects a depth
+             // slice of the chosen mip, not a layer of the parent image.
+             if (ist->type == VK_IMAGE_TYPE_3D && req.view_type != VK_IMAGE_VIEW_TYPE_3D && !ist->slice_view(req))
+@@ -1600,6 +1653,10 @@
+                 if (!dev || !(dev->extensions & kMaintenance2) || (req.usage & ~ist->usage)) return -1;
+                 restriction.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+                 restriction.usage = req.usage;
++                // PRESENT_SRC on a Win32 swapchain becomes TRANSFER_SRC
++                // for the private copy. This hidden usage must also remain
++                // valid on a restricted view used as a render-pass attachment.
++                if (ist->presentable) restriction.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                 ivci.pNext = &restriction;
+             }
+             ivci.image = ist->image;

@@ -15,7 +15,8 @@
 #define LOAD(fn) auto fn = reinterpret_cast<PFN_##fn>(proc(instance, #fn)); EXPECT(fn)
 #define DEVICE(fn) auto fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn)); EXPECT(fn)
 
-int main() {
+int main(int argc, char** argv) {
+    const bool lists=argc==2 && !std::strcmp(argv[1],"formats");
     std::setbuf(stdout,nullptr);
 #ifdef _WIN32
     const auto dll=LoadLibraryW(L"vulkan-1.dll");
@@ -45,13 +46,14 @@ int main() {
     VkPhysicalDeviceProperties gpu{};
     vkGetPhysicalDeviceProperties(pd,&gpu);
     LOAD(vkGetPhysicalDeviceProperties2KHR);LOAD(vkEnumerateDeviceExtensionProperties);
-    const char* ext=VK_KHR_MAINTENANCE_2_EXTENSION_NAME;
+    LOAD(vkGetPhysicalDeviceImageFormatProperties2KHR);
+    const char* exts[]={VK_KHR_MAINTENANCE_2_EXTENSION_NAME,VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME};
     OK(vkEnumerateDeviceExtensionProperties(pd,nullptr,&n,nullptr));
     std::vector<VkExtensionProperties> extensions(n);
     OK(vkEnumerateDeviceExtensionProperties(pd,nullptr,&n,extensions.data()));
-    auto has=[&](const auto& e){ return !std::strcmp(e.extensionName,ext); };
+    auto has=[&](const auto& e){ return !std::strcmp(e.extensionName,exts[0]); };
     if (!std::any_of(extensions.begin(),extensions.end(),has)) {
-        std::printf("Unsupported %s\n",ext);
+        std::printf("Unsupported %s\n",exts[0]);
         vkDestroyInstance(instance,nullptr);
         return 0;
     }
@@ -74,7 +76,7 @@ int main() {
     qi.queueCount=1;qi.pQueuePriorities=&priority;
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
-    di.enabledExtensionCount=1;di.ppEnabledExtensionNames=&ext;
+    di.enabledExtensionCount=lists?2:1;di.ppEnabledExtensionNames=exts;
     VkDevice device{};
     OK(vkCreateDevice(pd,&di,nullptr,&device));
     DEVICE(vkGetDeviceQueue);DEVICE(vkQueueSubmit);DEVICE(vkQueueWaitIdle);DEVICE(vkDestroyDevice);
@@ -120,6 +122,18 @@ int main() {
     constexpr auto colorUsage=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
     EXPECT(supports(srgb,colorUsage,flags));
+    const VkFormat colorViews[]={srgb,color,VK_FORMAT_R32_UINT};
+    VkImageFormatListCreateInfo list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    list.viewFormatCount=3;list.pViewFormats=colorViews;
+    if (lists) {
+        VkPhysicalDeviceImageFormatInfo2 in{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
+        in.pNext=&list;in.format=srgb;in.type=VK_IMAGE_TYPE_2D;in.flags=flags;in.usage=colorUsage;
+        VkImageFormatProperties2 result{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+        OK(vkGetPhysicalDeviceImageFormatProperties2KHR(pd,&in,&result));
+        EXPECT(result.imageFormatProperties.maxExtent.width>=width);
+        EXPECT(result.imageFormatProperties.maxExtent.height>=height);
+        EXPECT(result.imageFormatProperties.sampleCounts&VK_SAMPLE_COUNT_1_BIT);
+    }
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size=12*pixels;bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VkBuffer buffer{};
@@ -133,6 +147,10 @@ int main() {
     VkDeviceMemory memoryObjects[3]{};
     auto create=[&](uint32_t i,VkFormat format,VkFlags usage,VkFlags options) {
         VkImageCreateInfo im{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        const VkFormat blockViews[]={format,VK_FORMAT_R32G32B32A32_UINT};
+        VkImageFormatListCreateInfo other{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+        if (i==2) { other.viewFormatCount=2;other.pViewFormats=blockViews; }
+        if (lists) im.pNext=i==1 ? &list : &other;
         im.flags=options;im.imageType=VK_IMAGE_TYPE_2D;im.format=format;im.extent={width,height,1};
         im.arrayLayers=im.mipLevels=1;im.samples=VK_SAMPLE_COUNT_1_BIT;im.usage=usage;
         if (vkCreateImage(device,&im,nullptr,&images[i])!=VK_SUCCESS) return false;
@@ -151,6 +169,7 @@ int main() {
     VkImageView views[5]{};
     EXPECT(create(0,depth,depthUsage,0));
     EXPECT(create(1,srgb,colorUsage,flags));
+    list.pViewFormats=nullptr;  // the implementation cannot retain the chain
     OK(view(0,depth,both,dsUse,views[0]));
     OK(view(1,color,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,views[1]));
     OK(view(1,srgb,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_USAGE_SAMPLED_BIT,views[2]));

@@ -33,7 +33,8 @@ static void pump() {
 
 int main(int argc, char** argv) {
     const bool transfer = argc == 2 && !std::strcmp(argv[1], "transfer");
-    const bool loader = transfer || (argc == 2 && !std::strcmp(argv[1], "loader"));
+    const bool useMutable = argc == 2 && !std::strcmp(argv[1], "mutable");
+    const bool loader = transfer || useMutable || (argc == 2 && !std::strcmp(argv[1], "loader"));
     std::setbuf(stdout, nullptr);
 #ifdef __x86_64__
     constexpr auto driver = L"pntvk64.dll";
@@ -118,15 +119,16 @@ int main(int argc, char** argv) {
     OK(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &count, formats.data()));
 
     const float priority = 1.0f;
-    const char* swapExt = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    const char* swapExt[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME,
+                             VK_KHR_MAINTENANCE_2_EXTENSION_NAME, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME};
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueCount = 1;
     qi.pQueuePriorities = &priority;
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
-    di.enabledExtensionCount = 1;
-    di.ppEnabledExtensionNames = &swapExt;
+    di.enabledExtensionCount = useMutable ? 4 : 1;
+    di.ppEnabledExtensionNames = swapExt;
     VkDevice device{};
     OK(vkCreateDevice(gpu, &di, nullptr, &device));
 
@@ -191,6 +193,19 @@ int main(int argc, char** argv) {
         sc.surface = surface;
         sc.minImageCount = caps.minImageCount + (generation % 2);
         sc.imageFormat = fmt.format;
+        const bool srgb = fmt.format == VK_FORMAT_R8G8B8A8_SRGB || fmt.format == VK_FORMAT_B8G8R8A8_SRGB;
+        const bool bgra = fmt.format == VK_FORMAT_B8G8R8A8_SRGB || fmt.format == VK_FORMAT_B8G8R8A8_UNORM;
+        const VkFormat alternate = bgra ? (srgb ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_B8G8R8A8_SRGB)
+                                        : (srgb ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB);
+        const VkFormat viewFormat = useMutable ? alternate : fmt.format;
+        const VkFormat allowed[] = {fmt.format, alternate};
+        VkImageFormatListCreateInfo list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+        list.viewFormatCount = 2;
+        list.pViewFormats = allowed;
+        if (useMutable) {
+            sc.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+            sc.pNext = &list;
+        }
         sc.imageColorSpace = fmt.colorSpace;
         sc.imageExtent = size;
         sc.imageArrayLayers = 1;
@@ -214,7 +229,7 @@ int main(int argc, char** argv) {
         OK(vkGetSwapchainImagesKHR(device, chain, &n, images.data()));
         EXPECT(images[0] && images[1] && images[0] != images[1]);
         VkAttachmentDescription attachment{};
-        attachment.format = fmt.format;
+        attachment.format = viewFormat;
         attachment.samples = VK_SAMPLE_COUNT_1_BIT;
         attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -246,7 +261,10 @@ int main(int argc, char** argv) {
             VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             vi.image = images[index];
             vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            vi.format = fmt.format;
+            vi.format = viewFormat;
+            VkImageViewUsageCreateInfo restriction{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+            restriction.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            if (useMutable) vi.pNext = &restriction;
             vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             VkImageView view{};
             if (!transfer) OK(vkCreateImageView(device, &vi, nullptr, &view));
@@ -268,7 +286,7 @@ int main(int argc, char** argv) {
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             OK(vkBeginCommandBuffer(cmd, &begin));
             VkClearValue clear{};
-            clear.color.float32[frame % 3] = 1.0f;
+            clear.color.float32[frame % 3] = useMutable ? 0.25f : 1.0f;
             clear.color.float32[3] = 1.0f;
             if (transfer) {
                 VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -340,13 +358,20 @@ int main(int argc, char** argv) {
                 EXPECT(vkAcquireNextImageKHR(device, chain, 0, ready, VK_NULL_HANDLE, &index) == VK_ERROR_OUT_OF_DATE_KHR);
             } else {
                 OK(rc);
-                const uint32_t expect = 255u << (frame * 8);
+                // A quarter-intensity clear distinguishes a real alternate
+                // view (UNORM 64 vs sRGB 137) from a silently ignored flag.
+                const uint32_t channel = useMutable ? (srgb ? 64u : 137u) : 255u;
+                const uint32_t shift = frame * 8;
+                const uint32_t expect = channel << shift;
                 HDC dc = GetDC(hwnd);
                 EXPECT(dc);
                 const uint32_t pixel = GetPixel(dc, size.width / 2, size.height / 2);
                 ReleaseDC(hwnd, dc);
-                if (pixel != expect) std::printf("observed %#x expected %#x\n", pixel, expect);
-                EXPECT(pixel == expect);
+                const uint32_t actual = (pixel >> shift) & 0xff;
+                const bool close = useMutable && !(pixel & ~(0xffu << shift)) &&
+                                   actual + 1 >= channel && actual <= channel + 1;
+                if (pixel != expect && !close) std::printf("observed %#x expected %#x\n", pixel, expect);
+                EXPECT(pixel == expect || close);
                 ++pixels;
             }
 

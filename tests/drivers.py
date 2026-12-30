@@ -117,6 +117,9 @@ def cases():
             if name == "vulkan-window":
                 yield cpu, name, "loader"
                 yield cpu, name, "transfer"
+                yield cpu, name, "mutable"
+            if name == "vulkan-maintenance2":
+                yield cpu, name, "formats"
 
 
 def build(jobs):
