@@ -124,6 +124,12 @@ int main() {
     EXPECT(features.shaderClipDistance ? props.limits.maxClipDistances >= 8 : !props.limits.maxClipDistances);
     EXPECT(!props.limits.maxCullDistances && props.limits.maxCombinedClipAndCullDistances == props.limits.maxClipDistances);
     other.shaderClipDistance = VK_FALSE;
+    EXPECT(features.fragmentStoresAndAtomics <= VK_TRUE && features.vertexPipelineStoresAndAtomics <= VK_TRUE);
+    if (features.fragmentStoresAndAtomics || features.vertexPipelineStoresAndAtomics) {
+        EXPECT(props.limits.maxPerStageDescriptorStorageImages && props.limits.maxPerStageDescriptorStorageBuffers);
+        EXPECT(props.limits.maxFragmentCombinedOutputResources);
+    }
+    other.vertexPipelineStoresAndAtomics = other.fragmentStoresAndAtomics = VK_FALSE;
     const VkPhysicalDeviceFeatures zero{};
     EXPECT(!std::memcmp(&other, &zero, sizeof(zero)));
     VkQueueFamilyProperties q{};
@@ -202,6 +208,14 @@ int main() {
     features.geometryShader = VK_TRUE;
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
     features.geometryShader = VK_FALSE;
+    for (auto* bit : {&features.vertexPipelineStoresAndAtomics, &features.fragmentStoresAndAtomics}) {
+        if (*bit) continue;
+        *bit = VK_TRUE;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
+        *bit = VK_FALSE;
+    }
+    std::printf("Graphics storage vertex %u fragment %u\n",
+                features.vertexPipelineStoresAndAtomics, features.fragmentStoresAndAtomics);
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateDevice"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateInstance"));

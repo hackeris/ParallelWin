@@ -1,0 +1,122 @@
+diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
+--- a/driver/vulkan/descriptors.hpp
++++ b/driver/vulkan/descriptors.hpp
+@@ -16,13 +16,18 @@
+         std::shared_ptr<cube_array::Layout> shadow;
+         ~Layout() { if (object) vkDestroyDescriptorSetLayout(device, object, nullptr); }
+         struct Binding { u32 binding, type, count, first, stages; };
+-        enum : u8 { GraphicsRead = 1, ComputeRead = 2, ComputeWrite = 4 };
++        enum : u8 { GraphicsRead = 1, ComputeRead = 2, ComputeWrite = 4, GraphicsWrite = 8 };
+         std::vector<u8> access;
+         std::vector<Binding> bindings;
+         std::vector<u32> dynamic;
+         u32 slots = 0;
+ 
+-        void index() {
++        void index(const VkPhysicalDeviceFeatures& enabled) {
++            // Classify each binding once. Regular sampled images and layouts
++            // without writable stages never participate in CPU readback.
++            VkShaderStageFlags writers = 0;
++            if (enabled.vertexPipelineStoresAndAtomics) writers |= VK_SHADER_STAGE_VERTEX_BIT;
++            if (enabled.fragmentStoresAndAtomics) writers |= VK_SHADER_STAGE_FRAGMENT_BIT;
+             std::sort(bindings.begin(), bindings.end(), [](const auto& a, const auto& b) { return a.binding < b.binding; });
+             for (auto& b : bindings) {
+                 b.first = slots;
+@@ -31,11 +36,11 @@
+                     for (u32 i = 0; i < b.count; ++i) dynamic.push_back(slots + i);
+                 u8 use = 0;
+                 if (b.stages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)) use |= GraphicsRead;
+-                if (b.stages & VK_SHADER_STAGE_COMPUTE_BIT) {
+-                    use |= ComputeRead;
+-                    if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+-                        b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || b.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+-                        use |= ComputeWrite;
++                if (b.stages & VK_SHADER_STAGE_COMPUTE_BIT) use |= ComputeRead;
++                if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
++                    b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || b.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
++                    if (b.stages & VK_SHADER_STAGE_COMPUTE_BIT) use |= ComputeWrite;
++                    if (b.stages & writers) use |= GraphicsWrite;
+                 }
+                 access.insert(access.end(), b.count, use);
+                 slots += b.count;
+@@ -269,7 +274,7 @@
+     }
+ 
+     i32 create_layout(VkDevice device, const DescriptorReq& req, RecordReader r, std::vector<u8>& out,
+-                      const cube_array::Support* shadow) {
++                      const VkPhysicalDeviceFeatures& enabled, const cube_array::Support* shadow) {
+         if (req.count > r.left / sizeof(LayoutBindingWire)) return -1;
+         auto st = std::make_shared<Layout>();
+         st->owner_device = req.device;
+@@ -303,7 +308,7 @@
+             }
+         }
+         if (r.left) return -1;
+-        st->index();
++        st->index(enabled);
+         if (shadow && std::any_of(bindings.begin(), bindings.end(), [](auto& b) {
+                 return b.descriptorCount && (b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                                               b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+@@ -446,7 +451,7 @@
+                 const auto use = set.layout->access[tracked.slot];
+                 if (use & (compute ? Layout::ComputeRead : Layout::GraphicsRead)) resources.reads.add(span);
+                 // A shader may read and write any byte of a storage descriptor.
+-                if (compute && (use & Layout::ComputeWrite)) resources.writes.add(span);
++                if (use & (compute ? Layout::ComputeWrite : Layout::GraphicsWrite)) resources.writes.add(span);
+             }
+         }
+         vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint(req.bind_point), layout, req.first, req.count, native,
+@@ -523,8 +528,8 @@
+             return reply(out, rc, rc == VK_SUCCESS ? views.insert(st) : 0, 1);
+         }
+         case DescriptorOp::CreateLayout:
+-            return create_layout(device, req, r, out, owner->enabled.imageCubeArray && owner->physical->shadow ?
+-                                                       &owner->physical->shadow : nullptr);
++            return create_layout(device, req, r, out, owner->enabled,
++                                 owner->enabled.imageCubeArray && owner->physical->shadow ? &owner->physical->shadow : nullptr);
+         case DescriptorOp::CreatePool: {
+             static_assert(sizeof(VkDescriptorPoolSize) == 8);
+             std::vector<VkDescriptorPoolSize> sizes;
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -81,6 +81,8 @@
+     // and depth reference. Never expose their native array comparison path.
+     supported.imageCubeArray = native.imageCubeArray && props.vendorID != 0x19e5;
+     supported.independentBlend = native.independentBlend;
++    supported.vertexPipelineStoresAndAtomics = native.vertexPipelineStoresAndAtomics;
++    supported.fragmentStoresAndAtomics = native.fragmentStoresAndAtomics;
+     supported.multiDrawIndirect = native.multiDrawIndirect;
+     supported.drawIndirectFirstInstance = native.drawIndirectFirstInstance;
+     supported.sampleRateShading = native.sampleRateShading;
+@@ -489,6 +491,19 @@
+             if (it == queues.end()) continue;
+             st->graphics_family = static_cast<u32>(it - queues.begin());
+             st->queue = *it;
++            // Storage images and texel buffers use the same bridge route as
++            // compute. Check both mandatory atomic formats on that route.
++            if (st->features.vertexPipelineStoresAndAtomics || st->features.fragmentStoresAndAtomics) {
++                for (auto format : {VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT}) {
++                    const auto f = format_properties(*st, format);
++                    if (!(f.optimal_features & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) ||
++                        !(f.buffer_features & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT)) {
++                        st->features.vertexPipelineStoresAndAtomics = VK_FALSE;
++                        st->features.fragmentStoresAndAtomics = VK_FALSE;
++                        break;
++                    }
++                }
++            }
+             const u64 h = physicals.insert(std::move(st));
+             if (h) physical_handles.push_back(h);
+         }
+@@ -656,6 +671,10 @@
+             case VK_FORMAT_R16G16B16A16_UINT:
+             case VK_FORMAT_R8G8B8A8_UINT:
+             case VK_FORMAT_R32_UINT:
++                if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT) {
++                    images |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
++                    buffers |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
++                }
+                 images |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+                 buffers |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+                 break;
