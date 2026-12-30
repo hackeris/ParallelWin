@@ -60,8 +60,10 @@ static int valid_update(const struct slot *s, uint64_t offset, unsigned size, st
         return 0;
     if (!rows.pitch)
         return !rows.width && size <= s->w - offset;
-    if ((offset & 3) || (rows.pitch & 255) || !rows.width || (rows.width & 3) || rows.width >= rows.pitch ||
-        rows.width > PW12_MAX_DIMENSION * 4 || size % rows.width || size / rows.width > PW12_MAX_DIMENSION)
+    /* The placed footprint is aligned separately. A selected rectangle
+     * inside an R8 texture can start and end at any byte within its row. */
+    if ((rows.pitch & 255) || !rows.width || rows.width >= rows.pitch || rows.width > PW12_MAX_DIMENSION * 4 ||
+        size % rows.width || size / rows.width > PW12_MAX_DIMENSION)
         return 0;
     return (uint64_t)(size / rows.width - 1) * rows.pitch + rows.width <= s->w - offset;
 }

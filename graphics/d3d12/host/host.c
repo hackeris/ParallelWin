@@ -495,7 +495,9 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         bytes = 0;
         for (unsigned i = 0; i < desc.MipLevels; ++i) {
             unsigned w = s->w >> i, h = s->h >> i;
-            bytes += block ? (uint64_t)(w / 4) * (h / 4) * block : (uint64_t)(w ? w : 1) * (h ? h : 1) * 4u;
+            bytes += block
+                         ? (uint64_t)(w / 4) * (h / 4) * block
+                         : (uint64_t)(w ? w : 1) * (h ? h : 1) * (s->format == DXGI_FORMAT_R8_UNORM ? 1u : 4u);
         }
         bytes = (bytes + 65535) & ~65535ull;
     } else {

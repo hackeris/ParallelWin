@@ -191,11 +191,13 @@ static int exercise(create_fn create) {
             return rc;
     }
     if (pair_test(dev, queue, 0, 0) || pair_test(dev, queue, 1, 0) || pair_test(dev, queue, 0, 1) ||
-        pair_test(dev, queue, 1, 1) || pitch_test(dev, queue) || mrt_test(dev, queue, 0) ||
-        mrt_test(dev, queue, 1) || copy_test(dev, queue))
+        pair_test(dev, queue, 1, 1) || pitch_test(dev, queue) || mrt_test(dev, queue, 0, 0) ||
+        mrt_test(dev, queue, 1, 0) || mrt_test(dev, queue, 0, 1) || mrt_test(dev, queue, 1, 1) ||
+        copy_test(dev, queue))
         return 2;
     if (region_test(dev, queue, DXGI_FORMAT_R8G8B8A8_UNORM) ||
-        region_test(dev, queue, DXGI_FORMAT_B8G8R8A8_UNORM) || block_test(dev, queue))
+        region_test(dev, queue, DXGI_FORMAT_B8G8R8A8_UNORM) || region_test(dev, queue, DXGI_FORMAT_R8_UNORM) ||
+        block_test(dev, queue))
         return 2;
     OK(ID3D12CommandAllocator_Reset(allocator));
     OK(ID3D12GraphicsCommandList_Reset(list, allocator, NULL));

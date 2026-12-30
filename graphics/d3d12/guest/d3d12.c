@@ -1111,7 +1111,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyTextureRegion(ID3D12Graphi
     const obj *img = (obj *)image->pResource, *second = (obj *)other->pResource;
     const D3D12_RESOURCE_DESC *d = &img->resource.desc, *o = &second->resource.desc;
     cmd copy = {.op = PW12_COPY_TEXTURE, .id = img->id, .other = second->id};
-    copy.aux = compressed_block(d->Format);
+    copy.aux = copy_layout(d->Format);
     if (!valid_color(d->Format) && !copy.aux) {
         O->fault = UNSUPPORTED;
         return;
@@ -1250,7 +1250,7 @@ static HRESULT prepare_submission(req request, const obj *list, struct upload_ra
             id = c->other;
             struct pw12_box box =
                 (c->a[1] & PW12_COPY_REGION) ? c->box : (struct pw12_box){0, 0, c->a[3], c->a[2]};
-            unsigned unit = c->aux ? 4 : 1, stride = c->aux ? c->aux : 4;
+            unsigned unit = pw12_copy_unit(c->aux), stride = pw12_copy_stride(c->aux);
             begin += (uint64_t)(box.top / unit) * c->a[0] + box.left / unit * stride;
             unsigned width = (box.right - box.left) / unit * stride, height = (box.bottom - box.top) / unit;
             n = (uint64_t)(height - 1) * c->a[0] + width;

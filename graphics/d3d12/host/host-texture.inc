@@ -461,7 +461,7 @@ static HRESULT validate_texture_copy(const command *c, struct slot *img, struct 
     struct slot *other = get(c->other, (flags & PW12_COPY_IMAGE) ? PW12_IMAGE
                                        : destination             ? PW12_UPLOAD
                                                                  : PW12_READBACK);
-    if (!other || c->aux != compressed_block(img->format) || (!valid_color(img->format) && !c->aux) ||
+    if (!other || c->aux != copy_layout(img->format) || (!valid_color(img->format) && !c->aux) ||
         states[img - slots] !=
             (destination ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
         ((flags & PW12_COPY_IMAGE) &&

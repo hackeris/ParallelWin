@@ -93,22 +93,26 @@ static int region_test(ID3D12Device *dev, ID3D12CommandQueue *queue, DXGI_FORMAT
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
         OK(ID3D12CommandQueue_Signal(queue, fence, frame + 1));
         OK(ID3D12Fence_SetEventOnCompletion(fence, frame + 1, NULL));
-        uint32_t *actual = NULL;
+        uint8_t *actual = NULL;
         OK(ID3D12Resource_Map(read, 0, &range, (void **)&actual));
-        for (unsigned i = 0; i < 8192 / 4; ++i) {
+        /* Include odd offsets and row widths with one-byte footprints. */
+        unsigned bytes = format == DXGI_FORMAT_R8_UNORM ? 1 : 4;
+        const uint8_t *source = (const uint8_t *)data;
+        for (unsigned i = 0; i < 8192; ++i) {
             /* The destination origin is (2,2); its source starts at (1,2). */
-            int x = (int)(i % 64) - 1, y = (int)(i / 64) - 2;
-            unsigned at = 16384 / 4 + i;
+            int x = (int)((i % 256) / bytes) - 1, y = (int)(i / 256) - 2;
+            unsigned at = 16384 + i;
             if (x >= 1 && x < 30 && y >= 2 && y < 16) {
-                at = 4096 / 4 + y * 64 + x;
+                at = 4096 + y * 256 + x * bytes;
                 if (x >= 19 && x < 26 && y >= 10 && y < 15)
-                    at = 8192 / 4 + (y - 10) * 64 + x - 19;
+                    at = 8192 + (y - 10) * 256 + (x - 19) * bytes;
                 if (x >= 5 && x < 19 && y >= 4 && y < 11)
-                    at = 512 / 4 + (y - 1) * 64 + x - 1;
+                    at = 512 + (y - 1) * 256 + (x - 1) * bytes;
+                at += i % bytes;
             }
-            if (actual[i] != data[at] && !errors++)
-                TRACE("first region mismatch frame=%u word=%u value=%08x expected=%08x", frame, i, actual[i],
-                      data[at]);
+            if (actual[i] != source[at] && !errors++)
+                TRACE("first region mismatch frame=%u byte=%u value=%02x expected=%02x", frame, i, actual[i],
+                      source[at]);
         }
         ID3D12Resource_Unmap(read, 0, &empty);
     }

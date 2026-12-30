@@ -2,9 +2,13 @@
  * so clears, blending and shader writes agree on the sRGB transfer function.
  * Guest and host both check the resource family before binding any view. */
 #pragma once
+static inline int opaque_color(unsigned format) {
+    return format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+}
 static inline int valid_color(unsigned format) {
     return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-           format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+           format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+           opaque_color(format) || format == DXGI_FORMAT_R8_UNORM;
 }
 static inline unsigned color_view(unsigned resource, unsigned view) {
     if (!valid_color(resource))
@@ -20,6 +24,10 @@ static inline unsigned color_view(unsigned resource, unsigned view) {
         return view == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? view : DXGI_FORMAT_UNKNOWN;
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         return view == DXGI_FORMAT_B8G8R8A8_UNORM ? view : DXGI_FORMAT_UNKNOWN;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+        return view == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ? view : DXGI_FORMAT_UNKNOWN;
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        return view == DXGI_FORMAT_B8G8R8X8_UNORM ? view : DXGI_FORMAT_UNKNOWN;
     default:
         return DXGI_FORMAT_UNKNOWN;
     }
@@ -41,6 +49,9 @@ static inline unsigned compressed_block(unsigned format) {
         return 0;
     }
 }
+static inline unsigned copy_layout(unsigned format) {
+    return format == DXGI_FORMAT_R8_UNORM ? 1u : compressed_block(format);
+}
 static inline unsigned compressed_bit(unsigned format) {
     return compressed_block(format) ? 1u << (format - DXGI_FORMAT_BC1_UNORM) : 0;
 }
@@ -61,7 +72,8 @@ static inline unsigned full_mip_count(unsigned width, unsigned height) {
 static const unsigned pw12_formats[] = {
     DXGI_FORMAT_R8G8B8A8_UNORM,      DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT,           DXGI_FORMAT_R32_FLOAT,
-    DXGI_FORMAT_R32G32_FLOAT,        DXGI_FORMAT_R32G32B32_FLOAT,     DXGI_FORMAT_R32G32B32A32_FLOAT};
+    DXGI_FORMAT_R32G32_FLOAT,        DXGI_FORMAT_R32G32B32_FLOAT,     DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_B8G8R8X8_UNORM,      DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_R8_UNORM};
 #define PW12_FORMAT_COUNT (sizeof(pw12_formats) / sizeof(*pw12_formats))
 PW12_STATIC_ASSERT(PW12_FORMAT_COUNT * 5 <= 64, "format capabilities");
 static inline unsigned format_caps(uint64_t caps, unsigned format) {

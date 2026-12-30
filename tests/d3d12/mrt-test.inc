@@ -1,9 +1,10 @@
 /* First draw on the left using shared blending. A second draw covers both
  * halves but depth testing keeps its independent masks on the right. */
-static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int srgb) {
-    TRACE("test multiple render targets srgb=%d", srgb);
+static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int srgb, int bgrx) {
+    TRACE("test multiple render targets srgb=%d bgrx=%d", srgb, bgrx);
     enum { width = 32, height = 16, stride = 256, attachment_size = height * stride };
-    const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM};
+    const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8G8B8A8_UNORM,
+                                   bgrx ? DXGI_FORMAT_B8G8R8X8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM};
     ID3D12RootSignature *root = NULL;
     ID3DBlob *blob = NULL;
     /* The same shader can run with a larger signature. Neither stage reads
@@ -31,7 +32,7 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int srgb) {
                                             .DSVFormat = DXGI_FORMAT_D32_FLOAT};
     if (srgb) {
         p.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-        p.RTVFormats[1] = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        p.RTVFormats[1] = bgrx ? DXGI_FORMAT_B8G8R8X8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     }
     p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -41,6 +42,12 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int srgb) {
     p.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
     p.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     set_blend(&p.BlendState, BLEND_ALPHA);
+    if (bgrx) {
+        /* Both clear values have alpha zero. A shared equation must still
+         * see destination alpha one on the X8 attachment alone. */
+        p.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_DEST_ALPHA;
+        p.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_DEST_ALPHA;
+    }
     ID3D12PipelineState *shared = NULL;
     OK(ID3D12Device_CreateGraphicsPipelineState(dev, &p, &IID_ID3D12PipelineState, (void **)&shared));
     p.BlendState.RenderTarget[1] = p.BlendState.RenderTarget[0];
@@ -99,7 +106,7 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int srgb) {
     OK(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence));
     D3D12_VIEWPORT viewport = {0, 0, width, height, 0, 1};
     D3D12_RECT clip = {0, 0, width / 2, height};
-    FLOAT blue[] = {0, 0, 1, 1}, green[] = {0, 1, 0, 1};
+    FLOAT blue[] = {0, 0, 1, !bgrx}, green[] = {0, 1, 0, !bgrx};
     ID3D12GraphicsCommandList_ClearRenderTargetView(list, views[0], blue, 0, NULL);
     ID3D12GraphicsCommandList_ClearRenderTargetView(list, views[1], green, 0, NULL);
     ID3D12GraphicsCommandList_ClearDepthStencilView(list, depth.writable, D3D12_CLEAR_FLAG_DEPTH, depth.clear,
@@ -145,7 +152,8 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int srgb) {
         /* sRGB encodes one third as 156 and two thirds as 213. Alpha
          * remains linear, including independent writes on the right. */
         const uint32_t encoded[2][2] = {{0xffd59c9c, 0xaaff00ff}, {0xffd59cd5, 0xffd5ff00}};
-        const uint32_t (*expected)[2] = srgb ? encoded : linear;
+        const uint32_t missing_alpha[2][2] = {{0x55ff0000, 0x00ff00ff}, {0x00ff00ff, 0x00ffff00}};
+        const uint32_t (*expected)[2] = bgrx ? missing_alpha : srgb ? encoded : linear;
         for (unsigned i = 0; i < 2; ++i) {
             const uint32_t *data = actual + i * attachment_size / 4;
             TRACE("MRT frame=%u format=%u left=%08x right=%08x", frame, (unsigned)p.RTVFormats[i], data[0],
@@ -153,7 +161,7 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int srgb) {
             for (unsigned y = 0; y < height; ++y)
                 for (unsigned x = 0; x < width; ++x) {
                     uint32_t actual_pixel = data[y * stride / 4 + x], ref = expected[i][x >= width / 2];
-                    int mismatch = actual_pixel >> 24 != ref >> 24;
+                    int mismatch = !(bgrx && i == 1) && actual_pixel >> 24 != ref >> 24;
                     for (unsigned shift = 0; shift < 24; shift += 8) {
                         int delta = (int)((actual_pixel >> shift) & 255) - (int)((ref >> shift) & 255);
                         mismatch |= delta < -srgb || delta > srgb;
@@ -164,8 +172,8 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int srgb) {
         D3D12_RANGE none = {0, 0};
         ID3D12Resource_Unmap(read, 0, &none);
     }
-    TRACE("MRT%s %s pixels=%u errors=%u", srgb ? " sRGB" : "", errors ? "FAIL" : "PASS", 4u * width * height,
-          errors);
+    TRACE("MRT%s%s %s pixels=%u errors=%u", srgb ? " sRGB" : "", bgrx ? " BGRX" : "", errors ? "FAIL" : "PASS",
+          4u * width * height, errors);
     ID3D12GraphicsCommandList_Release(list);
     ID3D12CommandAllocator_Release(allocator);
     ID3D12Fence_Release(fence);

@@ -290,14 +290,21 @@ struct pw12_cmd {
 };
 /* Shared guest/daemon validation. The second resource is either a raw
  * upload/readback allocation (other_width bytes) or a source color image.
- * aux is zero for RGBA/BGRA and the bytes per 4x4 block for BC.
+ * aux is zero for 4-byte colors, one for R8 or the bytes per 4x4 block for BC.
  * The daemon verifies it against the actual resource format. */
+static inline unsigned pw12_copy_unit(unsigned layout) {
+    return layout > 1 ? 4 : 1;
+}
+static inline unsigned pw12_copy_stride(unsigned layout) {
+    return layout ? layout : 4;
+}
 static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t h, uint32_t other_width,
                                   uint32_t other_height) {
     uint32_t pitch = c->a[0], flags = c->a[1], region = flags & PW12_COPY_REGION;
     uint32_t sw = w, sh = h, dw = w, dh = h;
+    unsigned unit = pw12_copy_unit(c->aux);
     if ((flags & ~(PW12_COPY_UPLOAD | PW12_COPY_REGION | PW12_COPY_IMAGE)) ||
-        (c->aux && c->aux != 8 && c->aux != 16))
+        (c->aux > 1 && c->aux != 8 && c->aux != 16))
         return 0;
     if (flags & PW12_COPY_IMAGE) {
         if (!region || (flags & PW12_COPY_UPLOAD) || c->id == c->other || c->offset || pitch || c->a[2] ||
@@ -307,9 +314,9 @@ static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t
         sh = other_height;
     } else {
         uint32_t fw = region ? c->a[3] : w, fh = region ? c->a[2] : h;
-        if (!fw || fw > PW12_MAX_DIMENSION || !fh || fh > PW12_MAX_DIMENSION || (c->aux && ((fw | fh) & 3u)))
+        if (!fw || fw > PW12_MAX_DIMENSION || !fh || fh > PW12_MAX_DIMENSION || ((fw | fh) & (unit - 1u)))
             return 0;
-        uint32_t row = c->aux ? fw / 4u * c->aux : fw * 4u, rows = c->aux ? fh / 4u : fh;
+        uint32_t row = fw / unit * pw12_copy_stride(c->aux), rows = fh / unit;
         if ((c->offset & 511) || c->offset > other_width || (pitch & 255) || pitch < row ||
             pitch > PW12_MAX_UPLOAD || (uint64_t)(rows - 1) * pitch + row > other_width - c->offset)
             return 0;
@@ -324,7 +331,7 @@ static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t
     if (!region)
         return !c->a[4] && !c->a[5] && (!c->a[2] || c->a[2] == h) && (!c->a[3] || c->a[3] == w);
     const struct pw12_box *b = &c->box;
-    if (c->aux && ((b->left | b->top | b->right | b->bottom | c->a[4] | c->a[5]) & 3u))
+    if ((b->left | b->top | b->right | b->bottom | c->a[4] | c->a[5]) & (unit - 1u))
         return 0;
     return b->left < b->right && b->top < b->bottom && b->right <= sw && b->bottom <= sh && c->a[4] <= dw &&
            c->a[5] <= dh && b->right - b->left <= dw - c->a[4] && b->bottom - b->top <= dh - c->a[5];

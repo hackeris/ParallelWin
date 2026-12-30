@@ -2,6 +2,7 @@ struct draw_case {
     const char *label;
     unsigned texture, constant, index_bits, depth, geometry, bundle, root_cbv, default_cbv;
     enum blend_test blend;
+    DXGI_FORMAT sample_format;
 };
 static const struct draw_case draw_cases[] = {
     {.label = "vertex"},
@@ -9,6 +10,8 @@ static const struct draw_case draw_cases[] = {
     {.label = "bundle CBV", .bundle = 1, .constant = 2},
     {.label = "texture 1.0", .texture = 1},
     {.label = "texture 1.1", .texture = 2},
+    {.label = "texture BGRX", .texture = 2, .sample_format = DXGI_FORMAT_B8G8R8X8_UNORM},
+    {.label = "texture R8", .texture = 2, .sample_format = DXGI_FORMAT_R8_UNORM},
     {.label = "constant 1.0", .constant = 1},
     {.label = "constant 1.1", .constant = 2},
     {.label = "root CBV 1.0", .constant = 1, .root_cbv = 1},
@@ -225,7 +228,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
             }
             if (constants.local && constant == 1)
                 load_constants(list, constants.local, constants.upload, constants.offset, 8 * sizeof(float));
-            if (textured && prepare_texture(dev, list, &texture, textured))
+            if (textured && prepare_texture(dev, list, &texture, textured, test->sample_format))
                 return 2;
             ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
             ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
@@ -323,8 +326,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
                 if (constant && x && y && x < w - 1 && y < height - 1)
                     expected = constant_color(frame, x, w);
                 if (textured && x && y && x < w - 1 && y < height - 1)
-                    expected =
-                        texel((2 * x + 1) * TEX_WIDTH / (2 * w), (2 * y + 1) * TEX_HEIGHT / (2 * height));
+                    expected = texel(test->sample_format, (2 * x + 1) * TEX_WIDTH / (2 * w),
+                                     (2 * y + 1) * TEX_HEIGHT / (2 * height));
                 if (value != expected && !errors)
                     TRACE("first mismatch frame=%u x=%u y=%u value=%08x expected=%08x", frame, x, y, value,
                           expected);

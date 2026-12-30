@@ -10,7 +10,9 @@ struct sample_texture {
     D3D12_GPU_DESCRIPTOR_HANDLE handle;
     int persistent;
 };
-static uint32_t texel(unsigned x, unsigned y) {
+static uint32_t texel(DXGI_FORMAT format, unsigned x, unsigned y) {
+    if (format == DXGI_FORMAT_R8_UNORM)
+        return 0xff000000u | (x & 255u);
     return 0xff000000u | ((x ^ y) & 255u) << 16 | (y & 255u) << 8 | (x & 255u);
 }
 static HRESULT texture_signature(ID3DBlob **blob, int version) {
@@ -43,7 +45,7 @@ static HRESULT texture_signature(ID3DBlob **blob, int version) {
     return serialize_versioned(&d, blob, NULL);
 }
 static int prepare_texture(ID3D12Device *dev, ID3D12GraphicsCommandList *list, struct sample_texture *t,
-                           int version) {
+                           int version, DXGI_FORMAT format) {
     D3D12_FEATURE_DATA_ROOT_SIGNATURE support = {D3D_ROOT_SIGNATURE_VERSION_1_1};
     OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_ROOT_SIGNATURE, &support, sizeof(support)));
     if (support.HighestVersion != D3D_ROOT_SIGNATURE_VERSION_1_1)
@@ -56,7 +58,7 @@ static int prepare_texture(ID3D12Device *dev, ID3D12GraphicsCommandList *list, s
     D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                              .Width = TEX_WIDTH,
                              .Height = TEX_HEIGHT,
-                             .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                             .Format = format ? format : DXGI_FORMAT_R8G8B8A8_UNORM,
                              .MipLevels = 1,
                              .DepthOrArraySize = 1,
                              .SampleDesc = {1, 0}};
@@ -83,8 +85,17 @@ static int prepare_texture(ID3D12Device *dev, ID3D12GraphicsCommandList *list, s
     OK(ID3D12Resource_Map(t->upload, 0, &none, &buffer));
     unsigned pitch = source.PlacedFootprint.Footprint.RowPitch;
     for (unsigned y = 0; y < TEX_HEIGHT; y++)
-        for (unsigned x = 0; x < TEX_WIDTH; x++)
-            ((uint32_t *)buffer)[y * (pitch / 4) + x] = texel(x, y);
+        for (unsigned x = 0; x < TEX_WIDTH; x++) {
+            uint32_t pixel = texel(format, x, y);
+            if (format == DXGI_FORMAT_R8_UNORM)
+                ((uint8_t *)buffer)[y * pitch + x] = (uint8_t)pixel;
+            else {
+                /* Force the unused X byte to zero. Sampling must return A = 1. */
+                if (format == DXGI_FORMAT_B8G8R8X8_UNORM)
+                    pixel = (pixel & 255u) << 16 | (pixel & 0xff00u) | ((pixel >> 16) & 255u);
+                ((uint32_t *)buffer)[y * (pitch / 4) + x] = pixel;
+            }
+        }
     t->persistent = version == 2;
     if (!t->persistent)
         ID3D12Resource_Unmap(t->upload, 0, NULL);

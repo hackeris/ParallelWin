@@ -96,6 +96,16 @@ static HRESULT decode_blend(const uint8_t *bytes, D3D12_RENDER_TARGET_BLEND_DESC
     rt->BlendOpAlpha = (D3D12_BLEND_OP)b.operation_alpha;
     return S_OK;
 }
+/* D3D supplies 1 for an absent destination alpha. vkd3d swizzles
+ * sampled BGRX to (r,g,b,1), but Vulkan stores the unused byte of an
+ * attachment as ordinary A. Never depend on it in a color equation. */
+static D3D12_BLEND opaque_blend(D3D12_BLEND factor) {
+    if (factor == D3D12_BLEND_DEST_ALPHA)
+        return D3D12_BLEND_ONE;
+    if (factor == D3D12_BLEND_INV_DEST_ALPHA || factor == D3D12_BLEND_SRC_ALPHA_SAT)
+        return D3D12_BLEND_ZERO;
+    return factor;
+}
 static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *payload, unsigned bytes) {
     struct slot *root = get(r->a[0], PW12_ROOT);
     if (!root || r->x > 1)
@@ -215,10 +225,23 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     p.RTVFormats[0] = (DXGI_FORMAT)s->format;
     for (unsigned i = 0; i < p.NumRenderTargets; ++i) {
         unsigned required = PW12_CAP_RTV;
-        if (p.BlendState.RenderTarget[i].BlendEnable)
+        D3D12_RENDER_TARGET_BLEND_DESC *rt = p.BlendState.RenderTarget + i;
+        if (rt->BlendEnable) {
             required |= PW12_CAP_BLEND;
+            if (opaque_color(p.RTVFormats[i])) {
+                rt->SrcBlend = opaque_blend(rt->SrcBlend);
+                rt->DestBlend = opaque_blend(rt->DestBlend);
+            }
+        }
         if ((format_caps(typed_caps, p.RTVFormats[i]) & required) != required)
             return OUT_OF_SCOPE;
+    }
+    if (p.NumRenderTargets == 2 && !p.BlendState.IndependentBlendEnable &&
+        (p.BlendState.RenderTarget[0].SrcBlend != p.BlendState.RenderTarget[1].SrcBlend ||
+         p.BlendState.RenderTarget[0].DestBlend != p.BlendState.RenderTarget[1].DestBlend)) {
+        if (!pw_independent_blend())
+            return OUT_OF_SCOPE;
+        p.BlendState.IndependentBlendEnable = TRUE;
     }
     if (p.DSVFormat && !(format_caps(typed_caps, p.DSVFormat) & PW12_CAP_DEPTH))
         return OUT_OF_SCOPE;
