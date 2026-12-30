@@ -82,6 +82,8 @@ done
 zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o out/probes/X86.exe -luser32
 for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -O2 tests/user32-init.cpp -o "out/probes/User32Init-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
+    tests/desktop-api.cpp -luser32 -limm32 -o "out/probes/DesktopApi-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
     tests/pipe-inherit.cpp -o "out/probes/PipeInherit-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
@@ -136,6 +138,8 @@ done
 在全新导入和保留旧 C 盘升级两种环境中，分别运行三个架构的 [KnownFolders](../tests/known-folders.cpp)。探针通过 `SHGetKnownFolderPath` 查询公共文档、用户启动目录等 13 个位置，查询时不创建目录。所有目录存在时显示 `KNOWN_FOLDERS_OK`。
 
 在三个架构上运行 [LocalPipe](../tests/local-pipe.cpp)。本机管道两端的进程号应正确，查询远程计算机名时应得到 `ERROR_PIPE_LOCAL`（229）。在完整桌面中加 `--workstation` 复测，确认 Windows 工作站服务能响应本机查询，输出 `local workstation status=0` 和 `LOCAL_PIPE_OK`。
+
+运行三个架构的 [DesktopApi](../tests/desktop-api.cpp)。当前触屏和触控板手势在宿主转换为鼠标输入，Windows 应能成功枚举并返回零个数字化仪，自动旋转查询应报告 `AR_NOSENSOR`。探针还检查通知注册、窗口销毁、线程和进程的 IME 禁用请求，以及窗口额外数据中两字节写入的边界。成功输出 `DESKTOP_API_OK`。
 
 分别运行三个架构的 [RegistryReplay](../tests/registry-replay.cpp)，加上 `--stdout` 可直接在终端查看结果。子进程先验证同一键的连续写入和删除，再验证原键改名、同名新键重建后两者的值各自正确，成功时输出 `REGISTRY_REPLAY PASS`。测开销时在同一 C 盘、相近的日志记录数下重复启动相同探针，比较 `trace.startup` 输出中 `registry-journal` 的耗时中位数。
 

@@ -1,0 +1,178 @@
+diff --git a/kernel/src/win32k/misc.cpp b/kernel/src/win32k/misc.cpp
+--- a/kernel/src/win32k/misc.cpp
++++ b/kernel/src/win32k/misc.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "../log.hpp"
+ #include "../syscall.hpp"
++#include "../vm.hpp"
+ #include "draw.hpp"
+ #include "window.hpp"
+ #include "../boot.hpp"
+@@ -944,6 +945,42 @@
+ }
+ NTSYS(NtUserThreadMessageQueueAttached) { return 0; }
+ 
++// The desktop sees a keyboard and a mouse. The host translates gestures into
++// mouse moves, clicks and wheels before they reach Windows. Neither that mouse
++// nor its touchpad emulation is a HID digitizer in POINTER_DEVICE_INFO.
++static u64 desktop_property(Call& c, u32 value) {
++    if (!c.arg(0) || !AddressSpace::get().writable(c.arg(0), sizeof(u32))) {
++        set_last_error(c, c.arg(0) ? 998 : 87);  // ERROR_NOACCESS / ERROR_INVALID_PARAMETER
++        return 0;
++    }
++    *gp<u32>(c.arg(0)) = value;
++    return 1;
++}
++
++NTSYS(NtUserGetPointerDevices) {
++    // Both the count query and a caller-provided array enumerate an empty set.
++    return desktop_property(c, 0);
++}
++
++NTSYS(NtUserRegisterPointerDeviceNotifications) {
++    Window* w = window(c.arg(0));
++    if (!w) {
++        set_last_error(c, 1400);  // ERROR_INVALID_WINDOW_HANDLE
++        return 0;
++    }
++    if (w->pid != current_pid()) {
++        set_last_error(c, 5);  // ERROR_ACCESS_DENIED
++        return 0;
++    }
++    // The session has no digitizer hotplug source yet. Registration must
++    // survive repeated calls and disappear when the window is destroyed.
++    w->pointer_notifications = c.arg32(1) ? 3 : 1;
++    return 1;
++}
++
++// The window can be resized by the host, but Windows has no rotation sensor.
++NTSYS(NtUserGetAutoRotationState) { return desktop_property(c, 0x10 /*AR_NOSENSOR*/); }
++
+ NTSYS(NtUserRegisterTouchHitTestingWindow) { return 1; }
+ // Direct Manipulation asks for a window's touches before the program sees them. It gets none: a finger that scrolls comes as the
+ // mouse's wheel here, which programs understand anyway. But those that use it (Zed) want it to start.
+diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
+--- a/kernel/src/win32k/paint.cpp
++++ b/kernel/src/win32k/paint.cpp
+@@ -81,6 +81,25 @@
+     for (Window* k = w->first_child(); k; k = k->next())
+         if (k->visible() && !intersect(area, k->rect()).empty()) invalidate(k, &area, true, true);
+ }
++
++// Redrawing a caption or frame must not force a repaint of the application
++// content. Coalesce both requests into the pending WM_NCPAINT.
++static u64 redraw_nonclient(Call& c) {
++    Window* w = window(c.arg(0));
++    if (!w || !w->tid) {
++        set_last_error(c, 1400);
++        return 0;
++    }
++    if (!w->ncpaint && really_visible(w)) {
++        w->ncpaint = true;
++        Queue& q = queue_of(w->tid);
++        q.paint_pending = true;
++        q.notify(0x20 /*QS_PAINT*/);
++    }
++    return 1;
++}
++NTSYS(NtUserRedrawTitle) { return redraw_nonclient(c); }
++NTSYS(NtUserRedrawFrame) { return redraw_nonclient(c); }
+ 
+ void paint_frame(Call& c, Window* w) {
+     w->ncpaint = false;
+diff --git a/kernel/src/win32k/thread.cpp b/kernel/src/win32k/thread.cpp
+--- a/kernel/src/win32k/thread.cpp
++++ b/kernel/src/win32k/thread.cpp
+@@ -14,6 +14,34 @@
+     if (on != hidden || !t_self || !t_self->win32) return;
+     hidden = !on;
+     *gp<u64>(t_self->teb + ci::Teb + ci::pDeskInfo) = desktop_info(on);
++}
++
++// This belongs to user32's automatic IME window. Text committed by the
++// host is delivered through the normal keyboard path, like other characters.
++static bool disable_process_ime = false;  // protected by the user lock
++static void disable_ime(Thread& th) {
++    constexpr u32 kDisableIme = 0x04000000;  // TIF_DISABLEIME
++    __atomic_fetch_or(gp<u32>(th.teb + ci::Teb + ci::dwTIFlags), kDisableIme, __ATOMIC_RELAXED);
++}
++
++NTSYS(NtUserDisableThreadIme) {
++    const u32 tid = c.arg32(0);
++    if (tid == 0xffffffff) {
++        disable_process_ime = true;
++        for (auto& th : live_threads())
++            if (!th->remote && th->teb) disable_ime(*th);
++    } else if (!tid || (c.th && tid == c.th->tid)) {
++        if (!c.th || !c.th->teb) return 0;
++        disable_ime(*c.th);
++    } else {
++        auto th = find_thread(tid);
++        if (!th || th->remote || !th->teb) {
++            set_last_error(c, 1444);  // ERROR_INVALID_THREAD_ID
++            return 0;
++        }
++        disable_ime(*th);
++    }
++    return 1;
+ }
+ 
+ void thread_attach(Call& c) {
+@@ -35,6 +63,7 @@
+     {
+         // Before the service that made this a GUI thread takes the lock: all threads of all processes share these.
+         UserGuard g;
++        if (disable_process_ime) disable_ime(*th);
+         static bool found = false;
+         if (g_wow && !std::exchange(found, true)) find_narrow_procedures();
+         *gp<u64>(cinfo + ci::pDeskInfo) = desktop_info();
+diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
+--- a/kernel/src/win32k/window.cpp
++++ b/kernel/src/win32k/window.cpp
+@@ -1348,6 +1348,34 @@
+ // NtUserGetCPD(hwnd, flags, proc) -> handle: flags 1 the procedure is Unicode, 2 it is ANSI
+ NTSYS(NtUserGetCPD) { return call_proc_handle(c, c.arg(2), (c.arg32(1) & 2) != 0); }
+ 
++// The WORD variant also accepts unaligned offsets. Preserve the other
++// bytes of application data, including those of GWLP_USERDATA.
++NTSYS(NtUserSetWindowWord) {
++    Window* w = window(c.arg(0));
++    if (!w) {
++        set_last_error(c, 1400);  // ERROR_INVALID_WINDOW_HANDLE
++        return 0;
++    }
++    const i32 index = static_cast<i32>(c.arg32(1));
++    const u16 value = static_cast<u16>(c.arg32(2));
++    if (index == -21) {
++        u64& data = w->f<u64>(wnd::dwUserData);
++        const u16 old = static_cast<u16>(data);
++        data = (data & ~0xFFFFull) | value;
++        return old;
++    }
++    const u64 extra = w->f<u64>(wnd::pExtraBytes);
++    if (!extra || index < 0 || static_cast<u64>(index) + sizeof(value) > static_cast<u64>(w->cls->cbwnd)) {
++        set_last_error(c, 1413);  // ERROR_INVALID_INDEX
++        return 0;
++    }
++    void* dest = gp<void>(extra + static_cast<u32>(index));
++    u16 old;
++    std::memcpy(&old, dest, sizeof old);
++    std::memcpy(dest, &value, sizeof value);
++    return old;
++}
++
+ // NtUserSetWindowLongPtr / NtUserSetWindowLong(hwnd, index, value, bAnsi) -> old value
+ static u64 set_window_long(Call& c, Window* w, i32 index, u64 v, bool ptr, bool ansi) {
+     // 64-bit Windows rejects SetWindowLong (non-Ptr) on pointer-sized indices so a 32-bit call
+diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -80,6 +80,7 @@
+     Rect update;               // what is to be painted (screen coordinates); see set_update
+     EraseState erase = EraseState::None;
+     bool ncpaint = false;
++    u8 pointer_notifications = 0;  // 1 device changes, 2 in/out of range. Lifetime follows the HWND.
+     bool internal_paint = false;  // a program wants WM_PAINT though nothing is to be painted (RDW_INTERNALPAINT)
+     bool destroying = false, dead = false;
+     bool telling = false;  // WM_DESTROY is with its procedure, which may destroy the window itself
