@@ -75,6 +75,7 @@ struct slot {
     struct pw12_range *views;
     struct pw12_sampler *samplers;
     struct index_bounds *index_cache;
+    unsigned index_capacity;
     struct ranges *ranges;
     uint8_t *initialized, *query_types;
     D3D12_QUERY_HEAP_TYPE query_heap_type;
@@ -413,6 +414,7 @@ static struct slot *reserve(unsigned kind, uint32_t *id) {
     return slots + i;
 }
 #include "host-geometry.inc"
+static void release_index_cache(struct slot *s);
 static void discard(struct slot *s) {
     if (!s->kind)
         return;
@@ -423,7 +425,7 @@ static void discard(struct slot *s) {
     free(s->saved);
     free(s->views);
     free(s->samplers);
-    free(s->index_cache);
+    release_index_cache(s);
     free(s->query_types);
     release_ranges(s->ranges);
     if (s->initialized) {

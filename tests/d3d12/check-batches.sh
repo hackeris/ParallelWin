@@ -11,6 +11,9 @@ if [[ ! -f "$libs/libpw_d3d12_host.so" || ! -s "$work/vkd3d-source" ]]; then
     exit 2
 fi
 src=$(<"$work/vkd3d-source")
+"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$root/graphics/d3d12" \
+    "$root/tests/d3d12/index-cache.c" -o "$work/index-cache"
+"$work/index-cache"
 "${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror \
     -I"$root/graphics/d3d12" -I"$src/subprojects/Vulkan-Headers/include" \
     "$root/tests/d3d12/wire-batches.c" -L"$libs" -lpw_d3d12_host -l:libvulkan.so.1 \

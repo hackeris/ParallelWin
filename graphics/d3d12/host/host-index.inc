@@ -1,27 +1,4 @@
-/* vkCmdBindIndexBuffer in the selected backend takes a buffer and offset
- * without the view length. Check both the byte window and the vertex range
- * before recording the native draw. A signed base may legally be negative. */
-enum { INDEX_CACHE_SIZE = 16 };
-struct index_bounds {
-    unsigned begin, count, step, minimum, maximum;
-};
-struct index_job {
-    const command *draw;
-    struct slot *buffer, *vertex;
-    unsigned vertex_start, stride, element_end;
-    unsigned begin, count, step, vertices;
-    int32_t base;
-    const uint8_t *bytes;
-};
-static void invalidate_indices(struct slot *s, unsigned start, unsigned size) {
-    if (!s->index_cache)
-        return;
-    for (unsigned i = 0; i < INDEX_CACHE_SIZE; ++i) {
-        struct index_bounds *b = s->index_cache + i;
-        if (start < b->begin + b->count * b->step && start + size > b->begin)
-            b->count = 0;
-    }
-}
+#include "host-index-cache.inc"
 /* For persistently mapped indices, prefer the incoming CPU bytes to a
  * second access to GPU upload memory. A later partial write invalidates
  * this shortcut. The packet is borrowed only during this submission. */
@@ -112,13 +89,9 @@ static HRESULT validate_indices(const struct index_job *j, unsigned *scanned) {
         return covers(j->buffer->ranges, j->begin, j->begin + j->count * j->step) ? S_OK : E_INVALIDARG;
 
     struct slot *s = j->buffer;
-    if (!s->index_cache) {
-        s->index_cache = calloc(INDEX_CACHE_SIZE, sizeof(*s->index_cache));
-        if (!s->index_cache)
-            return E_OUTOFMEMORY;
-    }
-    unsigned key = ((j->begin >> 1) ^ j->count ^ j->step) % INDEX_CACHE_SIZE;
-    struct index_bounds *bounds = s->index_cache + key;
+    struct index_bounds uncached = {0}, *bounds = index_entry(s, j);
+    if (!bounds)
+        bounds = &uncached;
     if (bounds->begin != j->begin || bounds->count != j->count || bounds->step != j->step) {
         /* Keep CPU work bounded even for many disjoint index windows.
          * A draw reusing a cached window still checks its base and range. */
