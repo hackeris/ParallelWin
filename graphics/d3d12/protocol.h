@@ -32,9 +32,10 @@
 #define PW12_MAX_HEAP 16384u
 #define PW12_MAX_RTV PW12_MAX_HEAP
 #define PW12_MAX_INPUT 16u
-/* One inline vertex block, descriptor tables and direct CBVs share the
- * Vulkan minimum push constant budget. A GPU address costs two words. */
-#define PW12_MAX_ROOT_WORDS 32u
+/* Direct3D permits 64 DWORDs total. A descriptor table consumes one
+ * word and a direct CBV consumes two. The renderer also enforces its
+ * physical Vulkan push-constant limit before creating the root. */
+#define PW12_MAX_ROOT_WORDS 64u
 /* An upload or readback staging buffer can hold a full 4096 x 4096 RGBA
  * surface. Each message is still bounded by PW12_MAX_READ payload bytes. */
 #define PW12_MAX_UPLOAD (PW12_MAX_DIMENSION * PW12_MAX_DIMENSION * 4u)
@@ -138,7 +139,7 @@ enum pw12_command {
 /* The optional serializer suffix records the exact type and size of each
  * range when a mixed table layout or adjacent texture pair is requested.
  * A legacy single-view packet omits this suffix. */
-#define PW12_MAX_PARAMETERS 4u
+#define PW12_MAX_PARAMETERS 6u
 #define PW12_MAX_TEXTURES 2u
 #define PW12_MAX_SAMPLERS 2u
 /* The first two parameters use the original fixed header. Longer roots
@@ -187,8 +188,9 @@ struct pw12_view_write {
     uint32_t heap, index;
     struct pw12_range binding;
 };
-/* Texture tables use static samplers. A constant
- * buffer occupies a separate root parameter. */
+/* Descriptor tables, inline constants and direct CBVs may share a root.
+ * Constant parameters encode ShaderVisibility + 1 in the offset field.
+ * Zero is the original wire encoding for a vertex-only constant block. */
 #define PW12_ROOT_FLAGS                                                                                        \
     (D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |                                            \
      D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |                                                \

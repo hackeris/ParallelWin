@@ -292,11 +292,11 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             b->pinned[other - slots] = 1;
         return S_OK;
     case PW12_ROOT_CONSTANTS:
-        if (!st->graphics || !st->graphics->constant_words || c->id != st->graphics->constant_index ||
-            !c->aux || c->aux > sizeof(c->a) / sizeof(*c->a) || c->other > st->graphics->constant_words ||
-            c->aux > st->graphics->constant_words - c->other)
+        if (!st->graphics || c->id >= st->graphics->param_count || !c->aux ||
+            c->aux > sizeof(c->a) / sizeof(*c->a) || c->other > st->graphics->constant_size[c->id] ||
+            c->aux > st->graphics->constant_size[c->id] - c->other)
             return E_INVALIDARG;
-        st->constant_mask |= ((1ull << c->aux) - 1) << c->other;
+        st->constant_mask |= ((1ull << c->aux) - 1) << (st->graphics->constant_start[c->id] + c->other);
         return S_OK;
     case PW12_SET_TABLE: {
         unsigned param = c->a[0];
@@ -417,7 +417,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
                 return E_INVALIDARG;
         }
         if ((st->cbv_mask & st->pso->cbv_mask) != st->pso->cbv_mask ||
-            st->constant_mask != (1ull << st->graphics->constant_words) - 1)
+            st->constant_mask !=
+                (st->graphics->constant_words ? UINT64_MAX >> (64 - st->graphics->constant_words) : 0))
             return E_INVALIDARG;
         for (unsigned param = 0; param < st->graphics->param_count; ++param) {
             unsigned count = st->graphics->table_count[param];

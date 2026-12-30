@@ -58,8 +58,12 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
             arg.value = d->Flags;
             arg.offset = d->OffsetInDescriptorsFromTableStart;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
-            if (p->Constants.RegisterSpace || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)
+            if (p->Constants.RegisterSpace || (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX &&
+                                               p->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL &&
+                                               p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL))
                 return UNSUPPORTED;
+            if (p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)
+                arg.offset = 1u + p->ShaderVisibility;
             arg.reg = p->Constants.ShaderRegister;
             arg.value = p->Constants.Num32BitValues;
         } else {

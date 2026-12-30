@@ -57,7 +57,8 @@ struct slot {
     uint32_t saved_count, saved_capacity;
     unsigned sampled;
     unsigned table_mask, table_resource[PW12_MAX_PARAMETERS], table_count[PW12_MAX_PARAMETERS];
-    unsigned constant_words, constant_index, cbv_mask, graphics_only_cbv;
+    unsigned constant_words, cbv_mask, graphics_only_cbv;
+    uint8_t constant_start[PW12_MAX_PARAMETERS], constant_size[PW12_MAX_PARAMETERS];
     VkShaderStageFlags cbv_stages[PW12_MAX_PARAMETERS];
     D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
     unsigned second_format, depth_format, depth_writes;
@@ -84,7 +85,7 @@ struct batch {
 static struct slot slots[PW12_MAX_OBJECTS];
 static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
-static unsigned sampled_blocks, resource_views;
+static unsigned sampled_blocks, resource_views, root_word_limit;
 extern uint32_t pw12_max_resource_views(ID3D12Device *);
 static uint64_t allocated;
 static int failed, started;
@@ -239,6 +240,16 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
         if (!pw_supported())
             return OUT_OF_SCOPE;
         sampled_blocks = query_blocks(gpa);
+        VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
+        PFN_vkGetPhysicalDeviceProperties properties =
+            (PFN_vkGetPhysicalDeviceProperties)gpa(instance, "vkGetPhysicalDeviceProperties");
+        if (!properties)
+            return OUT_OF_SCOPE;
+        VkPhysicalDeviceProperties limits;
+        properties(vkd3d_get_vk_physical_device(device), &limits);
+        root_word_limit = limits.limits.maxPushConstantsSize / sizeof(uint32_t);
+        if (root_word_limit > PW12_MAX_ROOT_WORDS)
+            root_word_limit = PW12_MAX_ROOT_WORDS;
         resource_views = pw12_max_resource_views(device);
         if (resource_views > PW12_MAX_HEAP)
             resource_views = PW12_MAX_HEAP;
