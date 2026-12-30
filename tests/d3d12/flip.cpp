@@ -46,7 +46,8 @@ void pump() {
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
-    REQUIRE(argc == 1 || bench);
+    const bool unscaled = argc == 2 && !std::strcmp(argv[1], "--unscaled");
+    REQUIRE(argc == 1 || bench || unscaled);
     std::puts("D3D12 DXGI flip test");
     SetProcessDPIAware();
     WNDCLASSW wc{};
@@ -69,6 +70,7 @@ int main(int argc, char **argv) {
     Com<ID3D12Fence> fence;
     Com<IDXGISwapChain1> first;
     Com<IDXGISwapChain3> chain;
+    Com<ID3D12Resource> marker;
     CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory.ptr)));
     std::puts("factory ready");
     Com<IDXGIAdapter1> primary;
@@ -93,11 +95,46 @@ int main(int argc, char **argv) {
     sc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sc.SampleDesc.Count = 1;
     sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sc.SwapEffect = unscaled ? DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL : DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sc.Scaling = unscaled ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH;
     sc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     CHECK(factory->CreateSwapChainForHwnd(queue.ptr, hwnd, &sc, nullptr, nullptr, &first.ptr));
     CHECK(first->QueryInterface(IID_PPV_ARGS(&chain.ptr)));
     first.reset();
+    if (unscaled) {
+        Com<IDXGISwapChain4> fourth;
+        CHECK(chain->QueryInterface(IID_PPV_ARGS(&fourth.ptr)));
+        CHECK(fourth->SetRotation(DXGI_MODE_ROTATION_IDENTITY));
+        REQUIRE(FAILED(fourth->SetRotation(DXGI_MODE_ROTATION_ROTATE90)));
+        DXGI_MODE_ROTATION rotation{};
+        CHECK(fourth->GetRotation(&rotation));
+        REQUIRE(rotation == DXGI_MODE_ROTATION_IDENTITY);
+        CHECK(fourth->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr));
+        DXGI_HDR_METADATA_HDR10 hdr{};
+        REQUIRE(FAILED(fourth->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(hdr), &hdr)));
+        DXGI_RGBA background{0.5f, 0.25f, 0.125f, 1.f};
+        CHECK(fourth->SetBackgroundColor(&background));
+        DXGI_RGBA read{};
+        CHECK(fourth->GetBackgroundColor(&read));
+        REQUIRE(!std::memcmp(&background, &read, sizeof(read)));
+        // A white 8x8 square at the visible edge distinguishes clipping
+        // from resampling even if the rest of the frame is a solid color.
+        D3D12_HEAP_PROPERTIES upload{};
+        upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+        upload.CreationNodeMask = upload.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC image{};
+        image.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        image.Width = 8 * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+        image.Height = image.DepthOrArraySize = image.MipLevels = image.SampleDesc.Count = 1;
+        image.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        image.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        CHECK(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &image,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&marker.ptr)));
+        void* data = nullptr;
+        CHECK(marker->Map(0, nullptr, &data));
+        std::memset(data, 255, image.Width);
+        marker->Unmap(0, nullptr);
+    }
     CHECK(chain->GetDesc1(&sc));
     std::printf("swap chain %ux%u, %u buffers\n", sc.Width, sc.Height, sc.BufferCount);
     REQUIRE(sc.Width == width && sc.Height == height && sc.BufferCount == 2);
@@ -131,13 +168,16 @@ int main(int argc, char **argv) {
             REQUIRE(SetWindowPos(hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
             pump();
             if (bgra)
-                CHECK(chain->ResizeBuffers(3, 0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, sc.Flags));
+                CHECK(chain->ResizeBuffers(3, unscaled ? w + 128 : 0, unscaled ? h + 64 : 0,
+                                           DXGI_FORMAT_B8G8R8A8_UNORM, sc.Flags));
             else
                 CHECK(chain->ResizeBuffers1(2, w / 2, h / 2, DXGI_FORMAT_R8G8B8A8_UNORM, sc.Flags, nullptr,
                                             nullptr));
             CHECK(chain->GetDesc1(&sc));
             std::printf("resize %ux%u format %u buffers %u\n", sc.Width, sc.Height, sc.Format, sc.BufferCount);
-            REQUIRE(sc.Width == (bgra ? w : w / 2) && sc.Height == (bgra ? h : h / 2));
+            REQUIRE(sc.Scaling == (unscaled ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH));
+            REQUIRE(sc.Width == (bgra ? (unscaled ? w + 128 : w) : w / 2));
+            REQUIRE(sc.Height == (bgra ? (unscaled ? h + 64 : h) : h / 2));
             n = 0;
         }
         REQUIRE(WaitForSingleObject(ready, 1000) == WAIT_OBJECT_0);
@@ -161,6 +201,21 @@ int main(int argc, char **argv) {
         const float color[4] = {float(frame % 3 == 0), float(frame % 3 == 1), float(frame % 3 == 2), 1.f};
         list->ClearRenderTargetView(rtv, color, 0, nullptr);
         step.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        const bool crop = unscaled && frame >= 4 && frame < 8;
+        if (crop) {
+            RECT client{};
+            REQUIRE(GetClientRect(hwnd, &client));
+            step.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            list->ResourceBarrier(1, &step);
+            D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+            src.pResource = marker.ptr;
+            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint.Footprint = {sc.Format, 8, 8, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+            dst.pResource = buffer.ptr;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            list->CopyTextureRegion(&dst, client.right - 8, client.bottom - 8, 0, &src, nullptr);
+            step.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
         step.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         list->ResourceBarrier(1, &step);
         CHECK(list->Close());
@@ -191,12 +246,13 @@ int main(int argc, char **argv) {
         const COLORREF actual[] = {GetPixel(dc, 3, 3), GetPixel(dc, r.right / 2, r.bottom / 2),
                                    GetPixel(dc, r.right - 4, r.bottom - 4)};
         ReleaseDC(hwnd, dc);
-        for (auto c : actual)
-            if (c != expected)
-                wrong++;
+        const bool pad = unscaled && frame >= 8;
+        const COLORREF middle = pad ? RGB(128, 64, 32) : expected;
+        const COLORREF corner = crop ? RGB(255, 255, 255) : middle;
+        wrong += (actual[0] != expected) + (actual[1] != middle) + (actual[2] != corner);
         if (!bench || wrong || frame < 2 || frame + 1 == frames)
-            std::printf("frame %u index=%u color=%06lx/%06lx/%06lx expected=%06lx\n", frame, n, actual[0], actual[1],
-                        actual[2], expected);
+            std::printf("frame %u index=%u color=%06lx/%06lx/%06lx expected=%06lx/%06lx/%06lx\n", frame, n,
+                        actual[0], actual[1], actual[2], expected, middle, corner);
         n = (n + 1) % sc.BufferCount;
         REQUIRE(chain->GetCurrentBackBufferIndex() == n);
         UINT count = 0;
@@ -213,6 +269,6 @@ int main(int argc, char **argv) {
     CloseHandle(ready);
     chain.reset();
     REQUIRE(!wrong);
-    std::puts("D3D12_DXGI_OK");
+    std::puts(unscaled ? "D3D12_DXGI_UNSCALED_OK" : "D3D12_DXGI_OK");
     return 0;
 }

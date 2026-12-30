@@ -63,13 +63,23 @@ HRESULT window_size(HWND hwnd, UINT& width, UINT& height) {
     height = extent.b;
     return width && height ? S_OK : DXGI_STATUS_OCCLUDED;
 }
-HRESULT display(HWND hwnd, UINT queue, UINT image, const DXGI_SWAP_CHAIN_DESC1& desc, UINT interval) {
+HRESULT display(HWND hwnd, UINT queue, UINT image, const DXGI_SWAP_CHAIN_DESC1& desc, UINT interval,
+                DXGI_RGBA background) {
     const UINT format = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ? 37 : 44;
-    DXGIPresent frame{reinterpret_cast<uintptr_t>(hwnd), queue, image, desc.Width, desc.Height, format, interval};
+    DXGIUnscaledPresent frame{};
+    frame.frame = {reinterpret_cast<uintptr_t>(hwnd), queue, image, desc.Width, desc.Height, format, interval};
+    UINT bytes = sizeof(frame.frame);
+    if (desc.Scaling == DXGI_SCALING_NONE) {
+        auto channel = [](float v) -> UINT {
+            return !(v > 0.f) ? 0u : v >= 1.f ? 255u : UINT(v * 255.f + 0.5f);
+        };
+        frame.background_rgb = channel(background.r) << 16 | channel(background.g) << 8 | channel(background.b);
+        bytes = sizeof(frame);
+    }
     HRESULT result = DXGI_ERROR_DEVICE_REMOVED;
     QueryBuffer qb{reinterpret_cast<uintptr_t>(&frame),
                    reinterpret_cast<uintptr_t>(&result),
-                   sizeof(frame),
+                   bytes,
                    sizeof(result),
                    0,
                    kDXGIPresent};
@@ -174,7 +184,7 @@ struct Surface {
     }
     ~Surface() { clear(); }
 };
-class Chain final : public IDXGISwapChain3 {
+class Chain final : public IDXGISwapChain4 {
     LONG refs = 1;
     IDXGIFactory2* factory;
     ID3D12CommandQueue* queue;
@@ -271,7 +281,8 @@ class Chain final : public IDXGISwapChain3 {
         if (!hwnd || spec.BufferCount < 2 || spec.BufferCount > kLimit)
             return DXGI_ERROR_INVALID_CALL;
         if (spec.Stereo || spec.SampleDesc.Count != 1 || spec.SampleDesc.Quality ||
-            spec.Scaling != DXGI_SCALING_STRETCH || !(spec.BufferUsage & DXGI_USAGE_RENDER_TARGET_OUTPUT) ||
+            (spec.Scaling != DXGI_SCALING_STRETCH && spec.Scaling != DXGI_SCALING_NONE) ||
+            !(spec.BufferUsage & DXGI_USAGE_RENDER_TARGET_OUTPUT) ||
             (spec.BufferUsage & ~(DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_BACK_BUFFER)) ||
             (spec.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD &&
              spec.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) ||
@@ -294,10 +305,10 @@ class Chain final : public IDXGISwapChain3 {
         *ptr = nullptr;
         if (id != IID_IUnknown && id != IID_IDXGIObject && id != IID_IDXGIDeviceSubObject &&
             id != IID_IDXGISwapChain && id != IID_IDXGISwapChain1 && id != IID_IDXGISwapChain2 &&
-            id != IID_IDXGISwapChain3)
+            id != IID_IDXGISwapChain3 && id != IID_IDXGISwapChain4)
             return E_NOINTERFACE;
         AddRef();
-        *ptr = static_cast<IDXGISwapChain3*>(this);
+        *ptr = static_cast<IDXGISwapChain4*>(this);
         return S_OK;
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
@@ -342,7 +353,7 @@ class Chain final : public IDXGISwapChain3 {
             UINT w, h;
             return window_size(hwnd, w, h);
         }
-        HRESULT hr = display(hwnd, queueId, buffers[index].id, spec, interval);
+        HRESULT hr = display(hwnd, queueId, buffers[index].id, spec, interval, background);
         if (hr == S_OK) {
             index = (index + 1) % spec.BufferCount;
             displayed++;
@@ -513,8 +524,20 @@ class Chain final : public IDXGISwapChain3 {
         return DXGI_ERROR_INVALID_CALL;
     }
     BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return FALSE; }
-    HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION) override { return DXGI_ERROR_INVALID_CALL; }
-    HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION*) override { return DXGI_ERROR_INVALID_CALL; }
+    HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION rotation) override {
+        if (rotation < DXGI_MODE_ROTATION_IDENTITY || rotation > DXGI_MODE_ROTATION_ROTATE270)
+            return DXGI_ERROR_INVALID_CALL;
+        return rotation == DXGI_MODE_ROTATION_IDENTITY ? S_OK : DXGI_ERROR_UNSUPPORTED;
+    }
+    HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION* rotation) override {
+        return value(rotation, DXGI_MODE_ROTATION_IDENTITY);
+    }
+    HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* data) override {
+        // Only SDR is advertised by this chain. Clearing metadata is valid.
+        if (type != DXGI_HDR_METADATA_TYPE_NONE)
+            return DXGI_ERROR_UNSUPPORTED;
+        return !size && !data ? S_OK : DXGI_ERROR_INVALID_CALL;
+    }
     HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F*) override {
         return DXGI_ERROR_INVALID_CALL;
     }

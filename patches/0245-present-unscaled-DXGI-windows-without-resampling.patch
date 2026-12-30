@@ -1,0 +1,112 @@
+diff --git a/driver/common/vk_dxgi.hpp b/driver/common/vk_dxgi.hpp
+--- a/driver/common/vk_dxgi.hpp
++++ b/driver/common/vk_dxgi.hpp
+@@ -22,4 +22,14 @@
+     }
+ };
+ static_assert(sizeof(DXGIPresent) == 32);
++
++// DXGI_SCALING_NONE extends the guest request only. The kernel consumes
++// these fields under the window lock and forwards the original frame to
++// the daemon. Its GPU copy always covers the entire unscaled image.
++struct DXGIUnscaledPresent {
++    DXGIPresent frame;
++    u32 background_rgb;  // 0x00RRGGBB, alpha ignored for HWND swap chains
++    u32 reserved;
++};
++static_assert(sizeof(DXGIUnscaledPresent) == 40);
+ }  // namespace pntvk
+diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
+--- a/kernel/src/win32k/vulkan.cpp
++++ b/kernel/src/win32k/vulkan.cpp
+@@ -95,7 +95,7 @@
+ size_t g_dxgi_failed_size = 0;
+ #endif
+ 
+-i32 publish_locked(const PresentFrameReq& frame, Window* w, bool stretch, const void* pixels);
++i32 publish_locked(const PresentFrameReq& frame, Window* w, bool stretch, const void* pixels, u32 background = 0);
+ 
+ // One worker for this process, only while it has native swapchain buffers.
+ // Entries stay in the queue through the end of put_frame. There can be at
+@@ -475,7 +475,7 @@
+     return 0;
+ }
+ 
+-i32 publish_locked(const PresentFrameReq& frame, Window* w, bool stretch, const void* pixels) {
++i32 publish_locked(const PresentFrameReq& frame, Window* w, bool stretch, const void* pixels, u32 background) {
+     Rect client;
+     if (const auto error = check_frame(frame, w, stretch, client)) return error;
+     const i32 width = i32(frame.width), height = i32(frame.height);
+@@ -488,12 +488,33 @@
+     const u64 h = window_dc(w, false);
+     auto d = dc_get(h);
+     const bool valid = d && d->surface;
+-    if (valid) put_frame(*d, client, b, bounds, frame.format == 37 || frame.format == 43);
++    if (valid) {
++        Rect src = bounds, dst = client;
++        if (background && (client.width() != width || client.height() != height)) {
++            // Align the top and leading edges. Sample the real client extent
++            // here, so a concurrent resize cannot introduce a stretched frame.
++            const i32 cx = std::min(client.width(), width);
++            const i32 cy = std::min(client.height(), height);
++            const bool rtl = mirrored(w);
++            const i32 sx = rtl ? width - cx : 0, dx = rtl ? client.width() - cx : 0;
++            src = {sx, 0, sx + cx, cy};
++            dst = {dx, 0, dx + cx, cy};
++            if (cx < client.width()) {
++                const Rect side = rtl ? Rect{0, 0, dx, cy} : Rect{cx, 0, client.width(), cy};
++                fill(*d, offset(side, d->org_x, d->org_y), background);
++            }
++            if (cy < client.height()) {
++                const Rect below{0, cy, client.width(), client.height()};
++                fill(*d, offset(below, d->org_x, d->org_y), background);
++            }
++        }
++        put_frame(*d, dst, b, src, frame.format == 37 || frame.format == 43);
++    }
+     if (h) release_dc(h);
+     return valid ? 0 : kSurfaceLost;
+ }
+ 
+-i32 publish_frame(PresentFrameReq frame, bool stretch, u32 interval, const void* pixels) {
++i32 publish_frame(PresentFrameReq frame, bool stretch, u32 interval, const void* pixels, u32 background) {
+     // Vulkan has already consumed the semaphore waits and completed the
+     // copy to its private buffer. The application's device-local image can
+     // be reacquired immediately. Only native buffers can outlive this RPC.
+@@ -510,7 +531,7 @@
+     }
+     for (u32 i = 0; i < interval; ++i) dxgk::wait_for_vertical_blank();
+     UserGuard lock;
+-    return publish_locked(frame, window(frame.hwnd), stretch, pixels);
++    return publish_locked(frame, window(frame.hwnd), stretch, pixels, background);
+ }
+ 
+ NTSTATUS vk_query(Escape& e) {
+@@ -546,8 +567,17 @@
+ #else
+     constexpr bool dxgi = false;
+ #endif
+-    u32 interval = 1;
++    u32 interval = 1, background = 0;
+     if (dxgi) {
++        if (hdr.size == sizeof(DXGIUnscaledPresent)) {
++            DXGIUnscaledPresent unscaled;
++            std::memcpy(&unscaled, send_buf.data() + sizeof(hdr), sizeof(unscaled));
++            if (unscaled.reserved || unscaled.background_rgb > 0xffffffu) return st::INVALID_PARAMETER;
++            background = unscaled.background_rgb | 0xff000000u;
++            hdr.size = sizeof(DXGIPresent);
++            send_buf.resize(sizeof(hdr) + hdr.size);
++            std::memcpy(send_buf.data(), &hdr, sizeof(hdr));
++        }
+         if (hdr.size != sizeof(DXGIPresent) || qb->out_size != sizeof(i32)) return st::INVALID_PARAMETER;
+         DXGIPresent request;
+         std::memcpy(&request, send_buf.data() + sizeof(hdr), sizeof(request));
+@@ -639,7 +669,7 @@
+         std::memcpy(&result, recv_buf.data() + sizeof(reply), sizeof(result));
+         if (!result) {
+             if (native) native->sync(frame.bytes());
+-            result = publish_frame(frame, dxgi, interval, native ? native->pixels : g_frame.data);
++            result = publish_frame(frame, dxgi, interval, native ? native->pixels : g_frame.data, background);
+             if (dxgi && result == kOutOfDate) result = 0x087a0001;  // DXGI_STATUS_OCCLUDED
+             if (dxgi && result == kSurfaceLost) result = i32(0x887a0001u);  // DXGI_ERROR_INVALID_CALL
+             std::memcpy(recv_buf.data() + sizeof(reply), &result, sizeof(result));
