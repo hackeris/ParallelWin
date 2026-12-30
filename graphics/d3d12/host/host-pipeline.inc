@@ -101,7 +101,7 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
         return E_INVALIDARG;
     s->root = r->a[0];
     if (s->kind == PW12_COMPUTE) {
-        if (root->table_resource || !dxbc(payload, bytes, 0))
+        if (root->table_resource || root->constant_words || !dxbc(payload, bytes, 0))
             return E_INVALIDARG;
         D3D12_COMPUTE_PIPELINE_STATE_DESC p = {
             .pRootSignature = root->as.root, .CS = {payload, bytes}, .NodeMask = (UINT)r->x};
@@ -111,8 +111,8 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     unsigned extra = (r->a[5] & PW12_PSO_DEPTH) ? sizeof(struct pw12_depth) : 0;
     if (r->a[5] & PW12_PSO_BLEND)
         extra += sizeof(struct pw12_blend);
-    if ((root->param_count && !root->table_resource) || !valid_color(r->a[1]) || r->a[2] > bytes ||
-        r->a[3] > bytes - r->a[2] || r->y > PW12_MAX_INPUT ||
+    if ((root->param_count && !root->table_resource && !root->constant_words) || !valid_color(r->a[1]) ||
+        r->a[2] > bytes || r->a[3] > bytes - r->a[2] || r->y > PW12_MAX_INPUT ||
         r->y * sizeof(struct pw12_element) + extra != bytes - r->a[2] - r->a[3] || !dxbc(payload, r->a[2], 0) ||
         !dxbc(payload + r->a[2], r->a[3], 0) || r->a[4] < D3D12_CULL_MODE_NONE ||
         r->a[4] > D3D12_CULL_MODE_BACK ||
@@ -199,7 +199,7 @@ struct command_state {
     unsigned index_offset, index_size, index_step, job_count;
     struct index_job *jobs;
     unsigned viewport, scissor, topology, addresses, vertex_size, vertex_stride;
-    uint64_t work;
+    uint64_t work, constant_mask;
 };
 static HRESULT validate_command(const command *c, struct command_state *st, struct batch *b, uint32_t *states) {
     struct slot *s = get(c->id, 0);
@@ -215,8 +215,10 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (!s || s->kind != PW12_ROOT)
             return E_INVALIDARG;
         if (c->op == PW12_ROOT_GFX) {
-            if (st->graphics != s)
+            if (st->graphics != s) {
                 st->view = NULL;
+                st->constant_mask = 0;
+            }
             st->graphics = s;
         } else {
             if (st->compute != s)
@@ -253,8 +255,16 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             st->view = NULL;
         st->view_heap = s;
         break;
+    case PW12_ROOT_CONSTANTS:
+        if (!st->graphics || !st->graphics->constant_words || c->id != st->graphics->constant_index ||
+            !c->aux || c->aux > sizeof(c->a) / sizeof(*c->a) || c->other > st->graphics->constant_words ||
+            c->aux > st->graphics->constant_words - c->other)
+            return E_INVALIDARG;
+        st->constant_mask |= ((1ull << c->aux) - 1) << c->other;
+        return S_OK;
     case PW12_SET_TABLE:
-        if (!s || s != st->view_heap || !st->graphics || !st->graphics->table_resource || c->aux >= s->w)
+        if (!s || s != st->view_heap || !st->graphics || !st->graphics->table_resource || c->aux >= s->w ||
+            c->a[0] != st->graphics->table_index)
             return E_INVALIDARG;
         st->view = get(s->views[c->aux].resource, st->graphics->table_resource);
         if (!st->view || (st->view->kind == PW12_IMAGE && !st->view->sampled))
@@ -335,6 +345,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (states[st->dsv - slots] != expected || (st->depth_read_only && st->pso->depth_writes))
                 return E_INVALIDARG;
         }
+        if (st->constant_mask != (1ull << st->graphics->constant_words) - 1)
+            return E_INVALIDARG;
         if (st->graphics->table_resource) {
             unsigned state = st->graphics->table_resource == PW12_IMAGE
                                  ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
@@ -460,12 +472,15 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
     case PW12_SET_HEAP:
         ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &s->as.heap);
         break;
+    case PW12_ROOT_CONSTANTS:
+        ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(list, c->id, c->aux, c->a, c->other);
+        break;
     case PW12_SET_TABLE: {
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         s->as.heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s->as.heap, &gpu);
         gpu.ptr += (uint64_t)c->aux * ID3D12Device_GetDescriptorHandleIncrementSize(
                                           device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, gpu);
+        ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, c->a[0], gpu);
         break;
     }
     case PW12_BLEND_FACTOR:

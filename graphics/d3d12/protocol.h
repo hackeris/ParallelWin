@@ -18,6 +18,9 @@
 #define PW12_MAX_EVENT_SLOTS 64u
 #define PW12_MAX_RTV 128u
 #define PW12_MAX_INPUT 16u
+/* This backend supports one vertex constant block and one descriptor table
+ * within the Vulkan minimum 128-byte push-constant budget. */
+#define PW12_MAX_ROOT_WORDS 32u
 /* A complete 4096 x 4096 RGBA upload fits in one guest staging buffer.
  * Transfer it in bounded messages without changing the transport ABI. */
 #define PW12_MAX_UPLOAD (PW12_MAX_DIMENSION * PW12_MAX_DIMENSION * 4u)
@@ -89,10 +92,13 @@ enum pw12_command {
     PW12_INDEX_BUFFER,
     PW12_DRAW_INDEXED,
     PW12_CLEAR_DEPTH,
-    PW12_BLEND_FACTOR
+    PW12_BLEND_FACTOR,
+    PW12_ROOT_CONSTANTS
 };
-/* PW12_SERIALIZE may be followed by one pointer-free immutable sampler.
- * The visibility is PIXEL and the register space is zero. */
+/* PW12_SERIALIZE uses one (type, register) pair per parameter beginning
+ * at a[2]. Each 32-bit lane of x holds flags or a root constant count.
+ * The corresponding lane of y holds a descriptor range offset. An optional
+ * immutable pixel sampler follows the header. Register space is zero. */
 struct pw12_sampler {
     uint32_t filter, address_u, address_v, address_w;
     float mip_bias;

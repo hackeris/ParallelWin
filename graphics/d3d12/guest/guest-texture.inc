@@ -14,7 +14,7 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     r.a[7] = desc->NumStaticSamplers;
     struct pw12_sampler sampler = {0};
     if (desc->NumStaticSamplers) {
-        if (desc->NumParameters != 1)
+        if (!desc->NumParameters)
             return E_INVALIDARG;
         const D3D12_STATIC_SAMPLER_DESC *s = desc->pStaticSamplers;
         if (s->RegisterSpace || s->ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL)
@@ -26,28 +26,33 @@ static HRESULT serialize_signature(const D3D12_ROOT_SIGNATURE_DESC1 *desc, D3D_R
     for (unsigned i = 0; i < desc->NumParameters; i++) {
         const D3D12_ROOT_PARAMETER1 *p = desc->pParameters + i;
         r.a[2 + 2 * i] = p->ParameterType;
-        if (desc->NumStaticSamplers || p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+        unsigned shift = 32 * i;
+        if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
             D3D12_SHADER_VISIBILITY visibility =
                 desc->NumStaticSamplers ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX;
             D3D12_DESCRIPTOR_RANGE_TYPE type =
                 desc->NumStaticSamplers ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-            if (desc->NumParameters != 1 || p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
-                p->ShaderVisibility != visibility || p->DescriptorTable.NumDescriptorRanges != 1 ||
+            if (p->ShaderVisibility != visibility || p->DescriptorTable.NumDescriptorRanges != 1 ||
                 !p->DescriptorTable.pDescriptorRanges)
                 return UNSUPPORTED;
             const D3D12_DESCRIPTOR_RANGE1 *d = p->DescriptorTable.pDescriptorRanges;
             if (d->RangeType != type || d->NumDescriptors != 1 || d->RegisterSpace)
                 return UNSUPPORTED;
-            r.a[3] = d->BaseShaderRegister;
-            r.x = d->Flags;
-            r.y = d->OffsetInDescriptorsFromTableStart;
+            r.a[3 + 2 * i] = d->BaseShaderRegister;
+            r.x |= (uint64_t)d->Flags << shift;
+            r.y |= (uint64_t)d->OffsetInDescriptorsFromTableStart << shift;
+        } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+            if (p->Constants.RegisterSpace || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX)
+                return UNSUPPORTED;
+            r.a[3 + 2 * i] = p->Constants.ShaderRegister;
+            r.x |= (uint64_t)p->Constants.Num32BitValues << shift;
         } else {
             if ((p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_SRV &&
                  p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_UAV) ||
                 p->Descriptor.RegisterSpace || p->ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
                 return UNSUPPORTED;
             r.a[3 + 2 * i] = p->Descriptor.ShaderRegister;
-            r.x |= (uint64_t)p->Descriptor.Flags << (32 * i);
+            r.x |= (uint64_t)p->Descriptor.Flags << shift;
         }
     }
     pw12_blob *blob = alloc_bytes(sizeof(*blob) + PW12_MAX_READ);
@@ -78,7 +83,7 @@ HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *d,
         (d->NumParameters && !d->pParameters))
         return E_INVALIDARG;
     D3D12_ROOT_PARAMETER1 params[2] = {0};
-    D3D12_DESCRIPTOR_RANGE1 range = {0};
+    D3D12_DESCRIPTOR_RANGE1 range[2] = {0};
     D3D12_ROOT_SIGNATURE_DESC1 v = {.Flags = d->Flags,
                                     .NumParameters = d->NumParameters,
                                     .pParameters = params,
@@ -89,17 +94,18 @@ HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *d,
         params[i].ParameterType = p->ParameterType;
         params[i].ShaderVisibility = p->ShaderVisibility;
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-            if (d->NumParameters != 1 || p->DescriptorTable.NumDescriptorRanges != 1 ||
-                !p->DescriptorTable.pDescriptorRanges)
+            if (p->DescriptorTable.NumDescriptorRanges != 1 || !p->DescriptorTable.pDescriptorRanges)
                 return UNSUPPORTED;
             const D3D12_DESCRIPTOR_RANGE *src = p->DescriptorTable.pDescriptorRanges;
-            range = (D3D12_DESCRIPTOR_RANGE1){src->RangeType,
-                                              src->NumDescriptors,
-                                              src->BaseShaderRegister,
-                                              src->RegisterSpace,
-                                              D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
-                                              src->OffsetInDescriptorsFromTableStart};
-            params[i].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE1){1, &range};
+            range[i] = (D3D12_DESCRIPTOR_RANGE1){src->RangeType,
+                                                 src->NumDescriptors,
+                                                 src->BaseShaderRegister,
+                                                 src->RegisterSpace,
+                                                 D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+                                                 src->OffsetInDescriptorsFromTableStart};
+            params[i].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE1){1, &range[i]};
+        } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+            params[i].Constants = p->Constants;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV ||
                    p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
             params[i].Descriptor.ShaderRegister = p->Descriptor.ShaderRegister;
@@ -196,7 +202,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRootDescriptorTable
     ID3D12GraphicsCommandList *This, UINT root_parameter_index, D3D12_GPU_DESCRIPTOR_HANDLE base) {
     uint32_t index;
     obj *heap = lookup_descriptor(base.ptr, GPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &index);
-    if (!heap || root_parameter_index) {
+    if (!heap || root_parameter_index >= 2) {
         O->fault = E_INVALIDARG;
         return;
     }
@@ -204,5 +210,38 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRootDescriptorTable
     if (c) {
         c->id = heap->id;
         c->aux = index;
+        c->a[0] = root_parameter_index;
     }
+}
+
+static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *This,
+                                                                                UINT root_parameter_index,
+                                                                                UINT constant_count,
+                                                                                const void *data,
+                                                                                UINT dst_offset) {
+    if (root_parameter_index >= 2 || dst_offset > PW12_MAX_ROOT_WORDS ||
+        constant_count > PW12_MAX_ROOT_WORDS - dst_offset || (constant_count && !data)) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    const uint8_t *src = data;
+    while (constant_count) {
+        cmd *c = record(O, PW12_ROOT_CONSTANTS);
+        if (!c)
+            return;
+        const unsigned words = sizeof(c->a) / sizeof(*c->a);
+        unsigned n = constant_count > words ? words : constant_count;
+        c->id = root_parameter_index;
+        c->other = dst_offset;
+        c->aux = n;
+        memcpy(c->a, src, n * sizeof(uint32_t));
+        src += n * sizeof(uint32_t);
+        dst_offset += n;
+        constant_count -= n;
+    }
+}
+static void STDMETHODCALLTYPE GraphicsCommandList_SetGraphicsRoot32BitConstant(ID3D12GraphicsCommandList *This,
+                                                                               UINT root_parameter_index,
+                                                                               UINT data, UINT dst_offset) {
+    GraphicsCommandList_SetGraphicsRoot32BitConstants(This, root_parameter_index, 1, &data, dst_offset);
 }
