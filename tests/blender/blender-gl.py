@@ -69,20 +69,19 @@ def set_frame(index):
 
 def capture(index):
     path = os.path.join(where, "viewport-%d.png" % (index + 1))
+    screen = os.path.join(where, "window-%d.png" % (index + 1))
     with bpy.context.temp_override(window=window, area=area, region=window_region):
-        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=2)
-        # Some window systems cannot read GL_FRONT after a swap. Keep that
-        # capture for diagnosis, and verify the viewport render separately.
-        try:
-            bpy.ops.screen.screenshot(filepath=os.path.join(where, "window-%d.png" % (index + 1)))
-        except RuntimeError as exc:
-            log("WINDOW_CAPTURE", exc)
+        if "FINISHED" not in bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=2):
+            raise RuntimeError("redraw failed")
+        if "FINISHED" not in bpy.ops.screen.screenshot(filepath=screen):
+            raise RuntimeError("window capture failed")
         scene.render.filepath = path
         result = bpy.ops.render.opengl(write_still=True, view_context=True)
         if "FINISHED" not in result:
             raise RuntimeError("viewport render failed")
-    ok, center = check_image(path, index)
-    return ok and (center < 0.48 if index == 0 else center > 0.52)
+    # A correct offscreen render can coexist with a stale window.
+    shots = [check_image(path, index), check_image(screen, index, window_only=True)]
+    return all(ok and (x < 0.48 if index == 0 else x > 0.52) for ok, x in shots)
 
 
 def check_image(path, index, window_only=False):

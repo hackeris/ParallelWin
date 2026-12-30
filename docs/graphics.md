@@ -95,7 +95,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 
 将 [Blender 测试脚本](../tests/blender) 中的两个文件放到同一个目录，在 Windows 中运行 `viewport.cmd "Blender 可执行文件的完整路径"`。解压的 `blender-3.6.23-windows-x64` 目录与脚本同级时可直接运行 `viewport.cmd`。
 
-脚本以出厂配置启动一个独立的 Blender 进程，禁用自动执行并关闭声音。它使用默认立方体，先显示左侧红色方块，再把它旋转、移动到右侧并改为青色。脚本检查两张视口图中的颜色和位置，成功时 `result/status.txt` 末行包含 `PW_BLENDER OK pixels True True`。核对 `INIT` 行的设备和驱动，另看 `window-1.png` 和 `window-2.png` 确认整个窗口显示正常。部分驱动不支持交换后读取前缓冲区，此时请直接检查屏幕上的窗口。
+脚本以出厂配置启动一个独立的 Blender 进程，禁用自动执行并关闭声音。它使用默认立方体，先显示左侧红色方块，再把它旋转、移动到右侧并改为青色。脚本分别核对两张视口图和两张完整窗口截图中的颜色与位置。成功时 `result/status.txt` 末行包含 `PW_BLENDER OK pixels True True`，四条 `SHOT` 记录中均有采样统计。窗口截图读取失败或显示了上一帧时，该项测试失败。核对 `INIT` 行的设备和驱动，可以确认运行时选择的渲染路径。
 
 连续重绘时运行 `viewport.cmd "" timing`。可将空字符串换成 Blender 的路径。脚本分别显示 1 个和 100 个立方体，每组先预热两次，再记录 60 帧变换与窗口重绘的耗时。第 30、60 帧保存窗口截图，检查方块的颜色和位置。截图耗时不计入帧时间。查看 `result/status.txt` 和 `result/objects-*.csv`，这里的帧率只代表这两组脚本的重绘速度。
 
