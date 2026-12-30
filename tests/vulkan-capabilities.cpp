@@ -61,6 +61,31 @@ int main() {
     EXPECT(physical(instance, "vkGetPhysicalDeviceProperties") && !physical(instance, "vkUnknown"));
     EXPECT(!physical(instance, "vkGetPhysicalDeviceFeatures2KHR"));
     EXPECT(!proc(instance, "vkGetPhysicalDeviceProperties2KHR"));
+    {
+        // Extensions with disabled instance dependencies must stay hidden.
+        EXPECT(!proc(instance, "vkGetDescriptorSetLayoutSupportKHR"));
+        EXPECT(!proc(instance, "vkCreateSwapchainKHR"));
+        LOAD(vkDestroyInstance);
+        LOAD(vkEnumeratePhysicalDevices);
+        LOAD(vkEnumerateDeviceExtensionProperties);
+        VkPhysicalDevice gpu{};
+        count = 1;
+        VkResult rc = vkEnumeratePhysicalDevices(instance, &count, &gpu);
+        EXPECT((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && count == 1 && gpu);
+        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS);
+        std::vector<VkExtensionProperties> available(count);
+        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, available.data()) == VK_SUCCESS);
+        for (const auto& e : available) {
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_3_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME));
+        }
+        vkDestroyInstance(instance, nullptr);
+    }
+    const char* dependencies[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME};
+    ci.enabledExtensionCount = surface ? 2 : 1;
+    ci.ppEnabledExtensionNames = dependencies;
+    EXPECT(vkCreateInstance(&ci, nullptr, &instance) == VK_SUCCESS && instance);
     LOAD(vkDestroyInstance);
     LOAD(vkEnumeratePhysicalDevices);
     LOAD(vkGetPhysicalDeviceProperties);
@@ -146,16 +171,16 @@ int main() {
         EXPECT(!props.limits.timestampComputeAndGraphics);
     }
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, "not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
-    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 10);
+    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS);
     bool maintenance1 = false, maintenance2 = false, storageClass = false;
     bool requirements = false, dedicated = false, bind2 = false;
-    bool list = false, mutableSwap = false;
+    bool list = false, mutableSwap = false, maintenance3 = false;
     if (count) {
-        VkExtensionProperties extensions[10]{};
+        std::vector<VkExtensionProperties> extensions(count);
         uint32_t partial = count - 1;
-        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &partial, extensions) == VK_INCOMPLETE);
+        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &partial, extensions.data()) == VK_INCOMPLETE);
         EXPECT(partial + 1 == count);
-        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, extensions) == VK_SUCCESS);
+        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, extensions.data()) == VK_SUCCESS);
         bool swap = false, draw = false;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& e = extensions[i];
@@ -189,6 +214,9 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME)) {
                 EXPECT(!mutableSwap && e.specVersion == VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_SPEC_VERSION);
                 mutableSwap = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_3_EXTENSION_NAME)) {
+                EXPECT(!maintenance3 && e.specVersion == VK_KHR_MAINTENANCE_3_SPEC_VERSION);
+                maintenance3 = true;
             } else EXPECT(false);
         }
     }
@@ -221,6 +249,8 @@ int main() {
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateInstance"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateSwapchainKHR"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkUnknown"));
+    EXPECT(bool(proc(instance, "vkGetDescriptorSetLayoutSupportKHR")) == maintenance3);
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkGetDescriptorSetLayoutSupportKHR"));
     EXPECT(bool(proc(instance, "vkTrimCommandPoolKHR")) == maintenance1);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkTrimCommandPoolKHR"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkTrimCommandPool"));
@@ -311,6 +341,17 @@ int main() {
     } else {
         EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     }
+    const char* layoutExt = VK_KHR_MAINTENANCE_3_EXTENSION_NAME;
+    di.ppEnabledExtensionNames = &layoutExt;
+    if (maintenance3) {
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        EXPECT(vkGetDeviceProcAddr(dev, "vkGetDescriptorSetLayoutSupportKHR"));
+        EXPECT(!vkGetDeviceProcAddr(dev, "vkGetDescriptorSetLayoutSupport"));
+        destroy(dev, nullptr);
+    } else {
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    }
+    std::printf("Maintenance3 %u\n", unsigned(maintenance3));
     EXPECT(!mutableSwap || (maintenance2 && list));
     const char* swap = VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME;
     di.ppEnabledExtensionNames = &swap;

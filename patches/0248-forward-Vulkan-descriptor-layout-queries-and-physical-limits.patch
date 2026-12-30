@@ -1,0 +1,408 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 27;
++constexpr u32 kProtocolVersion = 28;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -314,7 +314,7 @@
+ constexpr u32 kMaxSlotsPerSet = 2048;
+ enum class DescriptorOp : u32 {
+     CreateSampler, DestroySampler, CreateBufferView, DestroyBufferView,
+-    CreateLayout, DestroyLayout, CreatePool, DestroyPool, ResetPool, Allocate, Free, Update,
++    CreateLayout, DestroyLayout, CreatePool, DestroyPool, ResetPool, Allocate, Free, Update, QueryLayout,
+ };
+ struct DescriptorReq {
+     u64 device, object;
+@@ -338,7 +338,7 @@
+     u32 format, reserved;
+ };
+ struct LayoutBindingWire {
+-    u32 binding, type, count, stages, immutable, reserved;
++    u32 binding, type, count, stages, immutable;
+ };
+ struct DescriptorWrite {
+     u64 set;
+@@ -356,7 +356,10 @@
+     u32 first, count, offsets, bind_point;
+ };
+ static_assert(sizeof(DescriptorReq) == 32 && sizeof(DescriptorReply) == 8);
+-static_assert(sizeof(SamplerWire) == 60 && sizeof(BufferViewWire) == 24 && sizeof(LayoutBindingWire) == 24);
++static_assert(sizeof(SamplerWire) == 60 && sizeof(BufferViewWire) == 24 && sizeof(LayoutBindingWire) == 20);
++// Every slot may have its own binding and immutable sampler. A guaranteed
++// layout must fit in one request even in that worst case.
++static_assert(sizeof(DescriptorReq) + kMaxSlotsPerSet * (sizeof(LayoutBindingWire) + sizeof(u64)) <= kMaxQueryBytes);
+ static_assert(sizeof(DescriptorWrite) == 24 && sizeof(DescriptorValue) == 24 && sizeof(DescriptorCopy) == 40);
+ static_assert(sizeof(DescriptorBind) == 24);
+ static_assert(sizeof(DescriptorReq) + sizeof(DescriptorWrite) + kMaxSlotsPerSet * sizeof(DescriptorValue) <= kMaxQueryBytes);
+@@ -558,18 +561,25 @@
+ constexpr u32 kMaintenance2 = 1u << 7;
+ constexpr u32 kImageFormatList = 1u << 8;
+ constexpr u32 kMutableSwapchain = 1u << 9;
++constexpr u32 kMaintenance3 = 1u << 10;
+ constexpr u32 kMutableDependencies = kSwapchain | kMaintenance2 | kImageFormatList;
+ constexpr u32 kImageCreateMutableFormat = 0x08;
+ constexpr u32 kImageCreateBlockTexelViewCompatible = 0x80;
+ constexpr u32 kImageCreateExtendedUsage = 0x100;
+ constexpr u32 kImageCreateAlias = 0x400;
+ constexpr u32 kImageCreate2DArrayCompatible = 0x20;
++struct Maintenance3Limits {
++    u64 max_allocation;
++    u32 guaranteed_slots, reserved;
++};
++static_assert(sizeof(Maintenance3Limits) == 16);
+ struct PhysicalDeviceInfo {
+     u64 handle;
+     u32 extensions, point_clipping;
+     PresentSupport present;
+-};
+-static_assert(sizeof(PhysicalDeviceInfo) == 32);
++    Maintenance3Limits maintenance3;
++};
++static_assert(sizeof(PhysicalDeviceInfo) == 48);
+ 
+ // The kernel, never the application, requests this one-shot descriptor
+ // after CreatePresentBuffer. ControlHeader::arg carries the full buffer ID.
+diff --git a/driver/vulkan/cube_array.hpp b/driver/vulkan/cube_array.hpp
+--- a/driver/vulkan/cube_array.hpp
++++ b/driver/vulkan/cube_array.hpp
+@@ -158,8 +158,10 @@
+         return it != fields.end() && it->binding == index ? &*it : nullptr;
+     }
+ 
+-    VkResult create(VkDevice device, const Support& support, VkDescriptorSetLayoutCreateInfo& ci,
+-                    VkDescriptorSetLayout& result) const {
++    // Query exactly the expanded native layout used at creation, including
++    // the variable descriptor count. Queries never allocate a native handle.
++    VkResult check_or_create(VkDevice device, const Support& support, VkDescriptorSetLayoutCreateInfo ci,
++                             VkDescriptorSetLayout* result) const {
+         std::vector<VkDescriptorBindingFlags> flags(ci.bindingCount);
+         flags.back() = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+         VkDescriptorSetLayoutBindingFlagsCreateInfo extra{};
+@@ -174,7 +176,7 @@
+         check.pNext = &variable;
+         support.query(device, &ci, &check);
+         if (!check.supported || variable.maxVariableDescriptorCount < capacity) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-        return vkCreateDescriptorSetLayout(device, &ci, nullptr, &result);
++        return result ? vkCreateDescriptorSetLayout(device, &ci, nullptr, result) : VK_SUCCESS;
+     }
+ };
+ 
+diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
+--- a/driver/vulkan/descriptors.hpp
++++ b/driver/vulkan/descriptors.hpp
+@@ -273,8 +273,11 @@
+         return 0;
+     }
+ 
+-    i32 create_layout(VkDevice device, const DescriptorReq& req, RecordReader r, std::vector<u8>& out,
+-                      const VkPhysicalDeviceFeatures& enabled, const cube_array::Support* shadow) {
++    i32 layout_request(VkDevice device, const DescriptorReq& req, RecordReader r, std::vector<u8>& out,
++                       const VkPhysicalDeviceFeatures& enabled, const cube_array::Support* shadow,
++                       PFN_vkGetDescriptorSetLayoutSupport query) {
++        const bool check = req.op == DescriptorOp::QueryLayout;
++        if (check && !query) return reply(out, VK_ERROR_EXTENSION_NOT_PRESENT);
+         if (req.count > r.left / sizeof(LayoutBindingWire)) return -1;
+         auto st = std::make_shared<Layout>();
+         st->owner_device = req.device;
+@@ -308,19 +311,27 @@
+             }
+         }
+         if (r.left) return -1;
+-        st->index(enabled);
++        if (!check) st->index(enabled);
+         if (shadow && std::any_of(bindings.begin(), bindings.end(), [](auto& b) {
+                 return b.descriptorCount && (b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                                               b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+             })) {
+             st->shadow = std::make_shared<cube_array::Layout>();
+-            if (!st->shadow->configure(bindings, *shadow)) return reply(out, VK_ERROR_OUT_OF_DEVICE_MEMORY, 0, 1);
++            if (!st->shadow->configure(bindings, *shadow))
++                return reply(out, VK_ERROR_OUT_OF_DEVICE_MEMORY, 0, check ? 0 : 1);
+         }
+         VkDescriptorSetLayoutCreateInfo ci{};
+         ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+         ci.bindingCount = u32(bindings.size());
+         ci.pBindings = bindings.data();
+-        auto rc = st->shadow ? st->shadow->create(device, *shadow, ci, st->object) :
++        if (check) {
++            if (st->shadow) return reply(out, st->shadow->check_or_create(device, *shadow, ci, nullptr));
++            VkDescriptorSetLayoutSupport support{};
++            support.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
++            query(device, &ci, &support);
++            return reply(out, support.supported ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT);
++        }
++        auto rc = st->shadow ? st->shadow->check_or_create(device, *shadow, ci, &st->object) :
+                                vkCreateDescriptorSetLayout(device, &ci, nullptr, &st->object);
+         if (rc != VK_SUCCESS) st->object = VK_NULL_HANDLE;
+         return reply(out, rc, rc == VK_SUCCESS ? layouts.insert(st) : 0, 1);
+@@ -527,9 +538,11 @@
+             auto rc = vkCreateBufferView(device, &ci, nullptr, &st->object);
+             return reply(out, rc, rc == VK_SUCCESS ? views.insert(st) : 0, 1);
+         }
++        case DescriptorOp::QueryLayout:
+         case DescriptorOp::CreateLayout:
+-            return create_layout(device, req, r, out, owner->enabled,
+-                                 owner->enabled.imageCubeArray && owner->physical->shadow ? &owner->physical->shadow : nullptr);
++            return layout_request(device, req, r, out, owner->enabled,
++                                  owner->enabled.imageCubeArray && owner->physical->shadow ? &owner->physical->shadow : nullptr,
++                                  (owner->extensions & kMaintenance3) ? owner->physical->layout_support : nullptr);
+         case DescriptorOp::CreatePool: {
+             static_assert(sizeof(VkDescriptorPoolSize) == 8);
+             std::vector<VkDescriptorPoolSize> sizes;
+diff --git a/driver/vulkan/icd_descriptors.hpp b/driver/vulkan/icd_descriptors.hpp
+--- a/driver/vulkan/icd_descriptors.hpp
++++ b/driver/vulkan/icd_descriptors.hpp
+@@ -127,26 +127,47 @@
+     return query.submit(out, 1);
+ }
+ 
+-VkResult VKAPI_CALL pnt_vkCreateDescriptorSetLayout(VkInstance device, const VkDescriptorSetLayoutCreateInfoAbi* ci,
+-                                                   const void*, uint64_t* out) {
++struct VkDescriptorSetLayoutSupportAbi {
++    uint32_t sType;
++    void* pNext;
++    VkBool32 supported;
++};
++
++// Layout creation and support queries share the same wire representation.
++// Empty bindings are reserved holes and consume no descriptor slots.
++VkResult layout_request(VkInstance device, const VkDescriptorSetLayoutCreateInfoAbi* ci, uint64_t* out) {
+     using namespace pntvk;
+-    if (!device || !ci || !out || (ci->bindingCount && !ci->pBindings)) return VK_ERROR_INITIALIZATION_FAILED;
+-    *out = 0;
++    if (!device || !ci || (ci->bindingCount && !ci->pBindings)) return VK_ERROR_INITIALIZATION_FAILED;
+     if (ci->flags) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    DescriptorQuery query(device, DescriptorOp::CreateLayout);
+-    query.header.count = ci->bindingCount;
++    DescriptorQuery query(device, out ? DescriptorOp::CreateLayout : DescriptorOp::QueryLayout);
+     uint32_t slots = 0;
+     for (uint32_t i = 0; i < ci->bindingCount; ++i) {
+         const auto& b = ci->pBindings[i];
+-        if (b.descriptorCount && !supported_descriptor(b.descriptorType)) return VK_ERROR_FEATURE_NOT_PRESENT;
++        if (!b.descriptorCount) continue;
++        if (!supported_descriptor(b.descriptorType)) return VK_ERROR_FEATURE_NOT_PRESENT;
+         if (b.descriptorCount > kMaxSlotsPerSet - slots) return VK_ERROR_OUT_OF_HOST_MEMORY;
+         slots += b.descriptorCount;
+-        const bool immutable = b.descriptorCount && b.descriptorType <= 1 && b.pImmutableSamplers;
+-        query.append(LayoutBindingWire{b.binding, b.descriptorType, b.descriptorCount, b.stageFlags, immutable, 0});
++        ++query.header.count;
++        const bool immutable = b.descriptorType <= 1 && b.pImmutableSamplers;
++        query.append(LayoutBindingWire{b.binding, b.descriptorType, b.descriptorCount, b.stageFlags, immutable});
+         if (immutable) query.append_bytes(b.pImmutableSamplers, uint64_t(b.descriptorCount) * sizeof(uint64_t));
+         if (query.status != VK_SUCCESS) return query.status;
+     }
+-    const auto rc = query.submit(out, 1);
++    return query.submit(out, out ? 1 : 0);
++}
++
++void VKAPI_CALL pnt_vkGetDescriptorSetLayoutSupportKHR(VkInstance device, const VkDescriptorSetLayoutCreateInfoAbi* ci,
++                                                      VkDescriptorSetLayoutSupportAbi* out) {
++    if (!out) return;
++    const auto* dev = static_cast<const DeviceObject*>(device);
++    out->supported = dev && (dev->extensions & pntvk::kMaintenance3) && layout_request(device, ci, nullptr) == VK_SUCCESS;
++}
++
++VkResult VKAPI_CALL pnt_vkCreateDescriptorSetLayout(VkInstance device, const VkDescriptorSetLayoutCreateInfoAbi* ci,
++                                                   const void*, uint64_t* out) {
++    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    const auto rc = layout_request(device, ci, out);
+     if (rc == VK_SUCCESS) {
+         DescriptorBudget budget{};
+         budget.sets = 1;
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -167,6 +167,7 @@
+ 
+ struct PhysicalObject : DispatchableObject {
+     uint32_t point_clipping = 0;
++    pntvk::Maintenance3Limits maintenance3{};
+     uint32_t extensions = 0;
+     pntvk::PresentSupport support{};
+ };
+@@ -420,6 +421,16 @@
+ 
+ #include "icd_query.hpp"
+ #include "icd_descriptors.hpp"
++// A device extension with an unmet instance dependency must not be
++// enumerated. Use the same filtered mask for GIPA and device creation.
++uint32_t supported_device_extensions(const InstanceObject& instance, const pntvk::PhysicalDeviceInfo& gpu) {
++    uint32_t bits = gpu.extensions;
++    if (!instance.properties2) bits &= ~pntvk::kMaintenance3;
++    if (instance.surface && gpu.present.formats) bits |= pntvk::kSwapchain;
++    else bits &= ~(pntvk::kSwapchain | pntvk::kMutableSwapchain);
++    return bits;
++}
++
+ // GIPA exposes a device extension command when at least one physical
+ // device supports it. GDPA checks the logical device's enabled set instead.
+ // Query only on an actual extension lookup, independently of surface support.
+@@ -428,10 +439,8 @@
+         auto* c = get_client();
+         std::vector<pntvk::PhysicalDeviceInfo> devices;
+         if (!c || !c->enumerate_physical_devices(devices)) return;
+-        for (const auto& gpu : devices) {
+-            instance.available_device_extensions |= gpu.extensions;
+-            if (gpu.present.formats) instance.available_device_extensions |= pntvk::kSwapchain;
+-        }
++        for (const auto& gpu : devices)
++            instance.available_device_extensions |= supported_device_extensions(instance, gpu);
+     });
+     return (instance.available_device_extensions & bit) != 0;
+ }
+@@ -516,11 +525,8 @@
+     {pntvk::kMaintenance2, {"VK_KHR_maintenance2", 1}},
+     {pntvk::kImageFormatList, {"VK_KHR_image_format_list", 1}},
+     {pntvk::kMutableSwapchain, {"VK_KHR_swapchain_mutable_format", 1}},
+-};
+-
+-uint32_t supported_device_extensions(const PhysicalObject& gpu) {
+-    return gpu.extensions | (gpu.support.formats ? pntvk::kSwapchain : 0u);
+-}
++    {pntvk::kMaintenance3, {"VK_KHR_maintenance3", 1}},
++};
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+                                                            VkExtensionProperties* out) {
+@@ -528,7 +534,7 @@
+     if (!pd) return VK_ERROR_DEVICE_LOST;
+     const auto* gpu = static_cast<const PhysicalObject*>(pd);
+     VkExtensionProperties extensions[std::size(device_exts)];
+-    const uint32_t supported = supported_device_extensions(*gpu);
++    const uint32_t supported = gpu->extensions;
+     uint32_t n = 0;
+     for (const auto& ext : device_exts)
+         if (supported & ext.bit) extensions[n++] = ext.properties;
+@@ -578,7 +584,8 @@
+             physicals[i] = std::make_unique<PhysicalObject>();
+             physicals[i]->instance = instance;
+             physicals[i]->remote_handle = devices[i].handle;
+-            physicals[i]->extensions = devices[i].extensions;
++            physicals[i]->extensions = supported_device_extensions(*static_cast<InstanceObject*>(instance), devices[i]);
++            physicals[i]->maintenance3 = devices[i].maintenance3;
+             physicals[i]->point_clipping = devices[i].point_clipping;
+             physicals[i]->support = devices[i].present;
+         }
+@@ -827,7 +834,7 @@
+                     break;
+                 }
+             }
+-            if (!(supported_device_extensions(*gpu) & bit)) return VK_ERROR_EXTENSION_NOT_PRESENT;
++            if (!(gpu->extensions & bit)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+             if (bit == pntvk::kSwapchain) {
+                 if (!instance || !instance->surface) return VK_ERROR_EXTENSION_NOT_PRESENT;
+                 caps = gpu->support;
+@@ -1927,6 +1934,8 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetScissor);
+     auto* dev = static_cast<DeviceObject*>(device);
+     if (!dev) return nullptr;
++    if (!std::strcmp(name, "vkGetDescriptorSetLayoutSupportKHR") && (dev->extensions & pntvk::kMaintenance3))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDescriptorSetLayoutSupportKHR);
+     if (!std::strcmp(name, "vkTrimCommandPoolKHR") && (dev->extensions & pntvk::kMaintenance1))
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkTrimCommandPoolKHR);
+     if (dev->extensions & pntvk::kMemoryRequirements2)
+@@ -1972,6 +1981,8 @@
+             return reinterpret_cast<PFN_vkVoidFunction>(wsi::destroy_surface);
+     }
+     if (instance) {
++        if (!std::strcmp(name, "vkGetDescriptorSetLayoutSupportKHR") && extension_available(*instance, pntvk::kMaintenance3))
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDescriptorSetLayoutSupportKHR);
+         if (!std::strcmp(name, "vkTrimCommandPoolKHR") && extension_available(*instance, pntvk::kMaintenance1))
+             return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkTrimCommandPoolKHR);
+         if (auto fn = memory_requirements_proc(name))
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -37,6 +37,13 @@
+     VkPhysicalDeviceMemoryProperties memoryProperties;
+ };
+ 
++struct VkPhysicalDeviceMaintenance3PropertiesAbi {
++    uint32_t sType;
++    void* pNext;
++    uint32_t maxPerSetDescriptors;
++    VkDeviceSize maxMemoryAllocationSize;
++};
++constexpr uint32_t kMaintenance3Properties = 1000168000;
+ struct VkPhysicalDevicePointClippingPropertiesAbi {
+     uint32_t sType;
+     void* pNext;
+@@ -103,10 +110,15 @@
+     if (!out) return;
+     pnt_vkGetPhysicalDeviceProperties(pd, &out->properties);
+     auto* physical = static_cast<const PhysicalObject*>(pd);
+-    if (!physical || !(physical->extensions & pntvk::kMaintenance2)) return;
++    if (!physical) return;
+     using feature_chain::Header;
+     for (auto* node = static_cast<Header*>(out->pNext); node; node = static_cast<Header*>(node->pNext)) {
+-        if (node->sType == kPointClipping)
++        if (node->sType == kMaintenance3Properties && (physical->extensions & pntvk::kMaintenance3)) {
++            auto* limits = reinterpret_cast<VkPhysicalDeviceMaintenance3PropertiesAbi*>(node);
++            limits->maxPerSetDescriptors = physical->maintenance3.guaranteed_slots;
++            limits->maxMemoryAllocationSize = physical->maintenance3.max_allocation;
++        }
++        if (node->sType == kPointClipping && (physical->extensions & pntvk::kMaintenance2))
+             reinterpret_cast<VkPhysicalDevicePointClippingPropertiesAbi*>(node)->pointClippingBehavior =
+                 physical->point_clipping;
+     }
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -119,6 +119,8 @@
+     VkPhysicalDeviceFeatures features{};
+     u32 extensions = 0;
+     u32 point_clipping = 0;
++    PFN_vkGetDescriptorSetLayoutSupport layout_support = nullptr;
++    Maintenance3Limits maintenance3{};
+     draw_parameters::Support draw_parameters;
+     VkPhysicalDeviceMemoryProperties memory{};
+     u32 graphics_family = 0;
+@@ -446,10 +448,17 @@
+                     VkPhysicalDevicePointClippingProperties clipping{};
+                     clipping.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES;
+                     clipping.pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_MAX_ENUM;
++                    VkPhysicalDeviceMaintenance3Properties limits{};
++                    limits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
++                    clipping.pNext = &limits;
+                     VkPhysicalDeviceProperties2 details{};
+                     details.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                     details.pNext = &clipping;
+                     properties(pd, &details);
++                    st->layout_support = reinterpret_cast<PFN_vkGetDescriptorSetLayoutSupport>(
++                        vkGetInstanceProcAddr(instance, "vkGetDescriptorSetLayoutSupport"));
++                    st->maintenance3.max_allocation = std::min<u64>(limits.maxMemoryAllocationSize, kMaxMemoryMapBytes);
++                    st->maintenance3.guaranteed_slots = limits.maxPerSetDescriptors;
+                     if (clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES ||
+                         clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY) {
+                         st->extensions |= kMaintenance2;
+@@ -461,6 +470,14 @@
+                 st->shadow.probe(instance, pd, st->props.limits, features2);
+                 st->features.imageCubeArray = bool(st->shadow);
+             }
++            // The physical guarantee must hold even on logical devices
++            // that opt into the private cube-array binding. Larger layouts
++            // can still be queried individually, without pipeline limits.
++            auto& slots = st->maintenance3.guaranteed_slots;
++            if (st->shadow) slots = std::min(st->shadow.sampled, slots / (1 + st->shadow.stride));
++            slots = std::min(slots, kMaxSlotsPerSet);
++            if (st->layout_support && slots >= 1024 && st->maintenance3.max_allocation >= (1ull << 30))
++                st->extensions |= kMaintenance3;
+             if (features2 && st->props.apiVersion >= VK_API_VERSION_1_1) {
+                 VkPhysicalDeviceShaderDrawParametersFeatures draw{};
+                 draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+@@ -924,7 +941,7 @@
+                     auto pd = physicals.get(h);
+                     const auto caps = present_support(*pd);
+                     if (mutable_swapchain(*pd, caps)) pd->extensions |= kMutableSwapchain;
+-                    device_info.push_back({h, pd->extensions, pd->point_clipping, caps});
++                    device_info.push_back({h, pd->extensions, pd->point_clipping, caps, pd->maintenance3});
+                 }
+             }
+             out.resize(device_info.size() * sizeof(PhysicalDeviceInfo));

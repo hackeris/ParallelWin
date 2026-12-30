@@ -91,6 +91,7 @@ LOCAL = {
     "vulkan-memory2": ((), "Memory2 dedicated transfers 8192 pixels, 0 mismatches"),
     "vulkan-bind2": ((), "Bind2 4097 buffers, 2 aliased images, 0 mismatches"),
     "vulkan-stage-writes": ((), "results, 0 mismatches"),
+    "vulkan-maintenance3": ((), "Maintenance3 descriptor limits and layout queries OK"),
     "vulkan-depth": ((), "4096 pixels, 0 mismatches, depth-only, stencil, clear and padded readback"),
     "vulkan-depth-regions": ((), "layers=3 round=1 checked=8388608 mismatches=0"),
     "vulkan-msaa": ((), "8192 pixels, 0 mismatches"),
