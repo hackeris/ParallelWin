@@ -32,7 +32,8 @@ static void pump() {
 }
 
 int main(int argc, char** argv) {
-    const bool loader = argc == 2 && !std::strcmp(argv[1], "loader");
+    const bool transfer = argc == 2 && !std::strcmp(argv[1], "transfer");
+    const bool loader = transfer || (argc == 2 && !std::strcmp(argv[1], "loader"));
     std::setbuf(stdout, nullptr);
 #ifdef __x86_64__
     constexpr auto driver = L"pntvk64.dll";
@@ -157,6 +158,8 @@ int main(int argc, char** argv) {
     DEVICE(vkEndCommandBuffer);
     DEVICE(vkCmdBeginRenderPass);
     DEVICE(vkCmdEndRenderPass);
+    DEVICE(vkCmdPipelineBarrier);
+    DEVICE(vkCmdClearColorImage);
     DEVICE(vkQueueSubmit);
 
     VkQueue queue{};
@@ -180,7 +183,8 @@ int main(int argc, char** argv) {
         VkSurfaceCapabilitiesKHR caps{};
         OK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface, &caps));
         const auto size = caps.currentExtent;
-        EXPECT(size.width && size.height && (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+        const auto usage = transfer ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        EXPECT(size.width && size.height && (caps.supportedUsageFlags & usage));
         std::printf("WSI %ux%u format=%u\n",size.width,size.height,unsigned(fmt.format));
         VkSwapchainCreateInfoKHR sc{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         sc.surface = surface;
@@ -189,7 +193,7 @@ int main(int argc, char** argv) {
         sc.imageColorSpace = fmt.colorSpace;
         sc.imageExtent = size;
         sc.imageArrayLayers = 1;
-        sc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        sc.imageUsage = usage;
         sc.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         sc.preTransform = caps.currentTransform;
         sc.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -227,7 +231,7 @@ int main(int argc, char** argv) {
         render.subpassCount = 1;
         render.pSubpasses = &sub;
         VkRenderPass pass{};
-        OK(vkCreateRenderPass(device, &render, nullptr, &pass));
+        if (!transfer) OK(vkCreateRenderPass(device, &render, nullptr, &pass));
 
         for (unsigned frame = 0; frame < 4; ++frame) {
             uint32_t index = UINT32_MAX;
@@ -244,7 +248,7 @@ int main(int argc, char** argv) {
             vi.format = fmt.format;
             vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             VkImageView view{};
-            OK(vkCreateImageView(device, &vi, nullptr, &view));
+            if (!transfer) OK(vkCreateImageView(device, &vi, nullptr, &view));
             VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
             fb.renderPass = pass;
             fb.attachmentCount = 1;
@@ -253,7 +257,7 @@ int main(int argc, char** argv) {
             fb.height = size.height;
             fb.layers = 1;
             VkFramebuffer buffer{};
-            OK(vkCreateFramebuffer(device, &fb, nullptr, &buffer));
+            if (!transfer) OK(vkCreateFramebuffer(device, &fb, nullptr, &buffer));
 
             VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
             alloc.commandPool = pool;
@@ -265,16 +269,35 @@ int main(int argc, char** argv) {
             VkClearValue clear{};
             clear.color.float32[frame % 3] = 1.0f;
             clear.color.float32[3] = 1.0f;
-            VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-            bi.renderPass = pass;
-            bi.framebuffer = buffer;
-            bi.renderArea.extent = size;
-            bi.clearValueCount = 1;
-            bi.pClearValues = &clear;
-            vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
-            vkCmdEndRenderPass(cmd);
+            if (transfer) {
+                VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier.image = images[index];
+                barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &barrier);
+                vkCmdClearColorImage(cmd, images[index], barrier.newLayout, &clear.color, 1, &barrier.subresourceRange);
+                barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                barrier.dstAccessMask = 0;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &barrier);
+            } else {
+                VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                bi.renderPass = pass;
+                bi.framebuffer = buffer;
+                bi.renderArea.extent = size;
+                bi.clearValueCount = 1;
+                bi.pClearValues = &clear;
+                vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdEndRenderPass(cmd);
+            }
             OK(vkEndCommandBuffer(cmd));
-            VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            VkPipelineStageFlags stage = transfer ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
             VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submit.waitSemaphoreCount = useFence ? 0 : 1;
             submit.pWaitSemaphores = &ready;
@@ -318,10 +341,10 @@ int main(int argc, char** argv) {
 
             OK(vkDeviceWaitIdle(device));
             vkFreeCommandBuffers(device, pool, 1, &cmd);
-            vkDestroyFramebuffer(device, buffer, nullptr);
-            vkDestroyImageView(device, view, nullptr);
+            if (buffer) vkDestroyFramebuffer(device, buffer, nullptr);
+            if (view) vkDestroyImageView(device, view, nullptr);
         }
-        vkDestroyRenderPass(device, pass, nullptr);
+        if (pass) vkDestroyRenderPass(device, pass, nullptr);
     }
     EXPECT(DestroyWindow(hwnd));
     VkSurfaceCapabilitiesKHR finalCaps{};
