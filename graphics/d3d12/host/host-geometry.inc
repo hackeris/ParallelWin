@@ -190,7 +190,7 @@ static HRESULT preserve_upload(struct slot *s, unsigned begin, unsigned end) {
                     last -= span->offset + size - end;
             }
             size = last - first;
-            if (size > MAX_LIVE_BYTES - allocated)
+            if (!can_charge(size))
                 return E_OUTOFMEMORY;
             struct upload_source *copy = malloc(sizeof(*copy) + size);
             if (!copy)

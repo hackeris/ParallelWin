@@ -131,6 +131,8 @@ python3 tests/wine-d3d11.py build
 
 呈现时，vkd3d 将交换链图像复制到与 win32k 共享的鸿蒙原生缓冲区，GPU 按实际行宽写入。这样可以省去 CPU 逐行去除填充和复制整帧的步骤。设备或组件不支持共享时，使用 D3D12 读回堆。两条路径都会等待 GPU 完成，再将画面绘制到窗口。
 
+非压缩、仅供采样的彩色纹理允许使用设备支持的长边，像素数仍限制在 4096 × 4096 以内。渲染目标和深度缓冲的单边上限仍为 4096。单进程资源记账超过 192 MiB 时，驱动根据系统可用内存、普通纹理可用的本地堆和可选的 Vulkan 内存预算按需放行，最多 1 GiB。该上限不包含游戏自身的内存和驱动内部的全部开销。
+
 - `pw12.exe` 验证设备、队列、资源和同步。`pw12-draw.exe` 进一步验证绘制、多个渲染目标、描述符复制、资源复制和命令包复用。每次运行后查看同目录的 `pw12.log`。
 - `pw12-draw.exe --placed` 在同一默认堆放置两张采样纹理，检查堆对象释放、复制队列和跨队列读回。`flip.exe --copy-queue` 验证交换链拒绝复制队列，随后以直接队列呈现。
 - `python3 tests/d3d12/build-city.py --small-resources` 构建微软 D3D12SmallResources。在 `out/d3d12-small` 对应架构目录运行 `check-small.exe --require-local`，测试 77 张棋盘格纹理从放置资源切到独立分配，再切回放置资源。成功标记为 `D3D12_SMALL_OK`。目前支持在默认堆中放置不重叠的单层采样纹理，实际对齐以设备返回值为准。
@@ -149,6 +151,7 @@ python3 tests/wine-d3d11.py build
 - `python3 tests/d3d12/build-imgui.py` 构建 Dear ImGui 的 Win32 示例和离屏测试，也可用 `IMGUI_SRC` 指定源码目录。在 `out/d3d12-imgui` 的对应架构目录中运行 `gui.exe`，检查 `gui.log`，再运行 `imgui.exe` 验证输入、拖动和颜色变化。
 - `python3 tests/d3d12/build-nuklear.py` 构建 Nuklear 的 Direct3D 12 示例，可用 `NUKLEAR_SRC` 指定源码目录。在 `out/d3d12-nuklear` 的对应架构目录中运行 `check-nuklear.exe` 验证菜单展开、收起和像素变化。使用实验 DLL 运行 `check-indices.exe` 验证无界纹理表的两个有效槽位。未写入的槽位和越界下标应在提交绘制前被拒绝。
 - 运行 `tests/d3d12/build-stream-latency.sh` 后，在 `out/d3d12-stream` 的对应架构目录中执行 `stream.exe`。它用三种不同大小的缓冲区测试上传，通过 GPU 复制并回读核对内容，成功时输出 `D3D12_STREAM_OK`。设置 `D3D12_BASE_LIBS` 指向另一组按架构存放的 DLL，即可在 `base` 子目录中运行同一测试进行对照。`publish_median_us` 和 `publish_p95_us` 只统计 `Unmap` 耗时，`write_publish_median_us` 还包括应用写入数据的时间。
+- `python3 tests/d3d12/build-cdda.py` 校验并解压原版 x64《大灾变：黑暗之日》。可用 `CDDA_ARCHIVE` 指定离线 ZIP。在 `out/d3d12-cdda/x86_64` 运行 `check-cdda.exe`，测试自带的 RetroDays 贴图，也可加 `--ultimate` 测默认高清贴图。程序为每次测试创建独立目录，检查本地驱动、SDL 的实际渲染器、主菜单、教程画面、按键后场景移动一格及正常退出。成功标记为 `D3D12_CDDA_OK`。
 - `python3 tests/d3d12/build-powder.py` 准备原版 The Powder Toy 和独立测试程序。可用 `POWDER_BIN_DIR` 指向已下载的上游发行文件。在 `out/d3d12-powder` 的对应架构目录中运行 `check-powder.exe`。测试程序使用独立配置离线启动游戏，让 SDL2 选择 D3D12，检查模块、工具栏颜色、画笔轨迹与粉尘下落，成功时输出 `D3D12_POWDER_OK`。
 
 硬件路径目前只覆盖部分命令和资源组合。样例通过不能推断完整特性级别或游戏兼容性。普通应用无需安装这些 DLL。

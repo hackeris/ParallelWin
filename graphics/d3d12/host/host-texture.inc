@@ -9,8 +9,8 @@ static int valid_sampler(const D3D12_STATIC_SAMPLER_DESC *s) {
            s->AddressU >= D3D12_TEXTURE_ADDRESS_MODE_WRAP && s->AddressU <= D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
            s->AddressV >= D3D12_TEXTURE_ADDRESS_MODE_WRAP && s->AddressV <= D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
            s->AddressW >= D3D12_TEXTURE_ADDRESS_MODE_WRAP && s->AddressW <= D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
-           s->ComparisonFunc >= D3D12_COMPARISON_FUNC_NEVER &&
-           s->ComparisonFunc <= D3D12_COMPARISON_FUNC_ALWAYS &&
+           /* NONE (0) is valid for non-comparison filters. */
+           (unsigned)s->ComparisonFunc <= D3D12_COMPARISON_FUNC_ALWAYS &&
            s->BorderColor >= D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK &&
            s->BorderColor <= D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE && isfinite(s->MinLOD) &&
            isfinite(s->MaxLOD) && s->MinLOD <= s->MaxLOD && isfinite(s->MipLODBias) &&

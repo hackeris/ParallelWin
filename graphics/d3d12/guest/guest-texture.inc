@@ -375,8 +375,9 @@ static BOOL encode_sampler(struct pw12_sampler *value, const D3D12_SAMPLER_DESC 
         desc->AddressV > D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
         desc->AddressW < D3D12_TEXTURE_ADDRESS_MODE_WRAP ||
         desc->AddressW > D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
-        desc->ComparisonFunc < D3D12_COMPARISON_FUNC_NEVER ||
-        desc->ComparisonFunc > D3D12_COMPARISON_FUNC_ALWAYS || !isfinite(desc->MinLOD) ||
+        /* Newer SDKs name zero COMPARISON_FUNC_NONE. This path accepts
+         * only non-comparison filters, so the comparison is disabled. */
+        (unsigned)desc->ComparisonFunc > D3D12_COMPARISON_FUNC_ALWAYS || !isfinite(desc->MinLOD) ||
         !isfinite(desc->MaxLOD) || desc->MinLOD > desc->MaxLOD || !isfinite(desc->MipLODBias) ||
         fabsf(desc->MipLODBias) > 15.99f || desc->MaxAnisotropy > 16)
         return FALSE;

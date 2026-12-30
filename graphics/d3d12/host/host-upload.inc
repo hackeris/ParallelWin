@@ -35,7 +35,7 @@ static int upload_known(const struct slot *s, unsigned begin, unsigned end) {
 }
 static HRESULT sparse_upload(struct slot *s) {
     unsigned size = (s->w + 7u) / 8u;
-    if (size > MAX_LIVE_BYTES - allocated)
+    if (!can_charge(size))
         return E_OUTOFMEMORY;
     s->initialized = calloc(size, 1);
     if (!s->initialized)
@@ -62,8 +62,8 @@ static int valid_update(const struct slot *s, uint64_t offset, unsigned size, st
         return !rows.width && size <= s->w - offset;
     /* The placed footprint is aligned separately. A selected rectangle
      * inside an R8 texture can start and end at any byte within its row. */
-    if ((rows.pitch & 255) || !rows.width || rows.width >= rows.pitch || rows.width > PW12_MAX_DIMENSION * 4 ||
-        size % rows.width || size / rows.width > PW12_MAX_DIMENSION)
+    if ((rows.pitch & 255) || !rows.width || rows.width >= rows.pitch || rows.width > PW12_MAX_ATLAS_EDGE * 4 ||
+        size % rows.width || size / rows.width > PW12_MAX_ATLAS_EDGE)
         return 0;
     return (uint64_t)(size / rows.width - 1) * rows.pitch + rows.width <= s->w - offset;
 }

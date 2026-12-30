@@ -129,7 +129,7 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
             return OUT_OF_SCOPE;
     int depth_only = !r->a[1];
     if (depth_only &&
-        (!(depth_features & PW12_DEPTH_ONLY) || r->a[3] || r->a[7] || !(r->a[5] & PW12_PSO_DEPTH) ||
+        (!(image_features & PW12_DEPTH_ONLY) || r->a[3] || r->a[7] || !(r->a[5] & PW12_PSO_DEPTH) ||
          (r->a[5] & (PW12_PSO_BLEND | PW12_PSO_INDEPENDENT_BLEND | PW12_PSO_MRT))))
         return E_INVALIDARG;
     if ((!depth_only && !valid_color(r->a[1])) || r->a[2] > bytes || r->a[3] > bytes - r->a[2] ||

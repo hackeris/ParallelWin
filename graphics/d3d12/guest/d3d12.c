@@ -801,9 +801,9 @@ static BOOL simple_resource(const D3D12_RESOURCE_DESC *d) {
             (d->Format == DXGI_FORMAT_D32_FLOAT && d->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)) &&
            d->SampleDesc.Count == 1 && !d->SampleDesc.Quality;
 }
-static BOOL valid_image(const D3D12_RESOURCE_DESC *d) {
+static BOOL valid_image(const D3D12_RESOURCE_DESC *d, unsigned features) {
     return simple_resource(d) && d->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-           d->Width <= PW12_MAX_DIMENSION && d->Height <= PW12_MAX_DIMENSION &&
+           pw12_image_extent(d->Width, d->Height, d->Format, !d->Flags, features) &&
            d->Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
            (valid_color(d->Format) ||
             (!d->Flags && compressed_block(d->Format) && !((d->Width | d->Height) & 3u))) &&
@@ -922,7 +922,7 @@ static HRESULT create_resource(ID3D12Device *This, const D3D12_HEAP_PROPERTIES *
             r.a[6] = 1;
             memcpy(r.a + 7, &optimized_clear_value->DepthStencil.Depth, sizeof(float));
         }
-    } else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && valid_image(desc)) {
+    } else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && valid_image(desc, O->dev.features)) {
         BOOL sampled = desc->Flags == D3D12_RESOURCE_FLAG_NONE;
         if (compressed_block(desc->Format) && !(O->dev.sampled_blocks & compressed_bit(desc->Format)))
             return UNSUPPORTED;
@@ -1035,7 +1035,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreatePlacedResource(ID3D12Device *This,
     if (!kind_of(heap, PW12_MEMORY_HEAP) || memory->owner != O || !desc ||
         offset >= memory->memory_heap.SizeInBytes)
         return E_INVALIDARG;
-    if (!valid_image(desc) || desc->Flags || optimized_clear_value)
+    if (!valid_image(desc, O->dev.features) || desc->Flags || optimized_clear_value)
         return UNSUPPORTED;
     UINT64 alignment = desc->Alignment ? desc->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     if (offset % alignment)
@@ -1071,7 +1071,7 @@ static void STDMETHODCALLTYPE Device_GetCopyableFootprints(ID3D12Device *This, c
             *total_bytes = desc->Width;
         return;
     }
-    if (!valid_image(desc))
+    if (!valid_image(desc, O->dev.features))
         return;
     req r = MAKE(PW12_FOOTPRINT, O->id);
     r.a[0] = (uint32_t)desc->Width;

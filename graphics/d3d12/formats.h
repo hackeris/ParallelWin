@@ -92,6 +92,20 @@ static inline unsigned format_caps(uint64_t caps, unsigned format) {
     return 0;
 }
 
+/* An elongated sprite atlas can cost less than a 4096x4096 surface.
+ * Larger attachment sizes would affect scissor, presentation and depth
+ * handling. Only allow sampled colors within the original pixel budget. */
+static inline int pw12_image_extent(uint64_t width, unsigned height, unsigned format, int sampled,
+                                    unsigned features) {
+    if (!width || !height)
+        return 0;
+    if (width <= PW12_MAX_DIMENSION && height <= PW12_MAX_DIMENSION)
+        return 1;
+    unsigned edge = (features & PW12_ATLAS_16K) ? PW12_MAX_ATLAS_EDGE : (features & PW12_ATLAS_8K) ? 8192u : 0u;
+    return sampled && valid_color(format) && width <= edge && height <= edge &&
+           width * height <= PW12_MAX_DIMENSION * PW12_MAX_DIMENSION;
+}
+
 /* Both sides reject unsupported allocation requests before asking the
  * driver about an image. A zero format denotes an untyped buffer. */
 /* The uncompressed, single-sample 2D formats accepted for small
@@ -112,7 +126,7 @@ static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_
         return a->height == 1 && a->mips == 1 &&
                ((!a->flags && a->width <= PW12_MAX_UPLOAD) ||
                 (a->flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS && a->width <= PW12_MAX_READ));
-    if (a->width > PW12_MAX_DIMENSION || a->height > PW12_MAX_DIMENSION)
+    if (!pw12_image_extent(a->width, a->height, a->format, !a->flags, features))
         return 0;
     if (a->format == DXGI_FORMAT_R32_TYPELESS)
         return (features & PW12_SAMPLED_DEPTH) && a->mips == 1 &&

@@ -4,11 +4,11 @@
 static HRESULT create_memory_heap(const request *r, struct slot *s) {
     if (!r->x)
         return E_INVALIDARG;
-    if (r->x > MAX_LIVE_BYTES)
+    if (r->x > PW12_BASE_BYTES)
         return E_OUTOFMEMORY;
     const uint64_t alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     uint64_t charge = (r->x + alignment - 1) & ~(alignment - 1);
-    if (charge > MAX_LIVE_BYTES - allocated)
+    if (!can_charge(charge))
         return E_OUTOFMEMORY;
     D3D12_HEAP_DESC desc = {
         .SizeInBytes = r->x,

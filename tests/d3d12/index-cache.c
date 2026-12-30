@@ -12,6 +12,7 @@ struct slot {
 };
 static uint64_t allocated;
 #define MAX_LIVE_BYTES (4ull << 20)
+static int can_charge(uint64_t bytes) { return bytes <= MAX_LIVE_BYTES - allocated; }
 #include "host/host-index-cache.inc"
 
 static struct index_bounds *lookup(struct slot *s, unsigned start, unsigned count, unsigned step) {

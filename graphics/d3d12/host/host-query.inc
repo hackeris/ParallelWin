@@ -11,7 +11,7 @@ static HRESULT create_queries(const request *r, struct slot *s) {
         (type != D3D12_QUERY_HEAP_TYPE_TIMESTAMP || !timestamp_queries))
         return OUT_OF_SCOPE;
     uint64_t charge = count * (sizeof(uint64_t) + 2u);
-    if (charge > MAX_LIVE_BYTES - allocated)
+    if (!can_charge(charge))
         return E_OUTOFMEMORY;
     D3D12_QUERY_HEAP_DESC d = {type, count, r->a[1]};
     s->query_heap_type = type;

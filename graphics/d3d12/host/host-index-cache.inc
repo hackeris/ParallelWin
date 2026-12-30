@@ -36,7 +36,7 @@ static int grow_index_cache(struct slot *s) {
         return 0;
     unsigned capacity = old ? 2u * old : INDEX_INITIAL;
     unsigned growth = (capacity - old) * sizeof(*s->index_cache);
-    if (growth > INDEX_BUDGET - index_bytes || growth > MAX_LIVE_BYTES - allocated)
+    if (growth > INDEX_BUDGET - index_bytes || !can_charge(growth))
         return 0;
     struct index_bounds *next = calloc(capacity, sizeof(*next));
     if (!next)

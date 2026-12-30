@@ -39,7 +39,7 @@ extern uint32_t pw12_query_features(void);
 #define OUT_OF_SCOPE ((HRESULT)0x887a0004u)
 #define LOST ((HRESULT)0x887a0005u)
 #define STILL_DRAWING ((HRESULT)0x887a000au)
-#define MAX_LIVE_BYTES (192ull << 20)
+
 typedef struct pw12_req request;
 typedef struct pw12_reply response;
 typedef struct pw12_cmd command;
@@ -125,10 +125,11 @@ static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
 static unsigned sampled_blocks, resource_views, root_word_limit;
 static int timestamp_queries;
-static unsigned depth_features;
+static unsigned image_features;
 static uint64_t typed_caps;
 extern uint32_t pw12_max_resource_views(ID3D12Device *);
-static uint64_t allocated;
+static uint64_t allocated, peak_live;
+#include "host-budget.inc"
 static int failed, started;
 static unsigned nr_dispatch, nr_submit, nr_commands;
 /* This optional export is negotiated entirely inside the daemon. Older
@@ -141,7 +142,7 @@ static uint64_t shared_bytes;
 static unsigned shared_calls;
 typedef int (*open_upload_fn)(uint64_t);
 static int open_upload(uint64_t size) {
-    if (!device || failed || upload_view || size != PW12_UPLOAD_BYTES || size > MAX_LIVE_BYTES - allocated)
+    if (!device || failed || upload_view || size != PW12_UPLOAD_BYTES || !can_charge(size))
         return -1;
     int fd = (int)syscall(SYS_memfd_create, "pw12-upload", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0)
@@ -255,12 +256,22 @@ static uint64_t ready_events(void) {
     return mask;
 }
 static bool image_usage(PFN_vkGetPhysicalDeviceImageFormatProperties images, VkPhysicalDevice physical,
-                        VkFormat vk, VkImageUsageFlags usage) {
+                        VkFormat vk, VkImageUsageFlags usage, unsigned *common_edge) {
     VkImageFormatProperties image;
     usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    return images(physical, vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &image) == VK_SUCCESS &&
-           image.maxExtent.width >= PW12_MAX_DIMENSION && image.maxExtent.height >= PW12_MAX_DIMENSION &&
-           (image.sampleCounts & VK_SAMPLE_COUNT_1_BIT);
+    if (images(physical, vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &image) != VK_SUCCESS ||
+        image.maxExtent.width < PW12_MAX_DIMENSION || image.maxExtent.height < PW12_MAX_DIMENSION ||
+        !(image.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+        return false;
+    if (common_edge) {
+        if (image.maxResourceSize < PW12_MAX_UPLOAD)
+            *common_edge = 0;
+        if (*common_edge > image.maxExtent.width)
+            *common_edge = image.maxExtent.width;
+        if (*common_edge > image.maxExtent.height)
+            *common_edge = image.maxExtent.height;
+    }
+    return true;
 }
 /* Probe the actual image combinations and tiling used by committed
  * resources. Do not inherit broader device flags for 1D, 3D, typed UAVs,
@@ -268,7 +279,8 @@ static bool image_usage(PFN_vkGetPhysicalDeviceImageFormatProperties images, VkP
 static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
     VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
     VkPhysicalDevice physical = vkd3d_get_vk_physical_device(device);
-    depth_features = 0;
+    image_features = 0;
+    unsigned common_edge = PW12_MAX_ATLAS_EDGE;
     PFN_vkGetPhysicalDeviceFormatProperties formats =
         (PFN_vkGetPhysicalDeviceFormatProperties)gpa(instance, "vkGetPhysicalDeviceFormatProperties");
     PFN_vkGetPhysicalDeviceImageFormatProperties images =
@@ -287,21 +299,21 @@ static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
         VkFormatFeatureFlags flags = props.optimalTilingFeatures;
         if (f == DXGI_FORMAT_D32_FLOAT) {
             if ((flags & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
-                image_usage(images, physical, vk, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                image_usage(images, physical, vk, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, NULL))
                 caps |= PW12_CAP_DEPTH;
             if (caps & PW12_CAP_DEPTH) {
-                depth_features |= PW12_DEPTH_ONLY;
+                image_features |= PW12_DEPTH_ONLY;
                 if ((flags & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
                     image_usage(images, physical, vk,
-                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
-                    depth_features |= PW12_SAMPLED_DEPTH;
+                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, NULL))
+                    image_features |= PW12_SAMPLED_DEPTH;
             }
         } else if (valid_color(f) && (flags & required) == required &&
-                   image_usage(images, physical, vk, VK_IMAGE_USAGE_SAMPLED_BIT)) {
+                   image_usage(images, physical, vk, VK_IMAGE_USAGE_SAMPLED_BIT, &common_edge)) {
             caps |= PW12_CAP_SAMPLE;
             if ((flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
                 image_usage(images, physical, vk,
-                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, NULL)) {
                 caps |= PW12_CAP_RTV;
                 if (flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)
                     caps |= PW12_CAP_BLEND;
@@ -312,6 +324,10 @@ static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
             caps |= PW12_CAP_VERTEX;
         typed_caps |= (uint64_t)caps << (5 * i);
     }
+    if (common_edge >= 8192)
+        image_features |= PW12_ATLAS_8K;
+    if (common_edge >= PW12_MAX_ATLAS_EDGE)
+        image_features |= PW12_ATLAS_16K;
     /* Some devices expose BC1 through BC3 while textureCompressionBC is
      * false. Test each typed format instead of the whole BC family. */
     for (unsigned f = DXGI_FORMAT_BC1_UNORM; f <= DXGI_FORMAT_BC3_UNORM_SRGB; ++f) {
@@ -323,7 +339,7 @@ static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
         VkFormatProperties props;
         formats(physical, vk, &props);
         if ((props.optimalTilingFeatures & required) == required &&
-            image_usage(images, physical, vk, VK_IMAGE_USAGE_SAMPLED_BIT))
+            image_usage(images, physical, vk, VK_IMAGE_USAGE_SAMPLED_BIT, NULL))
             sampled_blocks |= compressed_bit(f);
     }
 }
@@ -355,6 +371,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
             object_limit = r->a[2] == PW12_OBJECT_SLOTS ? PW12_MAX_OBJECTS : PW12_BASE_OBJECTS;
         query_formats(gpa);
         VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
+        budget_init(gpa, instance, vkd3d_get_vk_physical_device(device));
         PFN_vkGetPhysicalDeviceProperties properties =
             (PFN_vkGetPhysicalDeviceProperties)gpa(instance, "vkGetPhysicalDeviceProperties");
         if (!properties)
@@ -380,7 +397,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
                 PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS |
-                PW12_ALLOCATION_QUERY | pw12_query_features() | depth_features | PW12_STENCIL_REFERENCE |
+                PW12_ALLOCATION_QUERY | pw12_query_features() | image_features | PW12_STENCIL_REFERENCE |
                 PW12_LIST_GROUPS | PW12_COPY_QUEUES | PW12_PLACED_TEXTURES | PW12_ASYNC_QUEUES;
     if (timestamp_queries)
         out->a[5] |= PW12_TIMESTAMPS;
@@ -487,9 +504,6 @@ static void collect(void) {
         memset(b, 0, offsetof(struct batch, views));
     }
 }
-static int dimensions(unsigned w, unsigned h) {
-    return w && h && w <= PW12_MAX_DIMENSION && h <= PW12_MAX_DIMENSION;
-}
 static D3D12_RESOURCE_DESC rgba(unsigned w, unsigned h, unsigned format) {
     return (D3D12_RESOURCE_DESC){.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                  .Width = w,
@@ -518,7 +532,7 @@ static HRESULT allocation_info(const request *r, const uint8_t *payload, unsigne
         bool small = a.flags & PW12_SMALL_ALIGNMENT;
         a.flags &= ~PW12_SMALL_ALIGNMENT;
         if ((small && (a.flags || !pw12_small_texture(a.format, a.width, a.height))) ||
-            !pw12_valid_allocation(&a, typed_caps, sampled_blocks, depth_features)) {
+            !pw12_valid_allocation(&a, typed_caps, sampled_blocks, image_features)) {
             hr = E_INVALIDARG;
             break;
         }
@@ -544,9 +558,10 @@ static HRESULT allocation_info(const request *r, const uint8_t *payload, unsigne
     return hr;
 }
 static HRESULT footprint(const request *r, response *out) {
-    if (!dimensions(r->a[0], r->a[1]) || r->x > PW12_MAX_UPLOAD || (r->x & 511))
-        return E_INVALIDARG;
     unsigned format = r->a[2] ? r->a[2] : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (!pw12_image_extent(r->a[0], r->a[1], format, r->a[4] == PW12_SAMPLED, image_features) ||
+        r->x > PW12_MAX_UPLOAD || (r->x & 511))
+        return E_INVALIDARG;
     if (!valid_color(format) && !(r->a[4] && compressed_block(format) && !((r->a[0] | r->a[1]) & 3u)))
         return E_INVALIDARG;
     D3D12_RESOURCE_DESC d = rgba(r->a[0], r->a[1], format);
@@ -572,12 +587,12 @@ static HRESULT new_resource(const request *r, struct slot *s) {
     if (s->kind == PW12_IMAGE) {
         s->w = r->a[0];
         s->h = r->a[1];
-        if (!dimensions(s->w, s->h))
-            return E_INVALIDARG;
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         s->format = r->a[2] ? r->a[2] : DXGI_FORMAT_R8G8B8A8_UNORM;
         s->state = r->a[2] ? r->a[3] : D3D12_RESOURCE_STATE_RENDER_TARGET;
         s->sampled = r->a[4] == PW12_SAMPLED;
+        if (!pw12_image_extent(s->w, s->h, s->format, s->sampled, image_features))
+            return E_INVALIDARG;
         if (r->a[4] == PW12_COLOR && (r->a[5] || r->a[6] || r->y))
             return E_INVALIDARG;
         unsigned block = compressed_block(s->format);
@@ -590,7 +605,7 @@ static HRESULT new_resource(const request *r, struct slot *s) {
                             : s->sampled          ? PW12_CAP_SAMPLE
                                                   : PW12_CAP_RTV;
         if (s->format == DXGI_FORMAT_R32_TYPELESS) {
-            if (!(depth_features & PW12_SAMPLED_DEPTH) || r->x != 1 ||
+            if (!(image_features & PW12_SAMPLED_DEPTH) || r->x != 1 ||
                 r->a[5] != D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
                 return OUT_OF_SCOPE;
         } else if (block ? !(sampled_blocks & compressed_bit(s->format))
@@ -641,6 +656,13 @@ static HRESULT new_resource(const request *r, struct slot *s) {
                          : (uint64_t)(w ? w : 1) * (h ? h : 1) * (s->format == DXGI_FORMAT_R8_UNORM ? 1u : 4u);
         }
         bytes = (bytes + 65535) & ~65535ull;
+        /* Large images can have driver tiling and metadata overhead.
+         * Charge at least the physical resource footprint for them. */
+        if (bytes >= (1u << 20)) {
+            D3D12_RESOURCE_ALLOCATION_INFO allocation = ID3D12Device_GetResourceAllocationInfo(device, 0, 1, &desc);
+            if (allocation.SizeInBytes > bytes)
+                bytes = allocation.SizeInBytes;
+        }
     } else {
         int geometry = s->kind == PW12_GEOMETRY;
         if (!r->x || r->x > (s->kind == PW12_BUFFER ? PW12_MAX_READ : PW12_MAX_UPLOAD))
@@ -667,7 +689,7 @@ static HRESULT new_resource(const request *r, struct slot *s) {
             desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         bytes = (r->x + 65535) & ~65535ull;
     }
-    if (bytes > MAX_LIVE_BYTES - allocated)
+    if (!can_charge(bytes))
         return E_OUTOFMEMORY;
     TRY(ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
                                              (D3D12_RESOURCE_STATES)s->state, optimized, &IID_ID3D12Resource,
@@ -766,7 +788,7 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
         /* Account for descriptor metadata and Vulkan sets independently
          * from the number of frames currently referencing the heap. */
         uint64_t charge = (uint64_t)s->w * (shader_visible ? 256u : 128u);
-        if (charge > MAX_LIVE_BYTES - allocated)
+        if (!can_charge(charge))
             return E_OUTOFMEMORY;
         TRY(ID3D12Device_CreateDescriptorHeap(device, &d, &IID_ID3D12DescriptorHeap, (void **)&s->as.heap));
         s->bytes = charge;
@@ -902,7 +924,7 @@ static HRESULT record_commands(const struct recording *part) {
     if (!l->recorded) {
         if (l->saved_capacity < part->count) {
             uint64_t growth = (part->count - l->saved_capacity) * sizeof(*cmds);
-            if (growth > MAX_LIVE_BYTES - allocated)
+            if (!can_charge(growth))
                 return E_OUTOFMEMORY;
             command *replacement = realloc(l->saved, part->count * sizeof(*cmds));
             if (!replacement)
@@ -1361,6 +1383,8 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
     *length = sizeof(*out);
     ++nr_dispatch;
     out->hr = handle(gpa, &r, (const uint8_t *)input + sizeof(r), n - sizeof(r), out, length);
+    if (allocated > peak_live)
+        peak_live = allocated;
     if (FAILED(out->hr))
         fprintf(stderr, "[pw12] op=%u hr=%08x\n", r.op, (unsigned)out->hr);
     return 0;
@@ -1437,6 +1461,8 @@ ABI void ParallelWinD3D12ShutdownV1(void) {
     if (device)
         ID3D12Device_Release(device);
     device = NULL;
+    if (peak_live > PW12_BASE_BYTES)
+        fprintf(stderr, "[pw12] peak live charges=%llu bytes\n", (unsigned long long)peak_live);
     fprintf(stderr, "[pw12] dispatch=%u submissions=%u recorded=%u\n", nr_dispatch, nr_submit, nr_commands);
     pw_finish();
 }

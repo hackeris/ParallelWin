@@ -16,6 +16,10 @@ src=$(<"$work/vkd3d-source")
 "$work/index-cache"
 "${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror \
     -I"$root/graphics/d3d12" -I"$src/subprojects/Vulkan-Headers/include" \
+    "$root/tests/d3d12/budget.c" -o "$work/budget"
+"$work/budget"
+"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror \
+    -I"$root/graphics/d3d12" -I"$src/subprojects/Vulkan-Headers/include" \
     "$root/tests/d3d12/wire-batches.c" -L"$libs" -lpw_d3d12_host -l:libvulkan.so.1 \
     -o "$work/wire-batches"
 export LD_LIBRARY_PATH="$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

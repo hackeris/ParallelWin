@@ -50,6 +50,10 @@
 #define PW12_COPY_QUEUES 524288u
 #define PW12_PLACED_TEXTURES 1048576u
 #define PW12_ASYNC_QUEUES 2097152u
+/* Optional long edges for uncompressed, shader-only 2D images. The
+ * transfer budget and maximum surface area do not grow with them. */
+#define PW12_ATLAS_8K 4194304u
+#define PW12_ATLAS_16K 8388608u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
 #define PW12_UPLOAD_BYTES (2u << 20)
@@ -72,6 +76,7 @@
 #define PW12_MAX_OBJECTS 1536u
 #define PW12_OBJECT_SLOTS 2048u
 #define PW12_MAX_DIMENSION 4096u
+#define PW12_MAX_ATLAS_EDGE 16384u
 #define PW12_QUEUE_LIMIT 8u
 #define PW12_MAX_EVENT_SLOTS 64u
 /* A descriptor table can start at any slot of a large heap. Packet size
@@ -231,7 +236,10 @@ enum pw12_command {
 /* The optional serializer suffix records the exact type and size of each
  * range when a mixed table layout or adjacent texture pair is requested.
  * A legacy single-view packet omits this suffix. */
-#define PW12_MAX_PARAMETERS 6u
+/* The first two root parameters are in the header. The remaining
+ * records are explicitly counted. Keep space for layouts combining
+ * constants, separate image planes and different sampler tables. */
+#define PW12_MAX_PARAMETERS 8u
 /* Maximum number of SRV t registers per graphics stage. */
 #define PW12_MAX_TEXTURES 128u
 #define PW12_MAX_SAMPLERS 2u
@@ -374,7 +382,7 @@ static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t
         sh = other_height;
     } else {
         uint32_t fw = region ? c->a[3] : w, fh = region ? c->a[2] : h;
-        if (!fw || fw > PW12_MAX_DIMENSION || !fh || fh > PW12_MAX_DIMENSION || ((fw | fh) & (unit - 1u)))
+        if (!fw || fw > PW12_MAX_ATLAS_EDGE || !fh || fh > PW12_MAX_ATLAS_EDGE || ((fw | fh) & (unit - 1u)))
             return 0;
         uint32_t row = fw / unit * pw12_copy_stride(c->aux), rows = fh / unit;
         if ((c->offset & 511) || c->offset > other_width || (pitch & 255) || pitch < row ||
