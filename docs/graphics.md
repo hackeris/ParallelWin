@@ -8,7 +8,7 @@
 | Direct3D 10、10.1、11 | 由 `pntd3d.dll` 向鸿蒙端 Vulkan 渲染进程提交命令。用 WARP 对照像素、查询结果和交换链行为。 |
 | Direct3D 12 | 默认使用系统运行库。应用目录内的[实验组件](#direct3d-12-实验路径)面向指定的 ARM64 和 x64 测试程序。 |
 | OpenGL | 默认 ICD `pntgl.dll` 报告 OpenGL 3.3，使用 Direct3D 11。包含 [Zink](build.md#构建-zink) 的包可使用单独的 WGL 桥接，自动模式还会测试 Zink 绘制和读回。 |
-| Vulkan | Windows Vulkan 加载器通过 `pntvk.dll` 访问宿主 GPU。应用看到的版本是 Vulkan 1.0，扩展、队列和格式以 Windows 侧查询为准。 |
+| Vulkan | Windows Vulkan 加载器通过 `pntvk.dll` 访问宿主 GPU。实例最高支持 Vulkan 1.1。物理设备按宿主能力报告 1.0 或 1.1，扩展、队列和格式以 Windows 侧查询为准。 |
 
 这些路径共享桌面上屏环节。测试时分别核对设备名称、离屏像素和窗口内容。应用自带的 DLL 可能改变渲染路径，验证系统驱动时请用干净的测试目录。
 
@@ -73,6 +73,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `vulkan-cube-array` 检查立方体数组、阴影比较、分离采样器和动态下标。已确认存在深度比较问题的 Maleoon 916 驱动只在支持描述符索引且容量足够时公开此能力。阴影比较使用同一图像的立方体视图，普通采样和尺寸查询保留数组视图。
 - `vulkan-external` 验证设备和驱动标识的一致性，以及外部内存、信号量和栅栏的能力查询。Windows 句柄暂不能在这条路径上导入或导出。`vulkan-layered` 比对 256 层帧缓冲的清除区域和像素值。
 - `vulkan-memory2` 验证 `VK_KHR_get_memory_requirements2` 与 `VK_KHR_dedicated_allocation`。对照缓冲区和图像的大小、对齐与内存类型，检查专用分配后两轮传输的 8192 个像素。
+- `vulkan-core11` 在应用申请 Vulkan 1.1 且物理设备支持时，不显式启用 KHR 扩展，直接通过系统加载器检查核心入口、设备组和队列。`vulkan-subgroup` 运行 SPIR-V 1.3 计算着色器，按设备声明的子组操作逐项比对结果。报告中的 `limited to 1.0` 表示这次只验证了版本回退。
 - `vulkan-storage-class` 验证 `VK_KHR_storage_buffer_storage_class` 的协商、存储缓冲区长度及原子操作。宿主支持该功能时，Windows 应用可通过 Vulkan 1.0 设备扩展使用它。
 - `vulkan-dual-window` 同时呈现两个窗口，销毁其中一条交换链后继续核对另一条的像素。
 - `gl-present` 对照 OpenGL 读回、窗口像素和桌面截图，并在调整窗口尺寸后重测。`gl-cover` 验证遮挡和恢复，`gl-sparse` 验证相距较远的 OpenGL 和 GDI 窗口同时更新。

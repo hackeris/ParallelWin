@@ -27,7 +27,7 @@ int main() {
     LOAD(vkEnumerateInstanceExtensionProperties);
     LOAD(vkCreateInstance);
     uint32_t version = 0, count = 1;
-    EXPECT(vkEnumerateInstanceVersion(&version) == VK_SUCCESS && version == VK_API_VERSION_1_0);
+    EXPECT(vkEnumerateInstanceVersion(&version) == VK_SUCCESS && version == VK_API_VERSION_1_1);
     EXPECT(vkEnumerateInstanceLayerProperties(&count, nullptr) == VK_SUCCESS && !count);
     EXPECT(vkEnumerateInstanceExtensionProperties("not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
     EXPECT(vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) == VK_SUCCESS);
@@ -85,7 +85,7 @@ int main() {
     EXPECT(!proc(instance, "vkAcquireNextImage2KHR"));
     EXPECT(!proc(instance, "vkGetPhysicalDevicePresentRectanglesKHR"));
     for (auto name : externalCommands) EXPECT(!proc(instance, name) && !physical(instance, name));
-    EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroups"));
+    EXPECT(proc(instance, "vkEnumeratePhysicalDeviceGroups"));
     EXPECT(!proc(instance, "vkCmdPushDescriptorSetKHR"));
     const char* passCommands[]{"vkCreateRenderPass2KHR", "vkCmdBeginRenderPass2KHR",
                                "vkCmdNextSubpass2KHR", "vkCmdEndRenderPass2KHR"};
@@ -137,7 +137,7 @@ int main() {
         for (auto name : {"vkGetPhysicalDeviceExternalBufferProperties",
                           "vkGetPhysicalDeviceExternalSemaphoreProperties",
                           "vkGetPhysicalDeviceExternalFenceProperties"})
-            EXPECT(!proc(instance, name) && !physical(instance, name));
+            EXPECT(proc(instance, name) && physical(instance, name));
         vkDestroyInstance(instance, nullptr);
     }
     std::printf("Device ID capability queries %u\n", unsigned(externalMask != 0));
@@ -159,9 +159,9 @@ int main() {
     VkResult rc = vkEnumeratePhysicalDevices(instance, &count, &gpu);
     EXPECT((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && count == 1 && gpu);
     LOAD(vkEnumeratePhysicalDeviceGroupsKHR);
-    EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroups"));
+    EXPECT(proc(instance, "vkEnumeratePhysicalDeviceGroups"));
     EXPECT(!physical(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
-    EXPECT(!proc(instance, "vkCmdDispatchBase"));
+    EXPECT(proc(instance, "vkCmdDispatchBase"));
     EXPECT(vkEnumeratePhysicalDeviceGroupsKHR(instance, &count, nullptr) == VK_SUCCESS && count);
     struct GuardedGroup {
         VkPhysicalDeviceGroupProperties value;
@@ -192,7 +192,7 @@ int main() {
     auto& props = storage.value;
     vkGetPhysicalDeviceProperties(gpu, &props);
     for (auto byte : storage.guard) EXPECT(byte == 0xa5);
-    EXPECT(props.apiVersion == version && props.deviceName[0]);
+    EXPECT((props.apiVersion == VK_API_VERSION_1_0 || props.apiVersion == version) && props.deviceName[0]);
     std::printf("Framebuffer layers %u\n", props.limits.maxFramebufferLayers);
     VkPhysicalDeviceFeatures features{};
     std::memset(&features, 0xff, sizeof(features));
@@ -601,7 +601,7 @@ int main() {
     }
     LOAD(vkGetPhysicalDeviceFeatures2KHR);
     LOAD(vkGetPhysicalDeviceProperties2KHR);
-    // A properties2 query cannot turn a Vulkan 1.0 ICD into a 1.1 device.
+    // The application requested 1.0. The KHR query does not enable core 1.1 subgroups.
     // Output structures unknown to this version must remain untouched.
     VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     subgroup.subgroupSize = subgroup.supportedStages = subgroup.supportedOperations = subgroup.quadOperationsInAllStages = ~0u;

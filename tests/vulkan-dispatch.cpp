@@ -221,7 +221,7 @@ static int test(PFN_vkGetInstanceProcAddr proc, const char* label, Coverage& see
     auto pd=pdBox.value;
     Checked<VkPhysicalDeviceProperties> props;
     vkGetPhysicalDeviceProperties(pd,&props.value);
-    EXPECT(props.intact() && props.value.apiVersion==VK_API_VERSION_1_0);
+    EXPECT(props.intact() && (props.value.apiVersion==VK_API_VERSION_1_0 || props.value.apiVersion==VK_API_VERSION_1_1));
     std::printf("%s properties size %zu alignments %llu %llu\n",label,sizeof(props.value),
         (unsigned long long)props.value.limits.minUniformBufferOffsetAlignment,
         (unsigned long long)props.value.limits.minStorageBufferOffsetAlignment);

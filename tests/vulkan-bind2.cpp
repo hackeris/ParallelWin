@@ -42,7 +42,7 @@ int main() {
     EXPECT((rc==VK_SUCCESS || rc==VK_INCOMPLETE) && n==1 && pd);
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(pd,&props);
-    EXPECT(props.apiVersion==VK_API_VERSION_1_0);
+    EXPECT((props.apiVersion==VK_API_VERSION_1_0 || props.apiVersion==VK_API_VERSION_1_1));
     OK(vkEnumerateDeviceExtensionProperties(pd,nullptr,&n,nullptr));
     std::vector<VkExtensionProperties> extensions(n);
     OK(vkEnumerateDeviceExtensionProperties(pd,nullptr,&n,extensions.data()));

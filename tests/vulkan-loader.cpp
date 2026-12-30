@@ -48,7 +48,7 @@ int main() {
     VkPhysicalDeviceProperties p{};
     vkGetPhysicalDeviceProperties(pd, &p);
     std::printf("Loader gpu %s API %u.%u.%u\n",p.deviceName,VK_VERSION_MAJOR(p.apiVersion),VK_VERSION_MINOR(p.apiVersion),VK_VERSION_PATCH(p.apiVersion));
-    EXPECT(p.apiVersion == VK_API_VERSION_1_0);
+    EXPECT((p.apiVersion==VK_API_VERSION_1_0 || p.apiVersion==VK_API_VERSION_1_1));
     const auto color = VK_FORMAT_R8G8B8A8_UNORM;
     VkFormatProperties fmt{};
     vkGetPhysicalDeviceFormatProperties(pd, color, &fmt);

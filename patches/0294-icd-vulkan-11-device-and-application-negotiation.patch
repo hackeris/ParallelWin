@@ -1,0 +1,552 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 36;
++constexpr u32 kProtocolVersion = 37;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -584,6 +584,10 @@
+ constexpr u32 kDeviceGroup = 1u << 17;
+ constexpr u32 kRelaxedLayout = 1u << 18, kVariablePointers = 1u << 19;
+ constexpr u32 kDispatchBase = 0x10, kViewFromDevice = 0x08;  // VkPipelineCreateFlagBits
++// Commands or data models with no separate feature flag. Do not
++// implicitly enable shaderDrawParameters or any individual storage type.
++constexpr u32 kCore11 = kMaintenance1 | kMaintenance2 | kMaintenance3 | kStorageBufferStorageClass |
++    kMemoryRequirements2 | kDedicatedAllocation | kBindMemory2 | kDeviceGroup | kRelaxedLayout | kMultiview;
+ constexpr u32 kProperties2Dependencies =
+     kMaintenance3 | kStorage16 | kStorage8 | kFloat16Int8 | kPushDescriptor | kMultiview | kVariablePointers;
+ 
+@@ -630,9 +634,8 @@
+ struct DeviceIds {
+     u8 device[16], driver[16];
+ };
+-// Internal shader model. Vulkan 1.0 exposes no subgroup property query.
+-// In particular, compute subgroups do not imply the legacy EXT ballot
+-// or vote extensions, which have no way to report a restricted stage set.
++// Core subgroup support does not imply EXT ballot or vote extensions,
++// which have no way to report a restricted stage set.
+ struct SubgroupLimits {
+     u32 size, stages, operations, quad_all_stages;
+ };
+@@ -646,8 +649,9 @@
+     MultiviewLimits multiview;
+     DeviceIds ids;
+     SubgroupLimits subgroups;
+-};
+-static_assert(sizeof(PhysicalDeviceInfo) == 112);
++    u32 guest_api_version, reserved;
++};
++static_assert(sizeof(PhysicalDeviceInfo) == 120);
+ 
+ // The kernel, never the application, requests this one-shot descriptor
+ // after CreatePresentBuffer. ControlHeader::arg carries the full buffer ID.
+diff --git a/driver/vulkan/icd_core11.hpp b/driver/vulkan/icd_core11.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_core11.hpp
+@@ -0,0 +1,78 @@
++// Vulkan 1.1 core names and the optional features with no KHR backend.
++// KHR names remain independently gated at device/instance creation.
++struct VkDeviceQueueInfo2Abi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint32_t queueFamilyIndex, queueIndex;
++};
++
++void VKAPI_CALL pnt_vkGetDeviceQueue2(VkInstance device, const VkDeviceQueueInfo2Abi* info, VkInstance* queue) {
++    if (!info || info->flags) {
++        if (queue) *queue = nullptr;
++        return;
++    }
++    pnt_vkGetDeviceQueue(device, info->queueFamilyIndex, info->queueIndex, queue);
++}
++
++// Core dispatch must resolve both names independently of feature support.
++// VUID-vkCreateSamplerYcbcrConversion-None-01648 requires the feature, which
++// is always false. No non-null conversion can exist on a bridge device.
++VkResult VKAPI_CALL pnt_vkCreateSamplerYcbcrConversion(VkInstance, const void*, const void*, uint64_t* out) {
++    if (out) *out = 0;
++    return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++void VKAPI_CALL pnt_vkDestroySamplerYcbcrConversion(VkInstance, uint64_t, const void*) {
++    // Destroying VK_NULL_HANDLE is always valid.
++}
++
++namespace core11 {
++struct Command {
++    const char* name;
++    PFN_vkVoidFunction proc;
++};
++template<size_t N>
++PFN_vkVoidFunction find(const Command (&commands)[N], const char* name) {
++    for (const auto& command : commands)
++        if (!std::strcmp(name, command.name)) return command.proc;
++    return nullptr;
++}
++
++PFN_vkVoidFunction physical_proc(const char* name) {
++    static const Command entries[]{
++        {"vkGetPhysicalDeviceExternalBufferProperties", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceExternalBufferPropertiesKHR)},
++        {"vkGetPhysicalDeviceExternalFenceProperties", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceExternalFencePropertiesKHR)},
++        {"vkGetPhysicalDeviceExternalSemaphoreProperties", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR)},
++        {"vkGetPhysicalDeviceFeatures2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceFeatures2KHR)},
++        {"vkGetPhysicalDeviceFormatProperties2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceFormatProperties2KHR)},
++        {"vkGetPhysicalDeviceImageFormatProperties2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceImageFormatProperties2KHR)},
++        {"vkGetPhysicalDeviceMemoryProperties2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceMemoryProperties2KHR)},
++        {"vkGetPhysicalDeviceProperties2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceProperties2KHR)},
++        {"vkGetPhysicalDeviceQueueFamilyProperties2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceQueueFamilyProperties2KHR)},
++        {"vkGetPhysicalDeviceSparseImageFormatProperties2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSparseImageFormatProperties2KHR)},
++    };
++    return find(entries, name);
++}
++
++PFN_vkVoidFunction device_proc(const char* name) {
++    static const Command entries[]{
++        {"vkBindBufferMemory2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkBindBufferMemory2KHR)},
++        {"vkBindImageMemory2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkBindImageMemory2KHR)},
++        {"vkCmdDispatchBase", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDispatchBaseKHR)},
++        {"vkCmdSetDeviceMask", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetDeviceMaskKHR)},
++        {"vkCreateDescriptorUpdateTemplate", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDescriptorUpdateTemplateKHR)},
++        {"vkCreateSamplerYcbcrConversion", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateSamplerYcbcrConversion)},
++        {"vkDestroyDescriptorUpdateTemplate", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDescriptorUpdateTemplateKHR)},
++        {"vkDestroySamplerYcbcrConversion", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroySamplerYcbcrConversion)},
++        {"vkGetBufferMemoryRequirements2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetBufferMemoryRequirements2KHR)},
++        {"vkGetDescriptorSetLayoutSupport", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDescriptorSetLayoutSupportKHR)},
++        {"vkGetDeviceGroupPeerMemoryFeatures", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDeviceGroupPeerMemoryFeaturesKHR)},
++        {"vkGetDeviceQueue2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDeviceQueue2)},
++        {"vkGetImageMemoryRequirements2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetImageMemoryRequirements2KHR)},
++        {"vkGetImageSparseMemoryRequirements2", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetImageSparseMemoryRequirements2KHR)},
++        {"vkTrimCommandPool", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkTrimCommandPoolKHR)},
++        {"vkUpdateDescriptorSetWithTemplate", reinterpret_cast<PFN_vkVoidFunction>(pnt_vkUpdateDescriptorSetWithTemplateKHR)},
++    };
++    return find(entries, name);
++}
++}  // namespace core11
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -167,7 +167,10 @@
+     pntvk::HandleTable<DescriptorTemplate> templates;
+     DescriptorPools descriptors;
+     uint32_t max_views = 0;
+-    uint32_t extensions = 0;
++    // extensions includes core functionality. Only explicitly enabled
++    // extension names can make their suffixed commands visible via GDPA.
++    uint32_t extensions = 0, enabled_names = 0;
++    bool core11 = false;
+     VkPhysicalDeviceFeatures enabled{};
+     // A pipeline can ignore state pointers for attachments not used by its
+     // subpass. Keep the minimal metadata here, off the draw/record path.
+@@ -196,6 +199,8 @@
+ 
+ struct PhysicalObject : DispatchableObject {
+     pntvk::DeviceIds ids{};
++    pntvk::SubgroupLimits subgroups{};
++    uint32_t api_version = 0;
+     uint32_t max_framebuffer_layers = 0;
+     uint32_t point_clipping = 0;
+     pntvk::Maintenance3Limits maintenance3{};
+@@ -207,7 +212,8 @@
+ 
+ struct InstanceObject : DispatchableObject {
+     bool surface = false, win32 = false, properties2 = false, group_creation = false;
+-    uint32_t external_caps = 0;
++    uint32_t external_caps = 0, enabled_names = 0;
++    bool core11 = false;
+     uint32_t available_device_extensions = 0;
+     bool group_swapchain = false;
+     std::mutex probe;
+@@ -419,15 +425,28 @@
+     return pd ? reinterpret_cast<DispatchableObject*>(pd)->remote_handle : 0;
+ }
+ 
+-// The bridge forwards a subset of Vulkan 1.0. The loader interface version
+-// and the host driver's API and extensions do not describe the guest ICD.
+-constexpr uint32_t kGuestApiVersion = 1u << 22;
++// Instance-level commands are available independently of each physical
++// device's API version. A 1.0 client may still opt into KHR extensions.
++constexpr uint32_t kInstanceApiVersion = (1u << 22) | (1u << 12);
++struct VkApplicationInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    const char* pApplicationName;
++    uint32_t applicationVersion;
++    const char* pEngineName;
++    uint32_t engineVersion, apiVersion;
++};
++
++bool core11_enabled(const PhysicalObject* pd) {
++    return pd && pd->api_version >= kInstanceApiVersion && pd->instance &&
++        static_cast<const InstanceObject*>(pd->instance)->core11;
++}
+ 
+ struct VkInstanceCreateInfoAbi {
+     uint32_t sType;
+     const void* pNext;
+     VkFlags flags;
+-    const void* pApplicationInfo;
++    const VkApplicationInfoAbi* pApplicationInfo;
+     uint32_t enabledLayerCount;
+     const char* const* ppEnabledLayerNames;
+     uint32_t enabledExtensionCount;
+@@ -492,6 +511,8 @@
+         physical->instance = &instance;
+         physical->remote_handle = gpu.handle;
+         physical->ids = gpu.ids;
++        physical->subgroups = gpu.subgroups;
++        physical->api_version = gpu.guest_api_version;
+         physical->max_framebuffer_layers = gpu.max_framebuffer_layers;
+         physical->extensions = supported_device_extensions(instance, gpu);
+         physical->maintenance3 = gpu.maintenance3;
+@@ -570,7 +591,7 @@
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
+     if (!pApiVersion) return VK_ERROR_INITIALIZATION_FAILED;
+-    *pApiVersion = kGuestApiVersion;
++    *pApiVersion = kInstanceApiVersion;
+     return VK_SUCCESS;
+ }
+ 
+@@ -658,16 +679,15 @@
+     if ((enabled & instance_ext::win32) && !(enabled & instance_ext::surface)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+     auto* client = get_client();
+     if (!client) return VK_ERROR_INITIALIZATION_FAILED;
+-    // A 1.1+ loader satisfies the instance dependency without enabling the
+-    // properties2 KHR name. It can pass a downgraded 1.0 application version
+-    // to this ICD. Dispatch only the explicitly requested extension names.
+     if ((enabled & instance_ext::external) && !client->has_device_ids()) return VK_ERROR_EXTENSION_NOT_PRESENT;
+     auto* inst = new InstanceObject{};
+     inst->remote_handle = 1;
+     inst->surface = enabled & instance_ext::surface;
+     inst->win32 = enabled & instance_ext::win32;
+-    inst->properties2 = enabled & instance_ext::properties2;
+-    inst->group_creation = enabled & instance_ext::group_creation;
++    inst->enabled_names = enabled;
++    inst->core11 = ci && ci->pApplicationInfo && ci->pApplicationInfo->apiVersion >= kInstanceApiVersion;
++    inst->properties2 = inst->core11 || (enabled & instance_ext::properties2);
++    inst->group_creation = inst->core11 || (enabled & instance_ext::group_creation);
+     inst->external_caps = enabled & instance_ext::external;
+     *pInstance = inst;
+     return VK_SUCCESS;
+@@ -767,7 +787,7 @@
+     if (!c) return;
+     pntvk::PhysicalDevicePropsPayload p{};
+     if (!c->get_physical_device_properties(handle_of(pd), p)) return;
+-    pProps->apiVersion = kGuestApiVersion;
++    pProps->apiVersion = static_cast<const PhysicalObject*>(pd)->api_version;
+     pProps->driverVersion = p.driver_version;
+     pProps->vendorID = p.vendor_id;
+     pProps->deviceID = p.device_id;
+@@ -939,6 +959,8 @@
+     auto* instance = static_cast<InstanceObject*>(gpu->instance);
+     pntvk::CreateDeviceReq req{};
+     req.physical = gpu->remote_handle;
++    const bool core11 = core11_enabled(gpu);
++    uint32_t names = 0;
+     pntvk::PresentSupport caps{};
+     if (ci) {
+         for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
+@@ -956,7 +978,12 @@
+                 if (!instance || !instance->surface) return VK_ERROR_EXTENSION_NOT_PRESENT;
+                 caps = gpu->support;
+             }
+-            req.extensions |= bit;
++            names |= bit;
++        }
++        req.extensions = names;
++        if (core11) {
++            req.extensions |= pntvk::kCore11 | kTemplateExtension;
++            req.extensions |= gpu->extensions & (pntvk::kStorage16 | pntvk::kVariablePointers);
+         }
+         if ((req.extensions & pntvk::kMutableSwapchain) &&
+             (req.extensions & pntvk::kMutableDependencies) != pntvk::kMutableDependencies)
+@@ -987,6 +1014,8 @@
+     auto* dev = new DeviceObject{};
+     dev->remote_handle = reply.device;
+     dev->extensions = enabled;
++    dev->enabled_names = names;
++    dev->core11 = core11;
+     if (req.multiview) dev->max_views = gpu->multiview.views;
+     dev->physical = req.physical;
+     std::memcpy(&dev->enabled, &req.features, sizeof(req.features));
+@@ -1804,8 +1833,12 @@
+     return pOut->ok ? VK_SUCCESS : (pOut->vk_result ? pOut->vk_result : VK_ERROR_INITIALIZATION_FAILED);
+ }
+ 
++#include "icd_core11.hpp"
++
+ PFN_vkVoidFunction lookup_physical(InstanceObject* instance, const char* name) {
+     if (!name) return nullptr;
++    if (instance)
++        if (auto fn = core11::physical_proc(name)) return fn;
+     if (instance && instance->external_caps) {
+         if ((instance->external_caps & instance_ext::memory) &&
+             !std::strcmp(name, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"))
+@@ -1817,7 +1850,7 @@
+             !std::strcmp(name, "vkGetPhysicalDeviceExternalFencePropertiesKHR"))
+             return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceExternalFencePropertiesKHR);
+     }
+-    if (instance && instance->properties2) {
++    if (instance && (instance->enabled_names & instance_ext::properties2)) {
+         if (std::strcmp(name, "vkGetPhysicalDeviceFeatures2KHR") == 0)
+             return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceFeatures2KHR);
+         if (std::strcmp(name, "vkGetPhysicalDeviceProperties2KHR") == 0)
+@@ -2103,28 +2136,33 @@
+     if (std::strcmp(name, "vkCmdSetScissor") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetScissor);
+     auto* dev = static_cast<DeviceObject*>(device);
++    // GIPA (no device here) resolves core commands. GDPA limits them to
++    // the application's version and the selected physical device.
++    if (!dev || dev->core11)
++        if (auto fn = core11::device_proc(name)) return fn;
+     if (!dev) return nullptr;
+-    if (!std::strcmp(name, "vkGetDescriptorSetLayoutSupportKHR") && (dev->extensions & pntvk::kMaintenance3))
++    if (!std::strcmp(name, "vkGetDescriptorSetLayoutSupportKHR") && (dev->enabled_names & pntvk::kMaintenance3))
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDescriptorSetLayoutSupportKHR);
+-    if (!std::strcmp(name, "vkTrimCommandPoolKHR") && (dev->extensions & pntvk::kMaintenance1))
++    if (!std::strcmp(name, "vkTrimCommandPoolKHR") && (dev->enabled_names & pntvk::kMaintenance1))
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkTrimCommandPoolKHR);
+-    if (dev->extensions & pntvk::kMemoryRequirements2)
++    if (dev->enabled_names & pntvk::kMemoryRequirements2)
+         if (auto fn = memory_requirements_proc(name)) return fn;
+-    if (dev->extensions & pntvk::kBindMemory2)
++    if (dev->enabled_names & pntvk::kBindMemory2)
+         if (auto fn = memory_binding_proc(name)) return fn;
+-    if (dev->extensions & pntvk::kPushDescriptor)
++    if (dev->enabled_names & pntvk::kPushDescriptor)
+         if (auto fn = push_proc(name, (dev->extensions & kTemplateExtension) != 0)) return fn;
+-    if (dev->extensions & kTemplateExtension)
++    if (dev->enabled_names & kTemplateExtension)
+         if (auto fn = template_proc(name)) return fn;
+-    if (dev->extensions & kRenderPass2Extension)
++    if (dev->enabled_names & kRenderPass2Extension)
+         if (auto fn = render_pass2_proc(name)) return fn;
+-    if (dev->extensions & pntvk::kDrawIndirectCount)
++    if (dev->enabled_names & pntvk::kDrawIndirectCount)
+         if (auto fn = draw_count_proc(name)) return fn;
+-    if (single_device::enabled(dev)) {
++    if (dev->enabled_names & pntvk::kDeviceGroup)
+         if (auto fn = single_device::device_proc(name)) return fn;
+-        if (static_cast<InstanceObject*>(dev->instance)->surface)
+-            if (auto fn = wsi::group_device_proc(name, dev->support.formats != 0)) return fn;
+-    }
++    // Promoted device groups add WSI commands to KHR_swapchain.
++    if (single_device::enabled(dev) && static_cast<InstanceObject*>(dev->instance)->surface &&
++        ((dev->enabled_names & pntvk::kDeviceGroup) || dev->support.formats))
++        if (auto fn = wsi::group_device_proc(name, dev->support.formats != 0)) return fn;
+     return dev->support.formats ? wsi::device_proc(name) : nullptr;
+ }
+ 
+@@ -2156,7 +2194,8 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyInstance);
+     if (std::strcmp(name, "vkEnumeratePhysicalDevices") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumeratePhysicalDevices);
+-    if (instance && instance->group_creation && !std::strcmp(name, "vkEnumeratePhysicalDeviceGroupsKHR"))
++    if (instance && (!std::strcmp(name, "vkEnumeratePhysicalDeviceGroups") ||
++        ((instance->enabled_names & instance_ext::group_creation) && !std::strcmp(name, "vkEnumeratePhysicalDeviceGroupsKHR"))))
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumeratePhysicalDeviceGroupsKHR);
+     if (auto fn = lookup_physical(instance, name)) return fn;
+     if (instance && instance->surface) {
+diff --git a/driver/vulkan/icd_pipeline_cache.hpp b/driver/vulkan/icd_pipeline_cache.hpp
+--- a/driver/vulkan/icd_pipeline_cache.hpp
++++ b/driver/vulkan/icd_pipeline_cache.hpp
+@@ -63,7 +63,11 @@
+     if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
+     *out = 0;
+     if (ci->flags) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    if (ci->codeSize < 20 || (ci->codeSize & 3)) return VK_ERROR_INITIALIZATION_FAILED;
++    if (!ci->pCode || ci->codeSize < 20 || (ci->codeSize & 3)) return VK_ERROR_INITIALIZATION_FAILED;
++    // SPIR-V 1.3 is a device API 1.1 capability. No extension in the
++    // 1.0 path upgrades its module version.
++    const uint32_t max_version = static_cast<DeviceObject*>(device)->core11 ? 0x00010300u : 0x00010000u;
++    if (ci->pCode[1] > max_version) return VK_ERROR_FEATURE_NOT_PRESENT;
+     return cache::upload({handle_of(device), 0, ci->codeSize, pntvk::PipelineOp::CreateShader, 0}, ci->pCode, out);
+ }
+ 
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -73,12 +73,17 @@
+ namespace feature_chain {
+ constexpr uint32_t loader_device = 48, features2 = 1000059000;
+ constexpr uint32_t shader_draw_parameters = 1000063000, descriptor_indexing = 1000161001;
++constexpr uint32_t subgroup_properties = 1000094000;
++constexpr uint32_t protected_features = 1000145001, protected_properties = 1000145002;
++constexpr uint32_t ycbcr_features = 1000156004, ycbcr_image_properties = 1000156005;
+ 
+ // Apps can query unsupported extension flags, then
+ // reuse the same zeroed feature chain when creating a device. Neither a
+ // disabled feature nor a loader record is a request to enable an extension.
+ size_t disabled_bytes(uint32_t type) {
+     switch (type) {
++    case protected_features:
++    case ycbcr_features: return sizeof(VkBool32);
+     case descriptor_indexing: return 20 * sizeof(VkBool32);
+     default: return 0;
+     }
+@@ -119,10 +124,16 @@
+         }
+         if (node->sType == shader_draw_parameters) {
+             // Vulkan 1.0 enables this capability by extension name alone.
+-            // A promoted feature record cannot opt in without the extension.
++            // Core 1.1 requires an explicit feature request. Do not reserve
++            // push constants or rewrite shaders on devices that opt out.
+             VkBool32 field;
+             std::memcpy(&field, reinterpret_cast<const uint8_t*>(node) + sizeof(Header), sizeof(field));
+-            if (field > 1 || (field && !(req.extensions & pntvk::kShaderDrawParameters))) return false;
++            if (field > 1) return false;
++            if (field && !(req.extensions & pntvk::kShaderDrawParameters)) {
++                const auto* gpu = static_cast<const PhysicalObject*>(pd);
++                if (!core11_enabled(gpu) || !(gpu->extensions & pntvk::kShaderDrawParameters)) return false;
++                req.extensions |= pntvk::kShaderDrawParameters;
++            }
+             continue;
+         }
+         if (node->sType == kMultiviewFeatures) {
+@@ -173,6 +184,8 @@
+                 std::memcpy(flags, &value, sizeof(value));
+             }
+         } else if (auto bytes = disabled_bytes(node->sType)) {
++            if ((node->sType == protected_features || node->sType == ycbcr_features) &&
++                !core11_enabled(static_cast<const PhysicalObject*>(pd))) continue;
+             std::memset(flags, 0, bytes);
+         }
+     }
+@@ -185,7 +198,17 @@
+     if (!physical) return;
+     using feature_chain::Header;
+     for (auto* node = static_cast<Header*>(out->pNext); node; node = static_cast<Header*>(node->pNext)) {
+-        if (node->sType == kIdProperties && static_cast<const InstanceObject*>(physical->instance)->external_caps) {
++        const auto* instance = static_cast<const InstanceObject*>(physical->instance);
++        const bool core11 = core11_enabled(physical);
++        if (node->sType == feature_chain::subgroup_properties && core11) {
++            // The subgroup payload is four consecutive u32 fields in Vulkan
++            // order. Copy just those fields, preserving the output chain.
++            std::memcpy(reinterpret_cast<uint8_t*>(node) + sizeof(Header),
++                        &physical->subgroups, sizeof(physical->subgroups));
++        }
++        if (node->sType == feature_chain::protected_properties && core11)
++            std::memset(reinterpret_cast<uint8_t*>(node) + sizeof(Header), 0, sizeof(VkBool32));
++        if (node->sType == kIdProperties && (core11 || instance->external_caps)) {
+             auto& id = *reinterpret_cast<VkPhysicalDeviceIDPropertiesAbi*>(node);
+             std::memcpy(id.deviceUUID, physical->ids.device, sizeof(id.deviceUUID));
+             std::memcpy(id.driverUUID, physical->ids.driver, sizeof(id.driverUUID));
+@@ -229,8 +252,20 @@
+         out->imageFormatProperties = {};
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+     }
+-    return image_format_query(pd, info->format, info->type, info->tiling, info->usage, info->flags,
+-                              info->pNext, &out->imageFormatProperties);
++    auto rc = image_format_query(pd, info->format, info->type, info->tiling, info->usage, info->flags,
++                                 info->pNext, &out->imageFormatProperties);
++    if (rc == VK_SUCCESS && core11_enabled(static_cast<const PhysicalObject*>(pd))) {
++        // All supported image formats have one plane. The count is valid
++        // even if samplerYcbcrConversion itself is unsupported.
++        using feature_chain::Header;
++        for (auto* node = static_cast<Header*>(out->pNext); node; node = static_cast<Header*>(node->pNext)) {
++            if (node->sType == feature_chain::ycbcr_image_properties) {
++                uint32_t count = 1;
++                std::memcpy(reinterpret_cast<uint8_t*>(node) + sizeof(Header), &count, sizeof(count));
++            }
++        }
++    }
++    return rc;
+ }
+ 
+ void VKAPI_CALL pnt_vkGetPhysicalDeviceQueueFamilyProperties2KHR(VkPhysicalDevice pd, uint32_t* count,
+diff --git a/driver/vulkan/icd_submit.hpp b/driver/vulkan/icd_submit.hpp
+--- a/driver/vulkan/icd_submit.hpp
++++ b/driver/vulkan/icd_submit.hpp
+@@ -1,3 +1,12 @@
++// Protected memory is unsupported. A false VkProtectedSubmitInfo is
++// valid before or after the singleton group and carries no host payload.
++struct VkProtectedSubmitInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkBool32 protectedSubmit;
++};
++constexpr uint32_t kProtectedSubmit = 1000145000;
++
+ // No caller pointer survives a submission. The common case fits on the
+ // stack, and large submissions share one native fence and one queue call.
+ VkResult VKAPI_CALL pnt_vkQueueSubmit(VkInstance queue, uint32_t count, const VkSubmitInfoAbi* submits, uint64_t fence) {
+@@ -11,9 +20,22 @@
+     u64 waits = 0, commands = 0, signals = 0;
+     for (u32 i = 0; i < count; ++i) {
+         const auto& s = submits[i];
++        const VkDeviceGroupSubmitInfoAbi* group = nullptr;
+         if (s.pNext) {
+-            const auto* group = static_cast<const VkDeviceGroupSubmitInfoAbi*>(s.pNext);
+-            if (!single_device::enabled(q->queue_owner) || group->sType != single_device::kSubmit || group->pNext ||
++            using feature_chain::Header;
++            bool protection = false;
++            for (auto* h = static_cast<const Header*>(s.pNext); h; h = static_cast<const Header*>(h->pNext)) {
++                if (h->sType == kProtectedSubmit && !protection && q->queue_owner->core11) {
++                    if (reinterpret_cast<const VkProtectedSubmitInfoAbi*>(h)->protectedSubmit)
++                        return VK_ERROR_FEATURE_NOT_PRESENT;
++                    protection = true;
++                } else if (h->sType == single_device::kSubmit && !group) {
++                    group = reinterpret_cast<const VkDeviceGroupSubmitInfoAbi*>(h);
++                } else return VK_ERROR_FEATURE_NOT_PRESENT;
++            }
++        }
++        if (group) {
++            if (!single_device::enabled(q->queue_owner) ||
+                 group->waitSemaphoreCount != s.waitSemaphoreCount || group->signalSemaphoreCount != s.signalSemaphoreCount ||
+                 group->commandBufferCount != s.commandBufferCount ||
+                 !single_device::indices(group->waitSemaphoreCount, group->pWaitSemaphoreDeviceIndices) ||
+@@ -47,7 +69,7 @@
+     append(SubmitHeader{q->remote_handle, fence, count, u32(waits), u32(commands), u32(signals)});
+     for (u32 i = 0; i < count; ++i) {
+         const auto& s = submits[i];
+-        const auto* group = static_cast<const VkDeviceGroupSubmitInfoAbi*>(s.pNext);
++        const auto* group = find_input<VkDeviceGroupSubmitInfoAbi>(s.pNext, single_device::kSubmit);
+         const auto* masks = group ? group->pCommandBufferDeviceMasks : nullptr;
+         const u32 submitted = masks && s.commandBufferCount ?
+             u32(std::count(masks, masks + s.commandBufferCount, 1u)) : s.commandBufferCount;
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -181,6 +181,26 @@
+     u32 graphics_family = 0;
+     VkQueueFamilyProperties queue{};
+     bool compute() const { return queue.queueFlags & VK_QUEUE_COMPUTE_BIT; }
++
++    // The loader, instance and physical device versions are independent.
++    // Use the negotiated entry points and effective limits of this device,
++    // including resources reserved for shader translation. Never infer a
++    // core version from a model name or another device on the same host.
++    u32 guest_api_version(u32 instance_version) const {
++        const auto& l = props.limits;
++        const auto push = draw_parameters.offset ? draw_parameters.offset : l.maxPushConstantsSize;
++        if (std::min(instance_version, props.apiVersion) < VK_API_VERSION_1_1 ||
++            (extensions & kCore11) != kCore11 || !compute() || !subgroups.size ||
++            !features.robustBufferAccess || !(features.textureCompressionETC2 ||
++                features.textureCompressionASTC_LDR || features.textureCompressionBC) ||
++            multiview.views < 6 || multiview.instance_index < (1u << 27) - 1 ||
++            push < 128 || std::min(kMaxBoundSets, l.maxBoundDescriptorSets) < 4 ||
++            l.maxFramebufferLayers < 256) return VK_API_VERSION_1_0;
++        for (const auto* uuid : {ids.device, ids.driver})
++            if (std::none_of(uuid, uuid + VK_UUID_SIZE, [](u8 b) { return b != 0; }))
++                return VK_API_VERSION_1_0;
++        return VK_API_VERSION_1_1;
++    }
+ };
+ 
+ #include "memory_requirements.hpp"
+@@ -1138,7 +1158,8 @@
+                     if (mutable_swapchain(*pd, caps)) pd->extensions |= kMutableSwapchain;
+                     device_info.push_back({h, pd->extensions, pd->point_clipping, caps,
+                                            pd->maintenance3, pd->shader_features, pd->props.limits.maxFramebufferLayers,
+-                                           pd->multiview, pd->ids, pd->subgroups});
++                                           pd->multiview, pd->ids, pd->subgroups,
++                                           pd->guest_api_version(api_version), 0});
+                 }
+             }
+             out.resize(device_info.size() * sizeof(PhysicalDeviceInfo));

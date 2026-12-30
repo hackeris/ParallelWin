@@ -45,7 +45,7 @@ static int test(PFN_vkGetInstanceProcAddr proc,const char* path,bool extension,b
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceFeatures(pd,&core);
     vkGetPhysicalDeviceProperties(pd,&props);
-    EXPECT(props.apiVersion==VK_API_VERSION_1_0);
+    EXPECT((props.apiVersion==VK_API_VERSION_1_0 || props.apiVersion==VK_API_VERSION_1_1));
     LOAD(vkEnumerateDeviceExtensionProperties);
     OK(vkEnumerateDeviceExtensionProperties(pd,nullptr,&n,nullptr));
     std::vector<VkExtensionProperties> advertised(n);

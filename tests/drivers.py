@@ -79,6 +79,8 @@ LOCAL = {
     "vulkan-capabilities": (WIN, "ICD capabilities OK, win32 surface 1"),
     "vulkan-external": ((), "External capabilities verified, stable IDs and 40 handle queries OK"),
     "vulkan-layered": ((), "Layered framebuffer 256 layers, 0 mismatches"),
+    "vulkan-core11": ((), "Core 1.1 OK"),
+    "vulkan-subgroup": ((), "Subgroup OK"),
     "vulkan-device-group": ((), "Device group dispatch 6144 results, 0 mismatches"),
     "vulkan-dispatch": (WIN, "Device names with no ICD target: loader GIPA 0, GDPA 0"),
     "vulkan-features": ((), "four targets, clear index 2, 16384 pixels, 0 mismatches"),
