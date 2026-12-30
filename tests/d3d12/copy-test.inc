@@ -60,7 +60,10 @@ static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue, D3D12_RESOURC
         for (unsigned i = 0; i < size / 4; ++i)
             data[i] = copy_pattern(frame, i);
         ID3D12Resource_Unmap(upload, 0, &empty);
-        ID3D12Resource_Unmap(upload, 0, NULL);
+        /* The engine may supply no useful tooling hint at all, or just
+         * describe a small part of the writes. Neither limits GPU reads. */
+        D3D12_RANGE hint = {0, frame ? 64 : 0};
+        ID3D12Resource_Unmap(upload, 0, flags ? &hint : NULL);
         ID3D12CommandList *cmd = (ID3D12CommandList *)list;
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
         OK(ID3D12CommandQueue_Signal(queue, fence, frame + 1));
@@ -68,7 +71,7 @@ static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue, D3D12_RESOURC
         D3D12_RANGE head = {0, 12}, rest = {12, size};
         uint32_t *base = NULL;
         OK(ID3D12Resource_Map(read, 0, &head, (void **)&base));
-        OK(ID3D12Resource_Map(read, 0, &rest, (void **)&data));
+        OK(ID3D12Resource_Map(read, 0, flags && !frame ? &empty : &rest, (void **)&data));
         if (data != base)
             return 2;
         for (unsigned i = 0; i < size; i += 4) {

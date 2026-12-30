@@ -44,7 +44,8 @@ static obj *active_device;
 /* All objects share the device's slot layout. Only the guest uses the
  * upper staging range, which cannot collide with IDs from the daemon. */
 static unsigned object_slots = PW12_LEGACY_SLOTS, object_limit = PW12_LEGACY_OBJECTS;
-static obj *descriptor_heaps[PW12_OBJECT_SLOTS], *mapped_buffers[PW12_MAX_OBJECTS];
+static obj *descriptor_heaps[PW12_OBJECT_SLOTS];
+static _Atomic(obj *) upload_sources[PW12_MAX_OBJECTS];
 static uint32_t staging_generation[PW12_OBJECT_SLOTS - PW12_MAX_OBJECTS];
 static _Atomic int pw_fault;
 struct obj {
@@ -93,7 +94,10 @@ struct obj {
             D3D12_HEAP_PROPERTIES heap;
             D3D12_HEAP_FLAGS heap_flags;
             uint8_t *data;
-            unsigned maps;
+            SRWLOCK map_lock;
+            _Atomic unsigned maps;
+            uint64_t map_epoch;
+            uint32_t synced_begin, synced_end;
         } resource;
         D3D12_HEAP_DESC memory_heap;
         struct {
@@ -124,6 +128,7 @@ struct upload_range {
     obj *resource;
     uint32_t begin, end;
     struct pw12_rows rows;
+    uint64_t epoch;
 };
 static uint32_t range_payload(const struct upload_range *r) {
     if (!r->rows.pitch)
@@ -263,18 +268,6 @@ static HRESULT publish_part(obj *resource, uint64_t start, unsigned bytes, struc
         shared = FALSE;
     }
 }
-static HRESULT publish(obj *resource, uint64_t start, uint64_t end) {
-    if (start > end || end > resource->resource.desc.Width)
-        return E_INVALIDARG;
-    if (start == end)
-        return S_OK;
-    while (start < end) {
-        unsigned n;
-        TRY(publish_part(resource, start, (unsigned)(end - start), (struct pw12_rows){0}, &n));
-        start += n;
-    }
-    return S_OK;
-}
 static BOOL kind_of(const void *p, unsigned kind) {
     const obj *v = p;
     return v && v->tag == TAG && v->kind == kind;
@@ -347,7 +340,8 @@ static ULONG release(obj *v) {
         free_bytes(v->list.commands);
     }
     if (v->kind == PW12_READBACK || v->kind == PW12_UPLOAD) {
-        mapped_buffers[v->id % object_slots] = NULL;
+        if (v->kind == PW12_UPLOAD)
+            upload_sources[v->id % object_slots] = NULL;
         free_bytes(v->resource.data);
     }
     if (v->id && v->kind != PW12_DEVICE && !staging)
@@ -1405,9 +1399,9 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyTextureRegion(ID3D12Graphi
     if (c)
         *c = copy;
 }
-/* Persistent mappings have no explicit write boundary. Coalesce overlapping
- * or adjacent reads, preserving the gaps in a ring buffer that another
- * frame may still be using. Only CPU uploads are eligible. */
+/* Unmap's written range is a tooling hint, not a synchronization boundary.
+ * Publish what each submission actually reads, even after the last Unmap.
+ * Coalescing must preserve gaps in a ring buffer used by another frame. */
 static void add_upload(struct upload_range *ranges, unsigned *count, obj *resource, uint32_t begin,
                        uint32_t end) {
     for (unsigned i = 0; i < *count;) {
@@ -1429,7 +1423,7 @@ static HRESULT add_mapped_buffer(struct upload_range *ranges, unsigned *count, u
     unsigned slot = id % object_slots;
     if (slot >= object_limit)
         return E_INVALIDARG;
-    obj *v = mapped_buffers[slot];
+    obj *v = upload_sources[slot];
     if (!v || v->id != id || v->kind != PW12_UPLOAD)
         return S_OK;
     if (offset > v->resource.desc.Width || size > v->resource.desc.Width - offset)
@@ -1437,6 +1431,40 @@ static HRESULT add_mapped_buffer(struct upload_range *ranges, unsigned *count, u
     if (size)
         add_upload(ranges, count, v, offset, offset + size);
     return S_OK;
+}
+/* An unmapped UPLOAD resource cannot change until the next Map. Remember
+ * one contiguous interval to avoid resending static geometry on replay.
+ * Never include pitch padding or acknowledge an earlier mapping after a
+ * concurrent Map. No resource lock is held across a queue submission. */
+static BOOL upload_needed(struct upload_range *r) {
+    obj *v = r->resource;
+    r->epoch = 0;
+    if (r->rows.pitch || v->resource.maps)
+        return TRUE;
+    AcquireSRWLockShared(&v->resource.map_lock);
+    if (!v->resource.maps)
+        r->epoch = v->resource.map_epoch;
+    BOOL needed = !r->epoch || r->begin < v->resource.synced_begin || r->end > v->resource.synced_end;
+    ReleaseSRWLockShared(&v->resource.map_lock);
+    return needed;
+}
+static void acknowledge_upload(const struct upload_range *r, uint32_t end) {
+    if (!r->epoch)
+        return;
+    obj *v = r->resource;
+    AcquireSRWLockExclusive(&v->resource.map_lock);
+    if (v->resource.map_epoch == r->epoch) {
+        uint32_t begin = r->begin;
+        if (begin <= v->resource.synced_end && end >= v->resource.synced_begin) {
+            if (v->resource.synced_begin < begin)
+                begin = v->resource.synced_begin;
+            if (v->resource.synced_end > end)
+                end = v->resource.synced_end;
+        }
+        v->resource.synced_begin = begin;
+        v->resource.synced_end = end;
+    }
+    ReleaseSRWLockExclusive(&v->resource.map_lock);
 }
 /* The command fields are 16 DWORDs. A sprite typically needs only three.
  * Encode the opcode and the presence of words 1..15 in a single DWORD,
@@ -1497,8 +1525,7 @@ static HRESULT prepare_submission(req request, const cmd *commands, unsigned fea
             if (c->aux == PW12_DRAW_INDEXED) {
                 if (!index_view)
                     return E_INVALIDARG;
-                /* The starting index lives in the argument buffer. Only
-                 * persistently mapped UPLOAD views need publishing here. */
+                /* The starting index lives in the argument buffer. */
                 TRY(add_mapped_buffer(ranges, &count, index_view->id, index_view->offset, index_view->a[0]));
             }
             n = (uint64_t)c->a[0] * c->a[1];
@@ -1549,7 +1576,7 @@ static HRESULT prepare_submission(req request, const cmd *commands, unsigned fea
         unsigned slot = id % object_slots;
         if (slot >= object_limit)
             return E_INVALIDARG;
-        obj *v = mapped_buffers[slot];
+        obj *v = upload_sources[slot];
         if (!v || v->id != id || v->kind != PW12_UPLOAD)
             continue;
         uint64_t size = v->resource.desc.Width;
@@ -1565,7 +1592,7 @@ static HRESULT prepare_submission(req request, const cmd *commands, unsigned fea
         if (n > size - begin)
             return E_INVALIDARG;
         if (rows.pitch)
-            ranges[count++] = (struct upload_range){v, (uint32_t)begin, (uint32_t)(begin + n), rows};
+            ranges[count++] = (struct upload_range){v, (uint32_t)begin, (uint32_t)(begin + n), rows, 0};
         else if (n)
             add_upload(ranges, &count, v, (uint32_t)begin, (uint32_t)(begin + n));
     }
@@ -1577,12 +1604,15 @@ static HRESULT prepare_submission(req request, const cmd *commands, unsigned fea
     unsigned attached = 0;
     for (unsigned i = 0; i < count; i++) {
         struct upload_range r = ranges[i];
+        if (!upload_needed(&r))
+            continue;
         /* Send large updates in full packets and append small updates and
          * the final fragment to ExecuteCommandLists in the same round trip. */
-        while (r.begin < r.end && (attached == PW12_INLINE_COMMANDS ||
+        while (r.begin < r.end && (attached == PW12_INLINE_COMMANDS || attached == request.a[1] ||
                                    sizeof(struct pw12_range) + range_payload(&r) > remaining)) {
             unsigned bytes = range_payload(&r) - (r.rows.pitch ? sizeof(r.rows) : 0), part;
             TRY(publish_part(r.resource, r.begin, bytes, r.rows, &part));
+            acknowledge_upload(&r, r.begin + part);
             if (part == bytes)
                 r.begin = r.end;
             else
@@ -1602,6 +1632,9 @@ static HRESULT prepare_submission(req request, const cmd *commands, unsigned fea
                               : send_recording(request, commands, prefix, command_bytes, ranges, attached);
     if (prefix)
         ReleaseSRWLockExclusive(&recording_lock);
+    if (SUCCEEDED(hr))
+        for (unsigned i = 0; i < attached; ++i)
+            acknowledge_upload(ranges + i, ranges[i].end);
     return hr;
 }
 static HRESULT submit_mapped(req request, const cmd *commands, unsigned features) {
@@ -1728,8 +1761,7 @@ static HRESULT STDMETHODCALLTYPE Resource_GetHeapProperties(ID3D12Resource *This
         *flags = O->resource.heap_flags;
     return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE Resource_Map(ID3D12Resource *This, UINT sub_resource,
-                                              const D3D12_RANGE *read_range, void **data) {
+static HRESULT map_locked(obj *This, UINT sub_resource, const D3D12_RANGE *read_range, void **data) {
     if (data)
         *data = NULL;
     if (sub_resource || (O->kind != PW12_READBACK && O->kind != PW12_UPLOAD))
@@ -1746,6 +1778,12 @@ static HRESULT STDMETHODCALLTYPE Resource_Map(ID3D12Resource *This, UINT sub_res
      * extent. Refresh the requested interval in the same guest allocation
      * on every Map, including nested calls with different read ranges. */
     if (O->kind == PW12_READBACK) {
+        /* Some engines use an empty hint even when inspecting the returned
+         * address. The separate guest allocation must still expose GPU data. */
+        if (data && end <= begin) {
+            begin = 0;
+            end = O->resource.desc.Width;
+        }
         while (begin < end) {
             req r = MAKE(PW12_MAP, O->id);
             r.x = begin;
@@ -1753,35 +1791,34 @@ static HRESULT STDMETHODCALLTYPE Resource_Map(ID3D12Resource *This, UINT sub_res
             TRY(send_bytes(r, NULL, 0, NULL, O->resource.data + begin));
             begin += r.y;
         }
+    } else if (!O->resource.maps) {
+        ++O->resource.map_epoch;
+        O->resource.synced_begin = O->resource.synced_end = 0;
+        upload_sources[O->id % object_slots] = O;
     }
     if (data)
         *data = O->resource.data;
     O->resource.maps++;
-    mapped_buffers[O->id % object_slots] = O;
     return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE Resource_Map(ID3D12Resource *This, UINT sub_resource,
+                                              const D3D12_RANGE *read_range, void **data) {
+    AcquireSRWLockExclusive(&O->resource.map_lock);
+    HRESULT hr = map_locked(O, sub_resource, read_range, data);
+    ReleaseSRWLockExclusive(&O->resource.map_lock);
+    return hr;
 }
 static void STDMETHODCALLTYPE Resource_Unmap(ID3D12Resource *This, UINT sub_resource,
                                              const D3D12_RANGE *written_range) {
+    (void)written_range;
+    AcquireSRWLockExclusive(&O->resource.map_lock);
     if (sub_resource || (O->kind != PW12_READBACK && O->kind != PW12_UPLOAD) || !O->resource.maps) {
         O->fault = E_INVALIDARG;
-        return;
+    } else if (!--O->resource.maps && O->kind == PW12_READBACK) {
+        free_bytes(O->resource.data);
+        O->resource.data = NULL;
     }
-    if (O->kind == PW12_UPLOAD) {
-        O->fault = written_range && written_range->End <= written_range->Begin
-                       ? S_OK
-                       : publish(O, written_range ? written_range->Begin : 0,
-                                 written_range ? written_range->End : O->resource.desc.Width);
-        if (FAILED(O->fault))
-            O->owner->fault = O->fault;
-    } else if (!written_range || written_range->End > written_range->Begin)
-        O->fault = E_NOTIMPL;
-    if (!--O->resource.maps) {
-        mapped_buffers[O->id % object_slots] = NULL;
-        if (O->kind == PW12_READBACK) {
-            free_bytes(O->resource.data);
-            O->resource.data = NULL;
-        }
-    }
+    ReleaseSRWLockExclusive(&O->resource.map_lock);
 }
 static D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE DescriptorHeap_GetDesc(ID3D12DescriptorHeap *This,
                                                                             D3D12_DESCRIPTOR_HEAP_DESC *__ret) {

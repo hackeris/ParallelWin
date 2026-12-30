@@ -151,7 +151,7 @@ python3 tests/wine-d3d11.py build
 - Linux 上构建 D3D12 后，可运行 `tests/d3d12/build-phi.sh`。脚本使用随 DXC 提供的汇编器生成 `phi.dxil`，也可通过 `DXC_SDK` 指定开发包目录。将该文件与测试程序放在同一工作目录，执行 `pw12-draw.exe --phi`。测试核对包含不可达前驱的循环在 GPU 上执行 1 到 64 次的结果，成功时输出 `D3D12_PHI_OK`。
 - `pw12-draw.exe --storage` 在计算队列上对 18 种标准格式逐一上传、读写两次并逐像素校验，成功标记为 `D3D12_TYPED_UAV_OK`。Typed UAV 支持单层、单级、单采样的二维纹理，每张描述符表最多绑定 8 个连续 UAV。缓冲区的根描述符仍走独立路径。只有设备和驱动都支持完整格式组时才报告 `TypedUAVLoadAdditionalFormats`。
 - `pw12-draw.exe --large-heap` 在 65,536 项资源堆的最后一个槽位运行同一组测试。驱动依据 Vulkan 的每阶段限制、各类描述符限制和总量限制选择 65,536、16,384 或 1,024 项容量。创建小堆只按申请数量分配。此测试要求设备支持最大容量。
-- `pw12-draw.exe --buffers` 对比普通缓冲区和设置了 `DENY_SHADER_RESOURCE` 的缓冲区。测试会检查上传、显存内复制、分段读回和资源描述，输出两条 `resource copies PASS`。
+- `pw12-draw.exe --buffers` 对比普通缓冲区和设置了 `DENY_SHADER_RESOURCE` 的缓冲区。测试会检查嵌套映射、显存内复制、分段读回和资源描述，输出两条 `resource copies PASS`。按 [Unmap 接口约定](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12resource-unmap)，即使写入范围提示为空或只覆盖开头 64 字节，GPU 也应读到本次写入的完整内容。
 - `pw12-draw.exe --indirect` 检查单一 Draw、DrawIndexed 和 Dispatch 签名，覆盖带填充的参数、复制到 DEFAULT 的参数和更新上传数据后重复提交。支持间接绘制计数的设备还可运行 `--indirect-count` 验证计数为零时不绘制。成功标记为 `D3D12_INDIRECT_OK`。每次提交最多 1,024 条间接操作。参数须来自上传缓冲区或可追踪的复制，暂不支持 GPU 写入的参数、间接更改根绑定和带计数的 Dispatch。
 - `pw12-draw.exe --placed` 在同一默认堆放置两张采样纹理，检查堆对象释放、复制队列和跨队列读回。`flip.exe --copy-queue` 验证交换链拒绝复制队列，随后以直接队列呈现。
 - `pw12-draw.exe --atlas` 用 RGBA、BGRA 和 R8 三种格式在横向和纵向图集之间复制跨越接缝的矩形，校验分配大小、行距和读回内容。再运行 SDL3 用例中的 `Atlas.exe`，交替绘制 512 × 14272、16384 × 32 和普通纹理，检查边缘、接缝和局部更新，成功时输出 `SDL_ATLAS_OK`。
@@ -170,7 +170,7 @@ python3 tests/wine-d3d11.py build
 - `python3 tests/d3d12/build-amd.py` 构建 AMD HelloD3D12。在 `out/d3d12-amd` 的架构目录中依次运行 `check-amd-quad.exe`、`check-amd-animated.exe`、`check-amd-texture.exe`。纹理示例的入口会先初始化 COM 以便使用 WIC 读取 JPEG。离线构建可指定 `AMD_HELLOD3D12_SRC`。
 - `python3 tests/d3d12/build-imgui.py` 构建 Dear ImGui 的 Win32 示例和离屏测试，也可用 `IMGUI_SRC` 指定源码目录。在 `out/d3d12-imgui` 的对应架构目录中运行 `gui.exe`，检查 `gui.log`，再运行 `imgui.exe` 验证输入、拖动和颜色变化。
 - `python3 tests/d3d12/build-nuklear.py` 构建 Nuklear 的 Direct3D 12 示例，可用 `NUKLEAR_SRC` 指定源码目录。在 `out/d3d12-nuklear` 的对应架构目录中运行 `check-nuklear.exe` 验证菜单展开、收起和像素变化。使用实验 DLL 运行 `check-indices.exe` 验证无界纹理表的两个有效槽位。未写入的槽位和越界下标应在提交绘制前被拒绝。
-- 运行 `tests/d3d12/build-stream-latency.sh` 后，在 `out/d3d12-stream` 的对应架构目录中执行 `stream.exe`。它用三种不同大小的缓冲区测试上传，通过 GPU 复制并回读核对内容，成功时输出 `D3D12_STREAM_OK`。设置 `D3D12_BASE_LIBS` 指向另一组按架构存放的 DLL，即可在 `base` 子目录中运行同一测试进行对照。`publish_median_us` 和 `publish_p95_us` 只统计 `Unmap` 耗时，`write_publish_median_us` 还包括应用写入数据的时间。
+- 运行 `tests/d3d12/build-stream-latency.sh` 后，在 `out/d3d12-stream` 的对应架构目录中执行 `stream.exe`。它用三种不同大小的缓冲区测试上传，通过 GPU 复制并回读核对内容，成功时输出 `D3D12_STREAM_OK`。设置 `D3D12_BASE_LIBS` 指向另一组按架构存放的 DLL，即可在 `base` 子目录中运行同一测试进行对照。`submit_median_us` 和 `submit_p95_us` 从 `Unmap` 开始计时，直到 `ExecuteCommandLists` 返回。`write_submit_median_us` 还包括应用写入数据的时间。`write_fence_median_us` 和 `write_fence_p95_us` 从写入开始计时，直到 GPU 复制完成并唤醒应用。
 - `python3 tests/d3d12/build-cdda.py` 校验并解压原版 x64《大灾变：黑暗之日》。可用 `CDDA_ARCHIVE` 指定离线 ZIP。在 `out/d3d12-cdda/x86_64` 运行 `check-cdda.exe`，测试自带的 RetroDays 贴图，也可加 `--ultimate` 测默认高清贴图。程序为每次测试创建独立目录，检查本地驱动、SDL 的实际渲染器、主菜单、教程画面、按键后场景移动一格及正常退出。成功标记为 `D3D12_CDDA_OK`。
 - `python3 tests/d3d12/build-powder.py` 准备原版 The Powder Toy 和独立测试程序。可用 `POWDER_BIN_DIR` 指向已下载的上游发行文件。在 `out/d3d12-powder` 的对应架构目录中运行 `check-powder.exe`。测试程序使用独立配置离线启动游戏，让 SDL2 选择 D3D12，检查模块、工具栏颜色、画笔轨迹与粉尘下落，成功时输出 `D3D12_POWDER_OK`。
 

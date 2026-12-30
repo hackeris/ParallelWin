@@ -61,7 +61,7 @@ static int run(ID3D12Device *dev, ID3D12CommandQueue *queue, unsigned size, LONG
         return 2;
     for (unsigned i = 0; i < size; ++i)
         pattern[i] = (uint8_t)(i * 113u ^ (i >> 9));
-    LONGLONG published[SAMPLES], total[SAMPLES];
+    LONGLONG submit[SAMPLES], total[SAMPLES], completed[SAMPLES];
     D3D12_RANGE none = {0, 0};
     for (unsigned frame = 0; frame < WARM + SAMPLES; ++frame) {
         /* Guard against replay of stale payloads, including the tail. */
@@ -74,16 +74,19 @@ static int run(ID3D12Device *dev, ID3D12CommandQueue *queue, unsigned size, LONG
         memcpy(p, pattern, size);
         LONGLONG written = ticks();
         ID3D12Resource_Unmap(source, 0, NULL);
-        LONGLONG after = ticks();
-        if (frame >= WARM) {
-            total[frame - WARM] = (after - before) * 1000000 / frequency;
-            published[frame - WARM] = (after - written) * 1000000 / frequency;
-        }
-        CHECK(ID3D12Device_GetDeviceRemovedReason(dev));
+        /* A driver may defer the upload until the queue consumes it.
+         * Compare the same interval regardless of the publication point. */
         ID3D12CommandList *command = (ID3D12CommandList *)list;
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &command);
+        LONGLONG after = ticks();
+        CHECK(ID3D12Device_GetDeviceRemovedReason(dev));
         CHECK(ID3D12CommandQueue_Signal(queue, fence, frame + 1));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, frame + 1, NULL));
+        if (frame >= WARM) {
+            completed[frame - WARM] = (ticks() - before) * 1000000 / frequency;
+            total[frame - WARM] = (after - before) * 1000000 / frequency;
+            submit[frame - WARM] = (after - written) * 1000000 / frequency;
+        }
         D3D12_RANGE range = {frame + 1 == WARM + SAMPLES ? 0 : size - 1, size};
         CHECK(ID3D12Resource_Map(destination, 0, &range, &p));
         if (memcmp((const uint8_t *)p + range.Begin, pattern + range.Begin, size - range.Begin)) {
@@ -94,10 +97,12 @@ static int run(ID3D12Device *dev, ID3D12CommandQueue *queue, unsigned size, LONG
     }
     free(pattern);
     qsort(total, SAMPLES, sizeof(*total), cmp);
-    qsort(published, SAMPLES, sizeof(*published), cmp);
-    printf("stream bytes=%u n=%u write_publish_median_us=%lld publish_median_us=%lld publish_p95_us=%lld "
-           "errors=0\n",
-           size, SAMPLES, total[SAMPLES / 2], published[SAMPLES / 2], published[(SAMPLES * 95 - 1) / 100]);
+    qsort(submit, SAMPLES, sizeof(*submit), cmp);
+    qsort(completed, SAMPLES, sizeof(*completed), cmp);
+    printf("stream bytes=%u n=%u write_submit_median_us=%lld submit_median_us=%lld submit_p95_us=%lld "
+           "write_fence_median_us=%lld write_fence_p95_us=%lld errors=0\n",
+           size, SAMPLES, total[SAMPLES / 2], submit[SAMPLES / 2], submit[(SAMPLES * 95 - 1) / 100],
+           completed[SAMPLES / 2], completed[(SAMPLES * 95 - 1) / 100]);
     ID3D12Fence_Release(fence);
     ID3D12GraphicsCommandList_Release(list);
     ID3D12CommandAllocator_Release(allocator);
