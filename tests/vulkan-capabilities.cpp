@@ -140,10 +140,10 @@ int main() {
         EXPECT(!props.limits.timestampComputeAndGraphics);
     }
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, "not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
-    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 4);
-    bool maintenance1 = false, storageClass = false;
+    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 6);
+    bool maintenance1 = false, storageClass = false, requirements = false, dedicated = false;
     if (count) {
-        VkExtensionProperties extensions[4]{};
+        VkExtensionProperties extensions[6]{};
         uint32_t partial = count - 1;
         EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &partial, extensions) == VK_INCOMPLETE);
         EXPECT(partial + 1 == count);
@@ -163,6 +163,12 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_EXTENSION_NAME)) {
                 EXPECT(!storageClass && e.specVersion == VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_SPEC_VERSION);
                 storageClass = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME)) {
+                EXPECT(!requirements && e.specVersion == VK_KHR_GET_MEMORY_REQUIREMENTS_2_SPEC_VERSION);
+                requirements = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME)) {
+                EXPECT(!dedicated && e.specVersion == VK_KHR_DEDICATED_ALLOCATION_SPEC_VERSION);
+                dedicated = true;
             } else EXPECT(false);
         }
     }
@@ -190,6 +196,9 @@ int main() {
     EXPECT(bool(proc(instance, "vkTrimCommandPoolKHR")) == maintenance1);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkTrimCommandPoolKHR"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkTrimCommandPool"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkGetBufferMemoryRequirements2KHR"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkGetImageMemoryRequirements2KHR"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkGetImageSparseMemoryRequirements2KHR"));
     const auto queue = reinterpret_cast<PFN_vkGetDeviceQueue>(vkGetDeviceProcAddr(dev, "vkGetDeviceQueue"));
     const auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(dev, "vkDestroyDevice"));
     EXPECT(queue && destroy);
@@ -216,6 +225,29 @@ int main() {
         destroy(dev, nullptr);
     } else {
         EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    }
+    EXPECT(!dedicated || requirements);
+    const char* memoryExts[] = {VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME};
+    di.ppEnabledExtensionNames = memoryExts;
+    di.enabledExtensionCount = 1;
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    for (const auto* name : {"vkGetBufferMemoryRequirements2KHR", "vkGetImageMemoryRequirements2KHR",
+                             "vkGetImageSparseMemoryRequirements2KHR"})
+        EXPECT(bool(proc(instance, name)) == requirements);
+    if (requirements) {
+        di.ppEnabledExtensionNames = memoryExts + 1;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        EXPECT(vkGetDeviceProcAddr(dev, "vkGetBufferMemoryRequirements2KHR"));
+        EXPECT(vkGetDeviceProcAddr(dev, "vkGetImageMemoryRequirements2KHR"));
+        EXPECT(vkGetDeviceProcAddr(dev, "vkGetImageSparseMemoryRequirements2KHR"));
+        EXPECT(!vkGetDeviceProcAddr(dev, "vkGetBufferMemoryRequirements2"));
+        destroy(dev, nullptr);
+    }
+    if (dedicated) {
+        di.ppEnabledExtensionNames = memoryExts;
+        di.enabledExtensionCount = 2;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        destroy(dev, nullptr);
     }
     vkDestroyInstance(instance, nullptr);
     std::printf("ICD capabilities OK, win32 surface %d\n", int(surface));

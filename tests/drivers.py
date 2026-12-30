@@ -85,6 +85,7 @@ LOCAL = {
     "vulkan-cache": ((), "Cache 4096 pixels, 0 mismatches"),
     "vulkan-compute": ((), "Compute 6144 results, 0 mismatches"),
     "vulkan-storage-class": ((), "Storage class 6144 results, 0 mismatches, descriptor lengths and atomics OK"),
+    "vulkan-memory2": ((), "Memory2 dedicated transfers 8192 pixels, 0 mismatches"),
     "vulkan-depth": ((), "4096 pixels, 0 mismatches, depth-only, stencil, clear and padded readback"),
     "vulkan-depth-regions": ((), "layers=3 round=1 checked=8388608 mismatches=0"),
     "vulkan-msaa": ((), "8192 pixels, 0 mismatches"),

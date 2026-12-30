@@ -1,0 +1,666 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 23;
++constexpr u32 kProtocolVersion = 24;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -527,6 +527,8 @@
+ constexpr u32 kSwapchain = 1u << 1;  // CreateDeviceReq only
+ constexpr u32 kMaintenance1 = 1u << 2;
+ constexpr u32 kStorageBufferStorageClass = 1u << 3;
++constexpr u32 kMemoryRequirements2 = 1u << 4;
++constexpr u32 kDedicatedAllocation = 1u << 5;
+ constexpr u32 kImageCreate2DArrayCompatible = 0x20;
+ struct PhysicalDeviceInfo {
+     u64 handle;
+@@ -711,13 +713,24 @@
+ };
+ static_assert(sizeof(CreateBufferReq) == 24);
+ 
++// Only generation-checked handles cross the socket. A zero pair is
++// ordinary suballocatable memory, even with an empty dedicated node.
+ struct AllocateMemoryReq {
+     u64 device;
+     u64 size;
+     u32 memory_type_index;
+-    u32 flags;
+-};
+-static_assert(sizeof(AllocateMemoryReq) == 24);
++    u32 reserved;
++    u64 dedicated_buffer;
++    u64 dedicated_image;
++};
++static_assert(sizeof(AllocateMemoryReq) == 40);
++
++struct AllocateMemoryReply {
++    i32 result;
++    u32 reserved;
++    u64 memory;
++};
++static_assert(sizeof(AllocateMemoryReply) == 16);
+ 
+ struct BindBufferMemoryReq {
+     u64 device;
+@@ -733,11 +746,13 @@
+ };
+ static_assert(sizeof(DestroyResourceReq) == 16);
+ 
++constexpr u32 kPrefersDedicated = 1u << 0;
++constexpr u32 kRequiresDedicated = 1u << 1;
+ struct MemoryRequirementsPayload {
+     u64 size;
+     u64 alignment;
+     u32 memory_type_bits;
+-    u32 reserved;
++    u32 dedicated;
+ };
+ static_assert(sizeof(MemoryRequirementsPayload) == 24);
+ 
+diff --git a/driver/vulkan/icd_client.cpp b/driver/vulkan/icd_client.cpp
+--- a/driver/vulkan/icd_client.cpp
++++ b/driver/vulkan/icd_client.cpp
+@@ -160,13 +160,11 @@
+            written == sizeof(out_req);
+ }
+ 
+-bool IcdClient::allocate_memory(u64 device, u64 size, u32 memory_type_index, u32 flags, u64& out_handle) {
+-    out_handle = 0;
+-    if (!device || !size || size > kMaxMemoryMapBytes) return false;
+-    AllocateMemoryReq req{device, size, memory_type_index, flags};
+-    u32 written = 0;
+-    return query(Op::AllocateMemory, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
+-           written == sizeof(out_handle) && out_handle != 0;
++bool IcdClient::allocate_memory(const AllocateMemoryReq& req, AllocateMemoryReply& reply) {
++    u32 written = 0;
++    reply = {};
++    return query(Op::AllocateMemory, &req, sizeof(req), &reply, sizeof(reply), &written) &&
++           written == sizeof(reply) && (reply.result != 0 || reply.memory != 0);
+ }
+ 
+ bool IcdClient::free_memory(u64 device, u64 handle) {
+diff --git a/driver/vulkan/icd_client.hpp b/driver/vulkan/icd_client.hpp
+--- a/driver/vulkan/icd_client.hpp
++++ b/driver/vulkan/icd_client.hpp
+@@ -46,7 +46,7 @@
+     bool create_buffer(u64 device, u64 size, u32 usage, u32 sharing_mode, u64& out_handle);
+     bool destroy_buffer(u64 device, u64 handle);
+     bool get_buffer_memory_requirements(u64 device, u64 buffer, MemoryRequirementsPayload& out_req);
+-    bool allocate_memory(u64 device, u64 size, u32 memory_type_index, u32 flags, u64& out_handle);
++    bool allocate_memory(const AllocateMemoryReq& req, AllocateMemoryReply& reply);
+     bool free_memory(u64 device, u64 handle);
+     bool bind_buffer_memory(u64 device, u64 buffer, u64 memory, u64 offset);
+     bool create_image(const CreateImageReq& req, u64& out_handle);
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -473,6 +473,8 @@
+     {pntvk::kShaderDrawParameters, {"VK_KHR_shader_draw_parameters", 1}},
+     {pntvk::kMaintenance1, {"VK_KHR_maintenance1", 2}},
+     {pntvk::kStorageBufferStorageClass, {"VK_KHR_storage_buffer_storage_class", 1}},
++    {pntvk::kMemoryRequirements2, {"VK_KHR_get_memory_requirements2", 1}},
++    {pntvk::kDedicatedAllocation, {"VK_KHR_dedicated_allocation", 3}},
+ };
+ 
+ uint32_t supported_device_extensions(const PhysicalObject& gpu) {
+@@ -782,6 +784,8 @@
+             }
+             req.extensions |= bit;
+         }
++        if ((req.extensions & pntvk::kDedicatedAllocation) && !(req.extensions & pntvk::kMemoryRequirements2))
++            return VK_ERROR_EXTENSION_NOT_PRESENT;
+         if (ci->queueCreateInfoCount != 1 || !ci->pQueueCreateInfos) return VK_ERROR_INITIALIZATION_FAILED;
+         const auto& q = ci->pQueueCreateInfos[0];
+         if (q.flags || q.queueFamilyIndex || q.queueCount != 1) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -884,34 +888,7 @@
+     }
+ }
+ 
+-void VKAPI_CALL pnt_vkGetBufferMemoryRequirements(VkInstance device, uint64_t buffer,
+-                                                  VkMemoryRequirementsAbi* pMemoryRequirements) {
+-    if (!device || !buffer || !pMemoryRequirements) return;
+-    std::memset(pMemoryRequirements, 0, sizeof(*pMemoryRequirements));
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    pntvk::MemoryRequirementsPayload req{};
+-    if (c->get_buffer_memory_requirements(dev->remote_handle, buffer, req)) {
+-        pMemoryRequirements->size = req.size;
+-        pMemoryRequirements->alignment = req.alignment;
+-        pMemoryRequirements->memoryTypeBits = req.memory_type_bits;
+-    }
+-}
+-
+-VkResult VKAPI_CALL pnt_vkAllocateMemory(VkInstance device, const VkMemoryAllocateInfoAbi* pAllocateInfo,
+-                                         const void*, uint64_t* pMemory) {
+-    if (!device || !pAllocateInfo || !pMemory) return VK_ERROR_INITIALIZATION_FAILED;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    pntvk::u64 handle = 0;
+-    if (!c->allocate_memory(dev->remote_handle, pAllocateInfo->allocationSize, pAllocateInfo->memoryTypeIndex, 0, handle)) {
+-        return VK_ERROR_OUT_OF_HOST_MEMORY;
+-    }
+-    *pMemory = handle;
+-    return VK_SUCCESS;
+-}
++#include "icd_memory.hpp"
+ 
+ void VKAPI_CALL pnt_vkFreeMemory(VkInstance device, uint64_t memory, const void*) {
+     if (!device || !memory) return;
+@@ -1018,20 +995,6 @@
+     // No image is created with VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT.
+     // Vulkan specifies zero entries and no array writes.
+     if (count) *count = 0;
+-}
+-
+-void VKAPI_CALL pnt_vkGetImageMemoryRequirements(VkInstance device, uint64_t image, VkMemoryRequirementsAbi* mr) {
+-    if (!device || !image || !mr) return;
+-    std::memset(mr, 0, sizeof(*mr));
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    pntvk::MemoryRequirementsPayload req{};
+-    if (c->get_image_memory_requirements(dev->remote_handle, image, req)) {
+-        mr->size = req.size;
+-        mr->alignment = req.alignment;
+-        mr->memoryTypeBits = req.memory_type_bits;
+-    }
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkBindImageMemory(VkInstance device, uint64_t image, uint64_t memory, VkDeviceSize offset) {
+@@ -1909,6 +1872,8 @@
+     if (!dev) return nullptr;
+     if (!std::strcmp(name, "vkTrimCommandPoolKHR") && (dev->extensions & pntvk::kMaintenance1))
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkTrimCommandPoolKHR);
++    if (dev->extensions & pntvk::kMemoryRequirements2)
++        if (auto fn = memory_requirements_proc(name)) return fn;
+     return dev->support.formats ? wsi::device_proc(name) : nullptr;
+ }
+ 
+@@ -1950,6 +1915,8 @@
+     if (instance) {
+         if (!std::strcmp(name, "vkTrimCommandPoolKHR") && extension_available(*instance, pntvk::kMaintenance1))
+             return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkTrimCommandPoolKHR);
++        if (auto fn = memory_requirements_proc(name))
++            return extension_available(*instance, pntvk::kMemoryRequirements2) ? fn : nullptr;
+         if (auto fn = wsi::device_proc(name))
+             return extension_available(*instance, pntvk::kSwapchain) ? fn : nullptr;
+     }
+diff --git a/driver/vulkan/icd_memory.hpp b/driver/vulkan/icd_memory.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_memory.hpp
+@@ -0,0 +1,115 @@
++// Keep the guest's ABI, including its pNext links, entirely on this side.
++// Buffer and image handles are non-dispatchable 64-bit values on Win32 too.
++struct VkBufferMemoryRequirementsInfo2Abi {
++    uint32_t sType;
++    const void* pNext;
++    uint64_t buffer;
++};
++struct VkImageMemoryRequirementsInfo2Abi {
++    uint32_t sType;
++    const void* pNext;
++    uint64_t image;
++};
++struct VkImageSparseMemoryRequirementsInfo2Abi {
++    uint32_t sType;
++    const void* pNext;
++    uint64_t image;
++};
++struct VkMemoryRequirements2Abi {
++    uint32_t sType;
++    void* pNext;
++    VkMemoryRequirementsAbi memoryRequirements;
++};
++struct VkMemoryDedicatedRequirementsAbi {
++    uint32_t sType;
++    void* pNext;
++    VkBool32 prefersDedicatedAllocation;
++    VkBool32 requiresDedicatedAllocation;
++};
++struct VkMemoryDedicatedAllocateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint64_t image;
++    uint64_t buffer;
++};
++constexpr uint32_t kDedicatedRequirementsType = 1000127000;
++constexpr uint32_t kDedicatedAllocateType = 1000127001;
++
++void memory_requirements(VkInstance device, uint64_t resource, bool image, VkMemoryRequirementsAbi* out,
++                         void* next = nullptr) {
++    if (!out) return;
++    std::memset(out, 0, sizeof(*out));
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (!dev || !resource) return;
++    pntvk::MemoryRequirementsPayload req{};
++    if (auto* c = get_client()) {
++        const bool ok = image ? c->get_image_memory_requirements(dev->remote_handle, resource, req)
++                              : c->get_buffer_memory_requirements(dev->remote_handle, resource, req);
++        if (ok) {
++            out->size = req.size;
++            out->alignment = req.alignment;
++            out->memoryTypeBits = req.memory_type_bits;
++        } else req = {};
++    }
++    if (!(dev->extensions & pntvk::kDedicatedAllocation)) return;
++    for (auto* node = static_cast<feature_chain::Header*>(next); node;
++         node = static_cast<feature_chain::Header*>(node->pNext)) {
++        if (node->sType != kDedicatedRequirementsType) continue;
++        auto* result = reinterpret_cast<VkMemoryDedicatedRequirementsAbi*>(node);
++        result->prefersDedicatedAllocation = (req.dedicated & pntvk::kPrefersDedicated) != 0;
++        result->requiresDedicatedAllocation = (req.dedicated & pntvk::kRequiresDedicated) != 0;
++    }
++}
++
++void VKAPI_CALL pnt_vkGetBufferMemoryRequirements(VkInstance device, uint64_t buffer, VkMemoryRequirementsAbi* out) {
++    memory_requirements(device, buffer, false, out);
++}
++void VKAPI_CALL pnt_vkGetImageMemoryRequirements(VkInstance device, uint64_t image, VkMemoryRequirementsAbi* out) {
++    memory_requirements(device, image, true, out);
++}
++
++void VKAPI_CALL pnt_vkGetBufferMemoryRequirements2KHR(VkInstance device, const VkBufferMemoryRequirementsInfo2Abi* in,
++                                                      VkMemoryRequirements2Abi* out) {
++    if (in && out) memory_requirements(device, in->buffer, false, &out->memoryRequirements, out->pNext);
++}
++void VKAPI_CALL pnt_vkGetImageMemoryRequirements2KHR(VkInstance device, const VkImageMemoryRequirementsInfo2Abi* in,
++                                                     VkMemoryRequirements2Abi* out) {
++    if (in && out) memory_requirements(device, in->image, true, &out->memoryRequirements, out->pNext);
++}
++void VKAPI_CALL pnt_vkGetImageSparseMemoryRequirements2KHR(VkInstance, const VkImageSparseMemoryRequirementsInfo2Abi*,
++                                                           uint32_t* count, void*) {
++    // No image can have SPARSE_RESIDENCY. Do not overwrite the array.
++    if (count) *count = 0;
++}
++
++PFN_vkVoidFunction memory_requirements_proc(const char* name) {
++    if (!std::strcmp(name, "vkGetBufferMemoryRequirements2KHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetBufferMemoryRequirements2KHR);
++    if (!std::strcmp(name, "vkGetImageMemoryRequirements2KHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetImageMemoryRequirements2KHR);
++    if (!std::strcmp(name, "vkGetImageSparseMemoryRequirements2KHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetImageSparseMemoryRequirements2KHR);
++    return nullptr;
++}
++
++VkResult VKAPI_CALL pnt_vkAllocateMemory(VkInstance device, const VkMemoryAllocateInfoAbi* info,
++                                         const void*, uint64_t* memory) {
++    if (!device || !info || !memory) return VK_ERROR_INITIALIZATION_FAILED;
++    *memory = 0;
++    const auto* dev = static_cast<DeviceObject*>(device);
++    pntvk::AllocateMemoryReq req{dev->remote_handle, info->allocationSize, info->memoryTypeIndex, 0, 0, 0};
++    for (auto* node = static_cast<const feature_chain::Header*>(info->pNext); node;
++         node = static_cast<const feature_chain::Header*>(node->pNext)) {
++        if (node->sType != kDedicatedAllocateType) continue;
++        if (!(dev->extensions & pntvk::kDedicatedAllocation)) return VK_ERROR_EXTENSION_NOT_PRESENT;
++        const auto* dedicated = reinterpret_cast<const VkMemoryDedicatedAllocateInfoAbi*>(node);
++        if (dedicated->image && dedicated->buffer) return VK_ERROR_INITIALIZATION_FAILED;
++        req.dedicated_buffer = dedicated->buffer;
++        req.dedicated_image = dedicated->image;
++    }
++    auto* c = get_client();
++    pntvk::AllocateMemoryReply reply{};
++    if (!c || !c->allocate_memory(req, reply)) return VK_ERROR_DEVICE_LOST;
++    if (reply.result == VK_SUCCESS) *memory = reply.memory;
++    return reply.result;
++}
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+--- a/driver/vulkan/icd_wsi.hpp
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -209,7 +209,8 @@
+         format = ci.imageFormat;
+         pntvk::MemoryPropertiesPayload props{};
+         if (!c.get_physical_device_memory_properties(dev.physical, props)) return false;
+-        auto allocate_for = [&](const pntvk::MemoryRequirementsPayload& req, u32 required, u32 preferred, u64& out) {
++        auto allocate_for = [&](const pntvk::MemoryRequirementsPayload& req, u32 required, u32 preferred,
++                                u64 image, u64& out) {
+             u32 index = UINT32_MAX;
+             for (u32 i = 0; i < props.memory_type_count; ++i) {
+                 const u32 flags = props.memory_types[i].property_flags;
+@@ -220,7 +221,16 @@
+                 }
+                 if (index == UINT32_MAX) index = i;
+             }
+-            return index != UINT32_MAX && c.allocate_memory(device, req.size, index, 0, out);
++            if (index == UINT32_MAX) return false;
++            pntvk::AllocateMemoryReq alloc{device, req.size, index, 0, 0, 0};
++            if (req.dedicated) {
++                alloc.dedicated_image = image;
++                if (!image) alloc.dedicated_buffer = buffer;
++            }
++            pntvk::AllocateMemoryReply reply{};
++            if (!c.allocate_memory(alloc, reply) || reply.result) return false;
++            out = reply.memory;
++            return true;
+         };
+ 
+         pntvk::MemoryRequirementsPayload req{};
+@@ -229,8 +239,8 @@
+         if (!shared_buffer(c)) {
+             if (!c.create_buffer(device, u64(size.width) * size.height * 4, kTransferDst, 0, buffer) ||
+                 !c.get_buffer_memory_requirements(device, buffer, req) ||
+-                (!allocate_for(req, visible | cached, coherent, staging) &&
+-                 !allocate_for(req, visible | coherent, 0, staging)) ||
++                (!allocate_for(req, visible | cached, coherent, 0, staging) &&
++                 !allocate_for(req, visible | coherent, 0, 0, staging)) ||
+                 !c.bind_buffer_memory(device, buffer, staging, 0)) return false;
+         }
+ 
+@@ -238,7 +248,7 @@
+         images.resize(ci.minImageCount);
+         for (Image& im : images) {
+             if (!c.create_image(create, im.image) || !c.get_image_memory_requirements(device, im.image, req) ||
+-                !allocate_for(req, 0, device_local, im.memory) || !c.bind_image_memory(device, im.image, im.memory, 0) ||
++                !allocate_for(req, 0, device_local, im.image, im.memory) || !c.bind_image_memory(device, im.image, im.memory, 0) ||
+                 !c.allocate_command_buffer(device, pool, 0, im.copy) || !c.begin_command_buffer(device, im.copy, 0))
+                 return false;
+             pntvk::CmdCopyImageToBufferReq copy{};
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -118,11 +118,13 @@
+ };
+ 
+ #include "mapped_memory.hpp"
++#include "memory_requirements.hpp"
+ #include "memory_use.hpp"
+ #include "transfer_scratch.hpp"
+ #include "native_present.hpp"
+ 
+ struct LogicalDeviceState {
++    MemoryQueries memory_queries;
+     PFN_vkTrimCommandPool trim_pool = nullptr;  // set only for guest VK_KHR_maintenance1
+     NativePresentSupport present_support;
+     u32 draw_offset = 0;
+@@ -147,6 +149,7 @@
+ };
+ 
+ struct BufferState {
++    ResourceMemory requirements;
+     std::unique_ptr<NativePresentBuffer> native;
+     u64 bound_at_zero = 0;
+ 
+@@ -166,6 +169,7 @@
+ };
+ 
+ struct ImageState {
++    ResourceMemory requirements;
+     VkExtent3D extent{};
+     VkImageType type = VK_IMAGE_TYPE_2D;
+     VkImageCreateFlags flags = 0;
+@@ -415,6 +419,9 @@
+                 // Core 1.1 accepts SPV_KHR_storage_buffer_storage_class without
+                 // extra device features. SPIR-V 1.0 modules pass through as-is.
+                 st->extensions |= kStorageBufferStorageClass;
++                if (vkGetInstanceProcAddr(instance, "vkGetBufferMemoryRequirements2") &&
++                    vkGetInstanceProcAddr(instance, "vkGetImageMemoryRequirements2"))
++                    st->extensions |= kMemoryRequirements2 | kDedicatedAllocation;
+                 if (vkGetInstanceProcAddr(instance, "vkTrimCommandPool")) st->extensions |= kMaintenance1;
+             }
+             if (features2 && maleoon_916(st->props) && std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_2) {
+@@ -1049,6 +1056,10 @@
+             }
+             if (rc != VK_SUCCESS) return reply(rc);
+             auto st = std::make_shared<LogicalDeviceState>();
++            if (!st->memory_queries.load(dev, req.extensions)) {
++                vkDestroyDevice(dev, nullptr);
++                return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
++            }
+             if (native) st->present_support.load(dev);
+             if (req.extensions & kMaintenance1) {
+                 st->trim_pool = reinterpret_cast<PFN_vkTrimCommandPool>(vkGetDeviceProcAddr(dev, "vkTrimCommandPool"));
+@@ -1230,12 +1241,9 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto st = buffers.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
+-            VkMemoryRequirements mr{};
+-            vkGetBufferMemoryRequirements(st->device, st->buffer, &mr);
+-            MemoryRequirementsPayload p{};
+-            p.size = mr.size;
+-            p.alignment = mr.alignment;
+-            p.memory_type_bits = mr.memoryTypeBits;
++            auto dev = devices.get(req.device);
++            if (!dev) return -1;
++            const auto& p = st->requirements.get(dev->memory_queries, st->device, st->buffer, VK_NULL_HANDLE);
+             out.resize(sizeof(p));
+             std::memcpy(out.data(), &p, sizeof(p));
+             return 0;
+@@ -1303,41 +1311,79 @@
+             return 0;
+         }
+         case Op::AllocateMemory: {
+-            if (in_size < sizeof(AllocateMemoryReq)) return -1;
++            if (in_size != sizeof(AllocateMemoryReq)) return -1;
+             AllocateMemoryReq req{};
+             std::memcpy(&req, in, sizeof(req));
++            auto reply = [&](VkResult result, u64 memory = 0) {
++                const AllocateMemoryReply res{result, 0, memory};
++                out.resize(sizeof(res));
++                std::memcpy(out.data(), &res, sizeof(res));
++                return 0;
++            };
+             auto dev = devices.get(req.device);
+-            if (!dev || !req.size || req.size > kMaxMemoryMapBytes ||
+-                req.memory_type_index >= dev->physical->memory.memoryTypeCount) return -1;
++            if (!dev || req.reserved || !req.size || req.memory_type_index >= dev->physical->memory.memoryTypeCount ||
++                (req.dedicated_buffer && req.dedicated_image)) return reply(VK_ERROR_INITIALIZATION_FAILED);
++            if (req.size > kMaxMemoryMapBytes) return reply(VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
+             VkMemoryAllocateInfo mai{};
+             mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+             mai.allocationSize = req.size;
+             mai.memoryTypeIndex = req.memory_type_index;
+-            // A guest allocation can later back any number of resources.
+-            // Bind-time buffer usage is unknown at allocation time.
++            VkMemoryDedicatedAllocateInfo dedicated{};
++            bool may_need_address = true;
++            if (req.dedicated_buffer || req.dedicated_image) {
++                if (!dev->memory_queries.dedicated) return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
++                dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
++                mai.pNext = &dedicated;
++                auto fits = [&](ResourceMemory& requirements) {
++                    requirements.get(dev->memory_queries, dev->device, dedicated.buffer, dedicated.image);
++                    return requirements.fits(req.size, req.memory_type_index, 0);
++                };
++                if (req.dedicated_buffer) {
++                    auto buffer = buffers.get(req.dedicated_buffer);
++                    if (!buffer || buffer->native || buffer->owner_device != req.device)
++                        return reply(VK_ERROR_INITIALIZATION_FAILED);
++                    dedicated.buffer = buffer->buffer;
++                    may_need_address = buffer->addressable;
++                    if (!fits(buffer->requirements)) return reply(VK_ERROR_INITIALIZATION_FAILED);
++                } else {
++                    auto image = images.get(req.dedicated_image);
++                    if (!image || image->owner_device != req.device) return reply(VK_ERROR_INITIALIZATION_FAILED);
++                    dedicated.image = image->image;
++                    may_need_address = false;
++                    if (!fits(image->requirements)) return reply(VK_ERROR_INITIALIZATION_FAILED);
++                }
++            }
++
++            // Keep device addresses available to indirect draws. For a
++            // regular suballocation its eventual resource is still unknown.
+             VkMemoryAllocateFlagsInfo flags{};
+-            if (dev->draw_offset) {
++            if (dev->draw_offset && may_need_address) {
+                 flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+                 flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
++                flags.pNext = mai.pNext;
+                 mai.pNext = &flags;
+             }
+             VkDeviceMemory mem = VK_NULL_HANDLE;
+-            if (vkAllocateMemory(dev->device, &mai, nullptr, &mem) != VK_SUCCESS || mem == VK_NULL_HANDLE) return -1;
++            const VkResult rc = vkAllocateMemory(dev->device, &mai, nullptr, &mem);
++            if (rc != VK_SUCCESS) return reply(rc);
++            if (!mem) return reply(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+             auto st = std::make_shared<MemoryState>();
+             st->owner_device = req.device;
+             st->device = dev->device;
+             st->memory = mem;
++            st->type_index = req.memory_type_index;
++            st->dedicated_buffer = req.dedicated_buffer;
++            st->dedicated_image = req.dedicated_image;
+             st->properties = dev->physical->memory.memoryTypes[req.memory_type_index].propertyFlags;
+             st->atom = std::max<u64>(1, dev->physical->props.limits.nonCoherentAtomSize);
+             st->size = req.size;
+             const u64 h = memories.insert(std::move(st));
+             if (!h) {
+                 vkFreeMemory(dev->device, mem, nullptr);
+-                return -1;
+-            }
+-            out.resize(sizeof(u64));
+-            std::memcpy(out.data(), &h, sizeof(u64));
+-            return 0;
++                return reply(VK_ERROR_OUT_OF_HOST_MEMORY);
++            }
++            return reply(VK_SUCCESS, h);
+         }
+         case Op::GetDeviceMemoryCommitment: {
+             DestroyResourceReq req{};
+@@ -1374,13 +1420,16 @@
+             auto bst = buffers.get(req.buffer);
+             auto mst = memories.get(req.memory);
+             if (!bst || !mst || bst->owner_device != req.device || mst->owner_device != req.device) return -1;
+-            if (bst->native || req.offset > mst->size) return -1;
++            auto dev = devices.get(req.device);
++            if (!dev || bst->native) return -1;
++            bst->requirements.get(dev->memory_queries, bst->device, bst->buffer, VK_NULL_HANDLE);
++            if (!bst->requirements.can_bind(*mst, req.buffer, 0, req.offset)) return -1;
+             if (vkBindBufferMemory(bst->device, bst->buffer, mst->memory, req.offset) != VK_SUCCESS) return -1;
++            bst->requirements.bound = true;
+             bst->bound_at_zero = req.offset ? 0 : req.memory;
+             bst->range = mst->slice(req.memory, req.offset, bst->size);
+             if (bst->addressable) {
+-                auto dev = devices.get(req.device);
+-                if (!dev || !dev->get_address) return -1;
++                if (!dev->get_address) return -1;
+                 VkBufferDeviceAddressInfo address{};
+                 address.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                 address.buffer = bst->buffer;
+@@ -1457,12 +1506,9 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto st = images.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
+-            VkMemoryRequirements mr{};
+-            vkGetImageMemoryRequirements(st->device, st->image, &mr);
+-            MemoryRequirementsPayload p{};
+-            p.size = mr.size;
+-            p.alignment = mr.alignment;
+-            p.memory_type_bits = mr.memoryTypeBits;
++            auto dev = devices.get(req.device);
++            if (!dev) return -1;
++            const auto& p = st->requirements.get(dev->memory_queries, st->device, VK_NULL_HANDLE, st->image);
+             out.resize(sizeof(p));
+             std::memcpy(out.data(), &p, sizeof(p));
+             return 0;
+@@ -1474,13 +1520,13 @@
+             auto ist = images.get(req.image);
+             auto mst = memories.get(req.memory);
+             if (!ist || !mst || ist->owner_device != req.device || mst->owner_device != req.device) return -1;
+-            if (req.offset > mst->size) return -1;
++            auto dev = devices.get(req.device);
++            if (!dev) return -1;
++            const auto& mr = ist->requirements.get(dev->memory_queries, ist->device, VK_NULL_HANDLE, ist->image);
++            if (!ist->requirements.can_bind(*mst, 0, req.image, req.offset)) return -1;
+             if (vkBindImageMemory(ist->device, ist->image, mst->memory, req.offset) != VK_SUCCESS) return -1;
+-            if (ist->linear && mst->coherent()) {
+-                VkMemoryRequirements mr{};
+-                vkGetImageMemoryRequirements(ist->device, ist->image, &mr);
+-                ist->range = mst->slice(req.memory, req.offset, mr.size);
+-            }
++            ist->requirements.bound = true;
++            if (ist->linear && mst->coherent()) ist->range = mst->slice(req.memory, req.offset, mr.size);
+             return 0;
+         }
+         case Op::CreateImageView: {
+diff --git a/driver/vulkan/mapped_memory.hpp b/driver/vulkan/mapped_memory.hpp
+--- a/driver/vulkan/mapped_memory.hpp
++++ b/driver/vulkan/mapped_memory.hpp
+@@ -90,6 +90,8 @@
+ };
+ 
+ struct MemoryState {
++    u64 dedicated_buffer = 0, dedicated_image = 0;
++    u32 type_index = 0;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+diff --git a/driver/vulkan/memory_requirements.hpp b/driver/vulkan/memory_requirements.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/memory_requirements.hpp
+@@ -0,0 +1,66 @@
++// The guest exposes only KHR names at API 1.0. Never infer the availability
++// of their native implementation solely from the loader's version.
++struct MemoryQueries {
++    PFN_vkGetBufferMemoryRequirements2 buffer = nullptr;
++    PFN_vkGetImageMemoryRequirements2 image = nullptr;
++    bool dedicated = false;
++
++    bool load(VkDevice device, u32 extensions) {
++        dedicated = (extensions & kDedicatedAllocation) != 0;
++        if (!(extensions & kMemoryRequirements2)) return !dedicated;
++        buffer = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2>(
++            vkGetDeviceProcAddr(device, "vkGetBufferMemoryRequirements2"));
++        image = reinterpret_cast<PFN_vkGetImageMemoryRequirements2>(
++            vkGetDeviceProcAddr(device, "vkGetImageMemoryRequirements2"));
++        return buffer && image;
++    }
++};
++
++// The image and buffer paths have identical binding rules for the supported
++// resource types. No sparse, imported, disjoint or aliasable dedicated memory
++// is advertised. Keep the native query with the resource, never the guest ID.
++struct ResourceMemory {
++    MemoryRequirementsPayload value{};
++    bool bound = false;
++
++    const MemoryRequirementsPayload& get(const MemoryQueries& api, VkDevice device,
++                                         VkBuffer buffer, VkImage image) {
++        if (value.size) return value;
++        VkMemoryDedicatedRequirements dedicated{};
++        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
++        VkMemoryRequirements2 out{};
++        out.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
++        if (api.dedicated) out.pNext = &dedicated;
++        if (buffer) {
++            if (api.buffer) {
++                VkBufferMemoryRequirementsInfo2 info{};
++                info.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
++                info.buffer = buffer;
++                api.buffer(device, &info, &out);
++            } else vkGetBufferMemoryRequirements(device, buffer, &out.memoryRequirements);
++        } else {
++            if (api.image) {
++                VkImageMemoryRequirementsInfo2 info{};
++                info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
++                info.image = image;
++                api.image(device, &info, &out);
++            } else vkGetImageMemoryRequirements(device, image, &out.memoryRequirements);
++        }
++        const auto& mr = out.memoryRequirements;
++        value = {mr.size, mr.alignment, mr.memoryTypeBits,
++                 (dedicated.prefersDedicatedAllocation ? kPrefersDedicated : 0u) |
++                 (dedicated.requiresDedicatedAllocation ? kRequiresDedicated : 0u)};
++        return value;
++    }
++
++    bool fits(u64 size, u32 type, u64 offset) const {
++        return value.size && value.alignment && offset <= size && value.size <= size - offset &&
++               !(offset % value.alignment) && type < 32 && (value.memory_type_bits & (1u << type));
++    }
++
++    bool can_bind(const MemoryState& memory, u64 buffer, u64 image, u64 offset) const {
++        if (bound || !fits(memory.size, memory.type_index, offset)) return false;
++        if (!memory.dedicated_buffer && !memory.dedicated_image) return !(value.dedicated & kRequiresDedicated);
++        return !offset && memory.dedicated_buffer == buffer && memory.dedicated_image == image;
++    }
++};
