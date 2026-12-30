@@ -69,6 +69,7 @@ LOCAL = {
     "vulkan-maintenance1": ((), "Viewport, winding and trim replay 65536 pixels, 0 mismatches"),
     "vulkan-slices": ((), "Slice copies, 2D/2D array views 1, 5632 pixels including guards, 0 mismatches"),
     "vulkan-cube-shadow": ((), "Cube shadow 4096 pixels, 0 mismatches"),
+    "vulkan-cube-array": ((), "CubeArray 49152 pixels, 0 mismatches"),
     "vulkan-compressed": ((), "2 padded transfers, 0 mismatches"),
     "vulkan-bounds": ((), "4096 pixels, 0 mismatches, depth-only, stencil, clear and padded readback"),
     "vulkan-indirect": ((), "8192 pixels, 0 mismatches, granularity"),

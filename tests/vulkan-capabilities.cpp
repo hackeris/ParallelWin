@@ -92,6 +92,8 @@ int main() {
     auto other = features;
     EXPECT(features.fullDrawIndexUint32 <= VK_TRUE);
     other.fullDrawIndexUint32 = VK_FALSE;
+    EXPECT(features.imageCubeArray <= VK_TRUE);
+    other.imageCubeArray = VK_FALSE;
     EXPECT(features.independentBlend <= VK_TRUE);
     other.independentBlend = VK_FALSE;
     EXPECT(features.multiDrawIndirect <= VK_TRUE && features.drawIndirectFirstInstance <= VK_TRUE);

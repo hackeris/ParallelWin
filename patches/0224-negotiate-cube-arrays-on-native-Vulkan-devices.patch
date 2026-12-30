@@ -1,0 +1,64 @@
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -1031,10 +1031,11 @@
+ VkResult VKAPI_CALL pnt_vkCreateImageView(VkInstance device, const VkImageViewCreateInfoAbi* ci, const void*, uint64_t* pView) {
+     if (!device || !ci || !pView) return VK_ERROR_INITIALIZATION_FAILED;
+     *pView = 0;
+-    if (ci->flags || ci->viewType == 6) return VK_ERROR_FEATURE_NOT_PRESENT;  // no imageCubeArray
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (ci->flags || ci->viewType > 6 || (ci->viewType == 6 && !dev->enabled.imageCubeArray))
++        return VK_ERROR_FEATURE_NOT_PRESENT;
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+     pntvk::CreateImageViewReq req{dev->remote_handle, ci->image, ci->viewType, ci->format,
+                                  ci->subresourceRange.aspectMask, ci->subresourceRange.baseMipLevel,
+                                  ci->subresourceRange.levelCount, ci->subresourceRange.baseArrayLayer,
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -70,10 +70,14 @@
+ 
+ // Expose a feature only when its complete path is present in the bridge.
+ // Other core features remain false even if the host driver advertises them.
+-static VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice device, const VkPhysicalDeviceLimits& limits) {
++static VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice device, const VkPhysicalDeviceProperties& props) {
++    const auto& limits = props.limits;
+     VkPhysicalDeviceFeatures native{}, supported{};
+     vkGetPhysicalDeviceFeatures(device, &native);
+     supported.fullDrawIndexUint32 = native.fullDrawIndexUint32;
++    // Some Maleoon compilers use coordinate W for both the cube index
++    // and depth reference. Never expose their native array comparison path.
++    supported.imageCubeArray = native.imageCubeArray && props.vendorID != 0x19e5;
+     supported.independentBlend = native.independentBlend;
+     supported.multiDrawIndirect = native.multiDrawIndirect;
+     supported.drawIndirectFirstInstance = native.drawIndirectFirstInstance;
+@@ -401,7 +405,7 @@
+             auto st = std::make_shared<PhysicalDeviceState>();
+             st->device = pd;
+             vkGetPhysicalDeviceProperties(pd, &st->props);
+-            st->features = supported_features(pd, st->props.limits);
++            st->features = supported_features(pd, st->props);
+             // Only relay maintenance1 from its promoted native implementation.
+             // In particular a 1.0 host may not accept inverted viewports.
+             if (std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_1 &&
+@@ -1472,6 +1476,18 @@
+             // slice of the chosen mip, not a layer of the parent image.
+             if (ist->type == VK_IMAGE_TYPE_3D && req.view_type != VK_IMAGE_VIEW_TYPE_3D && !ist->slice_view(req))
+                 return -1;
++            if (req.view_type == VK_IMAGE_VIEW_TYPE_CUBE || req.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
++                if (!(ist->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) || req.base_array_layer >= ist->layers)
++                    return -1;
++                const auto left = ist->layers - req.base_array_layer;
++                const auto count = req.layer_count == VK_REMAINING_ARRAY_LAYERS ? left : req.layer_count;
++                if (!count || count > left || count % 6 || (req.view_type == VK_IMAGE_VIEW_TYPE_CUBE && count != 6))
++                    return -1;
++                if (req.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
++                    auto dev = devices.get(req.device);
++                    if (!dev || !dev->enabled.imageCubeArray) return -1;
++                }
++            }
+             VkImageViewCreateInfo ivci{};
+             ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+             ivci.image = ist->image;

@@ -68,6 +68,9 @@ int main() {
         vkDestroyInstance(instance,nullptr);
         return 0;
     }
+    // A large ordinary texture array must still fit the exact public
+    // pool size when cube-array support is enabled but unused.
+    enabled.imageCubeArray=available.imageCubeArray;
     enabled.shaderSampledImageArrayDynamicIndexing=VK_TRUE;
     di.pEnabledFeatures=&enabled;
     const auto cap=std::min({limits.maxPerStageDescriptorSamplers,limits.maxDescriptorSetSamplers,
