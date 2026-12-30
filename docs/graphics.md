@@ -90,16 +90,19 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 
 脚本以出厂配置启动一个独立的 Blender 进程，禁用自动执行并关闭声音。它使用默认立方体，先显示左侧红色方块，再把它旋转、移动到右侧并改为青色。脚本检查两张视口图中的颜色和位置，成功时 `result/status.txt` 末行包含 `PW_BLENDER OK pixels True True`。核对 `INIT` 行的设备和驱动，另看 `window-1.png` 和 `window-2.png` 确认整个窗口显示正常。部分驱动不支持交换后读取前缓冲区，此时请直接检查屏幕上的窗口。
 
-### Godot Vulkan
+连续重绘时运行 `viewport.cmd "" timing`。可将空字符串换成 Blender 的路径。脚本分别显示 1 个和 100 个立方体，每组先预热两次，再记录 60 帧变换与窗口重绘的耗时。第 30、60 帧保存窗口截图，检查方块的颜色和位置。截图耗时不计入帧时间。查看 `result/status.txt` 和 `result/objects-*.csv`，这里的帧率只代表这两组脚本的重绘速度。
+
+### Godot OpenGL 和 Vulkan
 
 将 [godot 测试工程](../tests/godot) 整个目录和 Windows 版 Godot 4.4.1 或 4.8 放在同一目录，分别用 ARM64、x64 和 x86 的原版可执行文件运行。以下命令假定已将对应的程序命名为 `godot.exe`。
 
 ```bat
+godot.exe --path godot --rendering-driver opengl3 --rendering-method gl_compatibility --audio-driver Dummy --resolution 320x240 --log-file opengl.log
 godot.exe --path godot --rendering-driver vulkan --rendering-method mobile --audio-driver Dummy --resolution 320x240 --log-file mobile.log
 godot.exe --path godot --rendering-driver vulkan --rendering-method forward_plus --audio-driver Dummy --resolution 320x240 --log-file forward.log
 ```
 
-检查日志中的渲染路径、设备名和 `GODOT_VULKAN_OK`，两次都应以 0 退出。工程关闭了其他图形后端的回退，在第 3、7、11 帧读回旋转立方体，分别核对背景、中心颜色、纹理色带和画面变化。
+检查日志中的渲染路径和设备名。第一组应打印 `GODOT_OPENGL_OK`，另两组应打印 `GODOT_VULKAN_OK`。三组都应以 0 退出。工程关闭了其他图形后端的回退，在第 3、7、11 帧读回旋转立方体，分别核对背景、中心颜色、纹理色带和画面变化。
 
 ### Wine Direct3D 11 测试
 

@@ -50,7 +50,9 @@ func _ready() -> void:
     var backend := RenderingServer.get_current_rendering_driver_name()
     print("Renderer ", backend, " on ", RenderingServer.get_video_adapter_name())
     var previous := PackedByteArray()
-    var good := backend == "vulkan"
+    var compatibility := RenderingServer.get_current_rendering_method() == "gl_compatibility"
+    var expected := "opengl3" if compatibility else "vulkan"
+    var good := backend == expected
     for frame in range(12):
         cube.rotation = Vector3(0.06, frame * 0.035, 0.07)
         await RenderingServer.frame_post_draw
@@ -65,5 +67,6 @@ func _ready() -> void:
                 good = false
                 break
             previous = pixels
-    print("GODOT_VULKAN_OK" if good else "GODOT_VULKAN_FAILED")
+    var label := "GODOT_OPENGL" if compatibility else "GODOT_VULKAN"
+    print(label, "_OK" if good else "_FAILED")
     get_tree().quit(0 if good else 1)
