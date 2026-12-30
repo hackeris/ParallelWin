@@ -1,0 +1,117 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1034,6 +1034,9 @@
+     Piece memory;
+     ImageCmd is{};
+     Format format;
++    // When the GPU needs decoded texels we also retain the original blocks.
++    // BC is lossy. Re-encoding the image would not reproduce a staging copy.
++    std::vector<std::unique_ptr<u8[]>> blocks;  // allocated per uploaded subresource
+     bool deep = false;  // a depth format
+     VkImage other{};    // the same memory in the other of UNORM and SRGB (create_image)
+     VkFormat vk() const { return deep ? format.depth : format.color; }
+@@ -3384,15 +3387,62 @@
+     return true;
+ }
+ 
+-void upload_decoded(const TransferCmd& k, const Image& im) {
++struct BlockRows {
++    u8* first;
++    u64 row, slice;
++    u8* at(u32 y, u32 z) const { return first + u64(z) * slice + u64(y) * row; }
++    explicit operator bool() const { return first != nullptr; }
++};
++
++// Coordinates are in pixels in D3D commands and blocks in the retained data.
++// A mip tail smaller than 4x4 still occupies one whole block.
++BlockRows encoded_rows(Image& im, u32 mip, u32 layer, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d) {
++    if (mip >= im.is.mips || layer >= im.is.layers || !w || !h || !d || (x | y) % 4 ||
++        x >= im.width(mip) || y >= im.height(mip) || u64(z) + d > im.depth(mip)) return {};
++    const u64 cols = (u64(im.width(mip)) + 3) / 4, rows = (u64(im.height(mip)) + 3) / 4;
++    if (u64(x) + w > cols * 4 || u64(y) + h > rows * 4) return {};
++    const u64 row = cols * im.format.bytes, slice = row * rows;
++    if (im.blocks.empty()) im.blocks.resize(size_t(im.is.layers) * im.is.mips);
++    auto& data = im.blocks[size_t(layer) * im.is.mips + mip];
++    if (!data) data = std::make_unique<u8[]>(slice * im.depth(mip));
++    return {data.get() + z * slice + y / 4 * row + x / 4 * im.format.bytes, row, slice};
++}
++
++void copy_blocks(BlockRows dst, BlockRows src, u32 bytes, u32 rows, u32 slices) {
++    for (u32 z = 0; z < slices; ++z) {
++        if (dst.row == bytes && src.row == bytes)
++            memmove(dst.at(0, z), src.at(0, z), u64(rows) * bytes);
++        else for (u32 y = 0; y < rows; ++y)
++            memmove(dst.at(y, z), src.at(y, z), bytes);
++    }
++}
++
++bool transfer_decoded(const TransferCmd& k, Image& im, bool upload) {
++    if (k.at.arena >= std::size(g_arenas)) return false;
++    auto stored = encoded_rows(im, k.mip, k.layer, k.x, k.y, k.z, k.w, k.h, k.d);
++    if (!stored) return false;
++    const u32 bytes = (k.w + 3) / 4 * im.format.bytes, rows = (k.h + 3) / 4;
++    const u64 span = u64(k.d - 1) * k.slice_pitch + u64(rows - 1) * k.row_pitch + bytes;
++    auto& arena = g_arenas[k.at.arena];
++    if (!arena.map || k.row_pitch < bytes || (k.d > 1 && k.slice_pitch < u64(rows) * k.row_pitch) ||
++        k.at.offset > arena.size || span > arena.size - k.at.offset) return false;
++    BlockRows guest{arena.map + k.at.offset, k.row_pitch, k.slice_pitch};
++    if (!upload) {
++        // Both sides are CPU mappings. A subsequent upload in this batch can
++        // consume these bytes directly without a GPU wait or cache invalidation.
++        copy_blocks(guest, stored, bytes, rows, k.d);
++        return true;
++    }
+     static constexpr u32 kTexel[8] = {0, 4, 4, 4, 1, 2, 8, 4};
+     u32 which = im.format.decode, texel = kTexel[which], block = im.format.bytes, bw = (k.w + 3) / 4, bh = (k.h + 3) / 4, row = bw * 4 * texel;
+     auto [buffer, p] = scratch(u64(row) * bh * 4 * k.d);
+     auto* to = static_cast<u8*>(p);
+-    std::vector<u8> line(bw * block);
++    // Read each shared row only once. The retained blocks take the place
++    // of the temporary row buffer used by the decoder.
++    copy_blocks(stored, guest, bytes, rows, k.d);
+     for (u32 z = 0; z < k.d; ++z)
+         for (u32 y = 0; y < bh; ++y) {
+-            memcpy(line.data(), g_arenas[k.at.arena].map + k.at.offset + u64(z) * k.slice_pitch + u64(y) * k.row_pitch, line.size());
++            const u8* line = stored.at(y, z);
+             for (u32 x = 0; x < bw; ++x) {
+                 u8 a[16][4];
+                 u16 h[16][4];
+@@ -3420,6 +3470,7 @@
+     r.imageOffset = {int(k.x), int(k.y), int(k.z)};
+     r.imageExtent = {std::min(k.w, im.width(k.mip) - k.x), std::min(k.h, im.height(k.mip) - k.y), k.d};  // whole blocks may reach over the edge
+     vkCmdCopyBufferToImage(g_cmd, buffer, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
++    return true;
+ }
+ 
+ std::shared_ptr<Image> allocate_image(const ImageCmd& c) {
+@@ -4267,8 +4318,8 @@
+         bool up = c->op == Op::ImageUpload;
+         outside();
+         if (im->format.decode) {
+-            if (up) upload_decoded(k, *im), g_dirty = true;
+-            else log("[gpu] reading back format %u is not implemented", im->is.format);
++            if (!transfer_decoded(k, *im, up)) log("[gpu] invalid BC transfer for format %u", im->is.format);
++            else if (up) g_dirty = true;
+             break;
+         }
+         if (im->aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) {
+@@ -4320,6 +4371,18 @@
+         if (!to || !from) break;
+         outside();
+         VkImageCopy r{{from->aspects(), k.from_mip, k.from_layer, 1}, {int(k.fx), int(k.fy), int(k.fz)}, {to->aspects(), k.to_mip, k.to_layer, 1}, {int(k.x), int(k.y), int(k.z)}, {k.w, k.h, k.d}};
++        if (to->format.decode || from->format.decode) {
++            if (to->format.decode != from->format.decode) {
++                log("[gpu] incompatible BC copy from %u to %u", from->is.format, to->is.format);
++                break;
++            }
++            auto src = encoded_rows(*from, k.from_mip, k.from_layer, k.fx, k.fy, k.fz, k.w, k.h, k.d);
++            auto dst = encoded_rows(*to, k.to_mip, k.to_layer, k.x, k.y, k.z, k.w, k.h, k.d);
++            if (!src || !dst) break;
++            copy_blocks(dst, src, (k.w + 3) / 4 * to->format.bytes, (k.h + 3) / 4, k.d);
++            r.extent.width = std::min({k.w, from->width(k.from_mip) - k.fx, to->width(k.to_mip) - k.x});
++            r.extent.height = std::min({k.h, from->height(k.from_mip) - k.fy, to->height(k.to_mip) - k.y});
++        }
+         vkCmdCopyImage(g_cmd, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+         g_dirty = true;
+         break;
