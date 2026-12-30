@@ -1,0 +1,166 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -36,6 +36,7 @@
+ #include <atomic>
+ #include <bit>
+ #include <cerrno>
++#include <chrono>
+ #include <condition_variable>
+ #include <cstdarg>
+ #include <cstdio>
+@@ -1371,6 +1372,7 @@
+ using ViewportTable = std::array<ViewportTransform, 16>;
+ 
+ struct Submission {
++    bool signal_guest = true;
+     CacheRanges before, after;
+     VkDescriptorBufferInfo view_table{};
+     u8* view_data = nullptr;
+@@ -1452,10 +1454,12 @@
+         s->page = {};
+         s->statistics_bytes = 0;
+         for (auto& q : s->queries) finish_query(q);
+-        std::atomic_thread_fence(std::memory_order_seq_cst);
+-        g_header->completed = s->serial;
+-        std::atomic_thread_fence(std::memory_order_seq_cst);
+-        if (g_header->waiting) wake(&g_header->completed);
++        if (s->signal_guest) {
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            g_header->completed = s->serial;
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            if (g_header->waiting) wake(&g_header->completed);
++        }
+         std::lock_guard lk(g_mu);
+         g_running.pop_front();
+         g_idle.push_back(s);
+@@ -3728,10 +3732,33 @@
+     return true;
+ }
+ 
++// The UMD wakes us while it is still filling the ring. On a long frame
++// the GPU can start a completed pass while both CPUs encode later ones.
++// Use the previous frame as a size estimate. An offscreen-only renderer,
++// a new context or a light frame never pays for a private queue submit.
++struct PassBatch {
++    using Clock = std::chrono::steady_clock;
++    Clock::time_point began{};
++    u32 frames = 0, previous = 0, draws = 0;
++    bool eligible = false;
++
++    void draw() {
++        if (!draws++ && eligible) began = Clock::now();
++    }
++
++    void presented() {
++        if (frames < 8) ++frames;
++        previous = draws;
++        draws = 0;
++        eligible = !g_probe && g_props.vendorID == 0x19E5 && frames == 8 && previous >= 32;
++    }
++} g_batch;
++
+ // Everything around a draw, whose commands f gives.
+ template <typename F>
+ void draw(F f, u32 first = 0, u32 count = 0, bool list = false, const Drawing& input = {}) {
+     if (!g_ctx) return;
++    g_batch.draw();
+     if (g_split_lists != list) {
+         g_split_lists = list;
+         g_rec.pipeline_dirty = true;
+@@ -3830,7 +3857,8 @@
+ 
+ u32 g_flushed = 0;  // the serial of the last submission
+ 
+-void flush(u32 serial) {
++void flush(u32 serial, bool signal_guest = true) {
++    if (g_batch.draws) g_batch.eligible = false;  // at most one early submission per frame
+     g_flushed = serial;
+     flush_clears();
+     end_rendering();
+@@ -3841,6 +3869,7 @@
+     g_dirty = false;
+     VK(vkEndCommandBuffer(g_cmd));
+     g_now->serial = serial;
++    g_now->signal_guest = signal_guest;
+     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+     si.commandBufferCount = 1;
+     si.pCommandBuffers = &g_cmd;
+@@ -3854,6 +3883,31 @@
+     start_submission();
+     touch_all();
+     g_restart = true;
++}
++
++// Called only where a render pass has to end anyway. Do not cut an open
++// query, stream capture, host readback or deferred clear. Avoid the tail of
++// a frame and leave room for the regular submission without waiting.
++void submit_completed_pass() {
++    const auto& b = g_batch;
++    if (!b.eligible || !g_rec.rendering ||
++        b.draws < std::clamp(b.previous / 5, 12u, 48u) || b.draws > b.previous * 4 / 5 ||
++        __atomic_load_n(&g_header->submitted, __ATOMIC_ACQUIRE) != g_flushed ||
++        PassBatch::Clock::now() - b.began < std::chrono::microseconds(400)) return;
++
++    if (!g_ctx->queries.empty() || !g_now->queries.empty() || !g_now->segments.empty() ||
++        !g_clears.empty() || !g_snorm_targets.empty() || g_ctx->targets.uav_count ||
++        g_ctx->passes || g_ctx->replay || !g_now->after.spans.empty() ||
++        !g_now->read_at.empty() || !g_now->depth_stencil_reads.empty()) return;
++    for (const auto id : g_ctx->streams.buffer) if (id) return;
++    {
++        std::lock_guard lk(g_mu);
++        if (g_running.size() >= 2) return;
++    }
++    // The normal flush path keeps descriptor generations, barriers,
++    // cache maintenance and deferred destruction tied to a real fence.
++    // Only the guest's own final flush can release its serial.
++    flush(g_flushed, false);
+ }
+ 
+ // For what the processor must see before it can go on. The program is told of nothing new.
+@@ -4483,6 +4537,7 @@
+     g_dirty = true;
+     g_now->read_at.push_back(c.to);
+     g_now->read_size.push_back(bytes);
++    g_batch.presented();
+ }
+ 
+ // ClearUnorderedAccessViewUint writes the low bits of each channel.
+@@ -4821,6 +4876,7 @@
+     case Op::Pad: break;
+     case Op::Flush: flush(as<FlushCmd>(c).serial); break;
+     case Op::Context: {
++        g_batch = {};
+         auto& k = as<ContextCmd>(c);
+         flush_clears();
+         end_rendering();
+@@ -5210,6 +5266,7 @@
+         auto& k = as<TargetsCmd>(c);
+         bool same = !memcmp(k.target, x.targets.target, sizeof k.target) && k.depth == x.targets.depth;
+         if (!same) {
++            if (!k.uav_count) submit_completed_pass();
+             end_rendering();
+             if (g_old && !g_can.dualSrcBlend) x.stage[0].dirty = true;
+         }
+@@ -5276,6 +5333,7 @@
+                 if (a.aspectMask) vkCmdClearAttachments(g_cmd, 1, &a, 1, &r);
+                 break;
+             }
++            submit_completed_pass();
+             end_rendering();
+         }
+         // A clear of all replaces those before it.
+@@ -5368,11 +5426,13 @@
+         break;
+     }
+     case Op::Dispatch: {
++        g_batch.eligible = false;
+         auto& k = as<DispatchCmd>(c);
+         if (before_dispatch(&k)) vkCmdDispatch(g_cmd, k.x, k.y, k.z), g_dirty = true;
+         break;
+     }
+     case Op::DispatchIndirect: {
++        g_batch.eligible = false;
+         auto& k = as<IndirectCmd>(c);
+         Buffer* b = use_buffer(k.buffer);
+         if (b && before_dispatch(nullptr, b->vk(), u64(b->at.offset) + k.offset)) {

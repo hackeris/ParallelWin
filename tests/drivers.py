@@ -41,6 +41,7 @@ LOCAL = {
     "d3d11-stream-output": (("d3d11", "d3dcompiler_47"), "D3D11_STREAM_OUTPUT_OK"),
     "d3d11-bc": (("d3d11",), "D3D11_BC_OK"),
     "d3d11-bindings": (("d3d11", "d3dcompiler_47", "uuid"), "D3D11_BINDINGS_OK"),
+    "d3d11-pass-overlap": (("d3d11", "d3dcompiler_47", "uuid", "dxgi", "user32"), "D3D11_OVERLAP_OK"),
     "d3d11-constant-window": (("d3d11", "d3dcompiler_47", "uuid"), "D3D11_CB_WINDOW_OK"),
     "d3d11-descriptors": (("d3d11", "d3dcompiler_47"), "D3D11_DESCRIPTOR_OK tests=768 misses=0"),
     "d3d11-mips": (("d3d11",), "D3D11_MIPS RGBA16 typeless/FLOAT PASS"),
