@@ -35,6 +35,7 @@ static FILE *logfile;
 #include "pitch-test.inc"
 #include "depth-test.inc"
 #include "blend-test.inc"
+#include "mrt-test.inc"
 #include "vertex-test.inc"
 #endif
 static int exercise(create_fn create) {
@@ -179,7 +180,7 @@ static int exercise(create_fn create) {
         if (rc)
             return rc;
     }
-    if (pair_test(dev, queue) || pitch_test(dev, queue))
+    if (pair_test(dev, queue) || pitch_test(dev, queue) || mrt_test(dev, queue))
         return 2;
     if (region_test(dev, queue, DXGI_FORMAT_R8G8B8A8_UNORM) ||
         region_test(dev, queue, DXGI_FORMAT_B8G8R8A8_UNORM))

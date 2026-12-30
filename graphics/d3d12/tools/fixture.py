@@ -36,7 +36,7 @@ code += (
 )
 graphics = [
     (program, stage, stage + "_main", program + "_" + stage)
-    for program in ("vertex", "texture", "constant", "pair")
+    for program in ("vertex", "texture", "constant", "pair", "mrt")
     for stage in ("vs", "ps")
 ]
 graphics.append(("pair", "vs", "vs_constant", "pair_constant_vs"))

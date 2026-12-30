@@ -19,6 +19,7 @@
 extern PFN_vkGetInstanceProcAddr pw_begin(FILE *, PFN_vkGetInstanceProcAddr);
 extern int pw_finish(void);
 extern int pw_supported(void);
+extern int pw_independent_blend(void);
 #define ABI __attribute__((visibility("default")))
 #define TRY(call)                                                                                              \
     do {                                                                                                       \
@@ -56,7 +57,7 @@ struct slot {
     unsigned table_mask, table_resource[2], table_count[2];
     unsigned constant_words, constant_index;
     D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
-    unsigned depth_format, depth_writes;
+    unsigned second_format, depth_format, depth_writes;
     struct pw12_range *views;
     struct index_bounds *index_cache;
     struct ranges *ranges;

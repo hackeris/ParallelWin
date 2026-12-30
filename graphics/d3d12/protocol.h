@@ -69,6 +69,7 @@ enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };
 #define PW12_PSO_DEPTH (1u << 2)
 #define PW12_PSO_BLEND (1u << 3)
 #define PW12_PSO_INDEPENDENT_BLEND (1u << 4)
+#define PW12_PSO_MRT (1u << 5)
 struct pw12_depth {
     uint32_t format, enabled, write_mask, comparison;
 };
@@ -76,6 +77,12 @@ struct pw12_depth {
 struct pw12_blend {
     uint32_t source, destination, operation;
     uint32_t source_alpha, destination_alpha, operation_alpha;
+};
+/* State for the second color attachment follows the optional first blend
+ * state. Only the format is consumed when blending is shared. */
+struct pw12_second_color {
+    uint32_t format, write_mask, enabled;
+    struct pw12_blend blend;
 };
 enum pw12_command {
     PW12_CLEAR = 1,
@@ -99,7 +106,8 @@ enum pw12_command {
     PW12_DRAW_INDEXED,
     PW12_CLEAR_DEPTH,
     PW12_BLEND_FACTOR,
-    PW12_ROOT_CONSTANTS
+    PW12_ROOT_CONSTANTS,
+    PW12_RTV_PAIR
 };
 /* PW12_SERIALIZE uses one (type, register) pair per parameter beginning
  * at a[2]. Each 32-bit lane of x holds flags or a root constant count.
@@ -179,6 +187,11 @@ struct pw12_cmd {
     union {
         float rgba[4];
         struct pw12_box box;
+        /* PW12_RTV_PAIR preserves the first color and depth descriptor
+         * fields of PW12_RTV. Neither descriptor is a guest pointer. */
+        struct {
+            uint32_t image, heap, index;
+        } second;
     };
     uint64_t offset;
 };
@@ -232,3 +245,4 @@ PW12_STATIC_ASSERT(sizeof(struct pw12_range) == 12, "upload range");
 PW12_STATIC_ASSERT(sizeof(struct pw12_rows) == 8, "strided upload");
 PW12_STATIC_ASSERT(sizeof(struct pw12_depth) == 16, "depth state");
 PW12_STATIC_ASSERT(sizeof(struct pw12_blend) == 24, "blend state");
+PW12_STATIC_ASSERT(sizeof(struct pw12_second_color) == 36, "second color state");

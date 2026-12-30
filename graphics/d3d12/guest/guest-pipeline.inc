@@ -54,6 +54,10 @@ static HRESULT STDMETHODCALLTYPE Device_CreateComputePipelineState(
     return object_bytes(O, r, &table_PipelineState, &IID_ID3D12PipelineState, riid, pipeline_state,
                         desc->CS.pShaderBytecode, (uint32_t)desc->CS.BytecodeLength);
 }
+static struct pw12_blend encode_blend(const D3D12_RENDER_TARGET_BLEND_DESC *rt) {
+    return (struct pw12_blend){rt->SrcBlend,      rt->DestBlend,      rt->BlendOp,
+                               rt->SrcBlendAlpha, rt->DestBlendAlpha, rt->BlendOpAlpha};
+}
 static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
     ID3D12Device *This, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state) {
     if (!desc || !kind_of(desc->pRootSignature, PW12_ROOT) || !desc->VS.pShaderBytecode ||
@@ -63,12 +67,14 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
         desc->HS.BytecodeLength || desc->GS.BytecodeLength || desc->StreamOutput.NumEntries ||
         desc->StreamOutput.NumStrides || desc->InputLayout.NumElements > PW12_MAX_INPUT ||
         desc->IBStripCutValue || desc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ||
-        desc->NumRenderTargets != 1 || desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality ||
-        desc->NodeMask > 1 ||
+        !desc->NumRenderTargets || desc->NumRenderTargets > 2 || desc->SampleDesc.Count != 1 ||
+        desc->SampleDesc.Quality || desc->NodeMask > 1 ||
         (desc->DSVFormat != DXGI_FORMAT_UNKNOWN && desc->DSVFormat != DXGI_FORMAT_D32_FLOAT) ||
         (desc->DepthStencilState.DepthEnable && desc->DSVFormat == DXGI_FORMAT_UNKNOWN) ||
         desc->DepthStencilState.StencilEnable || desc->BlendState.AlphaToCoverageEnable ||
         desc->BlendState.RenderTarget[0].LogicOpEnable ||
+        (desc->NumRenderTargets == 2 && desc->BlendState.IndependentBlendEnable &&
+         desc->BlendState.RenderTarget[1].LogicOpEnable) ||
         desc->RasterizerState.FillMode != D3D12_FILL_MODE_SOLID || desc->RasterizerState.DepthBias ||
         desc->RasterizerState.DepthBiasClamp || desc->RasterizerState.SlopeScaledDepthBias ||
         desc->RasterizerState.MultisampleEnable || desc->RasterizerState.AntialiasedLineEnable ||
@@ -101,6 +107,10 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
     }
     if (desc->BlendState.IndependentBlendEnable)
         r.a[5] |= PW12_PSO_INDEPENDENT_BLEND;
+    if (desc->NumRenderTargets == 2) {
+        r.a[5] |= PW12_PSO_MRT;
+        n += sizeof(struct pw12_second_color);
+    }
     if (n > PW12_MAX_READ)
         return E_INVALIDARG;
     uint8_t *program = alloc_bytes(n);
@@ -132,10 +142,21 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
         state_offset += sizeof(depth);
     }
     if (r.a[5] & PW12_PSO_BLEND) {
-        const D3D12_RENDER_TARGET_BLEND_DESC *rt = desc->BlendState.RenderTarget;
-        struct pw12_blend blend = {rt->SrcBlend,      rt->DestBlend,      rt->BlendOp,
-                                   rt->SrcBlendAlpha, rt->DestBlendAlpha, rt->BlendOpAlpha};
+        struct pw12_blend blend = encode_blend(desc->BlendState.RenderTarget);
         memcpy(program + state_offset, &blend, sizeof(blend));
+        state_offset += sizeof(blend);
+    }
+    if (r.a[5] & PW12_PSO_MRT) {
+        struct pw12_second_color extra = {.format = desc->RTVFormats[1]};
+        if (desc->BlendState.IndependentBlendEnable) {
+            const D3D12_RENDER_TARGET_BLEND_DESC *rt = desc->BlendState.RenderTarget + 1;
+            extra.write_mask = rt->RenderTargetWriteMask;
+            if (rt->BlendEnable) {
+                extra.enabled = 1;
+                extra.blend = encode_blend(rt);
+            }
+        }
+        memcpy(program + state_offset, &extra, sizeof(extra));
     }
     HRESULT hr =
         object_bytes(O, r, &table_PipelineState, &IID_ID3D12PipelineState, riid, pipeline_state, program, n);
@@ -223,7 +244,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_OMSetRenderTargets(
         record(O, PW12_RTV);
         return;
     }
-    if (render_target_descriptor_count != 1 || !render_target_descriptors) {
+    if (!render_target_descriptor_count || render_target_descriptor_count > 2 || !render_target_descriptors) {
         O->fault = E_INVALIDARG;
         return;
     }
@@ -233,12 +254,29 @@ static void STDMETHODCALLTYPE GraphicsCommandList_OMSetRenderTargets(
         O->fault = E_INVALIDARG;
         return;
     }
-    cmd *c = record(O, PW12_RTV);
+    cmd *c = record(O, render_target_descriptor_count == 2 ? PW12_RTV_PAIR : PW12_RTV);
     if (!c)
         return;
     c->id = h->heap.target[index];
     c->other = h->id;
     c->aux = index;
+    if (render_target_descriptor_count == 2) {
+        /* A contiguous range supplies just one handle. Resolve the next
+         * slot in that heap without reading a second handle from the app. */
+        obj *next = h;
+        if (single_descriptor_handle) {
+            if (++index >= h->heap.desc.NumDescriptors)
+                next = NULL;
+        } else
+            next = lookup_rtv(render_target_descriptors[1], &index);
+        if (!next || !next->heap.target[index] || next->heap.target[index] == c->id) {
+            O->fault = E_INVALIDARG;
+            return;
+        }
+        c->second.image = next->heap.target[index];
+        c->second.heap = next->id;
+        c->second.index = index;
+    }
     if (depth_stencil_descriptor) {
         obj *dsv =
             lookup_descriptor(depth_stencil_descriptor->ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, &index);

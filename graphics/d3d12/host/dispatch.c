@@ -31,7 +31,10 @@ static void reject(const char *why) {
 }
 #define I(fn) ((PFN_##fn)gpa(instance, #fn))
 #define D(fn) ((PFN_##fn)dpa(gpu, #fn))
-static bool native_copy, native_null;
+static bool native_copy, native_null, independent_blend;
+int pw_independent_blend(void) {
+    return independent_blend;
+}
 static VkResult VKAPI_CALL p_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
                                             const VkAllocationCallbacks *alloc, VkDevice *out) {
     VkResult r = I(vkCreateDevice)(pd, ci, alloc, out);
@@ -39,9 +42,13 @@ static VkResult VKAPI_CALL p_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceC
         return r;
     gpu = *out;
     native_null = false;
-    for (const VkBaseInStructure *p = ci->pNext; p; p = p->pNext)
+    independent_blend = ci->pEnabledFeatures && ci->pEnabledFeatures->independentBlend;
+    for (const VkBaseInStructure *p = ci->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+            independent_blend = ((const VkPhysicalDeviceFeatures2 *)p)->features.independentBlend;
         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT)
             native_null = ((const VkPhysicalDeviceRobustness2FeaturesEXT *)p)->nullDescriptor;
+    }
     native_copy = false;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i)
         if (!strcmp(ci->ppEnabledExtensionNames[i], VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME))
