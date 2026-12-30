@@ -100,10 +100,14 @@ diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
          case 0x3D: return put_fixed<u8>(buf, len, ret, p.cell ? p.cell->protection : 0);
          case 0x34: {
              if (len < 8) return st::INFO_LENGTH_MISMATCH;
-@@ -245,7 +244,77 @@
+@@ -245,7 +244,82 @@
      return st::SUCCESS;
  }
  
++// PROCESSINFOCLASS values are shared by the ARM64 and WoW64 entry points.
++constexpr u32 ProcessTelemetryIdInformation = 64;
++constexpr u32 ProcessSequenceNumber = 92;
++
 +// ProcessTelemetryIdInformation, followed by a SID and NUL-terminated UTF-16
 +// strings. Offsets are relative to the header. The guest has no package
 +// identity for these desktop processes, so the two package offsets stay zero.
@@ -133,7 +137,7 @@ diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
 +    auto& vm = AddressSpace::get();
 +    if ((len && !vm.writable(buf, len)) || (c.arg(4) && !vm.writable(c.arg(4), 4))) return st::ACCESS_VIOLATION;
 +    auto* ret = out_ptr<u32>(c.arg(4));
-+    if (c.arg32(1) == 0x5C) return put_fixed(buf, len, ret, p->cell->sequence);
++    if (c.arg32(1) == ProcessSequenceNumber) return put_fixed(buf, len, ret, p->cell->sequence);
 +
 +    const auto& data = *p->cell;
 +    const u64 boot = ke::boot_time();
@@ -174,11 +178,12 @@ diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
 +}
 +
  NTSYS(NtQueryInformationProcess) {
-+    if (c.arg32(1) == 0x56 || c.arg32(1) == 0x5C) return query_process_identity(c);
++    if (const u32 cls = c.arg32(1); cls == ProcessTelemetryIdInformation || cls == ProcessSequenceNumber)
++        return query_process_identity(c);
      if (const u32 cls = c.arg32(1); cls == 7 || cls == 0x1E || cls == 0x1F) return query_debugger(c, cls);
      if (c.arg32(1) == 0x2C) return query_runs_file(c);
      if (auto rp = remote_process(c.arg(0))) return query_remote_process(*rp, c.arg32(1), c.arg(2), c.arg32(3), out_ptr<u32>(c.arg(4)));
-@@ -359,7 +428,6 @@
+@@ -359,7 +433,6 @@
          case 0x31: return put_fixed<u64>(buf, len, ret, 0);         // ProcessConsoleHostProcess
          case 0x2D: return put_fixed<u32>(buf, len, ret, 0);         // ProcessCookie-like flags (ProcessTlsInformation etc.)
          case 0x58: return put_fixed<u32>(buf, len, ret, 0);         // ProcessEnableReadWriteVmLogging
