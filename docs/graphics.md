@@ -74,6 +74,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `d3d11-constant-window` 检查局部常量缓冲区的可见范围和越界读零。`d3d11-descriptors` 与 `gl-stage-textures` 检查切换绘制资源后使用的绑定是否正确。
 - `d3d11-shared` 用两台逻辑设备交替写入同一纹理，分别检查 NT 句柄和旧式共享句柄。持锁设备销毁后，等待方应收到 `WAIT_ABANDONED`。`gdi-memory` 检查 DXGI 返回的内存 DC 及其选入的位图。
 - `d3d11-pass-overlap` 交替绘制多个目标，检查提前提交已完成的渲染工作时，查询结果、最终像素和提交完成信号是否仍然正确。
+- `vulkan-memory2 groups` 通过 Windows Vulkan 加载器枚举设备组，核对物理设备句柄，使用显式设备组创建设备并读回 8,192 个像素。每张可用的显卡单独成组，暂不支持多卡协同渲染。
 - `vulkan-clip` 检查着色器裁剪距离，`vulkan-maintenance1` 检查负高度视口、绕序和命令池回收。`vulkan-cube-shadow` 检查立方体阴影纹理的比较参考值。
 - `vulkan-drawparams` 和 `vulkan-drawpush` 的计数模式由 GPU 生成绘制命令和数量。支持该能力时检查 `VK_KHR_draw_indirect_count enabled`、图像和实例编号。也可以在 wgpu 测试中使用 `--draw-count` 对照批量与逐条提交的开销。
 - `vulkan-descriptor-stream` 在两个逻辑设备上交替分配不同布局的描述符集，覆盖并发写入、描述符复制和重置后重新分配。计算着色器的 3078 个结果都应与 CPU 计算一致。

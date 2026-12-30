@@ -1,0 +1,234 @@
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -178,9 +178,10 @@
+ };
+ 
+ struct InstanceObject : DispatchableObject {
+-    bool surface = false, win32 = false, properties2 = false;
++    bool surface = false, win32 = false, properties2 = false, group_creation = false;
+     uint32_t available_device_extensions = 0;
+-    std::once_flag probe;
++    std::mutex probe;
++    std::atomic<bool> probed{false};
+     std::vector<std::unique_ptr<PhysicalObject>> physicals;
+ };
+ 
+@@ -444,18 +445,37 @@
+     return bits | kTemplateExtension;
+ }
+ 
+-// GIPA exposes a device extension command when at least one physical
+-// device supports it. GDPA checks the logical device's enabled set instead.
+-// Query only on an actual extension lookup, independently of surface support.
++// The daemon fixes its physical handle table and device info at startup.
++// Publish one snapshot per instance. GIPA and both enumeration commands
++// must use identical handles and must not issue new IPC on each count query.
++bool probe_devices(InstanceObject& instance) {
++    if (instance.probed.load(std::memory_order_acquire)) return true;
++    std::lock_guard lk(instance.probe);
++    if (instance.probed.load(std::memory_order_relaxed)) return true;
++    auto* client = get_client();
++    std::vector<pntvk::PhysicalDeviceInfo> devices;
++    if (!client || !client->enumerate_physical_devices(devices)) return false;
++    instance.physicals.reserve(devices.size());
++    for (const auto& gpu : devices) {
++        auto physical = std::make_unique<PhysicalObject>();
++        physical->instance = &instance;
++        physical->remote_handle = gpu.handle;
++        physical->extensions = supported_device_extensions(instance, gpu);
++        physical->maintenance3 = gpu.maintenance3;
++        physical->multiview = gpu.multiview;
++        physical->shader_features = gpu.shader_features;
++        physical->point_clipping = gpu.point_clipping;
++        physical->support = gpu.present;
++        instance.available_device_extensions |= physical->extensions;
++        instance.physicals.push_back(std::move(physical));
++    }
++    instance.probed.store(true, std::memory_order_release);
++    return true;
++}
++
++// GIPA considers all physical devices. GDPA checks the logical device.
+ bool extension_available(InstanceObject& instance, uint32_t bit) {
+-    std::call_once(instance.probe, [&] {
+-        auto* c = get_client();
+-        std::vector<pntvk::PhysicalDeviceInfo> devices;
+-        if (!c || !c->enumerate_physical_devices(devices)) return;
+-        for (const auto& gpu : devices)
+-            instance.available_device_extensions |= supported_device_extensions(instance, gpu);
+-    });
+-    return (instance.available_device_extensions & bit) != 0;
++    return probe_devices(instance) && (instance.available_device_extensions & bit);
+ }
+ 
+ namespace feature_chain {
+@@ -496,6 +516,7 @@
+     {"VK_KHR_surface", 25},
+     {"VK_KHR_win32_surface", 6},
+     {"VK_KHR_get_physical_device_properties2", 2},
++    {"VK_KHR_device_group_creation", 1},
+ };
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
+@@ -567,12 +588,13 @@
+     *pInstance = nullptr;
+     // PocketNT's direct ICD probes request default creation with null create info.
+     if (ci && ci->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
+-    bool surface = false, win32 = false, properties2 = false;
++    bool surface = false, win32 = false, properties2 = false, group_creation = false;
+     for (uint32_t i = 0; ci && i < ci->enabledExtensionCount; ++i) {
+         const char* name = ci->ppEnabledExtensionNames ? ci->ppEnabledExtensionNames[i] : nullptr;
+         if (name && !std::strcmp(name, instance_exts[0].extensionName)) surface = true;
+         else if (name && !std::strcmp(name, instance_exts[1].extensionName)) win32 = true;
+         else if (name && !std::strcmp(name, instance_exts[2].extensionName)) properties2 = true;
++        else if (name && !std::strcmp(name, instance_exts[3].extensionName)) group_creation = true;
+         else return VK_ERROR_EXTENSION_NOT_PRESENT;
+     }
+     if (win32 && !surface) return VK_ERROR_EXTENSION_NOT_PRESENT;
+@@ -582,6 +604,7 @@
+     inst->surface = surface;
+     inst->win32 = win32;
+     inst->properties2 = properties2;
++    inst->group_creation = group_creation;
+     *pInstance = inst;
+     return VK_SUCCESS;
+ }
+@@ -590,40 +613,44 @@
+     delete static_cast<InstanceObject*>(instance);
+ }
+ 
+-VkResult VKAPI_CALL pnt_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pCount, VkPhysicalDevice* pDevices) {
+-    if (!instance || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    std::vector<pntvk::PhysicalDeviceInfo> devices;
+-    if (!c->enumerate_physical_devices(devices)) return VK_ERROR_DEVICE_LOST;
+-
+-    AcquireSRWLockExclusive(&g_lock);
+-    auto& physicals = static_cast<InstanceObject*>(instance)->physicals;
+-    if (physicals.size() < devices.size()) physicals.resize(devices.size());
+-    for (size_t i = 0; i < devices.size(); ++i) {
+-        if (!physicals[i]) {
+-            physicals[i] = std::make_unique<PhysicalObject>();
+-            physicals[i]->instance = instance;
+-            physicals[i]->remote_handle = devices[i].handle;
+-            physicals[i]->extensions = supported_device_extensions(*static_cast<InstanceObject*>(instance), devices[i]);
+-            physicals[i]->maintenance3 = devices[i].maintenance3;
+-            physicals[i]->multiview = devices[i].multiview;
+-            physicals[i]->shader_features = devices[i].shader_features;
+-            physicals[i]->point_clipping = devices[i].point_clipping;
+-            physicals[i]->support = devices[i].present;
+-        }
+-    }
+-    const uint32_t total = static_cast<uint32_t>(devices.size());
+-    if (!pDevices) {
+-        *pCount = total;
+-        ReleaseSRWLockExclusive(&g_lock);
++struct VkPhysicalDeviceGroupPropertiesAbi {
++    uint32_t sType;
++    void* pNext;
++    uint32_t physicalDeviceCount;
++    VkPhysicalDevice physicalDevices[32];  // VK_MAX_DEVICE_GROUP_SIZE
++    VkBool32 subsetAllocation;
++};
++
++template<class T, class Write>
++VkResult enumerate_physicals(VkInstance instance, uint32_t* count, T* out, Write write) {
++    if (!instance || !count) return VK_ERROR_INITIALIZATION_FAILED;
++    auto& inst = *static_cast<InstanceObject*>(instance);
++    if (!probe_devices(inst)) return VK_ERROR_DEVICE_LOST;
++    const auto total = static_cast<uint32_t>(inst.physicals.size());
++    if (!out) {
++        *count = total;
+         return VK_SUCCESS;
+     }
+-    const uint32_t copy = std::min<uint32_t>(*pCount, total);
+-    for (uint32_t i = 0; i < copy; ++i) pDevices[i] = physicals[i].get();
+-    *pCount = copy;
+-    ReleaseSRWLockExclusive(&g_lock);
+-    return copy < total ? VK_INCOMPLETE : VK_SUCCESS;
++    *count = std::min(*count, total);
++    for (uint32_t i = 0; i < *count; ++i) write(out[i], inst.physicals[i].get());
++    return *count < total ? VK_INCOMPLETE : VK_SUCCESS;
++}
++
++VkResult VKAPI_CALL pnt_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* count, VkPhysicalDevice* out) {
++    return enumerate_physicals(instance, count, out, [](VkPhysicalDevice& slot, PhysicalObject* pd) { slot = pd; });
++}
++
++// Each guest logical device owns a single host device. Group discovery does
++// not imply linked GPUs, peer transfers or the VK_KHR_device_group extension.
++VkResult VKAPI_CALL pnt_vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance, uint32_t* count,
++                                                         VkPhysicalDeviceGroupPropertiesAbi* out) {
++    if (!instance || !static_cast<InstanceObject*>(instance)->group_creation) return VK_ERROR_EXTENSION_NOT_PRESENT;
++    return enumerate_physicals(instance, count, out, [](auto& group, PhysicalObject* pd) {
++        group.physicalDeviceCount = 1;
++        std::memset(group.physicalDevices, 0, sizeof(group.physicalDevices));
++        group.physicalDevices[0] = pd;
++        group.subsetAllocation = 0;
++    });
+ }
+ 
+ // The Vulkan loader requires all three format queries even when the ICD
+@@ -879,7 +906,7 @@
+     }
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+-    if (ci && !feature_chain::requested(*ci, instance && instance->properties2, req)) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (ci && !feature_chain::requested(*ci, instance, pd, req)) return VK_ERROR_FEATURE_NOT_PRESENT;
+     // Templates and render pass 2 translate to existing protocol messages.
+     // Never send a guest-only capability bit to the native device.
+     const uint32_t enabled = req.extensions;
+@@ -2041,6 +2068,8 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyInstance);
+     if (std::strcmp(name, "vkEnumeratePhysicalDevices") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumeratePhysicalDevices);
++    if (instance && instance->group_creation && !std::strcmp(name, "vkEnumeratePhysicalDeviceGroupsKHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumeratePhysicalDeviceGroupsKHR);
+     if (auto fn = lookup_physical(instance, name)) return fn;
+     if (instance && instance->surface) {
+         if (instance->win32 && !std::strcmp(name, "vkCreateWin32SurfaceKHR"))
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -62,6 +62,13 @@
+     uint32_t pointClippingBehavior;
+ };
+ constexpr uint32_t kPointClipping = 1000117000, kInputAspects = 1000117001, kViewUsage = 1000117002;
++
++struct VkDeviceGroupDeviceCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint32_t physicalDeviceCount;
++    const VkPhysicalDevice* pPhysicalDevices;
++};
+ 
+ namespace feature_chain {
+ constexpr uint32_t loader_device = 48, features2 = 1000059000;
+@@ -89,12 +96,23 @@
+     }
+ }
+ 
+-bool requested(const VkDeviceCreateInfoAbi& ci, bool allow_features2, pntvk::CreateDeviceReq& req) {
++bool requested(const VkDeviceCreateInfoAbi& ci, const InstanceObject* instance, VkPhysicalDevice pd,
++               pntvk::CreateDeviceReq& req) {
+     auto* core = ci.pEnabledFeatures;
+     for (auto* node = static_cast<const Header*>(ci.pNext); node; node = static_cast<const Header*>(node->pNext)) {
+         if (node->sType == loader_device) continue;
++        if (node->sType == 1000070001) {  // VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO
++            const auto& group = *reinterpret_cast<const VkDeviceGroupDeviceCreateInfoAbi*>(node);
++            if (!instance || !instance->group_creation) return false;
++            // Zero means the physicalDevice argument alone. No extra host
++            // state is required for the equivalent explicit singleton.
++            if (group.physicalDeviceCount &&
++                (group.physicalDeviceCount != 1 || !group.pPhysicalDevices || group.pPhysicalDevices[0] != pd))
++                return false;
++            continue;
++        }
+         if (node->sType == features2) {
+-            if (!allow_features2 || core) return false;
++            if (!instance || !instance->properties2 || core) return false;
+             core = &reinterpret_cast<const VkPhysicalDeviceFeatures2Abi*>(node)->features;
+             continue;
+         }

@@ -141,6 +141,8 @@ def cases():
                 yield cpu, name, "count"
             if name == "vulkan-multiview":
                 yield cpu, name, "renderpass2"
+            if name == "vulkan-memory2":
+                yield cpu, name, "groups"
             if name == "vulkan-maintenance2":
                 yield cpu, name, "formats"
 

@@ -15,13 +15,15 @@
 #define LOAD(fn) auto fn = reinterpret_cast<PFN_##fn>(proc(instance, #fn)); EXPECT(fn)
 #define DEVICE(fn) auto fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn)); EXPECT(fn)
 
-int main() {
+int main(int argc, char** argv) {
+    const bool groups = argc > 1 && !std::strcmp(argv[1], "groups");
     std::setbuf(stdout,nullptr);
 #ifdef _WIN32
     const auto dll=LoadLibraryW(L"vulkan-1.dll");
     EXPECT(dll);
 #else
-    EXPECT(!setenv("VK_DRIVER_FILES", std::getenv("PNT_TEST_MANIFEST"), 1));
+    const char* manifest=std::getenv("PNT_TEST_MANIFEST");
+    EXPECT(manifest && *manifest && !setenv("VK_DRIVER_FILES",manifest,1));
     HMODULE dll=RTLD_DEFAULT;
 #endif
     const auto proc=reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(dll,"vkGetInstanceProcAddr"));
@@ -32,6 +34,12 @@ int main() {
     app.apiVersion=VK_API_VERSION_1_0;
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo=&app;
+    const char* names[]={VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME,
+                         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
+    if (groups) {
+        ci.enabledExtensionCount=2;
+        ci.ppEnabledExtensionNames=names;
+    }
     OK(vkCreateInstance(&ci,nullptr,&instance));
     LOAD(vkGetDeviceProcAddr);LOAD(vkCreateDevice);LOAD(vkDestroyInstance);LOAD(vkEnumeratePhysicalDevices);
     LOAD(vkEnumerateDeviceExtensionProperties);LOAD(vkGetPhysicalDeviceProperties);
@@ -40,6 +48,27 @@ int main() {
     VkPhysicalDevice pd{};
     auto rc=vkEnumeratePhysicalDevices(instance,&n,&pd);
     EXPECT((rc==VK_SUCCESS || rc==VK_INCOMPLETE) && n==1 && pd);
+    if (groups) {
+        LOAD(vkEnumeratePhysicalDeviceGroupsKHR);
+        OK(vkEnumeratePhysicalDevices(instance,&n,nullptr));
+        std::vector<VkPhysicalDevice> devices(n);
+        OK(vkEnumeratePhysicalDevices(instance,&n,devices.data()));
+        uint32_t count=0;
+        OK(vkEnumeratePhysicalDeviceGroupsKHR(instance,&count,nullptr));
+        EXPECT(count==n && n);
+        std::vector<VkPhysicalDeviceGroupProperties> found(count);
+        for (auto& group:found) group.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+        OK(vkEnumeratePhysicalDeviceGroupsKHR(instance,&count,found.data()));
+        EXPECT(count==n);
+        for (auto& group:found) {
+            EXPECT(group.physicalDeviceCount==1 && !group.subsetAllocation);
+            auto it=std::find(devices.begin(),devices.end(),group.physicalDevices[0]);
+            EXPECT(it!=devices.end());
+            devices.erase(it);
+        }
+        EXPECT(devices.empty());
+        std::printf("Device groups %u singletons, all handles matched\n",count);
+    }
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(pd,&props);
     EXPECT(props.apiVersion==VK_API_VERSION_1_0);
@@ -62,6 +91,14 @@ int main() {
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
     di.enabledExtensionCount=2;di.ppEnabledExtensionNames=required;
+    VkDeviceGroupDeviceCreateInfo groupInfo{VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    if (groups) {
+        groupInfo.physicalDeviceCount=1;
+        groupInfo.pPhysicalDevices=&pd;
+        groupInfo.pNext=&features;
+        di.pNext=&groupInfo;
+    }
     VkDevice device{};
     OK(vkCreateDevice(pd,&di,nullptr,&device));
     DEVICE(vkGetDeviceQueue);DEVICE(vkQueueSubmit);DEVICE(vkQueueWaitIdle);DEVICE(vkDestroyDevice);

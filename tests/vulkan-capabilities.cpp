@@ -33,16 +33,19 @@ int main() {
     EXPECT(vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) == VK_SUCCESS);
     std::vector<VkExtensionProperties> exts(count);
     EXPECT(vkEnumerateInstanceExtensionProperties(nullptr, &count, exts.data()) == VK_SUCCESS);
-    bool surface = false, win = false, properties2 = false;
+    bool surface = false, win = false, properties2 = false, groups = false;
     for (auto& e : exts) {
         if (!std::strcmp(e.extensionName, VK_KHR_SURFACE_EXTENSION_NAME)) surface = true;
         else if (!std::strcmp(e.extensionName, "VK_KHR_win32_surface")) win = true;
         else if (!std::strcmp(e.extensionName, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
             EXPECT(e.specVersion == 2);
             properties2 = true;
+        } else if (!std::strcmp(e.extensionName, VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME)) {
+            EXPECT(e.specVersion == 1);
+            groups = true;
         } else EXPECT(false);
     }
-    EXPECT(surface == win && properties2 && count == (surface ? 3u : 1u));
+    EXPECT(surface == win && properties2 && groups && count == (surface ? 4u : 2u));
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_0;
     const char* unsupported = "VK_OHOS_surface";
@@ -61,6 +64,8 @@ int main() {
     EXPECT(physical(instance, "vkGetPhysicalDeviceProperties") && !physical(instance, "vkUnknown"));
     EXPECT(!physical(instance, "vkGetPhysicalDeviceFeatures2KHR"));
     EXPECT(!proc(instance, "vkGetPhysicalDeviceProperties2KHR"));
+    EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroups"));
     EXPECT(!proc(instance, "vkCmdPushDescriptorSetKHR"));
     const char* passCommands[]{"vkCreateRenderPass2KHR", "vkCmdBeginRenderPass2KHR",
                                "vkCmdNextSubpass2KHR", "vkCmdEndRenderPass2KHR"};
@@ -93,8 +98,9 @@ int main() {
         }
         vkDestroyInstance(instance, nullptr);
     }
-    const char* dependencies[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME};
-    ci.enabledExtensionCount = surface ? 2 : 1;
+    const char* dependencies[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+                                  VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME};
+    ci.enabledExtensionCount = surface ? 3 : 2;
     ci.ppEnabledExtensionNames = dependencies;
     EXPECT(vkCreateInstance(&ci, nullptr, &instance) == VK_SUCCESS && instance);
     LOAD(vkDestroyInstance);
@@ -109,6 +115,29 @@ int main() {
     count = 1;
     VkResult rc = vkEnumeratePhysicalDevices(instance, &count, &gpu);
     EXPECT((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && count == 1 && gpu);
+    LOAD(vkEnumeratePhysicalDeviceGroupsKHR);
+    EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroups"));
+    EXPECT(!physical(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    EXPECT(!proc(instance, "vkCmdDispatchBaseKHR"));
+    EXPECT(vkEnumeratePhysicalDeviceGroupsKHR(instance, &count, nullptr) == VK_SUCCESS && count);
+    struct GuardedGroup {
+        VkPhysicalDeviceGroupProperties value;
+        unsigned char guard[16];
+    } groupStorage;
+    std::memset(&groupStorage, 0xa5, sizeof(groupStorage));
+    auto& group = groupStorage.value;
+    group.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    group.pNext = nullptr;
+    count = 0;
+    EXPECT(vkEnumeratePhysicalDeviceGroupsKHR(instance, &count, &group) == VK_INCOMPLETE && !count);
+    EXPECT(group.physicalDeviceCount == 0xa5a5a5a5u);
+    count = 1;
+    rc = vkEnumeratePhysicalDeviceGroupsKHR(instance, &count, &group);
+    EXPECT((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && count == 1);
+    EXPECT(group.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES && !group.pNext);
+    EXPECT(group.physicalDeviceCount == 1 && !group.subsetAllocation && group.physicalDevices[0] == gpu);
+    for (unsigned i = 1; i < VK_MAX_DEVICE_GROUP_SIZE; ++i) EXPECT(!group.physicalDevices[i]);
+    for (auto byte : groupStorage.guard) EXPECT(byte == 0xa5);
     // On Win32 the size_t member in VkPhysicalDeviceLimits shifts the tail
     // by eight bytes. Check the caller's boundary as well as the fields.
     struct Properties {
@@ -279,6 +308,26 @@ int main() {
     VkDevice dev{};
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     di.enabledExtensionCount = 0;
+    {
+        // Direct ICD only. Check rejection before forwarding the device request.
+        VkPhysicalDevice members[] = {gpu, gpu};
+        VkDeviceGroupDeviceCreateInfo groupInfo{VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO};
+        groupInfo.physicalDeviceCount = 2;
+        groupInfo.pPhysicalDevices = members;
+        di.pNext = &groupInfo;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT && !dev);
+        groupInfo.physicalDeviceCount = 1;
+        members[0] = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT && !dev);
+        groupInfo.physicalDeviceCount = 0;
+        groupInfo.pPhysicalDevices = nullptr;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        auto drop = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(dev, "vkDestroyDevice"));
+        EXPECT(drop);
+        drop(dev, nullptr);
+        dev = VK_NULL_HANDLE;
+        di.pNext = nullptr;
+    }
     di.pEnabledFeatures = &features;
     features.geometryShader = VK_TRUE;
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
@@ -298,6 +347,10 @@ int main() {
                 features.vertexPipelineStoresAndAtomics, features.fragmentStoresAndAtomics);
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateDevice"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    for (auto name : {"vkGetBufferMemoryRequirements2", "vkGetImageMemoryRequirements2",
+                      "vkBindBufferMemory2", "vkBindImageMemory2", "vkCmdDispatchBase", "vkGetDeviceQueue2"})
+        EXPECT(!vkGetDeviceProcAddr(dev, name));
     EXPECT(templates && push);
     for (const char* name : {"vkCmdPushDescriptorSetKHR", "vkCmdPushDescriptorSetWithTemplateKHR"}) {
         EXPECT(proc(instance, name));
