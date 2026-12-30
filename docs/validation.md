@@ -102,6 +102,8 @@ for arch in aarch64 x86_64 x86; do
     tests/known-folders.cpp -lshell32 -lole32 -luuid -o "out/probes/KnownFolders-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/local-pipe.cpp -lnetapi32 -o "out/probes/LocalPipe-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
+    tests/sync-cancel.cpp -lws2_32 -o "out/probes/SyncCancel-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
     tests/registry-replay.cpp -ladvapi32 -o "out/probes/RegistryReplay-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
@@ -148,6 +150,8 @@ done
 将三个架构的 [ProcessIdentity](../tests/process-identity.cpp) 放在同一目录，分别运行。父子进程通过共享内存核对进程序列号，并检查进程号、创建时间、会话信息和可变长度字段的边界。成功时显示 `PROCESS_IDENTITY_OK`。部分 WoW64 版本会在进入内核前拒绝第 92 号查询，x86 此时只验证第 64 号查询并显示 `PROCESS_TELEMETRY_OK class92 unavailable`。在 ARM64 和 x64 版本上分别加 `--x86-child` 运行，核对 64 位父进程查到的序列号与 x86 子进程回传的值，确认输出 `X86_CHILD_IDENTITY_OK`。
 
 分别运行三个架构的 [ProcessStartup](../tests/process-startup.cpp)。子进程恢复前后应读到相同的 Unicode 启动标题和窗口标志。首次恢复前，挂起时间应随等待增加。子进程退出后，保留句柄再查，退出时间和累计时间应保持不变。成功时输出 `PROCESS_STARTUP_OK`。
+
+在三个架构上运行 [SyncCancel](../tests/sync-cancel.cpp)，确认输出 `SYNCHRONOUS_CANCEL_OK`。它用自己的工作线程测试 [CancelSynchronousIo](https://learn.microsoft.com/windows/win32/api/ioapiset/nf-ioapiset-cancelsynchronousio)，覆盖管道读写、连接、等待实例、请求应答、目录变更和本机回环套接字。取消后，同一线程应能继续读取数据，异步请求应正常完成。再用 VS Code 打开本地文件并关闭最后一个窗口，核对主进程和子进程都已退出。
 
 在 Windows 冷启动后运行 [RpcService](../tests/rpc-service.cpp)。它只连接本地任务计划服务，不读取或创建任务。服务起初停止时应显示 `before=1 loaded=1 after=4`，表示加载 DLL 不会提前启动服务。再次连接应显示 `before=4 loaded=4 after=4`。分别在三个架构上检查 `SCHEDULER_CONNECTION_OK`，并与 Office 服务探针交替运行，确认系统事件代理启动后仍能按需启动服务。
 

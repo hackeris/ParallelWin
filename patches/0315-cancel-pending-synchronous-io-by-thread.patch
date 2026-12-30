@@ -1,0 +1,350 @@
+diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
+--- a/kernel/src/file.hpp
++++ b/kernel/src/file.hpp
+@@ -91,6 +91,8 @@
+ void set_file_security(const std::string& path, u64 descriptor, u32 what);
+ // Directory change requests (nt/notify.cpp); true if there was one to end.
+ bool notify_cancel(File& f, u64 iosb, Thread* th, bool closing);
++bool notify_cancel_sync(Thread& thread, u64 iosb);
++bool pipe_cancel_sync(Thread& thread, u64 iosb);
+ // Ends a request that finished within its call: IOSB, event, APC or completion packet.
+ void complete_io(Call& c, u64 event, u64 iosb, NTSTATUS s, u64 info);
+ std::shared_ptr<File> make_fd_file(int fd, bool owns, Device dev);
+diff --git a/kernel/src/nt/afd.cpp b/kernel/src/nt/afd.cpp
+--- a/kernel/src/nt/afd.cpp
++++ b/kernel/src/nt/afd.cpp
+@@ -1043,14 +1043,15 @@
+     if (n.started) wake_net();
+ }
+ 
+-bool afd_cancel(const std::shared_ptr<File>& f, u64 iosb, Thread* thread) {
++template <typename Matches>
++static bool cancel_requests(Matches matches) {
+     std::vector<std::shared_ptr<Request>> found;
+     {
+         std::lock_guard lk(net().mu);
+         auto& all = net().requests;
+         for (auto it = all.begin(); it != all.end();) {
+             auto& r = *it;
+-            if (!r->file.owner_before(f) && !f.owner_before(r->file) && (!iosb || r->iosb.at == iosb) && (!thread || r->thread.lock().get() == thread)) {
++            if (matches(*r)) {
+                 found.push_back(r);
+                 it = all.erase(it);
+             } else {
+@@ -1065,6 +1066,19 @@
+         }
+     }
+     return !found.empty();
++}
++
++bool afd_cancel(const std::shared_ptr<File>& f, u64 iosb, Thread* thread) {
++    return cancel_requests([&](const Request& r) {
++        return !r.file.owner_before(f) && !f.owner_before(r.file) && (!iosb || r.iosb.at == iosb) &&
++               (!thread || r.thread.lock().get() == thread);
++    });
++}
++
++bool afd_cancel_sync(Thread& thread, u64 iosb) {
++    return cancel_requests([&](const Request& r) {
++        return r.sync_wait && (!iosb || r.iosb.at == iosb) && r.thread.lock().get() == &thread;
++    });
+ }
+ 
+ NTSTATUS afd_read_write(Call& c, const std::shared_ptr<File>& f, bool write) {
+diff --git a/kernel/src/nt/afd.hpp b/kernel/src/nt/afd.hpp
+--- a/kernel/src/nt/afd.hpp
++++ b/kernel/src/nt/afd.hpp
+@@ -17,6 +17,7 @@
+ NTSTATUS afd_read_write(Call& c, const std::shared_ptr<File>& f, bool write);
+ // iosb: only that request; thread: only what it asked for. False if there was none.
+ bool afd_cancel(const std::shared_ptr<File>& f, u64 iosb, Thread* thread);
++bool afd_cancel_sync(Thread& thread, u64 iosb);
+ void afd_closed(File& f);
+ 
+ // The same machinery for other files whose descriptor can be polled (pipes). `attempt` tries once and
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -634,6 +634,29 @@
+     notify_cancel(*f, 0, c.th, false);
+     put_iosb(c.arg(1), st::SUCCESS, 0);
+     return st::SUCCESS;
++}
++
++// CancelSynchronousIo targets a thread, optionally one specific status
++// block. It must not close the underlying handle or cancel overlapped I/O.
++NTSYS(NtCancelSynchronousIoFile) {
++    const u64 h = c.arg(0), iosb = c.arg(1), result = c.arg(2);
++    if (result && !AddressSpace::get().writable(result, sizeof(IoStatusBlock))) return st::ACCESS_VIOLATION;
++    NTSTATUS status = st::NOT_FOUND;
++    if (h != kCurrentThread) {
++        HandleEntry entry;
++        if (!handles().entry(h, entry)) return st::INVALID_HANDLE;
++        if (entry.obj->type != ObjType::Thread) return st::OBJECT_TYPE_MISMATCH;
++        // THREAD_TERMINATE, MAXIMUM_ALLOWED or GENERIC_ALL.
++        if (!(entry.access & (1u | 0x02000000u | 0x10000000u))) return st::ACCESS_DENIED;
++        auto& thread = static_cast<Thread&>(*entry.obj);
++        // The synchronous wait queues belong to this process. Regular
++        // disk operations can finish inline before a request can be found.
++        if (thread.remote) return st::NOT_SUPPORTED;
++        if (pipe_cancel_sync(thread, iosb) || afd_cancel_sync(thread, iosb) || notify_cancel_sync(thread, iosb))
++            status = st::SUCCESS;
++    }
++    put_iosb(result, status, 0);
++    return status;
+ }
+ 
+ NTSYS(NtCancelIoFileEx) {
+diff --git a/kernel/src/nt/notify.cpp b/kernel/src/nt/notify.cpp
+--- a/kernel/src/nt/notify.cpp
++++ b/kernel/src/nt/notify.cpp
+@@ -46,6 +46,7 @@
+     u64 port_key = 0, apc = 0, context = 0, buffer = 0;
+     LateStatus iosb;
+     u32 length = 0;
++    bool synchronous = false;
+     bool extended = false;
+     bool done = false;
+ };
+@@ -249,7 +250,8 @@
+     r->apc = c.arg(2);
+     r->context = c.arg(3);
+     r->iosb.at = c.arg(4);
+-    if (!f->synchronous()) r->iosb.pend();
++    r->synchronous = f->synchronous();
++    if (!r->synchronous) r->iosb.pend();
+     r->buffer = c.arg(5);
+     r->length = c.arg(5) ? c.arg32(6) : 0;
+     r->extended = extended;
+@@ -277,7 +279,7 @@
+         w->requests.push_back(r);
+         wake_notify();
+     }
+-    if (!f->synchronous()) return S_PENDING;
++    if (!r->synchronous) return S_PENDING;
+     std::unique_lock lk(wait_mutex());
+     Waiter waiter;
+     while (!r->done) waiter.wait(lk, nullptr);
+@@ -285,6 +287,24 @@
+ }
+ 
+ }  // namespace
++
++// A thread can be blocked on only one directory request. Leave its
++// outstanding overlapped requests on the same or other directories alone.
++bool notify_cancel_sync(Thread& thread, u64 iosb) {
++    std::lock_guard lk(notify_mutex());
++    for (auto& weak : state().watches) {
++        auto watch = weak.lock();
++        if (!watch) continue;
++        for (auto it = watch->requests.begin(); it != watch->requests.end(); ++it) {
++            auto r = *it;
++            if (!r->synchronous || (iosb && r->iosb.at != iosb) || r->thread.lock().get() != &thread) continue;
++            watch->requests.erase(it);
++            finish(*r, S_CANCELLED, 0);
++            return true;
++        }
++    }
++    return false;
++}
+ 
+ // Ends the requests of a handle: all of them, those of one status block, or those of one thread.
+ bool notify_cancel(File& f, u64 iosb, Thread* th, bool closing) {
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -14,6 +14,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <sys/eventfd.h>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+@@ -44,6 +45,29 @@
+                    MESSAGE_CUT = 0x80000005;
+ 
+ enum class PipeState : u8 { Disconnected = 1, Listening = 2, Connected = 3 };  // as FilePipeLocalInformation has them
++
++// Poll the cancellation descriptor alongside the pipe, so a cancellation
++// wakes just its reader or writer and never consumes a byte from the pipe.
++// Reuse the descriptor across waits by the same thread.
++struct PipeSignal {
++    int fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++    u64 iosb = 0;
++    bool active = false, cancelled = false;
++    ~PipeSignal() { if (fd >= 0) ::close(fd); }
++};
++
++bool pipe_cancel_sync(Thread& thread, u64 iosb) {
++    std::lock_guard lock(wait_mutex());
++    auto* signal = thread.pipe_signal.get();
++    if (!signal || !signal->active || signal->cancelled || (iosb && iosb != signal->iosb)) return false;
++    int rc;
++    do {
++        rc = ::eventfd_write(signal->fd, 1);
++    } while (rc && errno == EINTR);
++    if (rc) return false;
++    signal->cancelled = true;
++    return true;
++}
+ 
+ struct PipeInstance {
+     std::mutex mu;
+@@ -442,10 +466,54 @@
+     return true;
+ }
+ 
+-void wait_ready(int fd, short events) {
+-    pollfd p{fd, events, 0};
+-    ::poll(&p, 1, -1);
+-}
++class PipeWait {
++public:
++    explicit PipeWait(Call& call) : c(call) {}
++    PipeWait(const PipeWait&) = delete;
++    ~PipeWait() {
++        if (!signal) return;
++        std::lock_guard lock(wait_mutex());
++        // The pipe may have become ready just before cancellation. Drain
++        // the wake-up even if the operation won the race and succeeded.
++        if (signal->cancelled) {
++            eventfd_t n;
++            while (::eventfd_read(signal->fd, &n) && errno == EINTR) {}
++            signal->cancelled = false;
++        }
++        signal->active = false;
++        signal->iosb = 0;
++    }
++
++    NTSTATUS wait(int fd, short events, int timeout = -1) {
++        if (!signal) {
++            if (!c.th) return st::INVALID_PARAMETER;
++            std::lock_guard lock(wait_mutex());
++            auto& slot = c.th->pipe_signal;
++            if (!slot || slot->fd < 0) slot = std::make_shared<PipeSignal>();
++            if (slot->fd < 0 || slot->active) return st::INSUFFICIENT_RESOURCES;
++            signal = slot.get();
++            signal->iosb = c.arg(4);
++            signal->active = true;
++        }
++        pollfd fds[] = {{fd, events, 0}, {signal->fd, POLLIN, 0}};
++        int rc;
++        do {
++            rc = ::poll(fds, 2, timeout);
++        } while (rc < 0 && errno == EINTR);
++        if (rc < 0) return st::INSUFFICIENT_RESOURCES;
++        if (fds[1].revents & POLLIN) {
++            constexpr NTSTATUS cancelled = 0xC0000120;
++            complete_io(c, c.arg(1), signal->iosb, cancelled, 0);
++            return cancelled;
++        }
++        if ((fds[0].revents | fds[1].revents) & POLLNVAL) return st::INVALID_HANDLE;
++        return st::SUCCESS;
++    }
++
++private:
++    Call& c;
++    PipeSignal* signal = nullptr;
++};
+ 
+ NTSTATUS finish_now(Call& c, const std::shared_ptr<File>& f, NTSTATUS s, u64 info) {
+     if (s >= 0xC0000000) return s;
+@@ -606,7 +674,9 @@
+     NTSTATUS s = st::SUCCESS;
+     u64 info = 0;
+     if (f->synchronous()) {
+-        while (!read_once(*f, buf, len, s, info, true)) wait_ready(f->fd, POLLIN);
++        PipeWait waiter(c);
++        while (!read_once(*f, buf, len, s, info, true))
++            if (NTSTATUS stop = waiter.wait(f->fd, POLLIN)) return stop;
+         return finish_now(c, f, s, info);
+     }
+     return submit_io(c, f, POLLIN, [w = std::weak_ptr<File>(f), buf, len](NTSTATUS& rs, u64& ri, NTSTATUS end) {
+@@ -623,7 +693,9 @@
+         NTSTATUS s = st::SUCCESS;
+         u64 sent = 0;
+         const LongWrite here(*f, len);
+-        while (!write_once(*f, buf, len, sent, s)) wait_ready(f->fd, POLLOUT);
++        PipeWait waiter(c);
++        while (!write_once(*f, buf, len, sent, s))
++            if (NTSTATUS stop = waiter.wait(f->fd, POLLOUT)) return stop;
+         return finish_now(c, f, s, sent);
+     }
+     return submit_io(c, f, POLLOUT, [w = std::weak_ptr<File>(f), buf, len, sent = u64{0}, here = std::make_shared<LongWrite>(*f, len)](NTSTATUS& rs, u64& ri, NTSTATUS end) mutable {
+@@ -793,7 +865,8 @@
+ }
+ 
+ // {Timeout, NameLength, TimeoutSpecified, Padding, Name[]}
+-NTSTATUS wait_for_instance(u64 in, u32 in_len) {
++NTSTATUS wait_for_instance(Call& c, bool synchronous, u64 in, u32 in_len) {
++    PipeWait waiter(c);
+     if (in_len < 14) return st::INVALID_PARAMETER;
+     std::u16string name(gp<char16_t>(in + 14), std::min<u32>(*gp<u32>(in + 8), in_len - 14) / 2);
+     int64_t timeout = *gp<u8>(in + 12) ? *gp<int64_t>(in) : -500000;  // else the pipe's own: 50 ms
+@@ -816,7 +889,9 @@
+         if (!any) return st::OBJECT_NAME_NOT_FOUND;
+         auto passed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count() / 100;
+         if (timeout > -0x7FFFFFFFFFFFFFFF && passed >= -timeout) return WAIT_TIMED_OUT;
+-        ::usleep(5000);
++        if (synchronous) {
++            if (NTSTATUS stop = waiter.wait(-1, 0, 5)) return stop;
++        } else ::usleep(5000);
+     }
+ }
+ 
+@@ -855,7 +930,9 @@
+             if (accept_client(f)) return PIPE_CONNECTED;
+             completed = true;
+             if (f.synchronous()) {
+-                while (!accept_client(f)) wait_ready(f.fd, POLLIN);
++                PipeWait waiter(c);
++                while (!accept_client(f))
++                    if (NTSTATUS stop = waiter.wait(f.fd, POLLIN)) return stop;
+                 return finish_now(c, file, st::SUCCESS, 0);
+             }
+             return submit_io(c, file, POLLIN, [w = std::weak_ptr<File>(file)](NTSTATUS& rs, u64&, NTSTATUS end) {
+@@ -881,11 +958,20 @@
+                 if (NTSTATUS s = not_connected(f)) return s;
+             u64 sent = 0;
+             NTSTATUS s;
+-            while (!write_once(f, in, in_len, sent, s)) wait_ready(f.fd, POLLOUT);
++            PipeWait waiter(c);
++            while (!write_once(f, in, in_len, sent, s)) {
++                if (f.synchronous()) {
++                    if (NTSTATUS stop = waiter.wait(f.fd, POLLOUT)) return stop;
++                } else {
++                    pollfd p{f.fd, POLLOUT, 0};
++                    ::poll(&p, 1, -1);
++                }
++            }
+             if (!nt_success(s)) return s;
+             completed = true;
+             if (f.synchronous()) {
+-                while (!read_once(f, out, out_len, s, info, true)) wait_ready(f.fd, POLLIN);
++                while (!read_once(f, out, out_len, s, info, true))
++                    if (NTSTATUS stop = waiter.wait(f.fd, POLLIN)) return stop;
+                 return finish_now(c, file, s, info);
+             }
+             return submit_io(c, file, POLLIN, [w = std::weak_ptr<File>(file), out, out_len](NTSTATUS& rs, u64& ri, NTSTATUS end) {
+@@ -894,7 +980,7 @@
+                 return read_once(*p, out, out_len, rs, ri, false);
+             });
+         }
+-        case FSCTL_PIPE_WAIT: return wait_for_instance(in, in_len);
++        case FSCTL_PIPE_WAIT: return wait_for_instance(c, f.synchronous(), in, in_len);
+         case FSCTL_PIPE_IMPERSONATE: {  // everybody here is the same user
+             if (!f.pipe) return st::INVALID_DEVICE_REQUEST;
+             auto t = make_token(0);
+diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
+--- a/kernel/src/thread.hpp
++++ b/kernel/src/thread.hpp
+@@ -62,6 +62,8 @@
+     u32 exit_status = st::PENDING;
+     bool exited = false;
+     std::atomic<bool> hidden{false};  // ThreadHideFromDebugger: once set, it stays
++    // Only threads that block on a synchronous pipe allocate a wake-up descriptor.
++    std::shared_ptr<struct PipeSignal> pipe_signal;  // guarded by wait_mutex()
+     bool alerted = false;        // NtAlertThread
+     u32 execution_state = 0;     // SetThreadExecutionState's flags that last
+     bool id_alert = false;       // NtAlertThreadByThreadId
