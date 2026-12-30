@@ -3,6 +3,7 @@
 
 use std::sync::mpsc;
 use wgpu::*;
+mod indirect;
 
 struct Logger;
 impl log::Log for Logger {
@@ -38,10 +39,10 @@ fn read_words(device: &Device, range: BufferSlice<'_>) -> Result<Vec<u32>, Strin
 }
 
 fn test() -> Result<(), String> {
-    let multiview = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [arg] if arg == "--multiview" => true,
-        _ => return Err("usage: wgpu-vulkan [--multiview]".into()),
+    let mode = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => String::new(),
+        [arg] if matches!(arg.as_str(), "--multiview" | "--draw-count") => arg.clone(),
+        _ => return Err("usage: wgpu-vulkan [--multiview | --draw-count]".into()),
     };
     let _ = log::set_logger(&Logger);
     log::set_max_level(log::LevelFilter::Info);
@@ -61,6 +62,10 @@ fn test() -> Result<(), String> {
         adapter.limits().max_storage_buffers_per_shader_stage,
         adapter.limits().max_texture_dimension_2d
     );
+    if mode == "--draw-count" {
+        return indirect::run(&adapter);
+    }
+    let multiview = mode == "--multiview";
     let down = adapter.get_downlevel_capabilities();
     eprintln!(
         "WGPU SURFACE_VIEW_FORMATS {}",
