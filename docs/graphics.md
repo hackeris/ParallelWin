@@ -7,8 +7,8 @@
 | Direct3D 8、9 | 使用 Windows 自带运行库，单独核对设备创建、绘制和读回。Direct3D 8 只在提供 `SysWOW64/d3d8.dll` 的镜像上测 x86。 |
 | Direct3D 10、10.1、11 | 由 `pntd3d.dll` 向鸿蒙端 Vulkan 渲染进程提交命令。用 WARP 对照像素、查询结果和交换链行为。 |
 | Direct3D 12 | 默认使用系统运行库。应用目录内的[实验组件](#direct3d-12-实验路径)面向指定的 ARM64 和 x64 测试程序。 |
-| OpenGL | 系统 ICD `pntgl.dll` 使用 Direct3D 11。包含 [Zink](build.md#构建-zink) 的包可使用单独的 WGL 桥接，自动模式还会测试 Zink 绘制和读回。 |
-| Vulkan | Windows Vulkan 加载器通过 `pntvk.dll` 访问宿主 GPU。以设备实际报告的扩展、队列和格式能力为准。 |
+| OpenGL | 默认 ICD `pntgl.dll` 报告 OpenGL 3.3，使用 Direct3D 11。包含 [Zink](build.md#构建-zink) 的包可使用单独的 WGL 桥接，自动模式还会测试 Zink 绘制和读回。 |
+| Vulkan | Windows Vulkan 加载器通过 `pntvk.dll` 访问宿主 GPU。应用看到的版本是 Vulkan 1.0，扩展、队列和格式以 Windows 侧查询为准。 |
 
 这些路径共享桌面上屏环节。测试时分别核对设备名称、离屏像素和窗口内容。应用自带的 DLL 可能改变渲染路径，验证系统驱动时请用干净的测试目录。
 
@@ -49,6 +49,9 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `vulkan-dual-window` 同时呈现两个窗口，销毁其中一条交换链后继续核对另一条的像素。
 - `gl-present` 对照 OpenGL 读回、窗口像素和桌面截图，并在调整窗口尺寸后重测。`gl-cover` 验证遮挡和恢复，`gl-sparse` 验证相距较远的 OpenGL 和 GDI 窗口同时更新。
 - `d3d11-constant-window` 检查局部常量缓冲区的可见范围和越界读零。`d3d11-descriptors` 与 `gl-stage-textures` 检查切换绘制资源后使用的绑定是否正确。
+- `d3d11-shared` 用两台逻辑设备交替写入同一纹理，分别检查 NT 句柄和旧式共享句柄。持锁设备销毁后，等待方应收到 `WAIT_ABANDONED`。`gdi-memory` 检查 DXGI 返回的内存 DC 及其选入的位图。
+- `d3d11-pass-overlap` 交替绘制多个目标，检查提前提交已完成的渲染工作时，查询结果、最终像素和提交完成信号是否仍然正确。
+- `vulkan-clip` 检查着色器裁剪距离，`vulkan-maintenance1` 检查负高度视口、绕序和命令池回收。`vulkan-cube-shadow` 检查立方体阴影纹理的比较参考值。
 
 ### Wine Direct3D 11 测试
 
@@ -60,6 +63,10 @@ python3 tests/wine-d3d11.py build
 
 可用 `--archive` 指定同一份源码包，脚本会核对 SHA-256。将 `out/wine-d3d11` 复制到测试 Windows。运行 `run.cmd` 测硬件路径，另存 `report.txt` 后运行 `warp.cmd` 测软件对照。硬件报告用 `python3 tests/wine-d3d11.py check report.txt` 检查，软件报告用 `python3 tests/wine-d3d11.py check --warp report.txt` 检查。脚本会核对加载的适配器并分架构汇总断言、失败和跳过数量。跳过项单独列出，常见原因有设备不支持某种多重采样倍数，或指定的特性级别不支持该操作。
 
+`test_desktop_window` 会直接向 Windows 桌面窗口呈现红色。测试结束后重启 Windows 会话即可恢复桌面。每次运行会覆盖同目录下的报告。
+
+视频解码单独运行 `video.cmd` 或 `video-warp.cmd`，检查报告时加 `--video`，软件对照再加 `--warp`。硬件驱动尚未提供 H.264 解码配置，查询可能返回 `E_INVALIDARG`，检查器会报告失败。NV12 纹理读写通过不代表视频解码可用。
+
 ## Direct3D 12 实验路径
 
 先按[构建说明](build.md#构建-direct3d-12-实验组件)打包并安装实验 HAP，在 Windows 中启用图形加速。将 `out/d3d12/aarch64` 或 `out/d3d12/x86_64` 复制到测试目录，两种架构分开放置。保持两个 DLL、测试程序及着色器同目录，避免覆盖系统 DLL。
@@ -69,6 +76,7 @@ python3 tests/wine-d3d11.py build
 - `pw12.exe` 验证设备、队列、资源和同步。`pw12-draw.exe` 进一步验证绘制、多个渲染目标、描述符复制、资源复制和命令包复用。每次运行后查看同目录的 `pw12.log`。
 - `flip.exe` 检查窗口呈现、缓冲轮转、格式切换和尺寸改变，成功时输出 `D3D12_DXGI_OK`。运行 `flip.exe --bench` 可在 1281×721 下检查非对齐行宽，预热后测量 160 次关闭垂直同步的 `Present` 和 `Present1` 调用。报告的毫秒数只覆盖这些调用，实际显示帧率需在宿主端测量。
 - `python3 tests/d3d12/build-hello.py` 构建微软的 HelloTriangle、HelloTexture、HelloFrameBuffering、HelloConstBuffers 和 HelloBundles。在 `out/d3d12-hello` 各示例的架构目录中运行 `check-hello.exe`，它会启动示例并独立检查窗口像素。离线构建可指定 `DIRECTX_SAMPLES_SRC` 和 `DIRECTX_HEADERS_SRC`。
+- `python3 tests/d3d12/build-amd.py` 构建 AMD HelloD3D12。在 `out/d3d12-amd` 的架构目录中依次运行 `check-amd-quad.exe`、`check-amd-animated.exe`、`check-amd-texture.exe`。纹理示例的入口会先初始化 COM 以便使用 WIC 读取 JPEG。离线构建可指定 `AMD_HELLOD3D12_SRC`。
 - `python3 tests/d3d12/build-imgui.py` 构建 Dear ImGui 的 Win32 示例和离屏测试，也可用 `IMGUI_SRC` 指定源码目录。在 `out/d3d12-imgui` 的对应架构目录中运行 `gui.exe`，检查 `gui.log`，再运行 `imgui.exe` 验证输入、拖动和颜色变化。
 
 硬件路径目前只覆盖部分命令和资源组合。样例通过不能推断完整特性级别或游戏兼容性。普通应用无需安装这些 DLL。
@@ -168,4 +176,4 @@ for cpu in aarch64 x86_64 x86; do
 done
 ```
 
-在开启图形加速的 Windows 会话中，分别传入 `direct3d11`、`opengl`。日志中的 `SDL_RENDERER_OK` 表示流式纹理更新、离屏像素读回、上屏与缩放通过。
+在开启图形加速的 Windows 会话中，分别传入 `direct3d11`、`opengl`、`vulkan`。日志中的 `SDL_RENDERER_OK` 表示流式纹理更新、离屏像素读回、上屏与缩放通过。

@@ -61,7 +61,21 @@ GROUPS = {
     "access": ("resource_access", "device_context_state"),
     "presentation": ("swapchain_formats", "swapchain_views", "swapchain_flip", "check_feature_support",
                      "format_support", "logic_op", "user_defined_annotation", "device_removed_reason"),
+    "creation": ("create_device", "device_interfaces", "immediate_context", "private_data",
+                 "state_refcounting"),
+    "storage": ("create_buffer", "create_texture1d", "create_texture2d", "create_texture3d",
+                "texture1d_interfaces", "texture2d_interfaces", "texture3d_interfaces"),
+    "objects": ("create_blend_state", "create_depthstencil_state", "create_sampler_state",
+                "create_rasterizer_state", "create_query", "create_shader"),
+    "views": ("create_depthstencil_view", "create_shader_resource_view", "create_rendertarget_view",
+              "create_unordered_access_view", "depthstencil_view_interfaces"),
+    "interop": ("dxgi_resources", "getdc", "desktop_window", "render_target_device_mismatch"),
+    "images": ("stencil_export", "nv12"),
+    "sharing": ("shared_resource", "keyed_mutex"),
 }
+# The rendering driver does not implement a hardware decoder. Keep the
+# decoder contract separately runnable, including its original assertions.
+VIDEO = {"video": ("h264_decoder",)}
 
 
 def add_selector(source):
@@ -80,7 +94,7 @@ def add_selector(source):
             raise ValueError(f"Ambiguous test {name}")
         names.add(name)
         selections.append(f'if (!strcmp(argv[j], "{name}")) {{ {call} }}')
-    missing = {"test_" + test for tests in GROUPS.values() for test in tests} - names
+    missing = {"test_" + test for tests in (*GROUPS.values(), *VIDEO.values()) for test in tests} - names
     if missing:
         raise ValueError(f"Unknown test functions {sorted(missing)}")
     code = r'''
@@ -110,11 +124,11 @@ def add_selector(source):
     source.write_text(original.replace(anchor, anchor.replace("\n\n", "\n" + code + "\n")))
 
 
-def commands(warp):
+def commands(warp, video=False):
     lines = ["@echo off", "setlocal", 'cd /d "%~dp0"', "set WINETEST_INTERACTIVE=0",
              "set WINETEST_DEBUG=1", "echo WINE_D3D11 > report.txt"]
     for arch in ARCHES:
-        for group, names in GROUPS.items():
+        for group, names in (VIDEO if video else GROUPS).items():
             tests = " ".join("test_" + name for name in names)
             option = "--warp " if warp else ""
             lines += [f"echo BEGIN {arch} {group} >> report.txt",
@@ -152,9 +166,10 @@ def build(archive, jobs):
             shutil.copyfile(tmp / exe, OUT / f"d3d11-{arch}.exe")
         for warp in (True, False):
             (OUT / ("warp.cmd" if warp else "run.cmd")).write_bytes(commands(warp))
+            (OUT / ("video-warp.cmd" if warp else "video.cmd")).write_bytes(commands(warp, video=True))
 
 
-def check(report, warp):
+def check(report, warp, video=False):
     lines = iter(line.rstrip() for line in report.read_text(errors="replace").splitlines())
     if next(lines, None) != "WINE_D3D11":
         raise SystemExit("Missing report header")
@@ -162,11 +177,12 @@ def check(report, warp):
     for arch in ARCHES:
         count = skips = failures = 0
         device = None
-        for group, names in GROUPS.items():
+        for group, names in (VIDEO if video else GROUPS).items():
             label = f"{arch} {group}"
             if next(lines, None) != "BEGIN " + label:
                 raise SystemExit("Missing " + label)
             markers, summary, adapters = [], [], []
+            child_seen = False
             for line in lines:
                 if line.startswith("END "):
                     failed |= line != "END 0"
@@ -177,6 +193,18 @@ def check(report, warp):
                 if adapter:
                     adapters.append(tuple(int(n, 16) for n in adapter.groups()))
                 if "tests executed" in line:
+                    # test_create_device starts a second process to check
+                    # swap-chain creation without a window. Require both
+                    # results, and only accept the child during that test.
+                    if markers[-1:] == ["D3D11 BEGIN test_create_device"]:
+                        result = re.search(r"([1-9]\d*) tests executed .*?, 0 failures\), 0 skipped\.", line)
+                        if child_seen or not result:
+                            raise SystemExit("Unexpected create_device child result in " + label)
+                        child_seen = True
+                        count += int(result[1])
+                        continue
+                    if len(markers) != len(names) * 2:
+                        raise SystemExit("Premature summary in " + label)
                     summary.append(line)
                 if "Test failed:" in line or "Tests skipped:" in line:
                     print(line)
@@ -184,6 +212,8 @@ def check(report, warp):
             else:
                 raise SystemExit("Incomplete " + label)
             expected = [f"D3D11 {k} test_{n}" for n in names for k in ("BEGIN", "END")]
+            if child_seen != ("create_device" in names):
+                raise SystemExit("Missing create_device child result in " + label)
             if markers != expected or len(summary) != 1 or len(adapters) != 1:
                 raise SystemExit("Unexpected selection, adapter or summary in " + label)
             if device is None:
@@ -214,8 +244,9 @@ if __name__ == "__main__":
     verify = sub.add_parser("check")
     verify.add_argument("report", type=Path)
     verify.add_argument("--warp", action="store_true", help="Expect the Microsoft software adapter")
+    verify.add_argument("--video", action="store_true", help="Check the separate H.264 decoder report")
     args = parser.parse_args()
     if args.action == "build":
         build(args.archive, args.jobs)
     else:
-        check(args.report, args.warp)
+        check(args.report, args.warp, args.video)
