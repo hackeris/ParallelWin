@@ -92,6 +92,8 @@ for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/process-info.cpp -o "out/probes/ProcessInfo-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
+    tests/known-folders.cpp -lshell32 -lole32 -luuid -o "out/probes/KnownFolders-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/rpc-service.cpp -lole32 -ladvapi32 -o "out/probes/RpcService-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/mutant-lifetime.cpp -o "out/probes/MutantLifetime-$arch.exe"
@@ -117,6 +119,8 @@ done
 在 Windows 冷启动后运行 [RpcService](../tests/rpc-service.cpp)。它只连接本地任务计划服务，不读取或创建任务。服务起初停止时应显示 `before=1 loaded=1 after=4`，表示加载 DLL 不会提前启动服务。再次连接应显示 `before=4 loaded=4 after=4`。分别在三个架构上检查 `SCHEDULER_CONNECTION_OK`，并与 Office 服务探针交替运行，确认系统事件代理启动后仍能按需启动服务。
 
 在同一目录放置三个架构的 [ProcessInfo](../tests/process-info.cpp)，从该目录分别运行 ARM64 和 x64 版本。两者都会创建暂停的 x86 子进程，核对自身与子进程的扩展基本信息、保护类型和 WoW64 状态。子进程恢复执行并正常退出后应显示 `PROCESS_INFO_OK`。
+
+在全新导入和保留旧 C 盘升级两种环境中，分别运行三个架构的 [KnownFolders](../tests/known-folders.cpp)。探针通过 `SHGetKnownFolderPath` 查询公共文档、用户启动目录等 13 个位置，查询时不创建目录。所有目录存在时显示 `KNOWN_FOLDERS_OK`。
 
 分别在三个架构上运行 [SessionProcesses](../tests/session-processes.cpp) 和 [CimProcess](../tests/cim-process.cpp)。前者检查父子进程通过 Toolhelp 枚举彼此的线程、读取创建时间，验证持锁线程及子进程退出时的互斥量废弃通知，并确认退出的线程和进程从快照中消失，成功时输出 `SESSION_PROCESSES_OK`。后者通过 WMI 的 `Win32_Process` 按当前进程号查询，确认返回的唯一一行具有正确的进程号和程序名，成功时输出 `CIM_OK`。
 

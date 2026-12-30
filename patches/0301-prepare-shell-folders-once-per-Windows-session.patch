@@ -1,0 +1,49 @@
+diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
+--- a/kernel/src/boot.cpp
++++ b/kernel/src/boot.cpp
+@@ -7,7 +7,6 @@
+ #include "oldcpu.hpp"
+ #include "spawn.hpp"
+ 
+-#include <filesystem>
+ #include <asm/hwcap.h>
+ #include <fcntl.h>
+ #include <sys/auxv.h>
+@@ -674,13 +673,30 @@
+         g_start32 = pe_export(g_ntdll32, "RtlUserThreadStart");
+         PN_INFO("[wow] a 32-bit program, its ntdll at %llx", (unsigned long long)g_ntdll32);
+     }
+-    // The folders of the user's profile. Programs expect the shell to have made them.
+-    for (const char* d : {"Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Favorites", "Links",
+-                          "Saved Games", "Searches", "Contacts", "AppData/Local/Temp", "AppData/LocalLow",
+-                          "AppData/Roaming/Microsoft/Windows/Recent", "AppData/Roaming/Microsoft/Windows/SendTo",
+-                          "AppData/Roaming/Microsoft/Windows/Start Menu/Programs", "AppData/Local/Microsoft/Windows/INetCache"}) {
+-        std::error_code ec;
+-        std::filesystem::create_directories(fs_root() + "/Users/user/" + d, ec);
++    // The shell normally prepares these directories at logon. Resolve names as
++    // Windows does so an existing profile with different casing stays intact.
++    if (!spec.child) {
++        const auto prepare = [](const std::u16string& path) {
++            // resolve_nt_path returns the first missing component. A guest
++            // redirection must never create profile folders on a shared drive.
++            for (;;) {
++                ResolvedPath at;
++                const auto status = resolve_nt_path(path, at);
++                if (at.exists || (status != st::OBJECT_PATH_NOT_FOUND && !nt_success(status))) return;
++                const auto* volume = volume_of(at.host);
++                if (!volume || volume->letter != u'C' || mkdir(at.host.c_str(), 0755) != 0) return;
++            }
++        };
++        for (const char* d : {"Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Favorites", "Links",
++                              "Saved Games", "Searches", "Contacts", "AppData/Local/Temp", "AppData/LocalLow",
++                              "AppData/Roaming/Microsoft/Windows/Templates", "AppData/Roaming/Microsoft/Windows/Recent",
++                              "AppData/Roaming/Microsoft/Windows/SendTo", "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
++                              "AppData/Local/Microsoft/Windows/INetCache"})
++            prepare(u"\\??\\C:\\Users\\user\\" + widen(d));
++        for (const char* d : {"Program Files/Common Files", "Users/Public/Desktop", "Users/Public/Documents",
++                              "Users/Public/Downloads", "Users/Public/Music", "Users/Public/Pictures", "Users/Public/Videos",
++                              "ProgramData/Microsoft/Windows/Start Menu/Programs/Startup", "ProgramData/Microsoft/Windows/Templates"})
++            prepare(u"\\??\\C:\\" + widen(d));
+     }
+     registry_init(fs_root(), u"S-1-5-21-1385281523-3014575127-2380912836-1000");
+     if (const u32 build = installed_build()) {
