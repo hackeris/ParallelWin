@@ -121,6 +121,8 @@ def cases():
                 yield cpu, name, "loader"
                 yield cpu, name, "transfer"
                 yield cpu, name, "mutable"
+            if name == "vulkan-texture":
+                yield cpu, name, "template"
             if name == "vulkan-maintenance2":
                 yield cpu, name, "formats"
 

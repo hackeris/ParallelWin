@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #endif
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -76,6 +77,16 @@ struct Device {
     VkCommandBuffer cmd{};
     unsigned id = 0;
 
+    // The second device expands templates. The first keeps using core 1.0.
+    PFN_vkUpdateDescriptorSetWithTemplateKHR updateTemplate{};
+    PFN_vkDestroyDescriptorUpdateTemplateKHR destroyTemplate{};
+    VkDescriptorUpdateTemplateKHR pair{}, repeated{}, result{};
+    VkDescriptorSetLayout templateLayouts[2]{};
+    struct Slot {
+        uint64_t padding;
+        VkDescriptorBufferInfo info;
+    };
+
     VkDescriptorPool makePool(uint32_t count, VkDescriptorPoolCreateFlags flags, uint32_t storage,
                               uint32_t uniform = 0) {
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage},
@@ -97,6 +108,13 @@ struct Device {
         FUNCTIONS(LOAD)
 #undef LOAD
         id = index;
+        auto create = reinterpret_cast<PFN_vkCreateDescriptorUpdateTemplateKHR>(
+            get(device, "vkCreateDescriptorUpdateTemplateKHR"));
+        updateTemplate = reinterpret_cast<PFN_vkUpdateDescriptorSetWithTemplateKHR>(
+            get(device, "vkUpdateDescriptorSetWithTemplateKHR"));
+        destroyTemplate = reinterpret_cast<PFN_vkDestroyDescriptorUpdateTemplateKHR>(
+            get(device, "vkDestroyDescriptorUpdateTemplateKHR"));
+        if (id) CHECK(create && updateTemplate && destroyTemplate);
         vkGetDeviceQueue(device, family, 0, &queue);
         stride = std::max<VkDeviceSize>(
             {16, limits.minUniformBufferOffsetAlignment, limits.minStorageBufferOffsetAlignment});
@@ -127,6 +145,28 @@ struct Device {
             ci.bindingCount = 1 + i;
             ci.pBindings = bindings + i;
             OK(vkCreateDescriptorSetLayout(device, &ci, nullptr, &layouts[i]));
+            if (!id) continue;
+            // Use another identically defined layout. Entries are stack
+            // data, but the layout stays alive as long as the template.
+            auto &source = templateLayouts[i];
+            OK(vkCreateDescriptorSetLayout(device, &ci, nullptr, &source));
+            VkDescriptorUpdateTemplateCreateInfoKHR spec{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO_KHR};
+            spec.descriptorSetLayout = source;
+            spec.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET_KHR;
+            VkDescriptorUpdateTemplateEntryKHR entries[2]{};
+            spec.pDescriptorUpdateEntries = entries;
+            if (!i) {
+                entries[0] = {1, 0, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, offsetof(Slot, info), sizeof(Slot)};
+                spec.descriptorUpdateEntryCount = 1;
+                OK(create(device, &spec, nullptr, &pair));
+                entries[0].stride = 0;
+                OK(create(device, &spec, nullptr, &repeated));
+            } else {
+                entries[0] = {4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sizeof(Slot) + offsetof(Slot, info), 0};
+                entries[1] = {2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, offsetof(Slot, info), 0};
+                spec.descriptorUpdateEntryCount = 2;
+                OK(create(device, &spec, nullptr, &result));
+            }
         }
         pool = makePool(n * 2, 0, n * 3, n);
         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -180,12 +220,22 @@ struct Device {
     VkDescriptorBufferInfo at(unsigned slot) const { return {buffer, stride * slot, 16}; }
     void input(unsigned i) {
         // The update must retain the descriptors even after this stack storage changes.
+        if (id) {
+            const Slot data[]{{0, at(i)}, {0, at(i + n)}};
+            updateTemplate(device, inputs[i], i % 3 ? pair : repeated, data);
+            return;
+        }
         VkDescriptorBufferInfo refs[]{at(i), at(i + n)};
         VkWriteDescriptorSet writes[]{write(inputs[i], 1, refs + 1), write(inputs[i], 1, refs, 2)};
         vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
     }
     void output(unsigned i) {
         auto dst = at(i + n * 3), param = at(i + n * 2);
+        if (id) {
+            const Slot data[]{{0, param}, {0, dst}};
+            updateTemplate(device, outputs[i], result, data);
+            return;
+        }
         auto w = write(outputs[i], 4, &dst);
         vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
         w = write(outputs[i], 2, &param);
@@ -303,6 +353,7 @@ struct Device {
         for (unsigned i = 0; i < n; ++i) {
             bool copied = round == 2 && i % 7 == 0;
             auto x = value(i + (copied ? n : 0), round), y = value(i + (copied ? 0 : n), round);
+            if (id && !copied && !(i % 3)) y = x;
             const auto want = x ^ (y * 1664525u) ^ value(i + 2 * n, round);
             const auto got = word(i + 3 * n);
             if (got != want && misses++ < 3)
@@ -315,6 +366,10 @@ struct Device {
         OK(vkResetDescriptorPool(device, pool, 0));
     }
     void finish() {
+        if (id) {
+            for (auto t : {pair, repeated, result}) destroyTemplate(device, t, nullptr);
+            for (auto l : templateLayouts) vkDestroyDescriptorSetLayout(device, l, nullptr);
+        }
         vkDestroyCommandPool(device, commands, nullptr);
         vkDestroyPipeline(device, pipeline, nullptr);
         vkDestroyPipelineLayout(device, layout, nullptr);
@@ -381,6 +436,9 @@ int main() {
     di.pQueueCreateInfos = &qi;
     Device d[2]{};
     for (unsigned j = 0; j < 2; ++j) {
+        const char *extension = VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME;
+        di.enabledExtensionCount = j;
+        di.ppEnabledExtensionNames = &extension;
         OK(vkCreateDevice(pd, &di, nullptr, &d[j].device));
         d[j].start(vkGetDeviceProcAddr, j, family, props.limits, memory);
     }

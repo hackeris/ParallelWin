@@ -174,7 +174,7 @@ int main() {
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS);
     bool maintenance1 = false, maintenance2 = false, storageClass = false;
     bool requirements = false, dedicated = false, bind2 = false;
-    bool list = false, mutableSwap = false, maintenance3 = false;
+    bool list = false, mutableSwap = false, maintenance3 = false, templates = false;
     if (count) {
         std::vector<VkExtensionProperties> extensions(count);
         uint32_t partial = count - 1;
@@ -217,6 +217,9 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_3_EXTENSION_NAME)) {
                 EXPECT(!maintenance3 && e.specVersion == VK_KHR_MAINTENANCE_3_SPEC_VERSION);
                 maintenance3 = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME)) {
+                EXPECT(!templates && e.specVersion == VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION);
+                templates = true;
             } else EXPECT(false);
         }
     }
@@ -246,6 +249,12 @@ int main() {
                 features.vertexPipelineStoresAndAtomics, features.fragmentStoresAndAtomics);
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateDevice"));
+    EXPECT(templates);
+    for (const char* name : {"vkCreateDescriptorUpdateTemplateKHR", "vkDestroyDescriptorUpdateTemplateKHR",
+                             "vkUpdateDescriptorSetWithTemplateKHR"}) {
+        EXPECT(proc(instance, name));
+        EXPECT(!vkGetDeviceProcAddr(dev, name));
+    }
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateInstance"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkCreateSwapchainKHR"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkUnknown"));
@@ -341,6 +350,16 @@ int main() {
     } else {
         EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     }
+    const char* update = VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME;
+    di.enabledExtensionCount = 1;
+    di.ppEnabledExtensionNames = &update;
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+    EXPECT(vkGetDeviceProcAddr(dev, "vkCreateDescriptorUpdateTemplateKHR"));
+    EXPECT(vkGetDeviceProcAddr(dev, "vkUpdateDescriptorSetWithTemplateKHR"));
+    EXPECT(vkGetDeviceProcAddr(dev, "vkDestroyDescriptorUpdateTemplateKHR"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkUpdateDescriptorSetWithTemplate"));
+    EXPECT(!vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetWithTemplateKHR"));
+    destroy(dev, nullptr);
     const char* layoutExt = VK_KHR_MAINTENANCE_3_EXTENSION_NAME;
     di.ppEnabledExtensionNames = &layoutExt;
     if (maintenance3) {

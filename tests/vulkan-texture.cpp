@@ -3,6 +3,7 @@
 #define VK_NO_PROTOTYPES
 #include <windows.h>
 #include <vulkan/vulkan_core.h>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -14,7 +15,8 @@
 #define LOAD(fn) auto fn = reinterpret_cast<PFN_##fn>(proc(instance, #fn)); EXPECT(fn)
 #define DEVICE(fn) auto fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn)); EXPECT(fn)
 
-int main() {
+int main(int argc, char** argv) {
+    const bool useTemplate = argc == 2 && !std::strcmp(argv[1], "template");
     std::setbuf(stdout,nullptr);
     const auto dll=LoadLibraryW(L"vulkan-1.dll");
     EXPECT(dll);
@@ -54,6 +56,11 @@ int main() {
     qi.queueCount=1;qi.pQueuePriorities=&priority;
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+    const char* extension = VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME;
+    if (useTemplate) {
+        di.enabledExtensionCount = 1;
+        di.ppEnabledExtensionNames = &extension;
+    }
     VkDevice device{};
     OK(vkCreateDevice(pd,&di,nullptr,&device));
     DEVICE(vkGetDeviceQueue);DEVICE(vkQueueSubmit);DEVICE(vkQueueWaitIdle);DEVICE(vkDestroyDevice);
@@ -339,9 +346,39 @@ constexpr uint32_t frag_shader[] = {
     writes[1].pBufferInfo=&uniform;
     writes[2].pTexelBufferView=&texel;
     writes[3].pImageInfo=&ordinary;
-    std::vector<VkWriteDescriptorSet> many(1500,writes[1]);
-    many.insert(many.end(),writes,writes+4);
-    vkUpdateDescriptorSets(device,uint32_t(many.size()),many.data(),4,copies);
+    if (useTemplate) {
+        DEVICE(vkCreateDescriptorUpdateTemplateKHR);
+        DEVICE(vkUpdateDescriptorSetWithTemplateKHR);
+        DEVICE(vkDestroyDescriptorUpdateTemplateKHR);
+        struct Payload {
+            VkBufferView texel;
+            VkDescriptorImageInfo ordinary;
+            VkDescriptorBufferInfo uniform;
+            VkDescriptorImageInfo immutable;
+        };
+        const Payload data{texel, ordinary, uniform, immutable};
+        const size_t offsets[]{offsetof(Payload, immutable), offsetof(Payload, uniform),
+                               offsetof(Payload, texel), offsetof(Payload, ordinary)};
+        // Keep the same cross-packet write sequence and copy from its
+        // result immediately after the template has been destroyed.
+        const VkDescriptorUpdateTemplateEntryKHR repeat{1, 0, 1, bindings[1].descriptorType, offsets[1], 0};
+        std::vector<VkDescriptorUpdateTemplateEntryKHR> entries(1500, repeat);
+        for (unsigned i = 0; i < 4; ++i)
+            entries.push_back({i, 0, 1, bindings[i].descriptorType, offsets[i], 0});
+        VkDescriptorUpdateTemplateCreateInfoKHR info{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO_KHR};
+        info.descriptorSetLayout = setLayout;
+        info.descriptorUpdateEntryCount = uint32_t(entries.size());
+        info.pDescriptorUpdateEntries = entries.data();
+        VkDescriptorUpdateTemplateKHR handle{};
+        OK(vkCreateDescriptorUpdateTemplateKHR(device, &info, nullptr, &handle));
+        vkUpdateDescriptorSetWithTemplateKHR(device, sets[0], handle, &data);
+        vkDestroyDescriptorUpdateTemplateKHR(device, handle, nullptr);
+        vkUpdateDescriptorSets(device, 0, nullptr, 4, copies);
+    } else {
+        std::vector<VkWriteDescriptorSet> many(1500,writes[1]);
+        many.insert(many.end(),writes,writes+4);
+        vkUpdateDescriptorSets(device,uint32_t(many.size()),many.data(),4,copies);
+    }
     OK(vkFreeDescriptorSets(device,descriptorPool,1,sets));
     VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT,0,16};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};

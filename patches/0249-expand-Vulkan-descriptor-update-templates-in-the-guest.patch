@@ -1,0 +1,346 @@
+diff --git a/driver/vulkan/icd_descriptor_pool.hpp b/driver/vulkan/icd_descriptor_pool.hpp
+--- a/driver/vulkan/icd_descriptor_pool.hpp
++++ b/driver/vulkan/icd_descriptor_pool.hpp
+@@ -42,8 +42,12 @@
+     }
+ };
+ 
++struct DescriptorLayout : DescriptorBudget {
++    std::vector<uint32_t> immutable;
++};
++
+ struct DescriptorPools {
+     std::mutex mutex;
+-    std::unordered_map<uint64_t, DescriptorBudget> layouts;
++    std::unordered_map<uint64_t, DescriptorLayout> layouts;
+     std::unordered_map<uint64_t, DescriptorStock> pools;
+ };
+diff --git a/driver/vulkan/icd_descriptor_template.hpp b/driver/vulkan/icd_descriptor_template.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_descriptor_template.hpp
+@@ -0,0 +1,99 @@
++// Only guest code sees native pointers and size_t. The template owns its
++// entries, while each invocation snapshots the selected descriptor values.
++constexpr uint32_t kTemplateExtension = 1u << 31;
++struct VkDescriptorUpdateTemplateEntryAbi {
++    uint32_t dstBinding, dstArrayElement, descriptorCount, descriptorType;
++    size_t offset, stride;
++};
++struct VkDescriptorUpdateTemplateCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint32_t entryCount;
++    const VkDescriptorUpdateTemplateEntryAbi* entries;
++    uint32_t templateType;
++    uint64_t descriptorSetLayout;
++    uint32_t pipelineBindPoint;
++    uint64_t pipelineLayout;
++    uint32_t set;
++};
++static_assert(sizeof(VkDescriptorUpdateTemplateEntryAbi) == (sizeof(void*) == 4 ? 24 : 32));
++static_assert(sizeof(VkDescriptorUpdateTemplateCreateInfoAbi) == (sizeof(void*) == 4 ? 56 : 72));
++
++struct DescriptorTemplate {
++    struct Entry {
++        VkDescriptorUpdateTemplateEntryAbi spec;
++        bool immutable;
++    };
++    std::vector<Entry> entries;
++};
++
++VkResult VKAPI_CALL pnt_vkCreateDescriptorUpdateTemplateKHR(VkInstance device,
++        const VkDescriptorUpdateTemplateCreateInfoAbi* ci, const void*, uint64_t* out) {
++    if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (!(dev->extensions & kTemplateExtension)) return VK_ERROR_EXTENSION_NOT_PRESENT;
++    if (ci->flags || ci->templateType) return VK_ERROR_FEATURE_NOT_PRESENT;  // No push descriptors.
++    if (!ci->descriptorSetLayout || !ci->entryCount || !ci->entries)
++        return VK_ERROR_INITIALIZATION_FAILED;
++    // Snapshot only the immutable sampler bindings used while expanding writes.
++    std::vector<uint32_t> immutable;
++    {
++        auto& cache = dev->descriptors;
++        std::lock_guard guard(cache.mutex);
++        auto it = cache.layouts.find(ci->descriptorSetLayout);
++        if (it == cache.layouts.end()) return VK_ERROR_INITIALIZATION_FAILED;
++        immutable = it->second.immutable;
++    }
++    auto update = std::make_shared<DescriptorTemplate>();
++    update->entries.reserve(ci->entryCount);
++    for (uint32_t i = 0; i < ci->entryCount; ++i) {
++        const auto& item = ci->entries[i];
++        if (!pntvk::supported_descriptor(item.descriptorType)) return VK_ERROR_FEATURE_NOT_PRESENT;
++        if (!item.descriptorCount) continue;
++        if (item.descriptorCount > pntvk::kMaxSlotsPerSet ||
++            (item.stride && item.descriptorCount - 1 > (SIZE_MAX - item.offset) / item.stride))
++            return VK_ERROR_INITIALIZATION_FAILED;
++        const bool fixed = std::find(immutable.begin(), immutable.end(), item.dstBinding) != immutable.end();
++        update->entries.push_back({item, fixed});
++    }
++    *out = dev->templates.insert(std::move(update));
++    return VK_SUCCESS;
++}
++
++void VKAPI_CALL pnt_vkDestroyDescriptorUpdateTemplateKHR(VkInstance device, uint64_t handle, const void*) {
++    if (device && handle) static_cast<DeviceObject*>(device)->templates.erase(handle);
++}
++
++void VKAPI_CALL pnt_vkUpdateDescriptorSetWithTemplateKHR(VkInstance device, uint64_t set,
++                                                         uint64_t handle, const void* data) {
++    if (!device) return;
++    auto* dev = static_cast<DeviceObject*>(device);
++    const auto update = dev->templates.get(handle);
++    if (update && data && set) {
++        DescriptorUpdates writes(device);
++        bool ok = true;
++        for (const auto& entry : update->entries) {
++            const auto& e = entry.spec;
++            const auto* first = static_cast<const uint8_t*>(data) + e.offset;
++            if (!writes.write({set, e.dstBinding, e.dstArrayElement, e.descriptorType, e.descriptorCount},
++                              first, e.stride, entry.immutable)) {
++                ok = false;
++                break;
++            }
++        }
++        if (ok && writes.flush()) return;
++    }
++    dev->update_failed->store(true);
++}
++
++PFN_vkVoidFunction template_proc(const char* name) {
++    if (!std::strcmp(name, "vkCreateDescriptorUpdateTemplateKHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDescriptorUpdateTemplateKHR);
++    if (!std::strcmp(name, "vkDestroyDescriptorUpdateTemplateKHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDescriptorUpdateTemplateKHR);
++    if (!std::strcmp(name, "vkUpdateDescriptorSetWithTemplateKHR"))
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkUpdateDescriptorSetWithTemplateKHR);
++    return nullptr;
++}
+diff --git a/driver/vulkan/icd_descriptors.hpp b/driver/vulkan/icd_descriptors.hpp
+--- a/driver/vulkan/icd_descriptors.hpp
++++ b/driver/vulkan/icd_descriptors.hpp
+@@ -169,15 +169,17 @@
+     *out = 0;
+     const auto rc = layout_request(device, ci, out);
+     if (rc == VK_SUCCESS) {
+-        DescriptorBudget budget{};
++        DescriptorLayout budget{};
+         budget.sets = 1;
+         for (uint32_t i = 0; i < ci->bindingCount; ++i) {
+             const auto& item = ci->pBindings[i];
+             if (item.descriptorCount) budget.add(item.descriptorType, item.descriptorCount);
++            if (item.descriptorCount && item.descriptorType <= 1 && item.pImmutableSamplers)
++                budget.immutable.push_back(item.binding);
+         }
+         auto& cache = static_cast<DeviceObject*>(device)->descriptors;
+         std::lock_guard guard(cache.mutex);
+-        cache.layouts.emplace(*out, budget);
++        cache.layouts.emplace(*out, std::move(budget));
+     }
+     return rc;
+ }
+@@ -354,62 +356,82 @@
+     cache.pools.erase(pool);
+ }
+ 
++// Addressing for both ordinary writes and update templates. Template
++// records can have arbitrary byte offsets and a zero or padded stride.
++struct DescriptorUpdates : DescriptorQuery {
++    DeviceObject* const owner;
++
++    explicit DescriptorUpdates(VkInstance device)
++        : DescriptorQuery(device, pntvk::DescriptorOp::Update), owner(static_cast<DeviceObject*>(device)) {}
++
++    bool flush() {
++        if (!header.count && !header.extra) return true;
++        if (!header.extra) {
++            auto* c = get_client();
++            if (status != VK_SUCCESS || !c || !c->write_descriptors(header, bytes, owner->update_failed))
++                return false;
++        } else if (submit() != VK_SUCCESS) return false;
++        bytes.resize(sizeof(header));
++        header.count = header.extra = 0;
++        return true;
++    }
++
++    bool write(pntvk::DescriptorWrite w, const void* first, size_t stride, bool immutable = false) {
++        using namespace pntvk;
++        if (!first || !supported_descriptor(w.type) || !w.count || w.count > kMaxSlotsPerSet) return false;
++        const size_t size = sizeof(w) + w.count * sizeof(DescriptorValue);
++        if (size > kMaxQueryBytes - bytes.size() && !flush()) return false;
++        ++header.count;
++        append(w);
++        for (uint32_t j = 0; j < w.count; ++j) {
++            const auto* item = static_cast<const uint8_t*>(first) + j * stride;
++            DescriptorValue value{};
++            if (w.type <= 3 || w.type == 10) {
++                using Image = VkDescriptorImageInfoAbi;
++                if (w.type <= 1 && !immutable)
++                    std::memcpy(&value.object, item + offsetof(Image, sampler), sizeof(value.object));
++                if (w.type) {
++                    std::memcpy(&value.argument, item + offsetof(Image, imageView), sizeof(value.argument));
++                    uint32_t layout;
++                    std::memcpy(&layout, item + offsetof(Image, imageLayout), sizeof(layout));
++                    value.range = layout;
++                }
++            } else if (w.type <= 5) {
++                std::memcpy(&value.object, item, sizeof(value.object));
++            } else {
++                VkDescriptorBufferInfoAbi buffer;
++                std::memcpy(&buffer, item, sizeof(buffer));
++                value = {buffer.buffer, buffer.offset, buffer.range};
++            }
++            append(value);
++        }
++        return status == VK_SUCCESS;
++    }
++};
++
+ bool update_descriptor_sets(VkInstance device, uint32_t writeCount, const VkWriteDescriptorSetAbi* writes,
+                             uint32_t copyCount, const VkCopyDescriptorSetAbi* copies) {
+     using namespace pntvk;
+     if ((writeCount && !writes) || (copyCount && !copies)) return false;
+-    DescriptorQuery query(device, DescriptorOp::Update);
+-    auto flush = [&]() {
+-        if (!query.header.count && !query.header.extra) return true;
+-        if (!query.header.extra) {
+-            auto* c = get_client();
+-            if (query.status != VK_SUCCESS || !c || !c->write_descriptors(query.header, query.bytes,
+-                    static_cast<DeviceObject*>(device)->update_failed)) return false;
+-        } else if (query.submit() != VK_SUCCESS) return false;
+-        query.bytes.resize(sizeof(query.header));
+-        query.header.count = query.header.extra = 0;
+-        return true;
+-    };
+-    // Vulkan orders writes first, then copies. Preserve order even when the
+-    // update spans several synchronous control packets.
++    DescriptorUpdates query(device);
++    // Vulkan orders writes before copies, even across packet boundaries.
+     for (uint32_t i = 0; i < writeCount; ++i) {
+         const auto& w = writes[i];
+-        if (!supported_descriptor(w.descriptorType) || !w.descriptorCount || w.descriptorCount > kMaxSlotsPerSet) return false;
+-        const size_t size = sizeof(DescriptorWrite) + w.descriptorCount * sizeof(DescriptorValue);
+-        if (size > kMaxQueryBytes - query.bytes.size() && !flush()) return false;
+-        ++query.header.count;
+-        query.append(DescriptorWrite{w.dstSet, w.dstBinding, w.dstArrayElement, w.descriptorType, w.descriptorCount});
+-        for (uint32_t j = 0; j < w.descriptorCount; ++j) {
+-            DescriptorValue value{};
+-            if (w.descriptorType <= 3 || w.descriptorType == 10) {
+-                if (!w.pImageInfo) return false;
+-                const auto& im = w.pImageInfo[j];
+-                // An immutable sampler is ignored. Transport its representation
+-                // without dereferencing it. The layout decides on the host.
+-                if (w.descriptorType <= 1) std::memcpy(&value.object, &im.sampler, sizeof(value.object));
+-                if (w.descriptorType != 0) {
+-                    value.argument = im.imageView;
+-                    value.range = im.imageLayout;
+-                }
+-            } else if (w.descriptorType <= 5) {
+-                if (!w.pTexelBufferView) return false;
+-                value.object = w.pTexelBufferView[j];
+-            } else {
+-                if (!w.pBufferInfo) return false;
+-                const auto& b = w.pBufferInfo[j];
+-                value = {b.buffer, b.offset, b.range};
+-            }
+-            query.append(value);
+-        }
++        const DescriptorWrite item{w.dstSet, w.dstBinding, w.dstArrayElement, w.descriptorType, w.descriptorCount};
++        if (item.type <= 3 || item.type == 10) {
++            if (!query.write(item, w.pImageInfo, sizeof(VkDescriptorImageInfoAbi))) return false;
++        } else if (item.type <= 5) {
++            if (!query.write(item, w.pTexelBufferView, sizeof(uint64_t))) return false;
++        } else if (!query.write(item, w.pBufferInfo, sizeof(VkDescriptorBufferInfoAbi))) return false;
+     }
+     for (uint32_t i = 0; i < copyCount; ++i) {
+         const auto& c = copies[i];
+-        if (sizeof(DescriptorCopy) > kMaxQueryBytes - query.bytes.size() && !flush()) return false;
++        if (sizeof(DescriptorCopy) > kMaxQueryBytes - query.bytes.size() && !query.flush()) return false;
+         ++query.header.extra;
+         query.append(DescriptorCopy{c.srcSet, c.dstSet, c.srcBinding, c.srcArrayElement, c.dstBinding,
+                                     c.dstArrayElement, c.descriptorCount, 0});
+     }
+-    return flush();
++    return query.flush();
+ }
+ 
+ void VKAPI_CALL pnt_vkUpdateDescriptorSets(VkInstance device, uint32_t writeCount, const VkWriteDescriptorSetAbi* writes,
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -136,7 +136,9 @@
+ 
+ #include "icd_descriptor_pool.hpp"
+ 
++struct DescriptorTemplate;
+ struct DeviceObject : DispatchableObject {
++    pntvk::HandleTable<DescriptorTemplate> templates;
+     DescriptorPools descriptors;
+     uint32_t extensions = 0;
+     VkPhysicalDeviceFeatures enabled{};
+@@ -421,6 +423,7 @@
+ 
+ #include "icd_query.hpp"
+ #include "icd_descriptors.hpp"
++#include "icd_descriptor_template.hpp"
+ // A device extension with an unmet instance dependency must not be
+ // enumerated. Use the same filtered mask for GIPA and device creation.
+ uint32_t supported_device_extensions(const InstanceObject& instance, const pntvk::PhysicalDeviceInfo& gpu) {
+@@ -428,7 +431,7 @@
+     if (!instance.properties2) bits &= ~pntvk::kMaintenance3;
+     if (instance.surface && gpu.present.formats) bits |= pntvk::kSwapchain;
+     else bits &= ~(pntvk::kSwapchain | pntvk::kMutableSwapchain);
+-    return bits;
++    return bits | kTemplateExtension;
+ }
+ 
+ // GIPA exposes a device extension command when at least one physical
+@@ -526,6 +529,7 @@
+     {pntvk::kImageFormatList, {"VK_KHR_image_format_list", 1}},
+     {pntvk::kMutableSwapchain, {"VK_KHR_swapchain_mutable_format", 1}},
+     {pntvk::kMaintenance3, {"VK_KHR_maintenance3", 1}},
++    {kTemplateExtension, {"VK_KHR_descriptor_update_template", 1}},
+ };
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+@@ -853,6 +857,10 @@
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     if (ci && !feature_chain::requested(*ci, instance && instance->properties2, req)) return VK_ERROR_FEATURE_NOT_PRESENT;
++    // Templates are expanded locally into ordinary descriptor writes.
++    // Do not request a host extension or send a guest-only capability bit.
++    const uint32_t enabled = req.extensions;
++    req.extensions &= ~kTemplateExtension;
+     pntvk::CreateDeviceReply reply{};
+     pntvk::u32 written = 0;
+     if (!c->query(pntvk::Op::CreateDevice, &req, sizeof(req), &reply, sizeof(reply), &written) ||
+@@ -861,7 +869,7 @@
+     if (!reply.device) return VK_ERROR_INITIALIZATION_FAILED;
+     auto* dev = new DeviceObject{};
+     dev->remote_handle = reply.device;
+-    dev->extensions = req.extensions;
++    dev->extensions = enabled;
+     dev->physical = req.physical;
+     std::memcpy(&dev->enabled, &req.features, sizeof(req.features));
+     dev->instance = instance;
+@@ -1942,6 +1950,8 @@
+         if (auto fn = memory_requirements_proc(name)) return fn;
+     if (dev->extensions & pntvk::kBindMemory2)
+         if (auto fn = memory_binding_proc(name)) return fn;
++    if (dev->extensions & kTemplateExtension)
++        if (auto fn = template_proc(name)) return fn;
+     return dev->support.formats ? wsi::device_proc(name) : nullptr;
+ }
+ 
+@@ -1989,6 +1999,8 @@
+             return extension_available(*instance, pntvk::kMemoryRequirements2) ? fn : nullptr;
+         if (auto fn = memory_binding_proc(name))
+             return extension_available(*instance, pntvk::kBindMemory2) ? fn : nullptr;
++        if (auto fn = template_proc(name))
++            return extension_available(*instance, kTemplateExtension) ? fn : nullptr;
+         if (auto fn = wsi::device_proc(name))
+             return extension_available(*instance, pntvk::kSwapchain) ? fn : nullptr;
+     }
