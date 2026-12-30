@@ -96,6 +96,43 @@ static void check_signatures(uint32_t features) {
     }
     reject((request){.op = PW12_SIGNATURE, .id = 1, .a = {PW12_CLEAR, 24}}, NULL, 0);
 }
+static void check_color_storage(response caps) {
+    enum { typeless = 27, rgba = 28, srgb = 29, bgra = 87, render = 4, uav = 8 };
+    struct pw12_color_clear clear = {.format = rgba, .color = {0, 0, 0, 1}};
+    request image = {.op = PW12_IMAGE, .id = 1, .a = {17, 5, typeless, render, PW12_COLOR_STORAGE}};
+    CHECK(process(image, &clear, sizeof(clear) - 1) < 0);
+    if (!(caps.a[7] & PW12_COLOR_UAV)) {
+        reject(image, &clear, sizeof(clear));
+        return;
+    }
+    clear.format = bgra;
+    reject(image, &clear, sizeof(clear));
+    clear.format = rgba;
+    image.a[4] = PW12_SAMPLED;
+    image.a[3] = 0;
+    reject(image, &clear, sizeof(clear));
+    image.a[4] = PW12_COLOR_STORAGE;
+    image.a[3] = render | uav;
+    reject(image, NULL, 0);
+    image.a[3] = uav;
+    image.a[2] = srgb;
+    reject(image, NULL, 0);
+    image.a[2] = typeless;
+    image.a[5] = create((request){.op = PW12_MEMORY_HEAP, .x = 65536});
+    reject(image, &clear, sizeof(clear));
+    drop(image.a[5]);
+    image.a[5] = 0;
+    CHECK(!process(image, &clear, sizeof(clear)) && result.header.hr == 0 && result.header.id);
+    uint32_t id = result.header.id;
+    uint32_t heap = create((request){.op = PW12_HEAP, .a = {0, 3, PW12_HEAP_VIEWS}});
+    issue((request){.op = PW12_WRITE_UAV, .id = heap, .a = {0, id, PW12_UAV_OFFSET}});
+    issue((request){.op = PW12_WRITE_SRV, .id = heap, .a = {1, id, rgba}});
+    issue((request){.op = PW12_WRITE_SRV, .id = heap, .a = {2, id, srgb}});
+    reject((request){.op = PW12_WRITE_SRV, .id = heap, .a = {1, id, bgra}}, NULL, 0);
+    drop(heap);
+    drop(id);
+    puts("D3D12_COLOR_STORAGE_VIEWS_OK");
+}
 static void check_storage(response caps) {
     enum { rgba = 28, srgb = 29, r32 = 41, uav = 8, copy_src = 0x800 };
     CHECK(!(caps.a[5] & ~caps.a[4]));
@@ -573,6 +610,7 @@ int main(int argc, char **argv) {
     CHECK((!caps.a[1] && !caps.a[2] && !caps.a[3]) ||
           (caps.a[0] == 0x60 && caps.a[1] && caps.a[1] <= caps.a[2]));
     reject((request){.op = PW12_DEVICE_INFO, .id = 0}, NULL, 0);
+    check_color_storage(caps);
     check_storage(caps);
     check_signatures(device.a[5]);
     CHECK(caps.a[7] & PW12_BUFFER_DENY_SRV);

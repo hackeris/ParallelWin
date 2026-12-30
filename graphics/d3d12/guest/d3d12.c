@@ -776,9 +776,9 @@ static void STDMETHODCALLTYPE Device_CreateRenderTargetView(ID3D12Device *This, 
     uint32_t index = 0;
     obj *heap = lookup_rtv(descriptor, &index);
     if (!heap || !kind_of(resource, PW12_IMAGE) ||
-        ((obj *)resource)->resource.desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ||
-        (desc && (!color_view(((obj *)resource)->resource.desc.Format, desc->Format) ||
-                  desc->ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D || desc->Texture2D.MipSlice ||
+        !(((obj *)resource)->resource.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+        !color_view(((obj *)resource)->resource.desc.Format, desc ? desc->Format : DXGI_FORMAT_UNKNOWN) ||
+        (desc && (desc->ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D || desc->Texture2D.MipSlice ||
                   desc->Texture2D.PlaneSlice))) {
         O->fault = E_INVALIDARG;
         return;
@@ -826,8 +826,9 @@ static BOOL valid_image(const D3D12_RESOURCE_DESC *d, const obj *device) {
         !pw12_image_extent(d->Width, d->Height, d->Format, !d->Flags, device->dev.features) ||
         d->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN)
         return FALSE;
-    if (d->Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-        return valid_color(d->Format);
+    if (d->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        return pw12_color_resource(d->Format, d->Flags, device->dev.typed_caps, device->dev.storage_formats,
+                                     device->dev.extra_features);
     if (d->Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         return !!(device->dev.storage_formats & storage_bit(d->Format));
     unsigned typed = sampled_type(d->Format);
@@ -838,6 +839,8 @@ static BOOL valid_image(const D3D12_RESOURCE_DESC *d, const obj *device) {
                          (compressed_block(d->Format) && !((d->Width | d->Height) & 3u)));
 }
 static unsigned image_kind(const D3D12_RESOURCE_DESC *d) {
+    if (d->Flags == PW12_COLOR_UAV_FLAGS)
+        return PW12_COLOR_STORAGE;
     return d->Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ? PW12_STORAGE
            : d->Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ? PW12_COLOR
                                                                   : PW12_SAMPLED;
@@ -886,7 +889,7 @@ Device_GetResourceAllocationInfo(ID3D12Device *This, D3D12_RESOURCE_ALLOCATION_I
         items[i] = (struct pw12_allocation){(unsigned)d->Width, d->Height, (uint16_t)d->Format,
                                             (uint16_t)levels, d->Flags};
         if (!pw12_valid_allocation(&items[i], O->dev.typed_caps, O->dev.sampled_blocks, O->dev.features,
-                                   O->dev.storage_formats))
+                                   O->dev.storage_formats, O->dev.extra_features))
             goto done;
         if (d->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
             if (!(O->dev.features & PW12_PLACED_TEXTURES))
@@ -931,12 +934,18 @@ static HRESULT create_resource(ID3D12Device *This, const D3D12_HEAP_PROPERTIES *
     }
     BOOL depth_image =
         desc && (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && depth_format(desc->Format);
-    if (!heap_properties || !simple_resource(desc) || heap_flags ||
-        (optimized_clear_value && !depth_image) || heap_properties->CreationNodeMask > 1 ||
+    BOOL color_target = desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+                        (O->dev.extra_features & PW12_COLOR_UAV);
+    if (!heap_properties || !simple_resource(desc) ||
+        (heap_flags && !(color_target && heap_flags == D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS)) ||
+        (optimized_clear_value && !depth_image && !color_target) || heap_properties->CreationNodeMask > 1 ||
         heap_properties->VisibleNodeMask > 1 || heap_properties->CPUPageProperty ||
         heap_properties->MemoryPoolPreference)
         return UNSUPPORTED;
     req r = {0};
+    struct pw12_color_clear clear;
+    unsigned clear_bytes = 0;
     if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && depth_image) {
         BOOL sample = desc->Format == DXGI_FORMAT_R32_TYPELESS;
         if (sample &&
@@ -975,6 +984,17 @@ static HRESULT create_resource(ID3D12Device *This, const D3D12_HEAP_PROPERTIES *
         r.a[2] = desc->Format;
         r.a[3] = initial_state;
         r.a[4] = image_kind(desc);
+        if (color_target) {
+            r.a[7] = heap_flags;
+            if (optimized_clear_value) {
+                clear.format = optimized_clear_value->Format;
+                if (!clear.format || !color_view(desc->Format, clear.format) ||
+                    !(format_caps(O->dev.typed_caps, clear.format) & PW12_CAP_RTV))
+                    return E_INVALIDARG;
+                memcpy(clear.color, optimized_clear_value->Color, sizeof(clear.color));
+                clear_bytes = sizeof(clear);
+            }
+        }
         if (memory_heap) {
             r.a[5] = memory_heap->id;
             r.y = offset;
@@ -1018,13 +1038,13 @@ static HRESULT create_resource(ID3D12Device *This, const D3D12_HEAP_PROPERTIES *
             r.a[2] = desc->Flags;
     } else
         return UNSUPPORTED;
-    HRESULT hr = CHILD(Resource, r, riid, resource);
+    HRESULT hr = object_bytes(O, r, &table_Resource, &IID_ID3D12Resource, riid, resource,
+                              clear_bytes ? &clear : NULL, clear_bytes);
     if (hr == S_OK) {
         obj *v = *resource;
         v->resource.desc = *desc;
         v->resource.heap = *heap_properties;
-        if (memory_heap)
-            v->resource.heap_flags = memory_heap->memory_heap.Flags;
+        v->resource.heap_flags = memory_heap ? memory_heap->memory_heap.Flags : heap_flags;
     }
     return hr;
 }
@@ -1042,13 +1062,15 @@ static HRESULT STDMETHODCALLTYPE Device_CreateHeap(ID3D12Device *This, const D3D
     if (!desc || !desc->SizeInBytes || desc->Properties.CreationNodeMask > 1 ||
         desc->Properties.VisibleNodeMask > 1)
         return E_INVALIDARG;
+    BOOL target = pw12_target_heap(desc->Flags) && (O->dev.extra_features & PW12_COLOR_UAV);
     if (!(O->dev.features & PW12_PLACED_TEXTURES) ||
-        desc->Flags != D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES ||
+        (!target && desc->Flags != D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES) ||
         desc->Properties.Type != D3D12_HEAP_TYPE_DEFAULT || desc->Properties.CPUPageProperty ||
         desc->Properties.MemoryPoolPreference ||
         (desc->Alignment && desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))
         return UNSUPPORTED;
     req r = MAKE(PW12_MEMORY_HEAP, 0);
+    r.a[0] = target ? desc->Flags : 0;
     r.x = desc->SizeInBytes;
     HRESULT hr = CHILD(Heap, r, riid, heap);
     if (hr == S_OK) {
@@ -1075,13 +1097,15 @@ static HRESULT STDMETHODCALLTYPE Device_CreatePlacedResource(ID3D12Device *This,
     if (!kind_of(heap, PW12_MEMORY_HEAP) || memory->owner != O || !desc ||
         offset >= memory->memory_heap.SizeInBytes)
         return E_INVALIDARG;
-    if (!valid_image(desc, O) || desc->Flags || optimized_clear_value)
+    BOOL target = pw12_target_heap(memory->memory_heap.Flags);
+    if (!valid_image(desc, O) ||
+        (target ? !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) : (desc->Flags || optimized_clear_value)))
         return UNSUPPORTED;
     UINT64 alignment = desc->Alignment ? desc->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     if (offset % alignment)
         return E_INVALIDARG;
     return create_resource(This, &memory->memory_heap.Properties, D3D12_HEAP_FLAG_NONE, desc, initial_state,
-                           NULL, riid, resource, memory, offset);
+                           optimized_clear_value, riid, resource, memory, offset);
 }
 static void STDMETHODCALLTYPE Device_GetCopyableFootprints(ID3D12Device *This, const D3D12_RESOURCE_DESC *desc,
                                                            UINT first_sub_resource, UINT sub_resource_count,
@@ -1288,7 +1312,7 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ResourceBarrier(ID3D12Graphics
             if (!(O->owner->dev.features & PW12_ASYNC_QUEUES) ||
                 (resource && !kind_of(resource, PW12_BUFFER) &&
                  !(kind_of(resource, PW12_IMAGE) &&
-                   resource->resource.desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
+                   (resource->resource.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))) {
                 O->fault = UNSUPPORTED;
                 return;
             }

@@ -446,7 +446,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
     case PW12_UAV_BARRIER:
         if (!c->id)
             return S_OK;
-        if (!s || (s->kind != PW12_BUFFER && !(s->kind == PW12_IMAGE && s->image_kind == PW12_STORAGE)))
+        if (!s || (s->kind != PW12_BUFFER && !(s->kind == PW12_IMAGE && pw12_is_storage(s->image_kind))))
             return E_INVALIDARG;
         break;
     case PW12_ALIAS_BARRIER:
@@ -613,13 +613,13 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             if (c->op != PW12_RTV || c->other || c->aux || c->a[4])
                 return E_INVALIDARG;
         } else if (!s || s->kind != PW12_IMAGE || !color_view(s->format, c->a[4]) ||
-                   s->image_kind != PW12_COLOR || !other ||
+                   !pw12_is_target(s->image_kind) || !other ||
                    other->kind != PW12_HEAP || other->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
                    c->aux >= other->w)
             return E_INVALIDARG;
         if (c->op == PW12_RTV_PAIR) {
             struct slot *t = get(c->second.image, PW12_IMAGE), *h = get(c->second.heap, PW12_HEAP);
-            if (!t || !color_view(t->format, c->a[5]) || t->image_kind != PW12_COLOR ||
+            if (!t || !color_view(t->format, c->a[5]) || !pw12_is_target(t->image_kind) ||
                 t == s || t->w != s->w || t->h != s->h ||
                 !h || h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || c->second.index >= h->w ||
                 (h == other && c->second.index == c->aux))

@@ -193,7 +193,7 @@ static int exercise(create_fn create) {
     int pipeline_rc = pipeline_test(dev, queue, allocator, list, fence, rtv);
     if (pipeline_rc)
         return pipeline_rc;
-    if (test_storage && storage_test(dev))
+    if ((test_storage && storage_test(dev, 0)) || (test_color_uav && storage_test(dev, 1)))
         return 2;
     if (test_indirect) {
         const struct draw_case indexed = {.label = "indirect indexed16", .index_bits = 16, .indirect = 1};
@@ -282,6 +282,7 @@ int main(int argc, char **argv) {
         test_phi |= !strcmp(argv[i], "--phi");
         test_large_heap |= !strcmp(argv[i], "--large-heap");
         test_storage |= test_large_heap || !strcmp(argv[i], "--storage");
+        test_color_uav |= !strcmp(argv[i], "--color-uav");
         test_atlas |= !strcmp(argv[i], "--atlas");
     }
 #endif

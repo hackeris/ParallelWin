@@ -420,9 +420,9 @@ static HRESULT validate_view(struct slot *heap, unsigned index, struct pw12_rang
             binding.size > resource->w - binding.offset)
             return E_INVALIDARG;
     } else if (pw12_is_uav(binding)) {
-        if (resource->image_kind != PW12_STORAGE)
+        if (!pw12_is_storage(resource->image_kind))
             return E_INVALIDARG;
-    } else if (resource->image_kind == PW12_SAMPLED && sampled_type(resource->format) != resource->format) {
+    } else if (resource->image_kind != PW12_DEPTH && sampled_type(resource->format) != resource->format) {
         if (!sampled_view(resource->format, binding.offset) ||
             !sampled_capable(binding.offset, typed_caps, storage_formats))
             return E_INVALIDARG;
@@ -456,7 +456,7 @@ static HRESULT apply_view(struct slot *heap, unsigned index, struct pw12_range b
             .SizeInBytes = binding.size};
         ID3D12Device_CreateConstantBufferView(device, &desc, cpu);
     } else if (pw12_is_uav(binding)) {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {.Format = (DXGI_FORMAT)resource->format,
+        D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {.Format = (DXGI_FORMAT)sampled_type(resource->format),
                                                  .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
         ID3D12Device_CreateUnorderedAccessView(device, resource->as.resource, NULL, &desc, cpu);
     } else {

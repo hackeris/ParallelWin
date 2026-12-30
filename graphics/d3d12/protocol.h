@@ -73,6 +73,9 @@
 /* For sampled typeless images, a size-zero SRV binding carries the
  * concrete DXGI view format in offset. */
 #define PW12_TYPELESS_SRV 8u
+/* A single RGBA8 image can be a sampled, storage and color attachment.
+ * Color targets may include a typed pw12_color_clear after the request. */
+#define PW12_COLOR_UAV 16u
 #define PW12_MAX_INDIRECT 1024u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
@@ -190,7 +193,17 @@ struct pw12_allocation {
     uint32_t flags;
 };
 enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV, PW12_HEAP_SAMPLERS };
-enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH, PW12_STORAGE };
+enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH, PW12_STORAGE, PW12_COLOR_STORAGE };
+static inline int pw12_is_target(unsigned kind) {
+    return kind == PW12_COLOR || kind == PW12_COLOR_STORAGE;
+}
+static inline int pw12_is_storage(unsigned kind) {
+    return kind == PW12_STORAGE || kind == PW12_COLOR_STORAGE;
+}
+struct pw12_color_clear {
+    uint32_t format;
+    float color[4];
+};
 /* Optional pipeline state follows the input layout. Graphics request
  * a[5] already uses bits 0 and 1 for rasterizer settings. */
 #define PW12_PSO_DEPTH (1u << 2)
@@ -479,6 +492,7 @@ PW12_STATIC_ASSERT(sizeof(struct pw12_fence_point) == 16, "fence point");
 PW12_STATIC_ASSERT(sizeof(struct pw12_allocation) == 16, "allocation description");
 PW12_STATIC_ASSERT(PW12_MAX_OBJECTS * sizeof(struct pw12_allocation) <= PW12_MAX_READ, "allocation packet");
 PW12_STATIC_ASSERT(sizeof(struct pw12_req) == 64, "wire request");
+PW12_STATIC_ASSERT(sizeof(struct pw12_color_clear) == 20, "wire color clear");
 PW12_STATIC_ASSERT(sizeof(struct pw12_reply) == 64, "wire reply");
 PW12_STATIC_ASSERT(sizeof(struct pw12_cmd) == 64, "wire command");
 PW12_STATIC_ASSERT(sizeof(struct pw12_element) == 64, "vertex element");

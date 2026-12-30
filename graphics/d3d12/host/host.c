@@ -82,7 +82,7 @@ struct slot {
     D3D12_COMMAND_LIST_TYPE command_type, last_type;
     unsigned inflight;
     /* Slots can move on growth. Store the backing ID, never a slot pointer. */
-    uint32_t backing_id, placed_start, placed_end;
+    uint32_t backing_id, placed_start, placed_end, memory_flags;
     uint32_t w, h, allocator, recorded, state, format, last_queue;
     uint64_t allocator_epoch;
     uint64_t bytes, serial;
@@ -143,6 +143,7 @@ static unsigned sampled_blocks, resource_views, root_word_limit;
 static int timestamp_queries;
 static unsigned max_draw_count;
 static unsigned image_features;
+static unsigned target_features;
 static uint64_t typed_caps;
 static uint32_t storage_formats, filterable_storage;
 static D3D_SHADER_MODEL shader_model = D3D_SHADER_MODEL_5_1;
@@ -331,6 +332,7 @@ static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
     VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
     VkPhysicalDevice physical = vkd3d_get_vk_physical_device(device);
     image_features = 0;
+    target_features = 0;
     unsigned common_edge = PW12_MAX_ATLAS_EDGE;
     PFN_vkGetPhysicalDeviceFormatProperties formats =
         (PFN_vkGetPhysicalDeviceFormatProperties)gpa(instance, "vkGetPhysicalDeviceFormatProperties");
@@ -375,6 +377,17 @@ static void query_formats(PFN_vkGetInstanceProcAddr gpa) {
             (props.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT))
             caps |= PW12_CAP_VERTEX;
         typed_caps |= (uint64_t)caps << (5 * i);
+        if (f == DXGI_FORMAT_R8G8B8A8_UNORM && (caps & PW12_CAP_RTV) && (storage_formats & storage_bit(f))) {
+            VkImageFormatProperties image;
+            VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_STORAGE_BIT;
+            if (images(physical, vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage,
+                       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &image) == VK_SUCCESS &&
+                image.maxExtent.width >= PW12_MAX_DIMENSION && image.maxExtent.height >= PW12_MAX_DIMENSION &&
+                (image.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+                target_features |= PW12_COLOR_UAV;
+        }
     }
     if (common_edge >= 8192)
         image_features |= PW12_ATLAS_8K;
@@ -503,7 +516,8 @@ static HRESULT device_info(const request *r, response *out) {
     out->a[4] = storage_formats;
     out->a[5] = filterable_storage;
     out->a[6] = resource_views;
-    out->a[7] = PW12_BUFFER_DENY_SRV | PW12_CS_CONSTANTS | PW12_LARGE_UAV_BUFFERS | PW12_TYPELESS_SRV;
+    out->a[7] = PW12_BUFFER_DENY_SRV | PW12_CS_CONSTANTS | PW12_LARGE_UAV_BUFFERS | PW12_TYPELESS_SRV |
+                target_features;
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {
@@ -645,7 +659,7 @@ static HRESULT allocation_info(const request *r, const uint8_t *payload, unsigne
         bool small = a.flags & PW12_SMALL_ALIGNMENT;
         a.flags &= ~PW12_SMALL_ALIGNMENT;
         if ((small && (a.flags || !pw12_small_texture(a.format, a.width, a.height))) ||
-            !pw12_valid_allocation(&a, typed_caps, sampled_blocks, image_features, storage_formats)) {
+            !pw12_valid_allocation(&a, typed_caps, sampled_blocks, image_features, storage_formats, target_features)) {
             hr = E_INVALIDARG;
             break;
         }
@@ -684,7 +698,12 @@ static HRESULT footprint(const request *r, response *out) {
              (valid_color(sampled_type(format)) || (storage_formats & storage_bit(sampled_type(format))) ||
               (compressed_block(format) && !((r->a[0] | r->a[1]) & 3u))))
         d.Flags = D3D12_RESOURCE_FLAG_NONE;
-    else if (r->a[4] != PW12_COLOR || !valid_color(format))
+    else if (pw12_is_target(r->a[4])) {
+        if (r->a[4] == PW12_COLOR_STORAGE)
+            d.Flags = PW12_COLOR_UAV_FLAGS;
+        if (!pw12_color_resource(format, d.Flags, typed_caps, storage_formats, target_features))
+            return E_INVALIDARG;
+    } else
         return E_INVALIDARG;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
     ID3D12Device_GetCopyableFootprints(device, &d, 0, 1, r->x, &fp, &out->a[0], &out->x, &out->y);
@@ -697,11 +716,15 @@ static int depth_state(unsigned format, unsigned state) {
            (format == DXGI_FORMAT_R32_TYPELESS && state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 #include "host-memory.inc"
-static HRESULT new_resource(const request *r, struct slot *s) {
+static HRESULT new_resource(const request *r, struct slot *s, const uint8_t *payload, unsigned payload_size) {
     D3D12_HEAP_PROPERTIES heap = {.CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC desc;
     D3D12_CLEAR_VALUE clear = {0};
     const D3D12_CLEAR_VALUE *optimized = NULL;
+    D3D12_HEAP_FLAGS heap_flags = D3D12_HEAP_FLAG_NONE;
+    if (payload_size && (s->kind != PW12_IMAGE || !pw12_is_target(r->a[4]) ||
+                         payload_size != sizeof(struct pw12_color_clear)))
+        return E_INVALIDARG;
     uint64_t bytes;
     if (s->kind == PW12_IMAGE) {
         s->w = r->a[0];
@@ -710,13 +733,13 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         s->format = r->a[2] ? r->a[2] : DXGI_FORMAT_R8G8B8A8_UNORM;
         s->state = r->a[2] ? r->a[3] : D3D12_RESOURCE_STATE_RENDER_TARGET;
         s->image_kind = r->a[4];
-        bool sampled = s->image_kind == PW12_SAMPLED, storage = s->image_kind == PW12_STORAGE;
+        bool sampled = s->image_kind == PW12_SAMPLED, target = pw12_is_target(s->image_kind);
         if (!pw12_image_extent(s->w, s->h, s->format, sampled, image_features))
             return E_INVALIDARG;
-        if ((s->image_kind == PW12_COLOR || storage) && (r->a[5] || r->a[6] || r->y || r->x))
+        if (s->image_kind == PW12_STORAGE && (r->a[5] || r->a[6] || r->y || r->x || r->a[7]))
             return E_INVALIDARG;
         unsigned block = compressed_block(s->format);
-        if (s->image_kind > PW12_STORAGE || (s->image_kind == PW12_DEPTH && !depth_format(s->format)) ||
+        if (s->image_kind > PW12_COLOR_STORAGE || (s->image_kind == PW12_DEPTH && !depth_format(s->format)) ||
             (s->format == DXGI_FORMAT_D32_FLOAT && s->image_kind != PW12_DEPTH))
             return E_INVALIDARG;
         unsigned required = s->image_kind == PW12_DEPTH ? PW12_CAP_DEPTH
@@ -729,9 +752,32 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         } else if (sampled && !block) {
             if (!sampled_capable(sampled_type(s->format), typed_caps, storage_formats))
                 return OUT_OF_SCOPE;
-        } else if (storage) {
+        } else if (s->image_kind == PW12_STORAGE) {
             if (!(storage_formats & storage_bit(s->format)))
                 return OUT_OF_SCOPE;
+        } else if (target) {
+            unsigned flags = s->image_kind == PW12_COLOR_STORAGE ? PW12_COLOR_UAV_FLAGS
+                                                                  : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            if (!pw12_color_resource(s->format, flags, typed_caps, storage_formats, target_features))
+                return OUT_OF_SCOPE;
+            if (r->a[6] || r->x || (!r->a[5] && r->y) ||
+                (r->a[7] && (r->a[5] || r->a[7] != D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS)))
+                return E_INVALIDARG;
+            heap_flags = (D3D12_HEAP_FLAGS)r->a[7];
+            if (payload_size) {
+                struct pw12_color_clear value;
+                memcpy(&value, payload, sizeof(value));
+                if (!value.format || !color_view(s->format, value.format) ||
+                    !(format_caps(typed_caps, value.format) & PW12_CAP_RTV))
+                    return E_INVALIDARG;
+                clear.Format = (DXGI_FORMAT)value.format;
+                for (unsigned i = 0; i < 4; ++i) {
+                    if (!isfinite(value.color[i]))
+                        return E_INVALIDARG;
+                    clear.Color[i] = value.color[i];
+                }
+                optimized = &clear;
+            }
         } else if (block ? (!sampled || ((s->w | s->h) & 3u) || !(sampled_blocks & compressed_bit(s->format)))
                          : !(format_caps(typed_caps, s->format) & required))
             return OUT_OF_SCOPE;
@@ -756,8 +802,12 @@ static HRESULT new_resource(const request *r, struct slot *s) {
         } else {
             if (!pw12_texture_state(s->image_kind, s->state))
                 return E_INVALIDARG;
-            if (storage)
+            if (s->image_kind == PW12_STORAGE)
                 desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (s->image_kind == PW12_COLOR_STORAGE)
+                desc.Flags = PW12_COLOR_UAV_FLAGS;
+            if (target && r->a[5])
+                return place_texture(r, s, &desc, optimized);
             if (sampled) {
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
                 s->axis = physical_image(&desc);
@@ -767,7 +817,7 @@ static HRESULT new_resource(const request *r, struct slot *s) {
                     desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
                 }
                 if (r->a[5])
-                    return place_texture(r, s, &desc);
+                    return place_texture(r, s, &desc, NULL);
                 if (r->y)
                     return E_INVALIDARG;
             }
@@ -820,7 +870,7 @@ static HRESULT new_resource(const request *r, struct slot *s) {
     }
     if (!can_charge(bytes))
         return E_OUTOFMEMORY;
-    TRY(ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+    TRY(ID3D12Device_CreateCommittedResource(device, &heap, heap_flags, &desc,
                                              (D3D12_RESOURCE_STATES)s->state, optimized, &IID_ID3D12Resource,
                                              (void **)&s->as.resource));
     allocated += bytes;
@@ -895,7 +945,7 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
     case PW12_BUFFER:
     case PW12_UPLOAD:
     case PW12_GEOMETRY:
-        return new_resource(r, s);
+        return new_resource(r, s, payload, bytes);
     case PW12_HEAP: {
         s->w = r->a[1] ? r->a[1] : 1;
         const int sampler = r->a[2] == PW12_HEAP_SAMPLERS;
@@ -1241,7 +1291,7 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
         switch (c->op) {
         case PW12_CLEAR: {
             struct slot *h = get(c->other, PW12_HEAP);
-            if (!h || h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || img->image_kind != PW12_COLOR ||
+            if (!h || h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || !pw12_is_target(img->image_kind) ||
                 !color_view(img->format, c->a[4]) || c->aux >= h->w ||
                 *state != D3D12_RESOURCE_STATE_RENDER_TARGET)
                 return E_INVALIDARG;
@@ -1529,6 +1579,9 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
                r.op == PW12_PUBLISH_ROWS || r.op == PW12_WRITE_VIEWS || r.op == PW12_WRITE_SAMPLERS ||
                r.op == PW12_FENCE_GROUP || r.op == PW12_ALLOCATIONS) {
         if (n <= sizeof(r))
+            return -1;
+    } else if (r.op == PW12_IMAGE) {
+        if (n != sizeof(r) && n != sizeof(r) + sizeof(struct pw12_color_clear))
             return -1;
     } else if (r.op == PW12_SERIALIZE) {
         if (n > sizeof(r) + PW12_MAX_ROOT_PAYLOAD)

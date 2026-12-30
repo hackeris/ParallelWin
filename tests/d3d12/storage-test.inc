@@ -1,6 +1,6 @@
 /* Exercise both the core R32 formats and the additional set through the
  * public API. A 17-texel row crosses 256 bytes only at the largest size. */
-static int test_storage, test_large_heap;
+static int test_storage, test_large_heap, test_color_uav;
 enum storage_encoding { SCALAR_FLOAT, SCALAR_HALF, SCALAR_UINT, SCALAR_SINT, SCALAR_UNORM };
 struct storage_case {
     DXGI_FORMAT format;
@@ -24,7 +24,7 @@ static uint32_t storage_value(const struct storage_case *c, unsigned i, unsigned
 static int storage_case_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12CommandAllocator *alloc,
                              ID3D12GraphicsCommandList *list, ID3D12Fence *fence, ID3D12RootSignature *root,
                              ID3D12DescriptorHeap *visible, ID3D12DescriptorHeap *cpu,
-                             const struct storage_case *c, unsigned serial) {
+                             const struct storage_case *c, unsigned serial, unsigned target) {
     const UINT w = 17, h = 5, row = w * c->width * c->channels;
     D3D12_FEATURE_DATA_FORMAT_SUPPORT fmt = {.Format = c->format};
     OK(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FORMAT_SUPPORT, &fmt, sizeof(fmt)));
@@ -41,6 +41,10 @@ static int storage_case_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D1
                                 .Format = c->format,
                                 .SampleDesc = {1},
                                 .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    if (target) {
+        desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    }
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &desc);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {0};
     UINT rows = 0;
@@ -48,16 +52,37 @@ static int storage_case_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D1
     ID3D12Device_GetCopyableFootprints(dev, &desc, 0, 1, 0, &fp, &rows, &pitch_bytes, &bytes);
     UINT pitch = fp.Footprint.RowPitch;
     if (!info.Alignment || info.SizeInBytes == UINT64_MAX || info.SizeInBytes < h * row ||
-        fp.Footprint.Format != c->format || pitch_bytes != row || rows != h ||
+        fp.Footprint.Format != desc.Format || pitch_bytes != row || rows != h ||
         pitch != ((row + 255u) & ~255u) || bytes != pitch * (h - 1) + row) {
         TRACE("FAIL typed footprint format=%u pitch=%u row=%llu bytes=%llu", c->format, pitch, pitch_bytes,
               bytes);
         return 2;
     }
-    ID3D12Resource *image, *upload, *readback;
+    ID3D12Resource *image, *upload = NULL, *readback;
+    ID3D12DescriptorHeap *rtvs = NULL;
+    ID3D12Heap *backing = NULL;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = {0};
+    D3D12_CLEAR_VALUE optimized = {.Format = c->format, .Color = {0, 0, 0, 1}};
     D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
-    OK(ID3D12Device_CreateCommittedResource(dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
-                                            &IID_ID3D12Resource, (void **)&image));
+    if (target == 2) {
+        D3D12_HEAP_DESC hd = {.SizeInBytes = info.Alignment + info.SizeInBytes,
+                              .Properties = heap,
+                              .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES |
+                                       D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS};
+        OK(ID3D12Device_CreateHeap(dev, &hd, &IID_ID3D12Heap, (void **)&backing));
+        OK(ID3D12Device_CreatePlacedResource(dev, backing, info.Alignment, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                             &optimized, &IID_ID3D12Resource, (void **)&image));
+    } else {
+        OK(ID3D12Device_CreateCommittedResource(dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                target ? &optimized : NULL, &IID_ID3D12Resource, (void **)&image));
+    }
+    if (target) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+        OK(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&rtvs));
+        rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtvs);
+        D3D12_RENDER_TARGET_VIEW_DESC view = {.Format = c->format, .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D};
+        ID3D12Device_CreateRenderTargetView(dev, image, &view, rtv);
+    }
     desc = (D3D12_RESOURCE_DESC){.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
                                  .Width = bytes,
                                  .Height = 1,
@@ -65,21 +90,23 @@ static int storage_case_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D1
                                  .MipLevels = 1,
                                  .SampleDesc = {1},
                                  .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    OK(ID3D12Device_CreateCommittedResource(dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                                            &IID_ID3D12Resource, (void **)&upload));
     heap.Type = D3D12_HEAP_TYPE_READBACK;
     OK(ID3D12Device_CreateCommittedResource(dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
                                             &IID_ID3D12Resource, (void **)&readback));
     D3D12_RANGE empty = {0}, full = {0, (SIZE_T)bytes};
     uint8_t *ptr;
-    OK(ID3D12Resource_Map(upload, 0, &empty, (void **)&ptr));
-    for (unsigned y = 0; y < h; ++y)
-        for (unsigned x = 0; x < w * c->channels; ++x) {
-            uint32_t v = storage_value(c, y * w * c->channels + x, 0);
-            memcpy(ptr + y * pitch + x * c->width, &v, c->width);
-        }
-    ID3D12Resource_Unmap(upload, 0, &full);
+    if (!target) {
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        OK(ID3D12Device_CreateCommittedResource(dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                                &IID_ID3D12Resource, (void **)&upload));
+        OK(ID3D12Resource_Map(upload, 0, &empty, (void **)&ptr));
+        for (unsigned y = 0; y < h; ++y)
+            for (unsigned x = 0; x < w * c->channels; ++x) {
+                uint32_t v = storage_value(c, y * w * c->channels + x, 0);
+                memcpy(ptr + y * pitch + x * c->width, &v, c->width);
+            }
+        ID3D12Resource_Unmap(upload, 0, &full);
+    }
     D3D12_UNORDERED_ACCESS_VIEW_DESC view = {.Format = c->format,
                                              .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
     D3D12_CPU_DESCRIPTOR_HANDLE dst = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(visible);
@@ -90,7 +117,7 @@ static int storage_case_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D1
         last * ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     dst.ptr += offset;
     gpu.ptr += offset;
-    if (serial & 1) {
+    if (target || (serial & 1)) {
         D3D12_CPU_DESCRIPTOR_HANDLE src = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(cpu);
         ID3D12Device_CreateUnorderedAccessView(dev, image, NULL, &view, src);
         ID3D12Device_CopyDescriptorsSimple(dev, 1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -107,8 +134,16 @@ static int storage_case_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D1
     D3D12_TEXTURE_COPY_LOCATION buffer = {
         .pResource = upload, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = fp};
     D3D12_TEXTURE_COPY_LOCATION tex = {.pResource = image, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    ID3D12GraphicsCommandList_CopyTextureRegion(list, &tex, 0, 0, 0, &buffer, NULL);
-    transition_region(list, image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (target) {
+        /* Neither the optimized clear nor a stale upload can produce this pattern. */
+        const float color[] = {4 / 255.f, 8 / 255.f, 16 / 255.f, 32 / 255.f};
+        transition_region(list, image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv, color, 0, NULL);
+        transition_region(list, image, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    } else {
+        ID3D12GraphicsCommandList_CopyTextureRegion(list, &tex, 0, 0, 0, &buffer, NULL);
+        transition_region(list, image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
     ID3D12GraphicsCommandList_Dispatch(list, w, h, 1);
     D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = image}};
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
@@ -129,7 +164,7 @@ static int storage_case_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D1
     OK(ID3D12Resource_Map(readback, 0, &full, (void **)&ptr));
     for (unsigned y = 0; y < h; ++y)
         for (unsigned x = 0; x < w * c->channels; ++x) {
-            uint32_t v = storage_value(c, y * w * c->channels + x, 2), got = 0;
+            uint32_t v = target ? 16u << (x % 4) : storage_value(c, y * w * c->channels + x, 2), got = 0;
             memcpy(&got, ptr + y * pitch + x * c->width, c->width);
             if (memcmp(&got, &v, c->width)) {
                 TRACE("FAIL typed format=%u at %u,%u got=%x expected=%x", c->format, x, y, got, v);
@@ -137,14 +172,22 @@ static int storage_case_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D1
             }
         }
     ID3D12Resource_Unmap(readback, 0, &empty);
-    ID3D12Resource_Release(upload);
+    if (upload)
+        ID3D12Resource_Release(upload);
     ID3D12Resource_Release(readback);
     ID3D12Resource_Release(image);
+    if (backing)
+        ID3D12Heap_Release(backing);
+    if (rtvs)
+        ID3D12DescriptorHeap_Release(rtvs);
     ID3D12PipelineState_Release(pso);
-    TRACE("typed format=%u row=%u pitch=%u OK", c->format, row, pitch);
+    if (target)
+        TRACE("color UAV %s pixels=%u OK", target == 1 ? "committed" : "placed", w * h);
+    else
+        TRACE("typed format=%u row=%u pitch=%u OK", c->format, row, pitch);
     return 0;
 }
-static int storage_test(ID3D12Device *dev) {
+static int storage_test(ID3D12Device *dev, int targets) {
 #define TEX(fmt, channels, width, encoding, type)                                                              \
     {                                                                                                          \
         DXGI_FORMAT_##fmt, channels, width, SCALAR_##encoding, {                                               \
@@ -180,7 +223,7 @@ static int storage_test(ID3D12Device *dev) {
     ID3D12CommandAllocator *alloc;
     ID3D12GraphicsCommandList *list;
     ID3D12Fence *fence;
-    D3D12_COMMAND_QUEUE_DESC q = {.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE};
+    D3D12_COMMAND_QUEUE_DESC q = {.Type = targets ? D3D12_COMMAND_LIST_TYPE_DIRECT : D3D12_COMMAND_LIST_TYPE_COMPUTE};
     OK(ID3D12Device_CreateCommandQueue(dev, &q, &IID_ID3D12CommandQueue, (void **)&queue));
     OK(ID3D12Device_CreateCommandAllocator(dev, q.Type, &IID_ID3D12CommandAllocator, (void **)&alloc));
     OK(ID3D12Device_CreateCommandList(dev, 0, q.Type, alloc, NULL, &IID_ID3D12GraphicsCommandList,
@@ -210,9 +253,15 @@ static int storage_test(ID3D12Device *dev) {
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     hd.NumDescriptors = 1;
     OK(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&cpu));
-    for (unsigned i = 0; i < ARRAYSIZE(cases); ++i)
-        if (storage_case_test(dev, queue, alloc, list, fence, root, visible, cpu, &cases[i], i + 1))
+    for (unsigned i = 0; i < ARRAYSIZE(cases); ++i) {
+        if (targets) {
+            if (cases[i].format == DXGI_FORMAT_R8G8B8A8_UNORM)
+                for (unsigned j = 1; j <= 2; ++j)
+                    if (storage_case_test(dev, queue, alloc, list, fence, root, visible, cpu, &cases[i], j, j))
+                        return 2;
+        } else if (storage_case_test(dev, queue, alloc, list, fence, root, visible, cpu, &cases[i], i + 1, 0))
             return 2;
+    }
     ID3D12DescriptorHeap_Release(cpu);
     ID3D12DescriptorHeap_Release(visible);
     ID3D12RootSignature_Release(root);
@@ -220,6 +269,9 @@ static int storage_test(ID3D12Device *dev) {
     ID3D12GraphicsCommandList_Release(list);
     ID3D12CommandAllocator_Release(alloc);
     ID3D12CommandQueue_Release(queue);
-    TRACE("D3D12_TYPED_UAV_OK formats=%u last=%u", (unsigned)ARRAYSIZE(cases), test_large_heap ? 65535u : 3u);
+    if (targets)
+        TRACE("D3D12_COLOR_UAV_OK");
+    else
+        TRACE("D3D12_TYPED_UAV_OK formats=%u last=%u", (unsigned)ARRAYSIZE(cases), test_large_heap ? 65535u : 3u);
     return 0;
 }

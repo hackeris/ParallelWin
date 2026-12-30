@@ -32,6 +32,6 @@ static inline int pw12_texture_state(unsigned kind, unsigned state) {
     return pw12_copy_state(state) || state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE ||
            state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE ||
            state == (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
-           (kind == PW12_STORAGE && state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
-           (kind == PW12_COLOR && state == D3D12_RESOURCE_STATE_RENDER_TARGET);
+           (pw12_is_storage(kind) && state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
+           (pw12_is_target(kind) && state == D3D12_RESOURCE_STATE_RENDER_TARGET);
 }

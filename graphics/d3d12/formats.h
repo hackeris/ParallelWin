@@ -21,6 +21,9 @@ static inline int null_texture_view(struct pw12_range binding) {
            (valid_color(binding.offset) || binding.offset == DXGI_FORMAT_R32_FLOAT);
 }
 static inline unsigned color_view(unsigned resource, unsigned view) {
+    if (resource == DXGI_FORMAT_R8G8B8A8_TYPELESS)
+        return view == DXGI_FORMAT_R8G8B8A8_UNORM || view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                   ? view : DXGI_FORMAT_UNKNOWN;
     if (!valid_color(resource))
         return DXGI_FORMAT_UNKNOWN;
     if (!view || resource == view)
@@ -155,6 +158,26 @@ static inline unsigned format_caps(uint64_t caps, unsigned format) {
 static inline int sampled_capable(unsigned format, uint64_t caps, unsigned storage) {
     return (format_caps(caps, format) & PW12_CAP_SAMPLE) || (storage & storage_bit(format));
 }
+/* The combined image is allocated once. UAVs always use its linear UNORM
+ * view, while the render target and SRV may explicitly select sRGB. */
+#define PW12_COLOR_UAV_FLAGS (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+static inline int pw12_target_heap(unsigned flags) {
+    return (flags & ~D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS) == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+}
+static inline int pw12_color_resource(unsigned format, unsigned flags, uint64_t caps, unsigned storage,
+                                      unsigned extra) {
+    if (flags != D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET && flags != PW12_COLOR_UAV_FLAGS)
+        return 0;
+    if (format == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+        if (!(extra & PW12_COLOR_UAV))
+            return 0;
+        format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    if (flags == PW12_COLOR_UAV_FLAGS &&
+        (!(extra & PW12_COLOR_UAV) || format != DXGI_FORMAT_R8G8B8A8_UNORM || !(storage & storage_bit(format))))
+        return 0;
+    return valid_color(format) && (format_caps(caps, format) & PW12_CAP_RTV);
+}
 
 /* An elongated sprite atlas can cost less than a 4096x4096 surface.
  * Larger attachment sizes would affect scissor, presentation and depth
@@ -186,7 +209,7 @@ static inline int pw12_small_texture(unsigned format, unsigned w, unsigned h) {
 /* Both sides reject unsupported allocation requests before asking the
  * driver about an image. A zero format denotes an untyped buffer. */
 static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_t caps, unsigned blocks,
-                                        unsigned features, unsigned storage) {
+                                        unsigned features, unsigned storage, unsigned extra) {
     if (!a->width || !a->height || !a->mips)
         return 0;
     if (!a->format)
@@ -207,10 +230,8 @@ static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_
         return 0;
     if (a->flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         return storage & storage_bit(a->format);
-    if (a->flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-        return format_caps(caps, a->format) & PW12_CAP_RTV;
     if (a->flags)
-        return 0;
+        return pw12_color_resource(a->format, a->flags, caps, storage, extra);
     if (compressed_bit(a->format))
         return (compressed_bit(a->format) & blocks) && !((a->width | a->height) & 3u);
     return sampled_capable(sampled_type(a->format), caps, storage);

@@ -158,7 +158,8 @@ godot.exe --path godot --rendering-driver d3d12 --rendering-method mobile --audi
 - `pw12-draw.exe --sparse` 验证稀疏寄存器、三个寄存器空间和分段写入的计算根常量。64 个线程的结果全部匹配时输出 `D3D12_SPARSE_OK`。
 - Linux 上构建 D3D12 后，可运行 `tests/d3d12/build-phi.sh`。脚本使用随 DXC 提供的汇编器生成 `phi.dxil`，也可通过 `DXC_SDK` 指定开发包目录。将该文件与测试程序放在同一工作目录，执行 `pw12-draw.exe --phi`。测试核对包含不可达前驱的循环在 GPU 上执行 1 到 64 次的结果，成功时输出 `D3D12_PHI_OK`。
 - `pw12-draw.exe --storage` 在计算队列上对 18 种标准格式逐一上传、读写两次并逐像素校验，成功标记为 `D3D12_TYPED_UAV_OK`。Typed UAV 支持单层、单级、单采样的二维纹理，每张描述符表最多绑定 8 个连续 UAV。缓冲区的根描述符仍走独立路径。只有设备和驱动都支持完整格式组时才报告 `TypedUAVLoadAdditionalFormats`。
-- `pw12-draw.exe --large-heap` 在 65,536 项资源堆的最后一个槽位运行同一组测试。驱动依据 Vulkan 的每阶段限制、各类描述符限制和总量限制选择 65,536、16,384 或 1,024 项容量。创建小堆只按申请数量分配。此测试要求设备支持最大容量。
+- `pw12-draw.exe --color-uav` 在同一张 RGBA8 无类型纹理上用 RTV 清屏，再用 UAV 连续读写两次。分别验证独立分配和放置在指定堆偏移的纹理，每个像素都应读回 RGBA 值 `16,32,64,128`。成功标记为 `D3D12_COLOR_UAV_OK`。此路径要求 GPU 支持同时用于采样、存储和颜色附件的可变格式图像。
+- `pw12-draw.exe --large-heap` 在 65,536 项资源堆的最后一个槽位运行 `--storage` 的 18 种格式测试。驱动依据 Vulkan 的每阶段限制、各类描述符限制和总量限制选择 65,536、16,384 或 1,024 项容量。创建小堆只按申请数量分配。此测试要求设备支持最大容量。
 - `pw12-draw.exe --buffers` 对比普通缓冲区、禁止着色器读取的缓冲区和允许无序访问的缓冲区，输出三条 `resource copies PASS`。按 [Unmap 接口约定](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12resource-unmap)，即使写入范围提示为空或只覆盖开头 64 字节，GPU 也应读到本次写入的完整内容。测试还会让计算着色器写入 288 KiB 和 1 MiB 缓冲区的末尾，并在独立复制队列上逐字核对两轮 1 MiB 传输。
 - `pw12-draw.exe --indirect` 检查单一 Draw、DrawIndexed 和 Dispatch 签名，覆盖带填充的参数、复制到 DEFAULT 的参数和更新上传数据后重复提交。支持间接绘制计数的设备还可运行 `--indirect-count` 验证计数为零时不绘制。成功标记为 `D3D12_INDIRECT_OK`。每次提交最多 1,024 条间接操作。参数须来自上传缓冲区或可追踪的复制，暂不支持 GPU 写入的参数、间接更改根绑定和带计数的 Dispatch。
 - `pw12-draw.exe --placed` 在同一默认堆放置两张采样纹理，检查堆对象释放、复制队列和跨队列读回。`flip.exe --copy-queue` 验证交换链拒绝复制队列，随后以直接队列呈现。

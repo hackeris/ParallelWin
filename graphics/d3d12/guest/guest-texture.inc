@@ -231,9 +231,10 @@ static void STDMETHODCALLTYPE Device_CreateUnorderedAccessView(ID3D12Device *Thi
     obj *heap = lookup_descriptor(descriptor.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &index);
     obj *img = (obj *)resource;
     if (counter_resource || !heap || !kind_of(img, PW12_IMAGE) ||
-        img->resource.desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ||
+        !(img->resource.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+        (sampled_type(img->resource.desc.Format) != img->resource.desc.Format && (!desc || !desc->Format)) ||
         (desc && (desc->ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D ||
-                  (desc->Format && desc->Format != img->resource.desc.Format) ||
+                  (desc->Format && desc->Format != sampled_type(img->resource.desc.Format)) ||
                   desc->Texture2D.MipSlice || desc->Texture2D.PlaneSlice))) {
         O->fault = E_INVALIDARG;
         return;
