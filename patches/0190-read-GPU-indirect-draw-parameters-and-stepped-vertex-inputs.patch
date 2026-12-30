@@ -1,0 +1,301 @@
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -12,7 +12,7 @@
+ using u32 = uint32_t;
+ 
+ enum class Stage : u8 { Pixel = 0, Vertex = 1, Geometry = 2, Hull = 3, Domain = 4, Compute = 5 };
+-enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics };
++enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics, Arguments, Instance };
+ // As the bytecode numbers them (D3D10_SB_RESOURCE_DIMENSION).
+ enum Dim : u8 { Unknown, Buffer, Tex1D, Tex2D, Tex2DMS, Tex3D, Cube, Tex1DArray, Tex2DArray, Tex2DMSArray, CubeArray };
+ 
+@@ -28,6 +28,7 @@
+ constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289, kStatistics = kBorder + 16;
+ 
+ constexpr u32 kShadowCubes = kStatistics + 1;
++constexpr u32 kArguments = kShadowCubes + 128, kInstances = kArguments + 1;
+ constexpr u32 kCubeFaces = ~0u;  // use a single view of the individual faces
+ 
+ struct Slot {
+@@ -66,7 +67,13 @@
+     bool unorm = false, single_level = false;
+     bool operator==(const ColorComparison&) const = default;
+ };
++struct SteppedInput {
++    u32 slot, format, stride, step, offset, bytes, padding;
++    bool operator==(const SteppedInput&) const = default;
++};
+ struct Key {
++    u32 first_instance = 0;  // word within the aligned argument view, zero for a native fetch
++    std::map<u32, SteppedInput> stepped;
+     std::map<u32, ColorComparison> color_comparisons;  // (resource << 4) | sampler
+     std::map<u32, u32> shadow_cubes;  // SRV slot -> cube count or kCubeFaces
+     BorderColors borders;
+@@ -95,6 +102,7 @@
+     std::vector<StreamOut> so;
+     u32 so_stride[4] = {};
+     bool operator==(const Key& o) const {
++        if (first_instance != o.first_instance || (first_instance && stepped != o.stepped)) return false;
+         if (shadow_cubes != o.shadow_cubes || alpha_in_red != o.alpha_in_red) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+         if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -570,6 +570,10 @@
+         if (r.var || r.link) return r;
+         T t = stage_ == Stage::Vertex && i < 32 ? T(key_.in[i] == 1 ? U : key_.in[i] == 2 ? I : F) : F;
+         r.link_type = t;
++        if (key_.first_instance && key_.stepped.contains(i)) {
++            r.var = m_.global(Private, m_.f32(4));
++            return r;
++        }
+         if (r.system.empty() || r.plain || arrayed_input()) {
+             u32 ty = type(t, 4);
+             if (arrayed_input()) ty = m_.array(ty, std::max(vertices_, 1u));
+@@ -652,6 +656,114 @@
+         return m_.op(OpLoad, m_.f32(), {q});
+     }
+ 
++    // An indirect argument buffer can be written by an earlier dispatch.
++    // Load it with the same queue visibility as the DrawIndirect command.
++    // BaseVertex (or firstVertex) is always the word before firstInstance.
++    u32 arguments_ = 0, first_instance_ = 0;
++    std::map<u32, u32> instance_buffers_;
++    u32 read_word(u32 buffer, u32 index) {
++        const auto at = m_.op(OpAccessChain, m_.pointer(StorageBuffer, m_.uint()), {buffer, m_.cu(0), index});
++        return m_.op(OpLoad, m_.uint(), {at});
++    }
++    u32 draw_parameter(bool vertex) {
++        if (!arguments_) {
++            arguments_ = m_.global(StorageBuffer, words_block(true));
++            slot(Kind::Arguments, Buffer, 0, kArguments, arguments_);
++        }
++        if (vertex) return read_word(arguments_, m_.cu(key_.first_instance - 1));
++        if (!first_instance_) first_instance_ = read_word(arguments_, m_.cu(key_.first_instance));
++        return first_instance_;
++    }
++
++    // Fetch only attributes whose divisor cannot be represented by the
++    // host. The first instance is added *after* dividing the relative ID.
++    // Use aligned storage-buffer words even for byte and half-word inputs.
++    u32 stepped_attribute(u32 reg, const SteppedInput& e) {
++        if (!e.bytes) return m_.null(m_.f32(4));
++        auto& buffer = instance_buffers_[e.slot];
++        if (!buffer) {
++            buffer = m_.global(StorageBuffer, words_block(true));
++            slot(Kind::Instance, Buffer, e.slot, kInstances, buffer);
++        }
++        const auto u = m_.uint(), f = m_.f32();
++        const u32 first = draw_parameter(false);
++        u32 index = first;
++        if (e.step) {
++            const auto instance = m_.op(OpBitcast, u, {m_.op(OpLoad, m_.sint(), {builtin(BInstanceIndex, Input, m_.sint())})});
++            const auto relative = m_.op(OpISub, u, {instance, first});
++            index = m_.op(OpIAdd, u, {first, m_.op(OpUDiv, u, {relative, m_.cu(e.step)})});
++        }
++        const auto words = m_.op(OpArrayLength, u, {buffer, 0});
++        u32 address = m_.cu(e.offset), valid = 0;
++        if (e.stride) {
++            const auto bytes = m_.op(OpShiftLeftLogical, u, {words, m_.cu(2)});
++            const auto room = m_.op(OpISub, u, {bytes, m_.cu(e.offset + e.bytes + e.padding)});
++            const auto last = m_.op(OpUDiv, u, {room, m_.cu(e.stride)});
++            valid = m_.op(OpULessThanEqual, m_.bool_(), {index, last});
++            if (e.step) valid = m_.op(OpLogicalAnd, m_.bool_(), {valid, m_.op(OpUGreaterThanEqual, m_.bool_(), {index, first})});
++            const auto safe = m_.op(OpSelect, u, {valid, index, m_.cu(0)});
++            address = m_.op(OpIAdd, u, {address, m_.op(OpIMul, u, {safe, m_.cu(e.stride)})});
++        }
++        const auto start = m_.op(OpShiftRightLogical, u, {address, m_.cu(2)});
++        u32 data[4]{};
++        for (u32 i = 0; i * 4 < e.bytes; ++i) {
++            const auto at = i ? m_.op(OpIAdd, u, {start, m_.cu(i)}) : start;
++            auto value = read_word(buffer, at);
++            if ((e.offset | e.stride) & 3) {
++                const auto shift = m_.op(OpIMul, u, {m_.op(OpBitwiseAnd, u, {address, m_.cu(3)}), m_.cu(8)});
++                value = m_.op(OpShiftRightLogical, u, {value, shift});
++                if (e.bytes > 1 && (e.bytes > 2 || ((e.stride | e.offset) & 1))) {
++                    const auto next = m_.op(OpIAdd, u, {at, m_.cu(1)});
++                    const auto has_next = m_.op(OpULessThan, m_.bool_(), {next, words});
++                    const auto hi = read_word(buffer, m_.op(OpSelect, u, {has_next, next, at}));
++                    const auto right = m_.op(OpISub, u, {m_.cu(32), shift});
++                    const auto high = m_.op(OpShiftLeftLogical, u, {hi, m_.op(OpBitwiseAnd, u, {right, m_.cu(31)})});
++                    const auto moved = m_.op(OpINotEqual, m_.bool_(), {shift, m_.cu(0)});
++                    value = m_.op(OpBitwiseOr, u, {value, m_.op(OpSelect, u, {moved, high, m_.cu(0)})});
++                }
++            }
++            data[i] = value;
++        }
++        const auto format = e.format;
++        const bool packed = format >= 23 && format <= 26;
++        const bool half = format == 10 || format == 34 || format == 54;
++        const bool snorm = format == 13 || format == 31 || format == 37 || format == 51 || format == 58 || format == 63;
++        const bool bgra = format == 87 || format == 88 || format == 90 || format == 92;
++        const bool xrgb = format == 88 || format == 92;
++        const u32 width = (format >= 27 && format <= 32) || (format >= 48 && format <= 52) || (format >= 60 && format <= 64) || bgra ? 8 :
++                          (format >= 9 && format <= 14) || (format >= 33 && format <= 38) || (format >= 53 && format <= 59) ? 16 : 32;
++        const bool integer = key_.in[reg] != 0;
++        const bool sign = key_.in[reg] == 2 || snorm;
++        const u32 channels = packed ? (format == 26 ? 3 : 4) : e.bytes * 8 / width;
++        u32 values[] = {m_.cf(0), m_.cf(0), m_.cf(0), integer ? float_bits(1) : m_.cf(1)};
++        for (u32 i = 0; i < channels; ++i) {
++            if (xrgb && i == 3) continue;
++            const u32 at = packed ? i * (format == 26 ? 11 : 10) : i * width;
++            const u32 bits = !packed ? width : format == 26 ? (i == 2 ? 10 : 11) : (i == 3 ? 2 : 10);
++            u32 v = data[at / 32];
++            if (bits == 32) v = m_.op(OpBitcast, f, {v});
++            else {
++                if (sign) v = m_.op(OpBitcast, m_.sint(), {v});
++                v = m_.op(sign ? OpBitFieldSExtract : OpBitFieldUExtract, sign ? m_.sint() : u,
++                          {v, m_.cu(at % 32), m_.cu(bits)});
++                if (integer) v = m_.op(OpBitcast, f, {v});
++                else if (half || format == 26) {
++                    // R11G11B10_FLOAT has the half exponent and no sign bit.
++                    if (!half) v = m_.op(OpShiftLeftLogical, u, {v, m_.cu(15 - bits)});
++                    v = part(m_.glsl(UnpackHalf2x16, m_.f32(2), {v}), 0, F);
++                } else {
++                    const auto scale = m_.cf(1.f / float((1u << (bits - u32(sign))) - 1u));
++                    v = m_.op(OpFMul, f, {m_.op(sign ? OpConvertSToF : OpConvertUToF, f, {v}), scale});
++                    if (sign) v = m_.glsl(NMax, f, {v, m_.cf(-1.f)});
++                }
++            }
++            values[bgra && i < 3 ? 2 - i : i] = v;
++        }
++        const auto vec = m_.f32(4);
++        const auto result = m_.op(OpCompositeConstruct, vec, {values[0], values[1], values[2], values[3]});
++        return valid ? m_.op(OpSelect, vec, {m_.op(OpCompositeConstruct, m_.bool_(4), {valid, valid, valid, valid}), result, m_.null(vec)}) : result;
++    }
++
+     void load_inputs() {
+         if (arrayed_input()) {
+             if (in_array_)
+@@ -665,6 +777,10 @@
+         }
+         for (auto& [i, r] : in_) {
+             if (arrayed_input()) break;
++            if (key_.first_instance) {
++                const auto e = key_.stepped.find(i);
++                if (e != key_.stepped.end()) m_.put(OpStore, {r.var, stepped_attribute(i, e->second)});
++            }
+             if (r.link && r.var != r.link) {
+                 u32 v = m_.op(OpLoad, type(T(r.link_type), 4), {r.link});
+                 m_.put(OpStore, {r.var, as(v, T(r.link_type), F, 4)});
+@@ -683,9 +799,10 @@
+                 case N_VERTEX_ID:
+                 case N_INSTANCE_ID: {
+                     bool vertex = s.name == N_VERTEX_ID;
+-                    m_.cap(4427);  // DrawParameters
++                    if (!key_.first_instance) m_.cap(4427);  // DrawParameters
+                     u32 a = m_.op(OpLoad, m_.sint(), {builtin(vertex ? BVertexIndex : BInstanceIndex, Input, m_.sint())});
+-                    u32 b = m_.op(OpLoad, m_.sint(), {builtin(vertex ? BBaseVertex : BBaseInstance, Input, m_.sint())});
++                    u32 b = key_.first_instance ? m_.op(OpBitcast, m_.sint(), {draw_parameter(vertex)})
++                                                : m_.op(OpLoad, m_.sint(), {builtin(vertex ? BBaseVertex : BBaseInstance, Input, m_.sint())});
+                     u32 id = m_.op(OpISub, m_.sint(), {a, b});
+                     if (key_.list_offsets) {
+                         const u32 offset = m_.op(OpBitcast, m_.sint(), {blend_argument(vertex ? 2 : 3)});
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1178,6 +1178,23 @@
+ };
+ Table<Image> g_images;
+ Table<Buffer> g_buffers;
++struct IndirectInputs {
++    Buffer* args = nullptr;
++    u32 offset = 0, bytes = 0;
++} g_indirect;
++
++u32 input_prefix(const Buffer& b, u32 offset) {
++    const u64 alignment = std::max<u64>(4, g_props.limits.minStorageBufferOffsetAlignment);
++    return u32((u64(b.at.offset) + offset) % alignment);
++}
++
++VkDescriptorBufferInfo input_view(const Buffer& b, u32 offset, u32 bytes) {
++    const u64 prefix = input_prefix(b, offset);
++    const u64 start = u64(b.at.offset) + offset - prefix;
++    const u64 size = std::min<u64>(g_props.limits.maxStorageBufferRange, (prefix + bytes + 3) & ~3ull);
++    return {b.vk(), start, size};
++}
++
+ Table<View> g_views;
+ Table<Shader> g_shaders;
+ Table<InputLayout> g_layouts;
+@@ -2549,7 +2566,8 @@
+                 } else if (x.binding >= dxbc::kUavs && x.binding < dxbc::kBorder) {
+                     u32 i = x.slot;
+                     if (i >= uav_start && i < uav_start + uav_count) view = g_views.get(uavs[i - uav_start]);
+-                } else if ((x.binding >= dxbc::kResources && x.binding < dxbc::kUavs) || x.binding >= dxbc::kShadowCubes) {
++                } else if ((x.binding >= dxbc::kResources && x.binding < dxbc::kUavs) ||
++                           (x.binding >= dxbc::kShadowCubes && x.binding < dxbc::kArguments)) {
+                     view = g_views.get(s.textures[x.slot]);
+                 }
+                 switch (x.kind) {
+@@ -2608,6 +2626,17 @@
+                 case dxbc::Kind::Counter:
+                     buffer(view ? view->is.counter : Place{}, 0, 4, view ? view->counter.get() : nullptr);
+                     break;
++                case dxbc::Kind::Arguments:
++                    bi.push_back(input_view(*g_indirect.args, g_indirect.offset, g_indirect.bytes));
++                    d.pBufferInfo = &bi.back();
++                    break;
++                case dxbc::Kind::Instance: {
++                    const auto& input = g_ctx->vertex[x.slot];
++                    auto* b = use_buffer(input.buffer);
++                    bi.push_back(input_view(*b, input.offset, b->size - input.offset));
++                    d.pBufferInfo = &bi.back();
++                    break;
++                }
+                 case dxbc::Kind::Statistics: {
+                     const auto& counter = g_counting[StatisticsPool]->measured->pixels;
+                     bi.push_back({counter.buffer, counter.offset, 8});
+@@ -2889,6 +2918,22 @@
+     if (auto* l = g_layouts.get(x.layout))
+         for (auto& e : l->elements)
+             if (e.reg < 32) key[1].in[e.reg] = format_of(e.format).type;
++    if (g_indirect.args) {
++        auto& vs = key[1];
++        vs.first_instance = (input_prefix(*g_indirect.args, g_indirect.offset) + g_indirect.bytes) / 4 - 1;
++        if (auto* layout = g_divisor ? nullptr : g_layouts.get(x.layout)) {
++            for (const auto& e : layout->elements) {
++                if (!e.per_instance || e.step == 1 || e.reg >= 32 || e.slot >= 32) continue;
++                const auto& v = x.vertex[e.slot];
++                const auto* b = g_buffers.get(v.buffer);
++                const u32 bytes = format_of(e.format).bytes;
++                auto& a = vs.stepped[e.reg];
++                if (!b || !bytes || bytes > 16 || u64(v.offset) + e.offset + bytes > b->size) continue;
++                const u32 prefix = input_prefix(*b, v.offset);
++                a = {e.slot, e.format, v.stride, e.step, prefix + e.offset, bytes, (0u - b->size) & 3};
++            }
++        }
++    }
+     key[1].link_all = tess || sh[2];
+     key[4].link_all = sh[2] != nullptr;
+     const u32 last_stage = sh[2] ? 2 : tess ? 4 : 1;
+@@ -4826,10 +4871,27 @@
+         if (g_dirty) end_rendering();
+         if (!b) break;
+         VkBuffer q = b->vk();
++#ifdef __OHOS__
++        // On Maleoon, BaseInstance/BaseVertex of an indirect packet
++        // can retain an earlier draw's values. Read the actual packet
++        // in the vertex shader. GPU writes stay on the GPU, including
++        // argument buffers filled by CopyStructureCount and dispatch.
++        const u32 bytes = k.indexed ? 20 : 16;
++        if (u64(k.offset) + bytes > b->size || (k.offset & 3)) break;
++        if (g_props.vendorID == 0x19E5 || !g_divisor) {
++            g_indirect = {b, k.offset, bytes};
++            x.stage[1].dirty = true;
++            g_rec.pipeline_dirty = true;
++        }
++#endif
+         draw([&] {
+             if (k.indexed) vkCmdDrawIndexedIndirect(g_cmd, q, b->at.offset + k.offset, 1, 20);
+             else vkCmdDrawIndirect(g_cmd, q, b->at.offset + k.offset, 1, 16);
+         }, 0, 0, false, {0, 0, 0, bool(k.indexed), q, u64(b->at.offset) + k.offset});
++        if (g_indirect.args) {
++            g_indirect = {};
++            g_rec.pipeline_dirty = true;
++        }
+         break;
+     }
+     case Op::DrawAuto: {

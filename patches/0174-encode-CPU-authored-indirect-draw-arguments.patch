@@ -1,0 +1,46 @@
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -981,13 +981,15 @@
+ 
+ // ---- drawing ----
+ 
+-void draw_command(Handle h, Op op, u32 count, u32 instances, u32 start, int base, u32 first) {
+-    Use u(h);
+-    if (u.d.skip) return;
++void emit_draw(Use& u, Op op, u32 count, u32 instances, u32 start, int base, u32 first) {
+     auto& k = u.add<DrawCmd>(op);
+     k.count = count, k.instances = instances, k.start = start, k.base = base, k.first_instance = first;
+     u.c.push();
+     u.c.draw_ready();
++}
++void draw_command(Handle h, Op op, u32 count, u32 instances, u32 start, int base, u32 first) {
++    Use u(h);
++    if (!u.d.skip) emit_draw(u, op, count, instances, start, base, first);
+ }
+ void WINAPI draw(Handle h, UINT n, UINT start) { draw_command(h, Op::Draw, n, 1, start, 0, 0); }
+ void WINAPI draw_indexed(Handle h, UINT n, UINT start, INT base) { draw_command(h, Op::DrawIndexed, n, 1, start, base, 0); }
+@@ -996,6 +998,23 @@
+ void indirect(Handle h, Op op, Handle b, UINT offset, bool indexed) {
+     Use u(h);
+     if (u.d.skip) return;
++    // A CPU-owned argument buffer is already available under the command
++    // lock. Encode these draws directly so the renderer knows both the
++    // instance range for non-unit divisors and the draw-relative IDs.
++    // A view, stream, CopyResource or CopyStructureCount may instead have
++    // produced the arguments on the GPU. Never read those through a CPU
++    // mapping, which may be absent or stale until a future submission.
++    if (op == Op::DrawIndirect && b.p) {
++        const auto& args = *static_cast<const Resource*>(b.p);
++        const u32 bytes = indexed ? 20 : 16;
++        if (args.buffer && args.memory && !args.gpu_writes && !(args.bind & 0x90) &&
++            !(offset & 3) && offset <= args.bytes && args.bytes - offset >= bytes) {
++            u32 words[5] = {};
++            memcpy(words, u.c.at(args.memory) + offset, bytes);
++            return emit_draw(u, indexed ? Op::DrawIndexed : Op::Draw, words[0], words[1], words[2],
++                             indexed ? int(words[3]) : 0, words[indexed ? 4 : 3]);
++        }
++    }
+     auto& k = u.add<IndirectCmd>(op);
+     k.buffer = id_of(b), k.offset = offset, k.indexed = indexed;
+     u.c.push();
