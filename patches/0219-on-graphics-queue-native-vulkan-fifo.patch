@@ -1,0 +1,326 @@
+diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
+--- a/kernel/src/win32k/dxgk.cpp
++++ b/kernel/src/win32k/dxgk.cpp
+@@ -894,9 +894,14 @@
+     return st::SUCCESS;
+ }
+ 
++u64 dxgk::next_vertical_blank() {
++    const u64 now = display_clock(), height = static_cast<u64>(screen()->height), all = height + blank_lines(u32(height));
++    const u64 blank = now / kPicture * kPicture + kPicture * height / all;
++    return blank > now ? blank : blank + kPicture;
++}
++
+ void dxgk::wait_for_vertical_blank() {
+-    const u64 now = display_clock(), height = static_cast<u64>(screen()->height), all = height + blank_lines(u32(height));
+-    const u64 blank = now / kPicture * kPicture + kPicture * height / all, until = blank > now ? blank : blank + kPicture;
++    const u64 until = next_vertical_blank();
+     timespec t{time_t(until / 1'000'000'000), long(until % 1'000'000'000)};
+     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, nullptr) == EINTR) {}
+ }
+diff --git a/kernel/src/win32k/dxgk.hpp b/kernel/src/win32k/dxgk.hpp
+--- a/kernel/src/win32k/dxgk.hpp
++++ b/kernel/src/win32k/dxgk.hpp
+@@ -13,6 +13,7 @@
+ 
+ struct Object;
+ 
++u64 next_vertical_blank();  // CLOCK_MONOTONIC, in nanoseconds
+ void wait_for_vertical_blank();
+ 
+ // What a context of the later driver model has to do, in order.
+diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
+--- a/kernel/src/win32k/vulkan.cpp
++++ b/kernel/src/win32k/vulkan.cpp
+@@ -16,13 +16,19 @@
+ #include <linux/futex.h>
+ #include <linux/memfd.h>
+ #include <poll.h>
++#include <pthread.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/syscall.h>
+ #include <sys/time.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
++#include <atomic>
+ #include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <deque>
+ #include <cstring>
+ #include <ctime>
+ #include <mutex>
+@@ -39,6 +45,9 @@
+ 
+ namespace {
+ 
++// The zygote forks before Vulkan is connected. A direct fork after that
++// cannot inherit a live transport, a worker or possibly locked mutexes.
++std::atomic<pid_t> g_vk_owner{0};
+ std::mutex g_vk_mu;
+ int g_vk_sock = -1;
+ Header* g_vk_header = nullptr;
+@@ -46,8 +55,8 @@
+ FrameMap g_frame;
+ 
+ // One private, GPU-written BLOB per swapchain, indexed by the complete
+-// generation-tagged buffer handle. g_vk_mu spans the reply, cache maintenance
+-// and synchronous window blit, so the producer cannot overwrite a live frame.
++// generation-tagged buffer handle. The FIFO drains before reuse or release,
++// so no producer can overwrite or unmap an entry that is still being read.
+ struct NativeFrame {
+     u64 device;
+     u32 width, height;
+@@ -77,11 +86,125 @@
+ };
+ std::unordered_map<u64, NativeFrame> g_native_frames;
+ 
++i32 publish_locked(const PresentFrameReq& frame, Window* w, bool stretch, const void* pixels);
++
++// One worker for this process, only while it has native swapchain buffers.
++// Entries stay in the queue through the end of put_frame. There can be at
++// most one for each buffer and each window, including a retired swapchain.
++class PresentQueue {
++    struct Ready {
++        PresentFrameReq frame;
++        const void* pixels;
++        std::chrono::steady_clock::time_point blank;
++    };
++    std::mutex mutex;
++    std::condition_variable wake, done;
++    std::deque<Ready> frames;
++    u64 generation = 0;
++    pthread_t thread{};
++    bool running = false, failed = false, stop = false;
++
++    void run() {
++        std::unique_lock lock(mutex);
++        for (;;) {
++            wake.wait(lock, [this] { return stop || !frames.empty(); });
++            if (stop) break;
++            const auto job = frames.front();
++            if (wake.wait_until(lock, job.blank, [this] { return stop; })) break;
++            lock.unlock();
++            // A normal USER lock acquisition parks the thread permanently
++            // when the process is leaving. Use interruptible sleeps only
++            // on contention, so disconnect can always cancel and join us.
++            if (!user_try_lock_for(0)) {
++                lock.lock();
++                if (wake.wait_for(lock, std::chrono::milliseconds(1), [this] { return stop; })) break;
++                continue;
++            }
++            // Re-resolve the full HWND under USER. Never retain a window,
++            // DC, guest pointer or USER lock across the wait for blank.
++            auto* w = window(job.frame.hwnd);
++            if (w && w->hwnd == job.frame.hwnd) publish_locked(job.frame, w, false, job.pixels);
++            user_unlock();
++            lock.lock();
++            frames.pop_front();
++            done.notify_all();
++        }
++    }
++
++public:
++    // The caller holds g_vk_mu for start, enqueue and shutdown. The worker
++    // takes neither that lock nor the transport, including during wake-up.
++    bool start() {
++        if (running) return true;
++        if (failed) return false;
++        if (pthread_create(&thread, nullptr, [](void* self) -> void* {
++                static_cast<PresentQueue*>(self)->run();
++                return nullptr;
++            }, this) != 0) {
++            failed = true;
++            return false;
++        }
++        running = true;
++        return true;
++    }
++
++    void enqueue(const PresentFrameReq& frame, const void* pixels) {
++        using namespace std::chrono;
++        const auto blank = steady_clock::time_point(nanoseconds(dxgk::next_vertical_blank()));
++        std::lock_guard lock(mutex);
++        frames.push_back({frame, pixels, blank});
++        wake.notify_one();
++    }
++
++    // Only wait before sending a new request, never in the middle of an
++    // exchange. Wake, ring completion and unrelated RPCs must keep working.
++    // Recheck after reacquiring the channel, including a possible reconnect.
++    template<class Matches>
++    bool drain(std::unique_lock<std::mutex>& channel, Matches matches) {
++        const auto* header = g_vk_header;
++        while (running) {
++            std::unique_lock lock(mutex);
++            const auto current = generation;
++            const auto clear = [&] {
++                return stop || generation != current ||
++                       std::none_of(frames.begin(), frames.end(), [&](const Ready& entry) { return matches(entry.frame); });
++            };
++            if (clear()) break;
++            channel.unlock();
++            done.wait(lock, clear);
++            lock.unlock();
++            channel.lock();
++            if (header != g_vk_header || g_vk_sock < 0) return false;
++        }
++        return true;
++    }
++
++    // Normal release drains the affected buffer/device first. Disconnect
++    // cancels the remaining entries. Join before unmapping any live pixels.
++    void shutdown() {
++        failed = false;
++        if (!running) return;
++        {
++            std::lock_guard lock(mutex);
++            ++generation;
++            stop = true;
++            wake.notify_all();
++            done.notify_all();
++        }
++        pthread_join(thread, nullptr);
++        std::lock_guard lock(mutex);
++        frames.clear();
++        running = stop = false;
++    }
++};
++PresentQueue g_present;
++
+ void wake_all_locked(volatile u32* word) {
+     if (word) syscall(SYS_futex, word, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+ }
+ 
+ void mark_lost_locked() {
++    g_present.shutdown();
+     g_native_frames.clear();
+     g_frame.reset();
+     if (g_frame.fd >= 0) {
+@@ -266,15 +389,18 @@
+     return st::SUCCESS;
+ }
+ 
+-i32 publish_frame(const PresentFrameReq& frame, bool stretch, u32 interval, const void* pixels) {
+-    for (u32 i = 0; i < interval; ++i) dxgk::wait_for_vertical_blank();
+-    UserGuard lock;
+-    auto* w = window(frame.hwnd);
+-    if (!w) return kSurfaceLost;
++i32 check_frame(const PresentFrameReq& frame, Window* w, bool stretch, Rect& client) {
++    if (!w || (!stretch && (w->destroying || w->dead))) return kSurfaceLost;
++    client = {0, 0, w->client().width(), w->client().height()};
++    if ((w->style() & WS_MINIMIZE) || client.empty() ||
++        (!stretch && (client.width() != i32(frame.width) || client.height() != i32(frame.height)))) return kOutOfDate;
++    return 0;
++}
++
++i32 publish_locked(const PresentFrameReq& frame, Window* w, bool stretch, const void* pixels) {
++    Rect client;
++    if (const auto error = check_frame(frame, w, stretch, client)) return error;
+     const i32 width = i32(frame.width), height = i32(frame.height);
+-    const Rect client{0, 0, w->client().width(), w->client().height()};
+-    if ((w->style() & WS_MINIMIZE) || client.empty() ||
+-        (!stretch && (client.width() != width || client.height() != height))) return kOutOfDate;
+     Bitmap b;
+     b.width = width;
+     b.height = height;
+@@ -289,6 +415,24 @@
+     return valid ? 0 : kSurfaceLost;
+ }
+ 
++i32 publish_frame(PresentFrameReq frame, bool stretch, u32 interval, const void* pixels) {
++    // Vulkan has already consumed the semaphore waits and completed the
++    // copy to its private buffer. The application's device-local image can
++    // be reacquired immediately. Only native buffers can outlive this RPC.
++    if (frame.native_buffer && !stretch && interval == 1 && g_present.start()) {
++        UserGuard lock;
++        auto* w = window(frame.hwnd);
++        Rect client;
++        if (const auto error = check_frame(frame, w, false, client)) return error;
++        frame.hwnd = w->hwnd;  // include the generation even for a short HWND
++        g_present.enqueue(frame, pixels);
++        return 0;
++    }
++    for (u32 i = 0; i < interval; ++i) dxgk::wait_for_vertical_blank();
++    UserGuard lock;
++    return publish_locked(frame, window(frame.hwnd), stretch, pixels);
++}
++
+ NTSTATUS vk_query(Escape& e) {
+     if (!e.p) return st::INVALID_PARAMETER;
+     auto* qb = gp<QueryBuffer>(e.p);
+@@ -296,7 +440,7 @@
+     if (qb->in_size && !qb->in_ptr) return st::INVALID_PARAMETER;
+     if (qb->out_size && !qb->out_ptr) return st::INVALID_PARAMETER;
+ 
+-    std::lock_guard lk(g_vk_mu);
++    std::unique_lock lk(g_vk_mu);
+     if (g_vk_sock < 0 || sock_dead(g_vk_sock)) {
+         mark_lost_locked();
+         return st::UNSUCCESSFUL;
+@@ -334,6 +478,27 @@
+         std::memcpy(&frame, send_buf.data() + sizeof(hdr), sizeof(frame));
+         if (hdr.size != frame.packet_size() || !frame.bytes()) return st::INVALID_PARAMETER;
+     }
++    // No reference into the map survives a wait. Different swapchains may
++    // share an HWND during recreation. Compare its slot (a short HWND may
++    // omit the generation) to serialize even a synchronous fallback behind
++    // its native predecessor, without delaying unrelated windows.
++    if (dxgi || op == Op::PresentFrame) {
++        if (!g_present.drain(lk, [&](const PresentFrameReq& old) {
++                return old.native_buffer == frame.native_buffer || u16(old.hwnd) == u16(frame.hwnd);
++            })) return st::UNSUCCESSFUL;
++    } else if (op == Op::DestroyBuffer && hdr.size == sizeof(DestroyResourceReq)) {
++        DestroyResourceReq resource{};
++        std::memcpy(&resource, send_buf.data() + sizeof(hdr), sizeof(resource));
++        if (g_native_frames.contains(resource.handle) && !g_present.drain(lk, [&](const PresentFrameReq& old) {
++                return old.device == resource.device && old.native_buffer == resource.handle;
++            })) return st::UNSUCCESSFUL;
++    } else if ((op == Op::DeviceWaitIdle || op == Op::QueueWaitIdle || op == Op::DestroyDevice) &&
++               hdr.size == sizeof(u64)) {
++        u64 device;
++        std::memcpy(&device, send_buf.data() + sizeof(hdr), sizeof(device));
++        if (!g_present.drain(lk, [&](const PresentFrameReq& old) { return old.device == device; })) return st::UNSUCCESSFUL;
++    }
++
+     const NativeFrame* native = nullptr;
+     if (frame.native_buffer) {
+         const auto it = g_native_frames.find(frame.native_buffer);
+@@ -399,11 +564,15 @@
+         DestroyResourceReq destroy{};
+         std::memcpy(&destroy, send_buf.data() + sizeof(hdr), sizeof(destroy));
+         const auto it = g_native_frames.find(destroy.handle);
+-        if (it != g_native_frames.end() && it->second.device == destroy.device) g_native_frames.erase(it);
++        if (it != g_native_frames.end() && it->second.device == destroy.device) {
++            g_native_frames.erase(it);
++            if (g_native_frames.empty()) g_present.shutdown();
++        }
+     } else if (op == Op::DestroyDevice && hdr.size == sizeof(u64)) {
+         u64 device;
+         std::memcpy(&device, send_buf.data() + sizeof(hdr), sizeof(device));
+         std::erase_if(g_native_frames, [device](const auto& entry) { return entry.second.device == device; });
++        if (g_native_frames.empty()) g_present.shutdown();
+     } else if (op == Op::ReleaseFrame) {
+         // Native mappings belong to individual buffers, not the reusable memfd.
+         // Both sides must drop their mappings before shrinking the file.
+@@ -417,6 +586,7 @@
+ }  // namespace
+ 
+ void vulkan_shutdown() {
++    if (g_vk_owner.load() != getpid()) return;
+     std::lock_guard lk(g_vk_mu);
+     mark_lost_locked();
+     g_vk_header = nullptr;
+@@ -424,6 +594,10 @@
+ }
+ 
+ NTSTATUS vulkan_escape(Escape& e) {
++    const pid_t pid = getpid();
++    pid_t owner = g_vk_owner.load();
++    if (!owner) g_vk_owner.compare_exchange_strong(owner, pid);
++    if (owner && owner != pid) return st::UNSUCCESSFUL;
+     if (e.op == Escape::Connect) return vk_connect(e);
+     if (e.op == Escape::Disconnect) {
+         vulkan_shutdown();

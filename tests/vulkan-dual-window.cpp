@@ -112,6 +112,7 @@ int main() {
     DEVICE(vkDestroyDevice);
     DEVICE(vkGetDeviceQueue);
     DEVICE(vkDeviceWaitIdle);
+    DEVICE(vkQueueWaitIdle);
     DEVICE(vkCreateSwapchainKHR);
     DEVICE(vkDestroySwapchainKHR);
     DEVICE(vkGetSwapchainImagesKHR);
@@ -292,6 +293,11 @@ int main() {
         OK(vkQueuePresentKHR(queue, &pi));
         for (unsigned j = 0; j < active; ++j)
             EXPECT(results[j] == VK_SUCCESS);
+        // Both waits must drain any queued window writes before reading the DC.
+        if (frame & 1)
+            OK(vkQueueWaitIdle(queue));
+        else
+            OK(vkDeviceWaitIdle(device));
         for (unsigned i = 2 - active; i < 2; ++i) {
             auto& w = slots[i];
             HDC dc = GetDC(w.hwnd);

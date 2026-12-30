@@ -1,0 +1,247 @@
+diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
+--- a/kernel/src/win32k/session.cpp
++++ b/kernel/src/win32k/session.cpp
+@@ -113,6 +113,17 @@
+ 
+ static const char* name_of(const ShmLock& l) {
+     return &l == &root()->user ? "the user lock" : &l == &root()->heap ? "the memory's lock" : "a lock of the kernel's or the registry's";
++}
++
++// A slow, cancellable waiter (such as a window presenter) must be able
++// to recover the lock on the same terms as a blocking waiter. A hidden
++// /proc entry is not evidence of death on HarmonyOS.
++static bool take_from_dead(ShmLock& lock, u32 me, u32 word) {
++    const u32 owner = word & ~kWaiters;
++    if (!owner || host_process_alive(static_cast<pid_t>(owner))) return false;
++    if (!lock.word.compare_exchange_strong(word, me | kWaiters, std::memory_order_acquire)) return false;
++    logf("[session] took %s from dead thread %u (depth %u)", name_of(lock), owner, lock.depth);
++    return true;
+ }
+ 
+ // Waits until the lock is this thread's.
+@@ -135,14 +146,7 @@
+         // done; that is still better than a desktop that never moves again.
+         const u32 o = w & ~kWaiters;
+         const bool user = &l == &root()->user;
+-        // On HarmonyOS a live sibling's /proc entry can be hidden. Use the
+-        // same liveness check as session cleanup: only a confirmed exit can
+-        // transfer ownership, even when a registry replay spans several waits.
+-        if (!host_process_alive(static_cast<pid_t>(o))) {
+-            if (!l.word.compare_exchange_strong(w, me | kWaiters, std::memory_order_acquire)) continue;
+-            logf("[session] took %s from dead thread %u (depth %u)", name_of(l), o, l.depth);
+-            return;
+-        }
++        if (take_from_dead(l, me, w)) return;
+         // Only time without any change of hands counts: under load others get the lock first.
+         if (o != holder) holder = o, waited = 0;
+         if (++waited == 10) {
+@@ -197,12 +201,13 @@
+     root()->service = service;
+ }
+ 
+-bool ShmLock::try_lock() {
++bool ShmLock::try_lock(bool recover) {
+     if (t_locks) return false;
+     const u32 me = self_tid();
+     ++g_lockers;
+     u32 vacant = 0;
+-    if (too_late(me) || !word.compare_exchange_strong(vacant, me, std::memory_order_acquire)) {
++    if (too_late(me) || (!word.compare_exchange_strong(vacant, me, std::memory_order_acquire) &&
++                         !(recover && take_from_dead(*this, me, vacant)))) {
+         --g_lockers;
+         return false;
+     }
+@@ -210,9 +215,9 @@
+     return true;
+ }
+ 
+-bool user_try_lock_for(u32 service) {
++bool user_try_lock_for(u32 service, bool recover) {
+     ShmLock& lock = root()->user;
+-    if (!lock.try_lock()) return false;
++    if (!lock.try_lock(recover)) return false;
+     if (const u32 last = g_leaving.load(); last && last != self_tid()) {
+         lock.unlock();
+         return false;
+diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
+--- a/kernel/src/win32k/session.hpp
++++ b/kernel/src/win32k/session.hpp
+@@ -89,7 +89,7 @@
+     std::atomic<u32> word{0};
+     u32 depth = 0;
+     void lock();
+-    bool try_lock();
++    bool try_lock(bool recover = false);
+     void unlock();
+     bool mine() const;
+ };
+@@ -98,7 +98,8 @@
+ 
+ void user_lock();
+ void user_lock_for(u32 service);  // for a system service, which the log names if it holds others up
+-bool user_try_lock_for(u32 service);
++// Only a slow retry may check for an owner that died holding USER.
++bool user_try_lock_for(u32 service, bool recover = false);
+ void user_unlock();
+ bool user_lock_held();  // by this thread
+ // For callbacks and waits: gives the lock up entirely, and takes it back as deep as it was.
+diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
+--- a/kernel/src/win32k/vulkan.cpp
++++ b/kernel/src/win32k/vulkan.cpp
+@@ -53,6 +53,7 @@
+ Header* g_vk_header = nullptr;
+ u64 g_vk_ring_at = 0;
+ FrameMap g_frame;
++constexpr std::chrono::seconds kTransportPatience{10};
+ 
+ // One private, GPU-written BLOB per swapchain, indexed by the complete
+ // generation-tagged buffer handle. The FIFO drains before reuse or release,
+@@ -61,6 +62,7 @@
+     u64 device;
+     u32 width, height;
+     void* pixels;
++    std::atomic<u64> lost_window{0};
+ 
+     NativeFrame(const CreatePresentBufferReq& req, void* map)
+         : device(req.device), width(req.width), height(req.height), pixels(map) {}
+@@ -94,7 +96,7 @@
+ class PresentQueue {
+     struct Ready {
+         PresentFrameReq frame;
+-        const void* pixels;
++        NativeFrame* source;
+         std::chrono::steady_clock::time_point blank;
+     };
+     std::mutex mutex;
+@@ -104,6 +106,36 @@
+     pthread_t thread{};
+     bool running = false, failed = false, stop = false;
+ 
++    std::atomic<bool> any_lost{false};
++
++    // Called after blank with the queue unlocked. Leave it unlocked on
++    // successful USER acquisition, locked on cancellation or surface loss.
++    bool acquire_window(const Ready& job, std::unique_lock<std::mutex>& lock) {
++        using namespace std::chrono;
++        auto retry = job.blank + milliseconds(200);
++        if (user_try_lock_for(0)) return true;
++        for (;;) {
++            lock.lock();
++            if (wake.wait_for(lock, milliseconds(1), [this] { return stop; })) return false;
++            const auto now = steady_clock::now();
++            if (now >= job.blank + kTransportPatience) {
++                // Never overwrite pixels during a blit. Here USER was never
++                // acquired, so the queued frame can safely be retired. Report
++                // surface loss instead of hanging unrelated windows or
++                // losing the entire logical device.
++                job.source->lost_window.store(job.frame.hwnd);
++                any_lost.store(true);
++                frames.pop_front();
++                done.notify_all();
++                return false;
++            }
++            lock.unlock();
++            const bool recover = now >= retry;
++            if (recover) retry = now + milliseconds(200);
++            if (user_try_lock_for(0, recover)) return true;
++        }
++    }
++
+     void run() {
+         std::unique_lock lock(mutex);
+         for (;;) {
+@@ -112,18 +144,12 @@
+             const auto job = frames.front();
+             if (wake.wait_until(lock, job.blank, [this] { return stop; })) break;
+             lock.unlock();
+-            // A normal USER lock acquisition parks the thread permanently
+-            // when the process is leaving. Use interruptible sleeps only
+-            // on contention, so disconnect can always cancel and join us.
+-            if (!user_try_lock_for(0)) {
+-                lock.lock();
+-                if (wake.wait_for(lock, std::chrono::milliseconds(1), [this] { return stop; })) break;
+-                continue;
+-            }
++            // The ordinary USER lock parks callers during process exit.
++            if (!acquire_window(job, lock)) continue;
+             // Re-resolve the full HWND under USER. Never retain a window,
+             // DC, guest pointer or USER lock across the wait for blank.
+             auto* w = window(job.frame.hwnd);
+-            if (w && w->hwnd == job.frame.hwnd) publish_locked(job.frame, w, false, job.pixels);
++            if (w && w->hwnd == job.frame.hwnd) publish_locked(job.frame, w, false, job.source->pixels);
+             user_unlock();
+             lock.lock();
+             frames.pop_front();
+@@ -148,11 +174,20 @@
+         return true;
+     }
+ 
+-    void enqueue(const PresentFrameReq& frame, const void* pixels) {
++    bool lost(u64 hwnd) const {
++        if (!any_lost.load()) return false;
++        for (const auto& [id, frame] : g_native_frames) {
++            const u64 full = frame.lost_window.load();
++            if (full && (hwnd == full || hwnd == u16(full))) return true;
++        }
++        return false;
++    }
++
++    void enqueue(const PresentFrameReq& frame, NativeFrame& source) {
+         using namespace std::chrono;
+         const auto blank = steady_clock::time_point(nanoseconds(dxgk::next_vertical_blank()));
+         std::lock_guard lock(mutex);
+-        frames.push_back({frame, pixels, blank});
++        frames.push_back({frame, &source, blank});
+         wake.notify_one();
+     }
+ 
+@@ -194,6 +229,7 @@
+         pthread_join(thread, nullptr);
+         std::lock_guard lock(mutex);
+         frames.clear();
++        any_lost.store(false);
+         running = stop = false;
+     }
+ };
+@@ -271,7 +307,7 @@
+             ::close(mem);
+             return st::INSUFFICIENT_RESOURCES;
+         }
+-        const timeval patience{10, 0};  // a daemon that hangs is one that is lost
++        const timeval patience{kTransportPatience.count(), 0};  // a daemon that hangs is one that is lost
+         setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof patience);
+         int pid = spawn_vulkan({sv[1], mem, log_fd()});
+         ::close(sv[1]);
+@@ -380,7 +416,7 @@
+ NTSTATUS surface_extent(Escape& e) {
+     UserGuard lock;
+     auto* w = window(e.p);
+-    if (!w) return st::INVALID_HANDLE;
++    if (!w || w->destroying || w->dead) return st::INVALID_HANDLE;
+     e.a = e.b = 0;
+     if (!(w->style() & WS_MINIMIZE) && w->client().width() > 0 && w->client().height() > 0) {
+         e.a = w->client().width();
+@@ -420,12 +456,14 @@
+     // copy to its private buffer. The application's device-local image can
+     // be reacquired immediately. Only native buffers can outlive this RPC.
+     if (frame.native_buffer && !stretch && interval == 1 && g_present.start()) {
++        const auto it = g_native_frames.find(frame.native_buffer);
++        if (it == g_native_frames.end() || it->second.lost_window.load()) return kSurfaceLost;
+         UserGuard lock;
+         auto* w = window(frame.hwnd);
+         Rect client;
+         if (const auto error = check_frame(frame, w, false, client)) return error;
+         frame.hwnd = w->hwnd;  // include the generation even for a short HWND
+-        g_present.enqueue(frame, pixels);
++        g_present.enqueue(frame, it->second);
+         return 0;
+     }
+     for (u32 i = 0; i < interval; ++i) dxgk::wait_for_vertical_blank();
+@@ -608,6 +646,7 @@
+     Header* header;
+     {
+         std::lock_guard lk(g_vk_mu);
++        if (e.op == Escape::SurfaceExtent && g_present.lost(e.p)) return st::INVALID_HANDLE;
+         header = g_vk_header;
+     }
+     if (!header) return st::INVALID_PARAMETER;

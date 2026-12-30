@@ -133,6 +133,7 @@ int main(int argc, char** argv) {
     DEVICE(vkDestroyDevice);
     DEVICE(vkGetDeviceQueue);
     DEVICE(vkDeviceWaitIdle);
+    DEVICE(vkQueueWaitIdle);
     DEVICE(vkCreateSwapchainKHR);
     DEVICE(vkDestroySwapchainKHR);
     DEVICE(vkGetSwapchainImagesKHR);
@@ -313,6 +314,13 @@ int main(int argc, char** argv) {
                 UpdateWindow(hwnd);
                 pump();
             }
+            VkSwapchainKHR replacement{};
+            if (frame == 1 && generation == 0) {
+                // Images acquired before retirement may still be presented.
+                sc.oldSwapchain = chain;
+                OK(vkCreateSwapchainKHR(device, &sc, nullptr, &replacement));
+                EXPECT(replacement && replacement != chain);
+            }
             VkResult presented = VK_NOT_READY;
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             pi.waitSemaphoreCount = 1;
@@ -323,13 +331,16 @@ int main(int argc, char** argv) {
             pi.pResults = &presented;
             rc = vkQueuePresentKHR(queue, &pi);
             EXPECT(rc == presented);
+            // The PocketNT FIFO drains window writes on either idle barrier.
+            // Test both before sampling the client DC.
+            if (frame & 1) OK(vkQueueWaitIdle(queue));
+            else OK(vkDeviceWaitIdle(device));
             if (frame == 3) {
                 EXPECT(rc == VK_ERROR_OUT_OF_DATE_KHR);
                 EXPECT(vkAcquireNextImageKHR(device, chain, 0, ready, VK_NULL_HANDLE, &index) == VK_ERROR_OUT_OF_DATE_KHR);
             } else {
                 OK(rc);
                 const uint32_t expect = 255u << (frame * 8);
-                Sleep(32);
                 HDC dc = GetDC(hwnd);
                 EXPECT(dc);
                 const uint32_t pixel = GetPixel(dc, size.width / 2, size.height / 2);
@@ -339,12 +350,27 @@ int main(int argc, char** argv) {
                 ++pixels;
             }
 
-            OK(vkDeviceWaitIdle(device));
             vkFreeCommandBuffers(device, pool, 1, &cmd);
             if (buffer) vkDestroyFramebuffer(device, buffer, nullptr);
             if (view) vkDestroyImageView(device, view, nullptr);
+            if (replacement) {
+                vkDestroySwapchainKHR(device, chain, nullptr);
+                chain = replacement;
+                OK(vkGetSwapchainImagesKHR(device, chain, &n, nullptr));
+                EXPECT(n >= sc.minImageCount && n <= caps.maxImageCount);
+                images.resize(n);
+                OK(vkGetSwapchainImagesKHR(device, chain, &n, images.data()));
+            }
         }
         if (pass) vkDestroyRenderPass(device, pass, nullptr);
+        if (!generation) {
+            ShowWindow(hwnd, SW_MINIMIZE);
+            pump();
+            OK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface, &caps));
+            EXPECT(!caps.currentExtent.width && !caps.currentExtent.height);
+            ShowWindow(hwnd, SW_RESTORE);
+            pump();
+        }
     }
     EXPECT(DestroyWindow(hwnd));
     VkSurfaceCapabilitiesKHR finalCaps{};
