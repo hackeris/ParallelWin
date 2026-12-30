@@ -1,0 +1,243 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 34;
++constexpr u32 kProtocolVersion = 35;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -582,9 +582,10 @@
+ constexpr u32 kMultiview = 1u << 15;
+ constexpr u32 kDrawIndirectCount = 1u << 16;
+ constexpr u32 kDeviceGroup = 1u << 17;
++constexpr u32 kRelaxedLayout = 1u << 18, kVariablePointers = 1u << 19;
+ constexpr u32 kDispatchBase = 0x10, kViewFromDevice = 0x08;  // VkPipelineCreateFlagBits
+ constexpr u32 kProperties2Dependencies =
+-    kMaintenance3 | kStorage16 | kStorage8 | kFloat16Int8 | kPushDescriptor | kMultiview;
++    kMaintenance3 | kStorage16 | kStorage8 | kFloat16Int8 | kPushDescriptor | kMultiview | kVariablePointers;
+ 
+ // These independent feature bits follow each extension structure's
+ // VkBool32 field order. No application pNext pointers cross the wire.
+@@ -595,13 +596,21 @@
+ constexpr u32 storage16 = buffer16 | uniform16 | push16 | io16;
+ constexpr u32 storage8 = buffer8 | uniform8 | push8;
+ constexpr u32 arithmetic = float16 | int8;
++constexpr u32 storage_pointer = 1u << 9, variable_pointer = 1u << 10;
++constexpr u32 pointers = storage_pointer | variable_pointer;
++
++inline constexpr bool valid_features(u32 features) {
++    // VariablePointers also requires VariablePointersStorageBuffer.
++    return !(features & variable_pointer) || (features & storage_pointer);
++}
+ inline constexpr bool valid_extensions(u32 extensions) {
+-    return !(extensions & (kStorage16 | kStorage8)) || (extensions & kStorageBufferStorageClass);
++    return !(extensions & (kStorage16 | kStorage8 | kVariablePointers)) || (extensions & kStorageBufferStorageClass);
+ }
+ inline constexpr u32 enabled_groups(u32 extensions) {
+     return ((extensions & kStorage16) ? storage16 : 0) |
+            ((extensions & kStorage8) ? storage8 : 0) |
+-           ((extensions & kFloat16Int8) ? arithmetic : 0);
++           ((extensions & kFloat16Int8) ? arithmetic : 0) |
++           ((extensions & kVariablePointers) ? pointers : 0);
+ }
+ }  // namespace shader_types
+ constexpr u32 kMutableDependencies = kSwapchain | kMaintenance2 | kImageFormatList;
+@@ -621,6 +630,13 @@
+ struct DeviceIds {
+     u8 device[16], driver[16];
+ };
++// Internal shader model. Vulkan 1.0 exposes no subgroup property query.
++// In particular, compute subgroups do not imply the legacy EXT ballot
++// or vote extensions, which have no way to report a restricted stage set.
++struct SubgroupLimits {
++    u32 size, stages, operations, quad_all_stages;
++};
++static_assert(sizeof(SubgroupLimits) == 16);
+ struct PhysicalDeviceInfo {
+     u64 handle;
+     u32 extensions, point_clipping;
+@@ -629,8 +645,9 @@
+     u32 shader_features, max_framebuffer_layers;
+     MultiviewLimits multiview;
+     DeviceIds ids;
+-};
+-static_assert(sizeof(PhysicalDeviceInfo) == 96);
++    SubgroupLimits subgroups;
++};
++static_assert(sizeof(PhysicalDeviceInfo) == 112);
+ 
+ // The kernel, never the application, requests this one-shot descriptor
+ // after CreatePresentBuffer. ControlHeader::arg carries the full buffer ID.
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -624,6 +624,8 @@
+     {kRenderPass2Extension, {"VK_KHR_create_renderpass2", 1}},
+     {pntvk::kDrawIndirectCount, {"VK_KHR_draw_indirect_count", 1}},
+     {pntvk::kDeviceGroup, {"VK_KHR_device_group", 4}},
++    {pntvk::kRelaxedLayout, {"VK_KHR_relaxed_block_layout", 1}},
++    {pntvk::kVariablePointers, {"VK_KHR_variable_pointers", 1}},
+ };
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -92,6 +92,7 @@
+     case 1000083000: return pntvk::shader_types::storage16;
+     case 1000177000: return pntvk::shader_types::storage8;
+     case 1000082000: return pntvk::shader_types::arithmetic;
++    case 1000120000: return pntvk::shader_types::pointers;
+     default: return 0;
+     }
+ }
+@@ -144,7 +145,8 @@
+         const auto bytes = disabled_bytes(node->sType);
+         if (!bytes || std::any_of(flags, flags + bytes, [](uint8_t v) { return v != 0; })) return false;
+     }
+-    if (req.shader_features & ~pntvk::shader_types::enabled_groups(req.extensions)) return false;
++    if (!pntvk::shader_types::valid_features(req.shader_features) ||
++        (req.shader_features & ~pntvk::shader_types::enabled_groups(req.extensions))) return false;
+     if (core) std::memcpy(&req.features, core, sizeof(req.features));
+     return true;
+ }
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -162,6 +162,7 @@
+     VkPhysicalDevice device = VK_NULL_HANDLE;
+     VkPhysicalDeviceProperties props{};
+     DeviceIds ids{};
++    SubgroupLimits subgroups{};
+     VkPhysicalDeviceFeatures features{};
+     u32 extensions = 0;
+     u32 point_clipping = 0;
+@@ -540,6 +541,8 @@
+             st->extensions |= kPushDescriptor;  // Emulated on core descriptor sets in command buffers.
+             const auto version = std::min(api_version, st->props.apiVersion);
+             const NativeExtensions native(pd);
++            VkPhysicalDeviceSubgroupProperties subgroups{};
++            subgroups.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+ #ifdef __OHOS__
+             // Native presentation uses core external-memory and dedicated allocation structures.
+             if (version >= VK_API_VERSION_1_1 && native.has(VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME))
+@@ -556,7 +559,9 @@
+             if (std::min(api_version, st->props.apiVersion) >= VK_API_VERSION_1_1) {
+                 // Core 1.1 accepts SPV_KHR_storage_buffer_storage_class without
+                 // extra device features. SPIR-V 1.0 modules pass through as-is.
+-                st->extensions |= kStorageBufferStorageClass;
++                // Relaxed block offsets are also mandatory in native 1.1;
++                // neither extension requires a logical device feature bit.
++                st->extensions |= kStorageBufferStorageClass | kRelaxedLayout;
+                 if (vkGetInstanceProcAddr(instance, "vkGetBufferMemoryRequirements2") &&
+                     vkGetInstanceProcAddr(instance, "vkGetImageMemoryRequirements2"))
+                     st->extensions |= kMemoryRequirements2 | kDedicatedAllocation;
+@@ -581,6 +586,7 @@
+                     VkPhysicalDeviceIDProperties ids{};
+                     ids.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+                     views.pNext = &ids;
++                    ids.pNext = &subgroups;
+                     VkPhysicalDeviceProperties2 details{};
+                     details.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                     details.pNext = &clipping;
+@@ -650,6 +656,7 @@
+             if (it == queues.end()) continue;
+             st->graphics_family = static_cast<u32>(it - queues.begin());
+             st->queue = *it;
++            st->subgroups = subgroup_limits(subgroups, st->compute());
+             if (st->features.shaderStorageImageExtendedFormats) {
+                 for (auto format : extended_storage) {
+                     if (!(format_properties(*st, format).optimal_features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+@@ -1106,7 +1113,7 @@
+                     if (mutable_swapchain(*pd, caps)) pd->extensions |= kMutableSwapchain;
+                     device_info.push_back({h, pd->extensions, pd->point_clipping, caps,
+                                            pd->maintenance3, pd->shader_features, pd->props.limits.maxFramebufferLayers,
+-                                           pd->multiview, pd->ids});
++                                           pd->multiview, pd->ids, pd->subgroups});
+                 }
+             }
+             out.resize(device_info.size() * sizeof(PhysicalDeviceInfo));
+@@ -1309,7 +1316,8 @@
+             if ((req.extensions & kMutableSwapchain) && (req.extensions & kMutableDependencies) != kMutableDependencies)
+                 return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+             if (!shader_types::valid_extensions(req.extensions)) return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+-            if (req.multiview > 1 || (req.multiview && !(req.extensions & kMultiview)) ||
++            if (!shader_types::valid_features(req.shader_features) ||
++                req.multiview > 1 || (req.multiview && !(req.extensions & kMultiview)) ||
+                 (req.shader_features & ~(pd->shader_features & shader_types::enabled_groups(req.extensions))))
+                 return reply(VK_ERROR_FEATURE_NOT_PRESENT);
+             PhysicalDeviceFeaturesPayload available{};
+diff --git a/driver/vulkan/shader_types.hpp b/driver/vulkan/shader_types.hpp
+--- a/driver/vulkan/shader_types.hpp
++++ b/driver/vulkan/shader_types.hpp
+@@ -2,18 +2,21 @@
+ // extensions. A capability of one storage class implies nothing about
+ // arithmetic, push constants, or stage inputs and outputs.
+ struct NativeShaderTypes {
++    VkPhysicalDeviceVariablePointersFeatures variable{};
+     VkPhysicalDevice16BitStorageFeatures wide{};
+     VkPhysicalDevice8BitStorageFeatures narrow{};
+     VkPhysicalDeviceShaderFloat16Int8Features math{};
+ 
+     NativeShaderTypes() {
++        variable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES;
+         wide.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+         narrow.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+         math.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+     }
+ 
+     void query(VkPhysicalDeviceShaderDrawParametersFeatures& head, u32 api) {
+-        head.pNext = &wide;
++        head.pNext = &variable;
++        variable.pNext = &wide;
+         if (api >= VK_API_VERSION_1_2) {
+             wide.pNext = &narrow;
+             narrow.pNext = &math;
+@@ -23,6 +26,11 @@
+     u32 collect(u32& extensions) const {
+         using namespace shader_types;
+         u32 flags = 0;
++        if (variable.variablePointersStorageBuffer) {
++            extensions |= kVariablePointers;
++            flags |= storage_pointer;
++            if (variable.variablePointers) flags |= variable_pointer;
++        }
+         // Both KHR storage extensions require their base buffer access.
+         if (wide.storageBuffer16BitAccess) {
+             extensions |= kStorage16;
+@@ -49,6 +57,11 @@
+             record.pNext = const_cast<void*>(info.pNext);
+             info.pNext = &record;
+         };
++        if (flags & pointers) {
++            variable.variablePointersStorageBuffer = (flags & storage_pointer) != 0;
++            variable.variablePointers = (flags & variable_pointer) != 0;
++            prepend(variable);
++        }
+         if (flags & storage16) {
+             wide.storageBuffer16BitAccess = (flags & buffer16) != 0;
+             wide.uniformAndStorageBuffer16BitAccess = (flags & uniform16) != 0;
+@@ -69,3 +82,19 @@
+         }
+     }
+ };
++
++// Restrict the host's SPIR-V 1.3 operations to stages the bridge can
++// execute. Do not infer support from API version or from another GPU.
++inline SubgroupLimits subgroup_limits(const VkPhysicalDeviceSubgroupProperties& host, bool compute) {
++    constexpr u32 core_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
++        VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
++        VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
++        VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
++    const u32 stages = host.supportedStages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
++                                               (compute ? VK_SHADER_STAGE_COMPUTE_BIT : 0u));
++    const auto size = host.subgroupSize, ops = host.supportedOperations & core_ops;
++    if (!size || size > 128 || (size & (size - 1)) || !stages || !(ops & VK_SUBGROUP_FEATURE_BASIC_BIT) ||
++        (compute && !(stages & VK_SHADER_STAGE_COMPUTE_BIT)) || ((ops & VK_SUBGROUP_FEATURE_QUAD_BIT) && size < 4))
++        return {};
++    return {size, stages, ops, (ops & VK_SUBGROUP_FEATURE_QUAD_BIT) && host.quadOperationsInAllStages};
++}

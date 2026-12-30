@@ -113,6 +113,7 @@ int main() {
             EXPECT(std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_VARIABLE_POINTERS_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_DEVICE_GROUP_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME));
@@ -268,7 +269,7 @@ int main() {
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS);
     bool maintenance1 = false, maintenance2 = false, storageClass = false, countDraws = false;
     bool requirements = false, dedicated = false, bind2 = false;
-    bool groupDevice = false, swap = false;
+    bool groupDevice = false, swap = false, relaxed = false, pointers = false;
     bool storage16 = false, storage8 = false, arithmetic = false, multiview = false, pass2 = false;
     bool list = false, mutableSwap = false, maintenance3 = false, templates = false, push = false;
     if (count) {
@@ -286,6 +287,12 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_DEVICE_GROUP_EXTENSION_NAME)) {
                 EXPECT(!groupDevice && e.specVersion == VK_KHR_DEVICE_GROUP_SPEC_VERSION);
                 groupDevice = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_RELAXED_BLOCK_LAYOUT_EXTENSION_NAME)) {
+                EXPECT(!relaxed && e.specVersion == VK_KHR_RELAXED_BLOCK_LAYOUT_SPEC_VERSION);
+                relaxed = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_VARIABLE_POINTERS_EXTENSION_NAME)) {
+                EXPECT(!pointers && e.specVersion == VK_KHR_VARIABLE_POINTERS_SPEC_VERSION);
+                pointers = true;
             } else if (!std::strcmp(e.extensionName, VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME)) {
                 EXPECT(!draw && e.specVersion == VK_KHR_SHADER_DRAW_PARAMETERS_SPEC_VERSION);
                 draw = true;
@@ -594,6 +601,50 @@ int main() {
     }
     LOAD(vkGetPhysicalDeviceFeatures2KHR);
     LOAD(vkGetPhysicalDeviceProperties2KHR);
+    // A properties2 query cannot turn a Vulkan 1.0 ICD into a 1.1 device.
+    // Output structures unknown to this version must remain untouched.
+    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    subgroup.subgroupSize = subgroup.supportedStages = subgroup.supportedOperations = subgroup.quadOperationsInAllStages = ~0u;
+    VkPhysicalDeviceProperties2 propertiesQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup};
+    vkGetPhysicalDeviceProperties2KHR(gpu, &propertiesQuery);
+    EXPECT(propertiesQuery.pNext == &subgroup && !subgroup.pNext && subgroup.subgroupSize == ~0u);
+    EXPECT(subgroup.supportedStages == ~0u && subgroup.supportedOperations == ~0u && subgroup.quadOperationsInAllStages == ~0u);
+    VkPhysicalDeviceVariablePointersFeatures variable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES};
+    variable.variablePointersStorageBuffer = variable.variablePointers = ~0u;
+    VkPhysicalDeviceFeatures2 pointerQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &variable};
+    vkGetPhysicalDeviceFeatures2KHR(gpu, &pointerQuery);
+    EXPECT(pointerQuery.pNext == &variable && !variable.pNext && variable.variablePointersStorageBuffer == pointers);
+    EXPECT(variable.variablePointers <= variable.variablePointersStorageBuffer && (!pointers || storageClass));
+    std::printf("Relaxed layout %u, variable pointers %u%u\n", unsigned(relaxed),
+                variable.variablePointersStorageBuffer, variable.variablePointers);
+    const char* pointerNames[]{VK_KHR_VARIABLE_POINTERS_EXTENSION_NAME, VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_EXTENSION_NAME};
+    di.ppEnabledExtensionNames = pointerNames;
+    di.enabledExtensionCount = 1;
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    di.pNext = &variable;
+    const auto full = variable.variablePointers;
+    variable.variablePointersStorageBuffer = 1;
+    di.enabledExtensionCount = 0;
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
+    if (pointers) {
+        di.enabledExtensionCount = 2;
+        for (unsigned i = 0; i < 4; ++i) {
+            variable.variablePointersStorageBuffer = i & 1;
+            variable.variablePointers = i >> 1;
+            const bool valid = !variable.variablePointers || (full && variable.variablePointersStorageBuffer);
+            auto status = vkCreateDevice(gpu, &di, nullptr, &dev);
+            EXPECT(status == (valid ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT));
+            if (status == VK_SUCCESS) destroy(dev, nullptr);
+        }
+    }
+    di.pNext = nullptr;
+    const char* relaxedExt = VK_KHR_RELAXED_BLOCK_LAYOUT_EXTENSION_NAME;
+    di.enabledExtensionCount = 1;
+    di.ppEnabledExtensionNames = &relaxedExt;
+    if (relaxed) {
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        destroy(dev, nullptr);
+    } else EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     struct FeatureGuard {
         VkPhysicalDeviceMultiviewFeatures f;
         uint32_t guard;
