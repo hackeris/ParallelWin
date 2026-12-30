@@ -1,0 +1,295 @@
+diff --git a/driver/common/desktop_damage.hpp b/driver/common/desktop_damage.hpp
+--- a/driver/common/desktop_damage.hpp
++++ b/driver/common/desktop_damage.hpp
+@@ -32,18 +32,70 @@
+     DamageRect bounds;
+ };
+ 
++template<unsigned Limit>
++struct RectSet {
++    std::array<DamageRect, Limit> rects{};
++    unsigned count = 0;
++
++    // Merge transitively. The compositor and the XOR caret must never see
++    // overlapping rectangles. The caller retains the bounding box on overflow.
++    bool add(DamageRect area) {
++        for (unsigned j = 0; j < count;) {
++            const auto& rect = rects[j];
++            if (area.left >= rect.right || area.right <= rect.left ||
++                area.top >= rect.bottom || area.bottom <= rect.top) {
++                ++j;
++                continue;
++            }
++            area.left = std::min(area.left, rect.left);
++            area.top = std::min(area.top, rect.top);
++            area.right = std::max(area.right, rect.right);
++            area.bottom = std::max(area.bottom, rect.bottom);
++            rects[j] = rects[--count];
++            j = 0;
++        }
++        if (count == Limit) return false;
++        rects[count++] = area;
++        return true;
++    }
++};
++
++inline constexpr unsigned kFrameRects = 4;
++using FrameDamage = RectSet<kFrameRects>;
++using DamageRegions = RectSet<kHistoryFrames>;
++
++// Preserve the original header and bounds so a display which only knows
++// PND1 still gets all changed pixels. A zero count means use the bounds.
++inline constexpr uint32_t kRegionsMagic = 0x31475250;  // PRG1
+ struct DamageHistory {
+     uint32_t magic, reserved;
+     // Odd while the producer is writing pixels or publishing a new frame.
+     uint64_t epoch;
+     DamageUpdate updates[kHistoryFrames];
++    FrameDamage parts[kHistoryFrames];
+ };
+ static_assert(sizeof(FrameHeader) + sizeof(DamageHistory) <= 4096);
+ 
+-struct DamageRegions {
+-    std::array<DamageRect, kHistoryFrames> rects;
+-    unsigned count = 0;
+-};
++inline void store_parts(FrameDamage& out, const FrameDamage& parts) {
++    for (unsigned i = 0; i < parts.count; ++i) {
++        const auto& p = parts.rects[i];
++        auto& r = out.rects[i];
++        __atomic_store_n(&r.left, p.left, __ATOMIC_RELAXED);
++        __atomic_store_n(&r.top, p.top, __ATOMIC_RELAXED);
++        __atomic_store_n(&r.right, p.right, __ATOMIC_RELAXED);
++        __atomic_store_n(&r.bottom, p.bottom, __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&out.count, parts.count, __ATOMIC_RELAXED);
++}
++
++inline DamageRect load_rect(const DamageRect& area) {
++    return {
++        __atomic_load_n(&area.left, __ATOMIC_RELAXED),
++        __atomic_load_n(&area.top, __ATOMIC_RELAXED),
++        __atomic_load_n(&area.right, __ATOMIC_RELAXED),
++        __atomic_load_n(&area.bottom, __ATOMIC_RELAXED),
++    };
++}
+ 
+ // A recycled native buffer needs the changes since its own version. An empty
+ // result requires a full copy. Keep disconnected areas separate.
+@@ -55,28 +107,19 @@
+         const uint64_t seq = from + i;
+         const auto& update = history.updates[seq % kHistoryFrames];
+         if (__atomic_load_n(&update.sequence, __ATOMIC_RELAXED) != seq) return {};
+-        DamageRect area{
+-            __atomic_load_n(&update.bounds.left, __ATOMIC_RELAXED),
+-            __atomic_load_n(&update.bounds.top, __ATOMIC_RELAXED),
+-            __atomic_load_n(&update.bounds.right, __ATOMIC_RELAXED),
+-            __atomic_load_n(&update.bounds.bottom, __ATOMIC_RELAXED),
+-        };
+-        if (!area.fits(width, height)) return {};
+-        for (unsigned j = 0; j < regions.count;) {
+-            const auto& rect = regions.rects[j];
+-            if (area.left >= rect.right || area.right <= rect.left ||
+-                area.top >= rect.bottom || area.bottom <= rect.top) {
+-                ++j;
+-                continue;
+-            }
+-            area.left = std::min(area.left, rect.left);
+-            area.top = std::min(area.top, rect.top);
+-            area.right = std::max(area.right, rect.right);
+-            area.bottom = std::max(area.bottom, rect.bottom);
+-            regions.rects[j] = regions.rects[--regions.count];
+-            j = 0;
++        const auto bounds = load_rect(update.bounds);
++        if (!bounds.fits(width, height)) return {};
++        const auto& parts = history.parts[seq % kHistoryFrames];
++        unsigned n = history.reserved == kRegionsMagic ? __atomic_load_n(&parts.count, __ATOMIC_RELAXED) : 0;
++        if (n < 2 || n > kFrameRects) {
++            if (!regions.add(bounds)) return {};
++            continue;
+         }
+-        regions.rects[regions.count++] = area;
++        for (unsigned j = 0; j < n; ++j) {
++            const auto area = load_rect(parts.rects[j]);
++            if (!area.fits(bounds.right, bounds.bottom) || area.left < bounds.left || area.top < bounds.top ||
++                !regions.add(area)) return {};
++        }
+     }
+     return regions;
+ }
+diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
+--- a/kernel/src/win32k/host.cpp
++++ b/kernel/src/win32k/host.cpp
+@@ -439,8 +439,51 @@
+     return blank;
+ }
+ 
+-void compose(const Rect& dirty) {
+-    Rects left{dirty};
++// Match the desktop's maximized-window expansion for each region, then
++// merge again to keep them disjoint. Damage is already in screen pixels.
++pnt_desktop::FrameDamage separate_damage(const pnt_desktop::FrameDamage& pending, const Rect& dirty, const Rect& work) {
++    pnt_desktop::FrameDamage parts;
++    for (unsigned i = 0; i < pending.count; ++i) {
++        auto r = pending.rects[i];
++        if (r.left <= work.left + 1) r.left = 0;
++        if (r.right >= work.right - 1) r.right = g_w;
++        if (!r.fits(g_w, g_h) || !parts.add(r)) return {};
++    }
++    // draw_caret XORs the entire caret inside dirty once. Restore those
++    // pixels first even when the caret falls in a gap between the regions.
++    Rect caret;
++    if (session_has(SLOT_CARET) && caret_position(caret)) {
++        const auto r = intersect(dirty, caret);
++        if (!r.empty() && !parts.add({r.left, r.top, r.right, r.bottom})) return {};
++    }
++    if (parts.count < 2) return {};
++    Rect hull{};
++    i64 saved = i64(dirty.width()) * dirty.height();
++    for (unsigned i = 0; i < parts.count; ++i) {
++        const auto& p = parts.rects[i];
++        const Rect r{p.left, p.top, p.right, p.bottom};
++        hull = unite(hull, r);
++        saved -= i64(r.width()) * r.height();
++    }
++    if (hull.left != dirty.left || hull.top != dirty.top || hull.right != dirty.right || hull.bottom != dirty.bottom)
++        return {};
++    // Avoid extra clipping of non-client areas for closely spaced damage.
++    if (saved < 128 * 128) return {};
++    return parts;
++}
++
++// Keep the usual one-pass z-order walk. Only the initial list changes.
++void compose(const Rect& dirty, const pnt_desktop::FrameDamage* parts = nullptr) {
++    Rects left;
++    if (parts && parts->count) {
++        left.reserve(parts->count);
++        for (unsigned i = 0; i < parts->count; ++i) {
++            const auto& p = parts->rects[i];
++            left.push_back(Rect{p.left, p.top, p.right, p.bottom});
++        }
++    } else {
++        left.push_back(dirty);
++    }
+     struct Later { Window* w; Rects r; Rect frame; };
+     std::vector<Later> later;
+     if (ready()) {
+@@ -765,7 +808,7 @@
+         }
+         if (!c->view && (c->fresh || other)) send_frame(*c, kFrameFd, g_w, g_h);
+         if (c->view && c->fresh && c->frame) send_frame(*c, c->memory, c->frame_w, c->frame_h);
+-        if (c->fresh || (other && !c->view)) display().dirty = Rect{0, 0, g_w, g_h};
++        if (c->fresh || (other && !c->view)) display().redraw_screen(g_w, g_h);
+         c->fresh = false;
+     }
+ }
+@@ -913,6 +956,7 @@
+         const i64 began = now_us();
+         u32 seen = ev->seq.load();
+         Rect dirty;
++        pnt_desktop::FrameDamage parts;
+         std::vector<std::string> lines;
+         std::vector<std::shared_ptr<Client>> all = clients();
+         std::map<Client*, std::vector<std::string>> own;
+@@ -922,7 +966,11 @@
+             UserGuard g;
+             arrange(all);
+             if (g_waits && now_ms() >= g_waits) g_waits = 0, damage(Rect{0, 0, screen_w(), screen_h()});
+-            if (now_ms() >= display().not_before) std::swap(dirty, display().dirty);
++            if (now_ms() >= display().not_before) {
++                std::swap(dirty, display().dirty);
++                if (unseen.empty() && display().parts.count > 1) parts = display().parts;
++                display().parts.count = 0;
++            }
+             dirty = intersect(dirty, Rect{0, 0, g_w, g_h});
+             // Views first, then the screen: it is not composed while nobody looks.
+             for (auto& c : all) {
+@@ -967,12 +1015,13 @@
+                     const Rect work = work_area();
+                     if (dirty.left <= work.left + 1) dirty.left = 0;
+                     if (dirty.right >= work.right - 1) dirty.right = g_w;
+-                }
++                    if (parts.count) parts = separate_damage(parts, dirty, work);
++                } else parts.count = 0;
+ #ifdef __OHOS__
+                 __atomic_fetch_add(&h->damage.epoch, 1, __ATOMIC_ACQ_REL);
+ #endif
+                 if (drawn) drawn->before(g_to.pixels, g_w, g_h, 0, dirty);
+-                compose(dirty);
++                compose(dirty, &parts);
+                 if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
+             }
+         }
+@@ -984,7 +1033,9 @@
+             __atomic_store_n(&h->height, static_cast<u32>(g_h), __ATOMIC_RELAXED);
+             __atomic_store_n(&h->stride, static_cast<u32>(g_w * 4), __ATOMIC_RELAXED);
+             const u64 sequence = h->frames.load(std::memory_order_relaxed) + 1;
+-            auto& update = h->damage.updates[sequence % pnt_desktop::kHistoryFrames];
++            const auto slot = sequence % pnt_desktop::kHistoryFrames;
++            auto& update = h->damage.updates[slot];
++            pnt_desktop::store_parts(h->damage.parts[slot], parts);
+             __atomic_store_n(&update.bounds.left, dirty.left, __ATOMIC_RELAXED);
+             __atomic_store_n(&update.bounds.top, dirty.top, __ATOMIC_RELAXED);
+             __atomic_store_n(&update.bounds.right, dirty.right, __ATOMIC_RELAXED);
+@@ -1451,6 +1502,7 @@
+ #ifdef __OHOS__
+     fh->damage = {};
+     fh->damage.magic = pnt_desktop::kDamageMagic;
++    fh->damage.reserved = pnt_desktop::kRegionsMagic;
+ #endif
+     std::thread([] { keep_time(g_time_step); }).detach();
+     if (!socket.empty()) {
+diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
+--- a/kernel/src/win32k/paint.cpp
++++ b/kernel/src/win32k/paint.cpp
+@@ -36,7 +36,13 @@
+     Display& s = display();
+     bool first = s.dirty.empty();
+     s.dirty = unite(s.dirty, r);
+-    if (first) s.ev.notify_all();
++    if (first) {
++        s.parts.rects[0] = {r.left, r.top, r.right, r.bottom};
++        s.parts.count = 1;
++        s.ev.notify_all();
++    } else if (s.parts.count && !s.parts.add({r.left, r.top, r.right, r.bottom})) {
++        s.parts.count = 0;  // over budget: keep accumulating the bounds until publication
++    }
+ }
+ 
+ Rect shadow_bounds(Rect r) {
+diff --git a/kernel/src/win32k/view.cpp b/kernel/src/win32k/view.cpp
+--- a/kernel/src/win32k/view.cpp
++++ b/kernel/src/win32k/view.cpp
+@@ -47,7 +47,7 @@
+     display().h = h;
+     display().dpi = g_config.dpi;
+     paint_background(w, h);
+-    display().dirty = Rect{0, 0, w, h};
++    display().redraw_screen(w, h);
+ }
+ 
+ void resize_screen(i32 w, i32 h) {
+diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -3,6 +3,7 @@
+ #include <map>
+ #include <memory>
+ 
++#include "../../../driver/common/desktop_damage.hpp"
+ #include "gdi.hpp"
+ #include "internal.hpp"
+ #include "session.hpp"
+@@ -558,6 +559,12 @@
+     u32 mode_bits = 32;         // what it hears of the colors: they stay as they are
+     i32 own_w = 0, own_h = 0;   // the size without it
+     Rect dirty;
++    // Protected together by UserGuard. Empty parts always mean the whole dirty rectangle.
++    pnt_desktop::FrameDamage parts;
++    void redraw_screen(i32 width, i32 height) {
++        dirty = Rect{0, 0, width, height};
++        parts.count = 0;
++    }
+     u64 not_before = 0;  // in now_ms(): a window has a new size, and is about to paint itself for it
+     ShmEvent ev;
+     u64 background = 0, background_size = 0;  // the desktop's own pixels

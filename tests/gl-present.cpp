@@ -4,7 +4,9 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <GL/wglext.h>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #ifdef USE_SDL
@@ -89,6 +91,68 @@ struct Color {
 };
 constexpr Color palette[]{{230, 18, 41, 0}, {17, 201, 63, 79}, {45, 57, 221, 193}, {247, 189, 16, 255}};
 
+void quad(Color c) {
+    glColor4ub(c.r, c.g, c.b, c.a);
+    glBegin(GL_TRIANGLE_STRIP);
+    glVertex2f(-1, -1);
+    glVertex2f(1, -1);
+    glVertex2f(-1, 1);
+    glVertex2f(1, 1);
+    glEnd();
+}
+template <typename T> T proc(const char* name) {
+#ifdef USE_SDL
+    const auto address = reinterpret_cast<INT_PTR>(SDL_GL_GetProcAddress(name));
+#else
+    const auto address = reinterpret_cast<INT_PTR>(wglGetProcAddress(name));
+#endif
+    if (address == -1 || (address >= 0 && address < 4)) {
+        std::printf("missing %s\n", name);
+        std::exit(2);
+    }
+    return reinterpret_cast<T>(address);
+}
+BYTE linear(BYTE c) {
+    const auto value = c / 255.;
+    const auto decoded = value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+    return static_cast<BYTE>(std::round(decoded * 255));
+}
+
+// The default drawable is linear RGBA8. Keep sRGB decoding separate from
+// the final copy to the presentation target, and never convert alpha.
+bool blit(int frame, int width, int height) {
+    auto gen = proc<PFNGLGENFRAMEBUFFERSPROC>("glGenFramebuffers");
+    auto bind = proc<PFNGLBINDFRAMEBUFFERPROC>("glBindFramebuffer");
+    auto attach = proc<PFNGLFRAMEBUFFERTEXTURE2DPROC>("glFramebufferTexture2D");
+    auto status = proc<PFNGLCHECKFRAMEBUFFERSTATUSPROC>("glCheckFramebufferStatus");
+    auto copy = proc<PFNGLBLITFRAMEBUFFERPROC>("glBlitFramebuffer");
+    auto remove = proc<PFNGLDELETEFRAMEBUFFERSPROC>("glDeleteFramebuffers");
+    GLuint source{}, fbo{};
+    Color pixels[4]{};
+    for (int i = 0; i < 4; ++i) pixels[i] = palette[(frame + i) % 4];
+    glGenTextures(1, &source);
+    glBindTexture(GL_TEXTURE_2D, source);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    gen(1, &fbo);
+    bind(GL_READ_FRAMEBUFFER, fbo);
+    attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    const bool complete = status(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (frame == 3) glEnable(GL_FRAMEBUFFER_SRGB);
+    // Blit reverses Y. The per-channel color mask must not affect it.
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    if (complete) copy(0, 0, 2, 2, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    bind(GL_READ_FRAMEBUFFER, 0);
+    remove(1, &fbo);
+    glDeleteTextures(1, &source);
+    return complete && glGetError() == GL_NO_ERROR;
+}
+
 bool check(Window& window, int frame) {
     RECT client{};
     if (!GetClientRect(window.hwnd, &client)) return false;
@@ -104,29 +168,34 @@ bool check(Window& window, int frame) {
     for (int i = 0; i < 4; ++i) {
         const int left = i & 1 ? width / 2 : 0, right = i & 1 ? width : width / 2;
         const int top = i & 2 ? height / 2 : 0, bottom = i & 2 ? height : height / 2;
-        const auto c = palette[(i + frame) % 4];
+        auto c = palette[(i + frame) % 4];
+        if (frame == 3) c = {linear(c.r), linear(c.g), linear(c.b), c.a};
         points[i] = {(left + right) / 2, (top + bottom) / 2, c};
-        glScissor(left, height - bottom, right - left, bottom - top);
-        glColor4ub(c.r, c.g, c.b, c.a);
-        glBegin(GL_TRIANGLE_STRIP);
-        glVertex2f(-1, -1);
-        glVertex2f(1, -1);
-        glVertex2f(-1, 1);
-        glVertex2f(1, 1);
-        glEnd();
+        if (frame < 2) {
+            glScissor(left, height - bottom, right - left, bottom - top);
+            glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_TRUE);
+            quad({c.r, 0, 0, c.a});
+            glColorMask(GL_FALSE, GL_TRUE, GL_TRUE, GL_FALSE);
+            quad({0, c.g, c.b, 0});
+        }
     }
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisable(GL_SCISSOR_TEST);
+    if (frame >= 2 && !blit(frame, width, height)) return false;
     glReadBuffer(GL_BACK);
-    for (const auto& p : points) {
+    for (auto& p : points) {
         Color rgba{};
         DWORD argb = 0;
         glReadPixels(p.x, height - 1 - p.y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &rgba);
         glReadPixels(p.x, height - 1 - p.y, 1, 1, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, &argb);
-        if (rgba.argb() != p.want.argb() || argb != p.want.argb()) {
+        const int tolerance = frame == 3 ? 1 : 0;
+        if (rgba.argb() != argb || rgba.a != p.want.a || std::abs(rgba.r - p.want.r) > tolerance ||
+            std::abs(rgba.g - p.want.g) > tolerance || std::abs(rgba.b - p.want.b) > tolerance) {
             std::printf("GL readback frame=%d at=%d,%d got=%08lx/%08lx wanted=%08lx error=%04x\n", frame, p.x, p.y,
                         rgba.argb(), argb, p.want.argb(), glGetError());
             return false;
         }
+        p.want = rgba;  // The desktop must still match the GL samples byte for byte.
     }
     if (glGetError() != GL_NO_ERROR || !window.swap()) return false;
     window.pump();

@@ -12,7 +12,7 @@
 
 这些路径共享桌面上屏环节。测试时分别核对设备名称、离屏像素和窗口内容。应用自带的 DLL 可能改变渲染路径，验证系统驱动时请用干净的测试目录。
 
-Vulkan 窗口优先让 GPU 直接把交换链图像写入鸿蒙原生缓冲区。每条交换链有独立的缓冲区，win32k 在 GPU 完成并同步缓存后读取像素，省去渲染进程向共享文件的整帧复制。窗口绘制和桌面合成仍由 CPU 参与。原生缓冲区分配、导入或映射失败时，驱动回退到普通读回路径，优先选择带 CPU 缓存的内存。
+Vulkan 窗口优先让 GPU 直接把交换链图像写入鸿蒙原生缓冲区。每条交换链有独立的缓冲区，win32k 在 GPU 完成并同步缓存后将画面排队呈现。应用可以在等待垂直同步时准备下一帧，写入同一缓冲区之前会等待读取结束。窗口绘制和桌面合成仍由 CPU 参与。原生缓冲区分配、导入或映射失败时，驱动回退到普通读回路径，优先选择带 CPU 缓存的内存。
 
 ## 基础绘制和上屏
 
@@ -44,7 +44,11 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 
 在[构建环境](build.md#构建环境)中运行 `python3 tests/drivers.py build`，把 `out/driver-tests` 整个目录复制到测试 Windows，执行 `run.cmd`。将生成的 `report.txt` 复制回构建机，运行 `python3 tests/drivers.py check report.txt`。检查器核对每组程序、运行模式、退出码和预期结果，也会拒绝中断或拼接的报告。
 
-窗口测试期间请保持桌面在前台。`vulkan-dual-window` 同时呈现两个窗口，销毁其中一条交换链后继续核对另一条的像素。`gl-present` 对照 OpenGL 读回、窗口像素和桌面截图，并在调整窗口尺寸后重测。`d3d11-constant-window` 检查局部常量缓冲区的可见范围和越界读零，`d3d11-descriptors` 与 `gl-stage-textures` 检查切换绘制资源后使用的绑定是否正确。
+窗口测试期间请保持桌面在前台。
+
+- `vulkan-dual-window` 同时呈现两个窗口，销毁其中一条交换链后继续核对另一条的像素。
+- `gl-present` 对照 OpenGL 读回、窗口像素和桌面截图，并在调整窗口尺寸后重测。`gl-cover` 验证遮挡和恢复，`gl-sparse` 验证相距较远的 OpenGL 和 GDI 窗口同时更新。
+- `d3d11-constant-window` 检查局部常量缓冲区的可见范围和越界读零。`d3d11-descriptors` 与 `gl-stage-textures` 检查切换绘制资源后使用的绑定是否正确。
 
 ### Wine Direct3D 11 测试
 
@@ -60,9 +64,11 @@ python3 tests/wine-d3d11.py build
 
 先按[构建说明](build.md#构建-direct3d-12-实验组件)打包并安装实验 HAP，在 Windows 中启用图形加速。将 `out/d3d12/aarch64` 或 `out/d3d12/x86_64` 复制到测试目录，两种架构分开放置。保持两个 DLL、测试程序及着色器同目录，避免覆盖系统 DLL。
 
-- `pw12.exe` 验证设备、队列、资源和同步。`pw12-draw.exe` 进一步验证顶点、索引、深度、混合、纹理和常量缓冲。每次运行后查看同目录的 `pw12.log`。
-- `flip.exe` 检查窗口呈现、缓冲轮转、格式切换和尺寸改变，成功时输出 `D3D12_DXGI_OK`。
-- `python3 tests/d3d12/build-hello.py` 构建微软的 HelloTriangle、HelloTexture、HelloFrameBuffering 和 HelloConstBuffers。在 `out/d3d12-hello` 各示例的架构目录中运行 `check-hello.exe`，它会启动示例并独立检查窗口像素。离线构建可指定 `DIRECTX_SAMPLES_SRC` 和 `DIRECTX_HEADERS_SRC`。
+呈现时，vkd3d 将交换链图像复制到与 win32k 共享的鸿蒙原生缓冲区，GPU 按实际行宽写入。这样可以省去 CPU 逐行去除填充和复制整帧的步骤。设备或组件不支持共享时，使用 D3D12 读回堆。两条路径都会等待 GPU 完成，再将画面绘制到窗口。
+
+- `pw12.exe` 验证设备、队列、资源和同步。`pw12-draw.exe` 进一步验证绘制、多个渲染目标、描述符复制、资源复制和命令包复用。每次运行后查看同目录的 `pw12.log`。
+- `flip.exe` 检查窗口呈现、缓冲轮转、格式切换和尺寸改变，成功时输出 `D3D12_DXGI_OK`。运行 `flip.exe --bench` 可在 1281×721 下检查非对齐行宽，预热后测量 160 次关闭垂直同步的 `Present` 和 `Present1` 调用。报告的毫秒数只覆盖这些调用，实际显示帧率需在宿主端测量。
+- `python3 tests/d3d12/build-hello.py` 构建微软的 HelloTriangle、HelloTexture、HelloFrameBuffering、HelloConstBuffers 和 HelloBundles。在 `out/d3d12-hello` 各示例的架构目录中运行 `check-hello.exe`，它会启动示例并独立检查窗口像素。离线构建可指定 `DIRECTX_SAMPLES_SRC` 和 `DIRECTX_HEADERS_SRC`。
 - `python3 tests/d3d12/build-imgui.py` 构建 Dear ImGui 的 Win32 示例和离屏测试，也可用 `IMGUI_SRC` 指定源码目录。在 `out/d3d12-imgui` 的对应架构目录中运行 `gui.exe`，检查 `gui.log`，再运行 `imgui.exe` 验证输入、拖动和颜色变化。
 
 硬件路径目前只覆盖部分命令和资源组合。样例通过不能推断完整特性级别或游戏兼容性。普通应用无需安装这些 DLL。

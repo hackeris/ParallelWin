@@ -1,0 +1,61 @@
+diff --git a/driver/glicd/main.cpp b/driver/glicd/main.cpp
+--- a/driver/glicd/main.cpp
++++ b/driver/glicd/main.cpp
+@@ -109,12 +109,12 @@
+     RECT r{};
+     GetClientRect(window, &r);
+     const int w = r.right > 0 ? r.right : 1, h = r.bottom > 0 ? r.bottom : 1;
+-    if (color && w == width && h == height) return true;
+-    if (IsIconic(window) && color) return true;  // it comes back with the size it had
++    if (w == width && h == height) return true;
++    if (IsIconic(window) && width && height) return true;  // it comes back with the size it had
+     d.context->OMSetRenderTargets(0, nullptr, nullptr);
+     forget(d);
+     target.reset(), view.reset(), depth_view.reset(), depth_seen.reset(), color.reset(), depth.reset();
+-    width = w, height = h;
++    width = height = 0;  // leave it unfitted on failure so that the next attempt can retry
+     D3D11_TEXTURE2D_DESC t{};
+     t.Width = w, t.Height = h, t.MipLevels = t.ArraySize = 1, t.SampleDesc.Count = 1;
+     t.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+@@ -132,18 +132,33 @@
+             FAILED(d.device->CreateShaderResourceView(depth.get(), &v, depth_seen.put())))
+             return false;
+     }
+-    if (chain) return SUCCEEDED(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0));
+-    DXGI_SWAP_CHAIN_DESC c{};
+-    c.BufferDesc.Width = w, c.BufferDesc.Height = h, c.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+-    c.SampleDesc.Count = 1, c.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, c.BufferCount = 1;
+-    c.OutputWindow = window, c.Windowed = TRUE;
+-    if (FAILED(d.factory->CreateSwapChain(d.device.get(), &c, chain.put()))) return false;
+-    d.factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
++    if (chain) {
++        if (FAILED(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)) &&
++            FAILED(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0)))
++            return false;
++    } else {
++        DXGI_SWAP_CHAIN_DESC c{};
++        c.BufferDesc.Width = w, c.BufferDesc.Height = h;
++        c.SampleDesc.Count = 1, c.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, c.BufferCount = 1;
++        c.OutputWindow = window, c.Windowed = TRUE;
++        // GL draws, blits and reads from the same RGBA8 texture as before.
++        // Only the final upside-down copy goes to the window's native BGRA layout.
++        constexpr UINT needed = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_RENDER_TARGET;
++        UINT supported = 0;
++        c.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        if (FAILED(d.device->CheckFormatSupport(c.BufferDesc.Format, &supported)) || (supported & needed) != needed ||
++            FAILED(d.factory->CreateSwapChain(d.device.get(), &c, chain.put()))) {
++            c.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++            if (FAILED(d.factory->CreateSwapChain(d.device.get(), &c, chain.put()))) return false;
++        }
++        d.factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
++    }
++    width = w, height = h;
+     return true;
+ }
+ 
+ void Surface::present(Device& d) {
+-    if (!chain || !view) return;
++    if (!width || !height || !chain || !view) return;
+     Com<ID3D11Texture2D> back;
+     Com<ID3D11RenderTargetView> to;
+     if (FAILED(chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(back.put()))) ||
