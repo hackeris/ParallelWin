@@ -1,0 +1,63 @@
+diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
+--- a/kernel/src/win32k/paint.cpp
++++ b/kernel/src/win32k/paint.cpp
+@@ -126,9 +126,17 @@
+ // before calling it. A nested query can inspect the region without recursively erasing it.
+ // Validation or fresh invalidation from the callback supersedes the original request.
+ static bool erase_update(Call& c, Window* w, const Rect& u) {
+-    if (w->erase != EraseState::Pending || u.empty()) return false;
++    const bool pending = w->erase == EraseState::Pending && !u.empty();
++    // WM_NCPAINT precedes WM_ERASEBKGND and can itself call GetUpdateRect.
++    // Reserve both messages before entering either callback.
++    if (pending) w->erase = EraseState::Dispatching;
++    const bool frame = w->ncpaint;
++    if (frame) {
++        paint_frame(c, w);
++        if (w->dead) return true;
++    }
++    if (!pending) return frame;
+     u64 hdc = window_dc(w, false, &u);
+-    w->erase = EraseState::Dispatching;
+     u64 done = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0);
+     release_dc(hdc);
+     if (!w->dead && w->erase == EraseState::Dispatching)
+@@ -140,13 +148,11 @@
+ // window is shown, moved or sized; dialogs that take WM_PAINT themselves rely on it.
+ void erase_now(Call& c, Window* w) {
+     if (!w || w->dead || !w->visible()) return;
+-    if (w->erase == EraseState::Pending && w->tid == w32(c).tid && really_visible(w)) {
++    if ((w->ncpaint || w->erase == EraseState::Pending) && w->tid == w32(c).tid && really_visible(w)) {
+         Rect u = intersect(w->update, w->client());
+-        if (!u.empty()) {
+-            repaint_children(w, u);
+-            erase_update(c, w, u);
+-            if (w->dead) return;
+-        }
++        if (w->erase == EraseState::Pending) repaint_children(w, u);
++        erase_update(c, w, u);
++        if (w->dead) return;
+     }
+     std::vector<Window*> kids;
+     for (Window* k = w->first_child(); k; k = k->next()) kids.push_back(k);
+diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
+--- a/kernel/src/win32k/dc.cpp
++++ b/kernel/src/win32k/dc.cpp
+@@ -475,13 +475,15 @@
+ // Both BeginPaint and DefWindowProc consume the old update region before calling the
+ // window procedure. A new invalidation from WM_ERASEBKGND belongs to a later paint.
+ static u64 begin_paint(Call& c, Window* w, u64 ps, bool keep_dc) {
++    // WM_NCPAINT may query or invalidate the client. Take the old region
++    // first so that nested calls only see work added by the callback.
++    Rect upd = intersect(w->update, w->client());
++    EraseState request = w->erase;
++    w->set_update(Rect{});
+     if (w->ncpaint) {
+         paint_frame(c, w);
+         if (w->dead) return 0;
+     }
+-    Rect upd = intersect(w->update, w->client());
+-    EraseState request = w->erase;
+-    w->set_update(Rect{});
+     repaint_children(w, upd);
+     const bool pending = request == EraseState::Pending && !upd.empty();
+     if (!keep_dc && !pending) return 0;
