@@ -16,7 +16,8 @@
 #define LOAD(fn) auto fn = reinterpret_cast<PFN_##fn>(proc(instance, #fn)); EXPECT(fn)
 #define DEVICE(fn) auto fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn)); EXPECT(fn)
 
-int main() {
+int main(int argc,char** argv) {
+    const bool pass2=argc>1&&!std::strcmp(argv[1],"renderpass2");
     std::setbuf(stdout,nullptr);
 #ifdef _WIN32
     const auto dll=LoadLibraryW(L"vulkan-1.dll");
@@ -73,13 +74,21 @@ int main() {
     const VkFormat format=VK_FORMAT_R8G8B8A8_UNORM;
     const auto srcUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     const bool maintenance=has(VK_KHR_MAINTENANCE_2_EXTENSION_NAME);
+    if(pass2&&!maintenance) {
+        EXPECT(!has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME));
+        std::puts("Multiview OK (render pass 2 unavailable)");
+        vkDestroyInstance(instance,nullptr);
+        return 0;
+    }
+    if(pass2)EXPECT(has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME));
     const float priority=1;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueCount=1;qi.pQueuePriorities=&priority;
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
-    const char* extensions[]={VK_KHR_MULTIVIEW_EXTENSION_NAME,VK_KHR_MAINTENANCE_2_EXTENSION_NAME};
-    di.enabledExtensionCount=maintenance?2:1;di.ppEnabledExtensionNames=extensions;
+    const char* extensions[]={VK_KHR_MULTIVIEW_EXTENSION_NAME,VK_KHR_MAINTENANCE_2_EXTENSION_NAME,
+                              VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME};
+    di.enabledExtensionCount=pass2?3:maintenance?2:1;di.ppEnabledExtensionNames=extensions;
     VkPhysicalDeviceFeatures enabled{};
     enabled.occlusionQueryPrecise=f.features.occlusionQueryPrecise;
     mv.multiviewGeometryShader=mv.multiviewTessellationShader=VK_FALSE;
@@ -318,7 +327,40 @@ int main() {
     rp.attachmentCount=3;rp.pAttachments=descriptions;rp.subpassCount=3;rp.pSubpasses=sub;
     rp.dependencyCount=4;rp.pDependencies=deps;
     VkRenderPass pass{};
-    OK(vkCreateRenderPass(device,&rp,nullptr,&pass));
+    auto getProc=[&](const char* name) {return vkGetDeviceProcAddr(device,name);};
+    auto begin2=reinterpret_cast<PFN_vkCmdBeginRenderPass2KHR>(getProc("vkCmdBeginRenderPass2KHR"));
+    auto next2=reinterpret_cast<PFN_vkCmdNextSubpass2KHR>(getProc("vkCmdNextSubpass2KHR"));
+    auto end2=reinterpret_cast<PFN_vkCmdEndRenderPass2KHR>(getProc("vkCmdEndRenderPass2KHR"));
+    if(pass2) {
+        DEVICE(vkCreateRenderPass2KHR);
+        EXPECT(begin2&&next2&&end2);
+        VkAttachmentDescription2 a[3]{};
+        VkAttachmentReference2 c[3]{},in[2]{};
+        VkSubpassDescription2 sp[3]{};
+        for(uint32_t i=0;i<3;++i) {
+            const auto& d=descriptions[i];
+            a[i]={VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,nullptr,d.flags,d.format,d.samples,d.loadOp,d.storeOp,
+                  d.stencilLoadOp,d.stencilStoreOp,d.initialLayout,d.finalLayout};
+            c[i]={VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,nullptr,i,colors[i].layout,0};
+            sp[i].sType=VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+            sp[i].viewMask=viewMasks[i];
+            sp[i].colorAttachmentCount=1;sp[i].pColorAttachments=&c[i];
+            if(i<2) in[i]={VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,nullptr,i,inputs[i].layout,VK_IMAGE_ASPECT_COLOR_BIT};
+        }
+        sp[1].preserveAttachmentCount=1;sp[1].pPreserveAttachments=&preserved;
+        sp[2].inputAttachmentCount=2;sp[2].pInputAttachments=in;
+        VkSubpassDependency2 dependencies[4]{};
+        for(uint32_t i=0;i<4;++i) {
+            const auto& d=deps[i];
+            dependencies[i]={VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,nullptr,d.srcSubpass,d.dstSubpass,d.srcStageMask,
+                             d.dstStageMask,d.srcAccessMask,d.dstAccessMask,d.dependencyFlags,offsets[i]};
+        }
+        VkRenderPassCreateInfo2 rp2{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+        rp2.attachmentCount=3;rp2.pAttachments=a;rp2.subpassCount=3;rp2.pSubpasses=sp;
+        rp2.dependencyCount=4;rp2.pDependencies=dependencies;
+        rp2.correlatedViewMaskCount=2;rp2.pCorrelatedViewMasks=correlations;
+        OK(vkCreateRenderPass2KHR(device,&rp2,nullptr,&pass));
+    } else OK(vkCreateRenderPass(device,&rp,nullptr,&pass));
     VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     fi.renderPass=pass;fi.attachmentCount=3;fi.pAttachments=views;
     fi.width=width;fi.height=height;fi.layers=1;
@@ -390,7 +432,10 @@ int main() {
     vkCmdResetQueryPool(cmd,occlusion,0,slots);
     VkRenderPassBeginInfo render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     render.framebuffer=fb;render.renderPass=pass;render.renderArea=full;
-    vkCmdBeginRenderPass(cmd,&render,VK_SUBPASS_CONTENTS_INLINE);
+    VkSubpassBeginInfo start{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO};
+    VkSubpassEndInfo end{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+    if(pass2)begin2(cmd,&render,&start);
+    else vkCmdBeginRenderPass(cmd,&render,VK_SUBPASS_CONTENTS_INLINE);
     auto draw=[&](VkRect2D area,float red,float green,float blue) {
         const float rgba[]{red,green,blue,1};
         vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,16,rgba);
@@ -402,15 +447,19 @@ int main() {
     draw({{0,0},{width/2,height}},1,0,0);
     draw({{width/2,0},{width/2,height}},0,0,1);
     vkCmdEndQuery(cmd,occlusion,0);
-    vkCmdNextSubpass(cmd,VK_SUBPASS_CONTENTS_INLINE);
+    if(pass2)next2(cmd,&start,&end);
+    else vkCmdNextSubpass(cmd,VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelines[1]);
     vkCmdBeginQuery(cmd,occlusion,3,precise);
     draw({{0,0},{width,height/2}},0,1,0);
     draw({{0,height/2},{width,height/2}},0,0,0);
     vkCmdEndQuery(cmd,occlusion,3);
-    vkCmdNextSubpass(cmd,VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    start.contents=VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+    if(pass2)next2(cmd,&start,&end);
+    else vkCmdNextSubpass(cmd,VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
     vkCmdExecuteCommands(cmd,1,&secondary);
-    vkCmdEndRenderPass(cmd);
+    if(pass2)end2(cmd,&end);
+    else vkCmdEndRenderPass(cmd);
     // Layers outside each mask never participate in the pass. Only copy
     // active layers, keeping the image-view base distinct from ViewIndex.
     VkBufferImageCopy copy{};
@@ -463,7 +512,7 @@ int main() {
         }
         EXPECT(precise ? sum==pixels*(firstSlot[i+1]-firstSlot[i]) : sum>0);
     }
-    std::puts("Multiview OK");
+    std::puts(pass2?"Multiview OK (render pass 2)":"Multiview OK");
     vkDestroyQueryPool(device,occlusion,nullptr);
     vkDestroyCommandPool(device,pool,nullptr);
     vkDestroyDescriptorPool(device,descriptors,nullptr);

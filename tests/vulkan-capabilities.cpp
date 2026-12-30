@@ -62,6 +62,9 @@ int main() {
     EXPECT(!physical(instance, "vkGetPhysicalDeviceFeatures2KHR"));
     EXPECT(!proc(instance, "vkGetPhysicalDeviceProperties2KHR"));
     EXPECT(!proc(instance, "vkCmdPushDescriptorSetKHR"));
+    const char* passCommands[]{"vkCreateRenderPass2KHR", "vkCmdBeginRenderPass2KHR",
+                               "vkCmdNextSubpass2KHR", "vkCmdEndRenderPass2KHR"};
+    for (auto name : passCommands) EXPECT(!proc(instance, name));
     EXPECT(!proc(instance, "vkCmdPushDescriptorSetWithTemplateKHR"));
     {
         // Extensions with disabled instance dependencies must stay hidden.
@@ -81,6 +84,7 @@ int main() {
             EXPECT(std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_3_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_MULTIVIEW_EXTENSION_NAME));
+            EXPECT(std::strcmp(e.extensionName, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME));
             EXPECT(std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
@@ -192,7 +196,7 @@ int main() {
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS);
     bool maintenance1 = false, maintenance2 = false, storageClass = false;
     bool requirements = false, dedicated = false, bind2 = false;
-    bool storage16 = false, storage8 = false, arithmetic = false, multiview = false;
+    bool storage16 = false, storage8 = false, arithmetic = false, multiview = false, pass2 = false;
     bool list = false, mutableSwap = false, maintenance3 = false, templates = false, push = false;
     if (count) {
         std::vector<VkExtensionProperties> extensions(count);
@@ -242,6 +246,9 @@ int main() {
             } else if (!std::strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
                 EXPECT(!push && e.specVersion == VK_KHR_PUSH_DESCRIPTOR_SPEC_VERSION);
                 push = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) {
+                EXPECT(!pass2 && e.specVersion == VK_KHR_CREATE_RENDERPASS_2_SPEC_VERSION);
+                pass2 = true;
             } else if (!std::strcmp(e.extensionName, VK_KHR_MULTIVIEW_EXTENSION_NAME)) {
                 EXPECT(!multiview && e.specVersion == VK_KHR_MULTIVIEW_SPEC_VERSION);
                 multiview = true;
@@ -303,6 +310,11 @@ int main() {
     EXPECT(!vkGetDeviceProcAddr(dev, "vkUnknown"));
     EXPECT(bool(proc(instance, "vkGetDescriptorSetLayoutSupportKHR")) == maintenance3);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkGetDescriptorSetLayoutSupportKHR"));
+    EXPECT(pass2 == (maintenance2 && multiview));
+    for (auto name : passCommands) {
+        EXPECT(bool(proc(instance, name)) == pass2);
+        EXPECT(!vkGetDeviceProcAddr(dev, name));
+    }
     EXPECT(bool(proc(instance, "vkTrimCommandPoolKHR")) == maintenance1);
     EXPECT(!vkGetDeviceProcAddr(dev, "vkTrimCommandPoolKHR"));
     EXPECT(!vkGetDeviceProcAddr(dev, "vkTrimCommandPool"));
@@ -476,6 +488,37 @@ int main() {
         destroy(dev, nullptr);
     } else EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     di.pNext = nullptr;
+    const char* renderExts[]{VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, viewExt, usageExt};
+    di.ppEnabledExtensionNames = renderExts;
+    EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    if (pass2) {
+        di.enabledExtensionCount = 2;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+        renderExts[1] = usageExt;
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+        renderExts[1] = viewExt;
+        di.enabledExtensionCount = 3;
+        // Ordinary passes require no multiview feature even with the KHR dependency enabled.
+        EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_SUCCESS && dev);
+        for (auto name : passCommands) EXPECT(vkGetDeviceProcAddr(dev, name));
+        for (auto name : {"vkCreateRenderPass2", "vkCmdBeginRenderPass2", "vkCmdNextSubpass2", "vkCmdEndRenderPass2"})
+            EXPECT(!vkGetDeviceProcAddr(dev, name));
+        auto createPass = reinterpret_cast<PFN_vkCreateRenderPass2KHR>(vkGetDeviceProcAddr(dev, passCommands[0]));
+        auto destroyPass = reinterpret_cast<PFN_vkDestroyRenderPass>(vkGetDeviceProcAddr(dev, "vkDestroyRenderPass"));
+        EXPECT(createPass && destroyPass);
+        VkSubpassDescription2 subpass{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2};
+        VkRenderPassCreateInfo2 passInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+        passInfo.subpassCount = 1;
+        passInfo.pSubpasses = &subpass;
+        VkRenderPass pass{};
+        EXPECT(createPass(dev, &passInfo, nullptr, &pass) == VK_SUCCESS && pass);
+        destroyPass(dev, pass, nullptr);
+        subpass.viewMask = 1;
+        EXPECT(createPass(dev, &passInfo, nullptr, &pass) == VK_ERROR_FEATURE_NOT_PRESENT);
+        destroy(dev, nullptr);
+        di.enabledExtensionCount = 1;
+    }
+    std::printf("Render pass 2 %u\n", unsigned(pass2));
     VkPhysicalDeviceShaderFloat16Int8Features math{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
     VkPhysicalDevice8BitStorageFeatures narrow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, &math};
     VkPhysicalDevice16BitStorageFeatures wide{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &narrow};

@@ -1,0 +1,256 @@
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -427,6 +427,12 @@
+ #include "icd_query.hpp"
+ #include "icd_descriptors.hpp"
+ #include "icd_descriptor_template.hpp"
++
++// All added fields are expressible by the Vulkan 1.0 render pass with
++// these two extensions. Only this guest needs to know about the API alias.
++constexpr uint32_t kRenderPass2Extension = 1u << 30;
++constexpr uint32_t kRenderPass2Dependencies = pntvk::kMaintenance2 | pntvk::kMultiview;
++
+ // A device extension with an unmet instance dependency must not be
+ // enumerated. Use the same filtered mask for GIPA and device creation.
+ uint32_t supported_device_extensions(const InstanceObject& instance, const pntvk::PhysicalDeviceInfo& gpu) {
+@@ -434,6 +440,7 @@
+     if (!instance.properties2) bits &= ~pntvk::kProperties2Dependencies;
+     if (instance.surface && gpu.present.formats) bits |= pntvk::kSwapchain;
+     else bits &= ~(pntvk::kSwapchain | pntvk::kMutableSwapchain);
++    if ((bits & kRenderPass2Dependencies) == kRenderPass2Dependencies) bits |= kRenderPass2Extension;
+     return bits | kTemplateExtension;
+ }
+ 
+@@ -538,6 +545,7 @@
+     {kTemplateExtension, {"VK_KHR_descriptor_update_template", 1}},
+     {pntvk::kPushDescriptor, {"VK_KHR_push_descriptor", 2}},
+     {pntvk::kMultiview, {"VK_KHR_multiview", 1}},
++    {kRenderPass2Extension, {"VK_KHR_create_renderpass2", 1}},
+ };
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+@@ -858,6 +866,9 @@
+         if ((req.extensions & pntvk::kMutableSwapchain) &&
+             (req.extensions & pntvk::kMutableDependencies) != pntvk::kMutableDependencies)
+             return VK_ERROR_EXTENSION_NOT_PRESENT;
++        if ((req.extensions & kRenderPass2Extension) &&
++            (req.extensions & kRenderPass2Dependencies) != kRenderPass2Dependencies)
++            return VK_ERROR_EXTENSION_NOT_PRESENT;
+         if (!pntvk::shader_types::valid_extensions(req.extensions)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+         if ((req.extensions & pntvk::kDedicatedAllocation) && !(req.extensions & pntvk::kMemoryRequirements2))
+             return VK_ERROR_EXTENSION_NOT_PRESENT;
+@@ -868,10 +879,10 @@
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     if (ci && !feature_chain::requested(*ci, instance && instance->properties2, req)) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    // Templates are expanded locally into ordinary descriptor writes.
+-    // Do not request a host extension or send a guest-only capability bit.
++    // Templates and render pass 2 translate to existing protocol messages.
++    // Never send a guest-only capability bit to the native device.
+     const uint32_t enabled = req.extensions;
+-    req.extensions &= ~kTemplateExtension;
++    req.extensions &= ~(kTemplateExtension | kRenderPass2Extension);
+     pntvk::CreateDeviceReply reply{};
+     pntvk::u32 written = 0;
+     if (!c->query(pntvk::Op::CreateDevice, &req, sizeof(req), &reply, sizeof(reply), &written) ||
+@@ -1607,6 +1618,8 @@
+     auto* obj = static_cast<CommandObject*>(cmd);
+     obj->append(pntvk::RecordOp::EndPass, pntvk::DestroyResourceReq{obj->owner_device, obj->remote_handle});
+ }
++
++#include "icd_render_pass2.hpp"
+ 
+ void VKAPI_CALL pnt_vkCmdBindPipeline(VkInstance cmd, uint32_t bindPoint, uint64_t pipeline) {
+     if (!cmd || !pipeline) return;
+@@ -1992,6 +2005,8 @@
+         if (auto fn = push_proc(name, (dev->extensions & kTemplateExtension) != 0)) return fn;
+     if (dev->extensions & kTemplateExtension)
+         if (auto fn = template_proc(name)) return fn;
++    if (dev->extensions & kRenderPass2Extension)
++        if (auto fn = render_pass2_proc(name)) return fn;
+     return dev->support.formats ? wsi::device_proc(name) : nullptr;
+ }
+ 
+@@ -2043,6 +2058,8 @@
+             return extension_available(*instance, pntvk::kPushDescriptor) ? fn : nullptr;
+         if (auto fn = template_proc(name))
+             return extension_available(*instance, kTemplateExtension) ? fn : nullptr;
++        if (auto fn = render_pass2_proc(name))
++            return extension_available(*instance, kRenderPass2Extension) ? fn : nullptr;
+         if (auto fn = wsi::device_proc(name))
+             return extension_available(*instance, pntvk::kSwapchain) ? fn : nullptr;
+     }
+diff --git a/driver/vulkan/icd_render_pass2.hpp b/driver/vulkan/icd_render_pass2.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_render_pass2.hpp
+@@ -0,0 +1,168 @@
++// VK_KHR_create_renderpass2 folds input aspects and multiview into the
++// attachment references, subpasses, dependencies and render pass. Keep
++// the native validation, pipeline metadata and command recording shared
++// with vkCreateRenderPass. No guest pNext pointers cross the transport.
++struct VkAttachmentDescription2Abi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint32_t format, samples, loadOp, storeOp, stencilLoadOp, stencilStoreOp, initialLayout, finalLayout;
++};
++struct VkAttachmentReference2Abi {
++    uint32_t sType;
++    const void* pNext;
++    uint32_t attachment, layout, aspectMask;
++};
++struct VkSubpassDescription2Abi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint32_t pipelineBindPoint, viewMask, inputAttachmentCount;
++    const VkAttachmentReference2Abi* pInputAttachments;
++    uint32_t colorAttachmentCount;
++    const VkAttachmentReference2Abi* pColorAttachments;
++    const VkAttachmentReference2Abi* pResolveAttachments;
++    const VkAttachmentReference2Abi* pDepthStencilAttachment;
++    uint32_t preserveAttachmentCount;
++    const uint32_t* pPreserveAttachments;
++};
++struct VkSubpassDependency2Abi {
++    uint32_t sType;
++    const void* pNext;
++    uint32_t srcSubpass, dstSubpass;
++    VkFlags srcStageMask, dstStageMask, srcAccessMask, dstAccessMask, dependencyFlags;
++    int32_t viewOffset;
++};
++struct VkRenderPassCreateInfo2Abi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    uint32_t attachmentCount;
++    const VkAttachmentDescription2Abi* pAttachments;
++    uint32_t subpassCount;
++    const VkSubpassDescription2Abi* pSubpasses;
++    uint32_t dependencyCount;
++    const VkSubpassDependency2Abi* pDependencies;
++    uint32_t correlatedViewMaskCount;
++    const uint32_t* pCorrelatedViewMasks;
++};
++struct VkSubpassBeginInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint32_t contents;
++};
++struct VkSubpassEndInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++};
++
++VkResult VKAPI_CALL pnt_vkCreateRenderPass2KHR(VkInstance device, const VkRenderPassCreateInfo2Abi* ci,
++                                               const void* allocator, uint64_t* out) {
++    if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    if (!(static_cast<DeviceObject*>(device)->extensions & kRenderPass2Extension))
++        return VK_ERROR_EXTENSION_NOT_PRESENT;
++    if (!ci->subpassCount || !ci->pSubpasses || (ci->attachmentCount && !ci->pAttachments) ||
++        (ci->dependencyCount && !ci->pDependencies) || (ci->correlatedViewMaskCount && !ci->pCorrelatedViewMasks))
++        return VK_ERROR_INITIALIZATION_FAILED;
++
++    // Bound the total before accessing nested arrays. One contiguous array
++    // keeps all reference pointers stable throughout the translation.
++    uint64_t bytes = sizeof(pntvk::CreateRenderPassReq) + uint64_t(ci->attachmentCount) * pntvk::kAttachmentBytes +
++                     uint64_t(ci->dependencyCount) * pntvk::kDependencyBytes +
++                     uint64_t(ci->subpassCount) * sizeof(pntvk::SubpassReq) +
++                     uint64_t(ci->correlatedViewMaskCount) * sizeof(uint32_t);
++    if (bytes > pntvk::kMaxQueryBytes) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    const bool multi = ci->pSubpasses[0].viewMask != 0;
++    uint32_t ref_count = 0;
++    for (uint32_t i = 0; i < ci->subpassCount; ++i) {
++        const auto& s = ci->pSubpasses[i];
++        if (bool(s.viewMask) != multi || (s.inputAttachmentCount && !s.pInputAttachments) ||
++            (s.colorAttachmentCount && !s.pColorAttachments) || (s.preserveAttachmentCount && !s.pPreserveAttachments))
++            return VK_ERROR_INITIALIZATION_FAILED;
++        const uint64_t count = s.inputAttachmentCount + uint64_t(s.colorAttachmentCount) * (s.pResolveAttachments ? 2 : 1) +
++                               (s.pDepthStencilAttachment != nullptr);
++        bytes += count * pntvk::kAttachmentRefBytes + uint64_t(s.preserveAttachmentCount) * sizeof(uint32_t);
++        if (bytes > pntvk::kMaxQueryBytes) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        ref_count += uint32_t(count);
++    }
++    std::vector<VkAttachmentDescriptionAbi> attachments(ci->attachmentCount);
++    for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
++        const auto& a = ci->pAttachments[i];
++        attachments[i] = {a.flags, a.format, a.samples, a.loadOp, a.storeOp, a.stencilLoadOp, a.stencilStoreOp,
++                          a.initialLayout, a.finalLayout};
++    }
++    std::vector<VkAttachmentReferenceAbi> refs(ref_count);
++    uint32_t next = 0;
++    auto copy = [&](const VkAttachmentReference2Abi* src, uint32_t count) -> const VkAttachmentReferenceAbi* {
++        if (!count || !src) return nullptr;
++        auto* dst = refs.data() + next;
++        for (uint32_t i = 0; i < count; ++i) dst[i] = {src[i].attachment, src[i].layout};
++        next += count;
++        return dst;
++    };
++    std::vector<VkSubpassDescriptionAbi> subpasses(ci->subpassCount);
++    std::vector<VkInputAttachmentAspectReferenceAbi> aspects;
++    std::vector<uint32_t> masks(multi ? ci->subpassCount : 0);
++    for (uint32_t i = 0; i < ci->subpassCount; ++i) {
++        const auto& s = ci->pSubpasses[i];
++        if (multi) masks[i] = s.viewMask;
++        subpasses[i] = {s.flags, s.pipelineBindPoint, s.inputAttachmentCount, copy(s.pInputAttachments, s.inputAttachmentCount),
++                        s.colorAttachmentCount, copy(s.pColorAttachments, s.colorAttachmentCount),
++                        copy(s.pResolveAttachments, s.colorAttachmentCount), copy(s.pDepthStencilAttachment, 1),
++                        s.preserveAttachmentCount, s.pPreserveAttachments};
++        // aspectMask is ignored for non-input references and unused slots.
++        for (uint32_t j = 0; j < s.inputAttachmentCount; ++j) {
++            const auto& ref = s.pInputAttachments[j];
++            if (ref.attachment == ~0u) continue;
++            if ((bytes += pntvk::kInputAspectBytes) > pntvk::kMaxQueryBytes) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            aspects.push_back({i, j, ref.aspectMask});
++        }
++    }
++    std::vector<VkSubpassDependencyAbi> dependencies(ci->dependencyCount);
++    std::vector<int32_t> offsets;
++    for (uint32_t i = 0; i < ci->dependencyCount; ++i) {
++        const auto& d = ci->pDependencies[i];
++        dependencies[i] = {d.srcSubpass, d.dstSubpass, d.srcStageMask, d.dstStageMask,
++                           d.srcAccessMask, d.dstAccessMask, d.dependencyFlags};
++        if (d.viewOffset) {
++            if (!multi) return VK_ERROR_INITIALIZATION_FAILED;
++            if (offsets.empty()) offsets.resize(ci->dependencyCount);
++            offsets[i] = d.viewOffset;
++        }
++    }
++    VkRenderPassInputAttachmentAspectCreateInfoAbi inputs{kInputAspects, nullptr, uint32_t(aspects.size()), aspects.data()};
++    const void* chain = aspects.empty() ? nullptr : &inputs;
++    VkRenderPassMultiviewCreateInfoAbi views{1000053000, chain, uint32_t(masks.size()), masks.data(),
++                                             uint32_t(offsets.size()), offsets.data(),
++                                             ci->correlatedViewMaskCount, ci->pCorrelatedViewMasks};
++    if (multi || ci->correlatedViewMaskCount) chain = &views;
++    VkRenderPassCreateInfoAbi info{38, chain, ci->flags, ci->attachmentCount, attachments.data(),
++                                    ci->subpassCount, subpasses.data(), ci->dependencyCount, dependencies.data()};
++    return pnt_vkCreateRenderPass(device, &info, allocator, out);
++}
++
++void VKAPI_CALL pnt_vkCmdBeginRenderPass2KHR(VkInstance cmd, const VkRenderPassBeginInfoAbi* info,
++                                             const VkSubpassBeginInfoAbi* begin) {
++    if (cmd && (!info || !begin)) return static_cast<CommandObject*>(cmd)->fail(VK_ERROR_INITIALIZATION_FAILED);
++    if (cmd) pnt_vkCmdBeginRenderPass(cmd, info, begin->contents);
++}
++
++void VKAPI_CALL pnt_vkCmdNextSubpass2KHR(VkInstance cmd, const VkSubpassBeginInfoAbi* begin,
++                                         const VkSubpassEndInfoAbi* end) {
++    if (cmd && (!begin || !end)) return static_cast<CommandObject*>(cmd)->fail(VK_ERROR_INITIALIZATION_FAILED);
++    if (cmd) pnt_vkCmdNextSubpass(cmd, begin->contents);
++}
++
++void VKAPI_CALL pnt_vkCmdEndRenderPass2KHR(VkInstance cmd, const VkSubpassEndInfoAbi* end) {
++    if (cmd && !end) return static_cast<CommandObject*>(cmd)->fail(VK_ERROR_INITIALIZATION_FAILED);
++    pnt_vkCmdEndRenderPass(cmd);
++}
++
++PFN_vkVoidFunction render_pass2_proc(const char* name) {
++    if (!std::strcmp(name, "vkCreateRenderPass2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateRenderPass2KHR);
++    if (!std::strcmp(name, "vkCmdBeginRenderPass2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBeginRenderPass2KHR);
++    if (!std::strcmp(name, "vkCmdNextSubpass2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdNextSubpass2KHR);
++    if (!std::strcmp(name, "vkCmdEndRenderPass2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdEndRenderPass2KHR);
++    return nullptr;
++}
