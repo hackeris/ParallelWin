@@ -71,6 +71,8 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 
 ### Godot Vulkan
 
+需要验证 WGSL 计算、片元存储写入和 sRGB 视图时，可运行[独立的 wgpu Vulkan 测试](../tests/wgpu-vulkan/README.md)。
+
 将 [godot 测试工程](../tests/godot) 整个目录和 Windows 版 Godot 4.4.1 放在同一目录，分别用 ARM64、x64 和 x86 的原版可执行文件运行。以下命令假定已将对应的程序命名为 `godot.exe`。
 
 ```bat
@@ -109,6 +111,7 @@ python3 tests/wine-d3d11.py build
 - `python3 tests/d3d12/build-amd.py` 构建 AMD HelloD3D12。在 `out/d3d12-amd` 的架构目录中依次运行 `check-amd-quad.exe`、`check-amd-animated.exe`、`check-amd-texture.exe`。纹理示例的入口会先初始化 COM 以便使用 WIC 读取 JPEG。离线构建可指定 `AMD_HELLOD3D12_SRC`。
 - `python3 tests/d3d12/build-imgui.py` 构建 Dear ImGui 的 Win32 示例和离屏测试，也可用 `IMGUI_SRC` 指定源码目录。在 `out/d3d12-imgui` 的对应架构目录中运行 `gui.exe`，检查 `gui.log`，再运行 `imgui.exe` 验证输入、拖动和颜色变化。
 - `python3 tests/d3d12/build-nuklear.py` 构建 Nuklear 的 Direct3D 12 示例，可用 `NUKLEAR_SRC` 指定源码目录。在 `out/d3d12-nuklear` 的对应架构目录中运行 `check-nuklear.exe` 验证菜单展开、收起和像素变化。使用实验 DLL 运行 `check-indices.exe` 验证无界纹理表的两个有效槽位。未写入的槽位和越界下标应在提交绘制前被拒绝。
+- `python3 tests/d3d12/build-powder.py` 准备原版 The Powder Toy 和独立测试程序。可用 `POWDER_BIN_DIR` 指向已下载的上游发行文件。在 `out/d3d12-powder` 的对应架构目录中运行 `check-powder.exe`。测试程序使用独立配置离线启动游戏，让 SDL2 选择 D3D12，检查模块、工具栏颜色、画笔轨迹与粉尘下落，成功时输出 `D3D12_POWDER_OK`。
 
 硬件路径目前只覆盖部分命令和资源组合。样例通过不能推断完整特性级别或游戏兼容性。普通应用无需安装这些 DLL。
 
