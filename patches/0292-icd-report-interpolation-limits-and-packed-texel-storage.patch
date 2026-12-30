@@ -1,0 +1,111 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 35;
++constexpr u32 kProtocolVersion = 36;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -1375,8 +1375,8 @@
+     u32 max_fragment_output_attachments;
+     u32 max_fragment_combined_output_resources;
+     u32 discrete_queue_priorities;
+-    float point_size_granularity;
+-    float line_width_granularity;
++    float min_interpolation_offset, max_interpolation_offset;
++    u32 sub_pixel_interpolation_offset_bits, reserved;
+     u32 strict_lines;
+     u32 standard_sample_locations, max_clip_distances;
+     u64 buffer_image_granularity;
+@@ -1384,7 +1384,7 @@
+     u64 optimal_buffer_copy_row_pitch_alignment;
+     u64 non_coherent_atom_size;
+ };
+-static_assert(sizeof(GraphicsLimitsPayload) == 200);
++static_assert(sizeof(GraphicsLimitsPayload) == 208);
+ 
+ struct DescriptorLimitsPayload {
+     u32 max_image_dimension_cube;
+@@ -1432,7 +1432,7 @@
+     DescriptorLimitsPayload descriptors;
+     ComputeLimits compute;
+ };
+-static_assert(sizeof(PhysicalDevicePropsPayload) == 664);
++static_assert(sizeof(PhysicalDevicePropsPayload) == 672);
+ 
+ struct QueueFamilyPropsPayload {
+     u32 queue_flags;
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -843,8 +843,10 @@
+     l.maxFramebufferWidth = p.graphics.max_framebuffer_width;
+     l.maxFramebufferHeight = p.graphics.max_framebuffer_height;
+     l.discreteQueuePriorities = p.graphics.discrete_queue_priorities;
+-    l.pointSizeGranularity = p.graphics.point_size_granularity;
+-    l.lineWidthGranularity = p.graphics.line_width_granularity;
++    // largePoints and wideLines are disabled. Both granularities stay zero.
++    l.minInterpolationOffset = p.graphics.min_interpolation_offset;
++    l.maxInterpolationOffset = p.graphics.max_interpolation_offset;
++    l.subPixelInterpolationOffsetBits = p.graphics.sub_pixel_interpolation_offset_bits;
+     l.strictLines = p.graphics.strict_lines;
+     l.standardSampleLocations = p.graphics.standard_sample_locations;
+     l.bufferImageGranularity = p.graphics.buffer_image_granularity;
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -25,6 +25,7 @@
+ #include <algorithm>
+ #include <bit>
+ #include <cerrno>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -100,7 +101,12 @@
+     supported.fragmentStoresAndAtomics = native.fragmentStoresAndAtomics;
+     supported.multiDrawIndirect = native.multiDrawIndirect;
+     supported.drawIndirectFirstInstance = native.drawIndirectFirstInstance;
+-    supported.sampleRateShading = native.sampleRateShading;
++    // SampleRateShading also enables explicit sample/offset interpolation.
++    // A float cannot represent an endpoint closer than 2^-25 below 0.5.
++    const auto bits = limits.subPixelInterpolationOffsetBits;
++    const auto ulp = std::ldexp(1.0, -int(std::min(bits, 32u)));
++    supported.sampleRateShading = native.sampleRateShading && bits >= 4 &&
++        limits.minInterpolationOffset <= -0.5f && limits.maxInterpolationOffset >= 0.5 - ulp;
+     supported.depthClamp = native.depthClamp;
+     supported.depthBiasClamp = native.depthBiasClamp;
+     supported.fillModeNonSolid = native.fillModeNonSolid;
+@@ -848,6 +854,14 @@
+         VkFormatFeatureFlags buffers = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT | VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+         if (pd.compute()) {
+             switch (format) {
++            // Packed ABGR requires storage texel buffers, independently of
++            // storage images. Preserve the native format of each buffer view.
++            case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
++            case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
++            case VK_FORMAT_A8B8G8R8_UINT_PACK32:
++            case VK_FORMAT_A8B8G8R8_SINT_PACK32:
++                buffers |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
++                break;
+             case VK_FORMAT_R32G32B32A32_SFLOAT:
+             case VK_FORMAT_R32G32_SFLOAT:
+             case VK_FORMAT_R32G32_SINT:
+@@ -1224,8 +1238,11 @@
+             p.graphics.sampled_depth_samples = sample_counts(limits, limits.sampledImageDepthSampleCounts);
+             p.graphics.sampled_stencil_samples = sample_counts(limits, limits.sampledImageStencilSampleCounts);
+             p.graphics.discrete_queue_priorities = limits.discreteQueuePriorities;
+-            p.graphics.point_size_granularity = limits.pointSizeGranularity;
+-            p.graphics.line_width_granularity = limits.lineWidthGranularity;
++            if (st->features.sampleRateShading) {
++                p.graphics.min_interpolation_offset = limits.minInterpolationOffset;
++                p.graphics.max_interpolation_offset = limits.maxInterpolationOffset;
++                p.graphics.sub_pixel_interpolation_offset_bits = limits.subPixelInterpolationOffsetBits;
++            }
+             p.graphics.strict_lines = limits.strictLines;
+             p.graphics.standard_sample_locations = limits.standardSampleLocations;
+             p.graphics.buffer_image_granularity = limits.bufferImageGranularity;

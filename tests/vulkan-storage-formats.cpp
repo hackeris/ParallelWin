@@ -215,6 +215,42 @@ int main() {
         0x2b,0x70050,0x22,0x2d,0x2c,0x2c,0x2c,0x2c,0x40063,0x27,
         0x28,0x2d,0x100fd,0x10038,
     };
+    // glslangValidator -V --target-env vulkan1.0 -g0 -S comp
+    // #version 450
+    // layout(local_size_x=8) in;
+    // layout(set=0,binding=0,r32ui) uniform writeonly uimage2D target;
+    // layout(set=0,binding=1) uniform readonly writeonly imageBuffer table;
+    // void main() {
+    //     int i = int(gl_GlobalInvocationID.x);
+    //     imageStore(target,ivec2(i & 15,i >> 4),uvec4(imageSize(table)));
+    // }
+    static constexpr uint32_t query[]={
+        0x7230203,0x10000,0x8000b,0x2a,0x0,0x20011,0x1,0x20011,0x2f,0x20011,
+        0x32,0x6000b,0x1,0x4c534c47,0x6474732e,0x3035342e,0x0,0x3000e,0x0,0x1,
+        0x6000f,0x5,0x4,0x6e69616d,0x0,0xc,0x60010,0x4,0x11,0x8,
+        0x1,0x1,0x40047,0xc,0xb,0x1c,0x30047,0x14,0x19,0x40047,
+        0x14,0x21,0x0,0x40047,0x14,0x22,0x0,0x30047,0x21,0x18,
+        0x30047,0x21,0x19,0x40047,0x21,0x21,0x1,0x40047,0x21,0x22,
+        0x0,0x40047,0x29,0xb,0x19,0x20013,0x2,0x30021,0x3,0x2,
+        0x40015,0x6,0x20,0x1,0x40020,0x7,0x7,0x6,0x40015,0x9,
+        0x20,0x0,0x40017,0xa,0x9,0x3,0x40020,0xb,0x1,0xa,
+        0x4003b,0xb,0xc,0x1,0x4002b,0x9,0xd,0x0,0x40020,0xe,
+        0x1,0x9,0x90019,0x12,0x9,0x1,0x0,0x0,0x0,0x2,
+        0x21,0x40020,0x13,0x0,0x12,0x4003b,0x13,0x14,0x0,0x4002b,
+        0x6,0x17,0xf,0x4002b,0x6,0x1a,0x4,0x40017,0x1c,0x6,
+        0x2,0x30016,0x1e,0x20,0x90019,0x1f,0x1e,0x5,0x0,0x0,
+        0x0,0x2,0x0,0x40020,0x20,0x0,0x1f,0x4003b,0x20,0x21,
+        0x0,0x40017,0x25,0x9,0x4,0x4002b,0x9,0x27,0x8,0x4002b,
+        0x9,0x28,0x1,0x6002c,0xa,0x29,0x27,0x28,0x28,0x50036,
+        0x2,0x4,0x0,0x3,0x200f8,0x5,0x4003b,0x7,0x8,0x7,
+        0x50041,0xe,0xf,0xc,0xd,0x4003d,0x9,0x10,0xf,0x4007c,
+        0x6,0x11,0x10,0x3003e,0x8,0x11,0x4003d,0x12,0x15,0x14,
+        0x4003d,0x6,0x16,0x8,0x500c7,0x6,0x18,0x16,0x17,0x4003d,
+        0x6,0x19,0x8,0x500c3,0x6,0x1b,0x19,0x1a,0x50050,0x1c,
+        0x1d,0x18,0x1b,0x4003d,0x1f,0x22,0x21,0x40068,0x6,0x23,
+        0x22,0x4007c,0x9,0x24,0x23,0x70050,0x25,0x26,0x24,0x24,
+        0x24,0x24,0x40063,0x15,0x1d,0x26,0x100fd,0x10038,
+    };
     struct StorageFormat {
         VkFormat format;
         uint32_t kind,operand,bytes;
@@ -253,6 +289,12 @@ int main() {
         {VK_FORMAT_R8G8_UINT,2,37,2,0x101ull},
         {VK_FORMAT_R16_UINT,2,38,2,0x1ull},
         {VK_FORMAT_R8_UINT,2,39,1,0x1ull},
+        // Packed ABGR has no typed SPIR-V storage image format. Use
+        // OpImageQuerySize on the storage view without untyped reads/writes.
+        {VK_FORMAT_A8B8G8R8_UNORM_PACK32,0,0,4,0},
+        {VK_FORMAT_A8B8G8R8_SNORM_PACK32,0,0,4,0},
+        {VK_FORMAT_A8B8G8R8_SINT_PACK32,1,0,4,0},
+        {VK_FORMAT_A8B8G8R8_UINT_PACK32,2,0,4,0},
     };
     constexpr uint32_t width=16,height=16,count=width*height,bytes=4096;
     VkBuffer buffer{};
@@ -299,18 +341,22 @@ int main() {
         vkGetPhysicalDeviceFormatProperties(pd,f.format,&caps);
         const bool hasImage=caps.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
         const bool hasTexel=caps.bufferFeatures&VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
-        if(&f<formats+3 || use.shaderStorageImageExtendedFormats)EXPECT(hasImage);
+        const bool packed=!f.operand;
+        if(packed)EXPECT(hasTexel);
+        else if(&f<formats+3 || use.shaderStorageImageExtendedFormats)EXPECT(hasImage);
         images+=hasImage;texels+=hasTexel;
         if(!hasImage && !hasTexel)continue;
         // Use a core R32 type on the unsupported side. The two feature
         // bits are independent, even for the same VkFormat.
-        const auto& img=hasImage?f:fallback[f.kind];
+        const auto& img=packed?fallback[2]:hasImage?f:fallback[f.kind];
         const auto& buf=hasTexel?f:fallback[f.kind];
         std::memset(mapped,0xad,2*bytes);
         OK(vkResetCommandPool(device,commands,0));
         VkBufferView texel{};
         VkBufferViewCreateInfo bv{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
-        bv.buffer=buffer;bv.format=buf.format;bv.range=count*buf.bytes;
+        bv.buffer=buffer;bv.format=buf.format;
+        const uint32_t viewCount=packed ? count-uint32_t(f.format) : count;
+        bv.range=viewCount*buf.bytes;
         OK(vkCreateBufferView(device,&bv,nullptr,&texel));
         VkImage image{};
         VkImageCreateInfo im{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -343,13 +389,20 @@ int main() {
         const size_t lengths[]={sizeof(shader0),sizeof(shader1),sizeof(shader2)};
         auto* code=sources[f.kind];
         std::vector<uint32_t> words(code,code+lengths[f.kind]/4);
-        uint32_t changed=0;
+        if(packed)words.assign(query,query+sizeof(query)/4);
+        uint32_t changed=0,scalar[3]{};
         for(size_t i=5;i<words.size();i+=words[i]>>16) {
             EXPECT(words[i]>>16);
+            if((words[i]&0xffffu)==21 && words[i+2]==32) // OpTypeInt
+                scalar[words[i+3]?1:2]=words[i+1];
             if((words[i]&0xffffu)!=25)continue;
             EXPECT((words[i]>>16)==9 && i+8<words.size());
             EXPECT(words[i+3]==1 || words[i+3]==5); // Dim2D or DimBuffer
             words[i+8]=words[i+3]==1?img.operand:buf.operand;
+            if(packed && words[i+3]==5 && f.kind) {
+                EXPECT(scalar[f.kind]);
+                words[i+2]=scalar[f.kind];
+            }
             ++changed;
         }
         EXPECT(changed==2);
@@ -393,7 +446,8 @@ int main() {
             for(uint32_t i=0;i<count;++i) {
                 uint64_t actual=0;
                 std::memcpy(&actual,data+i*target.bytes,target.bytes);
-                const auto expected=((i+part)&1)?0:target.one;
+                const auto expected=packed ? (part ? viewCount : 0xadadadadu)
+                                           : ((i+part)&1) ? 0 : target.one;
                 if(actual!=expected && bad++<6)
                     std::printf("Mismatch format %u %s index %u got %llx expected %llx\n",target.format,
                                 part?"image":"texel",i,static_cast<unsigned long long>(actual),
