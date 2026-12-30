@@ -112,6 +112,8 @@ for arch in aarch64 x86_64 x86; do
     tests/service-profiles.cpp -ladvapi32 -o "out/probes/ServiceProfiles-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 -municode \
     tests/service-environment.cpp -ladvapi32 -luserenv -o "out/probes/ServiceEnvironment-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
+    tests/token-privileges.cpp -ladvapi32 -o "out/probes/TokenPrivileges-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
     tests/rpc-service.cpp -lole32 -ladvapi32 -o "out/probes/RpcService-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
@@ -171,7 +173,9 @@ done
 
 在三个架构上运行 [ServiceProfiles](../tests/service-profiles.cpp)，确认输出 `SERVICE_PROFILES_OK`。它核对 LocalService 和 NetworkService 的配置目录、AppData 和类注册表根键，再依次写入临时键，检查经另一账户、LocalSystem 和 `.DEFAULT` 路径都读不到该值。旧版共享树里的记录没有写入账户信息，升级时保留在 `.DEFAULT`，不复制到独立配置中。
 
-在测试 Windows 内依次运行三个架构的 [ServiceEnvironment](../tests/service-environment.cpp)。探针通过服务管理器为自身注册按需启动的临时服务，分别在 LocalService 和 NetworkService 下核对账户、配置目录、环境变量和当前用户注册表。每次运行都要确认两项服务的 `failures=0`、`cleanup=0` 和最终的 `SERVICE_ENVIRONMENT_OK`。
+在测试 Windows 内依次运行三个架构的 [ServiceEnvironment](../tests/service-environment.cpp)。探针通过服务管理器为自身注册按需启动的临时服务，分别在 LocalService 和 NetworkService 下核对账户、配置目录、环境变量和当前用户注册表。每个账户分别测试默认配置和[只保留一项权限](https://learn.microsoft.com/windows/win32/api/winsvc/ns-winsvc-service_required_privileges_infow)的配置。`minimal=1` 时令牌应只含 `SeChangeNotifyPrivilege`。四次启动都应输出 `failures=0`、`cleanup=0`，最后输出 `SERVICE_ENVIRONMENT_OK`。
+
+[TokenPrivileges](../tests/token-privileges.cpp) 只在当前进程令牌的副本上测试[移除权限](https://learn.microsoft.com/windows/win32/api/securitybaseapi/nf-securitybaseapi-adjusttokenprivileges)和[创建受限令牌](https://learn.microsoft.com/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken)。重复复制后已移除的权限应保持缺失，原令牌应保持不变。三个架构都应输出 `TOKEN_REMOVALS_OK`。
 
 分别在三个架构上运行 [SessionProcesses](../tests/session-processes.cpp) 和 [CimProcess](../tests/cim-process.cpp)。前者检查父子进程通过 Toolhelp 枚举彼此的线程、读取创建时间，验证持锁线程及子进程退出时的互斥量废弃通知，并确认退出的线程和进程从快照中消失，成功时输出 `SESSION_PROCESSES_OK`。后者通过 WMI 的 `Win32_Process` 按当前进程号查询，确认返回的唯一一行具有正确的进程号和程序名，成功时输出 `CIM_OK`。
 

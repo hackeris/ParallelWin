@@ -18,6 +18,7 @@ const Profile profiles[]{
 };
 const Profile* current;
 wchar_t* serviceName;
+bool minimal;
 
 DWORD inspect()
 {
@@ -35,6 +36,14 @@ DWORD inspect()
     wchar_t dir[MAX_PATH]{};
     DWORD chars = MAX_PATH;
     if (!GetUserProfileDirectoryW(token, dir, &chars) || _wcsicmp(dir, expected.c_str())) errors |= 2;
+    if (minimal) {
+        TOKEN_PRIVILEGES rights{};
+        LUID notify{};
+        if (!LookupPrivilegeValueW(nullptr, L"SeChangeNotifyPrivilege", &notify) ||
+            !GetTokenInformation(token, TokenPrivileges, &rights, sizeof(rights), &used) ||
+            rights.PrivilegeCount != 1 || rights.Privileges[0].Luid.LowPart != notify.LowPart ||
+            rights.Privileges[0].Luid.HighPart != notify.HighPart) errors |= 1024;
+    }
     CloseHandle(token);
     auto matches = [&](const wchar_t* name, const wchar_t* suffix) {
         wchar_t value[MAX_PATH]{};
@@ -84,18 +93,32 @@ void WINAPI run(DWORD, wchar_t**)
     SetServiceStatus(handle, &status);
 }
 
-bool launch(SC_HANDLE manager, const std::wstring& image, unsigned index)
+bool launch(SC_HANDLE manager, const std::wstring& image, unsigned index, bool restrictPrivileges)
 {
     const auto& p = profiles[index];
     const auto id = L"PWTestProfile" + std::to_wstring(GetCurrentProcessId()) + L"_" +
                     std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(index);
-    const auto cmd = L"\"" + image + L"\" " + id + L" " + std::to_wstring(index);
-    SC_HANDLE service = CreateServiceW(manager, id.c_str(), id.c_str(), SERVICE_START | DELETE | SERVICE_QUERY_STATUS,
+    const auto cmd = L"\"" + image + L"\" " + id + L" " + std::to_wstring(index) +
+                     (restrictPrivileges ? L" minimal" : L"");
+    DWORD access = SERVICE_START | DELETE | SERVICE_QUERY_STATUS;
+    if (restrictPrivileges) access |= SERVICE_CHANGE_CONFIG;
+    SC_HANDLE service = CreateServiceW(manager, id.c_str(), id.c_str(), access,
                                         SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
                                         cmd.c_str(), nullptr, nullptr, nullptr, p.name, nullptr);
     if (!service) {
         std::printf("create=%lu\n", GetLastError());
         return false;
+    }
+    if (restrictPrivileges) {
+        wchar_t required[] = L"SeChangeNotifyPrivilege\0";
+        SERVICE_REQUIRED_PRIVILEGES_INFOW config{required};
+        if (!ChangeServiceConfig2W(service, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &config)) {
+            const DWORD failure = GetLastError();
+            const DWORD cleanup = DeleteService(service) ? 0 : GetLastError();
+            CloseServiceHandle(service);
+            std::printf("configure=%lu cleanup=%lu\n", failure, cleanup);
+            return false;
+        }
     }
     const DWORD start = StartServiceW(service, 0, nullptr) ? 0 : GetLastError();
     SERVICE_STATUS state{};
@@ -110,15 +133,17 @@ bool launch(SC_HANDLE manager, const std::wstring& image, unsigned index)
     }
     const DWORD cleanup = DeleteService(service) ? 0 : GetLastError();
     CloseServiceHandle(service);
-    std::printf("account=%ls start=%lu stopped=%d win32=%lu failures=%lx cleanup=%lu\n",
-                p.name, start, stopped, state.dwWin32ExitCode, state.dwServiceSpecificExitCode, cleanup);
+    std::printf("account=%ls start=%lu stopped=%d win32=%lu failures=%lx cleanup=%lu minimal=%d\n",
+                p.name, start, stopped, state.dwWin32ExitCode, state.dwServiceSpecificExitCode, cleanup, restrictPrivileges);
     return !start && stopped && !state.dwWin32ExitCode && !state.dwServiceSpecificExitCode && !cleanup;
 }
 }
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc == 3 && (!wcscmp(argv[2], L"0") || !wcscmp(argv[2], L"1"))) {
+    if ((argc == 3 || (argc == 4 && !wcscmp(argv[3], L"minimal"))) &&
+        (!wcscmp(argv[2], L"0") || !wcscmp(argv[2], L"1"))) {
+        minimal = argc == 4;
         current = &profiles[argv[2][0] - L'0'];
         serviceName = argv[1];
         SERVICE_TABLE_ENTRYW table[]{{serviceName, run}, {}};
@@ -130,8 +155,11 @@ int wmain(int argc, wchar_t** argv)
     if (!length || length >= MAX_PATH) return 3;
     const auto manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
     if (!manager) return 4;
-    bool ok = launch(manager, file, 0);
-    ok &= launch(manager, file, 1);
+    bool ok = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        ok &= launch(manager, file, i, false);
+        ok &= launch(manager, file, i, true);
+    }
     CloseServiceHandle(manager);
     if (ok) std::puts("SERVICE_ENVIRONMENT_OK");
     return ok ? 0 : 1;

@@ -1,0 +1,302 @@
+diff --git a/kernel/src/nt/token.cpp b/kernel/src/nt/token.cpp
+--- a/kernel/src/nt/token.cpp
++++ b/kernel/src/nt/token.cpp
+@@ -67,6 +67,10 @@
+ // or freed: equal ones are the same record.
+ struct Logon {
+     u64 id;
++    // The shared token word contains only the enabled bits. Keep the
++    // assigned set and its defaults here, including after the service
++    // manager removed privileges from a copy of this token.
++    u64 assigned, defaults;
+     win32k::svector<Group> groups;
+ };
+ struct Logons {
+@@ -80,16 +84,22 @@
+     u64 id = win32k::session_has(win32k::SLOT_LOGONS) ? logons().user.load() : 0;
+     return id ? id : 0x2D3A1;
+ }
+-const Logon* logon_of(const Token& t) { return t.logon ? logons().all[t.logon] : nullptr; }
+-u32 add_logon(u64 id, const std::vector<Group>& g) {
++const Logon* logon_of(const Token& t) {
++    const u32 index = t.logon;
++    return index ? logons().all[index] : nullptr;
++}
++u32 add_logon(u64 id, const std::vector<Group>& g, u64 assigned, u64 defaults) {
+     ke::Guard lk;
+     Logons& l = logons();
+     u32 n = l.count;
+     for (u32 i = 1; i < n; ++i)
+-        if (l.all[i]->id == id && std::equal(g.begin(), g.end(), l.all[i]->groups.begin(), l.all[i]->groups.end())) return i;
++        if (l.all[i]->id == id && l.all[i]->assigned == assigned && l.all[i]->defaults == defaults &&
++            std::equal(g.begin(), g.end(), l.all[i]->groups.begin(), l.all[i]->groups.end())) return i;
+     if (n == std::size(l.all)) return 0;
+     auto* r = win32k::shm_new<Logon>();
+     r->id = id;
++    r->assigned = assigned;
++    r->defaults = defaults;
+     r->groups.assign(g.begin(), g.end());
+     l.all[n] = r;
+     l.count = n + 1;
+@@ -122,17 +132,38 @@
+ 
+ // The privileges a token has, enabled or not.
+ u64 held(const Token& t) {
+-    if (t.bare) return 1ull << 23;
++    u64 mask = kAllPrivileges;
+     // SeShutdown, SeChangeNotify, SeUndock, SeIncreaseWorkingSet, SeTimeZone: what Windows leaves to users.
+-    if (t.limited) return 1ull << 19 | 1ull << 23 | 1ull << 25 | 1ull << 33 | 1ull << 34;
+-    return kAllPrivileges;
++    if (t.limited) mask = 1ull << 19 | 1ull << 23 | 1ull << 25 | 1ull << 33 | 1ull << 34;
++    if (t.bare) mask = 1ull << 23;
++    if (const auto* record = logon_of(t)) mask &= record->assigned;
++    return mask;
+ }
+ u32 privilege_attributes(const Token& t, u32 luid) {
+-    return (t.enabled >> luid & 1 ? 2u : 0u) | (kDefaultEnabled >> luid & 1 ? 1u : 0u);
++    const auto* record = logon_of(t);
++    const u64 defaults = record ? record->defaults : kDefaultEnabled;
++    return (t.enabled >> luid & 1 ? 2u : 0u) | (defaults >> luid & 1 ? 1u : 0u);
+ }
+ u64 logon_id(const Token& t) {
+     if (auto* l = logon_of(t)) return l->id;
+     return logon_id(t.account);
++}
++
++// Do not mutate a record shared with unrelated tokens. Keep the original
++// group attributes, even when a filtered token exposes a deny-only group.
++bool remove_privileges(Token& token, u64 removed) {
++    removed &= held(token);
++    if (!removed) return true;
++    const auto* record = logon_of(token);
++    const auto groups = record ? std::vector<Group>(record->groups.begin(), record->groups.end())
++                               : account_groups(token.account);
++    const u64 assigned = (record ? record->assigned : kAllPrivileges) & ~removed;
++    const u64 defaults = (record ? record->defaults : kDefaultEnabled) & assigned;
++    const u32 index = add_logon(logon_id(token), groups, assigned, defaults);
++    if (!index) return false;
++    token.logon = index;
++    token.enabled &= ~removed;
++    return true;
+ }
+ 
+ bool read_group(u64 sid, u32 attributes, Group& g) {
+@@ -176,8 +207,8 @@
+     t->bare = state >> 7 & 1;
+     t->trust = state >> 45 & 3;
+     t->limited = state >> 47 & 1;
++    t->logon = static_cast<u32>(state >> kLogonShift);
+     t->enabled = state >> 8 & held(*t);
+-    t->logon = static_cast<u32>(state >> kLogonShift);
+     t->id = next_luid();
+     return t;
+ }
+@@ -232,6 +263,7 @@
+ static NTSTATUS open_process_token(u64 h, u32 access, u64 out) {
+     std::shared_ptr<Token> t;
+     if (auto p = remote_process(h)) {
++        ke::Guard guard;
+         t = make_token(p->cell ? p->cell->token : system_token_state(p->session));
+     } else {
+         t = process_token();
+@@ -263,9 +295,9 @@
+ // ---- questions ----------------------------------------------------------------------------
+ 
+ // LUID_AND_ATTRIBUTES[]
+-static void put_privileges(const Token& t, u64 at) {
++static void put_privileges(const Token& t, u64 mask, u64 at) {
+     for (u32 luid = kFirstPrivilege; luid <= kLastPrivilege; ++luid) {
+-        if (!(held(t) >> luid & 1)) continue;
++        if (!(mask >> luid & 1)) continue;
+         gp<u32>(at)[0] = luid;
+         gp<u32>(at)[1] = 0;
+         gp<u32>(at)[2] = privilege_attributes(t, luid);
+@@ -325,10 +357,11 @@
+         }
+         case 11: case 30: case 37: case 38: return groups({});   // restricted SIDs, capabilities, device groups
+         case 3: {  // TokenPrivileges
+-            const u32 n = static_cast<u32>(std::popcount(held(*t)));
++            const u64 mask = held(*t);
++            const u32 n = static_cast<u32>(std::popcount(mask));
+             if (!need(4 + 12 * n)) return st::BUFFER_TOO_SMALL;
+             *gp<u32>(buf) = n;
+-            put_privileges(*t, buf + 4);
++            put_privileges(*t, mask, buf + 4);
+             return st::SUCCESS;
+         }
+         case 6: {  // TokenDefaultDacl: one entry, Everyone, everything
+@@ -374,7 +407,8 @@
+         case 12: return put32(t->session);  // TokenSessionId
+         case 13: {  // TokenGroupsAndPrivileges
+             auto g = shown_groups(*t);
+-            u32 n = static_cast<u32>(g.size()), privileges = static_cast<u32>(std::popcount(held(*t))), sids = 16 * n;
++            const u64 mask = held(*t);
++            u32 n = static_cast<u32>(g.size()), privileges = static_cast<u32>(std::popcount(mask)), sids = 16 * n;
+             for (auto& x : g) sids += 8 + 4u * x.count;
+             if (!need(0x38 + sids + 12 * privileges)) return st::BUFFER_TOO_SMALL;
+             std::memset(gp<void>(buf), 0, 0x38);
+@@ -391,7 +425,7 @@
+             gp<u32>(buf)[8] = privileges;
+             gp<u32>(buf)[9] = 12 * privileges;
+             *gp<u64>(buf + 0x28) = at;
+-            put_privileges(*t, at);
++            put_privileges(*t, mask, at);
+             *gp<u64>(buf + 0x30) = logon_id(*t);
+             return st::SUCCESS;
+         }
+@@ -585,12 +619,22 @@
+             Group g;
+             if (read_group(*gp<u64>(groups + 8 + 16 * i), *gp<u32>(groups + 16 + 16 * i), g)) list.push_back(g);
+         }
+-    t->logon = add_logon(c.arg(4) ? *gp<u64>(c.arg(4)) : 0, list);
+-    if (privileges)
+-        for (u32 i = 0; i < *gp<u32>(privileges); ++i) {
+-            u32 luid = *gp<u32>(privileges + 4 + 12 * i);
+-            if (luid < 64 && *gp<u32>(privileges + 12 + 12 * i) & 2) t->enabled |= 1ull << luid & kAllPrivileges;
+-        }
++    // A disabled privilege may still be held. An absent privilege must
++    // not appear in TokenPrivileges or be enabled by a later adjustment.
++    u64 assigned = 0, defaults = 0, enabled = 0;
++    const u32 count = privileges ? *gp<u32>(privileges) : 0;
++    for (u32 i = 0; i < count; ++i) {
++        const u64 at = privileges + 4 + 12ull * i;
++        const u32 luid = *gp<u32>(at), attr = *gp<u32>(at + 8);
++        if (*gp<u32>(at + 4) || luid < kFirstPrivilege || luid > kLastPrivilege || (attr & 4)) continue;
++        const u64 bit = 1ull << luid;
++        assigned |= bit;
++        if (attr & 1) defaults |= bit;
++        if (attr & 2) enabled |= bit;
++    }
++    t->logon = add_logon(c.arg(4) ? *gp<u64>(c.arg(4)) : 0, list, assigned, defaults);
++    if (!t->logon) return st::INSUFFICIENT_RESOURCES;
++    t->enabled = enabled;
+     t->impersonation = c.arg32(3) == 2;
+     t->level = 2;
+     u32 access = c.arg32(1);
+@@ -609,9 +653,11 @@
+     if (!t) return s;
+     u64 set = c.arg(1);
+     u32 n = *gp<u32>(set), have = 0;
++    const u64 enabled = t->enabled & held(*t);
+     for (u32 i = 0; i < n; ++i)
+-        if (u32 luid = *gp<u32>(set + 8 + 12 * i); luid < 64 && (t->enabled >> luid & 1)) {
+-            *gp<u32>(set + 16 + 12 * i) |= 0x80000000;  // SE_PRIVILEGE_USED_FOR_ACCESS
++        if (u32 luid = *gp<u32>(set + 8 + 12ull * i);
++            !*gp<u32>(set + 12 + 12ull * i) && luid < 64 && (enabled >> luid & 1)) {
++            *gp<u32>(set + 16 + 12ull * i) |= 0x80000000;  // SE_PRIVILEGE_USED_FOR_ACCESS
+             ++have;
+         }
+     *gp<u8>(c.arg(2)) = *gp<u32>(set + 4) & 1 ? have == n : have != 0;
+@@ -626,36 +672,46 @@
+     auto t = token_of(c, c.arg(0), s);
+     if (!t) return s;
+     u64 in = c.arg(2), prev = c.arg(4);
+-    std::vector<std::pair<u32, u32>> was;
+-    u64 now = t->enabled;
++    std::lock_guard lock(t->changes);
++    const u64 available = held(*t), before = t->enabled & available;
++    u64 now = before, removed = 0;
+     bool all = true;
+     if (c.flag(1)) {
+         now = 0;
+     } else if (in) {
+         for (u32 i = 0; i < *gp<u32>(in); ++i) {
+-            u32 luid = *gp<u32>(in + 4 + 12 * i), attr = *gp<u32>(in + 12 + 12 * i);
+-            if (luid < kFirstPrivilege || luid > kLastPrivilege || !(held(*t) >> luid & 1)) {
++            const u64 at = in + 4 + 12ull * i;
++            const u32 luid = *gp<u32>(at), attr = *gp<u32>(at + 8);
++            if (*gp<u32>(at + 4) || luid < kFirstPrivilege || luid > kLastPrivilege ||
++                !((available & ~removed) >> luid & 1)) {
+                 all = false;
+                 continue;
+             }
+             u64 bit = 1ull << luid;
+-            bool on = attr & 2;
+-            if (((now & bit) != 0) != on) was.emplace_back(luid, now & bit ? 2 : 0);
+-            now = on ? now | bit : now & ~bit;
+-        }
+-    }
+-    u32 need = 4 + 12 * std::max<u32>(1, static_cast<u32>(was.size()));
+-    if (c.arg(5)) *gp<u32>(c.arg(5)) = need;
++            if (attr & 4) {  // SE_PRIVILEGE_REMOVED takes precedence over ENABLED.
++                removed |= bit;
++                now &= ~bit;
++            } else {
++                now = attr & 2 ? now | bit : now & ~bit;
++            }
++        }
++    }
++    // Removed privileges cannot be restored from PreviousState. A short
++    // buffer must not commit even the irreversible part of the request.
++    const u64 changed = (before ^ now) & ~removed;
++    const u32 count = std::popcount(changed), need = 4 + 12 * count;
++    if (prev && c.arg(5)) *gp<u32>(c.arg(5)) = need;
++    if (prev && c.arg32(3) < need) return st::BUFFER_TOO_SMALL;
+     if (prev) {
+-        if (c.arg32(3) < need) return st::BUFFER_TOO_SMALL;
+-        *gp<u32>(prev) = static_cast<u32>(was.size());
+-        for (size_t i = 0; i < was.size(); ++i) {
+-            *gp<u32>(prev + 4 + 12 * i) = was[i].first;
+-            *gp<u32>(prev + 8 + 12 * i) = 0;
+-            *gp<u32>(prev + 12 + 12 * i) = was[i].second;
+-        }
+-    }
++        *gp<u32>(prev) = count;
++        put_privileges(*t, changed, prev + 4);
++    }
++    if (!remove_privileges(*t, removed)) return st::INSUFFICIENT_RESOURCES;
+     t->enabled = now;
++    if (t == process_token()) {
++        ke::Guard guard;
++        if (auto* cell = process().cell) cell->token = token_state(t.get());
++    }
+     return all ? st::SUCCESS : st::NOT_ALL_ASSIGNED;
+ }
+ 
+@@ -720,7 +776,17 @@
+             Group g;
+             if (read_group(*gp<u64>(off + 8 + 16 * i), 0, g) && is_admins(g)) n->limited = true;
+         }
+-    if (flags & 1) n->bare = true;  // DISABLE_MAX_PRIVILEGE
++    if (flags & 1) n->bare = true;  // DISABLE_MAX_PRIVILEGE ignores PrivilegesToDelete.
++    else if (const u64 list = c.arg(3)) {
++        u64 removed = 0;
++        const u32 count = *gp<u32>(list);
++        for (u32 i = 0; i < count; ++i) {
++            const u64 at = list + 4 + 12ull * i;
++            const u32 luid = *gp<u32>(at);
++            if (!*gp<u32>(at + 4) && luid >= kFirstPrivilege && luid <= kLastPrivilege) removed |= 1ull << luid;
++        }
++        if (!remove_privileges(*n, removed)) return st::INSUFFICIENT_RESOURCES;
++    }
+     if (flags & 4) {                // LUA_TOKEN: what a program gets that did not ask for an administrator
+         n->limited = true;
+         if (!n->trust) n->trust = 1;
+diff --git a/kernel/src/nt/token.hpp b/kernel/src/nt/token.hpp
+--- a/kernel/src/nt/token.hpp
++++ b/kernel/src/nt/token.hpp
+@@ -1,7 +1,9 @@
+ // Access tokens. There are a few accounts, no passwords and little enforcement: a token says
+ // who a program runs as, because programs and services ask.
+ #pragma once
++#include <atomic>
+ #include <initializer_list>
++#include <mutex>
+ #include <memory>
+ 
+ #include "../object.hpp"
+@@ -16,11 +18,12 @@
+     u32 session = 1;
+     bool impersonation = false;
+     u8 level = 2;  // SECURITY_IMPERSONATION_LEVEL
+-    u64 enabled = 0;  // privileges, by their LUID
++    std::mutex changes;
++    std::atomic<u64> enabled{0};  // privileges, by their LUID
+     bool limited = false;  // Administrators only counts where it is denied something, and most privileges are gone
+     bool bare = false;     // of the privileges only SeChangeNotify is left
+     u8 trust = 0;          // integrity: 0 the account's own (high, or system), 1 medium, 2 low, 3 untrusted
+-    u32 logon = 0;    // whose groups it has: a record of its logon, 0 for the account's usual ones
++    std::atomic<u32> logon{0};    // whose groups it has: a record of its logon, 0 for the account's usual ones
+     u64 id = 0;
+ };
+ 
