@@ -133,6 +133,18 @@ DWORD WINAPI worker(void* argument)
     return 0;
 }
 
+// A worker signals readiness just before it enters the blocking call.
+DWORD cancelPending(HANDLE thread)
+{
+    for (int i = 0; i < 50; ++i) {
+        if (i) Sleep(10);
+        if (CancelSynchronousIo(thread)) return ERROR_SUCCESS;
+        const DWORD error = GetLastError();
+        if (error != ERROR_NOT_FOUND) return error;
+    }
+    return ERROR_NOT_FOUND;
+}
+
 bool check(Op op)
 {
     Job job{op};
@@ -148,11 +160,7 @@ bool check(Op op)
     const bool pending = WaitForSingleObject(thread, 0) == WAIT_TIMEOUT;
     const bool denied = query && !CancelSynchronousIo(query) && GetLastError() == ERROR_ACCESS_DENIED;
     if (query) CloseHandle(query);
-    DWORD cancel = ERROR_NOT_FOUND;
-    for (int i = 0; i < 50 && cancel == ERROR_NOT_FOUND; ++i) {
-        if (i) Sleep(10);
-        cancel = CancelSynchronousIo(thread) ? ERROR_SUCCESS : GetLastError();
-    }
+    const DWORD cancel = cancelPending(thread);
     if (op == Op::Read && !cancel && !WaitForSingleObject(job.next, 1000)) {
         Sleep(20);
         DWORD sent{};
@@ -170,6 +178,75 @@ bool check(Op op)
                 static_cast<int>(op), pending, denied, cancel, ended, job.error, late, reusable);
     return pending && denied && ended && job.error == ERROR_OPERATION_ABORTED &&
            late == ERROR_NOT_FOUND && reusable;
+}
+
+// Keep four readers alive and rotate which one gets cancelled. An unrelated
+// reader must remain blocked until it gets the byte for this round.
+constexpr unsigned readers = 4, rounds = 32;
+struct Reader {
+    Job pipe{Op::Read};
+    HANDLE go = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE thread = nullptr;
+    DWORD error = ERROR_IO_PENDING;
+    ~Reader()
+    {
+        if (thread) CloseHandle(thread);
+        if (go) CloseHandle(go);
+    }
+};
+
+DWORD WINAPI readRounds(void* argument)
+{
+    auto& r = *static_cast<Reader*>(argument);
+    for (unsigned i = 0; i < rounds; ++i) {
+        if (WaitForSingleObject(r.go, 10000)) return 1;
+        BYTE value{};
+        DWORD n{};
+        SetEvent(r.pipe.ready);
+        if (ReadFile(r.pipe.target, &value, 1, &n, nullptr))
+            r.error = n == 1 && value == i ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+        else
+            r.error = GetLastError();
+        SetEvent(r.pipe.next);
+    }
+    return 0;
+}
+
+bool concurrent()
+{
+    Reader jobs[readers];
+    for (auto& r : jobs)
+        if (!r.go || !r.pipe.open()) return false;
+    // Never destroy a worker's stack-owned job while it may still be running.
+    for (auto& r : jobs) {
+        r.thread = CreateThread(nullptr, 0, readRounds, &r, 0, nullptr);
+        if (!r.thread) ExitProcess(6);
+    }
+    unsigned aborted = 0, received = 0;
+    for (unsigned i = 0; i < rounds; ++i) {
+        for (auto& r : jobs) SetEvent(r.go);
+        for (auto& r : jobs)
+            if (WaitForSingleObject(r.pipe.ready, 5000)) ExitProcess(7);
+        auto& target = jobs[i % readers];
+        if (cancelPending(target.thread) || WaitForSingleObject(target.pipe.next, 3000)) ExitProcess(8);
+        aborted += target.error == ERROR_OPERATION_ABORTED;
+        for (auto& r : jobs) {
+            if (&r != &target) {
+                const BYTE value = static_cast<BYTE>(i);
+                DWORD n{};
+                if (WaitForSingleObject(r.pipe.next, 0) != WAIT_TIMEOUT ||
+                    !WriteFile(r.pipe.peer, &value, 1, &n, nullptr) || n != 1 ||
+                    WaitForSingleObject(r.pipe.next, 3000)) ExitProcess(9);
+                received += r.error == ERROR_SUCCESS;
+            }
+            ResetEvent(r.pipe.ready);
+            ResetEvent(r.pipe.next);
+        }
+    }
+    for (auto& r : jobs)
+        if (WaitForSingleObject(r.thread, 5000)) ExitProcess(10);
+    std::printf("concurrent cancels=%u reads=%u\n", aborted, received);
+    return aborted == rounds && received == rounds * (readers - 1);
 }
 
 bool overlapped()
@@ -221,6 +298,7 @@ int main()
     for (auto op : {Op::Read, Op::Write, Op::Connect, Op::Wait, Op::Transact, Op::Watch, Op::Receive})
         ok &= check(op);
     ok &= overlapped();
+    if (ok) ok = concurrent();
     WSACleanup();
     if (ok) std::puts("SYNCHRONOUS_CANCEL_OK");
     return ok ? 0 : 1;

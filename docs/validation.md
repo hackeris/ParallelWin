@@ -151,7 +151,9 @@ done
 
 分别运行三个架构的 [ProcessStartup](../tests/process-startup.cpp)。子进程恢复前后应读到相同的 Unicode 启动标题和窗口标志。首次恢复前，挂起时间应随等待增加。子进程退出后，保留句柄再查，退出时间和累计时间应保持不变。成功时输出 `PROCESS_STARTUP_OK`。
 
-在三个架构上运行 [SyncCancel](../tests/sync-cancel.cpp)，确认输出 `SYNCHRONOUS_CANCEL_OK`。它用自己的工作线程测试 [CancelSynchronousIo](https://learn.microsoft.com/windows/win32/api/ioapiset/nf-ioapiset-cancelsynchronousio)，覆盖管道读写、连接、等待实例、请求应答、目录变更和本机回环套接字。取消后，同一线程应能继续读取数据，异步请求应正常完成。再用 VS Code 打开本地文件并关闭最后一个窗口，核对主进程和子进程都已退出。
+在三个架构上运行 [SyncCancel](../tests/sync-cancel.cpp)，确认输出 `SYNCHRONOUS_CANCEL_OK`。它用自己的工作线程测试 [CancelSynchronousIo](https://learn.microsoft.com/windows/win32/api/ioapiset/nf-ioapiset-cancelsynchronousio)，覆盖管道读写、连接、等待实例、请求应答、目录变更和本机回环套接字。取消后，同一线程应能继续读取数据，异步请求应正常完成。
+
+并发测试让 4 个线程分别读取自己的管道，每轮只取消其中一个线程的读取。其余 3 个线程应保持等待，直到收到本轮的数据。32 轮后应输出 `concurrent cancels=32 reads=96`。再用 VS Code 打开本地文件并关闭最后一个窗口，核对主进程和子进程都已退出。
 
 在 Windows 冷启动后运行 [RpcService](../tests/rpc-service.cpp)。它只连接本地任务计划服务，不读取或创建任务。服务起初停止时应显示 `before=1 loaded=1 after=4`，表示加载 DLL 不会提前启动服务。再次连接应显示 `before=4 loaded=4 after=4`。分别在三个架构上检查 `SCHEDULER_CONNECTION_OK`，并与 Office 服务探针交替运行，确认系统事件代理启动后仍能按需启动服务。
 
