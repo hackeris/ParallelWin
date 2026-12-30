@@ -71,7 +71,7 @@ static HRESULT validate_signature(struct slot *s, const D3D12_ROOT_SIGNATURE_DES
                 return E_INVALIDARG;
             *used |= mask;
             s->table_mask |= 1u << i;
-            s->table_resource[i] = sampler ? PW12_HEAP : texture ? PW12_IMAGE : PW12_UPLOAD;
+            s->table_kind[i] = range->RangeType;
             s->table_count[i] = range->NumDescriptors;
             ++binding_words;
         } else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
@@ -317,12 +317,24 @@ static HRESULT write_samplers(const request *r, const uint8_t *payload, unsigned
         }
     return pw_supported() ? S_OK : OUT_OF_SCOPE;
 }
+/* DEFAULT and UPLOAD buffers both have a GPU address. The native
+ * committed resource clears the unwritten padding of a partial upload.
+ * Only index validation ever needs CPU access to DEFAULT content. */
+static int constant_resource(const struct slot *s) {
+    return s && (s->kind == PW12_UPLOAD || s->kind == PW12_GEOMETRY);
+}
+static struct slot *view_resource(struct pw12_range binding) {
+    if (!binding.size)
+        return get(binding.resource, PW12_IMAGE);
+    struct slot *buffer = get(binding.resource, 0);
+    return constant_resource(buffer) ? buffer : NULL;
+}
 /* Each descriptor references a generation-checked resource ID. Delay
  * resolution until ExecuteCommandLists so updates before submission are
  * visible. A live batch may use a different slot of the same heap. */
 static HRESULT validate_view(struct slot *heap, unsigned index, struct pw12_range binding) {
     const int cbv = binding.size != 0;
-    struct slot *resource = get(binding.resource, cbv ? PW12_UPLOAD : PW12_IMAGE);
+    struct slot *resource = view_resource(binding);
     if (!heap || heap->kind != PW12_HEAP || !heap->views || index >= heap->w || !resource)
         return E_INVALIDARG;
     if (cbv) {
@@ -339,7 +351,9 @@ static HRESULT apply_view(struct slot *heap, unsigned index, struct pw12_range b
     if (!memcmp(heap->views + index, &binding, sizeof(binding)))
         return S_OK;
     const int cbv = binding.size != 0;
-    struct slot *resource = get(binding.resource, cbv ? PW12_UPLOAD : PW12_IMAGE);
+    struct slot *resource = view_resource(binding);
+    if (!resource)
+        return E_INVALIDARG;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu;
     heap->as.heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap->as.heap, &cpu);
     cpu.ptr +=

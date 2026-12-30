@@ -2,7 +2,8 @@
  * Version 1.0 replays a closed list. Version 1.1 records DATA_STATIC
  * bindings afresh and also moves the view within the same upload buffer. */
 struct constant_test {
-    ID3D12Resource *upload;
+    ID3D12Resource *upload, *local;
+    UINT offset;
     D3D12_GPU_VIRTUAL_ADDRESS address;
     ID3D12DescriptorHeap *heap;
     uint8_t *mapped;
@@ -41,7 +42,8 @@ static HRESULT constant_signature(ID3DBlob **blob, int version, int direct) {
                                                 .Desc_1_1 = {1, &p, 0, NULL, flags}};
     return serialize_versioned(&desc, blob, NULL);
 }
-static int create_constant(ID3D12Device *dev, struct constant_test *t, int version, int direct) {
+static int create_constant(ID3D12Device *dev, struct constant_test *t, int version, int direct,
+                           int default_cbv) {
     if (!direct) {
         D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                          .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -64,16 +66,25 @@ static int create_constant(ID3D12Device *dev, struct constant_test *t, int versi
     OK(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &buffer,
                                             D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
                                             (void **)&t->upload));
+    if (default_cbv) {
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        OK(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &buffer,
+                                                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+                                                (void **)&t->local));
+    }
     D3D12_RANGE none = {0, 0};
     OK(ID3D12Resource_Map(t->upload, 0, &none, (void **)&t->mapped));
     return 0;
 }
 static void update_constant(ID3D12Device *dev, struct constant_test *t, int version, unsigned frame) {
     const unsigned offset = version == 1 ? 0 : frame == 2 ? 131072 - 256 : 256;
+    t->offset = offset;
+    D3D12_GPU_VIRTUAL_ADDRESS address =
+        ID3D12Resource_GetGPUVirtualAddress(t->local ? t->local : t->upload) + offset;
     if (!t->heap)
-        t->address = ID3D12Resource_GetGPUVirtualAddress(t->upload) + offset;
+        t->address = address;
     else if (!frame || (version == 2 && frame == 2)) {
-        D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {ID3D12Resource_GetGPUVirtualAddress(t->upload) + offset, 256};
+        D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {address, 256};
         ID3D12Device_CreateConstantBufferView(dev, &desc, t->descriptor);
     }
     const float values[8] = {frame * 0.5f, 0, 0, 0, frame != 2, frame != 0, 0, 1};
@@ -87,6 +98,8 @@ static void release_constant(struct constant_test *t) {
     D3D12_RANGE none = {0, 0};
     ID3D12Resource_Unmap(t->upload, 0, &none);
     ID3D12Resource_Release(t->upload);
+    if (t->local)
+        ID3D12Resource_Release(t->local);
     if (t->heap)
         ID3D12DescriptorHeap_Release(t->heap);
 }

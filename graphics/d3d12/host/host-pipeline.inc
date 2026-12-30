@@ -234,6 +234,7 @@ struct command_state {
         unsigned index;
         int pinned;
     } tables[PW12_MAX_PARAMETERS];
+    struct slot *graphics_cbv[PW12_MAX_PARAMETERS], *compute_cbv[PW12_MAX_PARAMETERS];
     struct slot *dsv;
     unsigned depth_read_only, rtv_format, second_format;
     struct slot *index_buffer, *vertex_buffer;
@@ -245,6 +246,20 @@ struct command_state {
     unsigned viewport, scissor, topology, addresses, cbv_mask, vertex_size, vertex_stride;
     uint64_t work, constant_mask;
 };
+/* A volatile constant buffer can be copied and transitioned after binding.
+ * Check its read state on each draw/dispatch, including implicitly promoted
+ * COMMON buffers and multiple uses of the same root argument. */
+static int use_constants(struct slot *const *buffers, uint32_t mask, struct command_state *st,
+                         uint32_t *states) {
+    while (mask) {
+        struct slot *buffer = buffers[__builtin_ctz(mask)];
+        if (!buffer ||
+            !buffer_use(buffer, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+            return 0;
+        mask &= mask - 1;
+    }
+    return 1;
+}
 static HRESULT validate_command(const command *c, struct command_state *st, struct batch *b, uint32_t *states) {
     struct slot *s = get(c->id, 0);
     struct slot *other = get(c->other, 0);
@@ -331,7 +346,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             !(st->graphics->table_mask & (1u << param)) || c->aux >= s->w ||
             st->graphics->table_count[param] > s->w - c->aux)
             return E_INVALIDARG;
-        int sampler = st->graphics->table_resource[param] == PW12_HEAP;
+        int sampler = st->graphics->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
         if (s != (sampler ? st->sampler_heap : st->view_heap))
             return E_INVALIDARG;
         for (unsigned i = 0; i < st->graphics->table_count[param]; ++i) {
@@ -341,8 +356,10 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
                 st->tables[param].view[i] = s;
                 continue;
             }
-            struct slot *view = get(s->views[c->aux + i].resource, st->graphics->table_resource[param]);
-            if (!view || (view->kind == PW12_IMAGE && view->format == DXGI_FORMAT_D32_FLOAT))
+            struct slot *view = view_resource(s->views[c->aux + i]);
+            int cbv = st->graphics->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+            if (!view || cbv != constant_resource(view) ||
+                (view->kind == PW12_IMAGE && view->format == DXGI_FORMAT_D32_FLOAT))
                 return E_INVALIDARG;
             st->tables[param].view[i] = view;
             b->pinned[view - slots] = 1;
@@ -444,6 +461,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
                 return E_INVALIDARG;
         }
         if ((st->cbv_mask & st->pso->cbv_mask) != st->pso->cbv_mask ||
+            !use_constants(st->graphics_cbv, st->pso->cbv_mask, st, states) ||
             st->constant_mask !=
                 (st->graphics->constant_words ? UINT64_MAX >> (64 - st->graphics->constant_words) : 0))
             return E_INVALIDARG;
@@ -451,13 +469,15 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             unsigned count = st->graphics->table_count[param];
             if (!count)
                 continue;
-            int sampler = st->graphics->table_resource[param] == PW12_HEAP;
-            unsigned state = st->graphics->table_resource[param] == PW12_IMAGE
-                                 ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-                                 : D3D12_RESOURCE_STATE_GENERIC_READ;
+            int sampler = st->graphics->table_kind[param] == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             for (unsigned i = 0; i < count; ++i) {
                 struct slot *view = st->tables[param].view[i];
-                if (!view || (sampler ? view != st->sampler_heap : states[view - slots] != state))
+                if (!view || (sampler && view != st->sampler_heap))
+                    return E_INVALIDARG;
+                if (!sampler && (view->kind == PW12_IMAGE
+                                     ? states[view - slots] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                                     : !buffer_use(view, states, st->promoted,
+                                                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)))
                     return E_INVALIDARG;
             }
             /* One reference per table binding, independent of draw count.
@@ -510,14 +530,15 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (c->a[1] > 1 || !root || index >= root->param_count || !(root->cbv_mask & (1u << index)) || !s ||
             c->offset >= s->w || c->offset % PW12_CBV_ALIGNMENT)
             return E_INVALIDARG;
-        /* Root CBVs have no byte count. An upload buffer is CPU-backed.
-         * Do not admit DEFAULT data without checking the full read window. */
-        if (s->kind != PW12_UPLOAD)
+        if (!constant_resource(s))
             return OUT_OF_SCOPE;
-        if (c->a[1])
+        if (c->a[1]) {
+            st->compute_cbv[index] = s;
             st->addresses |= 1u << index;
-        else
+        } else {
+            st->graphics_cbv[index] = s;
             st->cbv_mask |= 1u << index;
+        }
         break;
     }
     case PW12_ADDRESS: {
@@ -536,7 +557,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
     case PW12_DISPATCH:
         if (!st->pso || st->pso->kind != PW12_COMPUTE || !st->compute ||
             get(st->pso->root, PW12_ROOT) != st->compute ||
-            st->addresses != (1u << st->compute->param_count) - 1u)
+            st->addresses != (1u << st->compute->param_count) - 1u ||
+            !use_constants(st->compute_cbv, st->compute->cbv_mask, st, states))
             return E_INVALIDARG;
         if (c->a[0] > 512 || c->a[1] > 512 || c->a[2] > 512)
             return OUT_OF_SCOPE;

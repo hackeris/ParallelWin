@@ -2,17 +2,30 @@
 typedef HRESULT(WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
                                       ID3DBlob **, ID3DBlob **);
 static serialize_fn serialize;
+static void load_constants(ID3D12GraphicsCommandList *list, ID3D12Resource *local, ID3D12Resource *upload,
+                           UINT offset, UINT size) {
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, local, offset, upload, offset, size);
+    D3D12_RESOURCE_BARRIER barrier = {
+        .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {.pResource = local,
+                       .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                       .StateBefore = D3D12_RESOURCE_STATE_COPY_DEST,
+                       .StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER}};
+    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+}
 static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12CommandAllocator *allocator,
                          ID3D12GraphicsCommandList *list, ID3D12Fence *fence, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
     unsigned errors = 0;
-    for (unsigned phase = 0; phase < 5; ++phase) {
-        const int compute = phase >= 2, dxil = phase != 0, persistent = phase >= 3, cbv = phase == 4;
+    for (unsigned phase = 0; phase < 6; ++phase) {
+        const int compute = phase >= 2, dxil = phase != 0, persistent = phase >= 3, cbv = phase >= 4,
+                  default_cbv = phase == 5;
         UINT64 value = 4 + phase;
         TRACE("test %s%s start",
-              cbv       ? "compute root CBV"
-              : compute ? "compute DXIL"
-              : dxil    ? "draw DXIL"
-                        : "draw DXBC",
+              default_cbv ? "compute DEFAULT CBV"
+              : cbv       ? "compute root CBV"
+              : compute   ? "compute DXIL"
+              : dxil      ? "draw DXIL"
+                          : "draw DXBC",
               persistent ? " persistent" : "");
         ULONGLONG start = GetTickCount64();
         OK(ID3D12CommandAllocator_Reset(allocator));
@@ -32,7 +45,7 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
                                             (void **)&root));
         ID3D10Blob_Release(blob);
         const UINT width = 37, height = 23;
-        ID3D12Resource *dest = NULL, *src = NULL, *upload = NULL;
+        ID3D12Resource *dest = NULL, *src = NULL, *upload = NULL, *local = NULL;
         D3D12_HEAP_PROPERTIES props = {
             .CreationNodeMask = 1, .VisibleNodeMask = 1, .Type = D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC buf = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -56,8 +69,12 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
             OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
                                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
                                                     &IID_ID3D12Resource, (void **)&src));
-            props.Type = D3D12_HEAP_TYPE_UPLOAD;
             buf.Flags = 0;
+            if (default_cbv)
+                OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                                        &IID_ID3D12Resource, (void **)&local));
+            props.Type = D3D12_HEAP_TYPE_UPLOAD;
             OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
                                                     D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
                                                     &IID_ID3D12Resource, (void **)&upload));
@@ -71,12 +88,16 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
             ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
             if (cbv)
                 ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(
-                    list, 0, ID3D12Resource_GetGPUVirtualAddress(upload));
+                    list, 0, ID3D12Resource_GetGPUVirtualAddress(local ? local : upload));
             else
                 ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(
                     list, 0, ID3D12Resource_GetGPUVirtualAddress(upload));
             ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(
                 list, 1, ID3D12Resource_GetGPUVirtualAddress(src));
+            /* Fill only seven words. All other reads must see the zeros in
+             * the committed buffer, even though every upload word is nonzero. */
+            if (local)
+                load_constants(list, local, upload, 0, 7 * sizeof(UINT));
             ID3D12GraphicsCommandList_Dispatch(list, 8, 1, 1);
         } else {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {.pRootSignature = root};
@@ -161,7 +182,7 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         unsigned bad = 0;
         if (compute) {
             for (unsigned i = 0; i < 64; ++i)
-                bad += data[i] != 0x40200000u + (seed + i * 17) * 19u + i;
+                bad += data[i] != 0x40200000u + (default_cbv && i >= 7 ? 0 : seed + i * 17) * 19u + i;
         } else {
             for (unsigned y = 0; y < height; ++y)
                 for (unsigned x = 0; x < width; ++x)
@@ -171,6 +192,8 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         TRACE("phase=%u count=%u first=%08x errors=%u ms=%llu", phase, compute ? 64 : width * height, data[0],
               bad, (unsigned long long)(GetTickCount64() - start));
         ID3D12Resource_Unmap(dest, 0, &empty);
+        if (local)
+            ID3D12Resource_Release(local);
         if (upload)
             ID3D12Resource_Release(upload);
         ID3D12Resource_Release(dest);

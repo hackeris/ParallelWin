@@ -725,6 +725,61 @@ static BOOL valid_image(const D3D12_RESOURCE_DESC *d) {
             (!d->Flags && compressed_block(d->Format) && !((d->Width | d->Height) & 3u))) &&
            (d->Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET || d->Flags == D3D12_RESOURCE_FLAG_NONE);
 }
+/* Buffers have fixed placement alignment in this device subset. Images
+ * use the physical driver's tiling and padding, so query the whole ordered
+ * array once instead of guessing sizes or invoking one RPC per resource. */
+static D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
+Device_GetResourceAllocationInfo(ID3D12Device *This, D3D12_RESOURCE_ALLOCATION_INFO *ret, UINT visible_mask,
+                                 UINT n, const D3D12_RESOURCE_DESC *descs) {
+    const UINT64 align = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    *ret = (D3D12_RESOURCE_ALLOCATION_INFO){UINT64_MAX, align};
+    if (visible_mask > 1 || !descs || !n || n > PW12_MAX_OBJECTS || !(O->dev.features & PW12_ALLOCATION_QUERY))
+        return ret;
+    struct pw12_allocation local[16];
+    struct pw12_allocation *items = n > 16 ? alloc_bytes(n * sizeof(*items)) : local;
+    if (!items)
+        return ret;
+    BOOL buffers = TRUE;
+    UINT64 total = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const D3D12_RESOURCE_DESC *d = &descs[i];
+        if (d->SampleDesc.Count > 1)
+            ret->Alignment = D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT;
+        if (!simple_resource(d) || d->Width > UINT32_MAX || (UINT)d->Format > UINT16_MAX)
+            goto done;
+        unsigned levels = d->MipLevels;
+        if (d->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            if (d->Format || d->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
+                goto done;
+            total += (d->Width + align - 1) & ~(align - 1);
+        } else {
+            if (d->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !d->Format ||
+                d->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN)
+                goto done;
+            buffers = FALSE;
+            if (!levels)
+                levels = full_mip_count((unsigned)d->Width, d->Height);
+        }
+        items[i] = (struct pw12_allocation){(unsigned)d->Width, d->Height, (uint16_t)d->Format,
+                                            (uint16_t)levels, d->Flags};
+        if (!pw12_valid_allocation(&items[i], O->dev.typed_caps, O->dev.sampled_blocks))
+            goto done;
+    }
+    if (buffers)
+        ret->SizeInBytes = total;
+    else {
+        reply result;
+        req r = {.op = PW12_ALLOCATIONS, .id = O->id, .a = {n}};
+        if (SUCCEEDED(send_bytes(r, items, n * sizeof(*items), &result, NULL))) {
+            ret->SizeInBytes = result.x;
+            ret->Alignment = result.y;
+        }
+    }
+done:
+    if (items != local)
+        free_bytes(items);
+    return ret;
+}
 static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
     ID3D12Device *This, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
     const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,

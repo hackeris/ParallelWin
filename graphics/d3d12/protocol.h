@@ -27,6 +27,7 @@
 /* DEVICE.y caches per-format Vulkan capabilities. The layout and the
  * bridge's actual subset of formats are shared in formats.h. */
 #define PW12_FORMAT_CAPS 256u
+#define PW12_ALLOCATION_QUERY 512u
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 /* A small list and its inline upload ranges travel in the original
@@ -101,7 +102,16 @@ enum pw12_op {
     /* Same recording metadata as EXECUTE. a[1] is the original list
      * length and a[6] the command offset, both in commands. Only the
      * final EXECUTE packet can attach upload ranges. */
-    PW12_RECORD_CHUNK
+    PW12_RECORD_CHUNK,
+    /* a[0] allocation descriptions in order. Reply x = size, y = alignment. */
+    PW12_ALLOCATIONS
+};
+/* The supported resource subset uses 2D textures or untyped buffers
+ * (format=0). Single sample, no arrays, normal placement alignment. */
+struct pw12_allocation {
+    uint32_t width, height;
+    uint16_t format, mips;
+    uint32_t flags;
 };
 enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV, PW12_HEAP_SAMPLERS };
 enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };
@@ -317,6 +327,8 @@ static inline int pw12_valid_copy(const struct pw12_cmd *c, uint32_t w, uint32_t
 #define PW12_STATIC_ASSERT _Static_assert
 #endif
 PW12_STATIC_ASSERT(sizeof(struct pw12_fence_point) == 16, "fence point");
+PW12_STATIC_ASSERT(sizeof(struct pw12_allocation) == 16, "allocation description");
+PW12_STATIC_ASSERT(PW12_MAX_OBJECTS * sizeof(struct pw12_allocation) <= PW12_MAX_READ, "allocation packet");
 PW12_STATIC_ASSERT(sizeof(struct pw12_req) == 64, "wire request");
 PW12_STATIC_ASSERT(sizeof(struct pw12_reply) == 64, "wire reply");
 PW12_STATIC_ASSERT(sizeof(struct pw12_cmd) == 64, "wire command");

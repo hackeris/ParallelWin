@@ -1,28 +1,33 @@
 struct draw_case {
     const char *label;
-    unsigned texture, constant, index_bits, depth, geometry, bundle, root_cbv;
+    unsigned texture, constant, index_bits, depth, geometry, bundle, root_cbv, default_cbv;
     enum blend_test blend;
 };
-static const struct draw_case draw_cases[] = {{.label = "vertex"},
-                                              {.label = "bundle", .bundle = 1},
-                                              {.label = "bundle CBV", .bundle = 1, .constant = 2},
-                                              {.label = "texture 1.0", .texture = 1},
-                                              {.label = "texture 1.1", .texture = 2},
-                                              {.label = "constant 1.0", .constant = 1},
-                                              {.label = "constant 1.1", .constant = 2},
-                                              {.label = "root CBV 1.0", .constant = 1, .root_cbv = 1},
-                                              {.label = "root CBV 1.1", .constant = 2, .root_cbv = 1},
-                                              {.label = "indexed16", .index_bits = 16},
-                                              {.label = "indexed32", .index_bits = 32},
-                                              {.label = "depth LESS", .depth = 1},
-                                              {.label = "depth GREATER", .depth = 2},
-                                              {.label = "blend alpha", .blend = BLEND_ALPHA},
-                                              {.label = "blend add mask", .blend = BLEND_ADD_MASK},
-                                              {.label = "blend dynamic", .blend = BLEND_DYNAMIC},
-                                              {.label = "blend min max", .blend = BLEND_MIN_MAX},
-                                              {.label = "DEFAULT vertex", .geometry = 1},
-                                              {.label = "DEFAULT indexed16", .geometry = 1, .index_bits = 16},
-                                              {.label = "DEFAULT indexed32", .geometry = 1, .index_bits = 32}};
+static const struct draw_case draw_cases[] = {
+    {.label = "vertex"},
+    {.label = "bundle", .bundle = 1},
+    {.label = "bundle CBV", .bundle = 1, .constant = 2},
+    {.label = "texture 1.0", .texture = 1},
+    {.label = "texture 1.1", .texture = 2},
+    {.label = "constant 1.0", .constant = 1},
+    {.label = "constant 1.1", .constant = 2},
+    {.label = "root CBV 1.0", .constant = 1, .root_cbv = 1},
+    {.label = "root CBV 1.1", .constant = 2, .root_cbv = 1},
+    {.label = "DEFAULT CBV 1.0", .constant = 1, .default_cbv = 1},
+    {.label = "DEFAULT CBV 1.1", .constant = 2, .default_cbv = 1},
+    {.label = "DEFAULT root CBV 1.0", .constant = 1, .root_cbv = 1, .default_cbv = 1},
+    {.label = "DEFAULT root CBV 1.1", .constant = 2, .root_cbv = 1, .default_cbv = 1},
+    {.label = "indexed16", .index_bits = 16},
+    {.label = "indexed32", .index_bits = 32},
+    {.label = "depth LESS", .depth = 1},
+    {.label = "depth GREATER", .depth = 2},
+    {.label = "blend alpha", .blend = BLEND_ALPHA},
+    {.label = "blend add mask", .blend = BLEND_ADD_MASK},
+    {.label = "blend dynamic", .blend = BLEND_DYNAMIC},
+    {.label = "blend min max", .blend = BLEND_MIN_MAX},
+    {.label = "DEFAULT vertex", .geometry = 1},
+    {.label = "DEFAULT indexed16", .geometry = 1, .index_bits = 16},
+    {.label = "DEFAULT indexed32", .geometry = 1, .index_bits = 32}};
 static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struct draw_case *test) {
     if (test->root_cbv && check_cbv_visibility(dev, test->constant))
         return 2;
@@ -170,7 +175,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
     memcpy(data, vertices, (SIZE_T)buffer.Width);
     if (constant != 2)
         ID3D12Resource_Unmap(upload, 0, NULL);
-    if (constant && create_constant(dev, &constants, constant, test->root_cbv))
+    if (constant && create_constant(dev, &constants, constant, test->root_cbv, test->default_cbv))
         return 2;
     D3D12_VERTEX_BUFFER_VIEW vb = {ID3D12Resource_GetGPUVirtualAddress(upload), (UINT)buffer.Width,
                                    sizeof(vertices[0])};
@@ -204,6 +209,10 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
                 OK(ID3D12CommandAllocator_Reset(allocator));
                 OK(ID3D12GraphicsCommandList_Reset(list, allocator, test->bundle ? NULL : pso));
             }
+            /* Populate DATA_STATIC buffers before binding. With volatile
+             * 1.0 data the copy can occur after setting the root argument. */
+            if (constants.local && constant == 2)
+                load_constants(list, constants.local, constants.upload, constants.offset, 8 * sizeof(float));
             if (test->geometry)
                 upload_geometry(list, &geometry, upload, vb.SizeInBytes, &indices, frame);
             ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
@@ -214,6 +223,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struc
                 ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &constants.heap);
                 ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, constants.handle);
             }
+            if (constants.local && constant == 1)
+                load_constants(list, constants.local, constants.upload, constants.offset, 8 * sizeof(float));
             if (textured && prepare_texture(dev, list, &texture, textured))
                 return 2;
             ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);

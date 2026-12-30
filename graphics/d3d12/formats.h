@@ -70,3 +70,30 @@ static inline unsigned format_caps(uint64_t caps, unsigned format) {
             return (unsigned)(caps >> (5 * i)) & 31u;
     return 0;
 }
+
+/* Both sides reject unsupported allocation requests before asking the
+ * driver about an image. A zero format denotes an untyped buffer. */
+static inline int pw12_valid_allocation(const struct pw12_allocation *a, uint64_t caps, unsigned blocks) {
+    if (!a->width || !a->height || !a->mips)
+        return 0;
+    if (!a->format)
+        return a->height == 1 && a->mips == 1 &&
+               ((!a->flags && a->width <= PW12_MAX_UPLOAD) ||
+                (a->flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS && a->width <= PW12_MAX_READ));
+    if (a->width > PW12_MAX_DIMENSION || a->height > PW12_MAX_DIMENSION)
+        return 0;
+    if (a->format == DXGI_FORMAT_D32_FLOAT)
+        return (format_caps(caps, a->format) & PW12_CAP_DEPTH) &&
+               (a->flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ==
+                   D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL &&
+               a->mips <= full_mip_count(a->width, a->height);
+    if (a->mips != 1)
+        return 0;
+    if (a->flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        return format_caps(caps, a->format) & PW12_CAP_RTV;
+    if (a->flags)
+        return 0;
+    if (compressed_bit(a->format))
+        return (compressed_bit(a->format) & blocks) && !((a->width | a->height) & 3u);
+    return format_caps(caps, a->format) & PW12_CAP_SAMPLE;
+}

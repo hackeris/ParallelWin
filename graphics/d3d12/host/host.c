@@ -56,7 +56,7 @@ struct slot {
     uint32_t root, param_count, param_type[PW12_MAX_PARAMETERS], initial_pso, element_end;
     uint32_t saved_count, saved_capacity;
     unsigned sampled, topology;
-    unsigned table_mask, table_resource[PW12_MAX_PARAMETERS], table_count[PW12_MAX_PARAMETERS];
+    unsigned table_mask, table_kind[PW12_MAX_PARAMETERS], table_count[PW12_MAX_PARAMETERS];
     unsigned constant_words, cbv_mask, graphics_only_cbv;
     uint8_t constant_start[PW12_MAX_PARAMETERS], constant_size[PW12_MAX_PARAMETERS];
     VkShaderStageFlags cbv_stages[PW12_MAX_PARAMETERS];
@@ -293,7 +293,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->x = object_limit == PW12_MAX_OBJECTS ? PW12_OBJECT_SLOTS : PW12_LEGACY_SLOTS;
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
-                PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS;
+                PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS |
+                PW12_ALLOCATION_QUERY;
     out->y = typed_caps;
     out->a[6] = sampled_blocks;
     out->a[7] = resource_views;
@@ -377,6 +378,44 @@ static D3D12_RESOURCE_DESC rgba(unsigned w, unsigned h, unsigned format) {
                                  .SampleDesc = {1, 0},
                                  .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                  .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+}
+/* Request the driver's actual image requirements in the supplied order.
+ * No resources, heaps or descriptor IDs are exposed by this query. */
+static HRESULT allocation_info(const request *r, const uint8_t *payload, unsigned bytes, response *out) {
+    const unsigned n = r->a[0];
+    if (!n || n > PW12_MAX_OBJECTS || bytes != n * sizeof(struct pw12_allocation))
+        return E_INVALIDARG;
+    D3D12_RESOURCE_DESC local[16];
+    D3D12_RESOURCE_DESC *descs = n > 16 ? malloc(n * sizeof(*descs)) : local;
+    if (!descs)
+        return E_OUTOFMEMORY;
+    HRESULT hr = S_OK;
+    for (unsigned i = 0; i < n; ++i) {
+        struct pw12_allocation a;
+        memcpy(&a, payload + i * sizeof(a), sizeof(a));
+        if (!pw12_valid_allocation(&a, typed_caps, sampled_blocks)) {
+            hr = E_INVALIDARG;
+            break;
+        }
+        descs[i] = (D3D12_RESOURCE_DESC){
+            .Dimension = a.format ? D3D12_RESOURCE_DIMENSION_TEXTURE2D : D3D12_RESOURCE_DIMENSION_BUFFER,
+            .Width = a.width,
+            .Height = a.height,
+            .DepthOrArraySize = 1,
+            .MipLevels = a.mips,
+            .Format = (DXGI_FORMAT)a.format,
+            .SampleDesc = {1, 0},
+            .Layout = a.format ? D3D12_TEXTURE_LAYOUT_UNKNOWN : D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            .Flags = (D3D12_RESOURCE_FLAGS)a.flags};
+    }
+    if (SUCCEEDED(hr)) {
+        D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(device, 0, n, descs);
+        out->x = info.SizeInBytes;
+        out->y = info.Alignment;
+    }
+    if (descs != local)
+        free(descs);
+    return hr;
 }
 static HRESULT footprint(const request *r, response *out) {
     if (!dimensions(r->a[0], r->a[1]) || r->x > PW12_MAX_UPLOAD || (r->x & 511))
@@ -939,6 +978,8 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const uin
         }
         return hr;
     }
+    if (r->op == PW12_ALLOCATIONS && r->id == 1)
+        return allocation_info(r, payload, payload_bytes, out);
     if (r->op == PW12_FOOTPRINT && r->id == 1)
         return footprint(r, out);
     if (r->op == PW12_GET_REMOVAL && r->id == 1)
@@ -1037,7 +1078,7 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
             return -1;
     } else if (r.op == PW12_ROOT || r.op == PW12_GRAPHICS || r.op == PW12_COMPUTE || r.op == PW12_PUBLISH ||
                r.op == PW12_PUBLISH_ROWS || r.op == PW12_WRITE_VIEWS || r.op == PW12_WRITE_SAMPLERS ||
-               r.op == PW12_FENCE_GROUP) {
+               r.op == PW12_FENCE_GROUP || r.op == PW12_ALLOCATIONS) {
         if (n <= sizeof(r))
             return -1;
     } else if (r.op == PW12_SERIALIZE) {
