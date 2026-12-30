@@ -44,6 +44,7 @@ LOCAL = {
     "d3d11-pass-overlap": (("d3d11", "d3dcompiler_47", "uuid", "dxgi", "user32"), "D3D11_OVERLAP_OK"),
     "d3d11-constant-window": (("d3d11", "d3dcompiler_47", "uuid"), "D3D11_CB_WINDOW_OK"),
     "d3d11-descriptors": (("d3d11", "d3dcompiler_47"), "D3D11_DESCRIPTOR_OK tests=768 misses=0"),
+    "d3d11-shared": (("d3d11", "dxgi", "uuid"), "D3D11_SHARED_OK"),
     "d3d11-mips": (("d3d11",), "D3D11_MIPS RGBA16 typeless/FLOAT PASS"),
     "d3d11-uav-clear": (("d3d11",), "D3D11_UAV_CLEAR passed"),
     "d3d11-pipeline-statistics": (("d3d11", "d3dcompiler_47"), "D3D11_PIPELINE_STATS_OK"),

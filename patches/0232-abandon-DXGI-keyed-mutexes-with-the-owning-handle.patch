@@ -1,0 +1,111 @@
+diff --git a/kernel/src/win32k/dxgk.hpp b/kernel/src/win32k/dxgk.hpp
+--- a/kernel/src/win32k/dxgk.hpp
++++ b/kernel/src/win32k/dxgk.hpp
+@@ -44,7 +44,10 @@
+     std::vector<u8> runtime, driver;             // the private data of Direct3D and of the driver; an allocation has the driver's
+     // Of a keyed mutex, with Direct3D's data in runtime.
+     u64 key = 0, fence = 0;
+-    bool held = false;
++    // Open handles refer to one shared mutex. Ownership follows the handle
++    // used to acquire it, not the calling thread.
++    u32 held_by = 0;
++    bool abandoned = false;
+     ~Object();
+ };
+ 
+@@ -52,6 +55,8 @@
+ extern std::condition_variable g_work_done;  // or a fence went on
+ u32 add(std::shared_ptr<Object> o);
+ std::shared_ptr<Object> find(u32 h, Object::Type type);
++// With g_mu held. A waiter can outlive its handle.
++std::shared_ptr<Object> find_locked(u32 h, Object::Type type);
+ bool drop(u32 h);
+ // A number for the whole of the program, as the older kind of sharing has it: it names an object without keeping it.
+ u32 add_global(const std::shared_ptr<Object>& o);
+diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
+--- a/kernel/src/win32k/dxgk.cpp
++++ b/kernel/src/win32k/dxgk.cpp
+@@ -133,12 +133,30 @@
+ }
+ std::shared_ptr<Object> find(u32 h, Object::Type type) {
+     std::lock_guard lk(g_mu);
++    return find_locked(h, type);
++}
++std::shared_ptr<Object> find_locked(u32 h, Object::Type type) {
+     auto it = g_objects.find(h);
+     return it != g_objects.end() && it->second->type == type ? it->second : nullptr;
+ }
+ bool drop(u32 h) {
+     std::lock_guard lk(g_mu);
+-    return g_objects.erase(h) != 0;
++    auto it = g_objects.find(h);
++    if (it == g_objects.end()) return false;
++    auto& obj = *it->second;
++    if (obj.type == Object::KeyedMutex) {
++        if (obj.held_by == h) {
++            // Releasing a locked resource invalidates all its remaining
++            // aliases. No subsequent key (including the old key) is usable.
++            obj.abandoned = true;
++            obj.held_by = 0;
++        }
++        g_objects.erase(it);
++        g_work_done.notify_all();
++    } else {
++        g_objects.erase(it);
++    }
++    return true;
+ }
+ static std::unordered_map<u32, std::weak_ptr<Object>> g_global, g_shared;
+ bool shared_known(u32 h) {
+diff --git a/kernel/src/win32k/dxgk_share.cpp b/kernel/src/win32k/dxgk_share.cpp
+--- a/kernel/src/win32k/dxgk_share.cpp
++++ b/kernel/src/win32k/dxgk_share.cpp
+@@ -147,11 +147,15 @@
+ 
+ // {hKeyedMutex, key@8, timeout*@0x10, fence value@0x18 out, runtime data*@0x20, size@0x28}
+ NTSTATUS acquire(u64 p, bool later) {
+-    auto o = p ? find(*gp<u32>(p), Object::KeyedMutex) : nullptr;
++    if (!p) return st::INVALID_PARAMETER;
++    const u32 handle = *gp<u32>(p);
++    const u64 key = *gp<u64>(p + 8);
++    std::unique_lock lk(g_mu);
++    auto o = find_locked(handle, Object::KeyedMutex);
+     if (!o) return st::INVALID_PARAMETER;
+-    u64 key = *gp<u64>(p + 8);
+-    std::unique_lock lk(g_mu);
+-    auto free = [&] { return !o->held && o->key == key; };
++    auto free = [&] {
++        return o->abandoned || (!o->held_by && o->key == key) || find_locked(handle, Object::KeyedMutex) != o;
++    };
+     if (u64 t = *gp<u64>(p + 0x10)) {
+         i64 at = *gp<i64>(t);  // in 100 ns, negative from now on
+         timespec now;
+@@ -161,7 +165,9 @@
+     } else {
+         g_work_done.wait(lk, free);
+     }
+-    o->held = true;
++    if (find_locked(handle, Object::KeyedMutex) != o) return st::INVALID_PARAMETER;
++    if (o->abandoned) return st::ABANDONED;
++    o->held_by = handle;
+     *gp<u64>(p + 0x18) = o->fence;
+     if (later && *gp<u64>(p + 0x20)) {
+         u32 size = *gp<u32>(p + 0x28);
+@@ -172,12 +178,13 @@
+ 
+ // {hKeyedMutex, key@8, fence value@0x10, runtime data*@0x18, size@0x20}
+ NTSTATUS release(u64 p, bool later) {
+-    auto o = p ? find(*gp<u32>(p), Object::KeyedMutex) : nullptr;
+-    if (!o) return st::INVALID_PARAMETER;
++    if (!p) return st::INVALID_PARAMETER;
++    const u32 handle = *gp<u32>(p);
+     {
+         std::lock_guard lk(g_mu);
+-        if (!o->held) return st::INVALID_PARAMETER;
+-        o->held = false;
++        auto o = find_locked(handle, Object::KeyedMutex);
++        if (!o || o->held_by != handle) return st::INVALID_PARAMETER;
++        o->held_by = 0;
+         o->key = *gp<u64>(p + 8);
+         o->fence = *gp<u64>(p + 0x10);
+         if (u64 data = later ? *gp<u64>(p + 0x18) : 0) o->runtime.assign(gp<u8>(data), gp<u8>(data) + *gp<u32>(p + 0x20));
