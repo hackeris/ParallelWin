@@ -1,0 +1,95 @@
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -192,7 +192,7 @@
+     int all_levels() const;
+     bool make(Device& d, const TextureFormat* f, int w, int h, int depth, int levels, int samples = 1);
+     ID3D11ShaderResourceView* view(Device& d);                                  // for shaders
+-    ID3D11ShaderResourceView* view(Device& d, int level, int layer);            // of one picture, as 2D
++    ID3D11ShaderResourceView* view(Device& d, int level, int layer, DXGI_FORMAT format);  // of one picture, as 2D
+     ID3D11RenderTargetView* draw_on(Device& d, int level, int layer, bool srgb);  // layer -1: all
+     ID3D11DepthStencilView* depth_of(Device& d, int level, int layer);
+ };
+diff --git a/driver/glicd/texture.cpp b/driver/glicd/texture.cpp
+--- a/driver/glicd/texture.cpp
++++ b/driver/glicd/texture.cpp
+@@ -115,12 +115,12 @@
+ 
+ static ULONGLONG key(int level, int layer, int more = 0) { return ULONGLONG(1) << 63 | ULONGLONG(more) << 48 | ULONGLONG(u_short(layer)) << 16 | ULONGLONG(level); }
+ 
+-ID3D11ShaderResourceView* Texture::view(Device& dev, int level, int layer) {
++ID3D11ShaderResourceView* Texture::view(Device& dev, int level, int layer, DXGI_FORMAT format) {
+     if (!gpu || level >= levels || target == GL_TEXTURE_3D || target == GL_TEXTURE_1D || target == GL_TEXTURE_1D_ARRAY || samples > 1) return nullptr;
+-    auto& at = views[key(level, layer)];
++    auto& at = views[key(level, layer, int(format))];
+     if (at) return at.get();
+     D3D11_SHADER_RESOURCE_VIEW_DESC v{};
+-    v.Format = f->view;
++    v.Format = format;
+     if (layers() == 1) v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, v.Texture2D = {UINT(level), 1};
+     else v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY, v.Texture2DArray = {UINT(level), 1, UINT(layer), 1};
+     dev.device->CreateShaderResourceView(gpu.get(), &v, at.put());
+diff --git a/driver/glicd/framebuffer.cpp b/driver/glicd/framebuffer.cpp
+--- a/driver/glicd/framebuffer.cpp
++++ b/driver/glicd/framebuffer.cpp
+@@ -25,21 +25,26 @@
+     Texture* t = nullptr;
+     const TextureFormat* f = nullptr;
+     int level = 0, layer = 0, w = 0, h = 0, samples = 1;
++    // Shader sampling always decodes sRGB. Framebuffer blits do so only
++    // with FRAMEBUFFER_SRGB enabled. Pixel and texture copies keep the bytes.
++    bool decode = false;
++    DXGI_FORMAT format() const { return decode || f->depth() ? f->view : f->target; }
+     UINT sub() const { return t ? t->target == GL_TEXTURE_3D ? level : level + layer * t->levels : 0; }
+     int depth_at() const { return t && t->target == GL_TEXTURE_3D ? layer : 0; }
+ };
+-Source of(Device& d, const Attachment& a) {
++Source of(Device& d, const Attachment& a, bool decode = false) {
+     Source s;
+     if (!a.t || !a.t->gpu || a.level >= a.t->levels) return s;
+     s.t = a.t.get(), s.f = a.t->f, s.resource = a.t->gpu.get(), s.level = a.level, s.layer = std::max(a.layer, 0);
+     s.w = a.t->width(a.level), s.h = a.t->target == GL_TEXTURE_1D_ARRAY ? 1 : a.t->height(a.level), s.samples = a.t->samples;
+-    s.view = a.t->view(d, s.level, s.layer);
++    s.decode = decode;
++    s.view = a.t->view(d, s.level, s.layer, s.format());
+     return s;
+ }
+-Source read_color(Context& c, Device& d) {
++Source read_color(Context& c, Device& d, bool decode = false) {
+     if (c.read_from) {
+         const Attachment* a = c.read_from->read == GL_NONE ? nullptr : at(*c.read_from, c.read_from->read);
+-        return a ? of(d, *a) : Source();
++        return a ? of(d, *a, decode) : Source();
+     }
+     Source s;
+     s.resource = c.surface->color.get(), s.view = c.surface->view.get(), s.f = &window_color(), s.w = c.surface->width, s.h = c.surface->height;
+@@ -56,9 +61,9 @@
+ Com<ID3D11Texture2D> resolved(Device& d, Source& s, Com<ID3D11ShaderResourceView>& view) {
+     Com<ID3D11Texture2D> one;
+     if (s.f->depth()) return say("[pntgl] depths with several samples cannot be read yet"), one;
+-    const D3D11_TEXTURE2D_DESC t{UINT(s.w), UINT(s.h), 1, 1, s.f->target, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
++    const D3D11_TEXTURE2D_DESC t{UINT(s.w), UINT(s.h), 1, 1, s.format(), {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+     if (FAILED(d.device->CreateTexture2D(&t, nullptr, one.put()))) return one;
+-    d.context->ResolveSubresource(one.get(), 0, s.resource, s.sub(), s.f->target);
++    d.context->ResolveSubresource(one.get(), 0, s.resource, s.sub(), s.format());
+     d.device->CreateShaderResourceView(one.get(), nullptr, view.put());
+     s.resource = one.get(), s.view = view.get(), s.t = nullptr, s.samples = 1;
+     return one;
+@@ -145,7 +150,7 @@
+     if (from.f->whole() || to.f->whole()) return say("[pntgl] whole numbers can only be copied as they are"), false;
+     if (from.resource == to.resource || !from.view) {  // by way of another one
+         if (from.f->depth()) return say("[pntgl] such a copy of depths is not there yet"), false;
+-        const D3D11_TEXTURE2D_DESC t{UINT(from.w), UINT(from.h), 1, 1, from.f->target, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
++        const D3D11_TEXTURE2D_DESC t{UINT(from.w), UINT(from.h), 1, 1, from.format(), {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+         if (FAILED(d.device->CreateTexture2D(&t, nullptr, one.put()))) return false;
+         const D3D11_BOX part{0, 0, UINT(from.depth_at()), UINT(from.w), UINT(from.h), UINT(from.depth_at()) + 1};
+         d.context->CopySubresourceRegion(one.get(), 0, 0, 0, 0, from.resource, from.sub(), &part);
+@@ -311,7 +316,7 @@
+     const Targets t = drawn_on(*c, d);
+     bool good = true;
+     if (what & GL_COLOR_BUFFER_BIT) {
+-        const Source s = read_color(*c, d);
++        const Source s = read_color(*c, d, c->enabled(GL_FRAMEBUFFER_SRGB));
+         for (UINT i = 0; i < t.count; ++i) {
+             if (!t.color[i]) continue;
+             Goal g{c->surface->color.get(), 0, t.w, t.h, 0, &window_color(), 1, t.color[i], nullptr};
