@@ -1,0 +1,80 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1424,6 +1424,16 @@
+     for (u32 i = 0; i < (q.type == QueryType::Statistics ? 11u : 2u); ++i) out->value[i] = sum[i];
+ }
+ 
++// Publish after all readbacks, cache maintenance and query counters. An
++// event ending without GPU work still needs a serial for GetData and the
++// kernel's fence waiters. Always publish under g_mu, in submission order.
++void publish_serial(u32 serial) {
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    g_header->completed = serial;
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (g_header->waiting) wake(&g_header->completed);
++}
++
+ void completion_thread() {
+     for (;;) {
+         Submission* s;
+@@ -1454,13 +1464,8 @@
+         s->page = {};
+         s->statistics_bytes = 0;
+         for (auto& q : s->queries) finish_query(q);
+-        if (s->signal_guest) {
+-            std::atomic_thread_fence(std::memory_order_seq_cst);
+-            g_header->completed = s->serial;
+-            std::atomic_thread_fence(std::memory_order_seq_cst);
+-            if (g_header->waiting) wake(&g_header->completed);
+-        }
+         std::lock_guard lk(g_mu);
++        if (s->signal_guest) publish_serial(s->serial);
+         g_running.pop_front();
+         g_idle.push_back(s);
+         g_cv.notify_all();
+@@ -3857,6 +3862,25 @@
+ 
+ u32 g_flushed = 0;  // the serial of the last submission
+ 
++// Only consecutive guest Flush commands (ignoring ring padding) qualify.
++// A draw-free batch may still have transfers, queries or deferred deletes.
++// The first Flush is real, including the renderer's initial commands.
++bool fold_empty_flush(u32 serial) {
++    std::lock_guard lk(g_mu);
++    if (g_running.empty()) {
++        publish_serial(serial);
++    } else {
++        // The completion thread reads this field under the same lock,
++        // after the fence and all its CPU side effects. A renderer-only
++        // partial submit must never signal a guest serial.
++        auto* last = g_running.back();
++        if (!last->signal_guest) return false;
++        last->serial = serial;
++    }
++    g_flushed = serial;
++    return true;
++}
++
+ void flush(u32 serial, bool signal_guest = true) {
+     if (g_batch.draws) g_batch.eligible = false;  // at most one early submission per frame
+     g_flushed = serial;
+@@ -4871,10 +4895,17 @@
+     // indefinitely. Break only between commands, using the previous serial
+     // so this internal submission cannot signal a guest fence early.
+     if (g_now->statistics_bytes >= 8u << 20 && c->op != Op::Flush) flush(g_flushed);
++    static bool previous_flush = false;
++    if (c->op != Op::Pad && c->op != Op::Flush) previous_flush = false;
+     auto& x = *g_ctx;
+     switch (c->op) {
+     case Op::Pad: break;
+-    case Op::Flush: flush(as<FlushCmd>(c).serial); break;
++    case Op::Flush: {
++        const auto serial = as<FlushCmd>(c).serial;
++        if (!previous_flush || !fold_empty_flush(serial)) flush(serial);
++        previous_flush = true;
++        break;
++    }
+     case Op::Context: {
+         g_batch = {};
+         auto& k = as<ContextCmd>(c);
