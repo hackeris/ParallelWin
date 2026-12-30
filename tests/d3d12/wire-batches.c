@@ -1,0 +1,197 @@
+/* Host-only regression for long command recordings, compact packets, replay
+ * and generation checks. Link the native renderer and Vulkan loader. */
+#include <protocol.h>
+#include <vulkan/vulkan.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+typedef struct pw12_req request;
+typedef struct pw12_reply response;
+typedef struct pw12_cmd command;
+typedef struct pw12_range update;
+extern int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr, const void *, uint32_t, void *, uint32_t *);
+extern void ParallelWinD3D12ShutdownV1(void);
+#define CHECK(x)                                                                                               \
+    do {                                                                                                       \
+        if (!(x)) {                                                                                            \
+            fprintf(stderr, "FAIL line %u: %s\n", __LINE__, #x);                                               \
+            exit(2);                                                                                           \
+        }                                                                                                      \
+    } while (0)
+static union {
+    response header;
+    uint8_t bytes[PW12_MAX_BYTES];
+} result;
+static uint32_t length;
+static int process(request r, const void *payload, uint32_t size) {
+    struct {
+        request header;
+        uint8_t data[PW12_MAX_READ];
+    } packet;
+    CHECK(size <= sizeof(packet.data));
+    r.magic = PW12_QUERY;
+    r.version = PW12_VERSION;
+    packet.header = r;
+    if (size)
+        memcpy(packet.data, payload, size);
+    length = sizeof(result);
+    return ParallelWinD3D12ProcessV1(vkGetInstanceProcAddr, &packet, sizeof(r) + size, &result, &length);
+}
+static response issue(request r) {
+    CHECK(!process(r, NULL, 0) && length >= sizeof(response));
+    CHECK(result.header.magic == PW12_QUERY && result.header.version == PW12_VERSION && result.header.hr == 0);
+    return result.header;
+}
+static uint32_t create(request r) {
+    r.id = 1;
+    response out = issue(r);
+    CHECK(out.id);
+    return out.id;
+}
+static void drop(uint32_t id) {
+    issue((request){.op = PW12_FREE, .id = id});
+}
+static void reject(request r, const void *data, uint32_t size) {
+    CHECK(!process(r, data, size) && result.header.hr < 0);
+}
+static void complete(uint32_t queue, uint32_t fence, unsigned value) {
+    issue((request){.op = PW12_SIGNAL, .id = queue, .a = {fence}, .x = value});
+    for (unsigned i = 0; i < 5000; i++) {
+        uint64_t ready = issue((request){.op = PW12_COMPLETED, .id = fence}).x;
+        if (ready == value)
+            return;
+        CHECK(ready < value);
+        usleep(1000);
+    }
+    CHECK(0);
+}
+static void accepted(request r, const void *data, uint32_t size) {
+    CHECK(!process(r, data, size) && !result.header.hr);
+}
+int main(void) {
+    const unsigned chunk = PW12_PACKET_COMMANDS;
+    response device = issue((request){.op = PW12_DEVICE, .a = {0xb000, PW12_OBJECT_SLOTS}});
+    CHECK(device.id == 1 && device.a[5] & PW12_LONG_LISTS && device.a[5] & PW12_PACKED_LISTS);
+    uint32_t queue = create((request){.op = PW12_QUEUE});
+    uint32_t alloc = create((request){.op = PW12_ALLOC});
+    uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});
+    uint32_t fence = create((request){.op = PW12_FENCE});
+    uint32_t upload = create((request){.op = PW12_UPLOAD, .x = 32});
+    uint32_t read = create((request){.op = PW12_READBACK, .x = 8});
+
+    // A staged command list is invisible until the final EXECUTE. Exercise
+    // two full chunks and one copy with its inline, mutable upload data.
+    static command prefix[PW12_PACKET_COMMANDS];
+    for (unsigned i = 0; i < chunk; ++i)
+        prefix[i] = (command){.op = PW12_TOPOLOGY, .a = {4}};
+    struct {
+        command copy;
+        update range;
+        uint32_t word;
+    } tail = {.copy = {.op = PW12_COPY_BUFFER, .id = upload, .other = read, .a = {4, 4}, .offset = 12},
+              .range = {upload, 12, 4},
+              .word = 0x12345678};
+    request chunk0 = {.op = PW12_RECORD_CHUNK, .id = queue, .a = {list, 2 * chunk + 1, 0, 0, alloc}, .y = 1};
+    request chunk1 = chunk0;
+    chunk1.a[6] = chunk;
+    request submit = {
+        .op = PW12_EXECUTE, .id = queue, .a = {list, 2 * chunk + 1, 1, 4, alloc, 0, 2 * chunk}, .y = 1};
+    reject(submit, &tail, sizeof(tail));
+    reject(chunk1, prefix, sizeof(prefix));
+    CHECK(process(chunk0, prefix, sizeof(prefix) - 1) < 0);
+    request bad = chunk1;
+    bad.a[6] = 1;
+    CHECK(process(bad, prefix, sizeof(prefix)) < 0);
+    bad = chunk0;
+    bad.a[1] = PW12_MAX_COMMANDS + 1;
+    CHECK(process(bad, prefix, sizeof(prefix)) < 0);
+    bad = chunk0;
+    bad.a[7] = sizeof(prefix);
+    CHECK(process(bad, prefix, sizeof(prefix)) < 0);
+    accepted(chunk0, prefix, sizeof(prefix));
+    reject(submit, &tail, sizeof(tail));
+    accepted(chunk0, prefix, sizeof(prefix));
+    bad = chunk1;
+    ++bad.y;
+    reject(bad, prefix, sizeof(prefix));
+    reject(chunk1, prefix, sizeof(prefix));
+    accepted(chunk0, prefix, sizeof(prefix));
+    accepted(chunk1, prefix, sizeof(prefix));
+    bad = submit;
+    ++bad.a[4];
+    reject(bad, &tail, sizeof(tail));
+
+    // A different recording of the same length must never reuse a prefix.
+    for (unsigned pass = 1; pass <= 2; ++pass) {
+        accepted(chunk0, prefix, sizeof(prefix));
+        issue((request){.op = PW12_GET_REMOVAL, .id = 1});
+        accepted(chunk1, prefix, sizeof(prefix));
+        tail.word += 1;
+        accepted(submit, &tail, sizeof(tail));
+        complete(queue, fence, pass);
+        issue((request){.op = PW12_MAP, .id = read, .x = 4, .y = 4});
+        CHECK(length == sizeof(response) + 4 && !memcmp(result.bytes + sizeof(response), &tail.word, 4));
+        reject(submit, &tail, sizeof(tail));
+    }
+
+    // Encode the same list as one compact packet, preserving replay
+    // identity and mutable upload data. Words 4 and 14 carry a[0] and offset.
+    struct {
+        uint32_t words[4 * PW12_PACKET_COMMANDS + 6];
+        update range;
+        uint32_t word;
+    } encoded = {.range = {upload, 12, 4}, .word = 0x78563412};
+    for (unsigned i = 0; i < chunk * 2; ++i) {
+        encoded.words[i * 2] = PW12_TOPOLOGY | (1u << 20);
+        encoded.words[i * 2 + 1] = 4;
+    }
+    const uint32_t copy[] = {PW12_COPY_BUFFER | (1u << 17) | (1u << 18) | (1u << 20) | (1u << 21) | (1u << 30),
+                             upload,
+                             read,
+                             4,
+                             4,
+                             12};
+    memcpy(encoded.words + 4 * chunk, copy, sizeof(copy));
+    request packed = submit;
+    packed.a[6] = 0;
+    packed.a[7] = sizeof(encoded.words);
+    CHECK(process(packed, &encoded, sizeof(encoded) - 1) < 0);
+    bad = packed;
+    bad.a[6] = chunk;
+    CHECK(process(bad, &encoded, sizeof(encoded)) < 0);
+    bad = packed;
+    bad.a[7] = UINT32_MAX;
+    CHECK(process(bad, &encoded, sizeof(encoded)) < 0);
+    encoded.words[0] |= 1u << 16; // reserved
+    reject(packed, &encoded, sizeof(encoded));
+    encoded.words[0] ^= 1u << 16;
+    encoded.words[4 * chunk] |= 1u << 31; // reads beyond encoded data
+    reject(packed, &encoded, sizeof(encoded));
+    encoded.words[4 * chunk] ^= 1u << 31;
+    encoded.words[1] = 2; // valid different topology, stale serial
+    reject(packed, &encoded, sizeof(encoded));
+    encoded.words[1] = 4;
+    accepted(packed, &encoded, sizeof(encoded));
+    complete(queue, fence, 3);
+    issue((request){.op = PW12_MAP, .id = read, .x = 4, .y = 4});
+    CHECK(length == sizeof(response) + 4 && !memcmp(result.bytes + sizeof(response), &encoded.word, 4));
+
+    // A stale list ID cannot be revived by a pending request.
+    accepted(chunk0, prefix, sizeof(prefix));
+    accepted(chunk1, prefix, sizeof(prefix));
+    drop(list);
+    uint32_t next = create((request){.op = PW12_LIST, .a = {alloc}});
+    CHECK(next != list);
+    reject(submit, &tail, sizeof(tail));
+    drop(next);
+    drop(read);
+    drop(upload);
+    drop(fence);
+    drop(alloc);
+    drop(queue);
+    ParallelWinD3D12ShutdownV1();
+    puts("D3D12_BATCHES_OK");
+    return 0;
+}
