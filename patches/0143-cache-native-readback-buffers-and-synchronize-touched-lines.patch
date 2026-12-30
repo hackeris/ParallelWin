@@ -1,0 +1,48 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -655,7 +655,7 @@
+ };
+ 
+ #ifdef __OHOS__
+-int share_native_buffer(const ArenaRequest& q, Arena& a, const char*& why) {
++int share_native_buffer(const ArenaRequest& q, Arena& a, const char*& why, bool cached) {
+     a = {};
+     a.size = q.size;
+     int fd = -1;
+@@ -684,6 +684,7 @@
+     config.format = NATIVEBUFFER_PIXEL_FMT_BLOB;
+     config.usage = NATIVEBUFFER_USAGE_MEM_DMA | NATIVEBUFFER_USAGE_HW_TEXTURE | NATIVEBUFFER_USAGE_HW_RENDER |
+                    NATIVEBUFFER_USAGE_CPU_READ | NATIVEBUFFER_USAGE_CPU_WRITE;
++    if (cached) config.usage |= NATIVEBUFFER_USAGE_MEM_MMZ_CACHE | NATIVEBUFFER_USAGE_CPU_READ_OFTEN;
+     a.native_buffer = OH_NativeBuffer_Alloc(&config);
+     if (!a.native_buffer) return fail("cannot allocate a native BLOB buffer");
+     VkNativeBufferPropertiesOHOS props{VK_STRUCTURE_TYPE_NATIVE_BUFFER_PROPERTIES_OHOS};
+@@ -707,6 +708,11 @@
+     void* pixels = mmap(nullptr, q.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+     if (pixels == MAP_FAILED) return fail("cannot map the native buffer descriptor");
+     a.map = static_cast<u8*>(pixels);
++    // The DMA mapping is shared with win32k, independent of vkMapMemory.
++    // Use CacheRanges around GPU writes, including any CPU-dirty lines.
++    a.sync_cache = cached;
++    if (g_probe && q.kind == Readback)
++        log("[gpu] native readback cache %d, flags %x", int(cached), g_memory.memoryTypes[type].propertyFlags);
+     // CPU access uses the NativeBuffer descriptor, even when Vulkan exposes the import as device-local.
+     return fd;
+ }
+@@ -714,7 +720,14 @@
+ 
+ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
+ #ifdef __OHOS__
+-    if (way == NativeBuffer) return share_native_buffer(q, a, why);
++    if (way == NativeBuffer) {
++        if (q.kind == Readback) {
++            const int fd = share_native_buffer(q, a, why, true);
++            if (fd >= 0) return fd;
++            if (g_probe || g_verbose) log("[gpu] cached native readback unavailable: %s", why);
++        }
++        return share_native_buffer(q, a, why, false);
++    }
+ #endif
+     const auto handle =
+ #ifdef __ANDROID__

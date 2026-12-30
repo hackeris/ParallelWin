@@ -1,0 +1,27 @@
+diff --git a/driver/umd/client.hpp b/driver/umd/client.hpp
+--- a/driver/umd/client.hpp
++++ b/driver/umd/client.hpp
+@@ -31,6 +31,12 @@
+     // Room for a command of `size` bytes, to be filled in before push().
+     void* reserve(u32 size);
+     void push();
++    void draw_ready() {
++        // Decode a sizeable backlog in parallel with the guest, keeping the
++        // Vulkan submission and its synchronization at the original flush.
++        if (header_->sleeping && head_ - __atomic_load_n(&header_->tail, __ATOMIC_ACQUIRE) >= 8192)
++            wake();
++    }
+     template <typename T>
+     T* command(gpu::Op op, u32 extra = 0) {
+         u32 size = (sizeof(T) + extra + 7) & ~7u;
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -918,6 +918,7 @@
+     auto& k = u.add<DrawCmd>(op);
+     k.count = count, k.instances = instances, k.start = start, k.base = base, k.first_instance = first;
+     u.c.push();
++    u.c.draw_ready();
+ }
+ void WINAPI draw(Handle h, UINT n, UINT start) { draw_command(h, Op::Draw, n, 1, start, 0, 0); }
+ void WINAPI draw_indexed(Handle h, UINT n, UINT start, INT base) { draw_command(h, Op::DrawIndexed, n, 1, start, base, 0); }
