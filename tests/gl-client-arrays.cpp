@@ -55,6 +55,40 @@ static bool separated() {
     return true;
 }
 
+// Repeat the same converted indices with a different first vertex. Then
+// mutate one client array in place and grow the dynamic index buffer.
+static bool repeated() {
+    const Color ink[2]{{255, 0, 0, 255}, {0, 255, 0, 255}};
+    Vertex v[8]{};
+    for (unsigned i = 0; i < 8; ++i)
+        v[i] = {(i + 1) & 2 ? 1.f : -1.f, i & 2 ? 1.f : -1.f, ink[i / 4], 0, 0};
+    glVertexPointer(2, GL_FLOAT, sizeof(Vertex), &v[0].x);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vertex), &v[0].color);
+    const GLubyte order[]{0, 1, 2, 0, 2, 3};
+    GLubyte list[6];
+    for (unsigned pass = 0; pass < 10; ++pass) {
+        glClear(GL_COLOR_BUFFER_BIT);
+        const unsigned which = pass < 4 ? pass % 2 : (pass / 2) % 2;
+        if (pass < 4) {
+            glDrawArrays(pass < 2 ? GL_TRIANGLE_FAN : GL_QUADS, which * 4, 4);
+        } else {
+            for (unsigned i = 0; i < 6; ++i) list[i] = order[i] + which * 4;
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_BYTE, list);
+        }
+        Color got{};
+        glReadPixels(2, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &got);
+        if (got != ink[which] || glGetError()) {
+            std::printf("repeated indices pass %u got %d,%d,%d,%d\n", pass, got.r, got.g, got.b, got.a);
+            return false;
+        }
+        if (pass == 6) {
+            static GLuint degenerate[262146]{};
+            glDrawElements(GL_TRIANGLES, 262146, GL_UNSIGNED_INT, degenerate);
+        }
+    }
+    return true;
+}
+
 static bool exercise(unsigned turn) {
     auto blend = reinterpret_cast<PFNGLBLENDCOLORPROC>(wglGetProcAddress("glBlendColor"));
     if (!blend) return false;
@@ -148,7 +182,7 @@ int main() {
     bool ok = true;
     for (unsigned i = 0; i < 4; ++i) {
         if (!contexts[i % 2] || !wglMakeCurrent(dc, contexts[i % 2])) return 3;
-        if (i < 2) ok &= separated();
+        if (i < 2) ok &= separated() && repeated();
         ok &= exercise(i);
     }
     wglMakeCurrent(nullptr, nullptr);

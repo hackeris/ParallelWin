@@ -1,0 +1,55 @@
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -64,7 +64,31 @@
+         return write(d, UINT(bytes), align, 0, [&](u_char* p) { memcpy(p, data, bytes); });
+     }
+ };
+-Stream vertices{D3D11_BIND_VERTEX_BUFFER}, indices{D3D11_BIND_INDEX_BUFFER};
++Stream vertices{D3D11_BIND_VERTEX_BUFFER};
++
++// Fans, quads and small client index arrays often repeat the same indices
++// with new vertex data. Compare the final indices after conversion, including
++// any changes to the provoking vertex, primitive restart or the client array.
++struct IndexStream : Stream {
++    u_int previous[32];
++    size_t count = 0;
++
++    int upload(Device& d, const std::vector<u_int>& list) {
++        const size_t bytes = list.size() * sizeof(u_int);
++        if (count && count == list.size() && !memcmp(previous, list.data(), bytes))
++            return int(at - bytes);
++        // Only the latest range is reusable. Even a failed write may discard
++        // or replace the buffer, so invalidate before starting another.
++        count = 0;
++        const int offset = put(d, list.data(), bytes, 4);
++        if (offset >= 0 && bytes <= sizeof(previous)) {
++            memcpy(previous, list.data(), bytes);
++            count = list.size();
++        }
++        return offset;
++    }
++};
++IndexStream indices{{D3D11_BIND_INDEX_BUFFER}};
+ 
+ Com<ID3D11Buffer> driver_constants;
+ struct Values { int first_vertex; float size, window[2], clip[8]; UINT swizzles[16][4]; } driver_values = {INT_MIN};  // as kHelpers in glsl.cpp has them
+@@ -714,6 +738,9 @@
+     const bool turn = c->program->flat && !geometry && w.mode != GL_POINTS && w.mode != GL_POLYGON && w.mode < GL_LINES_ADJACENCY;
+     if (turn) build = true, strip = false, how = w.mode == GL_LINES || w.mode == GL_LINE_STRIP || w.mode == GL_LINE_LOOP ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+     if (build) {
++        // A fan needs at most three indices per vertex. Avoid growing the
++        // temporary list repeatedly for short primitives.
++        if (w.count <= 32) list.reserve(3 * w.count);
+         for (int i = 0; i < w.count;) {  // each part up to a restart
+             int end = i;
+             while (end < w.count && !(restarts && index(end) == restart)) ++end;
+@@ -827,7 +854,7 @@
+     if (captures && !begin_capture(*c, d)) return c->fail(GL_INVALID_OPERATION);
+     struct Captured { ID3D11DeviceContext& x; bool on; ~Captured() { if (on) x.SOSetTargets(0, nullptr, nullptr); } } captured{x, captures};
+     if (!list.empty()) {
+-        const int at = indices.put(d, list.data(), list.size() * sizeof(u_int), 4);
++        const int at = indices.upload(d, list);
+         if (at < 0) return c->fail(GL_OUT_OF_MEMORY);
+         x.IASetIndexBuffer(indices.buffer.get(), DXGI_FORMAT_R32_UINT, at);
+         x.DrawIndexedInstanced(UINT(list.size()), w.instances, 0, build && !from ? w.first : w.base, first_instance);
