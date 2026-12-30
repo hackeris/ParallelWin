@@ -1,0 +1,221 @@
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -72,7 +72,7 @@
+     bool operator==(const SteppedInput&) const = default;
+ };
+ struct Key {
+-    u32 first_instance = 0;  // word within the aligned argument view, zero for a native fetch
++    u32 first_instance = 0;  // word within the aligned argument view, zero for a direct draw
+     std::map<u32, SteppedInput> stepped;
+     std::map<u32, ColorComparison> color_comparisons;  // (resource << 4) | sampler
+     std::map<u32, u32> shadow_cubes;  // SRV slot -> cube count or kCubeFaces
+@@ -102,7 +102,7 @@
+     std::vector<StreamOut> so;
+     u32 so_stride[4] = {};
+     bool operator==(const Key& o) const {
+-        if (first_instance != o.first_instance || (first_instance && stepped != o.stepped)) return false;
++        if (first_instance != o.first_instance || stepped != o.stepped) return false;
+         if (shadow_cubes != o.shadow_cubes || alpha_in_red != o.alpha_in_red) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+         if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -570,7 +570,7 @@
+         if (r.var || r.link) return r;
+         T t = stage_ == Stage::Vertex && i < 32 ? T(key_.in[i] == 1 ? U : key_.in[i] == 2 ? I : F) : F;
+         r.link_type = t;
+-        if (key_.first_instance && key_.stepped.contains(i)) {
++        if (key_.stepped.contains(i)) {
+             r.var = m_.global(Private, m_.f32(4));
+             return r;
+         }
+@@ -686,7 +686,19 @@
+             slot(Kind::Instance, Buffer, e.slot, kInstances, buffer);
+         }
+         const auto u = m_.uint(), f = m_.f32();
+-        const u32 first = draw_parameter(false);
++        if (!first_instance_) {
++            if (key_.first_instance) draw_parameter(false);
++            else {
++                m_.cap(4427);  // DrawParameters
++                const auto base = m_.op(OpLoad, m_.sint(), {builtin(BBaseInstance, Input, m_.sint())});
++                first_instance_ = m_.op(OpBitcast, u, {base});
++                // A dual-source list may be issued one primitive at a time.
++                // Subtract its per-issue offset to keep the original base.
++                if (key_.list_offsets)
++                    first_instance_ = m_.op(OpISub, u, {first_instance_, m_.op(OpBitcast, u, {blend_argument(3)})});
++            }
++        }
++        const u32 first = first_instance_;
+         u32 index = first;
+         if (e.step) {
+             const auto instance = m_.op(OpBitcast, u, {m_.op(OpLoad, m_.sint(), {builtin(BInstanceIndex, Input, m_.sint())})});
+@@ -777,7 +789,7 @@
+         }
+         for (auto& [i, r] : in_) {
+             if (arrayed_input()) break;
+-            if (key_.first_instance) {
++            if (!key_.stepped.empty()) {
+                 const auto e = key_.stepped.find(i);
+                 if (e != key_.stepped.end()) m_.put(OpStore, {r.var, stepped_attribute(i, e->second)});
+             }
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -123,7 +123,8 @@
+ PFN_vkCmdBeginTransformFeedbackEXT p_begin_xfb;
+ PFN_vkCmdEndTransformFeedbackEXT p_end_xfb;
+ PFN_vkCmdDrawIndirectByteCountEXT p_draw_xfb;
+-bool g_divisor = false, g_null = false;
++bool g_divisor = false, g_zero_divisor = false, g_null = false;
++u32 g_divisor_limit = 1;
+ // A GPU before Vulkan 1.3, or without what this needs of it: render passes and framebuffers instead of dynamic
+ // rendering, the state in the pipelines, and things with nothing in them where a descriptor would be null.
+ bool g_old = false;
+@@ -406,7 +407,9 @@
+     bool has_xfb = want("VK_EXT_transform_feedback");
+     if (has_xfb) chain(xfb);
+     if (want("VK_EXT_robustness2")) chain(robust);
+-    if (want("VK_EXT_vertex_attribute_divisor")) chain(divisor);
++    const bool ext_divisor = want("VK_EXT_vertex_attribute_divisor");
++    const bool khr_divisor = !ext_divisor && want("VK_KHR_vertex_attribute_divisor");
++    if (ext_divisor || khr_divisor) chain(divisor);
+     if (want("VK_KHR_maintenance5")) chain(m5);
+     VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+     if (want("VK_EXT_custom_border_color")) chain(border);
+@@ -444,6 +447,18 @@
+     if (g_uncompressed && (g_probe || g_verbose)) log("[gpu] images are not compressed%s", g_compression_control ? ", as the driver is told" : "");
+     g_custom_border = border.customBorderColors && border.customBorderColorWithoutFormat;
+     g_divisor = divisor.vertexAttributeInstanceRateDivisor && !lacks("divisor");
++    if (g_divisor) {
++        VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT ext{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT};
++        VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR khr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR};
++        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
++        props.pNext = ext_divisor ? static_cast<void*>(&ext) : static_cast<void*>(&khr);
++        vkGetPhysicalDeviceProperties2(g_physical, &props);
++        // A KHR host can limit native non-unit divisors to firstInstance=0.
++        // Indirect packets have no CPU-visible bound on this value.
++        if (khr_divisor && !khr.supportsNonZeroFirstInstance) g_divisor = false;
++        g_divisor_limit = g_divisor ? (ext_divisor ? ext.maxVertexAttribDivisor : khr.maxVertexAttribDivisor) : 1;
++        g_zero_divisor = g_divisor && divisor.vertexAttributeInstanceRateZeroDivisor;
++    }
+     g_null = robust.nullDescriptor && !lacks("null");
+     if (!v13.dynamicRendering) g_old = true;
+     if ((new_api ? !v13.shaderDemoteToHelperInvocation : !demote.shaderDemoteToHelperInvocation) || lacks("demote")) dxbc::kill_pixels();
+@@ -1156,6 +1171,7 @@
+     }
+ };
+ struct InputLayout {
++    u32 fetch_slots = 0;  // per-instance inputs requiring shader fetch on this device
+     std::vector<LayoutElement> elements;
+     std::vector<u32> slots;  // Direct3D has 32 of them, the GPU may have only 16 bindings: those that are used, in a row
+     u32 binding(u32 slot) const {
+@@ -2065,6 +2081,7 @@
+     ViewportsCmd viewports{};
+     ScissorsCmd scissors{};
+     StreamTargetsCmd streams{};
++    u32 fetch_slots = 0;
+     u32 distance_stages = 0;
+     u32 separate_queries = 0;  // logical streams whose query overlaps occlusion
+     const std::vector<StreamPass>* passes = nullptr;
+@@ -2918,16 +2935,16 @@
+     if (auto* l = g_layouts.get(x.layout))
+         for (auto& e : l->elements)
+             if (e.reg < 32) key[1].in[e.reg] = format_of(e.format).type;
+-    if (g_indirect.args) {
+-        auto& vs = key[1];
+-        vs.first_instance = (input_prefix(*g_indirect.args, g_indirect.offset) + g_indirect.bytes) / 4 - 1;
+-        if (auto* layout = g_divisor ? nullptr : g_layouts.get(x.layout)) {
++    if (g_indirect.args)
++        key[1].first_instance = (input_prefix(*g_indirect.args, g_indirect.offset) + g_indirect.bytes) / 4 - 1;
++    if (x.fetch_slots) {
++        if (auto* layout = g_layouts.get(x.layout)) {
+             for (const auto& e : layout->elements) {
+-                if (!e.per_instance || e.step == 1 || e.reg >= 32 || e.slot >= 32) continue;
++                if (e.reg >= 32 || e.slot >= 32 || !(x.fetch_slots & (1u << e.slot))) continue;
+                 const auto& v = x.vertex[e.slot];
+                 const auto* b = g_buffers.get(v.buffer);
+                 const u32 bytes = format_of(e.format).bytes;
+-                auto& a = vs.stepped[e.reg];
++                auto& a = key[1].stepped[e.reg];
+                 if (!b || !bytes || bytes > 16 || u64(v.offset) + e.offset + bytes > b->size) continue;
+                 const u32 prefix = input_prefix(*b, v.offset);
+                 a = {e.slot, e.format, v.stride, e.step, prefix + e.offset, bytes, (0u - b->size) & 3};
+@@ -3334,7 +3351,7 @@
+ }
+ 
+ bool step_instances(u32 first, u32 count) {
+-    auto* l = g_divisor || !g_ctx ? nullptr : g_layouts.get(g_ctx->layout);
++    auto* l = g_divisor || !g_ctx || g_ctx->fetch_slots ? nullptr : g_layouts.get(g_ctx->layout);
+     if (!l || count > 65536 || u64(first) + count > 1u << 20) return false;  // more than this is worth: every step is 1 then
+     bool any = false;
+     for (auto& e : l->elements) {
+@@ -4501,6 +4518,13 @@
+         if (Buffer* b = g_buffers.get(k.id)) {
+             b->at = k.at;
+             if (b->bind & 3) g_rec.vertices = true;  // vertices or indices; constants are looked up for every draw
++            // WRITE_DISCARD can rename a bound stream without another IASetVertexBuffers.
++            if ((b->bind & 1) && x.fetch_slots) {
++                for (u32 mask = x.fetch_slots; mask; mask &= mask - 1) {
++                    if (x.vertex[__builtin_ctz(mask)].buffer == k.id)
++                        x.stage[1].dirty = g_rec.pipeline_dirty = true;
++                }
++            }
+             if (b->bind & 0x88)
+                 for (auto& s : x.stage) s.dirty = true;
+         }
+@@ -4557,8 +4581,14 @@
+         auto l = std::make_shared<InputLayout>();
+         auto* e = reinterpret_cast<const LayoutElement*>(&k + 1);
+         l->elements.assign(e, e + k.count);
+-        for (auto& x : l->elements)
++        for (auto& x : l->elements) {
+             if (l->binding(x.slot) == l->slots.size()) l->slots.push_back(x.slot);
++#ifdef __OHOS__
++            if (x.per_instance && x.slot < 32 &&
++                (x.step > g_divisor_limit || (x.step == 0 && !g_zero_divisor)))
++                l->fetch_slots |= 1u << x.slot;
++#endif
++        }
+         g_layouts[k.id] = l;
+         break;
+     }
+@@ -4670,6 +4700,11 @@
+     case Op::VertexBuffers: {
+         auto& k = as<VertexBuffersCmd>(c);
+         memcpy(x.vertex + k.start, &k + 1, k.count * sizeof(VertexBuffer));
++        if (x.fetch_slots) {
++            for (u32 i = 0; i < k.count; ++i)
++                if (x.fetch_slots & (1u << (k.start + i)))
++                    x.stage[1].dirty = g_rec.pipeline_dirty = true;
++        }
+         g_rec.vertices = true;
+         break;
+     }
+@@ -4680,7 +4715,14 @@
+         break;
+     }
+     case Op::Topology: x.topology = as<ObjectCmd>(c).id; g_rec.pipeline_dirty = true; break;
+-    case Op::Layout: x.layout = as<ObjectCmd>(c).id; g_rec.pipeline_dirty = g_rec.vertices = true; break;
++    case Op::Layout: {
++        x.layout = as<ObjectCmd>(c).id;
++        const auto* layout = g_layouts.get(x.layout);
++        x.fetch_slots = layout ? layout->fetch_slots : 0;
++        if (x.fetch_slots) x.stage[1].dirty = true;
++        g_rec.pipeline_dirty = g_rec.vertices = true;
++        break;
++    }
+     case Op::Shader: {
+         auto& k = as<ObjectCmd>(c);
+         x.stage[k.value].shader = k.id;
+@@ -4878,7 +4920,7 @@
+         // argument buffers filled by CopyStructureCount and dispatch.
+         const u32 bytes = k.indexed ? 20 : 16;
+         if (u64(k.offset) + bytes > b->size || (k.offset & 3)) break;
+-        if (g_props.vendorID == 0x19E5 || !g_divisor) {
++        if (g_props.vendorID == 0x19E5 || x.fetch_slots) {
+             g_indirect = {b, k.offset, bytes};
+             x.stage[1].dirty = true;
+             g_rec.pipeline_dirty = true;

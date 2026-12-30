@@ -1,0 +1,57 @@
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -73,6 +73,7 @@
+ };
+ struct Key {
+     u32 first_instance = 0;  // word within the aligned argument view, zero for a direct draw
++    u32 opaque_inputs = 0;   // B8G8R8X8 vertex inputs with implicit alpha
+     std::map<u32, SteppedInput> stepped;
+     std::map<u32, ColorComparison> color_comparisons;  // (resource << 4) | sampler
+     std::map<u32, u32> shadow_cubes;  // SRV slot -> cube count or kCubeFaces
+@@ -102,6 +103,7 @@
+     std::vector<StreamOut> so;
+     u32 so_stride[4] = {};
+     bool operator==(const Key& o) const {
++        if (opaque_inputs != o.opaque_inputs) return false;
+         if (first_instance != o.first_instance || stepped != o.stepped) return false;
+         if (shadow_cubes != o.shadow_cubes || alpha_in_red != o.alpha_in_red) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -582,7 +582,7 @@
+             info_.inputs |= 1u << (i & 31);
+             if (stage_ == Stage::Pixel) interpolation(r.link, r.mode);
+         }
+-        if (r.system.empty() && t == F && !index_in_) {
++        if (r.system.empty() && t == F && !index_in_ && !(key_.opaque_inputs & (1u << (i & 31)))) {
+             r.var = r.link;
+             r.storage = Input;
+         } else if (!arrayed_input()) {
+@@ -795,6 +795,10 @@
+             }
+             if (r.link && r.var != r.link) {
+                 u32 v = m_.op(OpLoad, type(T(r.link_type), 4), {r.link});
++                // Vulkan fetches BGRX as BGRA. The X byte need not be
++                // initialized and must not leak into the vertex alpha.
++                if (key_.opaque_inputs & (1u << (i & 31)))
++                    v = m_.op(OpCompositeInsert, m_.f32(4), {m_.cf(1), v, 3});
+                 m_.put(OpStore, {r.var, as(v, T(r.link_type), F, 4)});
+             }
+             for (auto& s : r.system) {
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -2934,7 +2934,10 @@
+     if (g_old) bake(k.baked);
+     if (auto* l = g_layouts.get(x.layout))
+         for (auto& e : l->elements)
+-            if (e.reg < 32) key[1].in[e.reg] = format_of(e.format).type;
++            if (e.reg < 32) {
++                key[1].in[e.reg] = format_of(e.format).type;
++                if (e.format == 88) key[1].opaque_inputs |= 1u << e.reg;
++            }
+     if (g_indirect.args)
+         key[1].first_instance = (input_prefix(*g_indirect.args, g_indirect.offset) + g_indirect.bytes) / 4 - 1;
+     if (x.fetch_slots) {
