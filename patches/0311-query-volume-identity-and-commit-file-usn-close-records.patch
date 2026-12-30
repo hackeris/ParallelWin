@@ -1,0 +1,328 @@
+diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
+--- a/kernel/src/file.hpp
++++ b/kernel/src/file.hpp
+@@ -2,6 +2,7 @@
+ #pragma once
+ #include <unistd.h>
+ 
++#include <atomic>
+ #include <mutex>
+ #include <string>
+ #include <vector>
+@@ -38,7 +39,7 @@
+     bool link = false;     // a junction or symbolic link itself, not what it leads to
+     bool whole = false;    // a drive, not its root directory (nt/volume.cpp)
+     bool disk = false;     // ... or rather the disk that it is on
+-    bool changed = false;  // something was written through it
++    std::atomic<bool> changed{false};  // a write since the last USN close record
+     u32 access = 0;
+     u32 options = 0;
+     bool delete_on_close = false;
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -1101,6 +1101,27 @@
+     return s;
+ }
+ 
++// FILE_FS_OBJECTID_INFORMATION identifies the filesystem, not a MountMgr
++// link. C: and a shared folder can have the same st_dev. Use the identity
++// of the mapped root directory so reopening through another path (including
++// a hard link) yields the same birth volume. The low bit is reserved for
++// FILE_OBJECTID_BUFFER's cross-volume move flag. No extra metadata is
++// written to a directory shared by the user.
++struct VolumeObjectId {
++    u64 device, directory;
++};
++static_assert(sizeof(VolumeObjectId) == 16);
++
++static NTSTATUS volume_object_id(const File& f, VolumeObjectId& id) {
++    if (f.dev != Device::Disk || f.disk || f.host_path.empty()) return st::INVALID_DEVICE_REQUEST;
++    const Volume* v = volume_of(f.host_path);
++    if (!v || v->optical || v->host.empty()) return st::INVALID_DEVICE_REQUEST;
++    struct stat root{};
++    if (stat(v->host.c_str(), &root) != 0) return errno_status(errno);
++    id = {static_cast<u64>(root.st_dev) << 1, static_cast<u64>(root.st_ino)};
++    return st::SUCCESS;
++}
++
+ NTSYS(NtQueryVolumeInformationFile) {
+     NTSTATUS s;
+     auto f = file_of(c.arg(0), s);
+@@ -1176,6 +1197,19 @@
+             *gp<int32_t>(buf + 4) = 255;
+             *gp<u32>(buf + 8) = static_cast<u32>(fs.size() * 2);
+             std::memcpy(gp<void>(buf + 12), fs.data(), std::min<u32>(fs.size() * 2, len - 12));
++            break;
++        }
++        case 8: {  // FileFsObjectIdInformation
++            struct { VolumeObjectId id; u8 extended[48]; } info{};
++            static_assert(sizeof(info) == 64);
++            n = sizeof(info);
++            if (len < n) return st::INFO_LENGTH_MISMATCH;
++            auto& memory = AddressSpace::get();
++            if (!memory.writable(buf, n) || !memory.writable(c.arg(1), sizeof(IoStatusBlock)))
++                return st::ACCESS_VIOLATION;
++            s = volume_object_id(*f, info.id);
++            if (!nt_success(s)) return s;
++            std::memcpy(gp<void>(buf), &info, n);
+             break;
+         }
+         case 11: {  // FileFsSectorSizeInformation
+@@ -1798,6 +1832,7 @@
+     if (!f->host_path.empty()) {
+         switch (c.arg32(5)) {
+         case 0x900EB: return file_usn(c, f);  // FSCTL_READ_FILE_USN_DATA
++        case 0x900EF: return close_usn(c, f);  // FSCTL_WRITE_USN_CLOSE_RECORD
+         case 0x9003C:  // FSCTL_GET_COMPRESSION: COMPRESSION_FORMAT_NONE
+             if (c.arg32(9) < 2) return st::INFO_LENGTH_MISMATCH;
+             if (!c.arg(8)) return st::INVALID_PARAMETER;
+@@ -1836,12 +1871,18 @@
+         case 0x9009C:    // FSCTL_GET_OBJECT_ID
+         case 0x900C0: {  // FSCTL_CREATE_OR_GET_OBJECT_ID: {id, and where the file was born: volume, id, domain}
+             struct stat sb;
+-            if (c.arg32(9) < 64) return st::INFO_LENGTH_MISMATCH;
++            if (c.arg32(9) < 64 || f->whole) return st::INVALID_PARAMETER;
++            auto& memory = AddressSpace::get();
++            if (!memory.writable(c.arg(8), 64) || !memory.writable(c.arg(4), sizeof(IoStatusBlock)))
++                return st::ACCESS_VIOLATION;
++            VolumeObjectId volume{};
++            s = volume_object_id(*f, volume);
++            if (!nt_success(s)) return s;
+             if (fstat(f->fd, &sb) != 0) return st::OBJECT_NAME_NOT_FOUND;
+             u64 out = c.arg(8), id[2] = {static_cast<u64>(sb.st_ino), 0x504E5400ull << 32 | static_cast<u32>(sb.st_dev)};
+             std::memset(gp<void>(out), 0, 64);
+             std::memcpy(gp<void>(out), id, 16);
+-            std::memcpy(gp<void>(out + 16), &id[1], 8);
++            std::memcpy(gp<void>(out + 16), &volume, sizeof(volume));
+             std::memcpy(gp<void>(out + 32), id, 16);
+             complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, 64);
+             return st::SUCCESS;
+diff --git a/kernel/src/nt/volume.cpp b/kernel/src/nt/volume.cpp
+--- a/kernel/src/nt/volume.cpp
++++ b/kernel/src/nt/volume.cpp
+@@ -14,11 +14,14 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <map>
++#include <mutex>
++#include <unordered_map>
+ 
+ #include "../boot.hpp"
+ #include "../fs.hpp"
+ #include "../log.hpp"
+ #include "../nls.hpp"
++#include "../vm.hpp"
+ #include "afd.hpp"
+ #include "token.hpp"
+ 
+@@ -168,6 +171,60 @@
+     u64 timeout, wait_for, journal;
+ };
+ 
++// Both queries walk the same record boundaries. Never mistake a name or
++// an uncommitted tail for another entry.
++template <class Visit>
++NTSTATUS visit_records(const Journal& j, u64& at, Visit visit) {
++    std::vector<u8> part(1 << 16);
++    while (at < j.next) {
++        const ssize_t n = pread(j.fd, part.data(), std::min<u64>(j.next - at, part.size()), static_cast<off_t>(at));
++        if (n < static_cast<ssize_t>(kNameAt)) return st::IO_DEVICE_ERROR;
++        u32 done = 0;
++        while (done + kNameAt <= static_cast<u32>(n)) {
++            Record rec;
++            std::memcpy(&rec, part.data() + done, kNameAt);
++            if (rec.length < kNameAt || rec.length > part.size() || rec.usn != at + done) return kJournalEntryDeleted;
++            if (done + rec.length > static_cast<u32>(n)) break;
++            if (!visit(rec, part.data() + done)) {
++                at += done;
++                return st::SUCCESS;
++            }
++            done += rec.length;
++        }
++        if (!done) return kJournalEntryDeleted;
++        at += done;
++    }
++    return st::SUCCESS;
++}
++
++// FSCTL_READ_FILE_USN_DATA reports the most recent record even after a
++// reopen or through a hard link. Build this index only on first use. Its
++// lifetime and size are bounded by a single active 16 MiB journal.
++NTSTATUS last_usn(const Volume& v, u64 file, u64& usn) {
++    static std::mutex lock;
++    static std::unordered_map<u64, u64> index;
++    static u64 id = 0, next = kFirst;
++    static char16_t letter = 0;
++    std::lock_guard guard(lock);
++    Journal j(v, O_RDONLY);
++    if (!j) return st::SUCCESS;  // no recorded changes
++    if (id != j.id || letter != v.letter || next > j.next) {
++        index.clear();
++        id = j.id;
++        letter = v.letter;
++        next = kFirst;
++    }
++    if (next != j.next) {
++        const auto status = visit_records(j, next, [&](const Record& rec, const u8*) {
++            index[rec.file] = rec.usn;
++            return true;
++        });
++        if (!nt_success(status)) return status;
++    }
++    if (auto it = index.find(file); it != index.end()) usn = it->second;
++    return st::SUCCESS;
++}
++
+ // From one change on, as many as fit. Out: the number of the next, then the records.
+ NTSTATUS read_changes(const Volume& v, const Reading& r, u64 out, u32 len, u64& bytes) {
+     Journal j(v, O_RDONLY);
+@@ -177,30 +234,14 @@
+     if (at < kFirst) return kJournalEntryDeleted;
+     if (at > j.next) return st::INVALID_PARAMETER;
+     u32 used = 8;
+-    std::vector<u8> part(1 << 16);
+-    while (at < j.next) {
+-        const ssize_t n = pread(j.fd, part.data(), part.size(), static_cast<off_t>(at));
+-        if (n < static_cast<ssize_t>(kNameAt)) break;
+-        u32 done = 0;
+-        bool full = false;
+-        while (done + kNameAt <= static_cast<u32>(n)) {
+-            Record rec;
+-            std::memcpy(&rec, part.data() + done, kNameAt);
+-            if (rec.length < kNameAt || rec.length > part.size() || rec.usn != at + done) return kJournalEntryDeleted;
+-            if (done + rec.length > static_cast<u32>(n)) break;
+-            if (rec.reason & r.reasons) {
+-                if (used + rec.length > len) {
+-                    full = true;
+-                    break;
+-                }
+-                std::memcpy(gp<void>(out + used), part.data() + done, rec.length);
+-                used += rec.length;
+-            }
+-            done += rec.length;
+-        }
+-        at += done;
+-        if (full || !done) break;
+-    }
++    const auto status = visit_records(j, at, [&](const Record& rec, const u8* data) {
++        if (!(rec.reason & r.reasons)) return true;
++        if (rec.length > len - used) return false;
++        std::memcpy(gp<void>(out + used), data, rec.length);
++        used += rec.length;
++        return true;
++    });
++    if (!nt_success(status)) return status;
+     *gp<u64>(out) = at;
+     bytes = used;
+     return st::SUCCESS;
+@@ -219,29 +260,67 @@
+     return v && !v->optical && v->host == f.host_path ? v : nullptr;
+ }
+ 
+-void journal(const std::string& host, u32 reason) {
++static NTSTATUS append_change(const std::string& host, u32 reason, const File* opened, u64& usn) {
+     const Volume* v = volume_of(host);
+-    if (!v || v->optical || g_base.empty()) return;
++    if (!v || v->optical || g_base.empty()) return st::INVALID_DEVICE_REQUEST;
+     Journal j(*v, O_RDWR);
+-    if (!j) return;
++    if (!j) return kJournalNotActive;
+     const size_t slash = host.rfind('/');
+-    if (slash == std::string::npos || host.size() <= v->host.size()) return;
+-    struct stat sb, up;
+-    if (hard_links().stat(host, sb) != 0 || stat(host.substr(0, slash).c_str(), &up) != 0) return;
++    if (slash == std::string::npos) return st::INVALID_PARAMETER;
++    const bool top = host == v->host;
++    struct stat sb{}, up{};
++    if (hard_links().stat(host, sb) != 0 || stat((top ? host : host.substr(0, slash)).c_str(), &up) != 0)
++        return errno_status(errno);
++    // The remembered name can refer to a replacement after a host rename.
++    // Do not give that replacement the changes made via the old descriptor.
++    if (opened) {
++        struct stat fd{};
++        if (fstat(opened->fd, &fd) != 0) return errno_status(errno);
++        if (fd.st_ino != sb.st_ino || fd.st_dev != sb.st_dev) return st::OBJECT_NAME_NOT_FOUND;
++    }
+     FileStat s{};
+-    file_stat(host, s);
+-    const std::u16string name = widen(host.substr(slash + 1));
++    if (!file_stat(host, s)) return st::OBJECT_NAME_NOT_FOUND;
++    const std::u16string name = top ? u"." : widen(host.substr(slash + 1));
+     std::vector<u8> rec(record_size(name.size()));
+-    if (flock(j.fd, LOCK_EX) != 0) return;
++    if (flock(j.fd, LOCK_EX) != 0) return errno_status(errno);
++    // Journal closes the descriptor and releases the lock on every path.
+     const off_t at = lseek(j.fd, 0, SEEK_END);
+     if (at > kMost) {
+         ::unlink(journal_path(*v).c_str());
+-    } else if (at >= kFirst) {
+-        put_record(rec.data(), static_cast<u64>(sb.st_ino), static_cast<u64>(up.st_ino), static_cast<u64>(at), system_time_100ns(),
+-                   reason | 0x80000000 /*USN_REASON_CLOSE*/, s.attributes, name);
+-        if (pwrite(j.fd, rec.data(), rec.size(), at) != static_cast<ssize_t>(rec.size())) [[maybe_unused]] int e = ftruncate(j.fd, at);
+-    }
+-    flock(j.fd, LOCK_UN);
++        return kJournalNotActive;
++    }
++    if (at < kFirst) return st::IO_DEVICE_ERROR;
++    put_record(rec.data(), static_cast<u64>(sb.st_ino), static_cast<u64>(up.st_ino), static_cast<u64>(at), system_time_100ns(),
++               reason | 0x80000000 /*USN_REASON_CLOSE*/, s.attributes, name);
++    const auto bytes = pwrite(j.fd, rec.data(), rec.size(), at);
++    if (bytes != static_cast<ssize_t>(rec.size())) {
++        if (bytes < 0) return errno_status(errno);
++        [[maybe_unused]] int error = ftruncate(j.fd, at);
++        return st::IO_DEVICE_ERROR;
++    }
++    usn = static_cast<u64>(at);
++    return st::SUCCESS;
++}
++
++void journal(const std::string& host, u32 reason) {
++    u64 ignored = 0;
++    append_change(host, reason, nullptr, ignored);
++}
++
++NTSTATUS close_usn(Call& c, const std::shared_ptr<File>& f) {
++    if (f->dev != Device::Disk || f->whole || c.arg32(9) < 8 || (c.arg(8) & 3)) return st::INVALID_PARAMETER;
++    auto& memory = AddressSpace::get();
++    if (!memory.writable(c.arg(8), 8) || !memory.writable(c.arg(4), sizeof(IoStatusBlock)))
++        return st::ACCESS_VIOLATION;
++    u64 usn = 0;
++    // Writes racing the forced close must still produce a later record.
++    const bool changed = f->changed.exchange(false);
++    const NTSTATUS status = append_change(f->host_path, changed ? kDataChanged : 0u, f.get(), usn);
++    if (!nt_success(status)) {
++        if (changed) f->changed = true;
++        return status;
++    }
++    return answer(c, usn);
+ }
+ 
+ NTSTATUS file_usn(Call& c, const std::shared_ptr<File>& f) {
+@@ -256,7 +335,12 @@
+     const std::u16string name = top ? u"." : widen(f->host_path.substr(slash + 1));
+     const u32 size = record_size(name.size());
+     if (c.arg32(9) < size) return st::BUFFER_TOO_SMALL;
+-    put_record(gp<u8>(c.arg(8)), static_cast<u64>(sb.st_ino), static_cast<u64>(up.st_ino), 0, 0, 0, s.attributes, name);
++    u64 usn = 0;
++    if (v && !v->optical) {
++        const auto status = last_usn(*v, static_cast<u64>(sb.st_ino), usn);
++        if (!nt_success(status)) return status;
++    }
++    put_record(gp<u8>(c.arg(8)), static_cast<u64>(sb.st_ino), static_cast<u64>(up.st_ino), usn, 0, 0, s.attributes, name);
+     return finish(c, size);
+ }
+ 
+diff --git a/kernel/src/nt/volume.hpp b/kernel/src/nt/volume.hpp
+--- a/kernel/src/nt/volume.hpp
++++ b/kernel/src/nt/volume.hpp
+@@ -17,7 +17,8 @@
+ // Both: INVALID_DEVICE_REQUEST for what they do not know. They complete the request themselves if it succeeds.
+ NTSTATUS volume_ioctl(Call& c, const std::shared_ptr<File>& f, const Volume& v);
+ NTSTATUS volume_fsctl(Call& c, const std::shared_ptr<File>& f, const Volume& v);
+-// FSCTL_READ_FILE_USN_DATA, of any file.
++// FSCTL_READ_FILE_USN_DATA and FSCTL_WRITE_USN_CLOSE_RECORD, of a file or directory.
++NTSTATUS close_usn(Call& c, const std::shared_ptr<File>& f);
+ NTSTATUS file_usn(Call& c, const std::shared_ptr<File>& f);
+ 
+ // Of the disk that Windows is on: 16 digits, the same as long as it is installed.

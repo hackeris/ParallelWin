@@ -274,8 +274,13 @@ for probe in file-save file-replacement file-append file-flush file-reparse file
   zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode \
     "tests/$probe.cpp" -o "out/probes/$probe.exe"
 done
+for arch in aarch64 x86_64 x86; do
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
+    tests/volume-identity.cpp -o "out/probes/VolumeIdentity-$arch.exe"
+done
 ```
 
+- 在非 C 盘的可写测试目录依次运行三个架构的 [VolumeIdentity](../tests/volume-identity.cpp)，加 `--shared`。验证两个盘的卷对象标识不同，同卷内文件与父目录查询一致，硬链接和重新打开后文件标识不变。强制写入的两条 USN 关闭记录应能按返回序号读回，缓冲区过短时不能跳过记录，重新打开应读到最后一条序号。成功时显示 `VOLUME_ID_USN_OK`。探针只创建和删除自己的临时文件，省略参数时仅测试 C 盘。
 - [file-save](../tests/file-save.cpp) 接收一个尚不存在的目录路径。检查 `FILE_SAVE_OK`，核对 `Report.bak` 和 `report.txt` 分别保存替换前后的内容。
 - [file-reparse](../tests/file-reparse.cpp) 接收 C 盘上一个尚不存在的目录路径。检查文件和目录符号链接、目录联接、目标替换、循环链接、并发创建和跨盘限制。通过时输出 `FILE_REPARSE_OK` 并移除测试目录。
 - [file-hardlink](../tests/file-hardlink.cpp) 接收 C 盘上一个尚不存在的目录路径。检查两个名称指向同一文件、读写互通、改名和删除后的链接数，以及删除暂存名称后从安装目录启动程序。通过时输出 `FILE_HARDLINK_OK`。
