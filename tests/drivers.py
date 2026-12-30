@@ -32,6 +32,7 @@ LOCAL = {
     "gl-packed-input": (GL, "GL_PACKED_INPUT_OK"),
     "gl-stage-textures": (GL, "GL_STAGE_TEXTURES_OK"),
     "gl-present": (GL, "GL_PRESENT_OK"),
+    "gl-finish": (GL, "GL_FINISH_OK"),
     "gl-cover": (GL, "GL_OCCLUSION_OK"),
     "gl-sparse": (GL, "GL_SPARSE_OK"),
     "gdi-caret": (WIN, "GDI_CARET_OK checks=67"),

@@ -1,0 +1,83 @@
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -359,6 +359,7 @@
+     bool core = false;
+     HDC dc = nullptr;
+     std::shared_ptr<Surface> surface;
++    Com<ID3D11Query> finished;
+     GLenum error = GL_NO_ERROR;
+ 
+     float clear_color[4] = {}, clear_depth = 1;
+diff --git a/driver/glicd/state.cpp b/driver/glicd/state.cpp
+--- a/driver/glicd/state.cpp
++++ b/driver/glicd/state.cpp
+@@ -55,12 +55,45 @@
+ 
+ void APIENTRY Flush() {
+     NEED(c);
++    if (c->old.building) return c->fail(GL_INVALID_OPERATION);
+     Device& d = *Device::get();
+     Lock l(d);
+     if (!formats[c->format - 1].twice) c->surface->present(d);  // with one buffer this is when it shows
+     d.context->Flush();
+ }
+-void APIENTRY Finish() { Flush(); }
++void APIENTRY Finish() {
++    NEED(c);
++    if (c->old.building) return c->fail(GL_INVALID_OPERATION);
++    Device& d = *Device::get();
++    {
++        Lock l(d);
++        if (!formats[c->format - 1].twice) c->surface->present(d);
++        // Flush submits work asynchronously. Use one private event per GL
++        // context so another thread can keep issuing work while we wait.
++        if (!c->finished) {
++            const D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT, 0};
++            if (FAILED(d.device->CreateQuery(&desc, c->finished.put()))) {
++                d.context->Flush();
++                return c->fail(GL_OUT_OF_MEMORY);
++            }
++        }
++        d.context->End(c->finished.get());
++        d.context->Flush();
++    }
++    for (unsigned polls = 0;; ++polls) {
++        {
++            Lock l(d);
++            const HRESULT hr = d.context->GetData(c->finished.get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
++            if (hr == S_OK) return;
++            if (hr != S_FALSE) {
++                c->finished.reset();
++                return c->fail(hr == E_OUTOFMEMORY ? GL_OUT_OF_MEMORY : GL_CONTEXT_LOST);
++            }
++        }
++        if (polls < 32) SwitchToThread();
++        else Sleep(1);
++    }
++}
+ 
+ const char* const extensions[] = {
+     "GL_ARB_multitexture", "GL_ARB_texture_env_add", "GL_ARB_texture_env_combine", "GL_EXT_texture_env_combine", "GL_ARB_texture_env_dot3", "GL_ARB_texture_cube_map",
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -1221,12 +1221,14 @@
+     return true;
+ }
+ void WINAPI query_data(Handle h, Handle o, void* data, UINT size, UINT flags) {
+-    bool ready;
++    bool ready, lost;
+     {
+         Use u(h);
+-        ready = query_result(u, *static_cast<Query*>(o.p), data, size, !(flags & 1), false);
+-    }
+-    if (!ready) dev(h).error(kStillDrawing);
++        // A pending query cannot make progress after renderer loss.
++        lost = u.c.lost();
++        ready = !lost && query_result(u, *static_cast<Query*>(o.p), data, size, !(flags & 1), false);
++    }
++    if (!ready) dev(h).error(lost ? HRESULT(0x887A0005) : kStillDrawing);
+ }
+ void WINAPI set_predicate(Handle h, Handle o, BOOL value) {
+     Use u(h);
