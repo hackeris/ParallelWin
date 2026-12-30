@@ -1,0 +1,205 @@
+diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
+--- a/driver/common/protocol.hpp
++++ b/driver/common/protocol.hpp
+@@ -82,7 +82,7 @@
+     VertexBuffers, IndexBuffer, Topology, Layout, Shader, Constants, Textures, Samplers, Targets, ComputeUavs, Viewports, Scissors, Blend,
+     DepthState, Raster, StreamTargets,
+     ClearTarget, ClearDepth, ClearUav, ClearRects, Draw, DrawIndexed, DrawIndirect, Dispatch, DispatchIndirect, DrawAuto, BeginQuery, EndQuery, Predicate,
+-    CreateQuery, DestroyQuery, CopyCount,
++    CreateQuery, DestroyQuery, CopyCount, RotateImages,
+ };
+ 
+ struct Command {
+@@ -95,6 +95,7 @@
+ struct ContextCmd : Command { u32 id, end; };
+ struct ObjectCmd : Command { u32 id, value; };
+ struct PresentCmd : Command { u32 image, layer; Place to; u32 pitch, width, height, pad; };
++struct RotateImagesCmd : Command { u32 count, pad, images[16]; };  // DXGI_MAX_SWAP_CHAIN_BUFFERS
+ struct ImageCmd : Command {
+     u32 id, format, dimension;  // 1 to 3
+     u32 width, height, depth, mips, layers, samples, bind, misc, pad;
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1064,6 +1064,10 @@
+     // When the GPU needs decoded texels we also retain the original blocks.
+     // BC is lossy. Re-encoding the image would not reproduce a staging copy.
+     std::vector<std::unique_ptr<u8[]>> blocks;  // allocated per uploaded subresource
++    // Live view IDs follow the D3D resource, cached handles follow the
++    // backing Vulkan image when DXGI rotates a flip-model swap chain.
++    std::vector<u32> views;
++    std::vector<std::pair<ViewCmd, VkImageView>> spare_views;
+     bool deep = false;  // a depth format
+     VkImage other{};    // the same memory in the other of UNORM and SRGB (create_image)
+     VkFormat vk() const { return deep ? format.depth : format.color; }
+@@ -2500,6 +2504,7 @@
+         auto im = g_images[c.resource];
+         if (!im) return;
+         v->image = im;
++        im->views.push_back(c.id);
+         v->width = im->width(c.mip);
+         v->height = im->height(c.mip);
+         v->samples = std::max(1u, im->is.samples);
+@@ -4292,6 +4297,7 @@
+ 
+ void drop_image(const std::shared_ptr<Image>& im) {
+     later([im] {
++        for (const auto& spare : im->spare_views) vkDestroyImageView(g_dev, spare.second, nullptr);
+         vkDestroyImage(g_dev, im->image, nullptr);
+         vkDestroyImage(g_dev, im->other, nullptr);
+         give_memory(im->memory);
+@@ -4647,6 +4653,72 @@
+     }
+ }
+ 
++// DXGI has already presented buffer 0. Move its GPU contents to the
++// last slot and advance the others without any GPU copies or readbacks.
++// Views stay bound to their logical slot, including SRVs used by draws
++// immediately after Present. Only swap-chain views participate.
++void rotate_images(const RotateImagesCmd& cmd) {
++    Image* chain[16]{};
++    if (cmd.count < 2 || cmd.count > 16) return;
++    for (u32 i = 0; i < cmd.count; ++i) {
++        auto* im = g_images.get(cmd.images[i]);
++        if (!im || im->deep || im->format.decode) return;
++        for (u32 j = 0; j < i; ++j) if (chain[j] == im) return;
++        chain[i] = im;
++        const auto& a = chain[0]->is;
++        const auto& b = im->is;
++        if (a.format != b.format || a.width != b.width || a.height != b.height || a.depth != b.depth ||
++            a.layers != b.layers || a.mips != b.mips || a.samples != b.samples) return;
++    }
++    outside();
++    for (u32 i = 0; i < cmd.count; ++i) {
++        auto& im = *chain[i];
++        for (u32 id : im.views) {
++            auto& v = *g_views.get(id);
++            if (v.view) im.spare_views.emplace_back(v.is, v.view);
++            v.view = {};
++            if (!v.other.empty()) {
++                later([extra = std::move(v.other)] {
++                    for (const auto& x : extra) vkDestroyImageView(g_dev, x.second, nullptr);
++                });
++                v.other.clear();
++            }
++        }
++        if (!i) continue;
++        auto& prev = *chain[i - 1];
++        std::swap(prev.image, im.image);
++        std::swap(prev.memory, im.memory);
++        std::swap(prev.other, im.other);
++        prev.spare_views.swap(im.spare_views);
++    }
++    for (u32 i = 0; i < cmd.count; ++i) {
++        auto& im = *chain[i];
++        for (u32 id : im.views) {
++            auto& v = *g_views.get(id);
++            auto c = v.is;
++            auto found = std::find_if(im.spare_views.begin(), im.spare_views.end(), [&](const auto& spare) {
++                const auto& x = spare.first;
++                return x.kind == c.kind && x.format == c.format && x.dimension == c.dimension &&
++                    x.first == c.first && x.count == c.count && x.mip == c.mip && x.mips == c.mips && x.flags == c.flags;
++            });
++            if (found != im.spare_views.end()) {
++                v.view = found->second;
++                im.spare_views.erase(found);
++            } else {
++                if (v.signed8) c.format = 28;
++                v.view = make_view(c, im, c.dimension, &v.format);
++            }
++        }
++        // A resize or application which continually changes view types
++        // should not leave old handles behind for the chain's lifetime.
++        while (im.spare_views.size() > 16) {
++            later([v = im.spare_views.back().second] { vkDestroyImageView(g_dev, v, nullptr); });
++            im.spare_views.pop_back();
++        }
++    }
++    touch_all();
++}
++
+ // ---- the commands ----
+ 
+ template <typename T>
+@@ -4681,6 +4753,7 @@
+         break;
+     }
+     case Op::Present: present(as<PresentCmd>(c)); break;
++    case Op::RotateImages: rotate_images(as<RotateImagesCmd>(c)); break;
+ 
+     case Op::CreateImage: create_image(as<ImageCmd>(c)); break;
+     case Op::DestroyImage: {
+@@ -4727,6 +4800,7 @@
+         flush_clears();
+         if (auto v = g_views[id]) {
+             if (v->signed8) end_rendering();
++            if (v->image) std::erase(v->image->views, id);
+             g_views[id] = nullptr;
+             if (v->counter) g_local_counters.erase({v->is.counter.arena, v->is.counter.offset});
+             later([v] {
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -50,7 +50,6 @@
+     u32 format, dimension, width, height, depth, mips, layers, samples, bind, stride;
+     Slice written;    // how many bytes stream output has put in this buffer
+     Slice memory;     // a buffer's, a staging or dynamic texture's
+-    Slice shown;      // of a swap chain's last buffer: the frame that is on the screen, as the present has copied it
+     u32 busy;         // the last submission that uses a staging resource
+     u32 cpu_hazard;  // last GPU transfer or deferred CPU packing touching this staging memory
+     u32 mapped;       // which part of a dynamic texture
+@@ -58,8 +57,6 @@
+     UINT opened;      // the kernel's handle, of a texture that another device has made
+     u32 colors;       // of a planar texture: the image of its second plane
+     u8 planes, plane;  // 2 and which one: for what is done to one after the other (plane_of)
+-    bool tight;       // its rows are without gaps: a frame that the kernel has
+-
+     Resource plane_of(u32 n) const {
+         Resource p = *this;
+         p.format = plane_format(format, n), p.planes = 2, p.plane = u8(n), p.id = n ? colors : id;
+@@ -79,7 +76,6 @@
+     // works out how many texels are in a row in a way that is only right for multiples of 32.
+     Part mapped_part(u32 mip) const {
+         Part p = part(mip);
+-        if (tight) return p;
+         const u32 rows = p.slice / p.row, unit = format_info(format).bytes == 12 ? 192 : 64;
+         p.row = (p.row + unit - 1) / unit * unit;
+         p.slice = rows * p.row;
+@@ -561,11 +557,6 @@
+         b = min_u(b, from.bytes);
+         if (b > a && x < to.bytes) copy_buffer(u, to, x, &from, a, {}, min_u(b - a, to.bytes - x));
+         return;
+-    }
+-    if (from.shown) {
+-        Resource frame = from;
+-        frame.staging = true, frame.tight = true, frame.memory = from.shown, frame.shown = {}, frame.busy = 0;
+-        return copy_part(u, to, to_sub, x, y, z, frame, from_sub, box);
+     }
+     if (planar(from.format) && planar(to.format)) {
+         for (u32 n = 0; n < 2; ++n) {
+@@ -1385,10 +1376,21 @@
+ }
+ struct RotateArgs { Handle device; const Handle* resources; UINT count; };
+ HRESULT WINAPI rotate(RotateArgs* a) {
+-    // A present copies, so the first buffer stays what is drawn to. The last one is now the frame that was shown: if the next one is
+-    // new in parts only, Direct3D takes from there what else has changed since the buffer was drawn to.
+-    auto &first = *static_cast<Resource*>(a->resources[0].p), &last = *static_cast<Resource*>(a->resources[a->count - 1].p);
+-    if (&first != &last && first.surface) last.shown = first.surface->memory;
++    if (!a || !a->resources || !a->count || a->count > 16) return E_INVALIDARG;
++    if (a->count == 1) return S_OK;
++    u32 ids[16]{};
++    for (UINT i = 0; i < a->count; ++i) {
++        auto* r = static_cast<Resource*>(a->resources[i].p);
++        if (!r || !r->id || r->buffer || r->staging || r->colors) return E_INVALIDARG;
++        ids[i] = r->id;
++    }
++    // Rotate allocation identities in GPU command order. Object IDs stay
++    // stable for already bound shader resources and render targets.
++    Use u(a->device);
++    auto& k = u.add<RotateImagesCmd>(Op::RotateImages);
++    k.count = a->count;
++    memcpy(k.images, ids, sizeof ids);
++    u.c.push();
+     return S_OK;
+ }
+ struct GammaCaps { BOOL scale; float max, min; UINT points; float at[1025]; };

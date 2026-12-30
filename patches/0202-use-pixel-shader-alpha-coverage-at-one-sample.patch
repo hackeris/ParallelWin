@@ -1,0 +1,82 @@
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -1158,6 +1158,16 @@
+                 (void)st;
+                 return value = m_.op(OpLoad, m_.f32(4), {from});
+             };
++            if (key_.single_coverage && !i && r.link && !info_.writes_coverage) {
++                // Some GPUs ignore alpha-to-coverage when multisampling is
++                // off. Quantize the original alpha before blending and
++                // packing, including on targets which do not store alpha.
++                if (!mask_) mask_ = builtin(BSampleMask, Output, m_.array(m_.sint(), 1));
++                u32 keep = m_.op(OpFOrdGreaterThanEqual, m_.bool_(), {part(whole(), 3, F), m_.cf(0.5f)});
++                u32 bits = m_.op(OpSelect, m_.sint(), {keep, m_.ci(1), m_.ci(0)});
++                u32 at = m_.op(OpAccessChain, m_.pointer(Output, m_.sint()), {mask_, m_.cu(0)});
++                m_.put(OpStore, {at, bits});
++            }
+             if (r.link && (r.link != r.var || out_array_)) {
+                 u32 value = i == 0 && key_.tile_blend.enabled() ? blend_with_tile(whole()) : whole();
+                 if (i == 0 && (key_.second_rgb || key_.second_alpha)) value = weighted_source(value);
+@@ -1721,7 +1731,10 @@
+             info_.writes_depth = true;
+             if (o.type != OUTPUT_DEPTH) m_.mode(o.type == OUTPUT_DEPTH_GREATER_EQUAL ? 14 : 15);
+             break;
+-        case OUTPUT_COVERAGE_MASK: mask_ = builtin(BSampleMask, Output, m_.array(m_.sint(), 1)); break;
++        case OUTPUT_COVERAGE_MASK:
++            info_.writes_coverage = true;
++            mask_ = builtin(BSampleMask, Output, m_.array(m_.sint(), 1));
++            break;
+         }
+     }
+ 
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -86,6 +86,7 @@
+     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
+     u8 out[8] = {};             // pixel shader: the same for each render target
+     bool count_pixels = false, capture_position = false;
++    bool single_coverage = false;  // convert SV_Target0.a to a one-bit sample mask
+     bool feedback_only = false;  // preserve the distance registers but omit raster built-ins
+     bool gs_xfb_block = false;  // use a per-vertex Position block on geometry output
+     // Raster stage: clip budget for viewport remapping, zero for native.
+@@ -120,6 +121,7 @@
+         if (viewport_planes != o.viewport_planes || viewport_input != o.viewport_input ||
+             viewport_depth_clip != o.viewport_depth_clip) return false;
+         if (gs_stream != o.gs_stream || gs_point_size != o.gs_point_size) return false;
++        if (single_coverage != o.single_coverage) return false;
+         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
+         if (second_rgb != o.second_rgb || second_alpha != o.second_alpha || second_unorm != o.second_unorm) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass) return false;
+@@ -146,7 +148,7 @@
+     u32 gs_input = 0;             // vertices of an input primitive
+     bool unit_quad_possible = false;  // hull shader can produce a quad of two triangles
+     u32 control_points = 0;       // hull shader: output control points
+-    bool writes_depth = false, has_discard = false;
++    bool writes_depth = false, writes_coverage = false, has_discard = false;
+     u32 gs_instances = 0, output_arity = 0, max_vertices = 0;
+     u32 group[3] = {};
+ };
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -2979,7 +2979,7 @@
+     }
+     k.samples = std::max(1u, samples);
+     key[0].raster_samples = k.samples;
+-    k.coverage = blend && blend->is.coverage && samples > 1;
++    key[0].single_coverage = k.samples == 1 && blend && blend->is.coverage;
+     k.sample_mask = x.blend_mask;
+     k.fill = raster ? raster->is.fill : 3;
+     k.clip = raster ? raster->is.depth_clip : 1;
+@@ -3061,6 +3061,9 @@
+             key[4].rotate_unit_quad = true;
+ #endif
+     }
++    // Explicit SV_Coverage takes precedence over alpha-to-coverage.
++    k.coverage = k.samples > 1 && blend && blend->is.coverage && g_vs[0]
++        && (g_vs[0]->info.outputs & 1) && !g_vs[0]->info.writes_coverage;
+     auto [it, fresh] = g_pipelines.try_emplace(k);
+     if (fresh) it->second = make_pipeline(k);
+     g_pipe = &it->second;

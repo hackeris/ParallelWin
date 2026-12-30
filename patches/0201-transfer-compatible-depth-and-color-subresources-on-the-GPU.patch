@@ -1,0 +1,78 @@
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -2439,7 +2439,7 @@
+     return v.snorm_view != VK_NULL_HANDLE;
+ }
+ 
+-std::shared_ptr<LocalBuffer> make_local_buffer(u32 size, u32 bind, Place upload) {
++std::shared_ptr<LocalBuffer> make_local_buffer(u32 size, u32 bind, Place upload, bool clear = true) {
+     auto b = std::make_shared<LocalBuffer>();
+     VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+     if (bind) {
+@@ -2463,7 +2463,7 @@
+         sync_range(upload, size, true);
+         const VkBufferCopy copy{upload.offset, 0, size};
+         vkCmdCopyBuffer(g_cmd, g_arenas[upload.arena].buffer, b->buffer, 1, &copy);
+-    } else vkCmdFillBuffer(g_cmd, b->buffer, 0, VK_WHOLE_SIZE, 0);
++    } else if (clear) vkCmdFillBuffer(g_cmd, b->buffer, 0, VK_WHOLE_SIZE, 0);
+     g_dirty = true;
+     return b;
+ }
+@@ -4890,7 +4890,39 @@
+             r.extent.width = std::min({k.w, from->width(k.from_mip) - k.fx, to->width(k.to_mip) - k.x});
+             r.extent.height = std::min({k.h, from->height(k.from_mip) - k.fy, to->height(k.to_mip) - k.y});
+         }
+-        vkCmdCopyImage(g_cmd, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
++        if (to->deep != from->deep) {
++            // D3D permits bitwise copies between colour and depth members
++            // of one typeless family. Vulkan image copies cannot change
++            // aspects. Keep the intermediate bytes on the GPU, including
++            // when the destination will be sampled in this submission.
++            const auto& depth = from->deep ? *from : *to;
++            const auto& color = from->deep ? *to : *from;
++            const u32 fmt = color.is.format;
++            const bool r16 = depth.vk() == VK_FORMAT_D16_UNORM && fmt >= 53 && fmt <= 59;
++            const bool r32 = depth.vk() == VK_FORMAT_D32_SFLOAT && fmt >= 39 && fmt <= 43;
++            auto full = [&](const Image& im, VkImageSubresourceLayers sub, VkOffset3D off) {
++                return im.is.samples <= 1 && sub.mipLevel < im.is.mips && sub.baseArrayLayer < im.is.layers
++                    && !off.x && !off.y && !off.z && k.w == im.width(sub.mipLevel)
++                    && k.h == im.height(sub.mipLevel) && k.d == im.depth(sub.mipLevel);
++            };
++            if ((!r16 && !r32) || !full(*from, r.srcSubresource, r.srcOffset)
++                || !full(*to, r.dstSubresource, r.dstOffset)) break;
++            const u64 bytes = u64(k.w) * k.h * k.d * depth.format.bytes;
++            if (!bytes || bytes > 0xffffffffu) break;
++            auto temp = make_local_buffer(u32(bytes), 0, {}, false);
++            const VkBufferImageCopy src{0, 0, 0, r.srcSubresource, r.srcOffset, r.extent};
++            const VkBufferImageCopy dst{0, 0, 0, r.dstSubresource, r.dstOffset, r.extent};
++            vkCmdCopyImageToBuffer(g_cmd, from->image, VK_IMAGE_LAYOUT_GENERAL, temp->buffer, 1, &src);
++            const VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
++                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED,
++                VK_QUEUE_FAMILY_IGNORED, temp->buffer, 0, bytes};
++            vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                 0, 0, nullptr, 1, &barrier, 0, nullptr);
++            vkCmdCopyBufferToImage(g_cmd, temp->buffer, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &dst);
++            later([temp] {});
++        } else {
++            vkCmdCopyImage(g_cmd, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
++        }
+         g_dirty = true;
+         break;
+     }
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -577,6 +577,12 @@
+         return;
+     }
+     auto p = from.part(from_sub % from.mips);
++    // D3D depth/stencil copies transfer an entire subresource. A partial
++    // region is invalid even when the other resource is a colour view.
++    if ((to.bind | from.bind) & 0x40) {
++        const auto t = to.part(to_sub % to.mips);
++        if (box || x || y || z || t.w != p.w || t.h != p.h || t.d != p.d) return;
++    }
+     Box b = box ? *box : Box{0, 0, 0, INT(p.w), INT(p.h), INT(p.d)};
+     if (b.right <= b.left || b.bottom <= b.top || b.back <= b.front) return;
+     u32 w = u32(b.right - b.left), h = u32(b.bottom - b.top), d = u32(b.back - b.front);

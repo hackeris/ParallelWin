@@ -96,6 +96,56 @@ bool staging_data(ID3D11DeviceContext* context, ID3D11Texture2D* texture, bool w
     return true;
 }
 
+// Exercise both directions in one submission. Using a second colour image
+// and reversing the layers on return catches stale copies and aliasing.
+bool copy_across_aspects(ID3D11Device* device, ID3D11DeviceContext* context, bool wide, bool typeless)
+{
+    const auto color_format = wide ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_UNORM;
+    const auto depth_format = wide ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_D16_UNORM;
+    const auto base_format = wide ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R16_TYPELESS;
+    const UINT bytes = wide ? 4 : 2;
+    Com<ID3D11Texture2D> source, depth, target, readback;
+    auto desc = description(typeless ? base_format : depth_format, false);
+    if (!check(device->CreateTexture2D(&desc, nullptr, &depth.ptr), "create depth")) return false;
+    desc.Format = typeless ? base_format : color_format;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (!check(device->CreateTexture2D(&desc, nullptr, &source.ptr), "create colour source") ||
+        !check(device->CreateTexture2D(&desc, nullptr, &target.ptr), "create colour target")) return false;
+    desc = description(desc.Format, true);
+    if (!check(device->CreateTexture2D(&desc, nullptr, &readback.ptr), "create colour readback")) return false;
+    constexpr UINT pitch = width * 4 + 8;
+    uint8_t row_data[height * pitch]{};
+    for (UINT sub = 0; sub < mips * layers; ++sub) {
+        for (UINT y = 0; y < (height >> (sub % mips)); ++y)
+            for (UINT x = 0; x < (width >> (sub % mips)); ++x) {
+                const auto bits = depth_bits(wide, true, sub, x, y);
+                std::memcpy(row_data + y * pitch + x * bytes, &bits, bytes);
+            }
+        context->UpdateSubresource(source.ptr, sub, nullptr, row_data, pitch, 0);
+    }
+    context->CopyResource(depth.ptr, source.ptr);
+    auto opposite = [](UINT sub) { return (layers - 1 - sub / mips) * mips + sub % mips; };
+    for (UINT sub = 0; sub < mips * layers; ++sub)
+        context->CopySubresourceRegion(target.ptr, sub, 0, 0, 0, depth.ptr, opposite(sub), nullptr);
+    context->CopyResource(readback.ptr, target.ptr);
+    UINT errors = 0;
+    for (UINT sub = 0; sub < mips * layers; ++sub) {
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (!check(context->Map(readback.ptr, sub, D3D11_MAP_READ, 0, &map), "map colour")) return false;
+        for (UINT y = 0; y < (height >> (sub % mips)); ++y) {
+            const auto* row = static_cast<const uint8_t*>(map.pData) + y * map.RowPitch;
+            for (UINT x = 0; x < (width >> (sub % mips)); ++x) {
+                const auto bits = depth_bits(wide, true, opposite(sub), x, y);
+                if (std::memcmp(row + x * bytes, &bits, bytes)) ++errors;
+            }
+        }
+        context->Unmap(readback.ptr, sub);
+    }
+    std::printf("D3D11 colour / D%u %s round trip: %u mismatches\n", bytes * 8,
+                typeless ? "typeless" : "typed", errors);
+    return !errors;
+}
+
 bool probe(ID3D11Device* device, ID3D11DeviceContext* context, bool wide)
 {
     const auto layout = wide ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
@@ -148,7 +198,11 @@ int main(int argc, char** argv)
     std::printf("D3D11_DEPTH_STENCIL %s feature=%#x\n", warp ? "WARP" : "hardware", unsigned(feature));
     const bool d24 = probe(device.ptr, context.ptr, false);
     const bool d32 = probe(device.ptr, context.ptr, true);
-    if (!d24 || !d32) return 1;
+    const bool d16_color = copy_across_aspects(device.ptr, context.ptr, false, false);
+    const bool d16_base = copy_across_aspects(device.ptr, context.ptr, false, true);
+    const bool d32_color = copy_across_aspects(device.ptr, context.ptr, true, false);
+    const bool d32_base = copy_across_aspects(device.ptr, context.ptr, true, true);
+    if (!d24 || !d32 || !d16_color || !d16_base || !d32_color || !d32_base) return 1;
     std::puts("D3D11_DEPTH_STENCIL_OK");
     return 0;
 }
