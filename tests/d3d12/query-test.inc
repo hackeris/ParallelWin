@@ -116,3 +116,91 @@ static int query_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Comman
     TRACE("predication %s query64=1 pixels=%u errors=%u", errors ? "FAIL" : "PASS", 2 * w * h, errors);
     return errors ? 2 : 0;
 }
+
+/* Optional --timestamps. Sample the GPU before, amid and after the
+ * workload. The same ticks must resolve again at a second byte offset.
+ * The host never sends a CPU clock reading in place of a GPU timestamp. */
+static int test_timestamps;
+static int timestamp_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12CommandAllocator *allocator,
+                          ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline,
+                          ID3D12RootSignature *root, ID3D12Resource *image, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                          const D3D12_TEXTURE_COPY_LOCATION *output) {
+    UINT64 frequency, previous = 0;
+    LARGE_INTEGER cpu;
+    if (!QueryPerformanceFrequency(&cpu))
+        return 2;
+    OK(ID3D12CommandQueue_GetTimestampFrequency(queue, &frequency));
+    if (!frequency)
+        return 2;
+    ID3D12Fence *done = NULL;
+    OK(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&done));
+    ID3D12QueryHeap *heap = NULL;
+    D3D12_QUERY_HEAP_DESC desc = {.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = 4};
+    OK(ID3D12Device_CreateQueryHeap(dev, &desc, &IID_ID3D12QueryHeap, (void **)&heap));
+    ID3D12Resource *cpu_results = NULL;
+    D3D12_HEAP_PROPERTIES hp = {.CreationNodeMask = 1, .VisibleNodeMask = 1, .Type = D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+                             .Width = 64,
+                             .Height = 1,
+                             .DepthOrArraySize = 1,
+                             .MipLevels = 1,
+                             .SampleDesc = {1, 0},
+                             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    OK(ID3D12Device_CreateCommittedResource(dev, &hp, 0, &d, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                            &IID_ID3D12Resource, (void **)&cpu_results));
+    const D3D12_QUERY_TYPE type = D3D12_QUERY_TYPE_TIMESTAMP;
+    const D3D12_SUBRESOURCE_FOOTPRINT *fp = &output->PlacedFootprint.Footprint;
+    unsigned errors = 0;
+    enum { draws = 128 };
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        OK(ID3D12CommandAllocator_Reset(allocator));
+        OK(ID3D12GraphicsCommandList_Reset(list, allocator, pipeline));
+        D3D12_VIEWPORT vp = {0, 0, fp->Width, fp->Height, 0, 1};
+        D3D12_RECT rect = {0, 0, fp->Width, fp->Height};
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
+        ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
+        ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &rect);
+        transition_region(list, image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, NULL);
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D12GraphicsCommandList_EndQuery(list, heap, type, 1);
+        for (UINT i = 0; i < draws; ++i) {
+            if (i == draws / 2)
+                ID3D12GraphicsCommandList_EndQuery(list, heap, type, 2);
+            ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+        }
+        ID3D12GraphicsCommandList_EndQuery(list, heap, type, 3);
+        transition_region(list, image, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList_ResolveQueryData(list, heap, type, 1, 3, cpu_results, 8);
+        ID3D12GraphicsCommandList_ResolveQueryData(list, heap, type, 1, 3, cpu_results, 40);
+        OK(ID3D12GraphicsCommandList_Close(list));
+        ID3D12CommandList *cmd = (ID3D12CommandList *)list;
+        LARGE_INTEGER start, submitted, complete;
+        QueryPerformanceCounter(&start);
+        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
+        QueryPerformanceCounter(&submitted);
+        OK(ID3D12CommandQueue_Signal(queue, done, pass + 1));
+        OK(ID3D12Fence_SetEventOnCompletion(done, pass + 1, NULL));
+        QueryPerformanceCounter(&complete);
+        uint64_t *results = NULL;
+        D3D12_RANGE range = {8, 64}, none = {0};
+        OK(ID3D12Resource_Map(cpu_results, 0, &range, (void **)&results));
+        for (unsigned i = 1; i <= 3; i++)
+            errors += results[i] != results[i + 4];
+        errors += previous > results[1] || results[1] > results[2] || results[2] > results[3] ||
+                  results[1] == results[3];
+        previous = results[3];
+        TRACE("timestamps pass=%u draws=%u hz=%llu ticks=%llu,%llu,%llu gpu_us=%llu execute_us=%llu "
+              "wait_us=%llu errors=%u",
+              pass, draws, (unsigned long long)frequency, (unsigned long long)results[1],
+              (unsigned long long)results[2], (unsigned long long)results[3],
+              (unsigned long long)((results[3] - results[1]) * 1000000 / frequency),
+              (unsigned long long)((submitted.QuadPart - start.QuadPart) * 1000000 / cpu.QuadPart),
+              (unsigned long long)((complete.QuadPart - submitted.QuadPart) * 1000000 / cpu.QuadPart), errors);
+        ID3D12Resource_Unmap(cpu_results, 0, &none);
+    }
+    ID3D12Resource_Release(cpu_results);
+    ID3D12QueryHeap_Release(heap);
+    ID3D12Fence_Release(done);
+    return errors ? 2 : 0;
+}

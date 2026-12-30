@@ -76,6 +76,7 @@ struct slot {
     struct index_bounds *index_cache;
     struct ranges *ranges;
     uint8_t *initialized, *query_types;
+    D3D12_QUERY_HEAP_TYPE query_heap_type;
     struct upload_source *origin;
     command *saved;
     ID3D12Fence *retire;
@@ -102,6 +103,7 @@ static unsigned object_limit = PW12_LEGACY_OBJECTS;
 static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
 static unsigned sampled_blocks, resource_views, root_word_limit;
+static int timestamp_queries;
 static uint64_t typed_caps;
 extern uint32_t pw12_max_resource_views(ID3D12Device *);
 static uint64_t allocated;
@@ -329,6 +331,9 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
             return OUT_OF_SCOPE;
         VkPhysicalDeviceProperties limits;
         properties(vkd3d_get_vk_physical_device(device), &limits);
+        /* vkd3d maps DIRECT to a graphics queue. Only expose timestamp
+         * heaps when every graphics queue supports vkCmdWriteTimestamp. */
+        timestamp_queries = limits.limits.timestampComputeAndGraphics && limits.limits.timestampPeriod > 0;
         root_word_limit = limits.limits.maxPushConstantsSize / sizeof(uint32_t);
         if (root_word_limit > PW12_MAX_ROOT_WORDS)
             root_word_limit = PW12_MAX_ROOT_WORDS;
@@ -346,6 +351,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS |
                 PW12_FENCE_GROUPS | PW12_LONG_LISTS | PW12_PACKED_LISTS | PW12_FORMAT_CAPS |
                 PW12_ALLOCATION_QUERY | pw12_query_features();
+    if (timestamp_queries)
+        out->a[5] |= PW12_TIMESTAMPS;
     if (has_upload_transport)
         out->a[5] |= PW12_SHARED_UPLOAD;
     out->y = typed_caps;
@@ -1062,6 +1069,11 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const uin
         if (!s)
             return E_OUTOFMEMORY;
         HRESULT hr = create_child(r, s, payload, payload_bytes);
+        if (SUCCEEDED(hr) && r->op == PW12_QUEUE && timestamp_queries) {
+            UINT64 frequency;
+            if (SUCCEEDED(ID3D12CommandQueue_GetTimestampFrequency(s->as.queue, &frequency)))
+                out->x = frequency;
+        }
         if (FAILED(hr)) {
             discard(s);
             out->id = 0;

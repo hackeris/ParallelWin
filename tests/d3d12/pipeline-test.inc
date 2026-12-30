@@ -195,6 +195,9 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         if (phase == 1 && test_queries &&
             query_test(dev, queue, allocator, list, pipeline, root, src, rtv, &dst))
             return 2;
+        if (phase == 1 && test_timestamps &&
+            timestamp_test(dev, queue, allocator, list, pipeline, root, src, rtv, &dst))
+            return 2;
         if (local)
             ID3D12Resource_Release(local);
         if (upload)

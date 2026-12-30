@@ -6,10 +6,15 @@ static HRESULT create_queries(const request *r, struct slot *s) {
     unsigned count = r->a[0];
     if (!count || count > PW12_MAX_QUERIES || r->a[1] > 1)
         return E_INVALIDARG;
+    D3D12_QUERY_HEAP_TYPE type = r->a[2];
+    if (type != D3D12_QUERY_HEAP_TYPE_OCCLUSION &&
+        (type != D3D12_QUERY_HEAP_TYPE_TIMESTAMP || !timestamp_queries))
+        return OUT_OF_SCOPE;
     uint64_t charge = count * (sizeof(uint64_t) + 2u);
     if (charge > MAX_LIVE_BYTES - allocated)
         return E_OUTOFMEMORY;
-    D3D12_QUERY_HEAP_DESC d = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, count, r->a[1]};
+    D3D12_QUERY_HEAP_DESC d = {type, count, r->a[1]};
+    s->query_heap_type = type;
     s->query_types = calloc(count, 2);
     if (!s->query_types)
         return E_OUTOFMEMORY;
@@ -51,7 +56,9 @@ static HRESULT check_query(const command *c, struct slot *heap, struct slot *dst
                            struct batch *b, uint32_t *states) {
     unsigned first = c->a[0], count = c->a[1];
     if (!heap || heap->kind != PW12_QUERY_HEAP || first >= heap->w || !count || count > heap->w - first ||
-        (c->aux != D3D12_QUERY_TYPE_OCCLUSION && c->aux != D3D12_QUERY_TYPE_BINARY_OCCLUSION))
+        (heap->query_heap_type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+             ? c->aux != D3D12_QUERY_TYPE_TIMESTAMP || c->op == PW12_BEGIN_QUERY
+             : c->aux != D3D12_QUERY_TYPE_OCCLUSION && c->aux != D3D12_QUERY_TYPE_BINARY_OCCLUSION))
         return E_INVALIDARG;
     if (c->aux == D3D12_QUERY_TYPE_OCCLUSION && !(pw12_query_features() & PW12_PRECISE_OCCLUSION))
         return OUT_OF_SCOPE;
@@ -87,9 +94,11 @@ static HRESULT check_query(const command *c, struct slot *heap, struct slot *dst
             return OUT_OF_SCOPE;
         st->active_query = c;
     } else {
-        if (!active || active->id != c->id || active->aux != c->aux || active->a[0] != first)
-            return E_INVALIDARG;
-        st->active_query = NULL;
+        if (c->aux != D3D12_QUERY_TYPE_TIMESTAMP) {
+            if (!active || active->id != c->id || active->aux != c->aux || active->a[0] != first)
+                return E_INVALIDARG;
+            st->active_query = NULL;
+        }
         if (!st->query_changed[i]) {
             memcpy(types + heap->w, types, heap->w);
             st->query_changed[i] = 1;

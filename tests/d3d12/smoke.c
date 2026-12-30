@@ -233,7 +233,10 @@ static int exercise(create_fn create) {
 }
 int main(int argc, char **argv) {
 #ifdef TEST_PIPELINES
-    test_queries = argc > 1 && !strcmp(argv[1], "--queries");
+    for (int i = 1; i < argc; ++i) {
+        test_queries |= !strcmp(argv[i], "--queries");
+        test_timestamps |= !strcmp(argv[i], "--timestamps");
+    }
 #endif
     WCHAR path[32768];
     DWORD n = GetModuleFileNameW(NULL, path, 32768);

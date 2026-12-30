@@ -159,7 +159,8 @@ static void check_upload(open_upload_fn open_upload, uint32_t queue, uint32_t al
 }
 /* Invalid query state must never reach the Vulkan command list, and
  * EndQuery in a rejected recording must not initialize a later resolve. */
-static void check_query_scope(uint32_t queue, uint32_t alloc, uint32_t read, uint32_t upload) {
+static void check_query_scope(uint32_t queue, uint32_t alloc, uint32_t read, uint32_t upload,
+                              uint32_t features) {
     reject((request){.op = PW12_QUERY_HEAP, .id = 1, .a = {PW12_MAX_QUERIES + 1}}, NULL, 0);
     uint32_t heap = create((request){.op = PW12_QUERY_HEAP, .a = {2}});
     uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});
@@ -191,6 +192,29 @@ static void check_query_scope(uint32_t queue, uint32_t alloc, uint32_t read, uin
     reject(exec, &pred, sizeof(pred));
     pred.offset = 32;
     reject(exec, &pred, sizeof(pred));
+    /* D3D12_QUERY_TYPE_TIMESTAMP is an EndQuery-only point on a
+     * D3D12_QUERY_HEAP_TYPE_TIMESTAMP heap, both with different enum IDs. */
+    request timestamp = {.op = PW12_QUERY_HEAP, .a = {2, 0, 1}};
+    end.aux = 2;
+    reject(exec, &end, sizeof(end));
+    timestamp.a[2] = 2;
+    reject(timestamp, NULL, 0);
+    timestamp.a[2] = 1;
+    if (features & PW12_TIMESTAMPS) {
+        uint32_t timer = create(timestamp);
+        begin.id = timer;
+        begin.aux = 2;
+        reject(exec, &begin, sizeof(begin));
+        end.id = timer;
+        end.aux = 1;
+        reject(exec, &end, sizeof(end));
+        resolve.id = timer;
+        resolve.aux = 2;
+        reject(exec, &resolve, sizeof(resolve));
+        drop(timer);
+    } else {
+        reject(timestamp, NULL, 0);
+    }
     drop(list);
     drop(heap);
     puts("D3D12_QUERY_SCOPE_OK");
@@ -218,7 +242,7 @@ int main(int argc, char **argv) {
     uint32_t read = create((request){.op = PW12_READBACK, .x = 8});
 
     CHECK(device.a[5] & PW12_OCCLUSION_QUERIES);
-    check_query_scope(queue, alloc, read, upload);
+    check_query_scope(queue, alloc, read, upload, device.a[5]);
 
     // A staged command list is invisible until the final EXECUTE. Exercise
     // two full chunks and one copy with its inline, mutable upload data.

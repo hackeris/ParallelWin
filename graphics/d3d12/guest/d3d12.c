@@ -58,8 +58,14 @@ struct obj {
             UINT nodes, strides[4], features, sampled_blocks, resource_views;
             uint64_t typed_caps;
         } dev;
-        D3D12_COMMAND_QUEUE_DESC queue;
-        UINT query_count;
+        struct {
+            D3D12_COMMAND_QUEUE_DESC desc;
+            UINT64 frequency;
+        } queue;
+        struct {
+            UINT count;
+            D3D12_QUERY_HEAP_TYPE type;
+        } queries;
         struct {
             volatile LONG recording;
             _Atomic uint64_t epoch;
@@ -424,6 +430,8 @@ static HRESULT object_bytes(obj *dev, req r, void *table, const IID *exact, REFI
         return out ? E_OUTOFMEMORY : S_FALSE;
     }
     init_child(v, dev, table, exact, r.op, res.id);
+    if (r.op == PW12_QUEUE && (dev->dev.features & PW12_TIMESTAMPS))
+        v->queue.frequency = res.x;
     *out = v;
     return S_OK;
 }
@@ -532,13 +540,22 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommandQueue(ID3D12Device *This,
     r.a[0] = desc->NodeMask;
     HRESULT hr = CHILD(CommandQueue, r, riid, command_queue);
     if (hr == S_OK)
-        ((obj *)*command_queue)->queue = *desc;
+        ((obj *)*command_queue)->queue.desc = *desc;
     return hr;
 }
 static D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE CommandQueue_GetDesc(ID3D12CommandQueue *This,
                                                                         D3D12_COMMAND_QUEUE_DESC *out) {
-    *out = O->queue;
+    *out = O->queue.desc;
     return out;
+}
+static HRESULT STDMETHODCALLTYPE CommandQueue_GetTimestampFrequency(ID3D12CommandQueue *This,
+                                                                    UINT64 *frequency) {
+    if (!frequency)
+        return E_INVALIDARG;
+    if (!O->queue.frequency)
+        return E_FAIL;
+    *frequency = O->queue.frequency;
+    return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE Device1_CreatePipelineLibrary(ID3D12Device1 *This, const void *blob,
                                                                SIZE_T bytes, REFIID iid, void **out) {

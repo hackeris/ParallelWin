@@ -35,6 +35,9 @@
 #define PW12_OCCLUSION_QUERIES 2048u
 #define PW12_PRECISE_OCCLUSION 4096u
 #define PW12_DRAW_PREDICATION 8192u
+/* QUEUE replies include ticks/second in x. QUERY_HEAP uses a[2] for
+ * the D3D12 heap type. Zero still denotes an occlusion heap. */
+#define PW12_TIMESTAMPS 16384u
 #define PW12_MAX_QUERIES 1024u
 #define PW12_UPLOAD_BYTES (2u << 20)
 #define PW12_MAX_BYTES 65536u

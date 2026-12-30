@@ -6,23 +6,30 @@ static HRESULT STDMETHODCALLTYPE Device_CreateQueryHeap(ID3D12Device *This, cons
         *heap = NULL;
     if (!desc || !desc->Count || desc->NodeMask > 1)
         return E_INVALIDARG;
-    if (!(O->dev.features & PW12_OCCLUSION_QUERIES) || desc->Type != D3D12_QUERY_HEAP_TYPE_OCCLUSION ||
-        desc->Count > PW12_MAX_QUERIES)
+    uint32_t capability = desc->Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION   ? PW12_OCCLUSION_QUERIES
+                          : desc->Type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP ? PW12_TIMESTAMPS
+                                                                          : 0;
+    if (!(O->dev.features & capability) || desc->Count > PW12_MAX_QUERIES)
         return UNSUPPORTED;
     req r = MAKE(PW12_QUERY_HEAP, 0);
     r.a[0] = desc->Count;
     r.a[1] = desc->NodeMask;
+    r.a[2] = desc->Type;
     HRESULT hr = CHILD(QueryHeap, r, riid, heap);
-    if (hr == S_OK && heap)
-        ((obj *)*heap)->query_count = desc->Count;
+    if (hr == S_OK && heap) {
+        ((obj *)*heap)->queries.count = desc->Count;
+        ((obj *)*heap)->queries.type = desc->Type;
+    }
     return hr;
 }
 static cmd *record_query(obj *list, unsigned op, ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT first,
                          UINT count) {
     obj *h = (obj *)heap;
     if (list->list.type != D3D12_COMMAND_LIST_TYPE_DIRECT || !kind_of(h, PW12_QUERY_HEAP) ||
-        first >= h->query_count || count > h->query_count - first ||
-        (type != D3D12_QUERY_TYPE_BINARY_OCCLUSION && type != D3D12_QUERY_TYPE_OCCLUSION)) {
+        first >= h->queries.count || count > h->queries.count - first ||
+        (h->queries.type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+             ? type != D3D12_QUERY_TYPE_TIMESTAMP || op == PW12_BEGIN_QUERY
+             : type != D3D12_QUERY_TYPE_BINARY_OCCLUSION && type != D3D12_QUERY_TYPE_OCCLUSION)) {
         list->fault = E_INVALIDARG;
         return NULL;
     }
@@ -57,7 +64,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_EndQuery(ID3D12GraphicsCommand
                                                            ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type,
                                                            UINT index) {
     cmd *c = record_query(O, PW12_END_QUERY, heap, type, index, 1);
-    if (!c)
+    /* D3D12 timestamps are points, independent of an active occlusion range. */
+    if (!c || type == D3D12_QUERY_TYPE_TIMESTAMP)
         return;
     if (O->list.active_query != c->id || O->list.active_index != index || O->list.active_type != type)
         O->fault = E_INVALIDARG;
