@@ -1,0 +1,486 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 10;
++constexpr u32 kProtocolVersion = 11;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -376,7 +376,7 @@
+     BeginPass, EndPass, BindPipeline, Draw, DrawIndexed, BindVertex, BindIndex, SetViewport, SetScissor,
+     Dispatch, DispatchIndirect, BindDescriptors, PushConstants, SetLineWidth, SetDepthBias, SetBlendConstants, ClearAttachment, DrawIndirect, DrawIndexedIndirect,
+     SetStencilCompareMask, SetStencilWriteMask, SetStencilReference, ClearDepthStencil,
+-    PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ClearColor, FillBuffer, UpdateBuffer,
++    PipelineBarrier, CopyBuffer, CopyBufferToImage, CopyImageToBuffer, CopyImage, BlitImage, ResolveImage, ClearColor, FillBuffer, UpdateBuffer,
+ };
+ 
+ struct Record {
+@@ -426,7 +426,7 @@
+ // These Vulkan 1.0 structures contain only fixed-width scalars. Both ends
+ // verify their layouts before using their packed arrays on the wire.
+ constexpr u32 kBufferCopyBytes = 24, kBufferImageCopyBytes = 56;
+-constexpr u32 kImageCopyBytes = 68, kImageBlitBytes = 80, kImageRangeBytes = 20;
++constexpr u32 kImageCopyBytes = 68, kImageResolveBytes = 68, kImageBlitBytes = 80, kImageRangeBytes = 20;
+ 
+ struct FormatQuery {
+     u64 physical_device;
+@@ -731,7 +731,10 @@
+ constexpr u32 kClearRectBytes = 24, kClearAttachmentBytes = 24;
+ constexpr u32 kAttachmentBytes = 36, kAttachmentRefBytes = 8, kClearValueBytes = 16;
+ constexpr u32 kMaxColorAttachments = 1;
+-constexpr u32 kMaxPassAttachments = kMaxColorAttachments + 1;  // colors and depth/stencil
++constexpr u32 kMaxPassAttachments = 2 * kMaxColorAttachments + 1;  // colors, resolves and depth/stencil
++constexpr bool sample_bit(u32 value) {
++    return value && value <= 64 && !(value & (value - 1));
++}
+ 
+ struct PipelineLayoutReq {
+     u64 device;
+@@ -774,21 +777,21 @@
+     u32 binding_count, attribute_count;
+     u32 primitive_restart, depth_bias;
+     float bias_constant, bias_clamp, bias_slope;
+-    u32 sample_mask, alpha_to_coverage;
++    u32 samples, sample_mask[2], alpha_to_coverage;
+     u32 blend, src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op;
+     float blend_constants[4];
+     DepthStencilState depth_stencil;
+ };
+-static_assert(sizeof(GraphicsState) == 160);
+-
+-// Followed by VkAttachmentDescription[], color and optional depth
++static_assert(sizeof(GraphicsState) == 168);
++
++// Followed by VkAttachmentDescription[], color, optional resolve and depth
+ // VkAttachmentReference[], then VkSubpassDependency[].
+ struct CreateRenderPassReq {
+     u64 device;
+     u32 attachment_count, dependency_count;
+-    u32 color_count, has_depth;
+-};
+-static_assert(sizeof(CreateRenderPassReq) == 24);
++    u32 color_count, has_resolve, has_depth, reserved;
++};
++static_assert(sizeof(CreateRenderPassReq) == 32);
+ 
+ struct CreateFramebufferReq {
+     u64 device, render_pass;
+@@ -814,7 +817,7 @@
+     GraphicsState state;
+     u64 cache;
+ };
+-static_assert(sizeof(CreateGraphicsPipelineReq) == 272);
++static_assert(sizeof(CreateGraphicsPipelineReq) == 280);
+ 
+ struct AllocateCmdBufReq {
+     u64 device;
+@@ -1115,6 +1118,9 @@
+     u32 viewport_sub_pixel_bits;
+     u32 max_framebuffer_width;
+     u32 max_framebuffer_height;
++    u32 framebuffer_color_samples, framebuffer_depth_samples, framebuffer_stencil_samples, framebuffer_empty_samples;
++    u32 sampled_color_samples, sampled_integer_samples, sampled_depth_samples, sampled_stencil_samples;
++    u32 max_sample_mask_words, reserved;
+     u32 discrete_queue_priorities;
+     float point_size_granularity;
+     float line_width_granularity;
+@@ -1125,7 +1131,7 @@
+     u64 optimal_buffer_copy_row_pitch_alignment;
+     u64 non_coherent_atom_size;
+ };
+-static_assert(sizeof(GraphicsLimitsPayload) == 136);
++static_assert(sizeof(GraphicsLimitsPayload) == 176);
+ 
+ struct DescriptorLimitsPayload {
+     u32 max_image_dimension_cube;
+@@ -1171,7 +1177,7 @@
+     DescriptorLimitsPayload descriptors;
+     ComputeLimits compute;
+ };
+-static_assert(sizeof(PhysicalDevicePropsPayload) == 592);
++static_assert(sizeof(PhysicalDevicePropsPayload) == 632);
+ 
+ struct QueueFamilyPropsPayload {
+     u32 queue_flags;
+diff --git a/driver/vulkan/attachments.hpp b/driver/vulkan/attachments.hpp
+--- a/driver/vulkan/attachments.hpp
++++ b/driver/vulkan/attachments.hpp
+@@ -7,32 +7,47 @@
+     VkRenderPassCreateInfo info{};
+     VkSubpassDescription sub{};
+     std::vector<VkAttachmentDescription> attachments;
+-    std::vector<VkAttachmentReference> colors;
++    std::vector<VkAttachmentReference> colors, resolves;
++    u32 samples = 0;
+     VkAttachmentReference depth{};
+     std::vector<VkSubpassDependency> dependencies;
+ 
+     bool decode(RecordReader arrays, const CreateRenderPassReq& req) {
+         if (req.attachment_count > kMaxPassAttachments || req.color_count > kMaxColorAttachments ||
+-            req.has_depth > 1 || !arrays.array(req.attachment_count, attachments) ||
+-            !arrays.array(req.color_count, colors) || (req.has_depth && !arrays.take(depth)) ||
++            req.has_depth > 1 || req.has_resolve > 1 || !arrays.array(req.attachment_count, attachments) ||
++            !arrays.array(req.color_count, colors) || (req.has_resolve && !arrays.array(req.color_count, resolves)) ||
++            (req.has_depth && !arrays.take(depth)) ||
+             !arrays.array(req.dependency_count, dependencies) || arrays.left) return false;
+         for (auto& a : attachments) {
+-            if (a.samples != VK_SAMPLE_COUNT_1_BIT || (a.flags & ~VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT)) return false;
++            if (!sample_bit(a.samples) || (a.flags & ~VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT)) return false;
+             a.initialLayout = bridge_layout(a.initialLayout);
+             a.finalLayout = bridge_layout(a.finalLayout);
+         }
+-        for (const auto& c : colors) {
+-            if (c.attachment == VK_ATTACHMENT_UNUSED) continue;
+-            if (c.attachment >= attachments.size() || attachments[c.attachment].format >= VK_FORMAT_D16_UNORM) return false;
++        for (u32 i = 0; i < req.color_count; ++i) {
++            const auto index = colors[i].attachment;
++            if (req.has_resolve && resolves[i].attachment != VK_ATTACHMENT_UNUSED) {
++                const auto target = resolves[i].attachment;
++                if (target >= attachments.size() || index >= attachments.size() ||
++                    attachments[index].samples == VK_SAMPLE_COUNT_1_BIT ||
++                    attachments[target].samples != VK_SAMPLE_COUNT_1_BIT ||
++                    attachments[index].format != attachments[target].format) return false;
++            }
++            if (index == VK_ATTACHMENT_UNUSED) continue;
++            if (index >= attachments.size() || attachments[index].format >= VK_FORMAT_D16_UNORM ||
++                (samples && samples != attachments[index].samples)) return false;
++            samples = attachments[index].samples;
+         }
+         if (req.has_depth) {
+             if (depth.attachment >= attachments.size() || attachments[depth.attachment].format < VK_FORMAT_D16_UNORM ||
+-                attachments[depth.attachment].format > VK_FORMAT_D32_SFLOAT_S8_UINT) return false;
++                attachments[depth.attachment].format > VK_FORMAT_D32_SFLOAT_S8_UINT ||
++                (samples && samples != attachments[depth.attachment].samples)) return false;
++            samples = attachments[depth.attachment].samples;
+             sub.pDepthStencilAttachment = &depth;
+         }
+         sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+         sub.colorAttachmentCount = req.color_count;
+         sub.pColorAttachments = colors.data();
++        sub.pResolveAttachments = req.has_resolve ? resolves.data() : nullptr;
+         info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+         info.dependencyCount = req.dependency_count;
+         info.pDependencies = dependencies.data();
+diff --git a/driver/vulkan/icd_attachments.hpp b/driver/vulkan/icd_attachments.hpp
+--- a/driver/vulkan/icd_attachments.hpp
++++ b/driver/vulkan/icd_attachments.hpp
+@@ -12,11 +12,12 @@
+     if (ci->attachmentCount && !ci->pAttachments) return VK_ERROR_INITIALIZATION_FAILED;
+     const auto& sub = ci->pSubpasses[0];
+     if (sub.flags || sub.pipelineBindPoint || sub.preserveAttachmentCount || sub.inputAttachmentCount ||
+-        sub.colorAttachmentCount > pntvk::kMaxColorAttachments || sub.pResolveAttachments)
++        sub.colorAttachmentCount > pntvk::kMaxColorAttachments)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+     if (sub.colorAttachmentCount && !sub.pColorAttachments) return VK_ERROR_INITIALIZATION_FAILED;
+     for (uint32_t i = 0; i < ci->attachmentCount; ++i)
+-        if ((ci->pAttachments[i].flags & ~1u) || ci->pAttachments[i].samples != 1) return VK_ERROR_FEATURE_NOT_PRESENT;
++        if ((ci->pAttachments[i].flags & ~1u) || !pntvk::sample_bit(ci->pAttachments[i].samples)) return VK_ERROR_FEATURE_NOT_PRESENT;
++    const bool resolve = sub.colorAttachmentCount && sub.pResolveAttachments;
+     DeviceObject::PassUse use{};
+     const auto valid = [&](uint32_t index, bool depth) {
+         if (index >= ci->attachmentCount) return false;
+@@ -26,6 +27,12 @@
+     };
+     for (uint32_t i = 0; i < sub.colorAttachmentCount; ++i) {
+         const auto index = sub.pColorAttachments[i].attachment;
++        if (resolve && sub.pResolveAttachments[i].attachment != ~0u) {
++            const auto target = sub.pResolveAttachments[i].attachment;
++            if (!valid(index, false) || !valid(target, false) || ci->pAttachments[index].samples == 1 ||
++                ci->pAttachments[target].samples != 1 || ci->pAttachments[index].format != ci->pAttachments[target].format)
++                return VK_ERROR_FEATURE_NOT_PRESENT;
++        }
+         if (index == ~0u) continue;
+         if (!valid(index, false)) return VK_ERROR_FEATURE_NOT_PRESENT;
+         use.color = true;
+@@ -35,9 +42,10 @@
+ 
+     ObjectQuery query;
+     query.append(pntvk::CreateRenderPassReq{handle_of(device), ci->attachmentCount, ci->dependencyCount,
+-                                             sub.colorAttachmentCount, use.depth});
++                                             sub.colorAttachmentCount, resolve, use.depth, 0});
+     query.append_bytes(ci->pAttachments, uint64_t(ci->attachmentCount) * pntvk::kAttachmentBytes);
+     query.append_bytes(sub.pColorAttachments, uint64_t(sub.colorAttachmentCount) * pntvk::kAttachmentRefBytes);
++    if (resolve) query.append_bytes(sub.pResolveAttachments, uint64_t(sub.colorAttachmentCount) * pntvk::kAttachmentRefBytes);
+     if (use.depth) query.append(*sub.pDepthStencilAttachment);
+     query.append_bytes(ci->pDependencies, uint64_t(ci->dependencyCount) * pntvk::kDependencyBytes);
+     auto result = query.create(pntvk::Op::CreateRenderPass, out);
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -522,8 +522,10 @@
+     l.minTexelGatherOffset = p.descriptors.min_texel_gather_offset;
+     l.maxTexelGatherOffset = p.descriptors.max_texel_gather_offset;
+     l.minTexelBufferOffsetAlignment = p.descriptors.min_texel_buffer_offset_alignment;
+-    l.sampledImageColorSampleCounts = l.sampledImageIntegerSampleCounts = 1;
+-    l.sampledImageDepthSampleCounts = l.sampledImageStencilSampleCounts = 1;
++    l.sampledImageColorSampleCounts = p.graphics.sampled_color_samples;
++    l.sampledImageIntegerSampleCounts = p.graphics.sampled_integer_samples;
++    l.sampledImageDepthSampleCounts = p.graphics.sampled_depth_samples;
++    l.sampledImageStencilSampleCounts = p.graphics.sampled_stencil_samples;
+     l.maxSamplerAnisotropy = 1.0f;
+     l.maxImageDimension1D = p.graphics.max_image_dimension1d;
+     l.maxImageDimension3D = p.graphics.max_image_dimension3d;
+@@ -555,16 +557,18 @@
+     l.optimalBufferCopyOffsetAlignment = p.graphics.optimal_buffer_copy_offset_alignment;
+     l.optimalBufferCopyRowPitchAlignment = p.graphics.optimal_buffer_copy_row_pitch_alignment;
+     l.nonCoherentAtomSize = p.graphics.non_coherent_atom_size;
+-    // The ICD supports one subpass, one color attachment and one sample.
++    // One graphics subpass, with an optional multisample resolve.
+     l.maxFragmentOutputAttachments = 1;
+     l.maxFragmentCombinedOutputResources = 1;
+     l.maxDrawIndirectCount = 1;
+     l.maxViewports = 1;
+     l.maxFramebufferLayers = 1;
+-    l.framebufferColorSampleCounts = l.framebufferDepthSampleCounts = l.framebufferStencilSampleCounts = 1;
+-    l.framebufferNoAttachmentsSampleCounts = 1;
++    l.framebufferColorSampleCounts = p.graphics.framebuffer_color_samples;
++    l.framebufferDepthSampleCounts = p.graphics.framebuffer_depth_samples;
++    l.framebufferStencilSampleCounts = p.graphics.framebuffer_stencil_samples;
++    l.framebufferNoAttachmentsSampleCounts = p.graphics.framebuffer_empty_samples;
+     l.maxColorAttachments = 1;
+-    l.maxSampleMaskWords = 1;
++    l.maxSampleMaskWords = p.graphics.max_sample_mask_words;
+     l.lineWidthRange[0] = l.lineWidthRange[1] = 1.0f;
+     l.pointSizeRange[0] = l.pointSizeRange[1] = 1.0f;
+ }
+@@ -835,9 +839,12 @@
+ VkResult VKAPI_CALL pnt_vkCreateImage(VkInstance device, const VkImageCreateInfoAbi* ci, const void*, uint64_t* pImage) {
+     if (!device || !ci || !pImage) return VK_ERROR_INITIALIZATION_FAILED;
+     *pImage = 0;
+-    // Mutable format and cube compatibility. No sparse or multisample resources.
+-    if ((ci->flags & ~0x18u) || ci->samples != 1 || ci->sharingMode || (ci->usage & ~0x7fu))
++    // No sparse images or shaderStorageImageMultisample. Multisampled
++    // images are 2D, optimal tiled, non-cube, with one mip level.
++    if ((ci->flags & ~0x18u) || !pntvk::sample_bit(ci->samples) || ci->sharingMode || (ci->usage & ~0x7fu))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (ci->samples != 1 && (ci->imageType != 1 || ci->tiling || ci->mipLevels != 1 ||
++                             (ci->flags & 0x10u) || (ci->usage & 8u))) return VK_ERROR_FEATURE_NOT_PRESENT;
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     auto* dev = reinterpret_cast<DispatchableObject*>(device);
+@@ -1562,6 +1569,8 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyBufferToImage);
+     if (std::strcmp(name, "vkCmdCopyImage") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyImage);
++    if (std::strcmp(name, "vkCmdResolveImage") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdResolveImage);
+     if (std::strcmp(name, "vkCmdBlitImage") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBlitImage);
+     if (std::strcmp(name, "vkCmdClearDepthStencilImage") == 0)
+diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
+--- a/driver/vulkan/icd_graphics.hpp
++++ b/driver/vulkan/icd_graphics.hpp
+@@ -63,7 +63,7 @@
+     const auto* blend = use.color ? ci.pColorBlendState : nullptr;
+     if (views.viewportCount != 1 || views.scissorCount != 1 || (!(state.dynamic_mask & 1) && !views.pViewports) ||
+         (!(state.dynamic_mask & 2) && !views.pScissors) || raster.depthClampEnable || raster.rasterizerDiscardEnable ||
+-        raster.polygonMode || samples.rasterizationSamples != 1 || samples.sampleShadingEnable || samples.alphaToOneEnable ||
++        raster.polygonMode || !pntvk::sample_bit(samples.rasterizationSamples) || samples.sampleShadingEnable || samples.alphaToOneEnable ||
+         (use.color && (!blend || blend->logicOpEnable || blend->attachmentCount != 1 || !blend->pAttachments)))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+     state.primitive_restart = ci.pInputAssemblyState->primitiveRestartEnable;
+@@ -74,7 +74,9 @@
+         state.bias_slope = raster.depthBiasSlopeFactor;
+         if (state.bias_clamp != 0) return VK_ERROR_FEATURE_NOT_PRESENT;
+     }
+-    state.sample_mask = samples.pSampleMask ? *samples.pSampleMask : ~0u;
++    state.samples = samples.rasterizationSamples;
++    state.sample_mask[0] = samples.pSampleMask ? samples.pSampleMask[0] : ~0u;
++    state.sample_mask[1] = samples.pSampleMask && state.samples > 32 ? samples.pSampleMask[1] : ~0u;
+     state.alpha_to_coverage = samples.alphaToCoverageEnable;
+     const VkPipelineColorBlendAttachmentStateAbi disabled{};
+     const auto& color = blend ? blend->pAttachments[0] : disabled;
+diff --git a/driver/vulkan/icd_transfer.hpp b/driver/vulkan/icd_transfer.hpp
+--- a/driver/vulkan/icd_transfer.hpp
++++ b/driver/vulkan/icd_transfer.hpp
+@@ -28,12 +28,20 @@
+     VkOffset3DAbi dstOffset;
+     VkExtent3DAbi extent;
+ };
++struct VkImageResolveAbi {
++    VkImageSubresourceLayersAbi srcSubresource;
++    VkOffset3DAbi srcOffset;
++    VkImageSubresourceLayersAbi dstSubresource;
++    VkOffset3DAbi dstOffset;
++    VkExtent3DAbi extent;
++};
+ struct VkImageBlitAbi {
+     VkImageSubresourceLayersAbi srcSubresource;
+     VkOffset3DAbi srcOffsets[2];
+     VkImageSubresourceLayersAbi dstSubresource;
+     VkOffset3DAbi dstOffsets[2];
+ };
++static_assert(sizeof(VkImageResolveAbi) == pntvk::kImageResolveBytes);
+ static_assert(sizeof(VkBufferCopyAbi) == pntvk::kBufferCopyBytes);
+ static_assert(sizeof(VkBufferImageCopyAbi) == pntvk::kBufferImageCopyBytes);
+ static_assert(sizeof(VkImageCopyAbi) == pntvk::kImageCopyBytes && sizeof(VkImageBlitAbi) == pntvk::kImageBlitBytes);
+@@ -107,6 +115,11 @@
+     record_regions(cmd, pntvk::RecordOp::CopyImage, pntvk::TransferReq{src, dst, srcLayout, dstLayout, n, 0}, regions);
+ }
+ 
++void VKAPI_CALL pnt_vkCmdResolveImage(VkInstance cmd, uint64_t src, uint32_t srcLayout, uint64_t dst, uint32_t dstLayout,
++                                     uint32_t n, const VkImageResolveAbi* regions) {
++    record_regions(cmd, pntvk::RecordOp::ResolveImage, pntvk::TransferReq{src, dst, srcLayout, dstLayout, n, 0}, regions);
++}
++
+ void VKAPI_CALL pnt_vkCmdBlitImage(VkInstance cmd, uint64_t src, uint32_t srcLayout, uint64_t dst, uint32_t dstLayout,
+                                   uint32_t n, const VkImageBlitAbi* regions, uint32_t filter) {
+     record_regions(cmd, pntvk::RecordOp::BlitImage, pntvk::TransferReq{src, dst, srcLayout, dstLayout, n, filter}, regions);
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -86,6 +86,7 @@
+     VkDevice device = VK_NULL_HANDLE;
+     VkImage image = VK_NULL_HANDLE;
+     VkFormat format = VK_FORMAT_UNDEFINED;
++    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+     bool linear = false;
+ };
+ 
+@@ -121,6 +122,7 @@
+     VkRenderPass rp = VK_NULL_HANDLE;
+     u32 attachment_count = 0, color_count = 0;
+     bool has_depth = false;
++    u32 samples = 0;
+ };
+ 
+ struct FramebufferState {
+@@ -320,6 +322,10 @@
+         return {p.linearTilingFeatures & images, p.optimalTilingFeatures & images, p.bufferFeatures & buffers};
+     }
+ 
++    static u32 sample_counts(const VkPhysicalDeviceLimits& limits, u32 counts) {
++        return counts & (limits.maxSampleMaskWords >= 2 ? 0x7fu : 0x3fu);
++    }
++
+     static ImageFormatReply image_format_properties(const PhysicalDeviceState& pd, const FormatQuery& req) {
+         constexpr ImageFormatReply unsupported{{}, VK_ERROR_FORMAT_NOT_SUPPORTED, 0};
+         constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+@@ -340,9 +346,13 @@
+         const auto rc = vkGetPhysicalDeviceImageFormatProperties(pd.device, VkFormat(req.format), VkImageType(req.type),
+                                                                  VkImageTiling(req.tiling), req.usage, req.flags, &p);
+         if (rc != VK_SUCCESS) return {{}, rc, 0};
+-        if (!(p.sampleCounts & VK_SAMPLE_COUNT_1_BIT)) return unsupported;
++        u32 samples = sample_counts(pd.props.limits, p.sampleCounts);
++        if ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) || req.type != VK_IMAGE_TYPE_2D ||
++            req.tiling != VK_IMAGE_TILING_OPTIMAL || (req.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT))
++            samples &= VK_SAMPLE_COUNT_1_BIT;
++        if (!samples) return unsupported;
+         return {{p.maxExtent.width, p.maxExtent.height, p.maxExtent.depth, p.maxMipLevels, p.maxArrayLayers,
+-                 VK_SAMPLE_COUNT_1_BIT, std::min<u64>(p.maxResourceSize, kMaxMemoryMapBytes)}, VK_SUCCESS, 0};
++                 samples, std::min<u64>(p.maxResourceSize, kMaxMemoryMapBytes)}, VK_SUCCESS, 0};
+     }
+ 
+     static PresentSupport present_support(const PhysicalDeviceState& pd) {
+@@ -511,6 +521,15 @@
+             p.graphics.viewport_sub_pixel_bits = limits.viewportSubPixelBits;
+             p.graphics.max_framebuffer_width = limits.maxFramebufferWidth;
+             p.graphics.max_framebuffer_height = limits.maxFramebufferHeight;
++            p.graphics.max_sample_mask_words = std::min(2u, limits.maxSampleMaskWords);
++            p.graphics.framebuffer_color_samples = sample_counts(limits, limits.framebufferColorSampleCounts);
++            p.graphics.framebuffer_depth_samples = sample_counts(limits, limits.framebufferDepthSampleCounts);
++            p.graphics.framebuffer_stencil_samples = sample_counts(limits, limits.framebufferStencilSampleCounts);
++            p.graphics.framebuffer_empty_samples = sample_counts(limits, limits.framebufferNoAttachmentsSampleCounts);
++            p.graphics.sampled_color_samples = sample_counts(limits, limits.sampledImageColorSampleCounts);
++            p.graphics.sampled_integer_samples = sample_counts(limits, limits.sampledImageIntegerSampleCounts);
++            p.graphics.sampled_depth_samples = sample_counts(limits, limits.sampledImageDepthSampleCounts);
++            p.graphics.sampled_stencil_samples = sample_counts(limits, limits.sampledImageStencilSampleCounts);
+             p.graphics.discrete_queue_priorities = limits.discreteQueuePriorities;
+             p.graphics.point_size_granularity = limits.pointSizeGranularity;
+             p.graphics.line_width_granularity = limits.lineWidthGranularity;
+@@ -899,6 +918,10 @@
+             auto dev = devices.get(req.device);
+             if (!dev || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers) return -1;
+             if ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !dev->physical->compute()) return -1;
++            if (!sample_bit(req.samples)) return -1;
++            if (req.samples != VK_SAMPLE_COUNT_1_BIT &&
++                (req.image_type != VK_IMAGE_TYPE_2D || req.tiling != VK_IMAGE_TILING_OPTIMAL || req.mip_levels != 1 ||
++                 (req.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) || (req.usage & VK_IMAGE_USAGE_STORAGE_BIT))) return -1;
+             VkImageCreateInfo ici{};
+             ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+             ici.flags = req.flags;
+@@ -907,7 +930,7 @@
+             ici.extent = {req.width, req.height, req.depth};
+             ici.mipLevels = req.mip_levels;
+             ici.arrayLayers = req.array_layers;
+-            ici.samples = static_cast<VkSampleCountFlagBits>(req.samples ? req.samples : 1);
++            ici.samples = static_cast<VkSampleCountFlagBits>(req.samples);
+             ici.tiling = static_cast<VkImageTiling>(req.tiling);
+             ici.usage = req.usage;
+             ici.sharingMode = static_cast<VkSharingMode>(req.sharing_mode);
+@@ -920,6 +943,7 @@
+             st->image = img;
+             st->linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
+             st->format = ici.format;
++            st->samples = ici.samples;
+             const u64 h = images.insert(std::move(st));
+             if (!h) {
+                 vkDestroyImage(dev->device, img, nullptr);
+@@ -1197,6 +1221,7 @@
+             st->attachment_count = req.attachment_count;
+             st->color_count = req.color_count;
+             st->has_depth = req.has_depth;
++            st->samples = packet.samples;
+             const u64 h = render_passes.insert(std::move(st));
+             if (!h) { vkDestroyRenderPass(dev->device, rp, nullptr); return -1; }
+             out.resize(sizeof(u64));
+@@ -1370,8 +1395,9 @@
+             rs.depthBiasSlopeFactor = state.bias_slope;
+             VkPipelineMultisampleStateCreateInfo ms{};
+             ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+-            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+-            ms.pSampleMask = &state.sample_mask;
++            if (!sample_bit(state.samples) || (rps->samples && state.samples != rps->samples)) return -1;
++            ms.rasterizationSamples = VkSampleCountFlagBits(state.samples);
++            ms.pSampleMask = state.sample_mask;
+             ms.alphaToCoverageEnable = state.alpha_to_coverage;
+             VkPipelineColorBlendAttachmentState cba{};
+             cba.blendEnable = state.blend;
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -2,6 +2,7 @@
+ // is single-threaded but control queries from several command buffers can
+ // interleave. Partial packets therefore belong to the command buffer itself.
+ static_assert(sizeof(VkBufferCopy) == kBufferCopyBytes && sizeof(VkBufferImageCopy) == kBufferImageCopyBytes);
++static_assert(sizeof(VkImageResolve) == kImageResolveBytes);
+ static_assert(sizeof(VkImageCopy) == kImageCopyBytes && sizeof(VkImageBlit) == kImageBlitBytes);
+ static_assert(sizeof(VkImageSubresourceRange) == kImageRangeBytes && sizeof(VkClearColorValue) == 16);
+ 
+@@ -187,7 +188,7 @@
+             auto i = image(upload ? q.dst : q.src);
+             if (!b || !i || !r.regions(q.count, regions)) return false;
+             auto image_state = host.images.get(upload ? q.dst : q.src);
+-            if (!image_state) return false;
++            if (!image_state || image_state->samples != VK_SAMPLE_COUNT_1_BIT) return false;
+             const auto memory = buffer_range(upload ? q.src : q.dst);
+             auto& ranges = upload ? usage.reads : usage.writes;
+             for (const auto& region : regions)
+@@ -204,6 +205,15 @@
+                 std::vector<VkImageCopy> regions;
+                 if (!r.regions(q.count, regions)) return false;
+                 vkCmdCopyImage(cmd, src, src_layout, dst, dst_layout, q.count, regions.data());
++            } else if (op == RecordOp::ResolveImage) {
++                std::vector<VkImageResolve> regions;
++                auto a = host.images.get(q.src), b = host.images.get(q.dst);
++                if (!a || !b || a->format != b->format || a->samples == VK_SAMPLE_COUNT_1_BIT ||
++                    b->samples != VK_SAMPLE_COUNT_1_BIT || !r.regions(q.count, regions)) return false;
++                for (const auto& region : regions)
++                    if (region.srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
++                        region.dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) return false;
++                vkCmdResolveImage(cmd, src, src_layout, dst, dst_layout, q.count, regions.data());
+             } else {
+                 std::vector<VkImageBlit> regions;
+                 if (q.filter > VK_FILTER_LINEAR || !r.regions(q.count, regions)) return false;
+@@ -338,6 +348,7 @@
+         case RecordOp::CopyBufferToImage:
+         case RecordOp::CopyImageToBuffer:
+         case RecordOp::CopyImage:
++        case RecordOp::ResolveImage:
+         case RecordOp::BlitImage: return transfer(op, r);
+         case RecordOp::ClearDepthStencil:
+         case RecordOp::ClearColor: {

@@ -68,11 +68,12 @@ int main() {
     VkImageFormatProperties ip{};
     OK(vkGetPhysicalDeviceImageFormatProperties(pd, color, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &ip));
-    EXPECT(ip.maxExtent.width > 0 && ip.maxExtent.height > 0 && ip.sampleCounts == VK_SAMPLE_COUNT_1_BIT && ip.maxResourceSize);
+    EXPECT(ip.maxExtent.width > 0 && ip.maxExtent.height > 0 && (ip.sampleCounts & VK_SAMPLE_COUNT_1_BIT) && ip.maxResourceSize);
+    EXPECT(p.limits.maxSampleMaskWords && !(ip.sampleCounts & ~0x7fu));
     const auto result = vkGetPhysicalDeviceImageFormatProperties(pd, color, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
                                                                  VK_IMAGE_USAGE_STORAGE_BIT, 0, &ip);
     if (storage) {
-        EXPECT(result == VK_SUCCESS && ip.maxExtent.width && ip.maxExtent.height);
+        EXPECT(result == VK_SUCCESS && ip.maxExtent.width && ip.maxExtent.height && ip.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
     } else {
         EXPECT(result == VK_ERROR_FORMAT_NOT_SUPPORTED && !ip.maxExtent.width && !ip.maxExtent.height);
         EXPECT(!ip.maxResourceSize && !ip.sampleCounts);
