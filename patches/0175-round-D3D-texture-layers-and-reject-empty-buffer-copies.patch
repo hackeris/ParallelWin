@@ -1,0 +1,50 @@
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -2037,6 +2037,16 @@
+         return m_.op(OpFAdd, t, {base, m_.op(OpFMul, t, {weight, color})});
+     }
+ 
++    u32 sampling_position(const Operand& at, Dim dim) {
++        const u32 size = coords(dim), axes = spatial(dim);
++        const u32 v = src(at, low(size), F);
++        if (axes == size) return v;
++        // Floating array indices use nearest-even rounding in Direct3D.
++        // On Maleoon a half-integer passed directly can pick the next slice.
++        const u32 layer = m_.glsl(RoundEven, m_.f32(), {part(v, axes, F)});
++        return m_.op(OpCompositeInsert, m_.f32(size), {layer, v, axes});
++    }
++
+     bool texture(u32 op, u32 token, const int* off) {
+         bool offsets = off[0] || off[1] || off[2];
+         auto offset_constant = [&](Dim d) {
+@@ -2050,7 +2060,7 @@
+             Operand to = operand(), at = operand(), res = operand(), smp = operand();
+             Resource& r = resource(res);
+             u32 si = m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}), {image(r), m_.op(OpLoad, m_.type(OpTypeSampler, {}), {samplers_[smp.idx[0].imm]})});
+-            u32 xy = src(at, low(coords(r.dim)), F);
++            u32 xy = sampling_position(at, r.dim);
+             std::vector<u32> a{si, xy}, more;
+             u32 bits = 0;
+             bool lod = false;
+@@ -2084,7 +2094,7 @@
+             Resource& r = resource(res);
+             bool compare = op == GATHER4_C || op == GATHER4_PO_C;
+             u32 si = m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}), {image(r), m_.op(OpLoad, m_.type(OpTypeSampler, {}), {samplers_[smp.idx[0].imm]})});
+-            std::vector<u32> a{si, src(at, low(coords(r.dim)), F)};
++            std::vector<u32> a{si, sampling_position(at, r.dim)};
+             a.push_back(compare ? scalar(operand(), F) : m_.cu(smp.swizzle[0]));
+             if (programmed) {
+                 m_.cap(25);  // ImageGatherExtended
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -555,6 +555,8 @@
+ 
+ void copy_part(Use& u, Resource& to, u32 to_sub, u32 x, u32 y, u32 z, Resource& from, u32 from_sub, const Box* box) {
+     if (to.buffer) {
++        // An empty D3D box is a no-op even for a one-dimensional buffer.
++        if (box && (box->bottom <= box->top || box->back <= box->front)) return;
+         u32 a = box ? u32(box->left) : 0, b = box ? u32(box->right) : from.bytes;
+         b = min_u(b, from.bytes);
+         if (b > a && x < to.bytes) copy_buffer(u, to, x, &from, a, {}, min_u(b - a, to.bytes - x));

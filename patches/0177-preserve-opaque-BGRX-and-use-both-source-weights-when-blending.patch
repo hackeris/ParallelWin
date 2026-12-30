@@ -1,0 +1,126 @@
+diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -604,7 +604,8 @@
+         for (auto& s : r.system)
+             if (s.name == N_CLIP) info_.clip[i & 31] |= s.mask;
+         bool linked = r.system.empty() || r.plain || (g_no_clip && info_.clip[i & 31]) || key_.link_all || stage_ == Stage::Hull;
+-        const bool tile_output = stage_ == Stage::Pixel && key_.tile_blend.enabled() && i < 2;
++        const bool tile_output = stage_ == Stage::Pixel && i < 2 &&
++                                 (key_.tile_blend.enabled() || key_.second_rgb || key_.second_alpha);
+         if (linked && !(tile_output && i == 1)) {
+             u32 ty = type(t, 4);
+             if (stage_ == Stage::Hull) ty = m_.array(ty, std::max(out_points_, 1u));
+@@ -743,6 +744,24 @@
+ 
+     // Copies the output registers to where Vulkan looks for them: at the end, or for each vertex emitted.
+     std::vector<u32> clip_, cull_;  // variables' sizes are known once all is declared
++    u32 weighted_source(u32 source) {
++        const u32 vec = m_.f32(4), zero = m_.null(vec), one = m_.splat(m_.cf(1), vec, 4);
++        const auto it = out_.find(1);
++        u32 second = it == out_.end() ? zero : m_.op(OpLoad, vec, {it->second.var});
++        if (key_.second_unorm) {
++            source = m_.glsl(NClamp, vec, {source, zero, one});
++            second = m_.glsl(NClamp, vec, {second, zero, one});
++        }
++        const auto factor = [&](u32 f) {
++            if (!f) return one;
++            u32 weight = f < 16 ? source : second;
++            if (f < 16 || f >= 18) weight = m_.op(OpVectorShuffle, vec, {weight, weight, 3, 3, 3, 3});
++            return (f == 6 || f == 17 || f == 19) ? m_.op(OpFSub, vec, {one, weight}) : weight;
++        };
++        u32 scale = m_.op(OpVectorShuffle, vec, {factor(key_.second_rgb), factor(key_.second_alpha), 0, 1, 2, 7});
++        return m_.op(OpFMul, vec, {source, scale});
++    }
++
+     u32 blend_with_tile(u32 source) {
+         const u32 vec = m_.f32(4);
+         const u32 zero = m_.null(vec);
+@@ -906,6 +925,7 @@
+             };
+             if (r.link && (r.link != r.var || out_array_)) {
+                 u32 value = i == 0 && key_.tile_blend.enabled() ? blend_with_tile(whole()) : whole();
++                if (i == 0 && (key_.second_rgb || key_.second_alpha)) value = weighted_source(value);
+                 if (stage_ == Stage::Pixel && i < 8 && (key_.alpha_in_red & (1u << i)))
+                     value = m_.op(OpCompositeInsert, m_.f32(4), {part(value, 3, F), value, 0});
+                 if (stage_ == Stage::Pixel && i < 8 && (key_.snorm8 & (1u << i)))
+diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -81,6 +81,8 @@
+     bool gs_point_size = false;
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+     u32 alpha_in_red = 0;      // R8 attachments holding D3D alpha-only targets
++    u32 second_rgb = 0, second_alpha = 0; // source factors folded into o0
++    bool second_unorm = false;
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
+     bool list_offsets = false;  // keep SV_VertexID and SV_InstanceID relative to the original draw
+@@ -98,6 +100,7 @@
+         if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
+         if (gs_stream != o.gs_stream || gs_point_size != o.gs_point_size) return false;
+         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
++        if (second_rgb != o.second_rgb || second_alpha != o.second_alpha || second_unorm != o.second_unorm) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass) return false;
+         if (so != o.so) return false;
+         if (!so.empty())
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -2728,7 +2728,7 @@
+     auto& b = blend->is.target[0];
+     auto second = [](u32 f) { return f >= 16; };
+     auto fixed = [](u32 f) { return f == 1 || f == 2 || f == 14 || f == 15; };
+-    auto own = [&](u32 f) { return fixed(f) || (f >= 3 && f <= 6); };
++    auto own = [&](u32 f) { return fixed(f) || second(f) || (f >= 3 && f <= 6); };
+     if (!second(b.dst) && !second(b.dst_alpha)) return false;
+     if (b.op > 1 || b.op_alpha > 1 || !own(b.src) || !own(b.src_alpha)) return false;
+     if (!(second(b.dst) || fixed(b.dst)) || !(second(b.dst_alpha) || fixed(b.dst_alpha))) return false;
+@@ -2798,6 +2798,15 @@
+         key[0].out[i] = v->type;
+         if (g_alpha_in_red && v->is.format == 65) k.alpha_in_red |= 1u << i;
+         if (blend) k.blend[i] = blend->is.target[i];
++        if (format_of(v->is.format).view == 1) {
++            // X8 destinations have implicit alpha one even if a raw copy
++            // left an arbitrary high byte in the BGRA backing image.
++            auto opaque = [](u32 f) { return f == 7 ? 2u : f == 8 || f == 11 ? 1u : f; };
++            auto& b = k.blend[i];
++            b.src = opaque(b.src);
++            b.dst = opaque(b.dst);
++            b.mask &= 7;
++        }
+         if (v->type || !(g_header->formats[v->is.format] & Blendable)) k.blend[i].enable = 0;
+     }
+     key[0].alpha_in_red = k.alpha_in_red;
+@@ -2835,6 +2844,31 @@
+             key[0].second_first = true;
+         } else {
+             b.dst = b.dst_alpha = 2;
++        }
++    }
++    if (auto& b = k.blend[0]; b.enable && !g_first_pass && !g_can.dualSrcBlend && (b.src >= 16 || b.src_alpha >= 16)) {
++        // When the destination term does not use the original source,
++        // compute the SRC1-weighted source directly in the pixel shader.
++        // The destination may already have been scaled by a first pass.
++        auto independent = [](u32 f) { return f <= 2 || (f >= 7 && f <= 10) || f == 14 || f == 15; };
++        if (independent(b.dst) && independent(b.dst_alpha)) {
++            if (b.src >= 16 || (b.src_alpha >= 16 && (b.src == 5 || b.src == 6))) {
++                key[0].second_rgb = b.src;
++                b.src = 2;
++            }
++            if (b.src_alpha >= 16) {
++                key[0].second_alpha = b.src_alpha;
++                b.src_alpha = 2;
++            }
++            switch (k.color[0]) {
++            case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB:
++            case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM:
++            case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8_UNORM: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++            case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16_UNORM:
++                key[0].second_unorm = true;
++                break;
++            default: break;
++            }
+         }
+     }
+     if (auto* v = g_views.get(x.targets.depth); v && v->view) {
