@@ -63,7 +63,7 @@ static int mrt_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
                                                 (void **)&color[i]));
         ID3D12Device_CreateRenderTargetView(dev, color[i], NULL, views[i]);
     }
-    ID3D12Device_CreateRenderTargetView(dev, color[1], NULL, next);
+    ID3D12Device_CopyDescriptors(dev, 1, &next, NULL, 1, views + 1, NULL, hd.Type);
     props.Type = D3D12_HEAP_TYPE_READBACK;
     d = (D3D12_RESOURCE_DESC){.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
                               .Width = 2 * attachment_size,

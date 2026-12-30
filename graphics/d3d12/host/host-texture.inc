@@ -181,20 +181,18 @@ static HRESULT serialize_root(const request *r, const uint8_t *payload, unsigned
 /* Each descriptor references a generation-checked resource ID. Delay
  * resolution until ExecuteCommandLists so updates before submission are
  * visible. A live batch may use a different slot of the same heap. */
-static HRESULT write_view(const request *r, struct slot *heap) {
-    const int cbv = r->op == PW12_WRITE_CBV;
-    struct slot *resource = get(r->a[1], cbv ? PW12_UPLOAD : PW12_IMAGE);
-    unsigned index = r->a[0];
-    if (heap->kind != PW12_HEAP || !heap->views || index >= heap->w || !resource)
+static HRESULT validate_view(struct slot *heap, unsigned index, struct pw12_range binding) {
+    const int cbv = binding.size != 0;
+    struct slot *resource = get(binding.resource, cbv ? PW12_UPLOAD : PW12_IMAGE);
+    if (!heap || heap->kind != PW12_HEAP || !heap->views || index >= heap->w || !resource)
         return E_INVALIDARG;
-    struct pw12_range binding = {r->a[1], r->a[2], r->a[3]};
     if (cbv) {
         if (!pw12_cbv_range(binding.offset, binding.size) || binding.offset > resource->w ||
             binding.size > resource->w - binding.offset)
             return E_INVALIDARG;
     } else if (!resource->sampled || binding.offset || binding.size)
         return E_INVALIDARG;
-    if (!memcmp(heap->views + index, &binding, sizeof(binding)))
+    if (!heap->inflight || !memcmp(heap->views + index, &binding, sizeof(binding)))
         return S_OK;
     for (unsigned i = 0; i < PW12_QUEUE_LIMIT; i++) {
         struct batch *b = &batches[i];
@@ -206,6 +204,13 @@ static HRESULT write_view(const request *r, struct slot *heap) {
                 return STILL_DRAWING;
         }
     }
+    return S_OK;
+}
+static HRESULT apply_view(struct slot *heap, unsigned index, struct pw12_range binding) {
+    if (!memcmp(heap->views + index, &binding, sizeof(binding)))
+        return S_OK;
+    const int cbv = binding.size != 0;
+    struct slot *resource = get(binding.resource, cbv ? PW12_UPLOAD : PW12_IMAGE);
     D3D12_CPU_DESCRIPTOR_HANDLE cpu;
     heap->as.heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap->as.heap, &cpu);
     cpu.ptr +=
@@ -226,6 +231,29 @@ static HRESULT write_view(const request *r, struct slot *heap) {
     if (!pw_supported())
         return OUT_OF_SCOPE;
     heap->views[index] = binding;
+    return S_OK;
+}
+
+static HRESULT write_view(const request *r, struct slot *heap) {
+    struct pw12_range binding = {r->a[1], r->a[2], r->a[3]};
+    if ((r->op == PW12_WRITE_CBV) != (binding.size != 0))
+        return E_INVALIDARG;
+    TRY(validate_view(heap, r->a[0], binding));
+    return apply_view(heap, r->a[0], binding);
+}
+/* The daemon processes each copy as one serialized operation. Check
+ * every resource, slot and outstanding GPU use before updating any view.
+ * No guest resource address or native descriptor crosses the channel. */
+static HRESULT write_views(const request *r, const uint8_t *data, unsigned bytes) {
+    struct pw12_view_write writes[PW12_MAX_VIEWS];
+    unsigned n = r->a[0];
+    if (r->id != 1 || !n || n > PW12_MAX_VIEWS || bytes != n * sizeof(*writes))
+        return E_INVALIDARG;
+    memcpy(writes, data, bytes);
+    for (unsigned i = 0; i < n; ++i)
+        TRY(validate_view(get(writes[i].heap, PW12_HEAP), writes[i].index, writes[i].binding));
+    for (unsigned i = 0; i < n; ++i)
+        TRY(apply_view(get(writes[i].heap, PW12_HEAP), writes[i].index, writes[i].binding));
     return S_OK;
 }
 

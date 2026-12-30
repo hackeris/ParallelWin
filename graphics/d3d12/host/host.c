@@ -688,6 +688,8 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const com
         return ID3D12Device_GetDeviceRemovedReason(device);
     if (r->op == PW12_EXECUTE)
         return execute(r, cmds, payload + r->a[1] * sizeof(*cmds));
+    if (r->op == PW12_WRITE_VIEWS)
+        return write_views(r, payload, payload_bytes);
     if (r->op == PW12_FENCE_ARM)
         return arm_event(r, out);
     if (r->op == PW12_FENCE_EVENTS) {
@@ -763,7 +765,7 @@ ABI int ParallelWinD3D12ProcessV1(PFN_vkGetInstanceProcAddr gpa, const void *inp
             n != sizeof(r) + r.a[1] * sizeof(command) + r.a[2] * sizeof(struct pw12_range) + r.a[3])
             return -1;
     } else if (r.op == PW12_ROOT || r.op == PW12_GRAPHICS || r.op == PW12_COMPUTE || r.op == PW12_PUBLISH ||
-               r.op == PW12_PUBLISH_ROWS) {
+               r.op == PW12_PUBLISH_ROWS || r.op == PW12_WRITE_VIEWS) {
         if (n <= sizeof(r))
             return -1;
     } else if (r.op == PW12_SERIALIZE) {

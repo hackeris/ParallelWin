@@ -151,9 +151,14 @@ static HRESULT STDMETHODCALLTYPE Device_CheckFeatureSupport(ID3D12Device *This, 
         version->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
     return S_OK;
 }
-/* Changing a descriptor updates the local upload range only after the
- * renderer accepts it. A rejected write cannot change a live binding. */
+/* CPU-only descriptors never reach a shader. Keep their contents locally
+ * until copied to a visible heap. A direct visible write changes the
+ * guest's binding only after the renderer accepts it. */
 static void write_view(obj *device, obj *heap, uint32_t index, unsigned op, struct pw12_range range) {
+    if (!heap->heap.desc.Flags) {
+        heap->heap.bindings[index] = range;
+        return;
+    }
     req r = MAKE(op, heap->id);
     r.a[0] = index;
     r.a[1] = range.resource;
@@ -200,7 +205,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_SetDescriptorHeaps(ID3D12Graph
                                                                      UINT count,
                                                                      ID3D12DescriptorHeap *const *heaps) {
     if (count != 1 || !heaps || !kind_of(*heaps, PW12_HEAP) ||
-        ((obj *)*heaps)->heap.desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        ((obj *)*heaps)->heap.desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+        ((obj *)*heaps)->heap.desc.Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
         O->fault = UNSUPPORTED;
         return;
     }

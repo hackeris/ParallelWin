@@ -11,7 +11,7 @@ struct depth_test {
 };
 static int create_depth(ID3D12Device *dev, struct depth_test *depth, const D3D12_RESOURCE_DESC *image,
                         const D3D12_GRAPHICS_PIPELINE_STATE_DESC *initial, int reversed) {
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 2};
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 3};
     OK(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&depth->heap));
     D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC desc = *image;
@@ -30,7 +30,10 @@ static int create_depth(ID3D12Device *dev, struct depth_test *depth, const D3D12
                                           .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D,
                                           .Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH};
     ID3D12Device_CreateDepthStencilView(dev, depth->image, NULL, depth->writable);
-    ID3D12Device_CreateDepthStencilView(dev, depth->image, &view, depth->read_only);
+    D3D12_CPU_DESCRIPTOR_HANDLE tmp = {depth->writable.ptr +
+                                       ID3D12Device_GetDescriptorHandleIncrementSize(dev, hd.Type)};
+    ID3D12Device_CreateDepthStencilView(dev, depth->image, &view, tmp);
+    ID3D12Device_CopyDescriptorsSimple(dev, 1, depth->read_only, tmp, hd.Type);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC read = *initial;
     read.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     OK(ID3D12Device_CreateGraphicsPipelineState(dev, &read, &IID_ID3D12PipelineState,

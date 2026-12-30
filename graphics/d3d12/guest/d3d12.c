@@ -33,7 +33,12 @@ typedef struct obj obj;
 #define GPU_BASE 0x5058000000000000ull
 static SRWLOCK transport_lock = SRWLOCK_INIT, device_lock = SRWLOCK_INIT;
 static obj *active_device;
-static obj *descriptor_heaps[PW12_MAX_OBJECTS], *mapped_buffers[PW12_MAX_OBJECTS];
+/* The low byte of an opaque object ID names its slot. Host allocations
+ * use [0, PW12_MAX_OBJECTS); CPU-only descriptor heaps use the remaining
+ * slots and never create or release a renderer object. */
+enum { DESCRIPTOR_SLOTS = 256 };
+static obj *descriptor_heaps[DESCRIPTOR_SLOTS], *mapped_buffers[PW12_MAX_OBJECTS];
+static uint32_t staging_generation[DESCRIPTOR_SLOTS - PW12_MAX_OBJECTS];
 static _Atomic int pw_fault;
 struct obj {
     void *table;
@@ -254,8 +259,13 @@ static ULONG release(obj *v) {
     }
     if (refs)
         return refs;
+    BOOL staging = v->kind == PW12_HEAP && v->id % DESCRIPTOR_SLOTS >= PW12_MAX_OBJECTS;
     if (v->kind == PW12_HEAP) {
-        descriptor_heaps[v->id % 256] = NULL;
+        if (staging)
+            AcquireSRWLockExclusive(&device_lock);
+        descriptor_heaps[v->id % DESCRIPTOR_SLOTS] = NULL;
+        if (staging)
+            ReleaseSRWLockExclusive(&device_lock);
         free_bytes(v->heap.bindings);
     }
     if (v->kind == PW12_LIST) {
@@ -266,7 +276,7 @@ static ULONG release(obj *v) {
         mapped_buffers[v->id % 256] = NULL;
         free_bytes(v->resource.data);
     }
-    if (v->kind != PW12_DEVICE)
+    if (v->kind != PW12_DEVICE && !staging)
         rpc(MAKE(PW12_FREE, v->id), NULL);
     obj *parent = v->owner;
     v->tag = 0;
@@ -301,6 +311,16 @@ static HRESULT query(obj *v, REFIID iid, void **result) {
     *result = v;
     return S_OK;
 }
+static void init_child(obj *v, obj *dev, void *table, const IID *exact, uint32_t kind, uint32_t id) {
+    v->table = table;
+    v->tag = TAG;
+    v->kind = kind;
+    v->id = id;
+    v->owner = dev;
+    v->refs = 1;
+    v->iid = exact;
+    retain(dev);
+}
 static HRESULT object_bytes(obj *dev, req r, void *table, const IID *exact, REFIID wanted, void **out,
                             const void *bytes, uint32_t n) {
     if (out)
@@ -317,14 +337,7 @@ static HRESULT object_bytes(obj *dev, req r, void *table, const IID *exact, REFI
         rpc(MAKE(PW12_FREE, res.id), NULL);
         return out ? E_OUTOFMEMORY : S_FALSE;
     }
-    v->table = table;
-    v->tag = TAG;
-    v->kind = r.op;
-    v->id = res.id;
-    v->owner = dev;
-    v->refs = 1;
-    v->iid = exact;
-    retain(dev);
+    init_child(v, dev, table, exact, r.op, res.id);
     *out = v;
     return S_OK;
 }
@@ -476,6 +489,38 @@ static HRESULT STDMETHODCALLTYPE Device_CreateFence(ID3D12Device *This, UINT64 i
     r.x = initial_value;
     return CHILD(Fence, r, riid, fence);
 }
+static HRESULT create_staging_heap(obj *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out) {
+    if (out)
+        *out = NULL;
+    if (!supports(PW12_HEAP, &IID_ID3D12DescriptorHeap, riid))
+        return E_NOINTERFACE;
+    if (!out)
+        return S_FALSE;
+    obj *v = alloc_bytes(sizeof(*v));
+    if (!v)
+        return E_OUTOFMEMORY;
+    v->heap.bindings = alloc_bytes(desc->NumDescriptors * sizeof(*v->heap.bindings));
+    if (!v->heap.bindings) {
+        free_bytes(v);
+        return E_OUTOFMEMORY;
+    }
+    v->heap.desc = *desc;
+    AcquireSRWLockExclusive(&device_lock);
+    for (unsigned i = PW12_MAX_OBJECTS; i < DESCRIPTOR_SLOTS; ++i) {
+        uint32_t *gen = &staging_generation[i - PW12_MAX_OBJECTS];
+        if (descriptor_heaps[i] || *gen == 0xffffff)
+            continue;
+        init_child(v, dev, &table_DescriptorHeap, &IID_ID3D12DescriptorHeap, PW12_HEAP, (++*gen << 8) | i);
+        descriptor_heaps[i] = v;
+        ReleaseSRWLockExclusive(&device_lock);
+        *out = v;
+        return S_OK;
+    }
+    ReleaseSRWLockExclusive(&device_lock);
+    free_bytes(v->heap.bindings);
+    free_bytes(v);
+    return E_OUTOFMEMORY;
+}
 static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
                                                              const D3D12_DESCRIPTOR_HEAP_DESC *desc,
                                                              REFIID riid, void **descriptor_heap) {
@@ -483,7 +528,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
         return E_INVALIDARG;
     BOOL srv = desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     if (srv) {
-        if (desc->Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+        if (desc->Flags && desc->Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
             return UNSUPPORTED;
         if (desc->NumDescriptors > PW12_MAX_VIEWS)
             return E_INVALIDARG;
@@ -493,6 +538,8 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
     UINT stride = O->dev.strides[desc->Type];
     if (!stride || desc->NumDescriptors > 65536u / stride)
         return E_INVALIDARG;
+    if (srv && !desc->Flags)
+        return create_staging_heap(O, desc, riid, descriptor_heap);
     req r = MAKE(PW12_HEAP, 0);
     r.a[0] = desc->NodeMask;
     r.a[1] = desc->NumDescriptors;
@@ -517,10 +564,11 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
 }
 static obj *lookup_descriptor(uint64_t ptr, uint64_t base, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t *index) {
     uint32_t id = (uint32_t)(ptr >> 16), offset = (uint32_t)(ptr & 65535);
-    if ((ptr >> 48) != (base >> 48) || id % 256 >= PW12_MAX_OBJECTS)
+    if ((ptr >> 48) != (base >> 48))
         return NULL;
-    obj *heap = descriptor_heaps[id % 256];
-    if (!heap || heap->id != id || heap->heap.desc.Type != type)
+    obj *heap = descriptor_heaps[id % DESCRIPTOR_SLOTS];
+    if (!heap || heap->id != id || heap->heap.desc.Type != type ||
+        (base == GPU_BASE && !(heap->heap.desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)))
         return NULL;
     UINT stride = heap->owner->dev.strides[type];
     if (!stride || offset % stride || offset / stride >= heap->heap.desc.NumDescriptors)
@@ -1150,4 +1198,5 @@ HRESULT WINAPI ParallelWinD3D12ObjectV1(IUnknown *object, UINT kind, UINT *id) {
 }
 #include "guest-pipeline.inc"
 #include "guest-texture.inc"
+#include "guest-descriptors.inc"
 #include "com-tables.h"

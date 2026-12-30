@@ -60,7 +60,9 @@ enum pw12_op {
     /* DEFAULT buffer without UAV flags. x is its size and a[0] the initial state. */
     PW12_GEOMETRY,
     /* x = byte offset, a[0..1] = pitch and packed bytes per row. */
-    PW12_PUBLISH_ROWS
+    PW12_PUBLISH_ROWS,
+    /* CPU-staged descriptors. a[0] entries target shader-visible slots. */
+    PW12_WRITE_VIEWS
 };
 enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV };
 enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };
@@ -141,6 +143,10 @@ struct pw12_rows {
 };
 struct pw12_range {
     uint32_t resource, offset, size;
+};
+struct pw12_view_write {
+    uint32_t heap, index;
+    struct pw12_range binding;
 };
 /* Texture tables use pixel-visible static samplers. A vertex constant
  * buffer occupies a separate root parameter. */
@@ -242,6 +248,8 @@ PW12_STATIC_ASSERT(sizeof(struct pw12_element) == 64, "vertex element");
 PW12_STATIC_ASSERT(sizeof(struct pw12_sampler) == 44, "static sampler");
 PW12_STATIC_ASSERT(sizeof(struct pw12_tables) == 16, "table layout");
 PW12_STATIC_ASSERT(sizeof(struct pw12_range) == 12, "upload range");
+PW12_STATIC_ASSERT(sizeof(struct pw12_view_write) == 20, "descriptor write");
+PW12_STATIC_ASSERT(PW12_MAX_VIEWS * sizeof(struct pw12_view_write) <= PW12_MAX_READ, "descriptor batch");
 PW12_STATIC_ASSERT(sizeof(struct pw12_rows) == 8, "strided upload");
 PW12_STATIC_ASSERT(sizeof(struct pw12_depth) == 16, "depth state");
 PW12_STATIC_ASSERT(sizeof(struct pw12_blend) == 24, "blend state");

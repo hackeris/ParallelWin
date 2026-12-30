@@ -65,8 +65,43 @@ static int pair_pipeline(ID3D12Device *dev, struct pair_pipeline *out, enum pair
     OK(ID3D12Device_CreateGraphicsPipelineState(dev, &d, &IID_ID3D12PipelineState, (void **)&out->pso));
     return 0;
 }
-static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
-    TRACE("test texture pair");
+/* A full visible heap is first populated with alternating images. Sparse
+ * CPU-to-CPU and CPU-to-GPU copies then repair only the slots used by
+ * the draw. The source heap is gone before the command list is closed. */
+static int stage_pair(ID3D12Device *dev, ID3D12Resource **images, const D3D12_SHADER_RESOURCE_VIEW_DESC *srv,
+                      const D3D12_CONSTANT_BUFFER_VIEW_DESC *cb, D3D12_CPU_DESCRIPTOR_HANDLE gpu, UINT step) {
+    D3D12_DESCRIPTOR_HEAP_DESC desc = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 1024};
+    ID3D12DescriptorHeap *heap = NULL;
+    OK(ID3D12Device_CreateDescriptorHeap(dev, &desc, &IID_ID3D12DescriptorHeap, (void **)&heap));
+    if (ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap).ptr ||
+        ID3D12DescriptorHeap_GetDesc(heap).Flags != D3D12_DESCRIPTOR_HEAP_FLAG_NONE)
+        return 2;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
+    for (UINT i = 0; i < 1024; ++i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE slot = {cpu.ptr + i * step};
+        ID3D12Device_CreateShaderResourceView(dev, images[(i + 1) % 2], srv, slot);
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        ID3D12Device_CopyDescriptorsSimple(dev, 1024, gpu, cpu, desc.Type);
+    D3D12_CPU_DESCRIPTOR_HANDLE source[] = {
+        {cpu.ptr + 41 * step}, {cpu.ptr + 70 * step}, {cpu.ptr + 180 * step}};
+    ID3D12Device_CreateConstantBufferView(dev, cb, source[2]);
+    D3D12_CPU_DESCRIPTOR_HANDLE packed = {cpu.ptr + 4 * step};
+    UINT three = 3;
+    ID3D12Device_CopyDescriptors(dev, 1, &packed, &three, 3, source, NULL, desc.Type);
+    D3D12_CPU_DESCRIPTOR_HANDLE dest[] = {
+        {cpu.ptr + 20 * step}, {gpu.ptr + 1022 * step}, {gpu.ptr + 10 * step}};
+    UINT dest_sizes[] = {1, 2, 1};
+    D3D12_CPU_DESCRIPTOR_HANDLE starts[] = {source[0], packed};
+    UINT lengths[] = {1, 3};
+    ID3D12Device_CopyDescriptors(dev, 3, dest, dest_sizes, 2, starts, lengths, desc.Type);
+    ID3D12Device_CopyDescriptorsSimple(dev, 1, gpu, dest[0], desc.Type);
+    ID3D12Device_CreateShaderResourceView(dev, images[1], srv, packed);
+    ID3D12DescriptorHeap_Release(heap);
+    return 0;
+}
+static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int staged) {
+    TRACE("test texture pair staged=%d", staged);
     struct pair_pipeline pipelines[PAIR_LAYOUTS] = {0};
     for (unsigned i = 0; i < PAIR_LAYOUTS; ++i)
         if (pair_pipeline(dev, pipelines + i, i))
@@ -139,10 +174,12 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
                                            .Format = format,
                                            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                                            .Texture2D = {.MipLevels = 1}};
-    ID3D12Device_CreateShaderResourceView(dev, images[0], &srv, cpu);
+    if (!staged)
+        ID3D12Device_CreateShaderResourceView(dev, images[0], &srv, cpu);
     for (unsigned i = 0; i < 2; ++i) {
         D3D12_CPU_DESCRIPTOR_HANDLE handle = {cpu.ptr + (1022 + i) * step};
-        ID3D12Device_CreateShaderResourceView(dev, images[i], &srv, handle);
+        if (!staged)
+            ID3D12Device_CreateShaderResourceView(dev, images[i], &srv, handle);
         D3D12_TEXTURE_COPY_LOCATION dest = {.pResource = images[i]},
                                     src = region_footprint(upload, format, i * 512, 2, 1);
         ID3D12GraphicsCommandList_CopyTextureRegion(list, &dest, 0, 0, 0, &src, NULL);
@@ -151,7 +188,11 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
     }
     D3D12_CONSTANT_BUFFER_VIEW_DESC cb = {ID3D12Resource_GetGPUVirtualAddress(upload) + 1024, 256};
     D3D12_CPU_DESCRIPTOR_HANDLE cb_handle = {cpu.ptr + 10 * step};
-    ID3D12Device_CreateConstantBufferView(dev, &cb, cb_handle);
+    if (staged) {
+        if (stage_pair(dev, images, &srv, &cb, cpu, step))
+            return 2;
+    } else
+        ID3D12Device_CreateConstantBufferView(dev, &cb, cb_handle);
     D3D12_VIEWPORT vp = {0, 0, width, height, 0, 1};
     ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
     ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &attachment, FALSE, NULL);
@@ -224,6 +265,6 @@ static int pair_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
     ID3D12Resource_Release(target);
     ID3D12Resource_Release(read);
     ID3D12Resource_Release(upload);
-    TRACE("texture pair %s pixels=1024 errors=%u", errors ? "FAIL" : "PASS", errors);
+    TRACE("texture pair %s pixels=1024 errors=%u staged=%d", errors ? "FAIL" : "PASS", errors, staged);
     return errors ? 2 : 0;
 }
