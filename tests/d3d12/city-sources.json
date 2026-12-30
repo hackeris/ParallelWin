@@ -45,6 +45,19 @@
       "Samples/Desktop/D3D12DynamicIndexing/src/shader_mesh_dynamic_indexing_pixel.hlsl": "d72fc9e4e5782a0c9ee2674bd31e12cefb802536f8cbba2fa792f3c0b777952a",
       "Samples/Desktop/D3D12DynamicIndexing/src/shader_mesh_simple_vert.hlsl": "5fbe77e021351d4a3ffa1d84b0f7948eb0f9ed0a715d75e57c29ae4d43fa1979",
       "Samples/Desktop/D3D12DynamicIndexing/src/stdafx.h": "f308d88bfffeb9bcf35a7bc9329cab1add6ba4a12f3bb89b1072f21e43e58a24"
+    },
+    "query_files": {
+      "LICENSE": "cf248820bf1178370bb4f1670a59f8748d46bc96d0f64080cd631511c6046409",
+      "Samples/Desktop/D3D12PredicationQueries/src/D3D12PredicationQueries.cpp": "09bfb8a39321df50c0cf94ccc9c627a446742577816e43add7759d2ed2580bf6",
+      "Samples/Desktop/D3D12PredicationQueries/src/D3D12PredicationQueries.h": "343f1eed9c3e445146f93a282be85149d33ea027d1b09648a08cea3a922375ec",
+      "Samples/Desktop/D3D12PredicationQueries/src/DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "Samples/Desktop/D3D12PredicationQueries/src/DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "Samples/Desktop/D3D12PredicationQueries/src/DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Samples/Desktop/D3D12PredicationQueries/src/Main.cpp": "d684d43d3d87016850b1c6e4534afe22a578474bf1348d18d70ce9738a544c33",
+      "Samples/Desktop/D3D12PredicationQueries/src/stdafx.h": "0baadc42896c654d49e5ac652a2f50ad64f729e182abab607ee736c7ea4cdc01",
+      "Samples/Desktop/D3D12PredicationQueries/src/Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "Samples/Desktop/D3D12PredicationQueries/src/Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Samples/Desktop/D3D12PredicationQueries/src/shaders.hlsl": "e496fb96158bc715459b0aa5c71aeaf316f95ea2e7096db7f91fb3b0bf33b25b"
     }
   },
   {

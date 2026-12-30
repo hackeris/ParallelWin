@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build the D3D12Bundles city scene or the D3D12DynamicIndexing variant.
+"""Build Microsoft's D3D12Bundles, D3D12DynamicIndexing or D3D12PredicationQueries.
 
 Use --dynamic-indexing to build the 120-material city and its matching
-window checker in out/d3d12-dynamic. The two scenes have separate assets.
+window checker in out/d3d12-dynamic. Use --predication for the moving
+occluder and its window checker in out/d3d12-queries.
 
 Offline inputs use DIRECTX_SAMPLES_SRC, DIRECTX_HEADERS_SRC,
 DIRECTXMATH_SRC and PIXEVENTS_SRC. Each points to a repository root.
@@ -21,10 +22,16 @@ sys.path.insert(0, str(ROOT / "graphics/d3d12/tools"))
 from fetch_source import verified_file
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--dynamic-indexing", action="store_true")
-DYNAMIC = parser.parse_args().dynamic_indexing
-SAMPLE = "D3D12DynamicIndexing" if DYNAMIC else "D3D12Bundles"
-SCENE = "dynamic" if DYNAMIC else "city"
+choices = parser.add_mutually_exclusive_group()
+choices.add_argument("--dynamic-indexing", action="store_true")
+choices.add_argument("--predication", action="store_true")
+args = parser.parse_args()
+if args.predication:
+    SAMPLE, SCENE, INPUTS = "D3D12PredicationQueries", "queries", "query_files"
+elif args.dynamic_indexing:
+    SAMPLE, SCENE, INPUTS = "D3D12DynamicIndexing", "dynamic", "dynamic_files"
+else:
+    SAMPLE, SCENE, INPUTS = "D3D12Bundles", "city", "files"
 WORK = ROOT / "out/d3d12-build" / SCENE
 DEST = ROOT / f"out/d3d12-{SCENE}"
 
@@ -35,7 +42,7 @@ def prepare():
         repo = module["repo"]
         local = os.environ.get(module["variable"])
         directory = WORK / repo.split("/")[1]
-        files = module.get("dynamic_files", module["files"]) if DYNAMIC else module["files"]
+        files = module.get(INPUTS, module["files"])
         for name, expected in files.items():
             url = f"https://raw.githubusercontent.com/{repo}/{module['ref']}/{name}"
             source = Path(local) / name if local else None
@@ -58,6 +65,11 @@ using std::max;
 #define NAME_D3D12_OBJECT(x) SetName((x).Get(), L"" #x)
 #define NAME_D3D12_OBJECT_INDEXED(x,n) SetNameIndexed((x)[n].Get(), L"" #x,n)
 """)
+    if args.predication:
+        # The Zig Windows headers omit the prototype, but the matching
+        # DXGI import library has the symbol. Keep the sample's API call.
+        with (WORK / "build.h").open("a") as header:
+            header.write('extern "C" HRESULT WINAPI DXGIDeclareAdapterRemovalSupport(void);\n')
     return licenses
 
 
@@ -75,14 +87,19 @@ def build():
     compiler = [zig] if zig else [sys.executable, "-m", "ziglang"]
     licenses = prepare()
     src = WORK / "DirectX-Graphics-Samples/Samples/Desktop" / SAMPLE / "src"
-    sources = (SAMPLE, "DXSample", "FrameResource", "Main", "SimpleCamera", "Win32Application")
-    shaders = (("shader_mesh_simple_vert", "shader_mesh_dynamic_indexing_pixel") if DYNAMIC else
-               ("shader_mesh_simple_vert", "shader_mesh_simple_pixel", "shader_mesh_alt_pixel"))
-    checker_flags = ["-DDYNAMIC_MATERIALS"] if DYNAMIC else []
-    for name in shaders:
-        stage = "vs" if name.endswith("vert") else "ps"
-        subprocess.run([dxc, "-T", stage + "_6_0", "-E", stage.upper() + "Main",
-                        "-Fo", WORK / (name + ".cso"), src / (name + ".hlsl")], check=True)
+    checker_flags = ["-DDYNAMIC_MATERIALS"] if args.dynamic_indexing else []
+    if args.predication:
+        sources = (SAMPLE, "DXSample", "Main", "Win32Application")
+        shaders = {"shaders_VSMain": ("VS", "shaders"), "shaders_PSMain": ("PS", "shaders")}
+    else:
+        sources = (SAMPLE, "DXSample", "FrameResource", "Main", "SimpleCamera", "Win32Application")
+        shaders = {"shader_mesh_simple_vert": ("VS", "shader_mesh_simple_vert")}
+        pixels = (("shader_mesh_dynamic_indexing_pixel",) if args.dynamic_indexing else
+                  ("shader_mesh_simple_pixel", "shader_mesh_alt_pixel"))
+        shaders.update({name: ("PS", name) for name in pixels})
+    for name, (stage, source) in shaders.items():
+        subprocess.run([dxc, "-T", stage.lower() + "_6_0", "-E", stage + "Main",
+                        "-Fo", WORK / (name + ".cso"), src / (source + ".hlsl")], check=True)
     for arch in arches:
         out = DEST / arch
         out.mkdir(parents=True, exist_ok=True)
@@ -90,7 +107,8 @@ def build():
             shutil.copyfile(file, out / f"LICENSE.{file.parent.name}.txt")
         for name in ("d3d12.dll", "dxgi.dll"):
             shutil.copyfile(libs / arch / name, out / name)
-        shutil.copyfile(src / "occcity.bin", out / "occcity.bin")
+        if not args.predication:
+            shutil.copyfile(src / "occcity.bin", out / "occcity.bin")
         for shader in shaders:
             shutil.copyfile(WORK / (shader + ".cso"), out / (shader + ".cso"))
         common = [*compiler, "c++", "-target", arch + "-windows-gnu", "-std=c++17", "-O2", "-s"]
@@ -103,8 +121,9 @@ def build():
                         "-ld3d12", "-ldxgi", "-luuid", "-ldxguid", "-lgdi32", "-luser32",
                         "-lshell32", "-ld3dcompiler_47", "-lole32", "-o", out / f"{SAMPLE}.exe"],
                        check=True)
-        subprocess.run([*common, *checker_flags, "-fno-exceptions", "-fno-rtti", HERE / "check-city.cpp",
-                        "-lgdi32", "-luser32", "-o", out / "check-city.exe"], check=True)
+        checker = "check-queries" if args.predication else "check-city"
+        subprocess.run([*common, *checker_flags, "-fno-exceptions", "-fno-rtti", HERE / f"{checker}.cpp",
+                        "-lgdi32", "-luser32", "-o", out / f"{checker}.exe"], check=True)
         print(out)
 
 
