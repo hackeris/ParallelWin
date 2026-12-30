@@ -2,7 +2,7 @@
 typedef HRESULT(WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
                                       ID3DBlob **, ID3DBlob **);
 static serialize_fn serialize;
-static int test_sparse;
+static int test_sparse, test_phi;
 /* Compile against the same bindings as the ordinary compute test. A
  * rejected optional instruction must leave the device usable for it. */
 static int optional_shader_test(ID3D12Device *dev, ID3D12RootSignature *root) {
@@ -43,9 +43,10 @@ static void load_constants(ID3D12GraphicsCommandList *list, ID3D12Resource *loca
 static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12CommandAllocator *allocator,
                          ID3D12GraphicsCommandList *list, ID3D12Fence *fence, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
     unsigned errors = 0;
-    for (unsigned phase = 0; phase < (test_sparse ? 7u : 6u); ++phase) {
-        const int compute = phase >= 2, dxil = phase != 0, persistent = phase >= 3, sparse = phase == 6,
-                  cbv = phase >= 4 && !sparse, default_cbv = phase == 5;
+    for (unsigned phase = 0; phase < 6u + test_sparse + test_phi; ++phase) {
+        const int compute = phase >= 2, dxil = phase != 0, persistent = phase >= 3,
+                  sparse = phase == 6 && test_sparse, phi = phase >= 6 && !sparse,
+                  cbv = phase == 4 || phase == 5, default_cbv = phase == 5;
         UINT64 value = 4 + phase;
         struct indirect_test indirect = {0};
         if (test_indirect && (phase == 1 || phase == 3 || phase == 5) &&
@@ -55,7 +56,8 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
                             phase == 5))
             return 2;
         TRACE("test %s%s start",
-              sparse        ? "compute sparse registers"
+              phi           ? "compute unreachable PHI predecessor"
+              : sparse      ? "compute sparse registers"
               : default_cbv ? "compute DEFAULT CBV"
               : cbv         ? "compute root CBV"
               : compute     ? "compute DXIL"
@@ -109,6 +111,20 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
                 c.CS = (D3D12_SHADER_BYTECODE){transform_cbv_dxil, sizeof(transform_cbv_dxil)};
             if (sparse)
                 c.CS = (D3D12_SHADER_BYTECODE){sparse_dxil, sizeof(sparse_dxil)};
+            if (phi) {
+                static BYTE shader[16384];
+                FILE *f = fopen("phi.dxil", "rb");
+                if (!f) {
+                    TRACE("FAIL build and copy phi.dxil before running --phi");
+                    return 2;
+                }
+                size_t n = fread(shader, 1, sizeof(shader), f);
+                int ok = n && feof(f) && !ferror(f);
+                fclose(f);
+                if (!ok)
+                    return 2;
+                c.CS = (D3D12_SHADER_BYTECODE){shader, n};
+            }
             OK(ID3D12Device_CreateComputePipelineState(dev, &c, &IID_ID3D12PipelineState, (void **)&pipeline));
             buf.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &buf,
@@ -242,9 +258,13 @@ static int pipeline_test(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Com
         OK(ID3D12Resource_Map(dest, 0, &r, (void **)&data));
         unsigned bad = 0;
         if (compute) {
-            for (unsigned i = 0; i < 64; ++i)
-                bad += data[i] != 0x40200000u + (default_cbv && i >= 7 ? 0 : seed + i * 17) * 19u + i +
-                                      (sparse ? i % 24 * 13 : 0);
+            for (unsigned i = 0; i < 64; ++i) {
+                unsigned expected = 0x40200000u + (default_cbv && i >= 7 ? 0 : seed + i * 17) * 19u + i +
+                                    (sparse ? i % 24 * 13 : 0);
+                bad += data[i] != (phi ? i + 1 : expected);
+            }
+            if (phi && !bad)
+                TRACE("D3D12_PHI_OK iterations=1..64");
             if (sparse && !bad)
                 TRACE("D3D12_SPARSE_OK constants=24 threads=64 spaces=3");
         } else {

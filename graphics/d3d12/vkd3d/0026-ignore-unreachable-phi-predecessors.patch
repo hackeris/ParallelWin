@@ -1,0 +1,27 @@
+--- a/subprojects/dxil-spirv/dxil_converter.cpp
++++ b/subprojects/dxil-spirv/dxil_converter.cpp
+@@ -4551,11 +4551,23 @@
+ 	unsigned count = instruction.getNumIncomingValues();
+ 	for (unsigned i = 0; i < count; i++)
+ 	{
++		// convert_function only emits blocks reachable from the entry.
++		// A PHI can still name an unreachable predecessor in the DXIL.
++		// Neither its edge nor its value exists in the emitted CFG.
++		auto itr = bb_map.find(instruction.getIncomingBlock(i));
++		if (itr == bb_map.end())
++			continue;
+ 		IncomingValue incoming = {};
+-		incoming.block = bb_map[instruction.getIncomingBlock(i)]->node;
++		incoming.block = itr->second->node;
+ 		auto *value = instruction.getIncomingValue(i);
+ 		incoming.id = get_id_for_value(value);
+ 		phi.incoming.push_back(incoming);
++	}
++
++	if (phi.incoming.empty())
++	{
++		LOGE("PHI has no reachable incoming block.\n");
++		return false;
+ 	}
+ 
+ 	block->ir.phi.push_back(std::move(phi));

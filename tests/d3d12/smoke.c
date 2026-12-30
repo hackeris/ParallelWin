@@ -263,6 +263,7 @@ int main(int argc, char **argv) {
         test_placed |= !strcmp(argv[i], "--placed");
         test_buffers |= !strcmp(argv[i], "--buffers");
         test_sparse |= !strcmp(argv[i], "--sparse");
+        test_phi |= !strcmp(argv[i], "--phi");
         test_large_heap |= !strcmp(argv[i], "--large-heap");
         test_storage |= test_large_heap || !strcmp(argv[i], "--storage");
         test_atlas |= !strcmp(argv[i], "--atlas");
