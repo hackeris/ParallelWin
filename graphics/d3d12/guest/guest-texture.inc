@@ -260,7 +260,8 @@ static void STDMETHODCALLTYPE Device_CreateShaderResourceView(ID3D12Device *This
                                                               D3D12_CPU_DESCRIPTOR_HANDLE descriptor) {
     uint32_t index;
     obj *heap = lookup_descriptor(descriptor.ptr, CPU_BASE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &index);
-    if (!heap || !kind_of(resource, PW12_IMAGE) || ((obj *)resource)->resource.desc.Flags ||
+    if (!heap || !kind_of(resource, PW12_IMAGE) ||
+        ((obj *)resource)->resource.desc.Format == DXGI_FORMAT_D32_FLOAT ||
         (desc && (desc->Format != ((obj *)resource)->resource.desc.Format ||
                   desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
                   desc->Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING ||

@@ -23,7 +23,13 @@
 #define PW12_MAX_BYTES 65536u
 #define PW12_MAX_READ (PW12_MAX_BYTES - 64u)
 #define PW12_MAX_COMMANDS 256u
-#define PW12_MAX_OBJECTS 192u
+/* DEVICE.a[1] requests a slot count, DEVICE.x confirms it. The daemon
+ * keeps legacy guests within their 192-slot table. The remaining slots
+ * in each namespace are reserved for CPU-only staging heaps. */
+#define PW12_LEGACY_OBJECTS 192u
+#define PW12_LEGACY_SLOTS 256u
+#define PW12_MAX_OBJECTS 768u
+#define PW12_OBJECT_SLOTS 1024u
 #define PW12_MAX_DIMENSION 4096u
 #define PW12_QUEUE_LIMIT 8u
 #define PW12_MAX_EVENT_SLOTS 64u
@@ -89,6 +95,8 @@ enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };
 #define PW12_PSO_BLEND (1u << 3)
 #define PW12_PSO_INDEPENDENT_BLEND (1u << 4)
 #define PW12_PSO_MRT (1u << 5)
+#define PW12_PSO_POINT (1u << 6)
+#define PW12_PSO_LINE (1u << 7)
 struct pw12_depth {
     uint32_t format, enabled, write_mask, comparison;
 };

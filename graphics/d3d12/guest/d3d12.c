@@ -39,12 +39,11 @@ typedef struct obj obj;
 #define DESCRIPTOR_BYTES (1u << DESCRIPTOR_SHIFT)
 static SRWLOCK transport_lock = SRWLOCK_INIT, device_lock = SRWLOCK_INIT;
 static obj *active_device;
-/* The low byte of an opaque object ID names its slot. Host allocations
- * use [0, PW12_MAX_OBJECTS); CPU-only descriptor heaps use the remaining
- * slots and never create or release a renderer object. */
-enum { DESCRIPTOR_SLOTS = 256 };
-static obj *descriptor_heaps[DESCRIPTOR_SLOTS], *mapped_buffers[PW12_MAX_OBJECTS];
-static uint32_t staging_generation[DESCRIPTOR_SLOTS - PW12_MAX_OBJECTS];
+/* All objects share the device's slot layout. Only the guest uses the
+ * upper staging range, which cannot collide with IDs from the daemon. */
+static unsigned object_slots = PW12_LEGACY_SLOTS, object_limit = PW12_LEGACY_OBJECTS;
+static obj *descriptor_heaps[PW12_OBJECT_SLOTS], *mapped_buffers[PW12_MAX_OBJECTS];
+static uint32_t staging_generation[PW12_OBJECT_SLOTS - PW12_MAX_OBJECTS];
 static _Atomic int pw_fault;
 struct obj {
     void *table;
@@ -277,11 +276,11 @@ static ULONG release(obj *v) {
     }
     if (refs)
         return refs;
-    BOOL staging = v->kind == PW12_HEAP && v->id % DESCRIPTOR_SLOTS >= PW12_MAX_OBJECTS;
+    BOOL staging = v->kind == PW12_HEAP && v->id % object_slots >= object_limit;
     if (v->kind == PW12_HEAP) {
         if (staging)
             AcquireSRWLockExclusive(&device_lock);
-        descriptor_heaps[v->id % DESCRIPTOR_SLOTS] = NULL;
+        descriptor_heaps[v->id % object_slots] = NULL;
         if (staging)
             ReleaseSRWLockExclusive(&device_lock);
         free_bytes(v->heap.bindings);
@@ -296,7 +295,7 @@ static ULONG release(obj *v) {
         free_bytes(v->list.commands);
     }
     if (v->kind == PW12_READBACK || v->kind == PW12_UPLOAD) {
-        mapped_buffers[v->id % 256] = NULL;
+        mapped_buffers[v->id % object_slots] = NULL;
         free_bytes(v->resource.data);
     }
     if (v->id && v->kind != PW12_DEVICE && !staging)
@@ -356,7 +355,7 @@ static HRESULT object_bytes(obj *dev, req r, void *table, const IID *exact, REFI
     r.id = dev->id;
     reply res;
     TRY(send_bytes(r, bytes, n, &res, NULL));
-    if (!res.id || res.id % 256 >= PW12_MAX_OBJECTS)
+    if (!res.id || res.id % object_slots >= object_limit)
         return LOST;
     obj *v = out ? alloc_bytes(sizeof(*v)) : NULL;
     if (!v) {
@@ -411,6 +410,7 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
         reply ret;
         req r = MAKE(PW12_DEVICE, 0);
         r.a[0] = minimum_level;
+        r.a[1] = PW12_OBJECT_SLOTS;
         hr = rpc(r, &ret);
         if (SUCCEEDED(hr)) {
             if (!out)
@@ -428,6 +428,8 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
                     v->refs = 1;
                     v->dev.nodes = ret.a[0];
                     v->dev.features = ret.a[5];
+                    object_slots = ret.x == PW12_OBJECT_SLOTS ? PW12_OBJECT_SLOTS : PW12_LEGACY_SLOTS;
+                    object_limit = ret.x == PW12_OBJECT_SLOTS ? PW12_MAX_OBJECTS : PW12_LEGACY_OBJECTS;
                     v->dev.sampled_blocks = ret.a[6];
                     v->dev.resource_views = ret.a[7] && ret.a[7] <= PW12_MAX_HEAP ? ret.a[7] : PW12_MAX_VIEWS;
                     memcpy(v->dev.strides, ret.a + 1, sizeof(v->dev.strides));
@@ -571,11 +573,12 @@ static HRESULT create_staging_heap(obj *dev, const D3D12_DESCRIPTOR_HEAP_DESC *d
     }
     v->heap.desc = *desc;
     AcquireSRWLockExclusive(&device_lock);
-    for (unsigned i = PW12_MAX_OBJECTS; i < DESCRIPTOR_SLOTS; ++i) {
-        uint32_t *gen = &staging_generation[i - PW12_MAX_OBJECTS];
-        if (descriptor_heaps[i] || *gen == 0xffffff)
+    for (unsigned i = object_limit; i < object_slots; ++i) {
+        uint32_t *gen = &staging_generation[i - object_limit];
+        if (descriptor_heaps[i] || *gen == UINT32_MAX / object_slots)
             continue;
-        init_child(v, dev, &table_DescriptorHeap, &IID_ID3D12DescriptorHeap, PW12_HEAP, (++*gen << 8) | i);
+        init_child(v, dev, &table_DescriptorHeap, &IID_ID3D12DescriptorHeap, PW12_HEAP,
+                   (++*gen * object_slots) | i);
         descriptor_heaps[i] = v;
         ReleaseSRWLockExclusive(&device_lock);
         *out = v;
@@ -625,7 +628,7 @@ static HRESULT STDMETHODCALLTYPE Device_CreateDescriptorHeap(ID3D12Device *This,
             return E_OUTOFMEMORY;
         }
         v->heap.desc = *desc;
-        descriptor_heaps[v->id % 256] = v;
+        descriptor_heaps[v->id % object_slots] = v;
     }
     return hr;
 }
@@ -633,7 +636,7 @@ static obj *lookup_descriptor(uint64_t ptr, uint64_t base, D3D12_DESCRIPTOR_HEAP
     uint32_t id = (uint32_t)(ptr >> DESCRIPTOR_SHIFT), offset = (uint32_t)(ptr & (DESCRIPTOR_BYTES - 1));
     if ((ptr >> (32 + DESCRIPTOR_SHIFT)) != (base >> (32 + DESCRIPTOR_SHIFT)))
         return NULL;
-    obj *heap = descriptor_heaps[id % DESCRIPTOR_SLOTS];
+    obj *heap = descriptor_heaps[id % object_slots];
     if (!heap || heap->id != id || heap->heap.desc.Type != type ||
         (base == GPU_BASE && !(heap->heap.desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)))
         return NULL;
@@ -685,7 +688,9 @@ static void STDMETHODCALLTYPE Device_CreateDepthStencilView(ID3D12Device *This, 
     heap->heap.attachments[index].read_only = desc && (desc->Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH);
 }
 static BOOL simple_resource(const D3D12_RESOURCE_DESC *d) {
-    return d && d->Width && d->Height && !d->Alignment && d->DepthOrArraySize == 1 &&
+    return d && d->Width && d->Height &&
+           (d->Alignment == 0 || d->Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) &&
+           d->DepthOrArraySize == 1 &&
            (d->MipLevels == 1 ||
             (d->Format == DXGI_FORMAT_D32_FLOAT && d->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)) &&
            d->SampleDesc.Count == 1 && !d->SampleDesc.Quality;
@@ -749,9 +754,9 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
             return UNSUPPORTED;
         if (initial_state != D3D12_RESOURCE_STATE_COPY_DEST &&
             initial_state != D3D12_RESOURCE_STATE_COPY_SOURCE &&
-            (sampled ? initial_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-                     : initial_state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
-                           initial_state != D3D12_RESOURCE_STATE_PRESENT))
+            initial_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
+            (sampled || (initial_state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                         initial_state != D3D12_RESOURCE_STATE_PRESENT)))
             return UNSUPPORTED;
         r.op = PW12_IMAGE;
         r.a[0] = (uint32_t)desc->Width;
@@ -1115,7 +1120,7 @@ static HRESULT submit_mapped(req request, const obj *list) {
             begin = index_view->offset + (uint64_t)c->a[2] * step;
             n = (uint64_t)c->a[0] * step;
         } else if (c->op == PW12_SET_TABLE) {
-            obj *heap = id % 256 < PW12_MAX_OBJECTS ? descriptor_heaps[id % 256] : NULL;
+            obj *heap = id % object_slots < object_limit ? descriptor_heaps[id % object_slots] : NULL;
             if (!heap || heap->id != id || c->aux >= heap->heap.desc.NumDescriptors)
                 return E_INVALIDARG;
             if (heap->heap.samplers) {
@@ -1147,8 +1152,8 @@ static HRESULT submit_mapped(req request, const obj *list) {
             n = UINT64_MAX;
         else
             continue;
-        unsigned slot = id % 256;
-        if (slot >= PW12_MAX_OBJECTS)
+        unsigned slot = id % object_slots;
+        if (slot >= object_limit)
             return E_INVALIDARG;
         obj *v = mapped_buffers[slot];
         if (!v || v->id != id || v->kind != PW12_UPLOAD)
@@ -1295,7 +1300,7 @@ static HRESULT STDMETHODCALLTYPE Resource_Map(ID3D12Resource *This, UINT sub_res
     if (data)
         *data = O->resource.data;
     O->resource.maps++;
-    mapped_buffers[O->id % 256] = O;
+    mapped_buffers[O->id % object_slots] = O;
     return S_OK;
 }
 static void STDMETHODCALLTYPE Resource_Unmap(ID3D12Resource *This, UINT sub_resource,
@@ -1314,7 +1319,7 @@ static void STDMETHODCALLTYPE Resource_Unmap(ID3D12Resource *This, UINT sub_reso
     } else if (!written_range || written_range->End > written_range->Begin)
         O->fault = E_NOTIMPL;
     if (!--O->resource.maps) {
-        mapped_buffers[O->id % 256] = NULL;
+        mapped_buffers[O->id % object_slots] = NULL;
         if (O->kind == PW12_READBACK) {
             free_bytes(O->resource.data);
             O->resource.data = NULL;

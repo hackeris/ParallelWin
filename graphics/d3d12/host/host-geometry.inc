@@ -149,8 +149,8 @@ static int pending_transfer(const struct slot *s, unsigned begin, unsigned end) 
         const struct slot *l = b->list;
         for (unsigned j = 0; j < l->saved_count; ++j) {
             const command *cmd = l->saved + j;
-            if (cmd->op == PW12_COPY_BUFFER && cmd->id % 256 == slot &&
-                slots[cmd->other % 256].kind == PW12_GEOMETRY && cmd->offset < end &&
+            if (cmd->op == PW12_COPY_BUFFER && cmd->id % PW12_OBJECT_SLOTS == slot &&
+                slots[cmd->other % PW12_OBJECT_SLOTS].kind == PW12_GEOMETRY && cmd->offset < end &&
                 cmd->offset + cmd->a[0] > begin)
                 return 1;
         }

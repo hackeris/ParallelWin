@@ -65,8 +65,8 @@ static HRESULT copy_samplers(obj *device, const struct pw12_view_write *layout, 
     BOOL changed = FALSE;
     for (UINT i = 0; i < count; ++i) {
         const struct pw12_view_write *entry = layout + i;
-        obj *src = descriptor_heaps[entry->binding.resource % DESCRIPTOR_SLOTS];
-        obj *dst = descriptor_heaps[entry->heap % DESCRIPTOR_SLOTS];
+        obj *src = descriptor_heaps[entry->binding.resource % object_slots];
+        obj *dst = descriptor_heaps[entry->heap % object_slots];
         struct pw12_sampler_write w = {entry->heap, entry->index, src->heap.samplers[entry->binding.offset]};
         if (dst->heap.desc.Flags) {
             if (memcmp(dst->heap.samplers + w.index, &w.sampler, sizeof(w.sampler)))
@@ -86,7 +86,7 @@ static HRESULT copy_samplers(obj *device, const struct pw12_view_write *layout, 
     if (SUCCEEDED(hr)) {
         for (UINT i = 0; i < count; ++i) {
             const struct pw12_sampler_write *w = batch + i;
-            obj *heap = descriptor_heaps[w->heap % DESCRIPTOR_SLOTS];
+            obj *heap = descriptor_heaps[w->heap % object_slots];
             heap->heap.samplers[w->index] = w->sampler;
         }
     }
@@ -106,7 +106,7 @@ static HRESULT copy_descriptors(obj *device, struct descriptor_ranges dst, struc
     BOOL changed = FALSE;
     for (UINT i = 0; i < count; ++i) {
         struct pw12_view_write w = writes[i];
-        obj *heap = descriptor_heaps[w.heap % DESCRIPTOR_SLOTS];
+        obj *heap = descriptor_heaps[w.heap % object_slots];
         if (!heap->heap.desc.Flags)
             continue;
         if (memcmp(heap->heap.bindings + w.index, &w.binding, sizeof(w.binding)))
@@ -121,7 +121,7 @@ static HRESULT copy_descriptors(obj *device, struct descriptor_ranges dst, struc
     }
     for (UINT i = 0; i < count; ++i) {
         const struct pw12_view_write *w = writes + i;
-        obj *heap = descriptor_heaps[w->heap % DESCRIPTOR_SLOTS];
+        obj *heap = descriptor_heaps[w->heap % object_slots];
         if (heap->heap.bindings)
             heap->heap.bindings[w->index] = w->binding;
         else {

@@ -329,7 +329,7 @@ static HRESULT validate_view(struct slot *heap, unsigned index, struct pw12_rang
         if (!pw12_cbv_range(binding.offset, binding.size) || binding.offset > resource->w ||
             binding.size > resource->w - binding.offset)
             return E_INVALIDARG;
-    } else if (!resource->sampled || binding.offset || binding.size)
+    } else if (resource->format == DXGI_FORMAT_D32_FLOAT || binding.offset || binding.size)
         return E_INVALIDARG;
     if (!heap->inflight || !memcmp(heap->views + index, &binding, sizeof(binding)))
         return S_OK;

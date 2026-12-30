@@ -1,0 +1,115 @@
+--- a/include/vkd3d_shader.h
++++ b/include/vkd3d_shader.h
+@@ -196,7 +196,8 @@
+     VKD3D_SHADER_INTERFACE_BINDLESS_CBV_AS_STORAGE_BUFFER   = 0x00000002u,
+     VKD3D_SHADER_INTERFACE_SSBO_OFFSET_BUFFER               = 0x00000004u,
+     VKD3D_SHADER_INTERFACE_TYPED_OFFSET_BUFFER              = 0x00000008u,
+-    VKD3D_SHADER_INTERFACE_DESCRIPTOR_QA_BUFFER             = 0x00000010u
++    VKD3D_SHADER_INTERFACE_DESCRIPTOR_QA_BUFFER             = 0x00000010u,
++    VKD3D_SHADER_INTERFACE_VERTEX_POINT_SIZE                = 0x00000020u
+ };
+ 
+ struct vkd3d_shader_interface_info
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -3697,6 +3697,13 @@
+ 
+         shader_interface.xfb_info = shader_stages[i].stage == xfb_stage ? &xfb_info : NULL;
+         shader_interface.stage = shader_stages[i].stage;
++        /* Direct3D rasterizes each point as one pixel. Vulkan requires an explicit
++         * PointSize write on every path out of a point-list vertex shader. */
++        shader_interface.flags &= ~VKD3D_SHADER_INTERFACE_VERTEX_POINT_SIZE;
++        if (shader_interface.stage == VK_SHADER_STAGE_VERTEX_BIT &&
++                desc->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT &&
++                !desc->gs.pShaderBytecode)
++            shader_interface.flags |= VKD3D_SHADER_INTERFACE_VERTEX_POINT_SIZE;
+         if (FAILED(hr = create_shader_stage(device,
+                 &graphics->stages[graphics->stage_count],
+                 shader_stages[i].stage, NULL, b, &desc->cached_pso, &shader_interface,
+--- a/libs/vkd3d-shader/spirv.c
++++ b/libs/vkd3d-shader/spirv.c
+@@ -10716,6 +10716,17 @@
+ {
+     vkd3d_dxbc_compiler_emit_offset_buffer(compiler);
+     vkd3d_dxbc_compiler_emit_push_constant_buffers(compiler);
++    if (compiler->shader_interface.flags & VKD3D_SHADER_INTERFACE_VERTEX_POINT_SIZE)
++    {
++        struct vkd3d_spirv_builder *builder = &compiler->spirv_builder;
++        uint32_t id = vkd3d_dxbc_compiler_emit_variable(compiler, &builder->global_stream,
++                SpvStorageClassOutput, VKD3D_TYPE_FLOAT, 1);
++
++        vkd3d_spirv_add_iface_variable(builder, id);
++        vkd3d_spirv_build_op_decorate1(builder, id, SpvDecorationBuiltIn, SpvBuiltInPointSize);
++        vkd3d_spirv_build_op_store(builder, id,
++                vkd3d_dxbc_compiler_get_constant_float(compiler, 1.0f), SpvMemoryAccessMaskNone);
++    }
+ }
+ 
+ static bool is_dcl_instruction(enum VKD3D_SHADER_INSTRUCTION_HANDLER handler_idx)
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -837,6 +837,8 @@
+     dxil_spv_converter_set_cbv_remapper(converter, dxil_cbv_remap, &remap_userdata);
+ 
+     dxil_spv_converter_set_vertex_input_remapper(converter, dxil_input_remap, (void *)shader_interface_info);
++    if (shader_interface_info->flags & VKD3D_SHADER_INTERFACE_VERTEX_POINT_SIZE)
++        dxil_spv_converter_enable_vertex_point_size(converter);
+ 
+     if (shader_interface_info->xfb_info)
+         dxil_spv_converter_set_stream_output_remapper(converter, dxil_output_remap, (void *)shader_interface_info->xfb_info);
+--- a/subprojects/dxil-spirv/dxil_spirv_c.h
++++ b/subprojects/dxil-spirv/dxil_spirv_c.h
+@@ -505,6 +505,7 @@
+ 		dxil_spv_sampler_remapper_cb remapper,
+ 		void *userdata);
+ 
++DXIL_SPV_PUBLIC_API void dxil_spv_converter_enable_vertex_point_size(dxil_spv_converter converter);
+ DXIL_SPV_PUBLIC_API void dxil_spv_converter_set_root_constant_word_count(dxil_spv_converter converter,
+                                                                          unsigned num_words);
+ 
+--- a/subprojects/dxil-spirv/dxil_spirv_c.cpp
++++ b/subprojects/dxil-spirv/dxil_spirv_c.cpp
+@@ -23,6 +23,7 @@
+ #include "llvm_bitcode_parser.hpp"
+ #include "logging.hpp"
+ #include "spirv_module.hpp"
++#include "SpvBuilder.h"
+ #include <new>
+ 
+ using namespace dxil_spv;
+@@ -320,6 +321,7 @@
+ 	Vector<std::unique_ptr<OptionBase>> options;
+ 
+ 	Vector<DescriptorTableEntry> local_entries;
++	bool vertex_point_size = false;
+ 	bool active_table = false;
+ 	bool uses_subgroup_size = false;
+ 	uint32_t workgroup_size[3] = {};
+@@ -527,6 +529,15 @@
+ 	}
+ 
+ 	{
++		if (converter->vertex_point_size)
++		{
++			auto &builder = module.get_builder();
++			auto id = module.create_variable(spv::StorageClassOutput, builder.makeFloatType(32));
++			builder.addDecoration(id, spv::DecorationBuiltIn, spv::BuiltInPointSize);
++			builder.setBuildPoint(module.get_entry_function()->getEntryBlock());
++			builder.createStore(builder.makeFloatConstant(1.0f), id);
++		}
++
+ 		dxil_spv::CFGStructurizer structurizer(entry_point.entry, *entry_point.node_pool, module);
+ 		structurizer.run();
+ 		module.emit_entry_point_function_body(structurizer);
+@@ -584,6 +595,11 @@
+ {
+ 	converter->remapper.sampler_remapper = remapper;
+ 	converter->remapper.sampler_userdata = userdata;
++}
++
++void dxil_spv_converter_enable_vertex_point_size(dxil_spv_converter converter)
++{
++	converter->vertex_point_size = true;
+ }
+ 
+ void dxil_spv_converter_set_root_constant_word_count(dxil_spv_converter converter, unsigned num_words)

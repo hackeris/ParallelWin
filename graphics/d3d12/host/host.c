@@ -55,7 +55,7 @@ struct slot {
     uint64_t bytes, serial;
     uint32_t root, param_count, param_type[PW12_MAX_PARAMETERS], initial_pso, element_end;
     uint32_t saved_count, saved_capacity;
-    unsigned sampled;
+    unsigned sampled, topology;
     unsigned table_mask, table_resource[PW12_MAX_PARAMETERS], table_count[PW12_MAX_PARAMETERS];
     unsigned constant_words, cbv_mask, graphics_only_cbv;
     uint8_t constant_start[PW12_MAX_PARAMETERS], constant_size[PW12_MAX_PARAMETERS];
@@ -83,6 +83,7 @@ struct batch {
     } views[PW12_MAX_COMMANDS];
 };
 static struct slot slots[PW12_MAX_OBJECTS];
+static unsigned object_limit = PW12_LEGACY_OBJECTS;
 static struct batch batches[PW12_QUEUE_LIMIT];
 static ID3D12Device *device;
 static unsigned sampled_blocks, resource_views, root_word_limit;
@@ -239,6 +240,8 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
             return FAILED(hr) ? hr : E_FAIL;
         if (!pw_supported())
             return OUT_OF_SCOPE;
+        if (r->a[1] == PW12_OBJECT_SLOTS)
+            object_limit = PW12_MAX_OBJECTS;
         sampled_blocks = query_blocks(gpa);
         VkInstance instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
         PFN_vkGetPhysicalDeviceProperties properties =
@@ -255,6 +258,7 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
             resource_views = PW12_MAX_HEAP;
     }
     out->id = 1;
+    out->x = object_limit == PW12_MAX_OBJECTS ? PW12_OBJECT_SLOTS : PW12_LEGACY_SLOTS;
     out->a[0] = ID3D12Device_GetNodeCount(device);
     out->a[5] = PW12_BATCHED_EXECUTE | PW12_BATCHED_ROWS | PW12_TYPED_RTV | PW12_DEPTH_MIPS | PW12_FENCE_GROUPS;
     out->a[6] = sampled_blocks;
@@ -266,19 +270,21 @@ static HRESULT init_device(PFN_vkGetInstanceProcAddr gpa, const request *r, resp
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {
-    if (id % 256 >= PW12_MAX_OBJECTS)
+    if (id % PW12_OBJECT_SLOTS >= object_limit)
         return NULL;
-    struct slot *s = slots + (id % 256);
-    return s->as.com && !s->released && s->generation == id / 256 && (!kind || s->kind == kind) ? s : NULL;
+    struct slot *s = slots + (id % PW12_OBJECT_SLOTS);
+    return s->as.com && !s->released && s->generation == id / PW12_OBJECT_SLOTS && (!kind || s->kind == kind)
+               ? s
+               : NULL;
 }
 static struct slot *reserve(unsigned kind, uint32_t *id) {
-    for (unsigned i = 0; i < PW12_MAX_OBJECTS; ++i) {
+    for (unsigned i = 0; i < object_limit; ++i) {
         struct slot *s = &slots[i];
-        if (s->as.com || s->generation >= 0xffffff)
+        if (s->as.com || s->generation >= UINT32_MAX / PW12_OBJECT_SLOTS)
             continue;
         uint32_t generation = s->generation + 1;
         *s = (struct slot){.generation = generation, .kind = kind};
-        *id = (generation << 8) | i;
+        *id = generation * PW12_OBJECT_SLOTS + i;
         return s;
     }
     return NULL;
@@ -315,7 +321,7 @@ static void collect(void) {
             continue;
         if (ID3D12Fence_GetCompletedValue(b->queue->retire) < b->serial)
             continue;
-        for (unsigned j = 0; j < PW12_MAX_OBJECTS; ++j)
+        for (unsigned j = 0; j < object_limit; ++j)
             if (b->pinned[j]) {
                 struct slot *s = slots + j;
                 if (!--s->inflight && s->released)
@@ -399,9 +405,9 @@ static HRESULT new_resource(const request *r, struct slot *s) {
             }
         } else {
             if (s->state != D3D12_RESOURCE_STATE_COPY_DEST && s->state != D3D12_RESOURCE_STATE_COPY_SOURCE &&
-                (s->sampled ? s->state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-                            : s->state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
-                                  s->state != D3D12_RESOURCE_STATE_PRESENT))
+                s->state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
+                (s->sampled ||
+                 (s->state != D3D12_RESOURCE_STATE_RENDER_TARGET && s->state != D3D12_RESOURCE_STATE_PRESENT)))
                 return E_INVALIDARG;
             if (s->sampled)
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -545,7 +551,8 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
 }
 static int valid_transition(uint32_t state) {
     return state == D3D12_RESOURCE_STATE_RENDER_TARGET || state == D3D12_RESOURCE_STATE_COPY_SOURCE ||
-           state == D3D12_RESOURCE_STATE_COPY_DEST || state == D3D12_RESOURCE_STATE_PRESENT;
+           state == D3D12_RESOURCE_STATE_COPY_DEST || state == D3D12_RESOURCE_STATE_PRESENT ||
+           state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 }
 /* The command replay cache excludes mutable upload data. Validate every
  * referenced range before the first write, including on repeated executes. */
@@ -662,7 +669,7 @@ static HRESULT submit_recording(const request *r, const command *cmds, struct sl
     b->queue = q;
     b->list = l;
     b->serial = ++q->serial;
-    for (unsigned i = 0; i < PW12_MAX_OBJECTS; ++i)
+    for (unsigned i = 0; i < object_limit; ++i)
         if (b->pinned[i]) {
             slots[i].inflight++;
             slots[i].state = slots[i].kind == PW12_GEOMETRY ? D3D12_RESOURCE_STATE_COMMON : states[i];
@@ -717,7 +724,7 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     if (!b)
         return STILL_DRAWING;
     uint32_t states[PW12_MAX_OBJECTS];
-    for (unsigned i = 0; i < PW12_MAX_OBJECTS; ++i)
+    for (unsigned i = 0; i < object_limit; ++i)
         states[i] = slots[i].state;
     memset(b, 0, sizeof(*b));
     b->pinned[q - slots] = b->pinned[l - slots] = b->pinned[allocator - slots] = 1;
@@ -976,7 +983,7 @@ ABI void ParallelWinD3D12ShutdownV1(void) {
         pw12_present_shutdown();
     for (unsigned i = 0; i < PW12_MAX_EVENT_SLOTS; ++i)
         release_completion(completions + i);
-    for (unsigned i = 0; i < PW12_MAX_OBJECTS; ++i)
+    for (unsigned i = 0; i < object_limit; ++i)
         discard(slots + i);
     if (device)
         ID3D12Device_Release(device);

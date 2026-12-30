@@ -66,9 +66,10 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
         desc->PS.BytecodeLength > PW12_MAX_READ - desc->VS.BytecodeLength || desc->DS.BytecodeLength ||
         desc->HS.BytecodeLength || desc->GS.BytecodeLength || desc->StreamOutput.NumEntries ||
         desc->StreamOutput.NumStrides || desc->InputLayout.NumElements > PW12_MAX_INPUT ||
-        desc->IBStripCutValue || desc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ||
-        !desc->NumRenderTargets || desc->NumRenderTargets > 2 || desc->SampleDesc.Count != 1 ||
-        desc->SampleDesc.Quality || desc->NodeMask > 1 ||
+        desc->IBStripCutValue || desc->PrimitiveTopologyType < D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
+        desc->PrimitiveTopologyType > D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || !desc->NumRenderTargets ||
+        desc->NumRenderTargets > 2 || desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality ||
+        desc->NodeMask > 1 ||
         (desc->DSVFormat != DXGI_FORMAT_UNKNOWN && desc->DSVFormat != DXGI_FORMAT_D32_FLOAT) ||
         (desc->DepthStencilState.DepthEnable && desc->DSVFormat == DXGI_FORMAT_UNKNOWN) ||
         desc->DepthStencilState.StencilEnable || desc->BlendState.AlphaToCoverageEnable ||
@@ -88,6 +89,10 @@ static HRESULT STDMETHODCALLTYPE Device_CreateGraphicsPipelineState(
     r.a[3] = (unsigned)desc->PS.BytecodeLength;
     r.a[4] = desc->RasterizerState.CullMode;
     r.a[5] = !!desc->RasterizerState.FrontCounterClockwise | ((!!desc->RasterizerState.DepthClipEnable) << 1);
+    if (desc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE)
+        r.a[5] |= PW12_PSO_LINE;
+    if (desc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT)
+        r.a[5] |= PW12_PSO_POINT;
     r.a[6] = desc->SampleMask;
     r.a[7] = desc->BlendState.RenderTarget[0].RenderTargetWriteMask;
     r.x = desc->NodeMask;

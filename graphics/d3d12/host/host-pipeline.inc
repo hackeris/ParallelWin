@@ -121,8 +121,9 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
         r->y * sizeof(struct pw12_element) + extra != bytes - r->a[2] - r->a[3] || !dxbc(payload, r->a[2], 0) ||
         !dxbc(payload + r->a[2], r->a[3], 0) || r->a[4] < D3D12_CULL_MODE_NONE ||
         r->a[4] > D3D12_CULL_MODE_BACK ||
-        (r->a[5] & ~(3u | PW12_PSO_DEPTH | PW12_PSO_BLEND | PW12_PSO_INDEPENDENT_BLEND | PW12_PSO_MRT)) ||
-        r->a[7] > 15)
+        (r->a[5] & ~(3u | PW12_PSO_DEPTH | PW12_PSO_BLEND | PW12_PSO_INDEPENDENT_BLEND | PW12_PSO_MRT |
+                     PW12_PSO_POINT | PW12_PSO_LINE)) ||
+        ((r->a[5] & PW12_PSO_POINT) && (r->a[5] & PW12_PSO_LINE)) || r->a[7] > 15)
         return E_INVALIDARG;
     s->format = r->a[1];
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p = {.pRootSignature = root->as.root, .NodeMask = (UINT)r->x};
@@ -197,7 +198,10 @@ static HRESULT pipeline_create(const request *r, struct slot *s, const uint8_t *
     p.RasterizerState.FrontCounterClockwise = (r->a[5] & 1) != 0;
     p.RasterizerState.DepthClipEnable = (r->a[5] & 2) != 0;
     p.SampleMask = r->a[6];
-    p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    p.PrimitiveTopologyType = (r->a[5] & PW12_PSO_LINE)    ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                              : (r->a[5] & PW12_PSO_POINT) ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                                                           : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    s->topology = p.PrimitiveTopologyType;
     p.NumRenderTargets = s->second_format ? 2 : 1;
     p.RTVFormats[0] = (DXGI_FORMAT)s->format;
     p.SampleDesc.Count = 1;
@@ -274,9 +278,21 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         st->scissor = 1;
         return S_OK;
     case PW12_TOPOLOGY:
-        if (c->a[0] != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+        switch (c->a[0]) {
+        case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
+            st->topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+            break;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+        case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
+            st->topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+            break;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
+            st->topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            break;
+        default:
             return OUT_OF_SCOPE;
-        st->topology = 1;
+        }
         return S_OK;
     case PW12_SET_HEAP:
         if ((c->id && (!s || s->kind != PW12_HEAP || !s->views)) ||
@@ -315,7 +331,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
                 continue;
             }
             struct slot *view = get(s->views[c->aux + i].resource, st->graphics->table_resource[param]);
-            if (!view || (view->kind == PW12_IMAGE && !view->sampled))
+            if (!view || (view->kind == PW12_IMAGE && view->format == DXGI_FORMAT_D32_FLOAT))
                 return E_INVALIDARG;
             st->tables[param].view[i] = view;
             b->pinned[view - slots] = 1;
@@ -403,7 +419,7 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (!st->pso || st->pso->kind != PW12_GRAPHICS || !st->graphics ||
             get(st->pso->root, PW12_ROOT) != st->graphics || !st->rtv || st->rtv_format != st->pso->format ||
             states[st->rtv - slots] != D3D12_RESOURCE_STATE_RENDER_TARGET || !st->viewport || !st->scissor ||
-            !st->topology)
+            st->topology != st->pso->topology)
             return E_INVALIDARG;
         if (st->second_format != st->pso->second_format ||
             (st->second && states[st->second - slots] != D3D12_RESOURCE_STATE_RENDER_TARGET))
@@ -599,7 +615,7 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
         break;
     }
     case PW12_TOPOLOGY:
-        ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, (D3D12_PRIMITIVE_TOPOLOGY)c->a[0]);
         break;
     case PW12_SET_HEAP: {
         ID3D12DescriptorHeap *heaps[2];
