@@ -1,0 +1,44 @@
+diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
+--- a/kernel/src/win32k/dxgk.cpp
++++ b/kernel/src/win32k/dxgk.cpp
+@@ -381,7 +381,7 @@
+ }
+ 
+ // --- the display configuration (wingdi.h, DISPLAYCONFIG_*): one path, from the adapter's source 0
+-// to its target 0 ---
++// to its attached target ---
+ 
+ // NtUserGetDisplayConfigBufferSizes(flags, paths*): user32 makes the number of modes of it
+ NTSYS(NtUserGetDisplayConfigBufferSizes) {
+@@ -476,11 +476,26 @@
+         if (size < 0x114) return st::INVALID_PARAMETER;
+         put(p + 0x14, gpu ? u"\\\\?\\ROOT#PocketNT#0000" : u"\\\\?\\ROOT#BasicRender#0000");
+         return st::SUCCESS;
+-    case 9:  // GET_ADVANCED_COLOR_INFO {flags, encoding: RGB, bits a channel}
+-        if (size < 0x20) return st::INVALID_PARAMETER;
+-        gp<u32>(p + 0x14)[0] = gp<u32>(p + 0x14)[1] = 0;
+-        gp<u32>(p + 0x14)[2] = 8;
+-        return st::SUCCESS;
++    case 9:   // GET_ADVANCED_COLOR_INFO
++    case 11:  // GET_SDR_WHITE_LEVEL
++    case 15: {  // GET_ADVANCED_COLOR_INFO_2
++        if (*gp<u32>(p + 8) != display_luid() || *gp<u32>(p + 0x10) != kTarget)
++            return st::INVALID_PARAMETER;
++        // Windows sees the virtual sRGB desktop, independent of the
++        // physical panel. It has no HDR or wide-gamut mode to enable.
++        if (type == 11) {
++            if (size < 0x18) return st::INVALID_PARAMETER;
++            *gp<u32>(p + 0x14) = 1000;  // unity in thousandths of the 80-nit SDR reference
++            return st::SUCCESS;
++        }
++        if (size < (type == 15 ? 0x24u : 0x20u)) return st::INVALID_PARAMETER;
++        auto* info = gp<u32>(p + 0x14);
++        info[0] = 0;  // no advanced color flags
++        info[1] = 0;  // DISPLAYCONFIG_COLOR_ENCODING_RGB
++        info[2] = 8;
++        if (type == 15) info[3] = 0;  // DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR
++        return st::SUCCESS;
++    }
+     case -21:  // to DXGI: the adapter, first as the one that shows, then as the one that draws
+         if (size < 0x808) return st::INVALID_PARAMETER;
+         std::memset(gp<void>(p + 0x14), 0, size - 0x14);
