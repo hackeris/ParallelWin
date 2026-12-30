@@ -1,15 +1,31 @@
-static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant) {
-    static const char *const labels[] = {"vertex",        "texture 1.0", "texture 1.1",    "constant 1.0",
-                                         "constant 1.1",  "indexed16",   "indexed32",      "depth LESS",
-                                         "depth GREATER", "blend alpha", "blend add mask", "blend dynamic",
-                                         "blend min max"};
-    const char *label = labels[variant];
-    int textured = variant == 1 || variant == 2;
-    int constant = variant == 3 || variant == 4 ? variant - 2 : 0;
-    int indexed = variant == 5 || variant == 6;
-    int with_depth = variant == 7 || variant == 8;
-    int reversed = variant == 8;
-    enum blend_test blend = variant >= 9 ? (enum blend_test)(variant - 8) : BLEND_NONE;
+struct draw_case {
+    const char *label;
+    unsigned texture, constant, index_bits, depth, geometry;
+    enum blend_test blend;
+};
+static const struct draw_case draw_cases[] = {{.label = "vertex"},
+                                              {.label = "texture 1.0", .texture = 1},
+                                              {.label = "texture 1.1", .texture = 2},
+                                              {.label = "constant 1.0", .constant = 1},
+                                              {.label = "constant 1.1", .constant = 2},
+                                              {.label = "indexed16", .index_bits = 16},
+                                              {.label = "indexed32", .index_bits = 32},
+                                              {.label = "depth LESS", .depth = 1},
+                                              {.label = "depth GREATER", .depth = 2},
+                                              {.label = "blend alpha", .blend = BLEND_ALPHA},
+                                              {.label = "blend add mask", .blend = BLEND_ADD_MASK},
+                                              {.label = "blend dynamic", .blend = BLEND_DYNAMIC},
+                                              {.label = "blend min max", .blend = BLEND_MIN_MAX},
+                                              {.label = "DEFAULT vertex", .geometry = 1},
+                                              {.label = "DEFAULT indexed16", .geometry = 1, .index_bits = 16},
+                                              {.label = "DEFAULT indexed32", .geometry = 1, .index_bits = 32}};
+static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, const struct draw_case *test) {
+    const char *label = test->label;
+    int textured = test->texture, constant = test->constant, indexed = test->index_bits,
+        with_depth = test->depth;
+    int reversed = with_depth == 2;
+    enum blend_test blend = test->blend;
+    struct geometry_test geometry = {0};
     struct depth_test depth = {0};
     struct index_test indices = {0};
     struct constant_test constants = {0};
@@ -27,7 +43,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
     if (constant) {
         OK(constant_signature(&blob, constant));
     } else if (textured) {
-        OK(texture_signature(&blob, variant));
+        OK(texture_signature(&blob, textured));
     } else {
         OK(serialize(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
     }
@@ -128,7 +144,7 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
     }
     if (indexed) {
         quad_vertices(vertices);
-        if (create_indices(dev, &indices, variant == 6))
+        if (create_indices(dev, &indices, indexed == 32))
             return 2;
     }
     if (textured)
@@ -151,26 +167,44 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
         return 2;
     D3D12_VERTEX_BUFFER_VIEW vb = {ID3D12Resource_GetGPUVirtualAddress(upload), (UINT)buffer.Width,
                                    sizeof(vertices[0])};
+    if (test->geometry && create_geometry(dev, &geometry, &vb, &indices))
+        return 2;
     D3D12_VIEWPORT vp = {0, 0, w, height, 0, 1};
     D3D12_RECT sc = {1, 1, w - 1, height - 1};
     h.ptr += stride;
-    unsigned errors = 0, frames = constant || indexed || with_depth ? 3 : 1;
+    unsigned errors = 0, frames = constant || indexed || with_depth || test->geometry ? 3 : 1;
     for (unsigned frame = 0; frame < frames; frame++) {
-        if (indices.mapped)
+        if (test->geometry && indexed == 32 && frame) {
+            if (frame == 1) {
+                /* Overwrite just one staging index with an invalid value.
+                 * No GPU copy occurs, so the original DEFAULT indices must
+                 * still pass validation and produce the original pixels. */
+                D3D12_RANGE written = {108, 112};
+                memset(indices.mapped + written.Begin, 0xff, 4);
+                ID3D12Resource_Unmap(indices.upload, 0, &written);
+            } else {
+                OK(ID3D12Resource_Map(indices.upload, 0, &none, (void **)&indices.mapped));
+                set_indices(&indices, 1);
+                ID3D12Resource_Unmap(indices.upload, 0, NULL);
+            }
+            indices.mapped = NULL;
+        } else if (indices.mapped)
             set_indices(&indices, frame);
         if (constant)
             update_constant(dev, &constants, constant, frame);
-        if (!frame || constant == 2) {
+        if (!frame || constant == 2 || test->geometry) {
             if (frame) {
                 OK(ID3D12CommandAllocator_Reset(allocator));
                 OK(ID3D12GraphicsCommandList_Reset(list, allocator, pso));
             }
+            if (test->geometry)
+                upload_geometry(list, &geometry, upload, vb.SizeInBytes, &indices, frame);
             ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
             if (constant) {
                 ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &constants.heap);
                 ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, constants.handle);
             }
-            if (textured && prepare_texture(dev, list, &texture, variant))
+            if (textured && prepare_texture(dev, list, &texture, textured))
                 return 2;
             ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
             ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
@@ -184,10 +218,21 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
                 draw_dynamic_blend(list, &sc);
             else if (with_depth)
                 draw_depth(list, &depth, h, &sc);
-            else if (indexed)
+            else if (test->geometry && indexed && frame == 1) {
+                /* Splitting the draw changes the two index windows. The
+                 * previous frame's cached bounds cannot hide stale data. */
+                ID3D12GraphicsCommandList_IASetIndexBuffer(list, &indices.view);
+                ID3D12GraphicsCommandList_DrawIndexedInstanced(list, 3, 2, 3, indices.base, 7);
+                ID3D12GraphicsCommandList_DrawIndexedInstanced(list, 3, 2, 6, indices.base, 7);
+            } else if (indexed)
                 draw_indices(list, &indices);
             else
                 ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+            if (geometry.read) {
+                unsigned step = indexed / 8;
+                ID3D12GraphicsCommandList_CopyBufferRegion(list, geometry.read, 16, geometry.buffer,
+                                                           IB_OFFSET + 3 * step, 6 * step);
+            }
             D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                         .Transition = {.pResource = color[1],
                                                        .Subresource = 0,
@@ -225,6 +270,16 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
         }
         OK(ID3D12Fence_SetEventOnCompletion(fence, fence_value, NULL));
 
+        if (test->geometry && !frame) {
+            ID3D12Resource_Release(upload);
+            upload = NULL;
+            if (indexed == 16) {
+                ID3D12Resource_Release(indices.upload);
+                indices.upload = NULL;
+            }
+        }
+        if (geometry.read && check_geometry(&geometry, &indices, frame))
+            return 2;
         D3D12_RANGE read = {0, (SIZE_T)bytes};
         OK(ID3D12Resource_Map(dest, 0, &read, &data));
 
@@ -232,7 +287,8 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
             for (unsigned x = 0; x < w; ++x) {
                 uint32_t value = ((const uint32_t *)data)[y * (dst.PlacedFootprint.Footprint.RowPitch / 4) + x];
                 uint32_t expected = (!x || !y || x == w - 1 || y == height - 1) ? 0xffff0000u : 0xff00ffffu;
-                if (indices.mapped && frame == 1 && x && y && x < w - 1 && y < height - 1)
+                if (indexed == 32 && frame == (test->geometry ? 2u : 1u) && x && y && x < w - 1 &&
+                    y < height - 1)
                     expected = 0xffffff00u;
                 if (with_depth && x >= w / 2 && y && x < w - 1 && y < height - 1)
                     expected = 0xff00ff00u;
@@ -268,7 +324,12 @@ static int vertex_test(ID3D12Device *dev, ID3D12CommandQueue *queue, int variant
     ID3D12Resource_Release(color[1]);
     ID3D12Resource_Release(color[0]);
     ID3D12Resource_Release(dest);
-    ID3D12Resource_Release(upload);
+    if (geometry.read)
+        ID3D12Resource_Release(geometry.read);
+    if (geometry.buffer)
+        ID3D12Resource_Release(geometry.buffer);
+    if (upload)
+        ID3D12Resource_Release(upload);
     ID3D12DescriptorHeap_Release(heap);
     ID3D12Fence_Release(fence);
     ID3D12PipelineState_Release(pso);

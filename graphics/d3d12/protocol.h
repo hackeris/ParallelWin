@@ -25,6 +25,7 @@
  * Transfer it in bounded messages without changing the transport ABI. */
 #define PW12_MAX_UPLOAD (PW12_MAX_DIMENSION * PW12_MAX_DIMENSION * 4u)
 #define PW12_MAX_VIEWS 1024u
+#define PW12_MAX_GEOMETRY_RANGES 1024u
 enum pw12_op {
     PW12_DEVICE = 1,
     PW12_QUEUE,
@@ -54,7 +55,9 @@ enum pw12_op {
     PW12_FENCE_ARM,
     PW12_FENCE_EVENTS,
     PW12_WRITE_SRV,
-    PW12_WRITE_CBV
+    PW12_WRITE_CBV,
+    /* DEFAULT buffer without UAV flags. x is its size and a[0] the initial state. */
+    PW12_GEOMETRY
 };
 enum pw12_heap_kind { PW12_HEAP_RTV, PW12_HEAP_VIEWS, PW12_HEAP_DSV };
 enum pw12_image_kind { PW12_COLOR, PW12_SAMPLED, PW12_DEPTH };

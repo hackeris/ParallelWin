@@ -614,7 +614,10 @@ static HRESULT STDMETHODCALLTYPE Device_CreateCommittedResource(
                  initial_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
                  desc->Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
             r.op = PW12_BUFFER;
-        else
+        else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && !desc->Flags) {
+            r.op = PW12_GEOMETRY;
+            r.a[0] = initial_state;
+        } else
             return UNSUPPORTED;
         r.x = desc->Width;
     } else
@@ -777,7 +780,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_ResourceBarrier(ID3D12Graphics
         if (b->Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b->Flags ||
             (b->Transition.Subresource &&
              b->Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
-            (!kind_of(b->Transition.pResource, PW12_IMAGE) && !kind_of(b->Transition.pResource, PW12_BUFFER))) {
+            (!kind_of(b->Transition.pResource, PW12_IMAGE) && !kind_of(b->Transition.pResource, PW12_BUFFER) &&
+             !kind_of(b->Transition.pResource, PW12_GEOMETRY))) {
             O->fault = E_INVALIDARG;
             return;
         }

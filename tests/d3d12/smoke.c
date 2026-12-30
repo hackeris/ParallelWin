@@ -29,6 +29,7 @@ static FILE *logfile;
 #include "texture-test.inc"
 #include "constant-test.inc"
 #include "index-test.inc"
+#include "geometry-test.inc"
 #include "depth-test.inc"
 #include "blend-test.inc"
 #include "vertex-test.inc"
@@ -170,8 +171,8 @@ static int exercise(create_fn create) {
     int pipeline_rc = pipeline_test(dev, queue, allocator, list, fence, rtv);
     if (pipeline_rc)
         return pipeline_rc;
-    for (int variant = 0; variant < 13; variant++) {
-        int rc = vertex_test(dev, queue, variant);
+    for (unsigned i = 0; i < sizeof(draw_cases) / sizeof(*draw_cases); ++i) {
+        int rc = vertex_test(dev, queue, draw_cases + i);
         if (rc)
             return rc;
     }

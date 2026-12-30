@@ -58,13 +58,15 @@ struct slot {
     unsigned depth_format, depth_writes;
     struct pw12_range *views;
     struct index_bounds *index_cache;
+    struct ranges *ranges;
+    struct upload_source *origin;
     command *saved;
     ID3D12Fence *retire;
     int released;
 };
 struct batch {
     uint64_t serial;
-    struct slot *queue;
+    struct slot *queue, *list;
     uint8_t pinned[PW12_MAX_OBJECTS];
     unsigned view_count;
     struct {
@@ -168,6 +170,7 @@ static struct slot *reserve(unsigned kind, uint32_t *id) {
     }
     return NULL;
 }
+#include "host-geometry.inc"
 static void discard(struct slot *s) {
     if (!s->as.com)
         return;
@@ -177,6 +180,13 @@ static void discard(struct slot *s) {
     free(s->saved);
     free(s->views);
     free(s->index_cache);
+    release_ranges(s->ranges);
+    if (s->origin) {
+        /* Transfer the live-byte charge to the retained staging allocation. */
+        s->origin->charge = s->bytes;
+        s->bytes = 0;
+        release_source(s->origin);
+    }
     allocated -= s->bytes;
     *s = (struct slot){.generation = s->generation};
 }
@@ -273,11 +283,14 @@ static HRESULT new_resource(const request *r, struct slot *s) {
             return E_INVALIDARG;
         bytes = ((uint64_t)s->w * s->h * 4u + 65535) & ~65535ull;
     } else {
-        if (!r->x || r->x > (s->kind == PW12_UPLOAD ? PW12_MAX_UPLOAD : PW12_MAX_READ))
+        int geometry = s->kind == PW12_GEOMETRY;
+        if (!r->x || r->x > ((geometry || s->kind == PW12_UPLOAD) ? PW12_MAX_UPLOAD : PW12_MAX_READ))
             return E_INVALIDARG;
-        heap.Type = s->kind == PW12_UPLOAD   ? D3D12_HEAP_TYPE_UPLOAD
-                    : s->kind == PW12_BUFFER ? D3D12_HEAP_TYPE_DEFAULT
-                                             : D3D12_HEAP_TYPE_READBACK;
+        if (geometry && !valid_geometry_state(r->a[0]))
+            return OUT_OF_SCOPE;
+        heap.Type = s->kind == PW12_UPLOAD     ? D3D12_HEAP_TYPE_UPLOAD
+                    : s->kind == PW12_READBACK ? D3D12_HEAP_TYPE_READBACK
+                                               : D3D12_HEAP_TYPE_DEFAULT;
         desc = (D3D12_RESOURCE_DESC){.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
                                      .Width = r->x,
                                      .Height = 1,
@@ -285,7 +298,8 @@ static HRESULT new_resource(const request *r, struct slot *s) {
                                      .MipLevels = 1,
                                      .SampleDesc = {1, 0},
                                      .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-        s->state = s->kind == PW12_UPLOAD   ? D3D12_RESOURCE_STATE_GENERIC_READ
+        s->state = geometry                 ? r->a[0]
+                   : s->kind == PW12_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ
                    : s->kind == PW12_BUFFER ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                                             : D3D12_RESOURCE_STATE_COPY_DEST;
         if (s->kind == PW12_BUFFER)
@@ -354,6 +368,7 @@ static HRESULT create_child(const request *r, struct slot *s, const uint8_t *pay
     case PW12_READBACK:
     case PW12_BUFFER:
     case PW12_UPLOAD:
+    case PW12_GEOMETRY:
         return new_resource(r, s);
     case PW12_HEAP: {
         s->w = r->a[1] ? r->a[1] : 1;
@@ -434,105 +449,9 @@ static HRESULT reset_list(struct slot *list, uint32_t allocator, uint32_t pso, u
     list->serial = serial;
     return S_OK;
 }
-static HRESULT execute(const request *r, const command *cmds, const uint8_t *updates) {
-    struct slot *q = get(r->id, PW12_QUEUE), *l = get(r->a[0], PW12_LIST);
-    if (!q || !l || l->inflight)
-        return E_INVALIDARG;
-    if (r->y)
-        TRY(reset_list(l, r->a[4], r->a[5], r->x, r->y));
-    else if (r->a[4] || r->a[5] || r->x || l->serial)
-        return E_INVALIDARG;
-    struct slot *initial = pipeline(l->initial_pso);
-    if (l->initial_pso && !initial)
-        return E_INVALIDARG;
-    if (l->recorded && (l->saved_count != r->a[1] ||
-                        (l->saved_count && memcmp(l->saved, cmds, l->saved_count * sizeof(*cmds)))))
-        return E_INVALIDARG;
-    struct slot *allocator = get(l->allocator, PW12_ALLOC);
-    /* Reset invalidates all lists recorded with the old allocation.
-     * Replaying one would submit stale native command buffers. */
-    if (!allocator || l->allocator_epoch != allocator->allocator_epoch)
-        return E_INVALIDARG;
-    struct batch *b = NULL;
-    for (unsigned i = 0; i < PW12_QUEUE_LIMIT; ++i)
-        if (!batches[i].queue) {
-            b = &batches[i];
-            break;
-        }
-    if (!b)
-        return STILL_DRAWING;
-    uint32_t states[PW12_MAX_OBJECTS];
-    for (unsigned i = 0; i < PW12_MAX_OBJECTS; ++i)
-        states[i] = slots[i].state;
-    memset(b, 0, sizeof(*b));
-    b->pinned[q - slots] = b->pinned[l - slots] = b->pinned[allocator - slots] = 1;
-    struct index_job jobs[PW12_MAX_COMMANDS];
-    struct command_state st = {.pso = initial, .jobs = jobs};
-    if (initial)
-        b->pinned[initial - slots] = 1;
-    /* Preflight the entire packet before touching any native command list. */
-    for (unsigned i = 0; i < r->a[1]; ++i) {
-        const command *c = cmds + i;
-        if (c->op > PW12_COPY_TEXTURE) {
-            TRY(validate_command(c, &st, b, states));
-            continue;
-        }
-        struct slot *img = get(c->id, 0);
-        if (!img || (img->kind != PW12_IMAGE && (img->kind != PW12_BUFFER || c->op != PW12_TRANSITION)))
-            return E_INVALIDARG;
-        b->pinned[img - slots] = 1;
-        uint32_t *state = &states[img - slots];
-        switch (c->op) {
-        case PW12_CLEAR: {
-            struct slot *h = get(c->other, PW12_HEAP);
-            if (!h || h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || !valid_color(img->format) ||
-                c->aux >= h->w || *state != D3D12_RESOURCE_STATE_RENDER_TARGET)
-                return E_INVALIDARG;
-            for (unsigned j = 0; j < 4; ++j)
-                if (!isfinite(c->rgba[j]))
-                    return E_INVALIDARG;
-            b->pinned[h - slots] = 1;
-            break;
-        }
-        case PW12_TRANSITION:
-            if (c->a[0] != *state || c->a[0] == c->a[1])
-                return E_INVALIDARG;
-            if (img->kind == PW12_BUFFER) {
-                if (c->a[1] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
-                    c->a[1] != D3D12_RESOURCE_STATE_COPY_SOURCE)
-                    return E_INVALIDARG;
-            } else if (img->format == DXGI_FORMAT_D32_FLOAT) {
-                if (!depth_state(c->a[1]))
-                    return E_INVALIDARG;
-            } else if (img->sampled) {
-                if (c->a[1] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
-                    c->a[1] != D3D12_RESOURCE_STATE_COPY_DEST)
-                    return E_INVALIDARG;
-            } else if (!valid_transition(c->a[0]) || !valid_transition(c->a[1]))
-                return E_INVALIDARG;
-            *state = c->a[1];
-            break;
-        case PW12_COPY_TEXTURE: {
-            bool upload = c->a[1] != 0;
-            struct slot *buf = get(c->other, upload ? PW12_UPLOAD : PW12_READBACK);
-            uint32_t pitch = c->a[0];
-            if (!buf || !valid_color(img->format) || c->a[1] > 1 || img->sampled != upload ||
-                *state != (upload ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
-                (c->offset & 511) || c->offset > buf->w || (pitch & 255) || pitch < img->w * 4u ||
-                pitch > PW12_MAX_UPLOAD ||
-                (uint64_t)(img->h - 1) * pitch + (uint64_t)img->w * 4 > buf->w - c->offset)
-                return E_INVALIDARG;
-            b->pinned[buf - slots] = 1;
-            break;
-        }
-        default:
-            return E_INVALIDARG;
-        }
-    }
-    if (r->a[2])
-        TRY(publish_ranges(updates, r->a[2], r->a[3], b, &st));
-    for (unsigned i = 0; i < st.job_count; ++i)
-        TRY(validate_indices(jobs + i));
+static HRESULT submit_recording(const request *r, const command *cmds, struct slot *q, struct slot *l,
+                                struct slot *allocator, struct slot *initial, struct batch *b,
+                                const uint32_t *states) {
     if (!l->recorded) {
         if (l->saved_capacity < r->a[1]) {
             command *replacement = realloc(l->saved, r->a[1] * sizeof(*cmds));
@@ -587,11 +506,12 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     ID3D12CommandList *cmd = (ID3D12CommandList *)l->as.list;
     ID3D12CommandQueue_ExecuteCommandLists(q->as.queue, 1, &cmd);
     b->queue = q;
+    b->list = l;
     b->serial = ++q->serial;
     for (unsigned i = 0; i < PW12_MAX_OBJECTS; ++i)
         if (b->pinned[i]) {
             slots[i].inflight++;
-            slots[i].state = states[i];
+            slots[i].state = slots[i].kind == PW12_GEOMETRY ? D3D12_RESOURCE_STATE_COMMON : states[i];
             slots[i].last_queue = r->id;
         }
     ++nr_submit;
@@ -599,6 +519,138 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
     HRESULT hr = ID3D12CommandQueue_Signal(q->as.queue, q->retire, b->serial);
     if (FAILED(hr))
         failed = 1;
+    return hr;
+}
+static HRESULT stage_geometry(struct geometry_transaction *tx, const command *cmds, unsigned n,
+                              struct command_state *st) {
+    unsigned j = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const command *c = cmds + i;
+        if (c->op == PW12_COPY_BUFFER)
+            TRY(stage_copy(tx, c));
+        if (j < st->job_count && st->jobs[j].draw == c) {
+            TRY(validate_indices(st->jobs + j));
+            ++j;
+        }
+    }
+    return j == st->job_count ? S_OK : E_INVALIDARG;
+}
+static HRESULT execute(const request *r, const command *cmds, const uint8_t *updates) {
+    struct slot *q = get(r->id, PW12_QUEUE), *l = get(r->a[0], PW12_LIST);
+    if (!q || !l || l->inflight)
+        return E_INVALIDARG;
+    if (r->y)
+        TRY(reset_list(l, r->a[4], r->a[5], r->x, r->y));
+    else if (r->a[4] || r->a[5] || r->x || l->serial)
+        return E_INVALIDARG;
+    struct slot *initial = pipeline(l->initial_pso);
+    if (l->initial_pso && !initial)
+        return E_INVALIDARG;
+    if (l->recorded && (l->saved_count != r->a[1] ||
+                        (l->saved_count && memcmp(l->saved, cmds, l->saved_count * sizeof(*cmds)))))
+        return E_INVALIDARG;
+    struct slot *allocator = get(l->allocator, PW12_ALLOC);
+    /* Reset invalidates all lists recorded with the old allocation.
+     * Replaying one would submit stale native command buffers. */
+    if (!allocator || l->allocator_epoch != allocator->allocator_epoch)
+        return E_INVALIDARG;
+    struct batch *b = NULL;
+    for (unsigned i = 0; i < PW12_QUEUE_LIMIT; ++i)
+        if (!batches[i].queue) {
+            b = &batches[i];
+            break;
+        }
+    if (!b)
+        return STILL_DRAWING;
+    uint32_t states[PW12_MAX_OBJECTS];
+    for (unsigned i = 0; i < PW12_MAX_OBJECTS; ++i)
+        states[i] = slots[i].state;
+    memset(b, 0, sizeof(*b));
+    b->pinned[q - slots] = b->pinned[l - slots] = b->pinned[allocator - slots] = 1;
+    struct index_job jobs[PW12_MAX_COMMANDS];
+    struct command_state st = {.pso = initial, .jobs = jobs};
+    if (initial)
+        b->pinned[initial - slots] = 1;
+    /* Preflight the entire packet before touching any native command list. */
+    for (unsigned i = 0; i < r->a[1]; ++i) {
+        const command *c = cmds + i;
+        if (c->op > PW12_COPY_TEXTURE) {
+            TRY(validate_command(c, &st, b, states));
+            continue;
+        }
+        struct slot *img = get(c->id, 0);
+        if (!img || (img->kind != PW12_IMAGE &&
+                     ((img->kind != PW12_BUFFER && img->kind != PW12_GEOMETRY) || c->op != PW12_TRANSITION)))
+            return E_INVALIDARG;
+        b->pinned[img - slots] = 1;
+        uint32_t *state = &states[img - slots];
+        switch (c->op) {
+        case PW12_CLEAR: {
+            struct slot *h = get(c->other, PW12_HEAP);
+            if (!h || h->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV || !valid_color(img->format) ||
+                c->aux >= h->w || *state != D3D12_RESOURCE_STATE_RENDER_TARGET)
+                return E_INVALIDARG;
+            for (unsigned j = 0; j < 4; ++j)
+                if (!isfinite(c->rgba[j]))
+                    return E_INVALIDARG;
+            b->pinned[h - slots] = 1;
+            break;
+        }
+        case PW12_TRANSITION:
+            if (img->kind == PW12_GEOMETRY) {
+                if ((*state != D3D12_RESOURCE_STATE_COMMON && c->a[0] != *state) || c->a[0] == c->a[1] ||
+                    !valid_geometry_state(c->a[0]) || !valid_geometry_state(c->a[1]))
+                    return E_INVALIDARG;
+                st.promoted[img - slots] = 0;
+                *state = c->a[1];
+                break;
+            }
+            if (c->a[0] != *state || c->a[0] == c->a[1])
+                return E_INVALIDARG;
+            if (img->kind == PW12_BUFFER) {
+                if (c->a[1] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+                    c->a[1] != D3D12_RESOURCE_STATE_COPY_SOURCE)
+                    return E_INVALIDARG;
+            } else if (img->format == DXGI_FORMAT_D32_FLOAT) {
+                if (!depth_state(c->a[1]))
+                    return E_INVALIDARG;
+            } else if (img->sampled) {
+                if (c->a[1] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
+                    c->a[1] != D3D12_RESOURCE_STATE_COPY_DEST)
+                    return E_INVALIDARG;
+            } else if (!valid_transition(c->a[0]) || !valid_transition(c->a[1]))
+                return E_INVALIDARG;
+            *state = c->a[1];
+            break;
+        case PW12_COPY_TEXTURE: {
+            bool upload = c->a[1] != 0;
+            struct slot *buf = get(c->other, upload ? PW12_UPLOAD : PW12_READBACK);
+            uint32_t pitch = c->a[0];
+            if (!buf || !valid_color(img->format) || c->a[1] > 1 || img->sampled != upload ||
+                *state != (upload ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE) ||
+                (c->offset & 511) || c->offset > buf->w || (pitch & 255) || pitch < img->w * 4u ||
+                pitch > PW12_MAX_UPLOAD ||
+                (uint64_t)(img->h - 1) * pitch + (uint64_t)img->w * 4 > buf->w - c->offset)
+                return E_INVALIDARG;
+            b->pinned[buf - slots] = 1;
+            break;
+        }
+        default:
+            return E_INVALIDARG;
+        }
+    }
+    if (r->a[2])
+        TRY(publish_ranges(updates, r->a[2], r->a[3], b, &st));
+    if (!st.geometry_copies) {
+        for (unsigned i = 0; i < st.job_count; ++i)
+            TRY(validate_indices(jobs + i));
+        return submit_recording(r, cmds, q, l, allocator, initial, b, states);
+    }
+    struct geometry_transaction tx = {0};
+    HRESULT hr = stage_geometry(&tx, cmds, r->a[1], &st);
+    if (SUCCEEDED(hr))
+        hr = submit_recording(r, cmds, q, l, allocator, initial, b, states);
+    finish_copies(&tx, SUCCEEDED(hr));
     return hr;
 }
 static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const command *cmds,
@@ -612,7 +664,8 @@ static HRESULT handle(PFN_vkGetInstanceProcAddr gpa, const request *r, const com
         return init_device(gpa, r, out);
     if (!device || !pw_supported())
         return OUT_OF_SCOPE;
-    if ((r->op >= PW12_QUEUE && r->op <= PW12_HEAP) || (r->op >= PW12_ROOT && r->op <= PW12_BUFFER)) {
+    if ((r->op >= PW12_QUEUE && r->op <= PW12_HEAP) || (r->op >= PW12_ROOT && r->op <= PW12_BUFFER) ||
+        r->op == PW12_GEOMETRY) {
         struct slot *s = reserve(r->op, &out->id);
         if (!s)
             return E_OUTOFMEMORY;

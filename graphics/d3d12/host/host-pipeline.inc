@@ -184,9 +184,23 @@ static HRESULT publish_upload(struct slot *s, uint64_t offset, const uint8_t *by
         return E_INVALIDARG;
     D3D12_RANGE empty = {0, 0}, written = {(SIZE_T)offset, (SIZE_T)offset + n};
     uint8_t *dst = NULL;
-    TRY(ID3D12Resource_Map(s->as.resource, 0, &empty, (void **)&dst));
+    TRY(preserve_upload(s, (unsigned)written.Begin, (unsigned)written.End));
+    struct ranges *updated = NULL;
+    if (!covers(s->ranges, written.Begin, written.End)) {
+        struct span add = {(unsigned)written.Begin, (unsigned)written.End, 0, NULL};
+        TRY(replace_range(s->ranges, add, &updated));
+    }
+    HRESULT hr = ID3D12Resource_Map(s->as.resource, 0, &empty, (void **)&dst);
+    if (FAILED(hr)) {
+        release_ranges(updated);
+        return hr;
+    }
     memcpy(dst + written.Begin, bytes, n);
     ID3D12Resource_Unmap(s->as.resource, 0, &written);
+    if (updated) {
+        release_ranges(s->ranges);
+        s->ranges = updated;
+    }
     invalidate_indices(s, (uint32_t)offset, n);
     return S_OK;
 }
@@ -195,7 +209,10 @@ struct command_state {
     unsigned index;
     struct slot *dsv;
     unsigned depth_read_only;
-    struct slot *index_buffer;
+    struct slot *index_buffer, *vertex_buffer;
+    unsigned vertex_offset, copy_bytes;
+    uint8_t promoted[PW12_MAX_OBJECTS];
+    int geometry_copies;
     unsigned index_offset, index_size, index_step, job_count;
     struct index_job *jobs;
     unsigned viewport, scissor, topology, addresses, vertex_size, vertex_stride;
@@ -309,9 +326,11 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         b->pinned[other - slots] = 1;
         break;
     case PW12_VERTEX_BUFFER:
-        if (!s || s->kind != PW12_UPLOAD || c->offset > s->w || c->a[0] > s->w - c->offset || !c->a[1] ||
-            c->a[1] > 2048)
+        if (!s || (s->kind != PW12_UPLOAD && s->kind != PW12_GEOMETRY) || c->offset > s->w ||
+            c->a[0] > s->w - c->offset || !c->a[1] || c->a[1] > 2048)
             return E_INVALIDARG;
+        st->vertex_buffer = s;
+        st->vertex_offset = (unsigned)c->offset;
         st->vertex_size = c->a[0];
         st->vertex_stride = c->a[1];
         break;
@@ -321,8 +340,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
             return c->offset || c->a[0] || c->a[1] ? E_INVALIDARG : S_OK;
         }
         unsigned step = c->a[1] == DXGI_FORMAT_R16_UINT ? 2 : c->a[1] == DXGI_FORMAT_R32_UINT ? 4 : 0;
-        if (!s || s->kind != PW12_UPLOAD || !step || c->offset >= s->w || c->offset % step ||
-            c->a[0] > s->w - c->offset)
+        if (!s || (s->kind != PW12_UPLOAD && s->kind != PW12_GEOMETRY) || !step || c->offset >= s->w ||
+            c->offset % step || c->a[0] > s->w - c->offset)
             return E_INVALIDARG;
         st->index_buffer = s;
         st->index_offset = (unsigned)c->offset;
@@ -358,27 +377,35 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         }
         if (c->a[0] > 65536 || c->a[1] > 1024)
             return OUT_OF_SCOPE;
+        struct index_job job = {.draw = c,
+                                .vertex = st->vertex_buffer,
+                                .vertex_start = st->vertex_offset,
+                                .stride = st->vertex_stride,
+                                .element_end = st->pso->element_end};
+        if (job.element_end) {
+            if (!job.stride || job.element_end > st->vertex_size ||
+                !buffer_use(job.vertex, states, st->promoted, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+                return E_INVALIDARG;
+            job.vertices = 1 + (st->vertex_size - job.element_end) / job.stride;
+        }
         if (c->op == PW12_DRAW_INDEXED) {
             if (!st->index_buffer || !c->a[0] || !c->a[1] ||
-                (uint64_t)c->a[2] + c->a[0] > st->index_size / st->index_step)
+                (uint64_t)c->a[2] + c->a[0] > st->index_size / st->index_step ||
+                !buffer_use(st->index_buffer, states, st->promoted, D3D12_RESOURCE_STATE_INDEX_BUFFER))
                 return E_INVALIDARG;
-            if (st->pso->element_end) {
-                if (!st->vertex_stride || st->pso->element_end > st->vertex_size)
-                    return E_INVALIDARG;
-                unsigned count = 1 + (st->vertex_size - st->pso->element_end) / st->vertex_stride;
-                st->jobs[st->job_count++] =
-                    (struct index_job){.buffer = st->index_buffer,
-                                       .begin = st->index_offset + c->a[2] * st->index_step,
-                                       .count = c->a[0],
-                                       .step = st->index_step,
-                                       .vertices = count,
-                                       .base = (int32_t)c->a[3]};
-            }
-        } else if (c->a[0] && st->pso->element_end &&
-                   (!st->vertex_stride ||
-                    ((uint64_t)c->a[0] + c->a[2] - 1) * st->vertex_stride + st->pso->element_end >
-                        st->vertex_size))
-            return E_INVALIDARG;
+            job.buffer = st->index_buffer;
+            job.begin = st->index_offset + c->a[2] * st->index_step;
+            job.count = c->a[0];
+            job.step = st->index_step;
+            job.base = (int32_t)c->a[3];
+            if (job.element_end || job.buffer->kind == PW12_GEOMETRY)
+                st->jobs[st->job_count++] = job;
+        } else if (job.element_end && c->a[0]) {
+            if ((uint64_t)c->a[0] + c->a[2] > job.vertices)
+                return E_INVALIDARG;
+            if (job.vertex->kind == PW12_GEOMETRY)
+                st->jobs[st->job_count++] = job;
+        }
         st->work += (uint64_t)c->a[0] * c->a[1];
         return st->work <= 1048576 ? S_OK : OUT_OF_SCOPE;
     case PW12_ADDRESS: {
@@ -404,11 +431,25 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         st->work += (uint64_t)c->a[0] * c->a[1] * c->a[2] * 1024u;
         return st->work <= 1048576 ? S_OK : OUT_OF_SCOPE;
     case PW12_COPY_BUFFER:
-        if (!s || !other || other->kind != PW12_READBACK ||
-            !(s->kind == PW12_UPLOAD ||
-              (s->kind == PW12_BUFFER && states[s - slots] == D3D12_RESOURCE_STATE_COPY_SOURCE)) ||
-            !c->a[0] || c->offset > s->w || c->a[0] > s->w - c->offset || c->a[1] > other->w ||
+        if (!s || !other || !c->a[0] || c->offset > s->w || c->a[0] > s->w - c->offset || c->a[1] > other->w ||
             c->a[0] > other->w - c->a[1])
+            return E_INVALIDARG;
+        if (other->kind == PW12_GEOMETRY) {
+            if (s->kind != PW12_UPLOAD ||
+                !buffer_use(other, states, st->promoted, D3D12_RESOURCE_STATE_COPY_DEST))
+                return E_INVALIDARG;
+            if (c->a[0] > PW12_MAX_UPLOAD - st->copy_bytes)
+                return OUT_OF_SCOPE;
+            st->copy_bytes += c->a[0];
+            st->geometry_copies = 1;
+        } else if (other->kind != PW12_READBACK)
+            return E_INVALIDARG;
+        else if (s->kind == PW12_GEOMETRY) {
+            if (!buffer_use(s, states, st->promoted, D3D12_RESOURCE_STATE_COPY_SOURCE))
+                return E_INVALIDARG;
+            st->geometry_copies = 1;
+        } else if (s->kind != PW12_UPLOAD &&
+                   (s->kind != PW12_BUFFER || states[s - slots] != D3D12_RESOURCE_STATE_COPY_SOURCE))
             return E_INVALIDARG;
         b->pinned[other - slots] = 1;
         break;
@@ -538,8 +579,8 @@ static void emit_command(ID3D12GraphicsCommandList *list, const command *c) {
         ID3D12GraphicsCommandList_Dispatch(list, c->a[0], c->a[1], c->a[2]);
         break;
     case PW12_COPY_BUFFER:
-        ID3D12GraphicsCommandList_CopyBufferRegion(list, get(c->other, PW12_READBACK)->as.resource, c->a[1],
-                                                   s->as.resource, c->offset, c->a[0]);
+        ID3D12GraphicsCommandList_CopyBufferRegion(list, get(c->other, 0)->as.resource, c->a[1], s->as.resource,
+                                                   c->offset, c->a[0]);
         break;
     }
 }

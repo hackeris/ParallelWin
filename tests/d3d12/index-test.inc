@@ -27,6 +27,7 @@ static void set_indices(struct index_test *test, unsigned frame) {
         uint32_t index = 1 + indices[i] + (frame == 1 && step == 4 ? 4 : 0) - test->base;
         memcpy(out + i * step, &index, step);
     }
+    memcpy(test->mapped + 96, test->mapped + 16, 40);
 }
 static int create_indices(ID3D12Device *dev, struct index_test *test, int dynamic) {
     D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD, .CreationNodeMask = 1, .VisibleNodeMask = 1};
@@ -64,5 +65,6 @@ static void release_indices(struct index_test *test) {
         D3D12_RANGE empty = {0, 0};
         ID3D12Resource_Unmap(test->upload, 0, &empty);
     }
-    ID3D12Resource_Release(test->upload);
+    if (test->upload)
+        ID3D12Resource_Release(test->upload);
 }

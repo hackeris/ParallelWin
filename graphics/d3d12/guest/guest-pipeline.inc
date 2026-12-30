@@ -274,7 +274,8 @@ static void STDMETHODCALLTYPE GraphicsCommandList_Dispatch(ID3D12GraphicsCommand
     c->a[2] = z;
 }
 static D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE Resource_GetGPUVirtualAddress(ID3D12Resource *This) {
-    return (O->kind == PW12_UPLOAD || O->kind == PW12_BUFFER || O->kind == PW12_READBACK)
+    return (O->kind == PW12_UPLOAD || O->kind == PW12_BUFFER || O->kind == PW12_GEOMETRY ||
+            O->kind == PW12_READBACK)
                ? ((uint64_t)O->id << 32)
                : 0;
 }
@@ -300,12 +301,23 @@ static void STDMETHODCALLTYPE GraphicsCommandList_CopyBufferRegion(ID3D12Graphic
                                                                    UINT64 dst_offset,
                                                                    ID3D12Resource *src_buffer,
                                                                    UINT64 src_offset, UINT64 byte_count) {
-    if (!kind_of(dst_buffer, PW12_READBACK) ||
-        (!kind_of(src_buffer, PW12_UPLOAD) && !kind_of(src_buffer, PW12_BUFFER)) ||
-        dst_offset > PW12_MAX_READ || src_offset > PW12_MAX_READ || byte_count > PW12_MAX_READ) {
+    int upload = kind_of(src_buffer, PW12_UPLOAD);
+    int to_default = kind_of(dst_buffer, PW12_GEOMETRY);
+    if (!(to_default ? upload
+                     : kind_of(dst_buffer, PW12_READBACK) && (upload || kind_of(src_buffer, PW12_BUFFER) ||
+                                                              kind_of(src_buffer, PW12_GEOMETRY)))) {
         O->fault = E_INVALIDARG;
         return;
     }
+    UINT64 src_width = ((obj *)src_buffer)->resource.desc.Width;
+    UINT64 dst_width = ((obj *)dst_buffer)->resource.desc.Width;
+    if (src_offset > src_width || byte_count > src_width - src_offset || dst_offset > dst_width ||
+        byte_count > dst_width - dst_offset) {
+        O->fault = E_INVALIDARG;
+        return;
+    }
+    if (!byte_count)
+        return;
     cmd *c = record(O, PW12_COPY_BUFFER);
     if (!c)
         return;
