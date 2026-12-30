@@ -1,0 +1,526 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 6;
++constexpr u32 kProtocolVersion = 7;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -187,7 +187,39 @@
+     UnmapAllocation = 84,
+     SyncMapped = 85,
+     SubresourceLayout = 86,
+-};
++    SubmitBatch = 87,
++    FenceArray = 88,
++};
++
++// Queue submissions remain atomic at the native API boundary, including
++// batches which exceed one control packet. Handles are always 64-bit IDs.
++struct SubmitChunk {
++    u64 device;
++    u32 offset, total;
++};
++constexpr u32 kSubmitChunk = kMaxQueryBytes - sizeof(SubmitChunk);
++struct SubmitHeader {
++    u64 device, fence;
++    u32 count, waits, commands, signals;
++};
++struct SubmitRecord {
++    u32 waits, commands, signals, reserved;
++};
++struct SubmitWait {
++    u64 semaphore;
++    u32 stages, reserved;
++};
++struct FenceArrayReq {
++    u64 device, timeout;
++    u32 count, mode;
++};
++enum : u32 { kWaitAny = 0, kWaitAll = 1, kResetFences = 2 };
++static_assert(sizeof(SubmitChunk) == 16 && sizeof(SubmitHeader) == 32);
++static_assert(sizeof(SubmitRecord) == 16 && sizeof(SubmitWait) == 16 && sizeof(FenceArrayReq) == 24);
++inline constexpr u64 submission_size(u64 count, u64 waits, u64 commands, u64 signals) {
++    return sizeof(SubmitHeader) + count * sizeof(SubmitRecord) + waits * sizeof(SubmitWait) +
++           (commands + signals) * sizeof(u64);
++}
+ 
+ // The ICD maps the daemon's shadow fd through the existing MapMemoryFd escape.
+ // Keep the guest alignment independent from native pointer width and GPU atom size.
+@@ -899,6 +931,8 @@
+     case Op::UnmapAllocation:
+     case Op::SyncMapped:
+     case Op::SubresourceLayout:
++    case Op::SubmitBatch:
++    case Op::FenceArray:
+     case Op::Descriptors: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -930,48 +930,7 @@
+     return c->get_fence_status(dev->remote_handle, fence, res) ? res : VK_ERROR_DEVICE_LOST;
+ }
+ 
+-// The daemon answers one question at a time, for all threads, and is given up after 10 seconds. So it never waits long: another
+-// thread can submit what a fence is waiting for.
+-VkResult VKAPI_CALL pnt_vkWaitForFences(VkInstance device, uint32_t fenceCount, const uint64_t* pFences,
+-                                        VkBool32 waitAll, uint64_t timeout) {
+-    if (!device || !fenceCount || !pFences) return VK_ERROR_INITIALIZATION_FAILED;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    constexpr uint64_t kSlice = 5'000'000;
+-    const ULONGLONG start = GetTickCount64();
+-    for (;;) {
+-        const uint64_t gone = (GetTickCount64() - start) * 1'000'000;
+-        uint64_t slice = gone < timeout ? std::min(timeout - gone, kSlice) : 0;
+-        const bool last = !slice;
+-        uint32_t signaled = 0;
+-        for (uint32_t i = 0; i < fenceCount; ++i) {
+-            pntvk::i32 res = VK_ERROR_DEVICE_LOST;
+-            if (!c->wait_for_fence(dev->remote_handle, pFences[i], slice, res)) return VK_ERROR_DEVICE_LOST;
+-            if (res == VK_SUCCESS) {
+-                if (!waitAll) return VK_SUCCESS;
+-                ++signaled;
+-            } else if (res == VK_TIMEOUT) {
+-                slice = 0;  // one wait each round
+-            } else {
+-                return res;
+-            }
+-        }
+-        if (signaled == fenceCount) return VK_SUCCESS;
+-        if (last) return VK_TIMEOUT;
+-    }
+-}
+-
+-VkResult VKAPI_CALL pnt_vkResetFences(VkInstance device, uint32_t fenceCount, const uint64_t* pFences) {
+-    if (!device || !fenceCount || !pFences) return VK_ERROR_INITIALIZATION_FAILED;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    for (uint32_t i = 0; i < fenceCount; ++i) {
+-        if (!c->reset_fence(dev->remote_handle, pFences[i])) return VK_ERROR_INITIALIZATION_FAILED;
+-    }
+-    return VK_SUCCESS;
+-}
++#include "icd_fences.hpp"
+ 
+ VkResult VKAPI_CALL pnt_vkCreateSemaphore(VkInstance device, const void*, const void*, uint64_t* pSemaphore) {
+     if (!device || !pSemaphore) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -1368,7 +1327,8 @@
+     obj->flush();
+     obj->recording = false;
+     if (obj->status != VK_SUCCESS) return obj->status;
+-    return obj->client->end_command_buffer(obj->owner_device, obj->remote_handle) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
++    obj->executable = obj->client->end_command_buffer(obj->owner_device, obj->remote_handle);
++    return obj->executable ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+ }
+ 
+ void VKAPI_CALL pnt_vkCmdBeginRenderPass(VkInstance cmd, const VkRenderPassBeginInfoAbi* bi, uint32_t) {
+@@ -1467,29 +1427,7 @@
+ 
+ #include "icd_maps.hpp"
+ 
+-VkResult VKAPI_CALL pnt_vkQueueSubmit(VkInstance queue, uint32_t submitCount, const VkSubmitInfoAbi* pSubmits, uint64_t fence) {
+-    if (!queue || !submitCount || !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
+-    if (submitCount != 1) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    const VkSubmitInfoAbi& s = pSubmits[0];
+-    if (s.commandBufferCount != 1 || !s.pCommandBuffers || s.waitSemaphoreCount > 1 || s.signalSemaphoreCount > 1 ||
+-        (s.waitSemaphoreCount && (!s.pWaitSemaphores || !s.pWaitDstStageMask)))
+-        return VK_ERROR_FEATURE_NOT_PRESENT;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* qobj = reinterpret_cast<DispatchableObject*>(queue);
+-    if (qobj->queue_owner->update_failed.load()) return VK_ERROR_DEVICE_LOST;
+-    auto cobj = g_commands.get(s.pCommandBuffers[0]);
+-    if (!cobj || cobj->owner_device != qobj->remote_handle || cobj->recording || cobj->status != VK_SUCCESS)
+-        return VK_ERROR_INITIALIZATION_FAILED;
+-    pntvk::SubmitCmdReq req{};
+-    req.device = qobj->remote_handle;
+-    req.cmd = cobj->remote_handle;
+-    req.fence = fence;
+-    req.wait_semaphore = (s.waitSemaphoreCount && s.pWaitSemaphores) ? s.pWaitSemaphores[0] : 0;
+-    req.wait_stage = s.waitSemaphoreCount ? s.pWaitDstStageMask[0] : 0;
+-    req.signal_semaphore = (s.signalSemaphoreCount && s.pSignalSemaphores) ? s.pSignalSemaphores[0] : 0;
+-    return c->queue_submit(req) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+-}
++#include "icd_submit.hpp"
+ 
+ VkResult VKAPI_CALL pnt_vkRunTriangleTest(VkPhysicalDevice physicalDevice, pntvk::TriangleTestPayload* pOut) {
+     if (!physicalDevice || !pOut) return VK_ERROR_INITIALIZATION_FAILED;
+diff --git a/driver/vulkan/icd_fences.hpp b/driver/vulkan/icd_fences.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_fences.hpp
+@@ -0,0 +1,36 @@
++VkResult fence_array(VkInstance device, uint32_t count, const uint64_t* fences, uint32_t mode, uint64_t timeout) {
++    using namespace pntvk;
++    if (!device || !count || !fences) return VK_ERROR_INITIALIZATION_FAILED;
++    FenceArrayReq req{handle_of(device), 0, count, mode};
++    ObjectQuery query;
++    query.append(req);
++    query.append_bytes(fences, uint64_t(count) * sizeof(uint64_t));
++    if (query.status != VK_SUCCESS) return query.status;
++    // The control channel is also used by the thread submitting work.
++    // Release it between short waits instead of blocking that submission.
++    using Clock = std::chrono::steady_clock;
++    constexpr uint64_t slice = 2'000'000;
++    const auto start = Clock::now();
++    uint64_t remaining = timeout;
++    for (;;) {
++        req.timeout = std::min(remaining, slice);
++        std::memcpy(query.bytes.data(), &req, sizeof(req));
++        VkResult result = VK_ERROR_DEVICE_LOST;
++        const auto rc = query.send(Op::FenceArray, &result, sizeof(result));
++        if (rc != VK_SUCCESS || result != VK_TIMEOUT || req.timeout == remaining)
++            return rc == VK_SUCCESS ? result : rc;
++        if (timeout == UINT64_MAX) continue;
++        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
++        if (uint64_t(elapsed) >= timeout) return VK_TIMEOUT;
++        remaining = timeout - elapsed;
++    }
++}
++
++VkResult VKAPI_CALL pnt_vkWaitForFences(VkInstance device, uint32_t count, const uint64_t* fences,
++                                        VkBool32 all, uint64_t timeout) {
++    return fence_array(device, count, fences, all ? pntvk::kWaitAll : pntvk::kWaitAny, timeout);
++}
++
++VkResult VKAPI_CALL pnt_vkResetFences(VkInstance device, uint32_t count, const uint64_t* fences) {
++    return fence_array(device, count, fences, pntvk::kResetFences, 0);
++}
+diff --git a/driver/vulkan/icd_recording.hpp b/driver/vulkan/icd_recording.hpp
+--- a/driver/vulkan/icd_recording.hpp
++++ b/driver/vulkan/icd_recording.hpp
+@@ -5,12 +5,12 @@
+     pntvk::IcdClient* client = nullptr;
+     std::vector<uint8_t> packet;
+     VkResult status = VK_SUCCESS;
+-    bool recording = false;
++    bool recording = false, executable = false;
+ 
+     void reset(bool release) {
+         if (release || packet.capacity() > pntvk::kMaxQueryBytes) std::vector<uint8_t>().swap(packet);
+         else packet.clear();
+-        recording = false;
++        recording = executable = false;
+         status = VK_SUCCESS;
+     }
+ 
+@@ -70,6 +70,19 @@
+     std::mutex mu;
+     std::unordered_map<CommandObject*, std::shared_ptr<CommandObject>> live;
+ public:
++    bool encode(uint64_t device, VkInstance const* commands, uint32_t count, uint8_t*& dst) {
++        std::lock_guard lk(mu);
++        for (uint32_t i = 0; i < count; ++i) {
++            auto it = live.find(static_cast<CommandObject*>(commands[i]));
++            if (it == live.end()) return false;
++            const auto& obj = *it->second;
++            if (obj.owner_device != device || !obj.executable || obj.recording || obj.status != VK_SUCCESS) return false;
++            std::memcpy(dst, &obj.remote_handle, sizeof(obj.remote_handle));
++            dst += sizeof(obj.remote_handle);
++        }
++        return true;
++    }
++
+     void add(const std::shared_ptr<CommandObject>& obj) {
+         std::lock_guard lk(mu);
+         live.emplace(obj.get(), obj);
+diff --git a/driver/vulkan/icd_submit.hpp b/driver/vulkan/icd_submit.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_submit.hpp
+@@ -0,0 +1,58 @@
++// No caller pointer survives a submission. The common case fits on the
++// stack, and large submissions share one native fence and one queue call.
++VkResult VKAPI_CALL pnt_vkQueueSubmit(VkInstance queue, uint32_t count, const VkSubmitInfoAbi* submits, uint64_t fence) {
++    using namespace pntvk;
++    if (!queue || (count && !submits)) return VK_ERROR_INITIALIZATION_FAILED;
++    auto* q = static_cast<DispatchableObject*>(queue);
++    auto* c = get_client();
++    if (!c || !q->queue_owner || q->queue_owner->update_failed.load()) return VK_ERROR_DEVICE_LOST;
++    if (submission_size(count, 0, 0, 0) > kMaxCommandBytes) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    u64 waits = 0, commands = 0, signals = 0;
++    for (u32 i = 0; i < count; ++i) {
++        const auto& s = submits[i];
++        if (s.pNext) return VK_ERROR_FEATURE_NOT_PRESENT;
++        if ((s.waitSemaphoreCount && (!s.pWaitSemaphores || !s.pWaitDstStageMask)) ||
++            (s.commandBufferCount && !s.pCommandBuffers) || (s.signalSemaphoreCount && !s.pSignalSemaphores))
++            return VK_ERROR_INITIALIZATION_FAILED;
++        waits += s.waitSemaphoreCount;
++        commands += s.commandBufferCount;
++        signals += s.signalSemaphoreCount;
++    }
++    const u64 total = submission_size(count, waits, commands, signals);
++    if (total > kMaxCommandBytes) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    u8 small[256];
++    std::vector<u8> large;
++    if (sizeof(SubmitChunk) + total > sizeof(small)) large.resize(sizeof(SubmitChunk) + total);
++    u8* bytes = large.empty() ? small : large.data();
++    u8* dst = bytes + sizeof(SubmitChunk);
++    auto append = [&](const auto& value) {
++        std::memcpy(dst, &value, sizeof(value));
++        dst += sizeof(value);
++    };
++    append(SubmitHeader{q->remote_handle, fence, count, u32(waits), u32(commands), u32(signals)});
++    for (u32 i = 0; i < count; ++i) {
++        const auto& s = submits[i];
++        append(SubmitRecord{s.waitSemaphoreCount, s.commandBufferCount, s.signalSemaphoreCount, 0});
++        for (u32 j = 0; j < s.waitSemaphoreCount; ++j)
++            append(SubmitWait{s.pWaitSemaphores[j], s.pWaitDstStageMask[j], 0});
++        if (s.commandBufferCount && !g_commands.encode(q->remote_handle, s.pCommandBuffers, s.commandBufferCount, dst))
++            return VK_ERROR_INITIALIZATION_FAILED;
++        if (s.signalSemaphoreCount) {
++            const size_t size = s.signalSemaphoreCount * sizeof(u64);
++            std::memcpy(dst, s.pSignalSemaphores, size);
++            dst += size;
++        }
++    }
++    for (u32 at = 0; at < total;) {
++        const u32 size = std::min(kSubmitChunk, u32(total) - at);
++        const SubmitChunk part{q->remote_handle, at, u32(total)};
++        std::memcpy(bytes + at, &part, sizeof(part));
++        VkResult result = VK_ERROR_DEVICE_LOST;
++        u32 written = 0;
++        if (!c->query(Op::SubmitBatch, bytes + at, sizeof(part) + size, &result, sizeof(result), &written) ||
++            written != sizeof(result)) return VK_ERROR_DEVICE_LOST;
++        if (result != VK_SUCCESS) return result;
++        at += size;
++    }
++    return VK_SUCCESS;
++}
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -56,6 +56,8 @@
+ struct LogicalDeviceState {
+     std::shared_ptr<PhysicalDeviceState> physical;
+     SubmissionState submissions;
++    std::vector<u8> submit_packet;
++    u32 submit_size = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkQueue queue = VK_NULL_HANDLE;
+     u32 queue_family = 0;
+@@ -143,7 +145,7 @@
+     VkDevice device = VK_NULL_HANDLE;
+     VkCommandPool pool = VK_NULL_HANDLE;
+     VkCommandBuffer cmd = VK_NULL_HANDLE;
+-    bool recording = false;
++    bool recording = false, executable = false;
+     u32 received = 0;
+     std::vector<u8> fragments;
+ 
+@@ -155,6 +157,7 @@
+ 
+ #include "recording.hpp"
+ #include "descriptors.hpp"
++#include "submission.hpp"
+ 
+ struct VulkanDaemon final : ControlHandler, Backend {
+     Header* header = nullptr;
+@@ -177,6 +180,7 @@
+     HandleTable<FramebufferState> framebuffers;
+     HandleTable<PipelineLayoutState> pipeline_layouts;
+     DescriptorResources descriptors;
++    SubmissionDecoder submit_decoder;
+     HandleTable<PipelineState> pipelines;
+     HandleTable<CommandBufferState> command_buffers;
+     u32 next_mem_id = 1;
+@@ -1123,6 +1127,7 @@
+             command_buffers.for_each([&](CommandBufferState& cs) {
+                 if (cs.owner_device != req.device || cs.pool != st->pool) return;
+                 cs.recording = false;
++                cs.executable = false;
+                 cs.usage.reset();
+                 cs.clear_fragments();
+             });
+@@ -1454,6 +1459,7 @@
+                 if (vkBeginCommandBuffer(st->cmd, &bi) != VK_SUCCESS) return -1;
+                 st->recording = true;
+             }
++            st->executable = false;
+             st->usage.reset();
+             st->clear_fragments();
+             return 0;
+@@ -1467,7 +1473,8 @@
+             if (!st->recording || st->received) return -1;
+             st->recording = false;
+             st->usage.finish();
+-            return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
++            st->executable = vkEndCommandBuffer(st->cmd) == VK_SUCCESS;
++            return st->executable ? 0 : -1;
+         }
+         case Op::CmdBeginRenderPass: {
+             if (in_size < sizeof(CmdBeginRenderPassReq)) return -1;
+@@ -1531,6 +1538,14 @@
+             cs->usage.draw(true, false, req.first_index, req.index_count, req.first_instance, req.instance_count);
+             vkCmdDrawIndexed(cs->cmd, req.index_count, req.instance_count, req.first_index, req.vertex_offset,
+                              req.first_instance);
++            return 0;
++        }
++        case Op::SubmitBatch:
++        case Op::FenceArray: {
++            const i32 result = op == Op::SubmitBatch ? submit_decoder.submit(*this, {in, in_size})
++                                                     : submit_decoder.sync(*this, {in, in_size});
++            out.resize(sizeof(result));
++            std::memcpy(out.data(), &result, sizeof(result));
+             return 0;
+         }
+         case Op::QueueSubmit: {
+diff --git a/driver/vulkan/submission.hpp b/driver/vulkan/submission.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/submission.hpp
+@@ -0,0 +1,145 @@
++// The daemon services one query at a time. Reuse native arrays between
++// calls, but keep unfinished packets on their own externally synchronized
++// queue since other devices can submit between chunks.
++class SubmissionDecoder {
++    std::vector<VkSubmitInfo> submits;
++    std::vector<VkCommandBuffer> commands;
++    std::vector<VkSemaphore> waits, signals;
++    std::vector<VkPipelineStageFlags> stages;
++    std::vector<VkFence> fences;
++    std::vector<std::shared_ptr<FenceState>> fence_states;
++    CommandUsage combined;
++
++    template<class Host>
++    VkResult execute(Host& host, LogicalDeviceState& dev, u64 handle, RecordReader r) {
++        SubmitHeader q{};
++        const u64 total = r.left;
++        if (!r.take(q) || q.device != handle || submission_size(q.count, q.waits, q.commands, q.signals) != total)
++            return VK_ERROR_INITIALIZATION_FAILED;
++        auto fence = host.fences.get(q.fence);
++        if (q.fence && (!fence || fence->owner_device != handle)) return VK_ERROR_INITIALIZATION_FAILED;
++        submits.resize(q.count);
++        waits.resize(q.waits);
++        signals.resize(q.signals);
++        stages.resize(q.waits);
++        commands.resize(q.commands);
++        combined.reset();
++        std::shared_ptr<CommandBufferState> single;
++        u32 w = 0, c = 0, s = 0;
++        for (auto& info : submits) {
++            SubmitRecord entry{};
++            if (!r.take(entry) || entry.waits > q.waits - w || entry.commands > q.commands - c ||
++                entry.signals > q.signals - s) return VK_ERROR_INITIALIZATION_FAILED;
++            info = {};
++            info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++            info.waitSemaphoreCount = entry.waits;
++            info.pWaitSemaphores = entry.waits ? &waits[w] : nullptr;
++            info.pWaitDstStageMask = entry.waits ? &stages[w] : nullptr;
++            info.commandBufferCount = entry.commands;
++            info.pCommandBuffers = entry.commands ? &commands[c] : nullptr;
++            info.signalSemaphoreCount = entry.signals;
++            info.pSignalSemaphores = entry.signals ? &signals[s] : nullptr;
++            for (u32 i = 0; i < entry.waits; ++i) {
++                SubmitWait wait{};
++                if (!r.take(wait)) return VK_ERROR_INITIALIZATION_FAILED;
++                auto sem = host.semaphores.get(wait.semaphore);
++                if (!sem || sem->owner_device != handle || !wait.stages) return VK_ERROR_INITIALIZATION_FAILED;
++                waits[w] = sem->semaphore;
++                stages[w++] = wait.stages;
++            }
++            for (u32 i = 0; i < entry.commands; ++i) {
++                u64 id = 0;
++                if (!r.take(id)) return VK_ERROR_INITIALIZATION_FAILED;
++                auto cmd = host.command_buffers.get(id);
++                if (!cmd || cmd->owner_device != handle || cmd->recording || !cmd->executable)
++                    return VK_ERROR_INITIALIZATION_FAILED;
++                commands[c++] = cmd->cmd;
++                if (q.commands == 1) {
++                    single = std::move(cmd);
++                } else {
++                    for (auto span : cmd->usage.reads.spans) combined.reads.add(span);
++                    for (auto span : cmd->usage.writes.spans) combined.writes.add(span);
++                }
++            }
++            for (u32 i = 0; i < entry.signals; ++i) {
++                u64 id = 0;
++                if (!r.take(id)) return VK_ERROR_INITIALIZATION_FAILED;
++                auto sem = host.semaphores.get(id);
++                if (!sem || sem->owner_device != handle) return VK_ERROR_INITIALIZATION_FAILED;
++                signals[s++] = sem->semaphore;
++            }
++        }
++        if (r.left || w != q.waits || c != q.commands || s != q.signals) return VK_ERROR_INITIALIZATION_FAILED;
++        if (!single) combined.finish();
++        const auto& usage = single ? single->usage : combined;
++        usage.upload(host.memories);
++        const auto rc = vkQueueSubmit(dev.queue, q.count, q.count ? submits.data() : nullptr,
++                                      fence ? fence->fence : VK_NULL_HANDLE);
++        if (rc != VK_SUCCESS) return rc;
++        ++dev.submissions.serial;
++        usage.submitted(host.memories, dev.submissions);
++        if (fence) fence->serial = dev.submissions.serial;
++        return VK_SUCCESS;
++    }
++
++public:
++    template<class Host>
++    VkResult submit(Host& host, RecordReader r) {
++        SubmitChunk part{};
++        if (!r.take(part) || part.total < sizeof(SubmitHeader) || part.total > kMaxCommandBytes ||
++            part.offset >= part.total || r.left != std::min(part.total - part.offset, kSubmitChunk))
++            return VK_ERROR_INITIALIZATION_FAILED;
++        auto dev = host.devices.get(part.device);
++        if (!dev) return VK_ERROR_INITIALIZATION_FAILED;
++        auto& pending = dev->submit_packet;
++        if (!part.offset) {
++            pending.clear();
++            dev->submit_size = part.total;
++            if (part.total == r.left) return execute(host, *dev, part.device, r);
++            pending.reserve(part.total);
++        }
++        if (pending.size() != part.offset || part.total != dev->submit_size) return VK_ERROR_INITIALIZATION_FAILED;
++        pending.insert(pending.end(), r.data, r.data + r.left);
++        if (pending.size() < part.total) return VK_SUCCESS;
++        const auto rc = execute(host, *dev, part.device, {pending.data(), part.total});
++        std::vector<u8>().swap(pending);
++        return rc;
++    }
++
++    template<class Host>
++    VkResult sync(Host& host, RecordReader r) {
++        FenceArrayReq q{};
++        if (!r.take(q) || !q.count || q.mode > kResetFences || r.left != u64(q.count) * sizeof(u64))
++            return VK_ERROR_INITIALIZATION_FAILED;
++        auto dev = host.devices.get(q.device);
++        if (!dev) return VK_ERROR_INITIALIZATION_FAILED;
++        fences.resize(q.count);
++        fence_states.resize(q.count);
++        for (u32 i = 0; i < q.count; ++i) {
++            u64 id = 0;
++            if (!r.take(id)) return VK_ERROR_INITIALIZATION_FAILED;
++            auto f = host.fences.get(id);
++            if (!f || f->owner_device != q.device) return VK_ERROR_INITIALIZATION_FAILED;
++            fences[i] = f->fence;
++            fence_states[i] = std::move(f);
++        }
++        const bool reset = q.mode == kResetFences;
++        const bool all = q.mode == kWaitAll;
++        VkResult rc = reset ? vkResetFences(dev->device, q.count, fences.data()) :
++                              vkWaitForFences(dev->device, q.count, fences.data(), all, q.timeout);
++        if (rc == VK_SUCCESS) {
++            u64 completed = 0;
++            for (auto& f : fence_states) {
++                if (!f->serial) continue;
++                // A reset requires prior completion. For wait-any only publish
++                // writes through an actually signaled fence.
++                if (reset || all || q.count == 1 || vkGetFenceStatus(dev->device, f->fence) == VK_SUCCESS)
++                    completed = std::max(completed, f->serial);
++                if (reset) f->serial = 0;
++            }
++            dev->submissions.finish(host.memories, completed);
++        }
++        fence_states.clear();
++        return rc;
++    }
++};

@@ -1,0 +1,1419 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 5;
++constexpr u32 kProtocolVersion = 6;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -183,7 +183,41 @@
+     ResetCommandBuffer = 80,
+     GetRenderAreaGranularity = 81,
+     Descriptors = 82,
+-};
++    MapAllocation = 83,
++    UnmapAllocation = 84,
++    SyncMapped = 85,
++    SubresourceLayout = 86,
++};
++
++// The ICD maps the daemon's shadow fd through the existing MapMemoryFd escape.
++// Keep the guest alignment independent from native pointer width and GPU atom size.
++constexpr u32 kMapAlignment = 4096;
++constexpr u32 kMappedAllocation = 0x80000000u, kMappedLowAddress = 0x40000000u;
++struct MapAllocationReq {
++    u64 device, memory, offset, size;
++};
++struct MapAllocationReply {
++    i32 result;
++    u32 token;
++    u64 view_size;
++};
++struct SyncMappedReq {
++    u64 device;
++    u32 count, flush;
++};
++struct MappedRange {
++    u64 memory, offset, size;
++};
++struct SubresourceReq {
++    u64 device, image;
++    u32 aspect, level, layer, reserved;
++};
++struct SubresourceLayout {
++    u64 offset, size, row_pitch, array_pitch, depth_pitch;
++};
++static_assert(sizeof(MapAllocationReq) == 32 && sizeof(MapAllocationReply) == 16);
++static_assert(sizeof(SyncMappedReq) == 16 && sizeof(MappedRange) == 24);
++static_assert(sizeof(SubresourceReq) == 32 && sizeof(SubresourceLayout) == 40);
+ 
+ // Vulkan 1.0 descriptor resources travel through the reliable control path.
+ // A descriptor set must fit a single update so a large list can be split
+@@ -861,6 +895,10 @@
+     case Op::RecordBatch:
+     case Op::ResetCommandBuffer:
+     case Op::GetRenderAreaGranularity:
++    case Op::MapAllocation:
++    case Op::UnmapAllocation:
++    case Op::SyncMapped:
++    case Op::SubresourceLayout:
+     case Op::Descriptors: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
+--- a/driver/vulkan/descriptors.hpp
++++ b/driver/vulkan/descriptors.hpp
+@@ -8,8 +8,35 @@
+         T object;
+     };
+ 
++    struct TexelView : Object<VkBufferView> {
++        MemorySlice range;
++    };
++
+     struct Layout : Object<VkDescriptorSetLayout> {
+-        u32 dynamic_count = 0;
++        struct Binding { u32 binding, type, count, first; };
++        std::vector<Binding> bindings;
++        std::vector<u32> dynamic;
++        u32 slots = 0;
++
++        void index() {
++            std::sort(bindings.begin(), bindings.end(), [](const auto& a, const auto& b) { return a.binding < b.binding; });
++            for (auto& b : bindings) {
++                b.first = slots;
++                if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
++                    b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
++                    for (u32 i = 0; i < b.count; ++i) dynamic.push_back(slots + i);
++                slots += b.count;
++            }
++        }
++
++        u32 start(u32 binding, u32 element, u32 count) const {
++            auto it = std::lower_bound(bindings.begin(), bindings.end(), binding,
++                                       [](const auto& a, u32 b) { return a.binding < b; });
++            if (it == bindings.end() || it->binding != binding || element >= it->count ||
++                count > slots - it->first - element) return UINT32_MAX;
++            return it->first + element;
++        }
++
+         std::vector<u32> immutable;
+ 
+         bool has_sampler(u32 binding) const {
+@@ -27,10 +54,11 @@
+         // Vulkan permits destroying the source layout after allocation.
+         // Only retain the binding metadata for immutable samplers and offsets.
+         std::shared_ptr<Layout> layout;
++        std::vector<MemorySlice> ranges;
+     };
+ 
+     HandleTable<Object<VkSampler>> samplers;
+-    HandleTable<Object<VkBufferView>> views;
++    HandleTable<TexelView> views;
+     HandleTable<Layout> layouts;
+     HandleTable<Pool> pools;
+     HandleTable<Set> sets;
+@@ -67,6 +95,8 @@
+                 !supported_descriptor(wire.type)) return false;
+             auto set = owned(sets, wire.set, req.device);
+             if (!set) return false;
++            const u32 first = set->layout->start(wire.binding, wire.element, wire.count);
++            if (first == UINT32_MAX) return false;
+             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+             w.dstSet = set->object;
+             w.dstBinding = wire.binding;
+@@ -91,6 +121,7 @@
+                     if (wire.type != VK_DESCRIPTOR_TYPE_SAMPLER) {
+                         auto view = owned(host.image_views, value.argument, req.device);
+                         if (!view || value.range > UINT32_MAX) return false;
++                        set->ranges[first + i] = view->range;
+                         im.imageView = view->view;
+                         im.imageLayout = VkImageLayout(value.range);
+                     }
+@@ -103,6 +134,7 @@
+                     if (!r.take(value)) return false;
+                     auto view = owned(views, value.object, req.device);
+                     if (!view) return false;
++                    set->ranges[first + i] = view->range;
+                     texels.push_back(view->object);
+                 }
+                 w.pTexelBufferView = texels.data() + start;
+@@ -115,6 +147,7 @@
+                     auto buffer = owned(host.buffers, value.object, req.device);
+                     if (!buffer || value.argument >= buffer->size || !value.range ||
+                         (value.range != VK_WHOLE_SIZE && value.range > buffer->size - value.argument)) return false;
++                    set->ranges[first + i] = buffer->range.sub(value.argument, value.range);
+                     buffers.push_back({buffer->buffer, value.argument, value.range});
+                 }
+                 w.pBufferInfo = buffers.data() + start;
+@@ -126,6 +159,10 @@
+             auto src = owned(sets, wire.source, req.device);
+             auto dst = owned(sets, wire.target, req.device);
+             if (!src || !dst) return false;
++            const u32 from = src->layout->start(wire.src_binding, wire.src_element, wire.count);
++            const u32 to = dst->layout->start(wire.dst_binding, wire.dst_element, wire.count);
++            if (from == UINT32_MAX || to == UINT32_MAX) return false;
++            std::memmove(dst->ranges.data() + to, src->ranges.data() + from, wire.count * sizeof(MemorySlice));
+             c.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+             c.srcSet = src->object;
+             c.srcBinding = wire.src_binding;
+@@ -165,8 +202,7 @@
+             b.descriptorType = VkDescriptorType(wire.type);
+             b.descriptorCount = wire.count;
+             b.stageFlags = wire.stages;
+-            if (wire.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+-                wire.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) st->dynamic_count += wire.count;
++            if (wire.count) st->bindings.push_back({wire.binding, wire.type, wire.count, 0});
+             if (wire.immutable) {
+                 if (!wire.count || wire.type > VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) return -1;
+                 st->immutable.push_back(wire.binding);
+@@ -183,6 +219,7 @@
+             }
+         }
+         if (r.left) return -1;
++        st->index();
+         VkDescriptorSetLayoutCreateInfo ci{};
+         ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+         ci.bindingCount = req.count;
+@@ -218,6 +255,7 @@
+             st->object = result[i];
+             st->pool = req.object;
+             st->layout = std::move(sources[i]);
++            st->ranges.resize(st->layout->slots);
+             const u64 handle = sets.insert(st);
+             pool->live.insert(handle);
+             std::memcpy(out.data() + sizeof(DescriptorReply) + i * sizeof(u64), &handle, sizeof(handle));
+@@ -255,10 +293,12 @@
+         return st ? st->object : VK_NULL_HANDLE;
+     }
+ 
+-    bool bind(VkCommandBuffer cmd, VkPipelineLayout layout, u64 device, const DescriptorBind& req, RecordReader r) {
++    bool bind(VkCommandBuffer cmd, VkPipelineLayout layout, u64 device, const DescriptorBind& req, RecordReader r,
++              CommandUsage& usage) {
+         if (req.bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS || !req.count || req.first > kMaxBoundSets ||
+             req.count > kMaxBoundSets - req.first) return false;
+         VkDescriptorSet native[kMaxBoundSets]{};
++        std::shared_ptr<Set> bound[kMaxBoundSets];
+         u32 dynamic_count = 0;
+         for (u32 i = 0; i < req.count; ++i) {
+             u64 handle = 0;
+@@ -266,9 +306,31 @@
+             auto set = owned(sets, handle, device);
+             if (!set) return false;
+             native[i] = set->object;
+-            dynamic_count += set->layout->dynamic_count;
++            dynamic_count += u32(set->layout->dynamic.size());
++            bound[i] = std::move(set);
+         }
+         if (dynamic_count != req.offsets || !r.array(req.offsets, offsets) || r.left) return false;
++        // Vulkan 1.0 sets cannot be updated after binding without invalidating
++        // the command buffer. Capture the ranges now, but charge them on draw.
++        if (usage.descriptors.size() < req.first + req.count) usage.descriptors.resize(req.first + req.count);
++        u32 next_offset = 0;
++        for (u32 i = 0; i < req.count; ++i) {
++            const auto& set = *bound[i];
++            auto& reads = usage.descriptors[req.first + i];
++            reads.spans.clear();
++            auto next = set.layout->dynamic.begin();
++            for (u32 j = 0; j < set.ranges.size(); ++j) {
++                auto span = set.ranges[j];
++                if (next != set.layout->dynamic.end() && j == *next) {
++                    const auto delta = offsets[next_offset++];
++                    if (span.end > UINT64_MAX - delta) return false;
++                    span.begin += delta;
++                    span.end += delta;
++                    ++next;
++                }
++                reads.add(span);
++            }
++        }
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, req.first, req.count, native,
+                                 req.offsets, offsets.data());
+         return true;
+@@ -327,7 +389,8 @@
+             ci.format = VkFormat(wire.format);
+             ci.offset = wire.offset;
+             ci.range = wire.range;
+-            auto st = std::make_shared<Object<VkBufferView>>();
++            auto st = std::make_shared<TexelView>();
++            st->range = buffer->range.sub(wire.offset, wire.range);
+             st->owner_device = req.device;
+             st->device = device;
+             auto rc = vkCreateBufferView(device, &ci, nullptr, &st->object);
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -75,6 +75,21 @@
+ 
+ struct DeviceObject : DispatchableObject {
+     std::atomic<bool> update_failed{false};
++    std::mutex views_mu;
++    std::unordered_map<uint64_t, void*> views;
++
++    bool close_view(uint64_t memory) {
++        std::lock_guard lk(views_mu);
++        auto it = views.find(memory);
++        if (it == views.end()) return false;
++        UnmapViewOfFile(it->second);
++        views.erase(it);
++        return true;
++    }
++
++    ~DeviceObject() {
++        for (auto& view : views) UnmapViewOfFile(view.second);
++    }
+     uint64_t physical = 0;
+     pntvk::PresentSupport support{};  // nonempty only when VK_KHR_swapchain is enabled
+ };
+@@ -470,6 +485,7 @@
+     pProps->limits.minUniformBufferOffsetAlignment = p.min_uniform_buffer_offset_alignment;
+     pProps->limits.minStorageBufferOffsetAlignment = p.min_storage_buffer_offset_alignment;
+     auto& l = pProps->limits;
++    l.minMemoryMapAlignment = pntvk::kMapAlignment;
+     l.maxImageDimensionCube = p.descriptors.max_image_dimension_cube;
+     l.maxTexelBufferElements = p.descriptors.max_texel_buffer_elements;
+     l.maxUniformBufferRange = p.descriptors.max_uniform_buffer_range;
+@@ -754,21 +770,9 @@
+     return VK_SUCCESS;
+ }
+ 
+-struct MappedRegion {
+-    uint64_t device = 0;
+-    uint64_t offset = 0;
+-    std::vector<uint8_t> shadow;
+-};
+-
+-std::mutex g_maps_mu;
+-std::unordered_map<uint64_t, MappedRegion> g_maps;
+-
+ void VKAPI_CALL pnt_vkFreeMemory(VkInstance device, uint64_t memory, const void*) {
+     if (!device || !memory) return;
+-    {
+-        std::lock_guard lk(g_maps_mu);
+-        g_maps.erase(memory);
+-    }
++    static_cast<DeviceObject*>(device)->close_view(memory);
+     if (pntvk::IcdClient* c = get_client()) {
+         auto* dev = reinterpret_cast<DispatchableObject*>(device);
+         (void)c->free_memory(dev->remote_handle, memory);
+@@ -1461,35 +1465,7 @@
+     obj->append(pntvk::RecordOp::SetScissor, req);
+ }
+ 
+-VkResult VKAPI_CALL pnt_vkMapMemory(VkInstance device, uint64_t memory, VkDeviceSize offset, VkDeviceSize size,
+-                                    VkFlags, void** ppData) {
+-    if (!device || !memory || !ppData || !size || size == ~VkDeviceSize(0)) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    MappedRegion mr{dev->remote_handle, offset, std::vector<uint8_t>(static_cast<size_t>(size))};
+-    if (!c->read_memory(dev->remote_handle, memory, offset, mr.shadow.data(), size)) return VK_ERROR_DEVICE_LOST;
+-    std::lock_guard lk(g_maps_mu);
+-    auto [it, fresh] = g_maps.try_emplace(memory, std::move(mr));
+-    if (!fresh) return VK_ERROR_MEMORY_MAP_FAILED;
+-    *ppData = it->second.shadow.data();
+-    return VK_SUCCESS;
+-}
+-
+-void VKAPI_CALL pnt_vkUnmapMemory(VkInstance device, uint64_t memory) {
+-    if (!device || !memory) return;
+-    MappedRegion mr;
+-    {
+-        std::lock_guard lk(g_maps_mu);
+-        auto it = g_maps.find(memory);
+-        if (it == g_maps.end()) return;
+-        mr = std::move(it->second);
+-        g_maps.erase(it);
+-    }
+-    if (pntvk::IcdClient* c = get_client()) {
+-        (void)c->write_memory(mr.device, memory, mr.offset, mr.shadow.data(), mr.shadow.size());
+-    }
+-}
++#include "icd_maps.hpp"
+ 
+ VkResult VKAPI_CALL pnt_vkQueueSubmit(VkInstance queue, uint32_t submitCount, const VkSubmitInfoAbi* pSubmits, uint64_t fence) {
+     if (!queue || !submitCount || !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -1705,6 +1681,12 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkQueueSubmit);
+     if (std::strcmp(name, "vkCmdCopyImageToBuffer") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyImageToBuffer);
++    if (std::strcmp(name, "vkGetImageSubresourceLayout") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetImageSubresourceLayout);
++    if (std::strcmp(name, "vkFlushMappedMemoryRanges") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkFlushMappedMemoryRanges);
++    if (std::strcmp(name, "vkInvalidateMappedMemoryRanges") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkInvalidateMappedMemoryRanges);
+     if (std::strcmp(name, "vkMapMemory") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkMapMemory);
+     if (std::strcmp(name, "vkUnmapMemory") == 0)
+diff --git a/driver/vulkan/icd_maps.hpp b/driver/vulkan/icd_maps.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_maps.hpp
+@@ -0,0 +1,92 @@
++struct VkMappedMemoryRangeAbi {
++    uint32_t sType;
++    const void* pNext;
++    uint64_t memory;
++    VkDeviceSize offset, size;
++};
++struct VkImageSubresourceAbi { uint32_t aspectMask, mipLevel, arrayLayer; };
++struct VkSubresourceLayoutAbi { VkDeviceSize offset, size, rowPitch, arrayPitch, depthPitch; };
++
++void VKAPI_CALL pnt_vkGetImageSubresourceLayout(VkInstance device, uint64_t image,
++                                               const VkImageSubresourceAbi* sub, VkSubresourceLayoutAbi* layout) {
++    if (!layout) return;
++    *layout = {};
++    if (!device || !image || !sub) return;
++    ObjectQuery query;
++    query.append(pntvk::SubresourceReq{handle_of(device), image, sub->aspectMask, sub->mipLevel, sub->arrayLayer, 0});
++    static_assert(sizeof(VkSubresourceLayoutAbi) == sizeof(pntvk::SubresourceLayout));
++    query.send(pntvk::Op::SubresourceLayout, layout, sizeof(*layout));
++}
++
++VkResult VKAPI_CALL pnt_vkMapMemory(VkInstance device, uint64_t memory, VkDeviceSize offset, VkDeviceSize size,
++                                    VkFlags flags, void** data) {
++    using namespace pntvk;
++    if (!data) return VK_ERROR_MEMORY_MAP_FAILED;
++    *data = nullptr;
++    if (!device || !memory || !size || flags || (size != UINT64_MAX && size > SIZE_MAX))
++        return VK_ERROR_MEMORY_MAP_FAILED;
++    auto* dev = static_cast<DeviceObject*>(device);
++    auto* c = get_client();
++    if (!c) return VK_ERROR_DEVICE_LOST;
++    ObjectQuery query;
++    query.append(MapAllocationReq{dev->remote_handle, memory, offset, size});
++    MapAllocationReply reply{};
++    const VkResult rc = query.send(Op::MapAllocation, &reply, sizeof(reply));
++    if (rc != VK_SUCCESS || reply.result != VK_SUCCESS) return rc != VK_SUCCESS ? rc : reply.result;
++    u64 address = 0;
++    u32 id = 0;
++    const u32 token = reply.token | (sizeof(uintptr_t) == 4 ? kMappedLowAddress : 0);
++    if (!reply.view_size || reply.view_size > SIZE_MAX || !c->map_memory(token, reply.view_size, id, address) ||
++        id != reply.token || address > UINTPTR_MAX || reply.view_size - 1 > UINTPTR_MAX - address) {
++        ObjectQuery cancel;
++        cancel.append(DestroyResourceReq{dev->remote_handle, memory});
++        cancel.send(Op::UnmapAllocation, nullptr, 0);
++        return VK_ERROR_MEMORY_MAP_FAILED;
++    }
++    // The mapping base is allocation-granularity aligned. Vulkan requires
++    // (returned address - offset), not necessarily the address, to be aligned.
++    auto* base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(address));
++    {
++        std::lock_guard lk(dev->views_mu);
++        dev->views.emplace(memory, base);
++    }
++    *data = base + offset % kMapAlignment;
++    return VK_SUCCESS;
++}
++
++void VKAPI_CALL pnt_vkUnmapMemory(VkInstance device, uint64_t memory) {
++    if (!device || !memory) return;
++    auto* dev = static_cast<DeviceObject*>(device);
++    if (!dev->close_view(memory)) return;
++    ObjectQuery query;
++    query.append(pntvk::DestroyResourceReq{dev->remote_handle, memory});
++    if (query.send(pntvk::Op::UnmapAllocation, nullptr, 0) != VK_SUCCESS) dev->update_failed.store(true);
++}
++
++VkResult sync_mapped(VkInstance device, uint32_t count, const VkMappedMemoryRangeAbi* ranges, bool flush) {
++    using namespace pntvk;
++    if (!device || !count || !ranges) return VK_ERROR_INITIALIZATION_FAILED;
++    constexpr u32 limit = (kMaxQueryBytes - sizeof(SyncMappedReq)) / sizeof(MappedRange);
++    while (count) {
++        const u32 n = std::min(count, limit);
++        ObjectQuery query;
++        query.append(SyncMappedReq{handle_of(device), n, flush});
++        for (u32 i = 0; i < n; ++i) {
++            const auto& r = ranges[i];
++            query.append(MappedRange{r.memory, r.offset, r.size});
++        }
++        VkResult result = VK_ERROR_MEMORY_MAP_FAILED;
++        const auto rc = query.send(Op::SyncMapped, &result, sizeof(result));
++        if (rc != VK_SUCCESS || result != VK_SUCCESS) return rc != VK_SUCCESS ? rc : result;
++        count -= n;
++        ranges += n;
++    }
++    return VK_SUCCESS;
++}
++
++VkResult VKAPI_CALL pnt_vkFlushMappedMemoryRanges(VkInstance device, uint32_t count, const VkMappedMemoryRangeAbi* ranges) {
++    return sync_mapped(device, count, ranges, true);
++}
++VkResult VKAPI_CALL pnt_vkInvalidateMappedMemoryRanges(VkInstance device, uint32_t count, const VkMappedMemoryRangeAbi* ranges) {
++    return sync_mapped(device, count, ranges, false);
++}
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -19,6 +19,9 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <map>
++#include <new>
++#include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+ 
+@@ -47,7 +50,12 @@
+     VkQueueFamilyProperties queue{};
+ };
+ 
++#include "mapped_memory.hpp"
++#include "memory_use.hpp"
++
+ struct LogicalDeviceState {
++    std::shared_ptr<PhysicalDeviceState> physical;
++    SubmissionState submissions;
+     VkDevice device = VK_NULL_HANDLE;
+     VkQueue queue = VK_NULL_HANDLE;
+     u32 queue_family = 0;
+@@ -60,32 +68,31 @@
+ };
+ 
+ struct BufferState {
++    MemorySlice range;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkBuffer buffer = VK_NULL_HANDLE;
+     u64 size = 0;
+ };
+ 
+-struct MemoryState {
+-    u64 owner_device = 0;
+-    VkDevice device = VK_NULL_HANDLE;
+-    VkDeviceMemory memory = VK_NULL_HANDLE;
+-    u64 size = 0;
+-};
+-
+ struct ImageState {
++    MemorySlice range;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkImage image = VK_NULL_HANDLE;
++    VkFormat format = VK_FORMAT_UNDEFINED;
++    bool linear = false;
+ };
+ 
+ struct ImageViewState {
++    MemorySlice range;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkImageView view = VK_NULL_HANDLE;
+ };
+ 
+ struct FenceState {
++    u64 serial = 0;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkFence fence = VK_NULL_HANDLE;
+@@ -110,6 +117,7 @@
+ };
+ 
+ struct FramebufferState {
++    MemorySlice range;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkFramebuffer fb = VK_NULL_HANDLE;
+@@ -123,12 +131,14 @@
+ };
+ 
+ struct PipelineState {
++    std::vector<VertexAccess> attributes;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkPipeline pipeline = VK_NULL_HANDLE;
+ };
+ 
+ struct CommandBufferState {
++    CommandUsage usage;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkCommandPool pool = VK_NULL_HANDLE;
+@@ -170,6 +180,7 @@
+     HandleTable<PipelineState> pipelines;
+     HandleTable<CommandBufferState> command_buffers;
+     u32 next_mem_id = 1;
++    std::unordered_map<u32, u64> exports;
+ 
+     bool init(bool probe) {
+         auto version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+@@ -355,7 +366,10 @@
+         si.pCommandBuffers = &cs->cmd;
+         rc = vkQueueSubmit(dev->queue, 1, &si, VK_NULL_HANDLE);
+         if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(dev->queue);
+-        if (rc == VK_SUCCESS) std::memcpy(frame.data, src, req.bytes());
++        if (rc == VK_SUCCESS) {
++            dev->submissions.finish(memories, dev->submissions.serial);
++            std::memcpy(frame.data, src, req.bytes());
++        }
+         vkUnmapMemory(dev->device, mem->memory);
+         return rc;
+     }
+@@ -563,6 +577,7 @@
+             if (vkCreateDevice(pd->device, &dci, nullptr, &dev) != VK_SUCCESS || dev == VK_NULL_HANDLE) return -1;
+             auto st = std::make_shared<LogicalDeviceState>();
+             st->device = dev;
++            st->physical = pd;
+             st->queue_family = qfam;
+             vkGetDeviceQueue(dev, qfam, 0, &st->queue);
+             const u64 dh = devices.insert(std::move(st));
+@@ -595,7 +610,11 @@
+                 for (auto& sh : shaders.take_if(owned)) vkDestroyShaderModule(sh->device, sh->module, nullptr);
+                 for (auto& f : fences.take_if(owned)) vkDestroyFence(f->device, f->fence, nullptr);
+                 for (auto& s : semaphores.take_if(owned)) vkDestroySemaphore(s->device, s->semaphore, nullptr);
+-                for (auto& m : memories.take_if(owned)) vkFreeMemory(m->device, m->memory, nullptr);
++                for (auto& m : memories.take_if(owned)) {
++                    if (m->view) exports.erase(m->view->token);
++                    m->view.reset();
++                    vkFreeMemory(m->device, m->memory, nullptr);
++                }
+                 vkDestroyDevice(st->device, nullptr);
+             }
+             return 0;
+@@ -603,12 +622,16 @@
+         case Op::DeviceWaitIdle: {
+             auto st = devices.get(read_handle(in, in_size));
+             if (!st || st->device == VK_NULL_HANDLE) return -1;
+-            return vkDeviceWaitIdle(st->device) == VK_SUCCESS ? 0 : -1;
++            if (vkDeviceWaitIdle(st->device) != VK_SUCCESS) return -1;
++            st->submissions.finish(memories, st->submissions.serial);
++            return 0;
+         }
+         case Op::QueueWaitIdle: {
+             auto st = devices.get(read_handle(in, in_size));
+             if (!st || st->queue == VK_NULL_HANDLE) return -1;
+-            return vkQueueWaitIdle(st->queue) == VK_SUCCESS ? 0 : -1;
++            if (vkQueueWaitIdle(st->queue) != VK_SUCCESS) return -1;
++            st->submissions.finish(memories, st->submissions.serial);
++            return 0;
+         }
+         case Op::RunTriangleTest: {
+             const u64 ph = in_size >= sizeof(u64) ? read_handle(in, in_size)
+@@ -713,12 +736,75 @@
+             std::memcpy(out.data(), &p, sizeof(p));
+             return 0;
+         }
++        case Op::MapAllocation: {
++            MapAllocationReq req{};
++            if (in_size != sizeof(req)) return -1;
++            std::memcpy(&req, in, sizeof(req));
++            auto m = memories.get(req.memory);
++            if (!m || m->owner_device != req.device) return -1;
++            MapAllocationReply reply{m->begin_map(req.offset, req.size), 0, 0};
++            if (reply.result == VK_SUCCESS) {
++                do {
++                    reply.token = kMappedAllocation | (next_mem_id++ & (kMappedLowAddress - 1));
++                } while (exports.contains(reply.token));
++                reply.view_size = m->view->bytes;
++                m->view->token = reply.token;
++                exports.emplace(reply.token, req.memory);
++            }
++            out.resize(sizeof(reply));
++            std::memcpy(out.data(), &reply, sizeof(reply));
++            return 0;
++        }
++        case Op::UnmapAllocation: {
++            DestroyResourceReq req{};
++            if (in_size != sizeof(req)) return -1;
++            std::memcpy(&req, in, sizeof(req));
++            auto m = memories.get(req.handle);
++            if (!m || m->owner_device != req.device || !m->view) return -1;
++            if (m->coherent()) m->upload(m->view->begin, m->view->end);
++            exports.erase(m->view->token);
++            m->view.reset();
++            return 0;
++        }
++        case Op::SyncMapped: {
++            RecordReader ranges{in, in_size};
++            SyncMappedReq req{};
++            if (!ranges.take(req) || !req.count || req.flush > 1 ||
++                u64(req.count) * sizeof(MappedRange) != ranges.left) return -1;
++            VkResult result = VK_SUCCESS;
++            for (u32 i = 0; i < req.count; ++i) {
++                MappedRange r{};
++                if (!ranges.take(r)) return -1;
++                auto m = memories.get(r.memory);
++                if (!m || m->owner_device != req.device) return -1;
++                result = m->synchronize(r.offset, r.size, req.flush);
++                if (result != VK_SUCCESS) break;
++            }
++            out.resize(sizeof(result));
++            std::memcpy(out.data(), &result, sizeof(result));
++            return 0;
++        }
++        case Op::SubresourceLayout: {
++            SubresourceReq req{};
++            if (in_size != sizeof(req)) return -1;
++            std::memcpy(&req, in, sizeof(req));
++            auto image = images.get(req.image);
++            if (!image || image->owner_device != req.device || !image->linear) return -1;
++            VkImageSubresource sub{req.aspect, req.level, req.layer};
++            VkSubresourceLayout layout{};
++            vkGetImageSubresourceLayout(image->device, image->image, &sub, &layout);
++            const SubresourceLayout reply{layout.offset, layout.size, layout.rowPitch, layout.arrayPitch, layout.depthPitch};
++            out.resize(sizeof(reply));
++            std::memcpy(out.data(), &reply, sizeof(reply));
++            return 0;
++        }
+         case Op::AllocateMemory: {
+             if (in_size < sizeof(AllocateMemoryReq)) return -1;
+             AllocateMemoryReq req{};
+             std::memcpy(&req, in, sizeof(req));
+             auto dev = devices.get(req.device);
+-            if (!dev || !req.size || req.size > kMaxMemoryMapBytes) return -1;
++            if (!dev || !req.size || req.size > kMaxMemoryMapBytes ||
++                req.memory_type_index >= dev->physical->memory.memoryTypeCount) return -1;
+             VkMemoryAllocateInfo mai{};
+             mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+             mai.allocationSize = req.size;
+@@ -729,6 +815,8 @@
+             st->owner_device = req.device;
+             st->device = dev->device;
+             st->memory = mem;
++            st->properties = dev->physical->memory.memoryTypes[req.memory_type_index].propertyFlags;
++            st->atom = std::max<u64>(1, dev->physical->props.limits.nonCoherentAtomSize);
+             st->size = req.size;
+             const u64 h = memories.insert(std::move(st));
+             if (!h) {
+@@ -745,6 +833,11 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto st = memories.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
++            if (st->view) exports.erase(st->view->token);
++            st->view.reset();
++            if (!st->pending.empty()) {
++                if (auto dev = devices.get(req.device)) dev->submissions.pending.erase(req.handle);
++            }
+             memories.erase(req.handle);
+             if (st->memory != VK_NULL_HANDLE) vkFreeMemory(st->device, st->memory, nullptr);
+             return 0;
+@@ -757,7 +850,9 @@
+             auto mst = memories.get(req.memory);
+             if (!bst || !mst || bst->owner_device != req.device || mst->owner_device != req.device) return -1;
+             if (req.offset > mst->size) return -1;
+-            return vkBindBufferMemory(bst->device, bst->buffer, mst->memory, req.offset) == VK_SUCCESS ? 0 : -1;
++            if (vkBindBufferMemory(bst->device, bst->buffer, mst->memory, req.offset) != VK_SUCCESS) return -1;
++            bst->range = mst->slice(req.memory, req.offset, bst->size);
++            return 0;
+         }
+         case Op::CreateImage: {
+             if (in_size < sizeof(CreateImageReq)) return -1;
+@@ -784,6 +879,8 @@
+             st->owner_device = req.device;
+             st->device = dev->device;
+             st->image = img;
++            st->linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
++            st->format = ici.format;
+             const u64 h = images.insert(std::move(st));
+             if (!h) {
+                 vkDestroyImage(dev->device, img, nullptr);
+@@ -827,7 +924,13 @@
+             auto mst = memories.get(req.memory);
+             if (!ist || !mst || ist->owner_device != req.device || mst->owner_device != req.device) return -1;
+             if (req.offset > mst->size) return -1;
+-            return vkBindImageMemory(ist->device, ist->image, mst->memory, req.offset) == VK_SUCCESS ? 0 : -1;
++            if (vkBindImageMemory(ist->device, ist->image, mst->memory, req.offset) != VK_SUCCESS) return -1;
++            if (ist->linear && mst->coherent()) {
++                VkMemoryRequirements mr{};
++                vkGetImageMemoryRequirements(ist->device, ist->image, &mr);
++                ist->range = mst->slice(req.memory, req.offset, mr.size);
++            }
++            return 0;
+         }
+         case Op::CreateImageView: {
+             if (in_size < sizeof(CreateImageViewReq)) return -1;
+@@ -850,6 +953,7 @@
+             st->owner_device = req.device;
+             st->device = ist->device;
+             st->view = view;
++            st->range = ist->range;
+             const u64 h = image_views.insert(std::move(st));
+             if (!h) {
+                 vkDestroyImageView(ist->device, view, nullptr);
+@@ -910,6 +1014,9 @@
+             auto st = fences.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
+             const i32 status = static_cast<i32>(vkGetFenceStatus(st->device, st->fence));
++            if (status == VK_SUCCESS && st->serial) {
++                if (auto dev = devices.get(req.device)) dev->submissions.finish(memories, st->serial);
++            }
+             out.resize(sizeof(i32));
+             std::memcpy(out.data(), &status, sizeof(status));
+             return 0;
+@@ -921,6 +1028,9 @@
+             auto st = fences.get(req.fence);
+             if (!st || st->owner_device != req.device) return -1;
+             const i32 res = static_cast<i32>(vkWaitForFences(st->device, 1, &st->fence, VK_TRUE, req.timeout_ns));
++            if (res == VK_SUCCESS && st->serial) {
++                if (auto dev = devices.get(req.device)) dev->submissions.finish(memories, st->serial);
++            }
+             out.resize(sizeof(i32));
+             std::memcpy(out.data(), &res, sizeof(res));
+             return 0;
+@@ -931,7 +1041,9 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto st = fences.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
+-            return vkResetFences(st->device, 1, &st->fence) == VK_SUCCESS ? 0 : -1;
++            if (vkResetFences(st->device, 1, &st->fence) != VK_SUCCESS) return -1;
++            st->serial = 0;
++            return 0;
+         }
+         case Op::CreateSemaphore: {
+             const u64 dh = read_handle(in, in_size);
+@@ -1011,6 +1123,7 @@
+             command_buffers.for_each([&](CommandBufferState& cs) {
+                 if (cs.owner_device != req.device || cs.pool != st->pool) return;
+                 cs.recording = false;
++                cs.usage.reset();
+                 cs.clear_fragments();
+             });
+             return 0;
+@@ -1102,6 +1215,7 @@
+             st->owner_device = req.device;
+             st->device = rps->device;
+             st->fb = fb;
++            st->range = ivs->range;
+             const u64 h = framebuffers.insert(std::move(st));
+             if (!h) { vkDestroyFramebuffer(rps->device, fb, nullptr); return -1; }
+             out.resize(sizeof(u64));
+@@ -1262,6 +1376,15 @@
+             st->owner_device = req.device;
+             st->device = rps->device;
+             st->pipeline = pl;
++            for (const auto& a : attributes) {
++                for (const auto& b : bindings) {
++                    if (a.binding != b.binding) continue;
++                    const u64 size = texel_bytes(a.format);
++                    st->attributes.push_back({b.binding, b.stride, b.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE,
++                                              a.offset, a.offset + size});
++                    break;
++                }
++            }
+             const u64 h = pipelines.insert(std::move(st));
+             if (!h) { vkDestroyPipeline(rps->device, pl, nullptr); return -1; }
+             out.resize(sizeof(u64));
+@@ -1331,6 +1454,7 @@
+                 if (vkBeginCommandBuffer(st->cmd, &bi) != VK_SUCCESS) return -1;
+                 st->recording = true;
+             }
++            st->usage.reset();
+             st->clear_fragments();
+             return 0;
+         }
+@@ -1342,6 +1466,7 @@
+             if (!st || st->owner_device != req.device) return -1;
+             if (!st->recording || st->received) return -1;
+             st->recording = false;
++            st->usage.finish();
+             return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
+         }
+         case Op::CmdBeginRenderPass: {
+@@ -1362,6 +1487,8 @@
+             bi.renderArea = {{req.x, req.y}, {req.width, req.height}};
+             bi.clearValueCount = 1;
+             bi.pClearValues = &clear;
++            cs->usage.reads.add(fbs->range);
++            cs->usage.writes.add(fbs->range);
+             vkCmdBeginRenderPass(cs->cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+             return 0;
+         }
+@@ -1381,6 +1508,7 @@
+             auto cs = command_buffers.get(req.cmd);
+             auto pl = pipelines.get(req.pipeline);
+             if (!cs || !pl || cs->owner_device != req.device || pl->owner_device != req.device) return -1;
++            cs->usage.attributes = pl->attributes;
+             vkCmdBindPipeline(cs->cmd, static_cast<VkPipelineBindPoint>(req.bind_point), pl->pipeline);
+             return 0;
+         }
+@@ -1390,6 +1518,7 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto cs = command_buffers.get(req.cmd);
+             if (!cs || cs->owner_device != req.device) return -1;
++            cs->usage.draw(false, false, req.first_vertex, req.vertex_count, req.first_instance, req.instance_count);
+             vkCmdDraw(cs->cmd, req.vertex_count, req.instance_count, req.first_vertex, req.first_instance);
+             return 0;
+         }
+@@ -1399,6 +1528,7 @@
+             std::memcpy(&req, in, sizeof(req));
+             auto cs = command_buffers.get(req.cmd);
+             if (!cs || cs->owner_device != req.device) return -1;
++            cs->usage.draw(true, false, req.first_index, req.index_count, req.first_instance, req.instance_count);
+             vkCmdDrawIndexed(cs->cmd, req.index_count, req.instance_count, req.first_index, req.vertex_offset,
+                              req.first_instance);
+             return 0;
+@@ -1437,7 +1567,13 @@
+             si.pCommandBuffers = cs ? &cs->cmd : nullptr;
+             si.signalSemaphoreCount = sig_sem ? 1 : 0;
+             si.pSignalSemaphores = sig_sem ? &sig_sem : nullptr;
+-            return vkQueueSubmit(dev->queue, 1, &si, fence) == VK_SUCCESS ? 0 : -1;
++            if (cs) cs->usage.upload(memories);
++            if (vkQueueSubmit(dev->queue, 1, &si, fence) != VK_SUCCESS) return -1;
++            auto& q = dev->submissions;
++            ++q.serial;
++            if (cs) cs->usage.submitted(memories, q);
++            if (auto fs = fences.get(req.fence)) fs->serial = q.serial;
++            return 0;
+         }
+         case Op::CmdPresentCopy:
+         case Op::CmdCopyImageToBuffer: {
+@@ -1469,6 +1605,10 @@
+                 vkCmdPipelineBarrier(cs->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      0, 0, nullptr, 0, nullptr, 1, &b);
+             }
++            if (op != Op::CmdPresentCopy) {
++                cs->usage.reads.add(im->range);
++                if (!cs->usage.writes.image_copy(buf->range, region, im->format)) return -1;
++            }
+             vkCmdCopyImageToBuffer(cs->cmd, im->image, static_cast<VkImageLayout>(req.src_layout), buf->buffer, 1, &region);
+             if (op == Op::CmdPresentCopy) {
+                 VkBufferMemoryBarrier b{};
+@@ -1522,6 +1662,7 @@
+             auto cs = command_buffers.get(req.cmd);
+             auto buf = buffers.get(req.buffer);
+             if (!cs || !buf || cs->owner_device != req.device || buf->owner_device != req.device) return -1;
++            cs->usage.vertices[req.binding] = buf->range.sub(req.offset);
+             const VkDeviceSize off = req.offset;
+             vkCmdBindVertexBuffers(cs->cmd, req.binding, 1, &buf->buffer, &off);
+             return 0;
+@@ -1533,6 +1674,8 @@
+             auto cs = command_buffers.get(req.cmd);
+             auto buf = buffers.get(req.buffer);
+             if (!cs || !buf || cs->owner_device != req.device || buf->owner_device != req.device) return -1;
++            cs->usage.indices = buf->range.sub(req.offset);
++            cs->usage.index_size = req.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
+             vkCmdBindIndexBuffer(cs->cmd, buf->buffer, req.offset, static_cast<VkIndexType>(req.index_type));
+             return 0;
+         }
+@@ -1548,6 +1691,8 @@
+             if (req.src_offset > src->size || req.size > src->size - req.src_offset) return -1;
+             if (req.dst_offset > dst->size || req.size > dst->size - req.dst_offset) return -1;
+             VkBufferCopy copy{req.src_offset, req.dst_offset, req.size};
++            cs->usage.reads.add(src->range.sub(copy.srcOffset, copy.size));
++            cs->usage.writes.add(dst->range.sub(copy.dstOffset, copy.size));
+             vkCmdCopyBuffer(cs->cmd, src->buffer, dst->buffer, 1, &copy);
+             return 0;
+         }
+@@ -1576,7 +1721,19 @@
+         }
+     }
+ 
+-    bool on_map_memory(u32, u64 size, u32& out_id, int& out_fd) override {
++    bool on_map_memory(u32 flags, u64 size, u32& out_id, int& out_fd) override {
++        if (flags & kMappedAllocation) {
++            const auto token = flags & ~kMappedLowAddress;
++            auto it = exports.find(token);
++            if (it == exports.end()) return false;
++            auto m = memories.get(it->second);
++            if (!m || !m->view || m->view->token != token || m->view->bytes != size || m->view->fd < 0) return false;
++            out_id = token;
++            out_fd = m->view->fd;
++            m->view->fd = -1;
++            exports.erase(it);
++            return true;
++        }
+         if (!size || size > kMaxMemoryMapBytes || (size & 0xFFFull) != 0) return false;
+         int fd = static_cast<int>(syscall(SYS_memfd_create, "pntvk-mem", MFD_CLOEXEC));
+         if (fd < 0) return false;
+diff --git a/driver/vulkan/mapped_memory.hpp b/driver/vulkan/mapped_memory.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/mapped_memory.hpp
+@@ -0,0 +1,215 @@
++// Keep the Vulkan allocation intact: buffers and images can share the same
++// memory at different offsets. Only the guest's CPU view uses an exported fd.
++// The stored baseline allows a readback and an upload to share an allocation
++// without copying stale bytes over a newer GPU result.
++struct MemorySlice {
++    u64 memory = 0, begin = 0, end = 0;
++
++    MemorySlice sub(u64 offset, u64 size = VK_WHOLE_SIZE) const {
++        if (!memory || !size || offset >= end - begin) return {};
++        const u64 start = begin + offset;
++        return {memory, start, start + std::min(size, end - start)};
++    }
++};
++
++struct MappedShadow {
++    VkDevice device = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    u64 begin = 0, end = 0, bytes = 0;
++    u32 token = 0;
++    int fd = -1;
++    u8* base = nullptr;
++    u8* guest = nullptr;
++    u8* native = nullptr;
++    std::unique_ptr<u8[]> baseline;
++
++    ~MappedShadow() {
++        if (native) vkUnmapMemory(device, memory);
++        if (base) ::munmap(base, bytes);
++        if (fd >= 0) ::close(fd);
++    }
++
++    VkResult create(VkDevice owner, VkDeviceMemory allocation, u64 offset, u64 size, bool coherent) {
++        device = owner;
++        memory = allocation;
++        begin = offset;
++        end = offset + size;
++        const u64 prefix = offset % kMapAlignment;
++        if (size > kMaxMemoryMapBytes - prefix) return VK_ERROR_MEMORY_MAP_FAILED;
++        bytes = (prefix + size + kMapAlignment - 1) & ~u64(kMapAlignment - 1);
++        fd = static_cast<int>(syscall(SYS_memfd_create, "pntvk-map", MFD_CLOEXEC));
++        if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(bytes)) != 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (p == MAP_FAILED) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        base = static_cast<u8*>(p);
++        guest = base + prefix;
++        if (coherent) {
++            baseline.reset(new (std::nothrow) u8[size]);
++            if (!baseline) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        }
++        // Map the full allocation on the native side. Flush/invalidate ranges
++        // may extend past the guest mapping to reach a whole native cache atom.
++        void* ptr = nullptr;
++        const VkResult rc = vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &ptr);
++        if (rc != VK_SUCCESS) return rc;
++        if (!ptr) return VK_ERROR_MEMORY_MAP_FAILED;
++        native = static_cast<u8*>(ptr) + offset;
++        return VK_SUCCESS;
++    }
++
++    void readback(u64 first, u64 last) {
++        first = std::max(first, begin);
++        last = std::min(last, end);
++        if (first >= last) return;
++        const u64 at = first - begin;
++        std::memcpy(guest + at, native + at, last - first);
++        if (baseline) std::memcpy(baseline.get() + at, guest + at, last - first);
++    }
++
++    // Compare only submitted source intervals, in bounded chunks. Never
++    // touch native bytes in an interval still awaiting a GPU completion.
++    void upload(u64 first, u64 last) {
++        first = std::max(first, begin);
++        last = std::min(last, end);
++        if (first >= last) return;
++        u64 at = first - begin;
++        if (!baseline) {
++            std::memcpy(native + at, guest + at, last - first);
++            return;
++        }
++        while (at < last - begin) {
++            const size_t size = std::min<u64>(last - begin - at, kMapAlignment - at % kMapAlignment);
++            auto* saved = baseline.get() + at;
++            if (std::memcmp(guest + at, saved, size)) {
++                std::memcpy(saved, guest + at, size);
++                std::memcpy(native + at, saved, size);
++            }
++            at += size;
++        }
++    }
++};
++
++struct MemoryState {
++    u64 owner_device = 0;
++    VkDevice device = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    u64 size = 0, atom = 1;
++    VkMemoryPropertyFlags properties = 0;
++    std::unique_ptr<MappedShadow> view;
++
++    bool coherent() const {
++        constexpr auto mask = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        return (properties & mask) == mask;
++    }
++
++    MemorySlice slice(u64 handle, u64 offset, u64 count) const {
++        return coherent() ? MemorySlice{handle, 0, size}.sub(offset, count) : MemorySlice{};
++    }
++
++    // A later write supersedes only its intersecting part of an earlier
++    // write. A fence must never expose a newer, still in-flight destination.
++    struct Pending { u64 end, serial; };
++    std::map<u64, Pending> pending;
++
++    void split(u64 at) {
++        auto it = pending.upper_bound(at);
++        if (it == pending.begin()) return;
++        --it;
++        if (it->first < at && at < it->second.end) {
++            pending.emplace(at, it->second);
++            it->second.end = at;
++        }
++    }
++
++    void submitted(u64 first, u64 last, u64 serial) {
++        split(first);
++        split(last);
++        pending.erase(pending.lower_bound(first), pending.lower_bound(last));
++        pending.emplace(first, Pending{last, serial});
++    }
++
++    void completed(u64 serial) {
++        for (auto it = pending.begin(); it != pending.end();) {
++            if (it->second.serial > serial) {
++                ++it;
++                continue;
++            }
++            if (view) view->readback(it->first, it->second.end);
++            it = pending.erase(it);
++        }
++    }
++
++    template<class F>
++    void available(u64 first, u64 last, F fn) const {
++        auto it = pending.lower_bound(first);
++        if (it != pending.begin()) --it;
++        for (; it != pending.end() && first < last && it->first < last; ++it) {
++            if (it->second.end <= first) continue;
++            if (first < it->first) fn(first, it->first);
++            first = std::max(first, it->second.end);
++        }
++        if (first < last) fn(first, last);
++    }
++
++    void upload(u64 first, u64 last) {
++        if (!view) return;
++        available(first, last, [&](u64 a, u64 b) { view->upload(a, b); });
++    }
++
++    VkResult begin_map(u64 offset, u64 count) {
++        if (view || !(properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || offset >= size || !count)
++            return VK_ERROR_MEMORY_MAP_FAILED;
++        if (count == VK_WHOLE_SIZE) count = size - offset;
++        if (count > size - offset) return VK_ERROR_MEMORY_MAP_FAILED;
++        auto next = std::make_unique<MappedShadow>();
++        auto rc = next->create(device, memory, offset, count, coherent());
++        if (rc != VK_SUCCESS) return rc;
++        if (coherent()) {
++            if (!pending.empty()) std::memset(next->baseline.get(), 0, count);
++            available(offset, offset + count, [&](u64 a, u64 b) { next->readback(a, b); });
++        } else {
++            // Host writes from an earlier map are still present. Device writes
++            // require an explicit vkInvalidateMappedMemoryRanges from the guest.
++            next->readback(offset, offset + count);
++        }
++        view = std::move(next);
++        return VK_SUCCESS;
++    }
++
++    VkResult synchronize(u64 offset, u64 count, bool flush) {
++        if (!view || offset < view->begin || offset >= view->end || !count) return VK_ERROR_MEMORY_MAP_FAILED;
++        if (count == VK_WHOLE_SIZE) count = view->end - offset;
++        if (count > view->end - offset) return VK_ERROR_MEMORY_MAP_FAILED;
++        const u64 end = offset + count;
++        if (flush) upload(offset, end);
++        // Coherent readback is already performed at GPU completion. An
++        // explicit invalidate must not erase later writes in the CPU view.
++        if (coherent()) return VK_SUCCESS;
++        VkMappedMemoryRange range{};
++        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++        range.memory = memory;
++        range.offset = offset - offset % atom;
++        const u64 padding = end % atom ? std::min(atom - end % atom, size - end) : 0;
++        range.size = end + padding - range.offset;
++        if (flush) return vkFlushMappedMemoryRanges(device, 1, &range);
++        auto rc = vkInvalidateMappedMemoryRanges(device, 1, &range);
++        if (rc == VK_SUCCESS) view->readback(offset, end);
++        return rc;
++    }
++};
++
++struct SubmissionState {
++    u64 serial = 0, completed = 0;
++    std::unordered_set<u64> pending;
++
++    void finish(HandleTable<MemoryState>& memories, u64 target) {
++        if (target <= completed) return;
++        completed = target;
++        for (auto it = pending.begin(); it != pending.end();) {
++            auto memory = memories.get(*it);
++            if (memory) memory->completed(target);
++            if (!memory || memory->pending.empty()) it = pending.erase(it);
++            else ++it;
++        }
++    }
++};
+diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/memory_use.hpp
+@@ -0,0 +1,151 @@
++// All formats exposed by the bridge are uncompressed, single-plane color
++// formats. Bound each group by the final VkFormat value in that group.
++inline u32 texel_bytes(VkFormat format) {
++    if (format <= VK_FORMAT_UNDEFINED) return 0;
++    if (format <= VK_FORMAT_R4G4_UNORM_PACK8) return 1;
++    if (format <= VK_FORMAT_A1R5G5B5_UNORM_PACK16) return 2;
++    if (format <= VK_FORMAT_R8_SRGB) return 1;
++    if (format <= VK_FORMAT_R8G8_SRGB) return 2;
++    if (format <= VK_FORMAT_B8G8R8_SRGB) return 3;
++    if (format <= VK_FORMAT_A2B10G10R10_SINT_PACK32) return 4;
++    if (format <= VK_FORMAT_R16_SFLOAT) return 2;
++    if (format <= VK_FORMAT_R16G16_SFLOAT) return 4;
++    if (format <= VK_FORMAT_R16G16B16_SFLOAT) return 6;
++    if (format <= VK_FORMAT_R16G16B16A16_SFLOAT) return 8;
++    if (format <= VK_FORMAT_R32_SFLOAT) return 4;
++    if (format <= VK_FORMAT_R32G32_SFLOAT) return 8;
++    if (format <= VK_FORMAT_R32G32B32_SFLOAT) return 12;
++    if (format <= VK_FORMAT_R32G32B32A32_SFLOAT) return 16;
++    if (format <= VK_FORMAT_R64_SFLOAT) return 8;
++    if (format <= VK_FORMAT_R64G64_SFLOAT) return 16;
++    if (format <= VK_FORMAT_R64G64B64_SFLOAT) return 24;
++    if (format <= VK_FORMAT_R64G64B64A64_SFLOAT) return 32;
++    if (format <= VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) return 4;
++    return 0;
++}
++
++struct AccessRanges {
++    std::vector<MemorySlice> spans;
++
++    void add(MemorySlice value) {
++        if (!value.memory || value.begin >= value.end) return;
++        if (!spans.empty()) {
++            auto& tail = spans.back();
++            if (tail.memory == value.memory && value.begin <= tail.end && value.end >= tail.begin) {
++                tail.begin = std::min(tail.begin, value.begin);
++                tail.end = std::max(tail.end, value.end);
++                return;
++            }
++        }
++        spans.push_back(value);
++    }
++
++    // A command can specify a padded image height or row pitch. In a
++    // readback the padding belongs to the app, not to the transfer.
++    bool image_copy(MemorySlice buffer, const VkBufferImageCopy& copy, VkFormat format) {
++        if (!buffer.memory) return true;
++        const u64 unit = texel_bytes(format);
++        const u64 width = copy.imageExtent.width, rows = copy.imageExtent.height;
++        const u64 slices = u64(copy.imageExtent.depth) * copy.imageSubresource.layerCount;
++        const u64 stride = copy.bufferRowLength ? copy.bufferRowLength : width;
++        const u64 height = copy.bufferImageHeight ? copy.bufferImageHeight : rows;
++        if (!unit || !width || !rows || !slices || stride < width || height < rows) return false;
++        const u64 bytes = buffer.end - buffer.begin;
++        if (copy.bufferOffset > bytes) return false;
++        const u64 room = (bytes - copy.bufferOffset) / unit;
++        if (width > room || rows - 1 > (room - width) / stride ||
++            slices - 1 > ((room - width) / stride - (rows - 1)) / height) return false;
++        if (width == stride && (rows == height || slices == 1)) {
++            add(buffer.sub(copy.bufferOffset, unit * width * rows * slices));
++            return true;
++        }
++        for (u64 z = 0; z < slices; ++z)
++            for (u64 y = 0; y < rows; ++y)
++                add(buffer.sub(copy.bufferOffset + (z * height + y) * stride * unit, width * unit));
++        return true;
++    }
++
++    void merge() {
++        if (spans.size() < 2) return;
++        std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) {
++            return a.memory == b.memory ? a.begin < b.begin : a.memory < b.memory;
++        });
++        size_t merged = 0;
++        for (size_t i = 1; i < spans.size(); ++i) {
++            auto& a = spans[merged];
++            const auto& b = spans[i];
++            if (a.memory == b.memory && b.begin <= a.end) a.end = std::max(a.end, b.end);
++            else spans[++merged] = b;
++        }
++        spans.resize(merged + 1);
++    }
++};
++
++struct VertexAccess {
++    u32 binding, stride;
++    bool per_instance;
++    u64 start, end;
++};
++
++struct CommandUsage {
++    AccessRanges reads, writes;
++    std::vector<VertexAccess> attributes;
++    std::unordered_map<u32, MemorySlice> vertices;
++    MemorySlice indices;
++    u32 index_size = 0;
++    std::vector<AccessRanges> descriptors;
++
++    void reset() {
++        reads.spans.clear();
++        writes.spans.clear();
++        attributes.clear();
++        vertices.clear();
++        indices = {};
++        index_size = 0;
++        descriptors.clear();
++    }
++
++    void draw(bool indexed, bool indirect, u32 first = 0, u32 count = 0, u32 instance = 0, u32 instances = 0) {
++        if (!indirect && (!count || !instances)) return;
++        // Only newly bound descriptor ranges need to be included again.
++        for (auto& set : descriptors) {
++            for (const auto& slice : set.spans) reads.add(slice);
++            set.spans.clear();
++        }
++        if (indexed && index_size)
++            reads.add(indirect ? indices : indices.sub(u64(first) * index_size, u64(count) * index_size));
++        for (const auto& a : attributes) {
++            auto it = vertices.find(a.binding);
++            if (it == vertices.end()) continue;
++            const auto& slice = it->second;
++            // GPU-generated indices and indirect arguments cannot be read
++            // early. Restrict the conservative range to the bound slice.
++            if ((indirect || (indexed && !a.per_instance)) && a.stride) {
++                reads.add(slice);
++                continue;
++            }
++            const u64 start = a.per_instance ? instance : first;
++            const u64 n = a.stride ? (a.per_instance ? instances : count) : 1;
++            reads.add(slice.sub(start * a.stride + a.start, (n - 1) * a.stride + a.end - a.start));
++        }
++    }
++
++    void finish() {
++        reads.merge();
++        writes.merge();
++    }
++
++    void upload(HandleTable<MemoryState>& memories) const {
++        for (const auto& s : reads.spans)
++            if (auto mem = memories.get(s.memory)) mem->upload(s.begin, s.end);
++    }
++
++    void submitted(HandleTable<MemoryState>& memories, SubmissionState& queue) const {
++        for (const auto& s : writes.spans) {
++            if (auto mem = memories.get(s.memory)) {
++                mem->submitted(s.begin, s.end, queue.serial);
++                queue.pending.insert(s.memory);
++            }
++        }
++    }
++};
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -51,6 +51,7 @@
+     const RecordBatchReq& batch;
+     VkCommandBuffer cmd;
+     u32 graphics_family;
++    CommandUsage& usage;
+ 
+     template<class T>
+     bool existing(Op op, RecordReader r) {
+@@ -73,6 +74,16 @@
+     VkBuffer buffer(u64 h) {
+         auto state = host.buffers.get(h);
+         return state && state->owner_device == batch.device ? state->buffer : VK_NULL_HANDLE;
++    }
++
++    MemorySlice buffer_range(u64 h) {
++        auto state = host.buffers.get(h);
++        return state && state->owner_device == batch.device ? state->range : MemorySlice{};
++    }
++
++    MemorySlice image_range(u64 h) {
++        auto state = host.images.get(h);
++        return state && state->owner_device == batch.device ? state->range : MemorySlice{};
+     }
+ 
+     bool family(u32 index, u32& mapped) const {
+@@ -136,6 +147,11 @@
+             std::vector<VkBufferCopy> regions;
+             auto src = buffer(q.src), dst = buffer(q.dst);
+             if (!src || !dst || !r.regions(q.count, regions)) return false;
++            const auto from = buffer_range(q.src), to = buffer_range(q.dst);
++            for (const auto& region : regions) {
++                usage.reads.add(from.sub(region.srcOffset, region.size));
++                usage.writes.add(to.sub(region.dstOffset, region.size));
++            }
+             vkCmdCopyBuffer(cmd, src, dst, q.count, regions.data());
+         } else if (op == RecordOp::CopyBufferToImage || op == RecordOp::CopyImageToBuffer) {
+             std::vector<VkBufferImageCopy> regions;
+@@ -143,11 +159,20 @@
+             auto b = buffer(upload ? q.src : q.dst);
+             auto i = image(upload ? q.dst : q.src);
+             if (!b || !i || !r.regions(q.count, regions)) return false;
++            auto image_state = host.images.get(upload ? q.dst : q.src);
++            if (!image_state) return false;
++            const auto memory = buffer_range(upload ? q.src : q.dst);
++            auto& ranges = upload ? usage.reads : usage.writes;
++            for (const auto& region : regions)
++                if (!ranges.image_copy(memory, region, image_state->format)) return false;
++            (upload ? usage.writes : usage.reads).add(image_state->range);
+             if (upload) vkCmdCopyBufferToImage(cmd, b, i, dst_layout, q.count, regions.data());
+             else vkCmdCopyImageToBuffer(cmd, i, src_layout, b, q.count, regions.data());
+         } else {
+             auto src = image(q.src), dst = image(q.dst);
+             if (!src || !dst) return false;
++            usage.reads.add(image_range(q.src));
++            usage.writes.add(image_range(q.dst));
+             if (op == RecordOp::CopyImage) {
+                 std::vector<VkImageCopy> regions;
+                 if (!r.regions(q.count, regions)) return false;
+@@ -167,6 +192,7 @@
+         auto b = host.buffers.get(q.buffer);
+         if (!b || b->owner_device != batch.device || q.offset >= b->size) return false;
+         if (q.size != VK_WHOLE_SIZE && ((q.size & 3) || q.size > b->size - q.offset)) return false;
++        usage.writes.add(b->range.sub(q.offset, q.size));
+         if (op == RecordOp::UpdateBuffer) {
+             if (q.size > 65536 || q.size != r.left) return false;
+             vkCmdUpdateBuffer(cmd, b->buffer, q.offset, q.size, r.data);
+@@ -194,7 +220,7 @@
+             auto layout = host.pipeline_layouts.get(q.layout);
+             if (!layout || layout->owner_device != batch.device || q.first > layout->set_count ||
+                 q.count > layout->set_count - q.first) return false;
+-            return host.descriptors.bind(cmd, layout->layout, batch.device, q, r);
++            return host.descriptors.bind(cmd, layout->layout, batch.device, q, r, usage);
+         }
+         case RecordOp::PushConstants: {
+             PushConstantsReq q{};
+@@ -239,6 +265,10 @@
+             const bool indexed = op == RecordOp::DrawIndexedIndirect;
+             const auto stride = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+             if (q.count && (q.offset > b->size || stride > b->size - q.offset)) return false;
++            if (q.count) {
++                usage.reads.add(b->range.sub(q.offset, stride));
++                usage.draw(indexed, true);
++            }
+             if (indexed) vkCmdDrawIndexedIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
+             else vkCmdDrawIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
+             return true;
+@@ -257,6 +287,7 @@
+             if (!im) return false;
+             VkClearColorValue clear{};
+             std::memcpy(&clear, q.color, sizeof(clear));
++            usage.writes.add(image_range(q.image));
+             vkCmdClearColorImage(cmd, im, bridge_layout(q.layout), &clear, q.count, ranges.data());
+             return true;
+         }
+@@ -288,7 +319,7 @@
+     auto cs = host.command_buffers.get(batch.cmd);
+     auto dev = host.devices.get(batch.device);
+     if (!cs || !dev || cs->owner_device != batch.device || !cs->recording) return false;
+-    Replay<Host> replay{host, batch, cs->cmd, dev->queue_family};
++    Replay<Host> replay{host, batch, cs->cmd, dev->queue_family, cs->usage};
+     if (!batch.offset && batch.total == r.left && !cs->received) return replay.run(r.data);
+     if (batch.offset != cs->received || (batch.offset && cs->fragments.size() != batch.total)) return false;
+     if (!batch.offset) cs->fragments.resize(batch.total);
+diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
+--- a/kernel/src/win32k/vulkan.cpp
++++ b/kernel/src/win32k/vulkan.cpp
+@@ -172,7 +172,9 @@
+         return st::NO_MEMORY;
+     }
+     u64 base = 0;
+-    NTSTATUS s = AddressSpace::get().map_view(base, size, MEM_MAPPED, PAGE_READWRITE, fds[0], 0, true, nullptr);
++    // WOW64 map results must fit the guest pointer, including the last byte.
++    const u64 mask = (e.b & kMappedAllocation) && (e.b & kMappedLowAddress) ? UINT32_MAX : 0;
++    NTSTATUS s = AddressSpace::get().map_view(base, size, MEM_MAPPED, PAGE_READWRITE, fds[0], 0, true, nullptr, mask);
+     ::close(fds[0]);
+     if (!nt_success(s)) return s;
+     e.b = id;

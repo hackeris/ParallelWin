@@ -1,0 +1,584 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 7;
++constexpr u32 kProtocolVersion = 8;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -189,6 +189,7 @@
+     SubresourceLayout = 86,
+     SubmitBatch = 87,
+     FenceArray = 88,
++    PipelineObjects = 89,
+ };
+ 
+ // Queue submissions remain atomic at the native API boundary, including
+@@ -250,6 +251,29 @@
+ static_assert(sizeof(MapAllocationReq) == 32 && sizeof(MapAllocationReply) == 16);
+ static_assert(sizeof(SyncMappedReq) == 16 && sizeof(MappedRange) == 24);
+ static_assert(sizeof(SubresourceReq) == 32 && sizeof(SubresourceLayout) == 40);
++
++// Small shader/cache inputs are inline. A larger transfer uses one temporary
++// mapping, leaving the reliable control-channel packet size unchanged.
++constexpr u32 kStagedBlob = 0x20000000u;
++enum class PipelineOp : u32 {
++    Stage, Cancel, CreateShader, CreateCache, DestroyCache, CacheSize, CacheData, MergeCaches,
++};
++struct PipelineReq {
++    u64 device, object, size;
++    PipelineOp op;
++    u32 token;
++};
++struct PipelineReply {
++    i32 result;
++    u32 token;
++    u64 value;
++};
++static_assert(sizeof(PipelineReq) == 32 && sizeof(PipelineReply) == 16);
++constexpr u32 kInlineInput = kMaxQueryBytes - sizeof(PipelineReq);
++constexpr u32 kInlineOutput = kMaxQueryBytes - sizeof(PipelineReply);
++inline constexpr u64 blob_size(u64 bytes) {
++    return bytes && bytes <= kMaxMemoryMapBytes ? (bytes + kMapAlignment - 1) & ~u64(kMapAlignment - 1) : 0;
++}
+ 
+ // Vulkan 1.0 descriptor resources travel through the reliable control path.
+ // A descriptor set must fit a single update so a large list can be split
+@@ -750,8 +774,9 @@
+     u32 color_write_mask;
+     u32 reserved;
+     GraphicsState state;
+-};
+-static_assert(sizeof(CreateGraphicsPipelineReq) == 192);
++    u64 cache;
++};
++static_assert(sizeof(CreateGraphicsPipelineReq) == 200);
+ 
+ struct AllocateCmdBufReq {
+     u64 device;
+@@ -933,6 +958,7 @@
+     case Op::SubresourceLayout:
+     case Op::SubmitBatch:
+     case Op::FenceArray:
++    case Op::PipelineObjects:
+     case Op::Descriptors: return 0;  // control-channel queries only
+     case Op::Pad: return sizeof(Command);
+     case Op::Ping:
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -695,19 +695,7 @@
+     uint32_t memoryTypeBits;
+ };
+ 
+-VkResult VKAPI_CALL pnt_vkCreateShaderModule(VkInstance device, const VkShaderModuleCreateInfoAbi* pCreateInfo,
+-                                             const void*, uint64_t* pShaderModule) {
+-    if (!device || !pCreateInfo || !pShaderModule || !pCreateInfo->pCode) return VK_ERROR_INITIALIZATION_FAILED;
+-    pntvk::IcdClient* c = get_client();
+-    if (!c) return VK_ERROR_DEVICE_LOST;
+-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+-    pntvk::u64 handle = 0;
+-    if (!c->create_shader_module(dev->remote_handle, pCreateInfo->pCode, static_cast<pntvk::u32>(pCreateInfo->codeSize), handle)) {
+-        return VK_ERROR_INITIALIZATION_FAILED;
+-    }
+-    *pShaderModule = handle;
+-    return VK_SUCCESS;
+-}
++#include "icd_pipeline_cache.hpp"
+ 
+ void VKAPI_CALL pnt_vkDestroyShaderModule(VkInstance device, uint64_t shaderModule, const void*) {
+     if (!device || !shaderModule) return;
+@@ -1469,6 +1457,14 @@
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDevice);
+     if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDeviceProcAddr);
++    if (std::strcmp(name, "vkCreatePipelineCache") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreatePipelineCache);
++    if (std::strcmp(name, "vkDestroyPipelineCache") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyPipelineCache);
++    if (std::strcmp(name, "vkGetPipelineCacheData") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPipelineCacheData);
++    if (std::strcmp(name, "vkMergePipelineCaches") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkMergePipelineCaches);
+     if (std::strcmp(name, "vkCreateShaderModule") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateShaderModule);
+     if (std::strcmp(name, "vkDestroyShaderModule") == 0)
+diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
+--- a/driver/vulkan/icd_graphics.hpp
++++ b/driver/vulkan/icd_graphics.hpp
+@@ -26,7 +26,8 @@
+ static_assert(sizeof(VkVertexInputAttributeDescriptionAbi) == pntvk::kVertexAttributeBytes);
+ static_assert(sizeof(VkClearRectAbi) == pntvk::kClearRectBytes);
+ 
+-VkResult create_graphics_pipeline(VkInstance device, const VkGraphicsPipelineCreateInfoAbi& ci, uint64_t* out) {
++VkResult create_graphics_pipeline(VkInstance device, uint64_t cache, const VkGraphicsPipelineCreateInfoAbi& ci,
++                                  uint64_t* out) {
+     if ((ci.flags & ~3u) || ci.stageCount != 2 || !ci.pStages || !ci.pInputAssemblyState || !ci.pViewportState ||
+         !ci.pRasterizationState || !ci.pMultisampleState || !ci.pColorBlendState || ci.pTessellationState || ci.subpass)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+@@ -97,7 +98,7 @@
+                                               {vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth},
+                                               sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height,
+                                               ci.pInputAssemblyState->topology, raster.cullMode, raster.frontFace, width,
+-                                              color.colorWriteMask, 0, state};
++                                              color.colorWriteMask, 0, state, cache};
+     ObjectQuery query;
+     query.append(req);
+     if (vertices) {
+@@ -111,10 +112,9 @@
+                                                   const VkGraphicsPipelineCreateInfoAbi* infos, const void*, uint64_t* out) {
+     if (!device || !count || !infos || !out) return VK_ERROR_INITIALIZATION_FAILED;
+     std::fill_n(out, count, uint64_t(0));
+-    if (cache) return VK_ERROR_FEATURE_NOT_PRESENT;
+     VkResult result = VK_SUCCESS;
+     for (uint32_t i = 0; i < count; ++i) {
+-        const auto rc = create_graphics_pipeline(device, infos[i], out + i);
++        const auto rc = create_graphics_pipeline(device, cache, infos[i], out + i);
+         if (rc != VK_SUCCESS && result == VK_SUCCESS) result = rc;
+     }
+     return result;
+diff --git a/driver/vulkan/icd_pipeline_cache.hpp b/driver/vulkan/icd_pipeline_cache.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_pipeline_cache.hpp
+@@ -0,0 +1,122 @@
++struct VkPipelineCacheCreateInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags;
++    size_t initialDataSize;
++    const void* pInitialData;
++};
++
++namespace cache {
++using namespace pntvk;
++
++VkResult request(const PipelineReq& req, PipelineReply& reply, const void* data = nullptr) {
++    ObjectQuery query;
++    query.append(req);
++    if (data) query.append_bytes(data, req.size);
++    auto rc = query.send(Op::PipelineObjects, &reply, sizeof(reply));
++    return rc == VK_SUCCESS ? reply.result : rc;
++}
++
++void cancel(u64 device, u32 token) {
++    PipelineReply ignored{};
++    request({device, 0, 0, PipelineOp::Cancel, token}, ignored);
++}
++
++void* map_blob(u64 device, u32 token, u64 size) {
++    auto* client = get_client();
++    const u64 bytes = blob_size(size);
++    const u32 flags = token | (sizeof(uintptr_t) == 4 ? kMappedLowAddress : 0);
++    u64 address = 0;
++    u32 id = 0;
++    if (!client || !bytes || bytes > SIZE_MAX || !client->map_memory(flags, bytes, id, address) ||
++        id != token || address > UINTPTR_MAX || bytes - 1 > UINTPTR_MAX - address) {
++        cancel(device, token);
++        return nullptr;
++    }
++    return reinterpret_cast<void*>(static_cast<uintptr_t>(address));
++}
++
++VkResult upload(PipelineReq req, const void* data, uint64_t* out) {
++    if (out) *out = 0;
++    if (!req.device || (req.size && !data)) return VK_ERROR_INITIALIZATION_FAILED;
++    PipelineReply reply{};
++    if (req.size > kInlineInput) {
++        if (req.size > SIZE_MAX || !blob_size(req.size)) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        const VkResult rc = request({req.device, 0, req.size, PipelineOp::Stage, 0}, reply);
++        if (rc != VK_SUCCESS) return rc;
++        req.token = reply.token;
++        void* mapped = map_blob(req.device, req.token, req.size);
++        if (!mapped) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        std::memcpy(mapped, data, static_cast<size_t>(req.size));
++        UnmapViewOfFile(mapped);
++        data = nullptr;
++    }
++    const VkResult result = request(req, reply, data);
++    if (req.token && result != VK_SUCCESS) cancel(req.device, req.token);
++    if (out && result == VK_SUCCESS) *out = reply.value;
++    return result;
++}
++}  // namespace cache
++
++VkResult VKAPI_CALL pnt_vkCreateShaderModule(VkInstance device, const VkShaderModuleCreateInfoAbi* ci,
++                                             const void*, uint64_t* out) {
++    if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    if (ci->flags) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (ci->codeSize < 20 || (ci->codeSize & 3)) return VK_ERROR_INITIALIZATION_FAILED;
++    return cache::upload({handle_of(device), 0, ci->codeSize, pntvk::PipelineOp::CreateShader, 0}, ci->pCode, out);
++}
++
++VkResult VKAPI_CALL pnt_vkCreatePipelineCache(VkInstance device, const VkPipelineCacheCreateInfoAbi* ci,
++                                             const void*, uint64_t* out) {
++    if (!device || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
++    *out = 0;
++    if (ci->flags) return VK_ERROR_FEATURE_NOT_PRESENT;
++    return cache::upload({handle_of(device), 0, ci->initialDataSize, pntvk::PipelineOp::CreateCache, 0},
++                         ci->initialDataSize ? ci->pInitialData : nullptr, out);
++}
++
++void VKAPI_CALL pnt_vkDestroyPipelineCache(VkInstance device, uint64_t object, const void*) {
++    if (!device || !object) return;
++    pntvk::PipelineReply ignored{};
++    cache::request({handle_of(device), object, 0, pntvk::PipelineOp::DestroyCache, 0}, ignored);
++}
++
++VkResult VKAPI_CALL pnt_vkMergePipelineCaches(VkInstance device, uint64_t dst, uint32_t count, const uint64_t* src) {
++    if (!device || !dst || !count || !src) return VK_ERROR_INITIALIZATION_FAILED;
++    return cache::upload({handle_of(device), dst, uint64_t(count) * sizeof(*src), pntvk::PipelineOp::MergeCaches, 0},
++                         src, nullptr);
++}
++
++VkResult VKAPI_CALL pnt_vkGetPipelineCacheData(VkInstance device, uint64_t object, size_t* size, void* data) {
++    using namespace pntvk;
++    if (!device || !object || !size) return VK_ERROR_INITIALIZATION_FAILED;
++    const size_t capacity = data ? *size : 0;
++    *size = 0;
++    const PipelineReq req{handle_of(device), object, capacity, data ? PipelineOp::CacheData : PipelineOp::CacheSize, 0};
++    auto* client = get_client();
++    if (!client || client->is_lost()) return VK_ERROR_DEVICE_LOST;
++    PipelineReply reply{};
++    std::vector<u8> buffer(sizeof(reply) + std::min<size_t>(capacity, kInlineOutput));
++    u32 written = 0;
++    if (!client->query(Op::PipelineObjects, &req, sizeof(req), buffer.data(), u32(buffer.size()), &written) ||
++        written < sizeof(reply)) return VK_ERROR_DEVICE_LOST;
++    std::memcpy(&reply, buffer.data(), sizeof(reply));
++    if (reply.result != VK_SUCCESS && reply.result != VK_INCOMPLETE) return reply.result;
++    if (reply.value > SIZE_MAX || (data && reply.value > capacity)) {
++        if (reply.token) cache::cancel(req.device, reply.token);
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
++    const size_t count = static_cast<size_t>(reply.value);
++    if (data && reply.token) {
++        void* ptr = cache::map_blob(req.device, reply.token, count);
++        if (!ptr) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        std::memcpy(data, ptr, count);
++        UnmapViewOfFile(ptr);
++    } else if (data && count) {
++        if (written - sizeof(reply) != count) return VK_ERROR_DEVICE_LOST;
++        std::memcpy(data, buffer.data() + sizeof(reply), count);
++    }
++    *size = count;
++    return reply.result;
++}
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -158,6 +158,7 @@
+ #include "recording.hpp"
+ #include "descriptors.hpp"
+ #include "submission.hpp"
++#include "pipeline_cache.hpp"
+ 
+ struct VulkanDaemon final : ControlHandler, Backend {
+     Header* header = nullptr;
+@@ -181,6 +182,7 @@
+     HandleTable<PipelineLayoutState> pipeline_layouts;
+     DescriptorResources descriptors;
+     SubmissionDecoder submit_decoder;
++    PipelineObjects pipeline_objects;
+     HandleTable<PipelineState> pipelines;
+     HandleTable<CommandBufferState> command_buffers;
+     u32 next_mem_id = 1;
+@@ -606,6 +608,7 @@
+                 for (auto& pl : pipelines.take_if(owned)) vkDestroyPipeline(pl->device, pl->pipeline, nullptr);
+                 for (auto& lo : pipeline_layouts.take_if(owned)) vkDestroyPipelineLayout(lo->device, lo->layout, nullptr);
+                 descriptors.destroy_device(dh);
++                pipeline_objects.destroy_device(dh);
+                 for (auto& fb : framebuffers.take_if(owned)) vkDestroyFramebuffer(fb->device, fb->fb, nullptr);
+                 for (auto& rp : render_passes.take_if(owned)) vkDestroyRenderPass(rp->device, rp->rp, nullptr);
+                 for (auto& iv : image_views.take_if(owned)) vkDestroyImageView(iv->device, iv->view, nullptr);
+@@ -648,33 +651,18 @@
+             std::memcpy(out.data(), &res, sizeof(res));
+             return 0;
+         }
++        case Op::PipelineObjects: return pipeline_objects.control(*this, {in, in_size}, out);
+         case Op::CreateShaderModule: {
+             if (in_size < sizeof(CreateShaderModuleReq)) return -1;
+             CreateShaderModuleReq req{};
+             std::memcpy(&req, in, sizeof(req));
+             auto dev = devices.get(req.device);
+-            if (!dev || req.code_size < 20 || (req.code_size & 3u) != 0) return -1;
+-            if (sizeof(req) + req.code_size > in_size) return -1;
+-            u32 magic = 0;
+-            std::memcpy(&magic, in + sizeof(req), sizeof(magic));
+-            if (magic != 0x07230203u) return -1;
+-            VkShaderModuleCreateInfo smci{};
+-            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+-            smci.codeSize = req.code_size;
+-            smci.pCode = reinterpret_cast<const uint32_t*>(in + sizeof(req));
+-            VkShaderModule mod = VK_NULL_HANDLE;
+-            if (vkCreateShaderModule(dev->device, &smci, nullptr, &mod) != VK_SUCCESS || mod == VK_NULL_HANDLE) return -1;
+-            auto st = std::make_shared<ShaderModuleState>();
+-            st->owner_device = req.device;
+-            st->device = dev->device;
+-            st->module = mod;
+-            const u64 h = shaders.insert(std::move(st));
+-            if (!h) {
+-                vkDestroyShaderModule(dev->device, mod, nullptr);
++            if (!dev || req.code_size != in_size - sizeof(req)) return -1;
++            u64 handle = 0;
++            if (pipeline_objects.shader(*this, *dev, req.device, in + sizeof(req), req.code_size, handle) != VK_SUCCESS)
+                 return -1;
+-            }
+-            out.resize(sizeof(u64));
+-            std::memcpy(out.data(), &h, sizeof(u64));
++            out.resize(sizeof(handle));
++            std::memcpy(out.data(), &handle, sizeof(handle));
+             return 0;
+         }
+         case Op::DestroyShaderModule: {
+@@ -749,7 +737,7 @@
+             MapAllocationReply reply{m->begin_map(req.offset, req.size), 0, 0};
+             if (reply.result == VK_SUCCESS) {
+                 do {
+-                    reply.token = kMappedAllocation | (next_mem_id++ & (kMappedLowAddress - 1));
++                    reply.token = kMappedAllocation | (next_mem_id++ & (kStagedBlob - 1));
+                 } while (exports.contains(reply.token));
+                 reply.view_size = m->view->bytes;
+                 m->view->token = reply.token;
+@@ -1375,7 +1363,9 @@
+             pci.layout = los->layout;
+             pci.renderPass = rps->rp;
+             VkPipeline pl = VK_NULL_HANDLE;
+-            if (vkCreateGraphicsPipelines(rps->device, VK_NULL_HANDLE, 1, &pci, nullptr, &pl) != VK_SUCCESS || pl == VK_NULL_HANDLE)
++            const auto cache = pipeline_objects.get(req.device, req.cache);
++            if (req.cache && !cache) return -1;
++            if (vkCreateGraphicsPipelines(rps->device, cache, 1, &pci, nullptr, &pl) != VK_SUCCESS || pl == VK_NULL_HANDLE)
+                 return -1;
+             auto st = std::make_shared<PipelineState>();
+             st->owner_device = req.device;
+@@ -1739,6 +1729,7 @@
+     bool on_map_memory(u32 flags, u64 size, u32& out_id, int& out_fd) override {
+         if (flags & kMappedAllocation) {
+             const auto token = flags & ~kMappedLowAddress;
++            if (token & kStagedBlob) return pipeline_objects.export_blob(token, size, out_id, out_fd);
+             auto it = exports.find(token);
+             if (it == exports.end()) return false;
+             auto m = memories.get(it->second);
+diff --git a/driver/vulkan/pipeline_cache.hpp b/driver/vulkan/pipeline_cache.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/pipeline_cache.hpp
+@@ -0,0 +1,214 @@
++// Native pipeline cache objects and short-lived fd transfers. Cache contents
++// belong to the application. No cache files or process-global profile here.
++class PipelineObjects {
++    struct Blob {
++        u64 device = 0, size = 0;
++        int fd = -1;
++        u8* data = nullptr;
++        bool download = false;
++
++        ~Blob() {
++            if (data) ::munmap(data, blob_size(size));
++            if (fd >= 0) ::close(fd);
++        }
++
++        bool create(u64 owner, u64 count, bool readback) {
++            const auto bytes = blob_size(count);
++            if (!bytes || bytes > SIZE_MAX) return false;
++            fd = static_cast<int>(syscall(SYS_memfd_create, "pntvk-pipeline", MFD_CLOEXEC));
++            if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(bytes)) != 0) return false;
++            void* ptr = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            if (ptr == MAP_FAILED) return false;
++            device = owner;
++            size = count;
++            data = static_cast<u8*>(ptr);
++            download = readback;
++            return true;
++        }
++    };
++
++    struct Cache {
++        u64 owner = 0;
++        VkDevice device = VK_NULL_HANDLE;
++        VkPipelineCache object = VK_NULL_HANDLE;
++    };
++
++    HandleTable<Cache> caches;
++    std::unordered_map<u32, std::unique_ptr<Blob>> transfers;
++    u32 next = 1;
++
++    u32 stage(std::unique_ptr<Blob> blob) {
++        u32 token;
++        do {
++            token = kMappedAllocation | kStagedBlob | (next++ & (kStagedBlob - 1));
++        } while (transfers.contains(token));
++        transfers.emplace(token, std::move(blob));
++        return token;
++    }
++
++    static bool compatible(const VkPhysicalDeviceProperties& props, const u8* data, u64 size) {
++        VkPipelineCacheHeaderVersionOne header{};
++        if (size < sizeof(header)) return false;
++        std::memcpy(&header, data, sizeof(header));
++        return header.headerSize >= sizeof(header) && header.headerSize <= size &&
++               header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && header.vendorID == props.vendorID &&
++               header.deviceID == props.deviceID && !std::memcmp(header.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE);
++    }
++
++    VkResult read_cache(VkDevice device, VkPipelineCache cache, const PipelineReq& req,
++                        PipelineReply& reply, std::vector<u8>& out) {
++        size_t size = 0;
++        if (req.op == PipelineOp::CacheSize || req.size > kInlineOutput) {
++            const auto rc = vkGetPipelineCacheData(device, cache, &size, nullptr);
++            if (rc != VK_SUCCESS) return rc;
++            if (req.op == PipelineOp::CacheSize) {
++                reply.value = size;
++                return VK_SUCCESS;
++            }
++            size = std::min<u64>(size, req.size);
++        } else {
++            size = static_cast<size_t>(req.size);
++        }
++        const auto capacity = size;
++        std::unique_ptr<Blob> blob;
++        u8* data;
++        if (size > kInlineOutput) {
++            blob = std::make_unique<Blob>();
++            if (!blob->create(req.device, size, true)) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            data = blob->data;
++        } else {
++            // A non-null zero-capacity destination is not a size query.
++            out.resize(sizeof(reply) + std::max<size_t>(size, 1));
++            data = out.data() + sizeof(reply);
++        }
++        // The native driver decides how many complete entries fit and how
++        // to encode a valid, truncated cache. Never slice opaque cache data.
++        auto rc = vkGetPipelineCacheData(device, cache, &size, data);
++        if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) return rc;
++        if (size > capacity) return VK_ERROR_INITIALIZATION_FAILED;
++        reply.value = size;
++        if (blob && size) reply.token = stage(std::move(blob));
++        return rc;
++    }
++
++public:
++    VkPipelineCache get(u64 owner, u64 id) {
++        auto cache = caches.get(id);
++        return cache && cache->owner == owner ? cache->object : VK_NULL_HANDLE;
++    }
++
++    void destroy_device(u64 device) {
++        std::erase_if(transfers, [=](const auto& e) { return e.second->device == device; });
++        for (auto& c : caches.take_if([=](const auto& e) { return e.owner == device; }))
++            vkDestroyPipelineCache(c->device, c->object, nullptr);
++    }
++
++    bool export_blob(u32 token, u64 bytes, u32& id, int& fd) {
++        auto it = transfers.find(token);
++        if (it == transfers.end() || it->second->fd < 0 || !bytes || bytes > blob_size(it->second->size)) return false;
++        auto& blob = *it->second;
++        id = token;
++        fd = blob.fd;
++        blob.fd = -1;
++        if (blob.download) transfers.erase(it);
++        return true;
++    }
++
++    template<class Host>
++    VkResult shader(Host& host, LogicalDeviceState& dev, u64 owner, const u8* data, u64 size, u64& object) {
++        if (size < 20 || (size & 3) || size > SIZE_MAX) return VK_ERROR_INITIALIZATION_FAILED;
++        u32 magic = 0;
++        std::memcpy(&magic, data, sizeof(magic));
++        if (magic != 0x07230203u) return VK_ERROR_INITIALIZATION_FAILED;
++        VkShaderModuleCreateInfo ci{};
++        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
++        ci.codeSize = size;
++        ci.pCode = reinterpret_cast<const u32*>(data);
++        auto st = std::make_shared<ShaderModuleState>();
++        st->owner_device = owner;
++        st->device = dev.device;
++        const VkResult rc = vkCreateShaderModule(dev.device, &ci, nullptr, &st->module);
++        if (rc == VK_SUCCESS) object = host.shaders.insert(st);
++        return rc;
++    }
++
++    template<class Host>
++    VkResult execute(Host& host, const PipelineReq& req, RecordReader r, PipelineReply& reply, std::vector<u8>& out) {
++        auto dev = host.devices.get(req.device);
++        if (!dev) return VK_ERROR_INITIALIZATION_FAILED;
++        if (req.op == PipelineOp::Stage) {
++            if (req.token || r.left || req.size <= kInlineInput) return VK_ERROR_INITIALIZATION_FAILED;
++            auto blob = std::make_unique<Blob>();
++            if (!blob->create(req.device, req.size, false)) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            reply.token = stage(std::move(blob));
++            return VK_SUCCESS;
++        }
++        if (req.op == PipelineOp::Cancel) {
++            auto it = transfers.find(req.token);
++            if (it != transfers.end() && it->second->device == req.device) transfers.erase(it);
++            return VK_SUCCESS;
++        }
++        std::unique_ptr<Blob> blob;
++        const auto* data = r.data;
++        if (req.token) {
++            auto it = transfers.find(req.token);
++            if (r.left || it == transfers.end() || it->second->device != req.device || it->second->size != req.size ||
++                it->second->download || it->second->fd >= 0) return VK_ERROR_INITIALIZATION_FAILED;
++            blob = std::move(it->second);
++            transfers.erase(it);
++            data = blob->data;
++        } else if (req.op != PipelineOp::CacheData && r.left != req.size) {
++            return VK_ERROR_INITIALIZATION_FAILED;
++        }
++        if (req.op == PipelineOp::CreateShader) return shader(host, *dev, req.device, data, req.size, reply.value);
++        if (req.op == PipelineOp::CreateCache) {
++            VkPipelineCacheCreateInfo ci{};
++            ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++            if (compatible(dev->physical->props, data, req.size)) {
++                ci.initialDataSize = req.size;
++                ci.pInitialData = data;
++            }
++            auto cache = std::make_shared<Cache>();
++            cache->owner = req.device;
++            cache->device = dev->device;
++            const auto rc = vkCreatePipelineCache(dev->device, &ci, nullptr, &cache->object);
++            if (rc == VK_SUCCESS) reply.value = caches.insert(cache);
++            return rc;
++        }
++        auto cache = get(req.device, req.object);
++        if (!cache) return VK_ERROR_INITIALIZATION_FAILED;
++        if (req.op == PipelineOp::DestroyCache) {
++            caches.erase(req.object);
++            vkDestroyPipelineCache(dev->device, cache, nullptr);
++            return VK_SUCCESS;
++        }
++        if (req.op == PipelineOp::MergeCaches) {
++            if (!req.size || req.size % sizeof(u64)) return VK_ERROR_INITIALIZATION_FAILED;
++            const size_t n = req.size / sizeof(u64);
++            auto sources = std::unique_ptr<VkPipelineCache[]>(new (std::nothrow) VkPipelineCache[n]);
++            if (!sources) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            for (size_t i = 0; i < n; ++i) {
++                u64 handle = 0;
++                std::memcpy(&handle, data + i * sizeof(handle), sizeof(handle));
++                if (handle == req.object || !(sources[i] = get(req.device, handle))) return VK_ERROR_INITIALIZATION_FAILED;
++            }
++            return vkMergePipelineCaches(dev->device, cache, u32(n), sources.get());
++        }
++        if (req.op == PipelineOp::CacheSize || req.op == PipelineOp::CacheData)
++            return read_cache(dev->device, cache, req, reply, out);
++        return VK_ERROR_INITIALIZATION_FAILED;
++    }
++
++    template<class Host>
++    i32 control(Host& host, RecordReader r, std::vector<u8>& out) {
++        PipelineReq req{};
++        if (!r.take(req)) return -1;
++        PipelineReply reply{};
++        reply.result = execute(host, req, r, reply, out);
++        const bool bytes = req.op == PipelineOp::CacheData && !reply.token &&
++                           (reply.result == VK_SUCCESS || reply.result == VK_INCOMPLETE);
++        out.resize(sizeof(reply) + (bytes ? reply.value : 0));
++        std::memcpy(out.data(), &reply, sizeof(reply));
++        return 0;
++    }
++};
