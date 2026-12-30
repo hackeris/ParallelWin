@@ -26,12 +26,50 @@ enum DownloadAction {
 }
 
 class DesktopSurface extends XComponentController {
-  onSurfaceCreated(id: string): void {
-    nt.setSurface(id);
+  private currentId: string = '';
+  private pendingRect?: SurfaceRect;
+  private resize: () => void;
+
+  constructor(resize: () => void) {
+    super();
+    this.resize = resize;
   }
 
-  onSurfaceDestroyed(_id: string): void {
+  onSurfaceCreated(id: string): void {
+    this.currentId = id;
+    this.pendingRect = undefined;
+    nt.setSurface(id);
+    this.resize();
+  }
+
+  onSurfaceChanged(id: string, rect: SurfaceRect): void {
+    // A move between displays can change physical pixels without changing layout in VP.
+    if (id !== this.currentId || rect.surfaceWidth <= 0 || rect.surfaceHeight <= 0) return;
+    this.pendingRect = rect;
+    this.resize();
+  }
+
+  onSurfaceDestroyed(id: string): void {
+    if (id !== this.currentId) return;
+    this.currentId = '';
+    this.pendingRect = undefined;
     nt.setSurface('');
+  }
+
+  resizeDesktop(fallbackWidth: number, fallbackHeight: number): void {
+    if (!this.currentId) return;
+    let rect = this.pendingRect;
+    this.pendingRect = undefined;
+    try {
+      // The page may become visible again after the surface reached its final size.
+      const current = this.getXComponentSurfaceRect();
+      if (current.surfaceWidth > 0 && current.surfaceHeight > 0) rect = current;
+    } catch (_) {}
+    if (rect && rect.surfaceWidth > 0 && rect.surfaceHeight > 0) {
+      nt.resizeDesktop(Math.round(rect.surfaceWidth), Math.round(rect.surfaceHeight));
+    } else {
+      nt.resizeDesktop(fallbackWidth, fallbackHeight);
+    }
   }
 }
 
@@ -116,7 +154,7 @@ struct Index {
       this.cursorY = y;
     }
   });
-  private controller: DesktopSurface = new DesktopSurface();
+  private controller: DesktopSurface = new DesktopSurface(() => this.scheduleDesktopResize());
   private ime: DesktopIme = new DesktopIme();
   private desktopFocused: boolean = false;
   private desktopFocusRequested: boolean = false;
@@ -190,6 +228,7 @@ struct Index {
   }
 
   onPageHide(): void {
+    clearTimeout(this.resizeTimer);
     this.desktopToolsOpen = false;
     this.desktopKeyboardOpen = false;
     this.pageVisible = false;
@@ -203,6 +242,7 @@ struct Index {
 
   onPageShow(): void {
     this.pageVisible = true;
+    this.scheduleDesktopResize();
     void this.desktopInput.gamepads.refresh();
     if (this.opening && this.startupDeadline) this.startupDeadline = Date.now() + STARTUP_TIMEOUT_MS;
     nt.setDesktopVisible(this.fullscreen || this.opening);
@@ -756,10 +796,16 @@ struct Index {
     this.drawWidth = width;
     this.drawHeight = height;
     this.desktopInput.resize(width, height);
+    this.scheduleDesktopResize();
+  }
+
+  private scheduleDesktopResize(): void {
     clearTimeout(this.resizeTimer);
-    const ui = this.getUIContext();
+    if (!this.pageVisible) return;
     this.resizeTimer = setTimeout(() => {
-      nt.resizeDesktop(Math.round(ui.vp2px(width)), Math.round(ui.vp2px(height)));
+      // Keep touch, cursor, keyboard and tools in VP. Only Windows needs pixels.
+      const ui = this.getUIContext();
+      this.controller.resizeDesktop(Math.round(ui.vp2px(this.drawWidth)), Math.round(ui.vp2px(this.drawHeight)));
     }, 120);
   }
 
