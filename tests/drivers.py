@@ -30,6 +30,7 @@ LOCAL = {
     "gl-clear-layer": (GL, "GL_CLEAR_LAYER_OK"),
     "gl-uniform-block": (GL, "GL_UNIFORM_BLOCK_OK"),
     "gl-packed-input": (GL, "GL_PACKED_INPUT_OK"),
+    "gl-indirect": (GL, "GL_INDIRECT_OK"),
     "gl-stage-textures": (GL, "GL_STAGE_TEXTURES_OK"),
     "gl-present": (GL, "GL_PRESENT_OK"),
     "gl-finish": (GL, "GL_FINISH_OK"),

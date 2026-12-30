@@ -1,0 +1,323 @@
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -317,6 +317,7 @@
+     int first = 0, count = 0, base = 0, instances = 1;
+     const void* at = nullptr;         // indices
+     GLenum type = 0;                  // of the indices; 0: none
++    GLuint base_instance = 0;
+ };
+ void draw(const Draw& w);
+ void old_uniforms(Context& c, Program& p);                 // what a program asks for by OpenGL's own names
+diff --git a/driver/glicd/state.cpp b/driver/glicd/state.cpp
+--- a/driver/glicd/state.cpp
++++ b/driver/glicd/state.cpp
+@@ -102,6 +102,7 @@
+     "GL_ARB_texture_float", "GL_ARB_texture_rg", "GL_ARB_texture_storage", "GL_ARB_texture_rectangle", "GL_ARB_texture_buffer_object", "GL_ARB_depth_texture", "GL_ARB_depth_buffer_float",
+     "GL_EXT_texture_compression_s3tc", "GL_ARB_texture_compression_rgtc", "GL_ARB_texture_compression_bptc", "GL_EXT_texture_filter_anisotropic", "GL_EXT_texture_sRGB", "GL_EXT_texture_array",
+     "GL_ARB_framebuffer_sRGB", "GL_ARB_half_float_vertex", "GL_ARB_half_float_pixel", "GL_ARB_pixel_buffer_object", "GL_ARB_map_buffer_range", "GL_ARB_copy_buffer", "GL_ARB_uniform_buffer_object",
++    "GL_ARB_base_instance", "GL_ARB_draw_indirect", "GL_ARB_multi_draw_indirect",
+     "GL_ARB_draw_buffers", "GL_ARB_draw_instanced", "GL_ARB_instanced_arrays", "GL_ARB_draw_elements_base_vertex", "GL_ARB_sampler_objects", "GL_ARB_sync", "GL_ARB_occlusion_query", "GL_ARB_occlusion_query2",
+     "GL_ARB_timer_query", "GL_ARB_blend_func_extended", "GL_ARB_texture_swizzle", "GL_EXT_texture_swizzle", "GL_ARB_texture_multisample", "GL_ARB_point_sprite", "GL_ARB_seamless_cube_map", "GL_ARB_explicit_attrib_location", "GL_ARB_vertex_type_2_10_10_10_rev", "GL_ARB_depth_clamp", "GL_EXT_texture_mirror_clamp"};
+ constexpr int extension_count = sizeof extensions / sizeof *extensions;
+@@ -180,6 +181,7 @@
+     case GL_DRAW_FRAMEBUFFER_BINDING: return *v = c.draw_name, 1;
+     case GL_READ_FRAMEBUFFER_BINDING: return *v = c.read_name, 1;
+     case GL_RENDERBUFFER_BINDING: return *v = c.renderbuffer_name, 1;
++    case GL_DRAW_INDIRECT_BUFFER_BINDING: return *v = name_of(c, c.bound[GL_DRAW_INDIRECT_BUFFER]), 1;
+     case GL_ARRAY_BUFFER_BINDING: return *v = name_of(c, c.bound[GL_ARRAY_BUFFER]), 1;
+     case GL_ELEMENT_ARRAY_BUFFER_BINDING: return *v = name_of(c, c.array->elements), 1;
+     case GL_UNIFORM_BUFFER_BINDING: return *v = name_of(c, c.bound[GL_UNIFORM_BUFFER]), 1;
+diff --git a/driver/glicd/glsl.hpp b/driver/glicd/glsl.hpp
+--- a/driver/glicd/glsl.hpp
++++ b/driver/glicd/glsl.hpp
+@@ -67,6 +67,7 @@
+     std::string error;
+     std::string vertex, geometry, fragment;  // HLSL, entry "main"; no geometry: empty
+     std::string points, lines;            // geometry shaders that make points and lines wider
++    bool vertex_id = false;               // only these draws need first_vertex updates
+     bool sized = false;                   // the vertex shader says how large its points are
+     bool second = false;                  // two colors for blending
+     int corners = 0;                      // that the geometry shader takes
+diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
+--- a/driver/glicd/glsl.cpp
++++ b/driver/glicd/glsl.cpp
+@@ -1426,6 +1426,7 @@
+         into = between;
+     }
+     const bool coordinate = uses(f, "gl_PointCoord"), numbered = uses(f, "gl_PrimitiveID"), cut = uses(last, "gl_ClipDistance");
++    l.vertex_id = uses(v, "gl_VertexID");
+     l.sized = uses(v, "gl_PointSize");
+     // The end of the last stage before the pictures; the fragment shader only knows the first part.
+     string more, write;
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -35,9 +35,10 @@
+     Com<ID3D11Buffer> buffer;
+     // Where the bytes now are, or -1.
+     int put(Device& d, const void* data, UINT n, UINT align) {
++        if (n > INT_MAX) return -1;
+         at = (at + align - 1) / align * align;
+         D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
+-        if (!buffer || at + n > size) {
++        if (!buffer || at > size || n > size - at || at > INT_MAX) {
+             how = D3D11_MAP_WRITE_DISCARD, at = 0;
+             if (n > size || !buffer) {
+                 size = std::max<UINT>(n * 2, 1 << 20);
+@@ -256,7 +257,7 @@
+     return &v;
+ }
+ 
+-bool input(Context& c, Device& d, const Draw& w, int low, int high, const Program::PackedInput* packed) {
++bool input(Context& c, Device& d, const Draw& w, int low, int high, const Program::PackedInput* packed, bool rebase) {
+     Program& p = *c.program;
+     ID3D11DeviceContext& x = *d.context.get();
+     D3D11_INPUT_ELEMENT_DESC e[16];
+@@ -285,13 +286,21 @@
+                 const int size = bytes_of(a);
+                 const UINT stride = a.stride ? a.stride : size;
+                 const DXGI_FORMAT own = packed && (packed->mask & (1u << at)) ? DXGI_FORMAT_R32_UINT : format_of(a);
+-                const size_t offset = reinterpret_cast<size_t>(a.pointer);
++                // Converted attributes share a temporary stream starting at
++                // instance zero. Rebase every instanced input together.
++                const size_t original = reinterpret_cast<size_t>(a.pointer);
++                const unsigned long long skip = rebase && divisor ? 1ull * w.base_instance * stride : 0;
++                if (skip > SIZE_MAX - original) return c.fail(GL_INVALID_OPERATION), false;
++                const size_t offset = original + size_t(skip);
++                if (skip && a.buffer && offset > a.buffer->data.size()) return c.fail(GL_INVALID_OPERATION), false;
+                 const UINT align = std::min(size, 4);
+                 if (a.buffer && own != DXGI_FORMAT_UNKNOWN && a.integer == whole && offset % align == 0 && stride % align == 0 && stride <= 2048) {
+                     f = own, buffers[n] = a.buffer->on_gpu(d), strides[n] = stride, offsets[n] = UINT(offset);
+                     if (!buffers[n]) return false;
+                 } else if (!a.buffer && !divisor && own != DXGI_FORMAT_UNKNOWN && a.integer == whole) {  // as it is, but close together
+                     const UINT step = UINT(size + 3) & ~3u;
++                    if (low < 0 || high < low || UINT(high - low) >= INT_MAX / step)
++                        return c.fail(GL_OUT_OF_MEMORY), false;
+                     made.resize(size_t(high - low + 1) * step);
+                     const u_char* p = a.pointer + ptrdiff_t(low) * stride;
+                     for (u_char *q = made.data(), *end = q + made.size(); q != end; q += step, p += stride) memcpy(q, p, size);
+@@ -299,11 +308,13 @@
+                     if (here < 0) return false;
+                     f = own, buffers[n] = vertices.buffer.get(), strides[n] = step, offsets[n] = UINT(here) - UINT(low) * step;
+                 } else {
+-                    const int from = divisor ? 0 : low, to = divisor ? (w.instances - 1) / int(divisor) : high;
++                    const int from = divisor ? 0 : low, to = divisor ? int(UINT(w.instances - 1) / divisor) : high;
++                    if (from < 0 || to < from || to >= INT_MAX / 16) return c.fail(GL_OUT_OF_MEMORY), false;
++                    if (a.buffer && offset > a.buffer->data.size()) return c.fail(GL_INVALID_OPERATION), false;
+                     made.assign(size_t(to - from + 1) * 16, 0);
+-                    const u_char* base = a.buffer ? a.buffer->data.data() + offset : a.pointer;
++                    const u_char* base = a.buffer ? a.buffer->data.data() + offset : a.pointer + size_t(skip);
+                     for (int i = from; i <= to; ++i) {
+-                        if (i < 0 || (a.buffer && offset + size_t(i) * stride + size > a.buffer->data.size())) continue;
++                        if (i < 0 || (a.buffer && offset + 1ull * i * stride + size > a.buffer->data.size())) continue;
+                         convert(a, base + size_t(i) * stride, made.data() + size_t(i - from) * 16);
+                     }
+                     const UINT skip = UINT(from) * 16;  // vertex `from` is the first that is there
+@@ -434,8 +445,31 @@
+ 
+ }  // namespace
+ 
+-void draw(const Draw& w) {
++struct Indirect {
++    const u_char* commands;
++    size_t stride;
++    GLsizei count;
++    unsigned size;
++
++    // GL buffers are backed by a host mirror, including transform
++    // feedback output after EndTransformFeedback. No GPU mapping here.
++    struct Command { GLuint count, instances, first, fourth, fifth; };
++    Command at(GLsizei draw) const {
++        Command cmd{};
++        memcpy(&cmd, commands + size_t(draw) * stride, size ? 20 : 16);
++        return cmd;
++    }
++};
++
++// Share state setup within an indirect batch if the complete input can go
++// straight to the GPU. Conversion, rewritten indices and stream output all
++// need the ordinary per-draw handling.
++static void issue_draw(const Draw& w, const Indirect* batch, GLsizei& next) {
+     NEED(c);
++    if (c->old.building) return c->fail(GL_INVALID_OPERATION);
++    if (w.mode > GL_TRIANGLE_STRIP_ADJACENCY || (c->core && w.mode >= GL_QUADS && w.mode <= GL_POLYGON))
++        return c->fail(GL_INVALID_ENUM);
++    if (w.count > 0 && w.first > INT_MAX - w.count) return c->fail(GL_INVALID_OPERATION);
+     if (w.count < 0 || w.instances < 0) return c->fail(GL_INVALID_VALUE);
+     if (!w.count || !w.instances) return;
+     if (c->old.render != GL_RENDER) return old_select(*c, w);
+@@ -459,7 +493,8 @@
+     const u_char* from = nullptr;
+     if (w.type) {
+         const size_t offset = reinterpret_cast<size_t>(w.at);
+-        if (elements && offset + size_t(w.count) * size > elements->data.size()) return c->fail(GL_INVALID_OPERATION);
++        if (elements && (elements->mapped || offset > elements->data.size() ||
++            size_t(w.count) > (elements->data.size() - offset) / size)) return c->fail(GL_INVALID_OPERATION);
+         from = elements ? elements->data.data() + offset : static_cast<const u_char*>(w.at);
+         if (!from) return;
+     }
+@@ -535,6 +570,7 @@
+     bool copied = false;
+     UINT packed_mask = 0;
+     for (const glsl::Variable& v : c->program->l.attributes) {
++        if (v.type.cols > 1 || !v.type.dims.empty()) copied = true;
+         const int location = std::clamp(v.location, 0, 15);
+         const Attribute& a = c->array->a[location];
+         if ((c->program->l.snorm_inputs & (1u << location)) && a.on && a.buffer && a.size == 4 &&
+@@ -551,7 +587,7 @@
+     const bool own_size = c->enabled(GL_PROGRAM_POINT_SIZE) && p.l.sized;
+     if (!geometry && !c->feedback.on) widen = w.mode == GL_POINTS && (own_size || c->point_size > 1) ? kPoints : lines && c->line_width >= 1.5f ? kLines : kNothing;
+     Values values{};
+-    values.first_vertex = w.type ? w.base : build ? 0 : w.first;
++    if (p.l.vertex_id) values.first_vertex = w.type ? w.base : build ? 0 : w.first;
+     values.size = widen == kPoints ? own_size ? 0 : c->point_size : roundf(c->line_width);
+     for (int i = 0; i < 2; ++i) values.window[i] = float(std::max(c->viewport[2 + i], 1));
+     for (int i = 0; i < 8; ++i) values.clip[i] = c->enabled(GL_CLIP_DISTANCE0 + GLenum(i));
+@@ -565,7 +601,11 @@
+     if (from && copied) {
+         low = INT_MAX, high = 0;
+         for (int i = 0; i < w.count; ++i)
+-            if (const u_int v = index(i); !(restarts && v == restart)) low = std::min(low, int(v) + w.base), high = std::max(high, int(v) + w.base);
++            if (const u_int v = index(i); !(restarts && v == restart)) {
++                const long long vertex = static_cast<long long>(v) + w.base;
++                if (vertex < 0 || vertex >= INT_MAX) return c->fail(GL_INVALID_OPERATION);
++                low = std::min(low, int(vertex)), high = std::max(high, int(vertex));
++            }
+         if (low > high) return;
+     }
+ 
+@@ -575,18 +615,46 @@
+     x.PSSetShader(shaders->fragment.get(), nullptr, 0);
+     x.IASetPrimitiveTopology(how);
+     constants(*c, d, values);
+-    if (!input(*c, d, w, low, high, packed)) return;
++    if (!input(*c, d, w, low, high, packed, copied)) return;
++    if (batch && !build && !copied && list.empty() && !restarts && !strip &&
++        !c->feedback.on && c->program && w.mode <= GL_TRIANGLES) {
++        // The command mirror supplies counts and indices. Pass firstInstance
++        // to the normal D3D11 draw so divisors and gl_InstanceID keep their
++        // different origins. No vertex expansion or argument upload is needed.
++        if (from) x.IASetIndexBuffer(c->array->elements->on_gpu(d),
++                                     size == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
++        for (GLsizei i = next - 1; i < batch->count; ++i) {
++            const auto cmd = batch->at(i);
++            if (!cmd.count || !cmd.instances) continue;
++            const GLint first = GLint(from ? cmd.fourth : cmd.first);
++            if (p.l.vertex_id && driver_values.first_vertex != first) {
++                driver_values.first_vertex = first;
++                x.UpdateSubresource(driver_constants.get(), 0, nullptr, &driver_values, 0, 0);
++            }
++            if (from) x.DrawIndexedInstanced(cmd.count, cmd.instances, cmd.first, first, cmd.fifth);
++            else x.DrawInstanced(cmd.count, cmd.instances, cmd.first, cmd.fourth);
++        }
++        next = batch->count;
++        return;
++    }
++    // Converted attributes are packed starting at the requested base.
++    const UINT first_instance = copied ? 0u : w.base_instance;
+     if (captures && !begin_capture(*c, d)) return c->fail(GL_INVALID_OPERATION);
+     struct Captured { ID3D11DeviceContext& x; bool on; ~Captured() { if (on) x.SOSetTargets(0, nullptr, nullptr); } } captured{x, captures};
+     if (!list.empty()) {
+         const int at = indices.put(d, list.data(), UINT(list.size() * 4), 4);
+         if (at < 0) return;
+         x.IASetIndexBuffer(indices.buffer.get(), DXGI_FORMAT_R32_UINT, at);
+-        x.DrawIndexedInstanced(UINT(list.size()), w.instances, 0, build && !from ? w.first : w.base, 0);
++        x.DrawIndexedInstanced(UINT(list.size()), w.instances, 0, build && !from ? w.first : w.base, first_instance);
+     } else if (from) {
+         x.IASetIndexBuffer(c->array->elements->on_gpu(d), size == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, UINT(reinterpret_cast<size_t>(w.at)));
+-        x.DrawIndexedInstanced(w.count, w.instances, 0, w.base, 0);
+-    } else x.DrawInstanced(w.count, w.instances, w.first, 0);
++        x.DrawIndexedInstanced(w.count, w.instances, 0, w.base, first_instance);
++    } else x.DrawInstanced(w.count, w.instances, w.first, first_instance);
++}
++
++void draw(const Draw& w) {
++    GLsizei next = 0;
++    issue_draw(w, nullptr, next);
+ }
+ 
+ namespace {
+@@ -596,6 +664,73 @@
+     if (Context* c = current()) c->fail(GL_INVALID_ENUM);
+     return false;
+ }
++void APIENTRY DrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint base) {
++    draw({mode, first, count, 0, instances, nullptr, 0, base});
++}
++void APIENTRY DrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type, const void* indices,
++                                                        GLsizei instances, GLint vertex, GLuint base) {
++    if (good(type)) draw({mode, 0, count, vertex, instances, indices, type, base});
++}
++void APIENTRY DrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const void* indices,
++                                              GLsizei instances, GLuint base) {
++    DrawElementsInstancedBaseVertexBaseInstance(mode, count, type, indices, instances, 0, base);
++}
++
++void indirect(GLenum mode, GLenum type, const void* commands, GLsizei count, GLsizei stride) {
++    NEED(c);
++    if (mode > GL_TRIANGLE_STRIP_ADJACENCY || (c->core && mode >= GL_QUADS && mode <= GL_POLYGON))
++        return c->fail(GL_INVALID_ENUM);
++    if (count < 0 || stride < 0 || stride % 4) return c->fail(GL_INVALID_VALUE);
++    if (c->old.building) return c->fail(GL_INVALID_OPERATION);
++    const auto* elements = c->array->elements.get();
++    if (type && (!elements || elements->mapped)) return c->fail(GL_INVALID_OPERATION);
++    for (const auto& a : c->array->a)
++        if (a.on && a.buffer && a.buffer->mapped) return c->fail(GL_INVALID_OPERATION);
++    const auto* buffer = c->bound[GL_DRAW_INDIRECT_BUFFER].get();
++    if ((!buffer && c->core) || (buffer && buffer->mapped)) return c->fail(GL_INVALID_OPERATION);
++    if (!count) return;
++    const unsigned size = !type ? 0 : type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
++    const unsigned bytes = type ? 20 : 16;
++    const size_t step = stride ? unsigned(stride) : bytes;
++    const size_t offset = reinterpret_cast<size_t>(commands);
++    const unsigned long long needed = (count - 1ull) * step + bytes;
++    if (buffer) {
++        if (offset % 4 || offset > buffer->data.size() || needed > buffer->data.size() - offset)
++            return c->fail(GL_INVALID_OPERATION);
++    } else if (!commands || needed > SIZE_MAX - offset) return c->fail(GL_INVALID_OPERATION);
++    const Indirect batch{buffer ? buffer->data.data() + offset : static_cast<const u_char*>(commands),
++                         step, count, size};
++    // Check the entire sequence before submitting a partial batch, including
++    // index ranges that the direct backend would otherwise truncate on x86.
++    for (GLsizei i = 0; i < count; ++i) {
++        const auto cmd = batch.at(i);
++        if (!cmd.count || !cmd.instances) continue;
++        if (cmd.count > INT_MAX || cmd.instances > INT_MAX ||
++            (type ? (cmd.first + 0ull + cmd.count) * size > elements->data.size()
++                  : cmd.first + 0ull + cmd.count > INT_MAX))
++            return c->fail(GL_INVALID_OPERATION);
++    }
++    for (GLsizei next = 0; next < count;) {
++        const auto cmd = batch.at(next++);
++        if (!cmd.count || !cmd.instances) continue;
++        const void* at = type ? reinterpret_cast<const void*>(size_t(cmd.first) * size) : nullptr;
++        const Draw w{mode, type ? 0 : int(cmd.first), int(cmd.count), type ? int(cmd.fourth) : 0,
++                     int(cmd.instances), at, type, type ? cmd.fifth : cmd.fourth};
++        issue_draw(w, &batch, next);
++    }
++}
++
++void APIENTRY DrawArraysIndirect(GLenum mode, const void* commands) { indirect(mode, 0, commands, 1, 0); }
++void APIENTRY DrawElementsIndirect(GLenum mode, GLenum type, const void* commands) {
++    if (good(type)) indirect(mode, type, commands, 1, 0);
++}
++void APIENTRY MultiDrawArraysIndirect(GLenum mode, const void* commands, GLsizei count, GLsizei stride) {
++    indirect(mode, 0, commands, count, stride);
++}
++void APIENTRY MultiDrawElementsIndirect(GLenum mode, GLenum type, const void* commands, GLsizei count, GLsizei stride) {
++    if (good(type)) indirect(mode, type, commands, count, stride);
++}
++
+ void APIENTRY DrawArraysInstanced(GLenum mode, GLint first, GLsizei n, GLsizei instances) { draw({mode, first, n, 0, instances}); }
+ void APIENTRY DrawArrays(GLenum mode, GLint first, GLsizei n) { DrawArraysInstanced(mode, first, n, 1); }
+ void APIENTRY DrawElementsInstancedBaseVertex(GLenum mode, GLsizei n, GLenum type, const void* at, GLsizei instances, GLint base) { if (good(type)) draw({mode, 0, n, base, instances, at, type}); }
+@@ -759,6 +894,8 @@
+ const Entry draw_functions[] = {
+ #define F(name) {"gl" #name, reinterpret_cast<PROC>(name)}
+     {"glDrawArrays", reinterpret_cast<PROC>(ListedDrawArrays)}, {"glDrawElements", reinterpret_cast<PROC>(ListedDrawElements)},
++    F(DrawArraysInstancedBaseInstance), F(DrawElementsInstancedBaseInstance), F(DrawElementsInstancedBaseVertexBaseInstance),
++    F(DrawArraysIndirect), F(DrawElementsIndirect), F(MultiDrawArraysIndirect), F(MultiDrawElementsIndirect),
+     F(DrawArraysInstanced), F(DrawElementsInstanced), F(DrawElementsBaseVertex), F(DrawElementsInstancedBaseVertex), F(DrawRangeElements),
+     F(DrawRangeElementsBaseVertex), F(MultiDrawArrays), F(MultiDrawElements), F(MultiDrawElementsBaseVertex),
+ #undef F
