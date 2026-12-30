@@ -37,6 +37,8 @@ LOCAL = {
     "gl-packed-input": (GL, "GL_PACKED_INPUT_OK"),
     "gl-indirect": (GL, "GL_INDIRECT_OK"),
     "gl-primitive-restart": (GL, "GL_PRIMITIVE_RESTART_OK"),
+    "gl-stage-store": (("bcrypt", "d3dcompiler_47"), "GL_STAGE_STORE_OK"),
+    "gl-stage-parallel": (GL, "GL_STAGE_PARALLEL_OK"),
     "gl-stage-textures": (GL, "GL_STAGE_TEXTURES_OK"),
     "gl-present": (GL, "GL_PRESENT_OK"),
     "gl-pack-alias": (GL, "GL_PACK_ALIAS_OK"),
@@ -133,6 +135,8 @@ def cases():
             yield cpu, name, ""
             if name == "graphics":
                 yield cpu, name, "hw"
+            if name == "gl-stage-store":
+                yield cpu, name, "--shared"
             if name == "d3d10" or (name.startswith("d3d11-") and name != "d3d11-mips"):
                 yield cpu, name, "warp"
             if name == "vulkan-window":
@@ -201,6 +205,8 @@ def build(jobs):
                 cmd = [*compiler, frontend, "-target", f"{cpu}-windows-gnu", "-O2", "-s",
                        f"-std={standard}", "-fms-extensions", "-I", headers, source, *sources,
                        "-o", PROBES / exe, *("-l" + lib for lib in libraries)]
+                if name == "gl-stage-store":
+                    cmd.extend(["-I", ROOT / "out/pocketnt-source/driver/glicd"])
                 pending.append(pool.submit(subprocess.run, cmd, check=True))
             commands.extend([f"echo BEGIN {cpu} {name} {mode} >>report.txt",
                              f"{exe} {mode} >>report.txt 2>&1", "echo END %errorlevel% >>report.txt"])

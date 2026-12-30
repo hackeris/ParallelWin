@@ -1,0 +1,50 @@
+diff --git a/driver/glicd/main.cpp b/driver/glicd/main.cpp
+--- a/driver/glicd/main.cpp
++++ b/driver/glicd/main.cpp
+@@ -5,6 +5,8 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
++
++#include <list>
+ 
+ namespace gl {
+ 
+@@ -23,10 +25,37 @@
+ // ---- Direct3D ------------------------------------------------------------------------------
+ 
+ Com<ID3DBlob> compile(const std::string& text, const char* entry, const char* kind, std::string* errors) {
++    // Different programs can produce exactly the same HLSL stage. Calls
++    // are serialized by device initialization, then by Device::lock.
++    // Compare the final source, entry and target (which also selects flags).
++    struct Stage {
++        std::string text, entry, kind;
++        Com<ID3DBlob> code;
++        size_t size() const { return text.size() + code->GetBufferSize(); }
++    };
++    static std::list<Stage> recent;
++    static size_t bytes = 0;
++    for (auto i = recent.begin(); i != recent.end(); ++i) {
++        if (i->text != text || i->kind != kind || i->entry != entry) continue;
++        recent.splice(recent.begin(), recent, i);
++        return recent.front().code;
++    }
+     Com<ID3DBlob> code, said;
+     if (FAILED(D3DCompile(text.data(), text.size(), nullptr, nullptr, nullptr, entry, kind, *kind == 'g' ? D3DCOMPILE_AVOID_FLOW_CONTROL : 0, 0, code.put(), said.put()))) {
+         *errors = said ? static_cast<const char*>(said->GetBufferPointer()) : "does not compile";
+         code.reset();
++        return code;
++    }
++    // Bound both the retained payload and the number of small entries.
++    constexpr size_t budget = 1u << 20;
++    if (text.size() <= budget && code->GetBufferSize() <= budget - text.size()) {
++        const size_t size = text.size() + code->GetBufferSize();
++        while (recent.size() >= 96 || bytes > budget - size) {
++            bytes -= recent.back().size();
++            recent.pop_back();
++        }
++        recent.push_front({text, entry, kind, code});
++        bytes += size;
+     }
+     return code;
+ }

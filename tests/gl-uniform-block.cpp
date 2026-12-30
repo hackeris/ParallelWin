@@ -178,6 +178,24 @@ static bool exercise(HDC dc, HGLRC first, HGLRC other)
     base(target, 7, b[1]);
     draw(red, blue);
     base(target, 3, b[0]);
+
+    // No binding change accompanies a write through the generic target.
+    // Repack, map without explicit flush, then recycle same-sized storage.
+    data(target, sizeof(initial), initial, GL_DYNAMIC_DRAW);
+    draw(green, blue);
+    draw(green, blue);
+    mapped = map(target, 0, sizeof(yellow), GL_MAP_WRITE_BIT);
+    if (!mapped) return false;
+    std::memcpy(mapped, &yellow, sizeof(yellow));
+    if (!unmap(target)) return false;
+    draw(yellow, blue);
+    destroy(1, b);
+    gen(1, b);
+    bind(target, b[0]);
+    data(target, sizeof(initial), initial, GL_DYNAMIC_DRAW);
+    base(target, 3, b[0]);
+    draw(green, blue);
+    draw(green, blue);
     while (n < width) {
         const Color value = {float(n % 17) / 16, float(n % 13) / 12, 0, 1};
         sub(target, 0, sizeof(value), &value);

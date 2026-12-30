@@ -1,0 +1,68 @@
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -556,8 +556,16 @@
+     while (size < want) size *= 2, ++bucket;
+     auto& b = d.blocks[slot][bucket];
+ 
+-    // Another context, a map, a copy or feedback may have changed the bytes
+-    // without a new binding, and a vertex upload can consume the dirty range.
++    // Tag immutable snapshots across all contexts, without retaining the
++    // buffer or relying on its address or GL name. A write, including PBO
++    // packing, copy and feedback, clears the tag. A writable map stays untagged.
++    auto& revision = r.buffer->revision;
++    if (!revision && !(r.buffer->mapped & GL_MAP_WRITE_BIT) && d.next_revision)
++        revision = d.next_revision++;
++    if (b.gpu && revision && b.revision == revision && b.offset == r.offset && b.used == used)
++        return b.gpu.get();
++    b.revision = revision;
++    b.offset = r.offset;
+     if (b.gpu && used == b.used && !memcmp(b.bytes.data(), src, used)) return b.gpu.get();
+     if (!b.gpu) b.bytes.resize(size);
+     memcpy(b.bytes.data(), src, used);
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -53,8 +53,10 @@
+     struct UniformBlock {
+         Com<ID3D11Buffer> gpu;
+         std::vector<u_char> bytes;
+-        size_t used = 0;
++        size_t used = 0, offset = 0;
++        uint64_t revision = 0;
+     } blocks[12][13];
++    uint64_t next_revision = 1;  // assigned under the device lock. Zero requires comparison.
+     std::string name;                    // of the GPU
+     const void* last = nullptr;          // the context whose state is set
+     Com<ID3D11VertexShader> over_all;    // a triangle over everything
+@@ -100,7 +102,11 @@
+     GLbitfield mapped = 0;                // how; 0: not
+     size_t map_at = 0, map_size = 0;
+     Com<ID3D11Buffer> gpu;
++    // A shared GL object can also be used as a vertex or index source.
++    // Its pending upload range can be cleared before the next UBO use.
++    uint64_t revision = 0;
+     void touch(size_t from, size_t to) {
++        revision = 0;
+         if (dirty_from == dirty_to) dirty_from = from, dirty_to = to;
+         else dirty_from = std::min(dirty_from, from), dirty_to = std::max(dirty_to, to);
+     }
+diff --git a/driver/glicd/objects.cpp b/driver/glicd/objects.cpp
+--- a/driver/glicd/objects.cpp
++++ b/driver/glicd/objects.cpp
+@@ -80,6 +80,7 @@
+     if (data) memcpy(b->data.data(), data, size);
+     b->usage = usage, b->mapped = 0;
+     b->dirty_from = 0, b->dirty_to = size;
++    b->revision = 0;
+ }
+ void APIENTRY BufferSubData(GLenum target, GLintptr at, GLsizeiptr size, const void* data) {
+     NEED(c);
+@@ -111,6 +112,7 @@
+     if (b->mapped) return c->fail(GL_INVALID_OPERATION), nullptr;
+     if (at < 0 || size <= 0 || size_t(at + size) > b->data.size()) return c->fail(GL_INVALID_VALUE), nullptr;
+     b->mapped = how, b->map_at = at, b->map_size = size;
++    if (how & GL_MAP_WRITE_BIT) b->revision = 0;
+     return b->data.data() + at;
+ }
+ void* APIENTRY MapBuffer(GLenum target, GLenum how) {
