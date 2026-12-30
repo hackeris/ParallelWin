@@ -214,7 +214,8 @@ static int exercise(create_fn create) {
     if (pair_test(dev, queue, 0, 0) || pair_test(dev, queue, 1, 0) || pair_test(dev, queue, 0, 1) ||
         pair_test(dev, queue, 1, 1) || pitch_test(dev, queue) || mrt_test(dev, queue, 0, 0) ||
         mrt_test(dev, queue, 1, 0) || mrt_test(dev, queue, 0, 1) || mrt_test(dev, queue, 1, 1) ||
-        copy_test(dev, queue))
+        copy_test(dev, queue, D3D12_RESOURCE_FLAG_NONE) ||
+        (test_buffers && copy_test(dev, queue, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)))
         return 2;
     if (region_test(dev, queue, DXGI_FORMAT_R8G8B8A8_UNORM) ||
         region_test(dev, queue, DXGI_FORMAT_B8G8R8A8_UNORM) || region_test(dev, queue, DXGI_FORMAT_R8_UNORM) ||
@@ -259,6 +260,7 @@ int main(int argc, char **argv) {
         test_timestamps |= !strcmp(argv[i], "--timestamps");
         test_shadow |= !strcmp(argv[i], "--shadow");
         test_placed |= !strcmp(argv[i], "--placed");
+        test_buffers |= !strcmp(argv[i], "--buffers");
         test_large_heap |= !strcmp(argv[i], "--large-heap");
         test_storage |= test_large_heap || !strcmp(argv[i], "--storage");
         test_atlas |= !strcmp(argv[i], "--atlas");

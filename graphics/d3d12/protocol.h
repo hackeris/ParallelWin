@@ -63,6 +63,10 @@
  * Draw counts require native support in the renderer as well. */
 #define PW12_INDIRECT 67108864u
 #define PW12_INDIRECT_COUNT 134217728u
+/* Additional capabilities returned by PW12_DEVICE_INFO in a[7]. When
+ * negotiated, UPLOAD, READBACK and GEOMETRY can set DENY_SHADER_RESOURCE
+ * in a[2]. Older renderers do not enforce this restriction. */
+#define PW12_BUFFER_DENY_SRV 1u
 #define PW12_MAX_INDIRECT 1024u
 #define PW12_MAX_LISTS 64u
 #define PW12_MAX_QUERIES 1024u
@@ -163,7 +167,7 @@ enum pw12_op {
     PW12_WAIT,
     /* id = device. Reply a[0] shader model, a[1..3] wave min/max/total,
      * a[4] typed UAV format bits, a[5] their linear-filterable subset
-     * and a[6] the optional extended resource descriptor count.
+     * a[6] the extended resource descriptor count, a[7] additional capabilities.
      * Empty format bits keep the original sampled-image-only protocol. */
     PW12_DEVICE_INFO,
     PW12_WRITE_UAV,

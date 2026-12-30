@@ -753,8 +753,8 @@ static HRESULT validate_command(const command *c, struct command_state *st, stru
         if (!st->compute || !root_param(kind) || index >= st->compute->param_count ||
             kind != st->compute->param_type[index] || !s || c->offset >= s->w || (c->offset & 3u))
             return E_INVALIDARG;
-        if (kind == D3D12_ROOT_PARAMETER_TYPE_SRV && s->kind != PW12_UPLOAD && s->kind != PW12_GEOMETRY &&
-            s->kind != PW12_BUFFER)
+        if (kind == D3D12_ROOT_PARAMETER_TYPE_SRV &&
+            (s->deny_srv || (s->kind != PW12_UPLOAD && s->kind != PW12_GEOMETRY && s->kind != PW12_BUFFER)))
             return OUT_OF_SCOPE;
         if (kind == D3D12_ROOT_PARAMETER_TYPE_UAV && s->kind != PW12_BUFFER)
             return OUT_OF_SCOPE;

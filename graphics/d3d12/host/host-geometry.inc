@@ -221,7 +221,10 @@ static HRESULT preserve_upload(struct slot *s, unsigned begin, unsigned end) {
     }
     return S_OK;
 }
-static int valid_geometry_state(uint32_t state) {
+static int valid_geometry_state(const struct slot *s, uint32_t state) {
+    if (s->deny_srv && (state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) &&
+        state != D3D12_RESOURCE_STATE_GENERIC_READ)
+        return 0;
     const uint32_t reads = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
                            D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PREDICATION |
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;

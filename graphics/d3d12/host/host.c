@@ -93,7 +93,7 @@ struct slot {
     enum pw12_axis axis;
     unsigned atlas_sampler;
     struct atlas_pipelines *atlases;
-    bool recorded_atlas;
+    bool recorded_atlas, deny_srv;
     unsigned table_mask, pixel_tables, table_prefix, table_kind[PW12_MAX_PARAMETERS],
         table_count[PW12_MAX_PARAMETERS];
     struct pw12_registers registers;
@@ -503,6 +503,7 @@ static HRESULT device_info(const request *r, response *out) {
     out->a[4] = storage_formats;
     out->a[5] = filterable_storage;
     out->a[6] = resource_views;
+    out->a[7] = PW12_BUFFER_DENY_SRV;
     return S_OK;
 }
 static struct slot *get(uint32_t id, uint32_t kind) {
@@ -788,7 +789,10 @@ static HRESULT new_resource(const request *r, struct slot *s) {
             return E_INVALIDARG;
         if (s->kind == PW12_BUFFER && (r->a[1] > 1 || (r->a[1] && !pw12_uav_buffer_state(r->a[0]))))
             return E_INVALIDARG;
-        if (geometry && !valid_geometry_state(r->a[0]))
+        if (r->a[2] && (s->kind == PW12_BUFFER || r->a[2] != D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+            return E_INVALIDARG;
+        s->deny_srv = r->a[2] != 0;
+        if (geometry && !valid_geometry_state(s, r->a[0]))
             return OUT_OF_SCOPE;
         heap.Type = s->kind == PW12_UPLOAD     ? D3D12_HEAP_TYPE_UPLOAD
                     : s->kind == PW12_READBACK ? D3D12_HEAP_TYPE_READBACK
@@ -806,6 +810,8 @@ static HRESULT new_resource(const request *r, struct slot *s) {
                                             : D3D12_RESOURCE_STATE_COPY_DEST;
         if (s->kind == PW12_BUFFER)
             desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        else if (s->deny_srv)
+            desc.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
         bytes = (r->x + 65535) & ~65535ull;
     }
     if (!can_charge(bytes))
@@ -1246,7 +1252,7 @@ static HRESULT execute(const request *r, const command *cmds, const uint8_t *upd
                 bool uav = img->kind == PW12_BUFFER;
                 if ((*state != D3D12_RESOURCE_STATE_COMMON && c->a[0] != *state) || c->a[0] == c->a[1] ||
                     (uav ? (!pw12_uav_buffer_state(c->a[0]) || !pw12_uav_buffer_state(c->a[1]))
-                         : (!valid_geometry_state(c->a[0]) || !valid_geometry_state(c->a[1]))))
+                         : (!valid_geometry_state(img, c->a[0]) || !valid_geometry_state(img, c->a[1]))))
                     return E_INVALIDARG;
                 st.promoted[img - slots] = 0;
                 *state = c->a[1];

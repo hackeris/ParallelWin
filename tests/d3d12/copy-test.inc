@@ -3,7 +3,8 @@
 static uint32_t copy_pattern(unsigned frame, unsigned at) {
     return (frame ? 0xe2722fc7u : 0x24d8b302u) + at * 0x6d895a19u;
 }
-static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
+static int test_buffers;
+static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue, D3D12_RESOURCE_FLAGS flags) {
     TRACE("test resource copies");
     enum { size = 128 * 1024 + 512, first = 65512, second = 131040 };
     ID3D12GraphicsCommandList *list = NULL;
@@ -21,7 +22,11 @@ static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
                              .DepthOrArraySize = 1,
                              .MipLevels = 1,
                              .SampleDesc = {1, 0},
-                             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+                             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                             .Flags = flags};
+    D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &d);
+    if (info.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT || info.SizeInBytes != 3 * info.Alignment)
+        return 2;
     ID3D12Resource *buffers[4] = {0};
     for (unsigned i = 0; i < 4; ++i) {
         props.Type = i == 0   ? D3D12_HEAP_TYPE_UPLOAD
@@ -32,6 +37,8 @@ static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
                                                : D3D12_RESOURCE_STATE_COMMON;
         OK(ID3D12Device_CreateCommittedResource(dev, &props, D3D12_HEAP_FLAG_NONE, &d, state, NULL,
                                                 &IID_ID3D12Resource, (void **)&buffers[i]));
+        if (ID3D12Resource_GetDesc(buffers[i]).Flags != flags)
+            return 2;
     }
     ID3D12Resource *upload = buffers[0], *a = buffers[1], *b = buffers[2], *read = buffers[3];
     ID3D12GraphicsCommandList_CopyResource(list, a, upload);
@@ -78,7 +85,8 @@ static int copy_test(ID3D12Device *dev, ID3D12CommandQueue *queue) {
         ID3D12Resource_Unmap(read, 0, &empty);
         ID3D12Resource_Unmap(read, 0, &empty);
     }
-    TRACE("resource copies %s bytes=%u errors=%u", errors ? "FAIL" : "PASS", 2u * size, errors);
+    TRACE("resource copies %s bytes=%u errors=%u flags=%x", errors ? "FAIL" : "PASS", 2u * size, errors,
+          flags);
     ID3D12GraphicsCommandList_Release(list);
     ID3D12CommandAllocator_Release(allocator);
     ID3D12Fence_Release(fence);

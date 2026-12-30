@@ -560,6 +560,13 @@ int main(int argc, char **argv) {
     reject((request){.op = PW12_DEVICE_INFO, .id = 0}, NULL, 0);
     check_storage(caps);
     check_signatures(device.a[5]);
+    CHECK(caps.a[7] & PW12_BUFFER_DENY_SRV);
+    drop(create((request){.op = PW12_UPLOAD, .x = 262144, .a = {0, 0, 8}}));
+    drop(create((request){.op = PW12_READBACK, .x = 262144, .a = {0, 0, 8}}));
+    drop(create((request){.op = PW12_GEOMETRY, .x = 262144, .a = {0, 0, 8}}));
+    reject((request){.op = PW12_GEOMETRY, .id = 1, .x = 16, .a = {0x40, 0, 8}}, NULL, 0);
+    reject((request){.op = PW12_UPLOAD, .id = 1, .x = 16, .a = {0, 0, 4}}, NULL, 0);
+    reject((request){.op = PW12_BUFFER, .id = 1, .x = 16, .a = {0, 0, 8}}, NULL, 0);
     uint32_t queue = create((request){.op = PW12_QUEUE});
     uint32_t alloc = create((request){.op = PW12_ALLOC});
     uint32_t list = create((request){.op = PW12_LIST, .a = {alloc}});

@@ -58,7 +58,7 @@ struct obj {
         struct {
             UINT nodes, strides[4], features, sampled_blocks, resource_views;
             uint64_t typed_caps;
-            unsigned storage_formats, filterable_storage;
+            unsigned storage_formats, filterable_storage, extra_features;
             D3D_SHADER_MODEL shader_model;
             D3D12_FEATURE_DATA_D3D12_OPTIONS1 wave;
         } dev;
@@ -524,6 +524,7 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_le
                         if (SUCCEEDED(hr)) {
                             v->dev.storage_formats = caps.a[4] & PW12_STORAGE_ALL;
                             v->dev.filterable_storage = caps.a[5] & v->dev.storage_formats;
+                            v->dev.extra_features = caps.a[7];
                             if (caps.a[6] > v->dev.resource_views && caps.a[6] <= PW12_MAX_HEAP)
                                 v->dev.resource_views = caps.a[6];
                         }
@@ -871,7 +872,9 @@ Device_GetResourceAllocationInfo(ID3D12Device *This, D3D12_RESOURCE_ALLOCATION_I
             goto done;
         unsigned levels = d->MipLevels;
         if (d->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            if (d->Format || d->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
+            if (d->Format || d->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR ||
+                (d->Flags == D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE &&
+                 !(O->dev.extra_features & PW12_BUFFER_DENY_SRV)))
                 goto done;
             total += (d->Width + align - 1) & ~(align - 1);
         } else {
@@ -981,18 +984,18 @@ static HRESULT create_resource(ID3D12Device *This, const D3D12_HEAP_PROPERTIES *
                 return UNSUPPORTED;
             r.a[6] = 1;
         }
-    } else if (heap_properties->Type == D3D12_HEAP_TYPE_READBACK &&
-               initial_state == D3D12_RESOURCE_STATE_COPY_DEST &&
-               desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width <= PW12_MAX_UPLOAD &&
-               desc->Height == 1 && desc->Format == DXGI_FORMAT_UNKNOWN &&
-               desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR && !desc->Flags) {
-        r.op = PW12_READBACK;
-        r.x = desc->Width;
     } else if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width <= PW12_MAX_UPLOAD &&
                desc->Height == 1 && desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
                desc->Format == DXGI_FORMAT_UNKNOWN) {
-        if (heap_properties->Type == D3D12_HEAP_TYPE_UPLOAD &&
-            initial_state == D3D12_RESOURCE_STATE_GENERIC_READ && !desc->Flags)
+        /* Some runtimes explicitly exclude SRVs on staging buffers. Keep
+         * GENERIC_READ for UPLOAD but prohibit actual shader resource views. */
+        BOOL plain = !desc->Flags || (desc->Flags == D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE &&
+                                      (O->dev.extra_features & PW12_BUFFER_DENY_SRV));
+        if (plain && heap_properties->Type == D3D12_HEAP_TYPE_READBACK &&
+            initial_state == D3D12_RESOURCE_STATE_COPY_DEST)
+            r.op = PW12_READBACK;
+        else if (plain && heap_properties->Type == D3D12_HEAP_TYPE_UPLOAD &&
+                 initial_state == D3D12_RESOURCE_STATE_GENERIC_READ)
             r.op = PW12_UPLOAD;
         else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && desc->Width <= PW12_MAX_READ &&
                  pw12_uav_buffer_state(initial_state) &&
@@ -1004,12 +1007,14 @@ static HRESULT create_resource(ID3D12Device *This, const D3D12_HEAP_PROPERTIES *
                 r.a[0] = initial_state;
                 r.a[1] = 1;
             }
-        } else if (heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT && !desc->Flags) {
+        } else if (plain && heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT) {
             r.op = PW12_GEOMETRY;
             r.a[0] = initial_state;
         } else
             return UNSUPPORTED;
         r.x = desc->Width;
+        if (plain)
+            r.a[2] = desc->Flags;
     } else
         return UNSUPPORTED;
     HRESULT hr = CHILD(Resource, r, riid, resource);
