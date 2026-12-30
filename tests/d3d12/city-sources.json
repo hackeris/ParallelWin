@@ -58,6 +58,27 @@
       "Samples/Desktop/D3D12PredicationQueries/src/Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
       "Samples/Desktop/D3D12PredicationQueries/src/Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
       "Samples/Desktop/D3D12PredicationQueries/src/shaders.hlsl": "e496fb96158bc715459b0aa5c71aeaf316f95ea2e7096db7f91fb3b0bf33b25b"
+    },
+    "thread_ref": "1e800dce23b1ef3fef013cdb67788d63fa6c396c",
+    "thread_files": {
+      "LICENSE": "cf248820bf1178370bb4f1670a59f8748d46bc96d0f64080cd631511c6046409",
+      "Samples/Desktop/D3D12Multithreading/src/Camera.cpp": "c9c676f7f478a72b6eea5819cc9601c834fbf1357de83171e7417f51010afa9a",
+      "Samples/Desktop/D3D12Multithreading/src/Camera.h": "105e7b206a4581f327a4a8a9071be87f8ec3c0fe76dd5da67d82cbd197da7bf7",
+      "Samples/Desktop/D3D12Multithreading/src/D3D12Multithreading.cpp": "e3263bb536c1a0f02ebe1352a90a801f584ab4a2aba1fe1cccba7056bdec5306",
+      "Samples/Desktop/D3D12Multithreading/src/D3D12Multithreading.h": "1933e7dc017e5a2d00beee18eb8fc434ea6701c3176edf42aa98111439de7407",
+      "Samples/Desktop/D3D12Multithreading/src/DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "Samples/Desktop/D3D12Multithreading/src/DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "Samples/Desktop/D3D12Multithreading/src/DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Samples/Desktop/D3D12Multithreading/src/FrameResource.cpp": "01de1f815d7d3398417f175ff41290e3a5d03d81150ad8138b409f2d20f87193",
+      "Samples/Desktop/D3D12Multithreading/src/FrameResource.h": "306d32d77d856956cc39db8a279324860c2df41b21fbc4e929d98f5411b8bc30",
+      "Samples/Desktop/D3D12Multithreading/src/Main.cpp": "b48b99ccc1f337092235b1cc36f3831125cb4db7fad728a51b8c8bd0619d7489",
+      "Samples/Desktop/D3D12Multithreading/src/SquidRoom.bin": "02c3d5421b4d4714971bd34e5416e9de619f993510da4c66192b15653858e0aa",
+      "Samples/Desktop/D3D12Multithreading/src/SquidRoom.h": "079fe3d30efd4c522ecb1c427424ed5e51a8be5183fa7baf1b77c10cec6a8741",
+      "Samples/Desktop/D3D12Multithreading/src/StepTimer.h": "e87996ea1321fb3fbcfb6499b99f822e7053a03ed5d5267ffd3eab1e1ca3fc9b",
+      "Samples/Desktop/D3D12Multithreading/src/Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Samples/Desktop/D3D12Multithreading/src/Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "Samples/Desktop/D3D12Multithreading/src/shaders.hlsl": "5bdbce084f90d1c3c52baf60e9d4c4536d8e47bb20c71cb68eb89106ab5545b8",
+      "Samples/Desktop/D3D12Multithreading/src/stdafx.h": "43a89e9bbaed49bbeb439d3ead69c8fa268c5cebf8a162414c6948cd78facfc5"
     }
   },
   {

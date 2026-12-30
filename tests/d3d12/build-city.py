@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Build Microsoft's D3D12Bundles, D3D12DynamicIndexing or D3D12PredicationQueries.
+"""Build Microsoft D3D12 desktop samples and independent window checks.
 
 Use --dynamic-indexing to build the 120-material city and its matching
 window checker in out/d3d12-dynamic. Use --predication for the moving
-occluder and its window checker in out/d3d12-queries.
+occluder and its window checker in out/d3d12-queries. Use --multithreading
+for the Squid Room shadow scene in out/d3d12-threads.
 
 Offline inputs use DIRECTX_SAMPLES_SRC, DIRECTX_HEADERS_SRC,
 DIRECTXMATH_SRC and PIXEVENTS_SRC. Each points to a repository root.
@@ -25,8 +26,11 @@ parser = argparse.ArgumentParser(description=__doc__)
 choices = parser.add_mutually_exclusive_group()
 choices.add_argument("--dynamic-indexing", action="store_true")
 choices.add_argument("--predication", action="store_true")
+choices.add_argument("--multithreading", action="store_true")
 args = parser.parse_args()
-if args.predication:
+if args.multithreading:
+    SAMPLE, SCENE, INPUTS = "D3D12Multithreading", "threads", "thread_files"
+elif args.predication:
     SAMPLE, SCENE, INPUTS = "D3D12PredicationQueries", "queries", "query_files"
 elif args.dynamic_indexing:
     SAMPLE, SCENE, INPUTS = "D3D12DynamicIndexing", "dynamic", "dynamic_files"
@@ -41,10 +45,13 @@ def prepare():
     for module in json.loads((HERE / "city-sources.json").read_text()):
         repo = module["repo"]
         local = os.environ.get(module["variable"])
+        # The standard device/legacy-barrier implementation precedes
+        # the sample's ID3D12Device10 requirement. Build it unmodified.
+        revision = module.get("thread_ref", module["ref"]) if args.multithreading else module["ref"]
         directory = WORK / repo.split("/")[1]
         files = module.get(INPUTS, module["files"])
         for name, expected in files.items():
-            url = f"https://raw.githubusercontent.com/{repo}/{module['ref']}/{name}"
+            url = f"https://raw.githubusercontent.com/{repo}/{revision}/{name}"
             source = Path(local) / name if local else None
             target = verified_file(directory / name, url, expected, local=source, source=not name.endswith(".bin"))
             if name.startswith("LICENSE"):
@@ -65,7 +72,7 @@ using std::max;
 #define NAME_D3D12_OBJECT(x) SetName((x).Get(), L"" #x)
 #define NAME_D3D12_OBJECT_INDEXED(x,n) SetNameIndexed((x)[n].Get(), L"" #x,n)
 """)
-    if args.predication:
+    if args.predication or args.multithreading:
         # The Zig Windows headers omit the prototype, but the matching
         # DXGI import library has the symbol. Keep the sample's API call.
         with (WORK / "build.h").open("a") as header:
@@ -81,16 +88,21 @@ def build():
             if not (libs / arch / name).is_file():
                 sys.exit(f"Missing {name} for {arch}, run scripts/build-d3d12.sh or set D3D12_LIBS")
     dxc = os.environ.get("DXC") or shutil.which("dxc") or WORK.parent / "compiler/bin/dxc"
-    if not shutil.which(str(dxc)):
+    if not args.multithreading and not shutil.which(str(dxc)):
         sys.exit("Set DXC to the DirectX Shader Compiler executable")
     zig = os.environ.get("ZIG") or shutil.which("zig")
     compiler = [zig] if zig else [sys.executable, "-m", "ziglang"]
     licenses = prepare()
     src = WORK / "DirectX-Graphics-Samples/Samples/Desktop" / SAMPLE / "src"
     checker_flags = ["-DDYNAMIC_MATERIALS"] if args.dynamic_indexing else []
-    if args.predication:
+    if args.predication or args.multithreading:
         sources = (SAMPLE, "DXSample", "Main", "Win32Application")
-        shaders = {"shaders_VSMain": ("VS", "shaders"), "shaders_PSMain": ("PS", "shaders")}
+        if args.multithreading:
+            # The sample compiles its original HLSL through D3DCompileFromFile.
+            sources += ("Camera", "FrameResource")
+            shaders = {}
+        else:
+            shaders = {"shaders_VSMain": ("VS", "shaders"), "shaders_PSMain": ("PS", "shaders")}
     else:
         sources = (SAMPLE, "DXSample", "FrameResource", "Main", "SimpleCamera", "Win32Application")
         shaders = {"shader_mesh_simple_vert": ("VS", "shader_mesh_simple_vert")}
@@ -108,7 +120,10 @@ def build():
         for name in ("d3d12.dll", "dxgi.dll"):
             shutil.copyfile(libs / arch / name, out / name)
         if not args.predication:
-            shutil.copyfile(src / "occcity.bin", out / "occcity.bin")
+            asset = "SquidRoom.bin" if args.multithreading else "occcity.bin"
+            shutil.copyfile(src / asset, out / asset)
+        if args.multithreading:
+            shutil.copyfile(src / "shaders.hlsl", out / "shaders.hlsl")
         for shader in shaders:
             shutil.copyfile(WORK / (shader + ".cso"), out / (shader + ".cso"))
         common = [*compiler, "c++", "-target", arch + "-windows-gnu", "-std=c++17", "-O2", "-s"]
@@ -121,7 +136,7 @@ def build():
                         "-ld3d12", "-ldxgi", "-luuid", "-ldxguid", "-lgdi32", "-luser32",
                         "-lshell32", "-ld3dcompiler_47", "-lole32", "-o", out / f"{SAMPLE}.exe"],
                        check=True)
-        checker = "check-queries" if args.predication else "check-city"
+        checker = "check-threads" if args.multithreading else "check-queries" if args.predication else "check-city"
         subprocess.run([*common, *checker_flags, "-fno-exceptions", "-fno-rtti", HERE / f"{checker}.cpp",
                         "-lgdi32", "-luser32", "-o", out / f"{checker}.exe"], check=True)
         print(out)
