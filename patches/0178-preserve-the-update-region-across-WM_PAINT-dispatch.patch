@@ -1,0 +1,21 @@
+diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
+--- a/kernel/src/win32k/message.cpp
++++ b/kernel/src/win32k/message.cpp
+@@ -1508,13 +1508,10 @@
+ u64 dispatch(Call& c, const Msg& m) {
+     Window* w = window(m.hwnd);
+     if (!w) return 0;
+-    u64 r = send_message(c, w, m.message, m.wParam, m.lParam);
+-    if (m.message == WM_PAINT && !w->dead) {
+-        // A window that does not paint must not be asked again and again.
+-        w->set_update(Rect{});
+-        w->erase = false;
+-    }
+-    return r;
++    // Dispatch does not validate a window. BeginPaint, ValidateRect and
++    // DefWindowProc own that decision. In particular a renderer can leave
++    // damage outstanding, or invalidate a new region inside WM_PAINT.
++    return send_message(c, w, m.message, m.wParam, m.lParam);
+ }
+ 
+ // NtUserDispatchMessage(MSG*) -> the window procedure's result. MSG {hwnd, message u32 @8,
