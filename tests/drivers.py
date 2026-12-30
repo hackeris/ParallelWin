@@ -59,6 +59,7 @@ LOCAL = {
                     "instance", "instance-batch", "instance-ranges", "sample-position",
                     "snorm", "so-raster", "tessellation", "uav-buffer", "uav-lifecycle", "viewports", "wide-input")},
     "window-paint": (WIN, "WINDOW_PAINT_OK"),
+    "paint-reentry": (WIN, "PAINT_REENTRY_OK"),
     "poll-semantics": ((), "[poll-test] PASS"),
     "vulkan-capabilities": (WIN, "ICD capabilities OK, win32 surface 1"),
     "vulkan-dispatch": (WIN, "Device names with no ICD target: loader GIPA 0, GDPA 0"),

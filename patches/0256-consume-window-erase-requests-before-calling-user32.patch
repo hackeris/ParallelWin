@@ -1,0 +1,204 @@
+diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
+--- a/kernel/src/win32k/dc.cpp
++++ b/kernel/src/win32k/dc.cpp
+@@ -472,24 +472,25 @@
+     return 0;
+ }
+ 
+-// NtUserBeginPaint(hwnd, PAINTSTRUCT*) -> hdc
+-NTSYS(NtUserBeginPaint) {
+-    Window* w = window(c.arg(0));
+-    if (!w) return 0;
+-    u64 ps = c.arg(1);
++// Both BeginPaint and DefWindowProc consume the old update region before calling the
++// window procedure. A new invalidation from WM_ERASEBKGND belongs to a later paint.
++static u64 begin_paint(Call& c, Window* w, u64 ps, bool keep_dc) {
+     if (w->ncpaint) {
+         paint_frame(c, w);
+         if (w->dead) return 0;
+     }
+     Rect upd = intersect(w->update, w->client());
+-    bool erase = w->erase;
++    EraseState request = w->erase;
+     w->set_update(Rect{});
+-    w->erase = false;
+     repaint_children(w, upd);
++    const bool pending = request == EraseState::Pending && !upd.empty();
++    if (!keep_dc && !pending) return 0;
+     u64 hdc = window_dc(w, false, &upd);
+-    if (erase) {
+-        erase = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0) == 0;
+-        if (w->dead) return 0;
++    bool erase = request == EraseState::Deferred;
++    if (pending) erase = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0) == 0;
++    if (!keep_dc || w->dead) {
++        release_dc(hdc);
++        return 0;
+     }
+     if (ps) {
+         std::memset(gp<void>(ps), 0, 0x48);
+@@ -498,6 +499,16 @@
+         *gp<Rect>(ps + 0xc) = upd.empty() ? Rect{} : to_client(w, upd);
+     }
+     return hdc;
++}
++
++void default_paint(Call& c, Window* w) {
++    begin_paint(c, w, 0, false);
++}
++
++// NtUserBeginPaint(hwnd, PAINTSTRUCT*) -> hdc
++NTSYS(NtUserBeginPaint) {
++    Window* w = window(c.arg(0));
++    return w ? begin_paint(c, w, c.arg(1), true) : 0;
+ }
+ 
+ // NtUserEndPaint(hwnd, PAINTSTRUCT*)
+diff --git a/kernel/src/win32k/defwnd.cpp b/kernel/src/win32k/defwnd.cpp
+--- a/kernel/src/win32k/defwnd.cpp
++++ b/kernel/src/win32k/defwnd.cpp
+@@ -287,10 +287,7 @@
+         return 1;
+     }
+     case 0x0f:  // WM_PAINT: erase and validate
+-        erase_now(c, w);
+-        w->set_update(Rect{});
+-        w->erase = false;
+-        if (w->ncpaint) paint_frame(c, w);
++        default_paint(c, w);
+         return 0;
+     case 0x10:  // WM_CLOSE
+         destroy_window(c, w);
+diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
+--- a/kernel/src/win32k/paint.cpp
++++ b/kernel/src/win32k/paint.cpp
+@@ -61,7 +61,7 @@
+     Rect cl = intersect(area, w->client());
+     if (!cl.empty()) {
+         w->set_update(unite(w->update, cl));
+-        w->erase = w->erase || erase;
++        if (erase) w->erase = EraseState::Pending;
+     }
+     // Any part outside the client area is frame.
+     if (!r || area.left < w->client().left || area.top < w->client().top || area.right > w->client().right ||
+@@ -122,17 +122,29 @@
+         if (!k->dead) update_now(c, k);
+ }
+ 
++// Keep the update region available to the window procedure, but consume this erase request
++// before calling it. A nested query can inspect the region without recursively erasing it.
++// Validation or fresh invalidation from the callback supersedes the original request.
++static bool erase_update(Call& c, Window* w, const Rect& u) {
++    if (w->erase != EraseState::Pending || u.empty()) return false;
++    u64 hdc = window_dc(w, false, &u);
++    w->erase = EraseState::Dispatching;
++    u64 done = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0);
++    release_dc(hdc);
++    if (!w->dead && w->erase == EraseState::Dispatching)
++        w->erase = done ? EraseState::None : EraseState::Deferred;
++    return true;
++}
++
+ // Erases what is to be painted now and leaves the painting for WM_PAINT. Windows does so when a
+ // window is shown, moved or sized; dialogs that take WM_PAINT themselves rely on it.
+ void erase_now(Call& c, Window* w) {
+     if (!w || w->dead || !w->visible()) return;
+-    if (w->erase && w->tid == w32(c).tid && really_visible(w)) {
++    if (w->erase == EraseState::Pending && w->tid == w32(c).tid && really_visible(w)) {
+         Rect u = intersect(w->update, w->client());
+         if (!u.empty()) {
+             repaint_children(w, u);
+-            u64 hdc = window_dc(w, false, &u);
+-            if (send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0)) w->erase = false;
+-            release_dc(hdc);
++            erase_update(c, w, u);
+             if (w->dead) return;
+         }
+     }
+@@ -366,7 +378,6 @@
+             i.bottom == w->update.bottom)
+             w->set_update(Rect{});
+     }
+-    if (w->update.empty()) w->erase = false;
+     return 1;
+ }
+ 
+@@ -392,7 +403,6 @@
+     }
+     if (fl & RDW_VALIDATE) {
+         w->set_update(Rect{});
+-        w->erase = false;
+         if (fl & RDW_NOFRAME) w->ncpaint = false;
+     }
+     if (fl & RDW_NOINTERNALPAINT) w->internal_paint = false;
+@@ -418,7 +428,6 @@
+     Window* w = window(c.arg(0));
+     if (!w) return 0;
+     w->set_update(Rect{});
+-    w->erase = false;
+     return 1;
+ }
+ 
+@@ -428,11 +437,8 @@
+     if (!w) return 0;
+     Rect u = intersect(w->update, w->client());
+     if (u64 p = c.arg(1)) *gp<Rect>(p) = u.empty() ? Rect{} : to_client(w, u);
+-    if (c.arg32(2) && w->erase && !u.empty()) {
+-        u64 hdc = window_dc(w, false, &u);
+-        if (send_message(c, w, 0x14, hdc, 0)) w->erase = false;
+-        release_dc(hdc);
+-    }
++    // The rectangle is a snapshot, but the return value reflects validation during the callback.
++    if (c.arg32(2) && erase_update(c, w, u)) return !w->dead && !intersect(w->update, w->client()).empty();
+     return !u.empty();
+ }
+ 
+@@ -445,7 +451,8 @@
+         rg->rects.clear();
+         if (!u.empty()) rg->rects.push_back(to_client(w, u));
+         region_changed(*rg);
+-    }
++    } else return 0;
++    if (c.arg32(2)) erase_update(c, w, u);
+     return u.empty() ? 1 /*NULLREGION*/ : 2 /*SIMPLEREGION*/;
+ }
+ 
+diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -68,6 +68,9 @@
+ // What a new surface is filled with: white to the eye, and no colour that programs use.
+ constexpr u32 kUndrawn = 0x00FFFEFF;
+ 
++// A failed WM_ERASEBKGND makes the next BeginPaint report fErase without sending the message again.
++enum class EraseState : u8 { None, Pending, Dispatching, Deferred };
++
+ struct Window {
+     u64 hwnd = 0, pwnd = 0;
+     WndClass* cls = nullptr;
+@@ -75,7 +78,8 @@
+     sstring text;
+     u64 text_buf = 0;  // the window text in the desktop heap, for user32
+     Rect update;               // what is to be painted (screen coordinates); see set_update
+-    bool erase = false, ncpaint = false;
++    EraseState erase = EraseState::None;
++    bool ncpaint = false;
+     bool internal_paint = false;  // a program wants WM_PAINT though nothing is to be painted (RDW_INTERNALPAINT)
+     bool destroying = false, dead = false;
+     bool telling = false;  // WM_DESTROY is with its procedure, which may destroy the window itself
+@@ -131,6 +135,7 @@
+     // user32 answers GetUpdateRect itself when the window has no update region.
+     void set_update(const Rect& r) {
+         update = r;
++        if (r.empty()) erase = EraseState::None;
+         f<u64>(wnd::hrgnUpdate) = r.empty() ? 0 : 1 /*HRGN_FULL*/;
+     }
+     Window* parent() const;
+@@ -358,6 +363,7 @@
+ // A DC for a window: client area, or the whole window.
+ u64 window_dc(Window* w, bool whole, const Rect* clip = nullptr, u32 dcx = 0);
+ void release_dc(u64 hdc);
++void default_paint(Call& c, Window* w);  // DefWindowProc handles WM_PAINT as a BeginPaint/EndPaint pair.
+ // A DC, its surface and clipping brought up to date with its window.
+ std::shared_ptr<Dc> dc_get(u64 hdc);
+ 
