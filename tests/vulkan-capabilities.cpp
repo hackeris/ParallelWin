@@ -34,6 +34,13 @@ int main() {
     std::vector<VkExtensionProperties> exts(count);
     EXPECT(vkEnumerateInstanceExtensionProperties(nullptr, &count, exts.data()) == VK_SUCCESS);
     bool surface = false, win = false, properties2 = false, groups = false;
+    const char* externalNames[]{VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
+                                VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME,
+                                VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME};
+    const char* externalCommands[]{"vkGetPhysicalDeviceExternalBufferPropertiesKHR",
+                                   "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
+                                   "vkGetPhysicalDeviceExternalFencePropertiesKHR"};
+    uint32_t externalMask = 0;
     for (auto& e : exts) {
         if (!std::strcmp(e.extensionName, VK_KHR_SURFACE_EXTENSION_NAME)) surface = true;
         else if (!std::strcmp(e.extensionName, "VK_KHR_win32_surface")) win = true;
@@ -43,9 +50,15 @@ int main() {
         } else if (!std::strcmp(e.extensionName, VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME)) {
             EXPECT(e.specVersion == 1);
             groups = true;
-        } else EXPECT(false);
+        } else {
+            uint32_t i = 0;
+            while (i < 3 && std::strcmp(e.extensionName, externalNames[i])) ++i;
+            EXPECT(i < 3 && e.specVersion == 1);
+            externalMask |= 1u << i;
+        }
     }
-    EXPECT(surface == win && properties2 && groups && count == (surface ? 4u : 2u));
+    EXPECT(externalMask == 0 || externalMask == 7);
+    EXPECT(surface == win && properties2 && groups && count == 2u + (surface ? 2u : 0u) + (externalMask ? 3u : 0u));
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_0;
     const char* unsupported = "VK_OHOS_surface";
@@ -65,6 +78,7 @@ int main() {
     EXPECT(!physical(instance, "vkGetPhysicalDeviceFeatures2KHR"));
     EXPECT(!proc(instance, "vkGetPhysicalDeviceProperties2KHR"));
     EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    for (auto name : externalCommands) EXPECT(!proc(instance, name) && !physical(instance, name));
     EXPECT(!proc(instance, "vkEnumeratePhysicalDeviceGroups"));
     EXPECT(!proc(instance, "vkCmdPushDescriptorSetKHR"));
     const char* passCommands[]{"vkCreateRenderPass2KHR", "vkCmdBeginRenderPass2KHR",
@@ -98,6 +112,27 @@ int main() {
         }
         vkDestroyInstance(instance, nullptr);
     }
+    for (uint32_t i = 0; i < 3; ++i) {
+        const char* names[]{externalNames[i], VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
+        ci.ppEnabledExtensionNames = names;
+        ci.enabledExtensionCount = 2;
+        if (!externalMask) {
+            EXPECT(vkCreateInstance(&ci, nullptr, &instance) == VK_ERROR_EXTENSION_NOT_PRESENT && !instance);
+            continue;
+        }
+        EXPECT(vkCreateInstance(&ci, nullptr, &instance) == VK_SUCCESS && instance);
+        LOAD(vkDestroyInstance);
+        for (uint32_t j = 0; j < 3; ++j) {
+            EXPECT(bool(proc(instance, externalCommands[j])) == (j == i));
+            EXPECT(bool(physical(instance, externalCommands[j])) == (j == i));
+        }
+        for (auto name : {"vkGetPhysicalDeviceExternalBufferProperties",
+                          "vkGetPhysicalDeviceExternalSemaphoreProperties",
+                          "vkGetPhysicalDeviceExternalFenceProperties"})
+            EXPECT(!proc(instance, name) && !physical(instance, name));
+        vkDestroyInstance(instance, nullptr);
+    }
+    std::printf("Device ID capability queries %u\n", unsigned(externalMask != 0));
     const char* dependencies[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
                                   VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME};
     ci.enabledExtensionCount = surface ? 3 : 2;
@@ -150,6 +185,7 @@ int main() {
     vkGetPhysicalDeviceProperties(gpu, &props);
     for (auto byte : storage.guard) EXPECT(byte == 0xa5);
     EXPECT(props.apiVersion == version && props.deviceName[0]);
+    std::printf("Framebuffer layers %u\n", props.limits.maxFramebufferLayers);
     VkPhysicalDeviceFeatures features{};
     std::memset(&features, 0xff, sizeof(features));
     vkGetPhysicalDeviceFeatures(gpu, &features);

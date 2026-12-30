@@ -1,0 +1,381 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 32;
++constexpr u32 kProtocolVersion = 33;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -41,6 +41,8 @@
+     u32 api_version;         // VK_MAKE_API_VERSION reported by host device
+     u32 max_physical_devices;
+     u64 timestamp_frequency;
++    u32 has_device_ids;       // All physical devices support ID queries.
++    u32 reserved;
+ };
+ 
+ // D3DKMTEscape / kernel transport request for Vulkan daemon lifecycle.
+@@ -612,15 +614,19 @@
+ struct MultiviewLimits {
+     u32 views, instance_index;
+ };
++struct DeviceIds {
++    u8 device[16], driver[16];
++};
+ struct PhysicalDeviceInfo {
+     u64 handle;
+     u32 extensions, point_clipping;
+     PresentSupport present;
+     Maintenance3Limits maintenance3;
+-    u32 shader_features, reserved;
++    u32 shader_features, max_framebuffer_layers;
+     MultiviewLimits multiview;
+-};
+-static_assert(sizeof(PhysicalDeviceInfo) == 64);
++    DeviceIds ids;
++};
++static_assert(sizeof(PhysicalDeviceInfo) == 96);
+ 
+ // The kernel, never the application, requests this one-shot descriptor
+ // after CreatePresentBuffer. ControlHeader::arg carries the full buffer ID.
+diff --git a/driver/vulkan/icd_client.hpp b/driver/vulkan/icd_client.hpp
+--- a/driver/vulkan/icd_client.hpp
++++ b/driver/vulkan/icd_client.hpp
+@@ -29,6 +29,9 @@
+ 
+     u32 protocol_version() const { return header_ ? header_->version : 0; }
+     u32 api_version() const { return header_ ? header_->api_version : 0; }
++    bool has_device_ids() const {
++        return connected() && header_->version == kProtocolVersion && header_->has_device_ids;
++    }
+ 
+     bool write_descriptors(const DescriptorReq& req, const std::vector<u8>& data, const std::shared_ptr<std::atomic<bool>>& failed);
+     void flush_writes();
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -169,6 +169,8 @@
+ };
+ 
+ struct PhysicalObject : DispatchableObject {
++    pntvk::DeviceIds ids{};
++    uint32_t max_framebuffer_layers = 0;
+     uint32_t point_clipping = 0;
+     pntvk::Maintenance3Limits maintenance3{};
+     pntvk::MultiviewLimits multiview{};
+@@ -179,6 +181,7 @@
+ 
+ struct InstanceObject : DispatchableObject {
+     bool surface = false, win32 = false, properties2 = false, group_creation = false;
++    uint32_t external_caps = 0;
+     uint32_t available_device_extensions = 0;
+     std::mutex probe;
+     std::atomic<bool> probed{false};
+@@ -460,6 +463,8 @@
+         auto physical = std::make_unique<PhysicalObject>();
+         physical->instance = &instance;
+         physical->remote_handle = gpu.handle;
++        physical->ids = gpu.ids;
++        physical->max_framebuffer_layers = gpu.max_framebuffer_layers;
+         physical->extensions = supported_device_extensions(instance, gpu);
+         physical->maintenance3 = gpu.maintenance3;
+         physical->multiview = gpu.multiview;
+@@ -512,12 +517,25 @@
+ 
+ #include "icd_wsi.hpp"
+ 
+-constexpr VkExtensionProperties instance_exts[] = {
+-    {"VK_KHR_surface", 25},
+-    {"VK_KHR_win32_surface", 6},
+-    {"VK_KHR_get_physical_device_properties2", 2},
+-    {"VK_KHR_device_group_creation", 1},
+-};
++// Name, version and bit stay together for discovery and instance creation.
++namespace instance_ext {
++constexpr uint32_t surface = 1, win32 = 2, properties2 = 4, group_creation = 8;
++constexpr uint32_t memory = 16, semaphore = 32, fence = 64;
++constexpr uint32_t external = memory | semaphore | fence;
++struct Entry {
++    uint32_t bit;
++    VkExtensionProperties properties;
++};
++constexpr Entry table[] = {
++    {surface, {"VK_KHR_surface", 25}},
++    {win32, {"VK_KHR_win32_surface", 6}},
++    {properties2, {"VK_KHR_get_physical_device_properties2", 2}},
++    {group_creation, {"VK_KHR_device_group_creation", 1}},
++    {memory, {"VK_KHR_external_memory_capabilities", 1}},
++    {semaphore, {"VK_KHR_external_semaphore_capabilities", 1}},
++    {fence, {"VK_KHR_external_fence_capabilities", 1}},
++};
++}  // namespace instance_ext
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
+     if (!pApiVersion) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -539,7 +557,13 @@
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateInstanceExtensionProperties(const char* layer, uint32_t* count, VkExtensionProperties* out) {
+     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+-    return wsi::enumerate(count, out, instance_exts, std::size(instance_exts));
++    auto* client = get_client();
++    const bool ids = client && client->has_device_ids();
++    VkExtensionProperties exts[std::size(instance_ext::table)];
++    uint32_t n = 0;
++    for (const auto& ext : instance_ext::table)
++        if (ids || !(ext.bit & instance_ext::external)) exts[n++] = ext.properties;
++    return wsi::enumerate(count, out, exts, n);
+ }
+ 
+ // Use the same names, versions and availability bits for enumeration
+@@ -588,23 +612,29 @@
+     *pInstance = nullptr;
+     // PocketNT's direct ICD probes request default creation with null create info.
+     if (ci && ci->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
+-    bool surface = false, win32 = false, properties2 = false, group_creation = false;
++    uint32_t enabled = 0;
+     for (uint32_t i = 0; ci && i < ci->enabledExtensionCount; ++i) {
+         const char* name = ci->ppEnabledExtensionNames ? ci->ppEnabledExtensionNames[i] : nullptr;
+-        if (name && !std::strcmp(name, instance_exts[0].extensionName)) surface = true;
+-        else if (name && !std::strcmp(name, instance_exts[1].extensionName)) win32 = true;
+-        else if (name && !std::strcmp(name, instance_exts[2].extensionName)) properties2 = true;
+-        else if (name && !std::strcmp(name, instance_exts[3].extensionName)) group_creation = true;
+-        else return VK_ERROR_EXTENSION_NOT_PRESENT;
+-    }
+-    if (win32 && !surface) return VK_ERROR_EXTENSION_NOT_PRESENT;
+-    if (!get_client()) return VK_ERROR_INITIALIZATION_FAILED;
++        uint32_t bit = 0;
++        for (const auto& ext : instance_ext::table)
++            if (name && !std::strcmp(name, ext.properties.extensionName)) { bit = ext.bit; break; }
++        if (!bit) return VK_ERROR_EXTENSION_NOT_PRESENT;
++        enabled |= bit;
++    }
++    if ((enabled & instance_ext::win32) && !(enabled & instance_ext::surface)) return VK_ERROR_EXTENSION_NOT_PRESENT;
++    auto* client = get_client();
++    if (!client) return VK_ERROR_INITIALIZATION_FAILED;
++    // A 1.1+ loader satisfies the instance dependency without enabling the
++    // properties2 KHR name. It can pass a downgraded 1.0 application version
++    // to this ICD. Dispatch only the explicitly requested extension names.
++    if ((enabled & instance_ext::external) && !client->has_device_ids()) return VK_ERROR_EXTENSION_NOT_PRESENT;
+     auto* inst = new InstanceObject{};
+     inst->remote_handle = 1;
+-    inst->surface = surface;
+-    inst->win32 = win32;
+-    inst->properties2 = properties2;
+-    inst->group_creation = group_creation;
++    inst->surface = enabled & instance_ext::surface;
++    inst->win32 = enabled & instance_ext::win32;
++    inst->properties2 = enabled & instance_ext::properties2;
++    inst->group_creation = enabled & instance_ext::group_creation;
++    inst->external_caps = enabled & instance_ext::external;
+     *pInstance = inst;
+     return VK_SUCCESS;
+ }
+@@ -791,7 +821,7 @@
+     l.maxFragmentCombinedOutputResources = p.graphics.max_fragment_combined_output_resources;
+     l.maxDrawIndirectCount = p.graphics.max_draw_indirect_count;
+     l.maxViewports = 1;
+-    l.maxFramebufferLayers = 1;
++    l.maxFramebufferLayers = static_cast<const PhysicalObject*>(pd)->max_framebuffer_layers;
+     l.framebufferColorSampleCounts = p.graphics.framebuffer_color_samples;
+     l.framebufferDepthSampleCounts = p.graphics.framebuffer_depth_samples;
+     l.framebufferStencilSampleCounts = p.graphics.framebuffer_stencil_samples;
+@@ -863,6 +893,7 @@
+     *pCount = copy;
+ }
+ 
++#include "icd_external.hpp"
+ #include "icd_properties.hpp"
+ 
+ VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfoAbi* ci, const void*, VkInstance* pDevice) {
+@@ -1734,6 +1765,17 @@
+ 
+ PFN_vkVoidFunction lookup_physical(InstanceObject* instance, const char* name) {
+     if (!name) return nullptr;
++    if (instance && instance->external_caps) {
++        if ((instance->external_caps & instance_ext::memory) &&
++            !std::strcmp(name, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"))
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceExternalBufferPropertiesKHR);
++        if ((instance->external_caps & instance_ext::semaphore) &&
++            !std::strcmp(name, "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"))
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR);
++        if ((instance->external_caps & instance_ext::fence) &&
++            !std::strcmp(name, "vkGetPhysicalDeviceExternalFencePropertiesKHR"))
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceExternalFencePropertiesKHR);
++    }
+     if (instance && instance->properties2) {
+         if (std::strcmp(name, "vkGetPhysicalDeviceFeatures2KHR") == 0)
+             return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceFeatures2KHR);
+diff --git a/driver/vulkan/icd_external.hpp b/driver/vulkan/icd_external.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_external.hpp
+@@ -0,0 +1,68 @@
++// Included by the guest ICD. An OHOS native buffer or fence used internally
++// for presentation does not give Windows a Vulkan handle import/export path.
++struct VkPhysicalDeviceIDPropertiesAbi {
++    uint32_t sType;
++    void* pNext;
++    uint8_t deviceUUID[16], driverUUID[16], deviceLUID[8];
++    uint32_t deviceNodeMask;
++    VkBool32 deviceLUIDValid;
++};
++struct VkPhysicalDeviceExternalImageFormatInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags handleType;
++};
++struct VkPhysicalDeviceExternalBufferInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags flags, usage, handleType;
++};
++struct VkExternalMemoryPropertiesAbi {
++    VkFlags externalMemoryFeatures, exportFromImportedHandleTypes, compatibleHandleTypes;
++};
++struct VkExternalBufferPropertiesAbi {
++    uint32_t sType;
++    void* pNext;
++    VkExternalMemoryPropertiesAbi externalMemoryProperties;
++};
++struct VkPhysicalDeviceExternalSemaphoreInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags handleType;
++};
++struct VkExternalSemaphorePropertiesAbi {
++    uint32_t sType;
++    void* pNext;
++    VkFlags exportFromImportedHandleTypes, compatibleHandleTypes, externalSemaphoreFeatures;
++};
++struct VkPhysicalDeviceExternalFenceInfoAbi {
++    uint32_t sType;
++    const void* pNext;
++    VkFlags handleType;
++};
++struct VkExternalFencePropertiesAbi {
++    uint32_t sType;
++    void* pNext;
++    VkFlags exportFromImportedHandleTypes, compatibleHandleTypes, externalFenceFeatures;
++};
++
++constexpr uint32_t kIdProperties = 1000071004, kExternalImageInfo = 1000071000;
++
++void VKAPI_CALL pnt_vkGetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice,
++        const VkPhysicalDeviceExternalBufferInfoAbi* info, VkExternalBufferPropertiesAbi* out) {
++    // VkExternalMemoryProperties requires the queried type in its compatibility
++    // mask. Import and export are determined by externalMemoryFeatures alone.
++    if (info && out) out->externalMemoryProperties = {0, 0, info->handleType};
++}
++
++void VKAPI_CALL pnt_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(VkPhysicalDevice,
++        const VkPhysicalDeviceExternalSemaphoreInfoAbi*, VkExternalSemaphorePropertiesAbi* out) {
++    if (!out) return;
++    out->exportFromImportedHandleTypes = out->compatibleHandleTypes = out->externalSemaphoreFeatures = 0;
++}
++
++void VKAPI_CALL pnt_vkGetPhysicalDeviceExternalFencePropertiesKHR(VkPhysicalDevice,
++        const VkPhysicalDeviceExternalFenceInfoAbi*, VkExternalFencePropertiesAbi* out) {
++    if (!out) return;
++    out->exportFromImportedHandleTypes = out->compatibleHandleTypes = out->externalFenceFeatures = 0;
++}
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -183,6 +183,14 @@
+     if (!physical) return;
+     using feature_chain::Header;
+     for (auto* node = static_cast<Header*>(out->pNext); node; node = static_cast<Header*>(node->pNext)) {
++        if (node->sType == kIdProperties && static_cast<const InstanceObject*>(physical->instance)->external_caps) {
++            auto& id = *reinterpret_cast<VkPhysicalDeviceIDPropertiesAbi*>(node);
++            std::memcpy(id.deviceUUID, physical->ids.device, sizeof(id.deviceUUID));
++            std::memcpy(id.driverUUID, physical->ids.driver, sizeof(id.driverUUID));
++            // There is no established mapping to a Windows DXGI adapter.
++            std::memset(id.deviceLUID, 0, sizeof(id.deviceLUID));
++            id.deviceNodeMask = id.deviceLUIDValid = 0;
++        }
+         if (node->sType == 1000080000 && (physical->extensions & pntvk::kPushDescriptor)) {
+             // VkPhysicalDevicePushDescriptorPropertiesKHR ends in a single
+             // uint32_t. Leave the following ABI padding untouched.
+@@ -212,6 +220,13 @@
+ VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice pd,
+         const VkPhysicalDeviceImageFormatInfo2Abi* info, VkImageFormatProperties2Abi* out) {
+     if (!info || !out) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    // A zero handleType is exactly the ordinary image format query. The
++    // external image properties output, if present, must then be ignored.
++    const auto* external = find_input<VkPhysicalDeviceExternalImageFormatInfoAbi>(info->pNext, kExternalImageInfo);
++    if (external && external->handleType) {
++        out->imageFormatProperties = {};
++        return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    }
+     return image_format_query(pd, info->format, info->type, info->tiling, info->usage, info->flags,
+                               info->pNext, &out->imageFormatProperties);
+ }
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -161,6 +161,7 @@
+     cube_array::Support shadow;
+     VkPhysicalDevice device = VK_NULL_HANDLE;
+     VkPhysicalDeviceProperties props{};
++    DeviceIds ids{};
+     VkPhysicalDeviceFeatures features{};
+     u32 extensions = 0;
+     u32 point_clipping = 0;
+@@ -443,6 +444,7 @@
+     u32 api_version = VK_API_VERSION_1_0;
+     std::vector<VkExtensionProperties> instance_exts;
+     std::vector<u64> physical_handles;
++    bool has_device_ids = true;
+     std::vector<PhysicalDeviceInfo> device_info;
+     HandleTable<PhysicalDeviceState> physicals;
+     HandleTable<LogicalDeviceState> devices;
+@@ -557,10 +559,15 @@
+                     VkPhysicalDeviceMultiviewProperties views{};
+                     views.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES;
+                     limits.pNext = &views;
++                    VkPhysicalDeviceIDProperties ids{};
++                    ids.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
++                    views.pNext = &ids;
+                     VkPhysicalDeviceProperties2 details{};
+                     details.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                     details.pNext = &clipping;
+                     properties(pd, &details);
++                    std::memcpy(st->ids.device, ids.deviceUUID, VK_UUID_SIZE);
++                    std::memcpy(st->ids.driver, ids.driverUUID, VK_UUID_SIZE);
+                     if (views.maxMultiviewViewCount >= 6 && views.maxMultiviewInstanceIndex >= (1u << 27) - 1)
+                         st->multiview = {views.maxMultiviewViewCount, views.maxMultiviewInstanceIndex};
+                     st->layout_support = reinterpret_cast<PFN_vkGetDescriptorSetLayoutSupport>(
+@@ -645,6 +652,11 @@
+                     }
+                 }
+             }
++            // An instance extension applies to every physical device. Older
++            // hosts and drivers returning blank IDs must not advertise it.
++            const uint8_t empty[VK_UUID_SIZE]{};
++            if (!std::memcmp(st->ids.device, empty, VK_UUID_SIZE) ||
++                !std::memcmp(st->ids.driver, empty, VK_UUID_SIZE)) has_device_ids = false;
+             const u64 h = physicals.insert(std::move(st));
+             if (h) physical_handles.push_back(h);
+         }
+@@ -1074,7 +1086,8 @@
+                     const auto caps = present_support(*pd);
+                     if (mutable_swapchain(*pd, caps)) pd->extensions |= kMutableSwapchain;
+                     device_info.push_back({h, pd->extensions, pd->point_clipping, caps,
+-                                           pd->maintenance3, pd->shader_features, 0, pd->multiview});
++                                           pd->maintenance3, pd->shader_features, pd->props.limits.maxFramebufferLayers,
++                                           pd->multiview, pd->ids});
+                 }
+             }
+             out.resize(device_info.size() * sizeof(PhysicalDeviceInfo));
+@@ -2858,6 +2871,7 @@
+     }
+     header->api_version = daemon.api_version;
+     header->max_physical_devices = static_cast<u32>(daemon.physical_handles.size());
++    header->has_device_ids = daemon.has_device_ids;
+     __atomic_store_n(&header->ready, 1u, __ATOMIC_RELEASE);
+     wake_all(&header->ready);
+ 

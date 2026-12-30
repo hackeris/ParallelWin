@@ -69,6 +69,8 @@ LOCAL = {
     "file-volume": ((), "FILE_VOLUME_OK"),
     "poll-semantics": ((), "[poll-test] PASS"),
     "vulkan-capabilities": (WIN, "ICD capabilities OK, win32 surface 1"),
+    "vulkan-external": ((), "External capabilities verified, stable IDs and 40 handle queries OK"),
+    "vulkan-layered": ((), "Layered framebuffer 256 layers, 0 mismatches"),
     "vulkan-dispatch": (WIN, "Device names with no ICD target: loader GIPA 0, GDPA 0"),
     "vulkan-features": ((), "four targets, clear index 2, 16384 pixels, 0 mismatches"),
     "vulkan-properties": ((), "Properties loader Vulkan 1.0 request, 7 queries"),
