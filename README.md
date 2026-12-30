@@ -6,6 +6,8 @@
 - 全屏使用 Windows 桌面，支持直接触控、触控板、实体键鼠和鸿蒙中文输入法。
 - 在 Windows 里直接访问下载目录和已授权的鸿蒙共享文件夹。
 
+![平行窗在 HarmonyOS 设备上运行 Windows 11，桌面同时打开了 VS Code 和文件资源管理器](docs/images/windows-desktop.jpg)
+
 ## 开始使用
 
 1. 在鸿蒙设备上安装平行窗。需要从源码打包时，见[构建与发布](docs/build.md)。
@@ -26,4 +28,4 @@
 
 [GPL-3.0](LICENSE)
 
-安装包附有 PocketNT 的许可证和名称、图标附加条款。 [PocketNT 附加条款](https://github.com/everettjf/PocketNT/blob/v0.2.10/ADDITIONAL-TERMS.md)
+安装包附有 PocketNT 的许可证和[名称、图标附加条款](https://github.com/everettjf/PocketNT/blob/v0.3.1/ADDITIONAL-TERMS.md)。
