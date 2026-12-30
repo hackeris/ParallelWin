@@ -147,8 +147,14 @@ int main() {
     EXPECT(features.textureCompressionBC <= VK_TRUE && features.textureCompressionETC2 <= VK_TRUE);
     EXPECT(features.textureCompressionASTC_LDR <= VK_TRUE);
     other.textureCompressionBC = other.textureCompressionETC2 = other.textureCompressionASTC_LDR = VK_FALSE;
+    EXPECT(features.robustBufferAccess <= VK_TRUE);
+    EXPECT(features.shaderUniformBufferArrayDynamicIndexing <= VK_TRUE);
     EXPECT(features.shaderSampledImageArrayDynamicIndexing <= VK_TRUE);
-    other.shaderSampledImageArrayDynamicIndexing = VK_FALSE;
+    EXPECT(features.shaderStorageBufferArrayDynamicIndexing <= VK_TRUE);
+    EXPECT(features.shaderStorageImageArrayDynamicIndexing <= VK_TRUE);
+    other.robustBufferAccess = VK_FALSE;
+    other.shaderUniformBufferArrayDynamicIndexing = other.shaderSampledImageArrayDynamicIndexing = VK_FALSE;
+    other.shaderStorageBufferArrayDynamicIndexing = other.shaderStorageImageArrayDynamicIndexing = VK_FALSE;
     EXPECT(features.occlusionQueryPrecise <= VK_TRUE);
     other.occlusionQueryPrecise = VK_FALSE;
     EXPECT(features.shaderClipDistance <= VK_TRUE);
@@ -264,7 +270,10 @@ int main() {
     EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
     features.geometryShader = VK_FALSE;
     for (auto* bit : {&features.vertexPipelineStoresAndAtomics, &features.fragmentStoresAndAtomics,
-                      &features.shaderStorageImageExtendedFormats, &features.shaderInt16}) {
+                      &features.shaderStorageImageExtendedFormats, &features.shaderInt16,
+                      &features.robustBufferAccess, &features.shaderUniformBufferArrayDynamicIndexing,
+                      &features.shaderSampledImageArrayDynamicIndexing, &features.shaderStorageBufferArrayDynamicIndexing,
+                      &features.shaderStorageImageArrayDynamicIndexing}) {
         if (*bit) continue;
         *bit = VK_TRUE;
         EXPECT(vkCreateDevice(gpu, &di, nullptr, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);

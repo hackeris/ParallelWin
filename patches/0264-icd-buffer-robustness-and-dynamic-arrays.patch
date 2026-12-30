@@ -1,0 +1,18 @@
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -118,7 +118,14 @@
+         compression_family(device, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+     supported.shaderStorageImageExtendedFormats = native.shaderStorageImageExtendedFormats;
+     supported.shaderInt16 = native.shaderInt16;
++    // Native buffer ranges and view bounds are preserved on every write.
++    // The four core forms use dynamically uniform indices into fixed-size
++    // arrays. No nonuniform access or partially bound sets are implied.
++    supported.robustBufferAccess = native.robustBufferAccess;
++    supported.shaderUniformBufferArrayDynamicIndexing = native.shaderUniformBufferArrayDynamicIndexing;
+     supported.shaderSampledImageArrayDynamicIndexing = native.shaderSampledImageArrayDynamicIndexing;
++    supported.shaderStorageBufferArrayDynamicIndexing = native.shaderStorageBufferArrayDynamicIndexing;
++    supported.shaderStorageImageArrayDynamicIndexing = native.shaderStorageImageArrayDynamicIndexing;
+     supported.occlusionQueryPrecise = native.occlusionQueryPrecise;
+     return supported;
+ }

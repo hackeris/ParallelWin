@@ -58,6 +58,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 - `vulkan-maintenance3` 核对描述符数量限制和布局支持。`vulkan-texture template` 和 `vulkan-descriptor-stream` 检查通过模板更新的资源。Windows 端按模板偏移和步长读取应用数据，沿用普通描述符的批量传输路径。
 - `vulkan-push` 检查命令缓冲区内直接更新的描述符和模板，核对 1542 个计算结果。`vulkan-texture push` 和 `vulkan-cube-array push` 还检查增量写入、不可变采样器与立方体阴影纹理。
 - `vulkan-storage-formats`、`vulkan-shader-types` 和 `vulkan-geometry` 检查图像格式、8 位和 16 位存储、算术与着色器阶段间传输。每项能力按宿主实际支持情况分别启用。
+- `vulkan-indexing` 按设备能力分别测试统一缓冲区、存储缓冲区、采样图像和存储图像数组。它在每次工作组调用中使用一致的动态下标，对照固定下标的结果，并检查缓冲区两侧的数据未被改写。
 - `vulkan-cube-array` 检查立方体数组、阴影比较、分离采样器和动态下标。已确认存在深度比较问题的 Maleoon 916 驱动只在支持描述符索引且容量足够时公开此能力。阴影比较使用同一图像的立方体视图，普通采样和尺寸查询保留数组视图。
 - `vulkan-memory2` 验证 `VK_KHR_get_memory_requirements2` 与 `VK_KHR_dedicated_allocation`。对照缓冲区和图像的大小、对齐与内存类型，检查专用分配后两轮传输的 8192 个像素。
 - `vulkan-storage-class` 验证 `VK_KHR_storage_buffer_storage_class` 的协商、存储缓冲区长度及原子操作。宿主支持该功能时，Windows 应用可通过 Vulkan 1.0 设备扩展使用它。
