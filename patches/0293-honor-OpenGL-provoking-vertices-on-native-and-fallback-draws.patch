@@ -1,0 +1,490 @@
+diff --git a/driver/common/gl_raster.hpp b/driver/common/gl_raster.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/common/gl_raster.hpp
+@@ -0,0 +1,12 @@
++// Private ICD/UMD handshake. No D3D slot is reserved. The only buffer which
++// carries raster state is the one registered on this D3D device at startup.
++#pragma once
++#include <windows.h>
++
++namespace pntgl {
++struct RasterControl {
++    UINT last, reserved[3];
++};
++using SendControl = void (WINAPI*)(void*, const RasterControl*);
++using RegisterControl = BOOL (WINAPI*)(SendControl, void*);
++}  // namespace pntgl
+diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
+--- a/driver/common/protocol.hpp
++++ b/driver/common/protocol.hpp
+@@ -22,6 +22,7 @@
+ constexpr u32 kArenaTail = 65536;        // the end of an arena stays free: constants are bound 64 KB at a time
+ constexpr u32 kPerFormatSamples = 1;
+ constexpr u32 kLocalUavBuffers = 1;        // Header::buffer_caps
++constexpr u32 kGlRasterControl = 2;        // GlProvokingVertex is available per pipeline
+ constexpr u32 kLocalBuffer = 1u << 31;    // BufferCmd::bind: at is initial data only, or absent to clear
+ constexpr u32 kDxgiFormats = 192;
+ constexpr u8 kSampleCounts = 2 | 4 | 8;
+@@ -83,6 +84,7 @@
+     DepthState, Raster, StreamTargets,
+     ClearTarget, ClearDepth, ClearUav, ClearRects, Draw, DrawIndexed, DrawIndirect, Dispatch, DispatchIndirect, DrawAuto, BeginQuery, EndQuery, Predicate,
+     CreateQuery, DestroyQuery, CopyCount, RotateImages,
++    GlProvokingVertex,  // ObjectCmd::id 0 = first (default for Direct3D), 1 = last
+ };
+ 
+ struct Command {
+diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -47,6 +47,9 @@
+     CRITICAL_SECTION lock;
+     Com<ID3D11Device> device;
+     Com<ID3D11DeviceContext> context;
++    Com<ID3D11Buffer> raster_control;
++    bool provoking_last = false;
++    void provoking(bool last);
+     Com<ID3D11DeviceContext1> context1;  // null: before 11.1
+     Com<IDXGIFactory> factory;
+     // b1..b12, one per power-of-two size from 16 B to 64 KiB. Even if every
+@@ -136,7 +139,7 @@
+     std::vector<int> units;               // of each register for pictures
+     std::vector<int> block_binding;
+     bool dirty = true;
+-    struct Shaders { Com<ID3D11VertexShader> vertex; Com<ID3D11GeometryShader> geometry, capture; Com<ID3D11PixelShader> fragment; Com<ID3DBlob> last; } shaders[2];  // the second ones turn textures' parts
++    struct Shaders { Com<ID3D11VertexShader> vertex; Com<ID3D11GeometryShader> geometry, capture; Com<ID3D11PixelShader> fragment; Com<ID3DBlob> last; bool flat = false; } shaders[2];  // the second ones turn textures' parts
+     Com<ID3D11GeometryShader> wide[2];    // for points and lines
+     bool no_gradients = false;
+     Com<ID3D11Buffer> constants;
+@@ -461,6 +464,7 @@
+     GLenum cull = GL_BACK, front = GL_CCW, polygon = GL_FILL;
+     float offset_factor = 0, offset_units = 0;
+     GLuint restart = ~0u;
++    GLenum provoking = GL_LAST_VERTEX_CONVENTION;
+ 
+     Context() { std::fill_n(&color_mask[0][0], 32, true); for (auto& v : attribute) v = {{0, 0, 0, 1}}; attribute[2] = {{0, 0, 1, 1}}, attribute[3] = {{1, 1, 1, 1}}; }
+     void fail(GLenum e) { if (error == GL_NO_ERROR) error = e; }
+diff --git a/driver/glicd/glsl.hpp b/driver/glicd/glsl.hpp
+--- a/driver/glicd/glsl.hpp
++++ b/driver/glicd/glsl.hpp
+@@ -69,6 +69,7 @@
+     std::string vertex, geometry, fragment;  // HLSL, entry "main"; no geometry: empty
+     std::string points, lines;            // geometry shaders that make points and lines wider
+     bool point_sampling = false;          // integer sampling needs address, LOD and border state
++    std::vector<std::string> flat;  // fragment input semantics
+     bool vertex_id = false;               // only these draws need first_vertex updates
+     bool sized = false;                   // the vertex shader says how large its points are
+     bool second = false;                  // two colors for blending
+diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
+--- a/driver/glicd/glsl.cpp
++++ b/driver/glicd/glsl.cpp
+@@ -1555,6 +1555,7 @@
+             if (!o) continue;  // it reads as zero
+             if (o->type.base != i.type.base || o->type.rows != i.type.rows || o->type.cols != i.type.cols || o->type.dims != i.type.dims) wrong = i.name;
+             const bool flat = i.flat || o->flat || i.type.base != Base::Float;
++            if (&b == &f && flat) l.flat.push_back(semantic('V', all.size()));
+             const string n = "b" + to_string(all.size());
+             all.push_back({string(flat ? "nointerpolation " : i.noperspective ? "noperspective " : i.centroid ? "centroid " : "") + plain(b.structs, i.type) + " " + n + brackets(i.type) + " : " + semantic('V', all.size()),
+                            Parser::key(o->name), i.before.empty() ? Parser::key(i.name) : i.before + "[@]" + i.after});
+diff --git a/driver/glicd/main.cpp b/driver/glicd/main.cpp
+--- a/driver/glicd/main.cpp
++++ b/driver/glicd/main.cpp
+@@ -1,5 +1,6 @@
+ // What opengl32.dll asks of a driver: pixel formats, contexts, and the way to the window.
+ #include "gl.hpp"
++#include "../common/gl_raster.hpp"
+ 
+ #include <d3dcompiler.h>
+ #include <stdarg.h>
+@@ -68,12 +69,43 @@
+     return code;
+ }
+ 
++// D3D11 may merge identical rasterizer objects or queue their application.
++// Use a dedicated unbound buffer to carry explicit changes in draw order,
++// including across WGL context switches. No constant slot or TLS is involved.
++static void WINAPI send_control(void* context, const pntgl::RasterControl* packet) {
++    auto& d = *static_cast<Device*>(context);
++    d.context->UpdateSubresource(d.raster_control.get(), 0, nullptr, packet, 0, 0);
++}
++
++static void register_control(Device& d) {
++#ifdef __x86_64__
++    HMODULE driver = GetModuleHandleW(L"pntd3d64.dll");
++#else
++    HMODULE driver = GetModuleHandleW(L"pntd3d.dll");
++#endif
++    if (!driver) return;
++    auto attach = reinterpret_cast<pntgl::RegisterControl>(GetProcAddress(driver, "PntGLRegisterRasterControl"));
++    if (!attach) return;
++    D3D11_BUFFER_DESC desc{sizeof(pntgl::RasterControl), D3D11_USAGE_DEFAULT};
++    if (SUCCEEDED(d.device->CreateBuffer(&desc, nullptr, d.raster_control.put())) && !attach(send_control, &d))
++        d.raster_control.reset();
++}
++
++void Device::provoking(bool last) {
++    const pntgl::RasterControl packet{UINT(last)};
++    send_control(this, &packet);
++    provoking_last = last;
++}
++
+ static bool start(Device& d) {
+     const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+     HRESULT r = E_FAIL;
+     for (D3D_DRIVER_TYPE kind : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+         r = D3D11CreateDevice(nullptr, kind, nullptr, 0, want, 2, D3D11_SDK_VERSION, d.device.put(), nullptr, d.context.put());
+-        if (SUCCEEDED(r)) break;
++        if (SUCCEEDED(r)) {
++            if (kind == D3D_DRIVER_TYPE_HARDWARE) register_control(d);
++            break;
++        }
+     }
+     if (FAILED(r)) return say("[pntgl] no Direct3D: %08lx", r), false;
+     d.context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(d.context1.put()));
+diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
+--- a/driver/glicd/draw.cpp
++++ b/driver/glicd/draw.cpp
+@@ -762,10 +762,39 @@
+         if (corners != (w.mode == GL_POINTS ? 1 : lines ? 2 : triangles ? 3 : w.mode == GL_LINES_ADJACENCY || w.mode == GL_LINE_STRIP_ADJACENCY ? 4 : w.mode == GL_TRIANGLES_ADJACENCY || w.mode == GL_TRIANGLE_STRIP_ADJACENCY ? 6 : 0))
+             return c->fail(GL_INVALID_OPERATION);
+     }
++    Program& p = *c->program;
++    Widen widen = kNothing;  // pixels that Direct3D would leave out
++    const bool own_size = c->enabled(GL_PROGRAM_POINT_SIZE) && p.l.sized;
++    if (!geometry && !c->feedback.on) widen = w.mode == GL_POINTS && (own_size || c->point_size > 1) ? kPoints : lines && c->line_width >= 1.5f ? kLines : kNothing;
++    Values values;
++    values.first_vertex = 0;
++    if (p.l.point_sampling) memset(values.points, 0, sizeof values.points);
++    values.size = widen == kPoints ? own_size ? 0 : c->point_size : roundf(c->line_width);
++    for (int i = 0; i < 2; ++i) values.window[i] = float(std::max(c->viewport[2 + i], 1));
++    for (int i = 0; i < 8; ++i) values.clip[i] = c->on.clip[i];
++    state(*c, d, targets, widen != kNothing);
++    ID3D11DeviceContext& x = *d.context.get();
++    const bool swizzled = pictures(*c, d, &values);
++    const Program::Shaders* shaders = shaders_of(d, p, swizzled);
++    if (!shaders) return say("[pntgl] a program with turned textures: %s", p.log.c_str()), c->fail(GL_INVALID_OPERATION);
++
+     std::vector<u_int> list;
+-    // A color for all of a triangle or line is its last corner's; for Direct3D it is the first one's.
+-    const bool turn = c->program->flat && !geometry && w.mode != GL_POINTS && w.mode != GL_POLYGON && w.mode < GL_LINES_ADJACENCY;
+-    if (turn) build = true, strip = false, how = w.mode == GL_LINES || w.mode == GL_LINE_STRIP || w.mode == GL_LINE_LOOP ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
++    // GL polygons always use the first corner. We advertise a fixed last
++    // corner for quads: each of their two triangles needs that same corner.
++    const bool flat = p.flat || shaders->flat;
++    const bool quad = w.mode == GL_QUADS || w.mode == GL_QUAD_STRIP;
++    const bool last = flat && (quad || c->provoking == GL_LAST_VERTEX_CONVENTION) &&
++        (geometry || (w.mode != GL_POINTS && w.mode != GL_POLYGON));
++    const bool native_last = last && d.raster_control && !quad;
++    // With no negotiated extension, rotate complete primitives only. Never
++    // reorder geometry shader inputs or transform feedback output records.
++    const bool turn = last && !native_last && !geometry && !c->feedback.on;
++    if (turn) {
++        build = true;
++        strip = false;
++        how = lines || w.mode == GL_LINES_ADJACENCY || w.mode == GL_LINE_STRIP_ADJACENCY
++            ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
++    }
+     if (build) {
+         // A fan needs at most three indices per vertex. Avoid growing the
+         // temporary list repeatedly for short primitives.
+@@ -778,10 +807,18 @@
+             auto three = [&](int a, int b, int l) { turn ? (add(l), add(a), add(b)) : (add(a), add(b), add(l)); };
+             if (turn && w.mode == GL_LINES) for (int k = 0; k + 1 < n; k += 2) add(k + 1), add(k);
+             else if (turn && w.mode == GL_LINE_STRIP) for (int k = 0; k + 1 < n; ++k) add(k + 1), add(k);
++            else if (turn && (w.mode == GL_LINES_ADJACENCY || w.mode == GL_LINE_STRIP_ADJACENCY))
++                for (int k = 0; k <= n - 4; k += w.mode == GL_LINES_ADJACENCY ? 4 : 1) add(k + 2), add(k + 1);
++            else if (turn && w.mode == GL_TRIANGLES_ADJACENCY)
++                for (int k = 0; k <= n - 6; k += 6) three(k, k + 2, k + 4);
++            else if (turn && w.mode == GL_TRIANGLE_STRIP_ADJACENCY)
++                for (int k = 0; k <= n - 6; k += 2) k & 2 ? three(k + 2, k, k + 4) : three(k, k + 2, k + 4);
+             else if (turn && w.mode == GL_TRIANGLES) for (int k = 0; k + 2 < n; k += 3) three(k, k + 1, k + 2);
+             else if (turn && w.mode == GL_TRIANGLE_STRIP) for (int k = 0; k + 2 < n; ++k) k % 2 ? three(k + 1, k, k + 2) : three(k, k + 1, k + 2);
+             else if (turn && w.mode == GL_QUAD_STRIP) for (int k = 0; k + 3 < n; k += 2) three(k, k + 1, k + 3), three(k + 2, k, k + 3);
+             else if (turn && w.mode == GL_TRIANGLE_FAN) for (int k = 1; k + 1 < n; ++k) three(0, k, k + 1);
++            else if (flat && !last && w.mode == GL_TRIANGLE_FAN && !geometry && !c->feedback.on)
++                for (int k = 1; k + 1 < n; ++k) three(k, k + 1, 0);  // first rim vertex, not the center
+             else if (turn && w.mode == GL_QUADS) for (int q = 0; q + 3 < n; q += 4) three(q, q + 1, q + 3), three(q + 1, q + 2, q + 3);
+             else if (turn) for (int k = 0; n > 1 && k < n; ++k) add((k + 1) % n), add(k);
+             else if (w.mode == GL_QUADS) for (int q = 0; q + 3 < n; q += 4) add(q), add(q + 1), add(q + 2), add(q), add(q + 2), add(q + 3);
+@@ -861,22 +898,7 @@
+         copied = copied || (a.on && (!a.buffer || format_of(a) == DXGI_FORMAT_UNKNOWN || a.stride % 4 || reinterpret_cast<size_t>(a.pointer) % 4 || a.stride > 2048 ||
+                                      a.integer != (v.type.base != glsl::Base::Float) || v.type.cols > 1));
+     }
+-    Program& p = *c->program;
+-    Widen widen = kNothing;  // pixels that Direct3D would leave out
+-    const bool own_size = c->enabled(GL_PROGRAM_POINT_SIZE) && p.l.sized;
+-    if (!geometry && !c->feedback.on) widen = w.mode == GL_POINTS && (own_size || c->point_size > 1) ? kPoints : lines && c->line_width >= 1.5f ? kLines : kNothing;
+-    Values values;
+-    values.first_vertex = 0;
+-    if (p.l.point_sampling) memset(values.points, 0, sizeof values.points);
+     if (p.l.vertex_id) values.first_vertex = w.type ? w.base : build ? 0 : w.first;
+-    values.size = widen == kPoints ? own_size ? 0 : c->point_size : roundf(c->line_width);
+-    for (int i = 0; i < 2; ++i) values.window[i] = float(std::max(c->viewport[2 + i], 1));
+-    for (int i = 0; i < 8; ++i) values.clip[i] = c->on.clip[i];
+-    state(*c, d, targets, widen != kNothing);
+-    ID3D11DeviceContext& x = *d.context.get();
+-    const bool swizzled = pictures(*c, d, &values);
+-    const Program::Shaders* shaders = shaders_of(d, p, swizzled);
+-    if (!shaders) return say("[pntgl] a program with turned textures: %s", p.log.c_str()), c->fail(GL_INVALID_OPERATION);
+     const auto* packed = packed_mask ? packed_input(d, p, swizzled, packed_mask) : nullptr;
+     if (packed_mask && !packed) copied = true;
+     if (from && copied) {
+@@ -890,6 +912,7 @@
+         if (low > high) return;
+     }
+ 
++    if (native_last != d.provoking_last) d.provoking(native_last);
+     const bool captures = c->feedback.on && c->feedback.program == c->program;
+     auto* vs = packed ? packed->shader.get() : shaders->vertex.get();
+     auto* gs = captures ? capturing(d, p, swizzled) : widen != kNothing ? widening(d, p, widen) : shaders->geometry.get();
+diff --git a/driver/glicd/old.cpp b/driver/glicd/old.cpp
+--- a/driver/glicd/old.cpp
++++ b/driver/glicd/old.cpp
+@@ -635,6 +635,7 @@
+         back.push_back([c, v] { std::copy(v.begin(), v.end(), c->attribute); });
+     }
+     keep(GL_CURRENT_BIT, o.raster);
++    keep(GL_LIGHTING_BIT, c->provoking);
+     if (what & GL_ENABLE_BIT) {
+         keep(GL_ENABLE_BIT, c->on);
+         for (OldUnit& u : o.units) keep(GL_ENABLE_BIT, u.on);
+diff --git a/driver/glicd/program.cpp b/driver/glicd/program.cpp
+--- a/driver/glicd/program.cpp
++++ b/driver/glicd/program.cpp
+@@ -1,6 +1,7 @@
+ // Shaders, programs and their uniforms.
+ #include "gl.hpp"
+ 
++#include <initguid.h>
+ #include <d3dcompiler.h>
+ #include <string.h>
+ #include <type_traits>
+@@ -546,6 +547,24 @@
+ 
+ // ---- Direct3D's shaders of a program -----------------------------------------------------------
+ 
++// The compiler may remove a flat input entirely, especially in generated
++// shaders with many variants. Check the linked pixel shader once, never in
++// the draw loop. If reflection fails, preserve the declared convention.
++static bool uses_flat(ID3DBlob& shader, const std::vector<std::string>& flat) {
++    if (flat.empty()) return false;
++    Com<ID3D11ShaderReflection> r;
++    D3D11_SHADER_DESC desc{};
++    if (FAILED(D3DReflect(shader.GetBufferPointer(), shader.GetBufferSize(), IID_ID3D11ShaderReflection,
++                          reinterpret_cast<void**>(r.put()))) || FAILED(r->GetDesc(&desc))) return true;
++    for (UINT i = 0; i < desc.InputParameters; ++i) {
++        D3D11_SIGNATURE_PARAMETER_DESC input{};
++        if (FAILED(r->GetInputParameterDesc(i, &input))) return true;
++        if (input.ReadWriteMask)
++            for (const auto& name : flat) if (!_stricmp(name.c_str(), input.SemanticName)) return true;
++    }
++    return false;
++}
++
+ Program::Shaders* shaders_of(Device& d, Program& p, bool swizzled) {
+     Program::Shaders& s = p.shaders[swizzled];
+     if (s.fragment) return &s;
+@@ -561,6 +580,7 @@
+                 (g && FAILED(d.device->CreateGeometryShader(g->GetBufferPointer(), g->GetBufferSize(), nullptr, s.geometry.put()))) ||
+                 FAILED(d.device->CreatePixelShader(f->GetBufferPointer(), f->GetBufferSize(), nullptr, s.fragment.put())))
+                 return s = {}, p.log = "ERROR: Direct3D does not take the shaders\n", nullptr;
++            s.flat = uses_flat(*f.get(), p.l.flat);
+             s.last = g ? g : v;
+             if (!p.code) p.code = v;
+             return &s;
+diff --git a/driver/glicd/state.cpp b/driver/glicd/state.cpp
+--- a/driver/glicd/state.cpp
++++ b/driver/glicd/state.cpp
+@@ -167,6 +167,8 @@
+     case GL_POINT_FADE_THRESHOLD_SIZE: return *v = 1, 1;
+     case GL_POINT_SPRITE_COORD_ORIGIN: return *v = GL_UPPER_LEFT, 1;
+     case GL_PRIMITIVE_RESTART_INDEX: return *v = c.restart, 1;
++    case GL_PROVOKING_VERTEX: return *v = c.provoking, 1;
++    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return *v = 0, 1;
+     case GL_NUM_EXTENSIONS: return *v = extension_count, 1;
+     case GL_CURRENT_PROGRAM: return *v = c.program_name, 1;
+     case GL_VERTEX_ARRAY_BINDING: return *v = c.array_name, 1;
+@@ -332,7 +334,12 @@
+     if (what == GL_BLEND) *to = c->on.blend[i];
+     else for (int k = 0; k < 4; ++k) to[k] = c->color_mask[i][k];
+ }
+-void APIENTRY ProvokingVertex(GLenum) {}
++void APIENTRY ProvokingVertex(GLenum mode) {
++    NEED(c);
++    if (c->old.building) return c->fail(GL_INVALID_OPERATION);
++    if (mode != GL_FIRST_VERTEX_CONVENTION && mode != GL_LAST_VERTEX_CONVENTION) return c->fail(GL_INVALID_ENUM);
++    c->provoking = mode;
++}
+ void APIENTRY ClampColor(GLenum, GLenum) {}
+ void APIENTRY SampleCoverage(GLfloat, GLboolean) {}
+ void APIENTRY PointParameteri(GLenum, GLint) {}
+diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -407,6 +407,14 @@
+     auto chain = [&](auto& s) { *tail = &s, tail = &s.pNext; };
+     bool has_xfb = want("VK_EXT_transform_feedback");
+     if (has_xfb) chain(xfb);
++    VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
++    if (want("VK_EXT_provoking_vertex")) {
++        VkPhysicalDeviceProvokingVertexPropertiesEXT pv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT};
++        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pv};
++        vkGetPhysicalDeviceProperties2(g_physical, &props);
++        // D3D draws and different GL programs may share a render pass.
++        if (pv.provokingVertexModePerPipeline) chain(provoking);
++    }
+     if (want("VK_EXT_robustness2")) chain(robust);
+     const bool ext_divisor = want("VK_EXT_vertex_attribute_divisor");
+     const bool khr_divisor = !ext_divisor && want("VK_KHR_vertex_attribute_divisor");
+@@ -571,6 +579,8 @@
+     // buffer atomics can return zero without updating it or lose the device.
+     // Keep atomics on regular Vulkan allocations on this family of drivers.
+     g_header->buffer_caps = g_props.vendorID == 0x19E5 ? kLocalUavBuffers : 0;
++    if (provoking.provokingVertexLast && (!xfb.transformFeedback || provoking.transformFeedbackPreservesProvokingVertex))
++        g_header->buffer_caps |= kGlRasterControl;
+ #else
+     auto s = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
+     g_header->max_samples = s & 0xE;
+@@ -1883,7 +1893,7 @@
+     BlendTarget blend[8];
+     u32 coverage, sample_mask, samples, snorm_work, alpha_in_red;
+     VkFormat color[8], depth, stencil;
+-    u32 fill, clip, bias, raster_stream;
++    u32 fill, clip, bias, raster_stream, provoking_last;
+     Baked baked;
+ };
+ struct Pipeline {
+@@ -2004,6 +2014,9 @@
+         select.rasterizationStream = k.raster_stream;
+         rs.pNext = &select;
+     }
++    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking{
++        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT, rs.pNext, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT};
++    if (k.provoking_last) rs.pNext = &provoking;
+     rs.depthClampEnable = !k.clip && g_can.depthClamp;
+     rs.polygonMode = k.fill == 2 && g_can.fillModeNonSolid ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+     rs.depthBiasEnable = k.bias;
+@@ -2136,6 +2149,7 @@
+     // Other devices in this process may submit work between Begin and End.
+     std::vector<ActiveQuery> queries;
+     bool instrument = false;
++    bool provoking_last = false;
+     Stage stage[kStages];
+     TargetsCmd targets{};
+     UavsCmd compute{};
+@@ -3083,6 +3097,7 @@
+     key[0].raster_samples = k.samples;
+     key[0].single_coverage = k.samples == 1 && blend && blend->is.coverage;
+     k.sample_mask = x.blend_mask;
++    k.provoking_last = x.provoking_last;
+     k.fill = raster ? raster->is.fill : 3;
+     k.clip = raster ? raster->is.depth_clip : 1;
+     k.bias = raster && (raster->is.bias || raster->is.slope != 0);
+@@ -5333,6 +5348,10 @@
+     }
+     case Op::DepthState: x.depth = as<ObjectCmd>(c).id, x.stencil_ref = as<ObjectCmd>(c).value; g_rec.state = true; break;
+     case Op::Raster: x.raster = as<ObjectCmd>(c).id; g_rec.pipeline_dirty = g_rec.state = true; break;
++    case Op::GlProvokingVertex:
++        x.provoking_last = (g_header->buffer_caps & kGlRasterControl) && as<ObjectCmd>(c).id != 0;
++        g_rec.pipeline_dirty = g_rec.state = true;
++        break;
+     case Op::StreamTargets: {
+         auto& k = as<StreamTargetsCmd>(c);
+         x.streams = k;
+diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "client.hpp"
+ #include "ddi.hpp"
++#include "../common/gl_raster.hpp"
+ 
+ using namespace gpu;
+ 
+@@ -120,6 +121,15 @@
+     Slice result;
+     bool began, ended;
+ };
++// The client's lock protects registration and all device/control state.
++// Only a synchronous DDI update from this exact address can register a
++// resource. A runtime which defers the call or copies its data falls back.
++struct Registration {
++    pntgl::RasterControl packet{};
++    bool accepted = false;
++};
++Registration* pending = nullptr;
++
+ struct Device {
+     Client* client;
+     u32 context;
+@@ -130,6 +140,7 @@
+     HANDLE present;          // the kernel's context
+     u32 cs_uav[64];
+     bool skip;               // a predicate says not to draw
++    u32 gl_control;          // private, never bound to the graphics pipeline
+     Resource* streams[4];
+     Resource* vertices;      // in slot 0, for DrawAuto
+     UINT vertex_stride, vertex_offset;
+@@ -431,6 +442,10 @@
+     bool shared = false;
+     {
+         Use u(h);
++        if (r.buffer && r.id && r.id == u.d.gl_control) {
++            u.d.gl_control = 0;
++            u.object(Op::GlProvokingVertex, 0);
++        }
+         for (auto& s : u.d.streams)
+             if (s == &r) s = nullptr;
+         if (u.d.vertices == &r) u.d.vertices = nullptr;
+@@ -544,6 +559,19 @@
+     u32 at = box ? u32(box->left) : 0, end = box ? min_u(u32(box->right), r.bytes) : r.bytes;
+     if (end <= at) return;
+     bool all = at == 0 && end == r.bytes, shared = r.bind & 0x90;  // the GPU writes there: views may have its address
++    if (all && !sub && r.bytes == sizeof(pntgl::RasterControl) && r.id) {
++        if (pending && !pending->accepted && data == &pending->packet && !u.d.gl_control) {
++            u.d.gl_control = r.id;
++            pending->accepted = true;
++            return;
++        }
++        if (r.id == u.d.gl_control) {
++            pntgl::RasterControl packet;
++            memcpy(&packet, data, sizeof packet);
++            u.object(Op::GlProvokingVertex, packet.last != 0);
++            return;
++        }
++    }
+     if (!shared && (all || (!r.gpu_writes && r.bytes <= 65536))) {
+         // Drawing goes on undisturbed when the buffer moves to memory with the new contents.
+         Slice s = u.c.take((r.bytes + 15) & ~15u, Upload);
+@@ -1694,6 +1722,22 @@
+ 
+ }  // namespace
+ 
++extern "C" BOOL WINAPI PntGLRegisterRasterControl(pntgl::SendControl send, void* context) {
++    Client* client = Client::get();
++    if (!client || !send) return FALSE;
++    Registration request;
++    {
++        Locked l(*client);
++        if (pending || !(client->header().buffer_caps & kGlRasterControl)) return FALSE;
++        pending = &request;
++    }
++    // Never hold the client lock while calling back into D3D11.
++    send(context, &request.packet);
++    Locked l(*client);
++    pending = nullptr;
++    return request.accepted;
++}
++
+ extern "C" HRESULT WINAPI OpenAdapter10_2(OpenAdapterArgs* a) {
+     if (!Client::get()) return E_FAIL;
+     *a->funcs = {size_device, create_device, close_adapter, versions, caps};
+diff --git a/driver/umd/pntd3d.def b/driver/umd/pntd3d.def
+--- a/driver/umd/pntd3d.def
++++ b/driver/umd/pntd3d.def
+@@ -1,3 +1,4 @@
+ LIBRARY pntd3d.dll
+ EXPORTS
+     OpenAdapter10_2
++    PntGLRegisterRasterControl

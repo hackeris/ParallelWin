@@ -37,6 +37,7 @@ LOCAL = {
     "gl-uniform-block": (GL, "GL_UNIFORM_BLOCK_OK"),
     "gl-packed-input": (GL, "GL_PACKED_INPUT_OK"),
     "gl-indirect": (GL, "GL_INDIRECT_OK"),
+    "gl-provoking": (GL, "GL_PROVOKING_OK"),
     "gl-primitive-restart": (GL, "GL_PRIMITIVE_RESTART_OK"),
     "gl-stage-store": (("bcrypt", "d3dcompiler_47"), "GL_STAGE_STORE_OK"),
     "gl-stage-parallel": (GL, "GL_STAGE_PARALLEL_OK"),
@@ -55,6 +56,7 @@ LOCAL = {
     "d3d11-bindings": (("d3d11", "d3dcompiler_47", "uuid"), "D3D11_BINDINGS_OK"),
     "d3d11-pass-overlap": (("d3d11", "d3dcompiler_47", "uuid", "dxgi", "user32"), "D3D11_OVERLAP_OK"),
     "d3d11-flush-order": (("d3d11", "uuid"), "D3D11_FLUSH_ORDER_OK"),
+    "d3d11-raster-order": (("d3d11", "d3dcompiler_47"), "D3D11_RASTER_ORDER_OK"),
     "d3d11-constant-window": (("d3d11", "d3dcompiler_47", "uuid"), "D3D11_CB_WINDOW_OK"),
     "d3d11-descriptors": (("d3d11", "d3dcompiler_47"), "D3D11_DESCRIPTOR_OK tests=768 misses=0"),
     "d3d11-shared": (("d3d11", "dxgi", "uuid"), "D3D11_SHARED_OK"),
@@ -211,6 +213,8 @@ def build(jobs):
                        "-o", PROBES / exe, *("-l" + lib for lib in libraries)]
                 if name == "gl-stage-store":
                     cmd.extend(["-I", ROOT / "out/pocketnt-source/driver/glicd"])
+                if name == "d3d11-raster-order":
+                    cmd.extend(["-I", ROOT / "out/pocketnt-source/driver/common"])
                 pending.append(pool.submit(subprocess.run, cmd, check=True))
             commands.extend([f"echo BEGIN {cpu} {name} {mode} >>report.txt",
                              f"{exe} {mode} >>report.txt 2>&1", "echo END %errorlevel% >>report.txt"])
