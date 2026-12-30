@@ -1,0 +1,408 @@
+diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
+--- a/driver/common/vk_protocol.hpp
++++ b/driver/common/vk_protocol.hpp
+@@ -16,7 +16,7 @@
+ using u64 = uint64_t;
+ using i32 = int32_t;
+ 
+-constexpr u32 kProtocolVersion = 19;
++constexpr u32 kProtocolVersion = 20;
+ constexpr u32 kHeaderBytes = 4096;
+ constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
+ constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
+@@ -173,7 +173,6 @@
+     CmdCopyBuffer = 70,
+     CmdSetViewport = 71,
+     CmdSetScissor = 72,
+-    PresentFormats = 73,
+     CmdPresentCopy = 74,
+     PresentFrame = 75,
+     ReleaseFrame = 76,
+@@ -520,6 +519,16 @@
+ };
+ static_assert(sizeof(PresentSupport) == 16);
+ 
++// Immutable per physical device. Discover these alongside the handle so
++// WSI and extension queries do not have to round-trip for every call.
++constexpr u32 kShaderDrawParameters = 1u << 0;
++struct PhysicalDeviceInfo {
++    u64 handle;
++    u32 extensions, reserved;
++    PresentSupport present;
++};
++static_assert(sizeof(PhysicalDeviceInfo) == 32);
++
+ struct PresentFrameReq {
+     u64 device, cmd, memory, hwnd;
+     u32 width, height, format, wait_count;  // followed by wait_count semaphore handles
+@@ -1065,7 +1074,6 @@
+ // Minimum valid byte size for each opcode; returns 0 for unknown opcodes.
+ inline constexpr u32 min_command_size(Op op) {
+     switch (op) {
+-    case Op::PresentFormats:
+     case Op::CmdPresentCopy:
+     case Op::PresentFrame:
+     case Op::ReleaseFrame:
+@@ -1306,7 +1314,7 @@
+ struct CreateDeviceReq {
+     u64 physical;
+     PhysicalDeviceFeaturesPayload features;
+-    u32 reserved;
++    u32 extensions;
+ };
+ struct CreateDeviceReply {
+     i32 result;
+diff --git a/driver/vulkan/icd_client.cpp b/driver/vulkan/icd_client.cpp
+--- a/driver/vulkan/icd_client.cpp
++++ b/driver/vulkan/icd_client.cpp
+@@ -70,14 +70,17 @@
+     return true;
+ }
+ 
+-bool IcdClient::enumerate_physical_devices(std::vector<u64>& out_handles) {
+-    out_handles.clear();
+-    std::vector<u64> buf(16);
+-    u32 written = 0;
+-    if (!query(Op::EnumeratePhysicalDevices, nullptr, 0, buf.data(), static_cast<u32>(buf.size() * sizeof(u64)), &written))
++bool IcdClient::enumerate_physical_devices(std::vector<PhysicalDeviceInfo>& devices) {
++    devices.clear();
++    if (!connected() || header_->version != kProtocolVersion) return false;
++    const u32 count = header_->max_physical_devices;
++    if (count > kMaxQueryBytes / sizeof(PhysicalDeviceInfo)) return false;
++    std::vector<PhysicalDeviceInfo> buf(count);
++    const u32 bytes = count * sizeof(PhysicalDeviceInfo);
++    u32 written = 0;
++    if (!query(Op::EnumeratePhysicalDevices, nullptr, 0, buf.data(), bytes, &written) || written != bytes)
+         return false;
+-    buf.resize(written / sizeof(u64));
+-    out_handles = std::move(buf);
++    devices = std::move(buf);
+     return true;
+ }
+ 
+diff --git a/driver/vulkan/icd_client.hpp b/driver/vulkan/icd_client.hpp
+--- a/driver/vulkan/icd_client.hpp
++++ b/driver/vulkan/icd_client.hpp
+@@ -33,7 +33,7 @@
+     // Typed Phase 1 discovery helpers matching driver/vulkan/main.cpp.
+     bool get_instance_version(u32& out_version);
+     bool enumerate_instance_extensions(std::vector<ExtensionPropertyPayload>& out_exts);
+-    bool enumerate_physical_devices(std::vector<u64>& out_handles);
++    bool enumerate_physical_devices(std::vector<PhysicalDeviceInfo>& devices);
+     bool get_physical_device_properties(u64 device, PhysicalDevicePropsPayload& out_props);
+     bool get_physical_device_queue_families(u64 device, std::vector<QueueFamilyPropsPayload>& out_queues);
+     bool get_physical_device_memory_properties(u64 device, MemoryPropertiesPayload& out_memory);
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -160,10 +160,15 @@
+     pntvk::PresentSupport support{};  // nonempty only when VK_KHR_swapchain is enabled
+ };
+ 
++struct PhysicalObject : DispatchableObject {
++    uint32_t extensions = 0;
++    pntvk::PresentSupport support{};
++};
++
+ struct InstanceObject : DispatchableObject {
+     bool surface = false, win32 = false, swapchain = false, properties2 = false;
+     std::once_flag probe;
+-    std::vector<std::unique_ptr<DispatchableObject>> physicals;
++    std::vector<std::unique_ptr<PhysicalObject>> physicals;
+ };
+ 
+ struct VkExtensionProperties {
+@@ -439,12 +444,18 @@
+     return wsi::enumerate(count, out, instance_exts, std::size(instance_exts));
+ }
+ 
++constexpr VkExtensionProperties draw_parameters_ext{"VK_KHR_shader_draw_parameters", 1};
++
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+                                                            VkExtensionProperties* out) {
+     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+-    pntvk::PresentSupport caps{};
+-    if (!wsi::support(pd, caps)) return VK_ERROR_DEVICE_LOST;
+-    return wsi::enumerate(count, out, &wsi::device_ext, caps.formats ? 1 : 0);
++    if (!pd) return VK_ERROR_DEVICE_LOST;
++    const auto* gpu = static_cast<const PhysicalObject*>(pd);
++    VkExtensionProperties extensions[2];
++    uint32_t n = 0;
++    if (gpu->support.formats) extensions[n++] = wsi::device_ext;
++    if (gpu->extensions & pntvk::kShaderDrawParameters) extensions[n++] = draw_parameters_ext;
++    return wsi::enumerate(count, out, extensions, n);
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkCreateInstance(const VkInstanceCreateInfoAbi* ci, const void*, VkInstance* pInstance) {
+@@ -479,20 +490,22 @@
+     if (!instance || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+-    std::vector<pntvk::u64> handles;
+-    if (!c->enumerate_physical_devices(handles)) return VK_ERROR_DEVICE_LOST;
++    std::vector<pntvk::PhysicalDeviceInfo> devices;
++    if (!c->enumerate_physical_devices(devices)) return VK_ERROR_DEVICE_LOST;
+ 
+     AcquireSRWLockExclusive(&g_lock);
+     auto& physicals = static_cast<InstanceObject*>(instance)->physicals;
+-    if (physicals.size() < handles.size()) physicals.resize(handles.size());
+-    for (size_t i = 0; i < handles.size(); ++i) {
++    if (physicals.size() < devices.size()) physicals.resize(devices.size());
++    for (size_t i = 0; i < devices.size(); ++i) {
+         if (!physicals[i]) {
+-            physicals[i] = std::make_unique<DispatchableObject>();
++            physicals[i] = std::make_unique<PhysicalObject>();
+             physicals[i]->instance = instance;
+-            physicals[i]->remote_handle = handles[i];
++            physicals[i]->remote_handle = devices[i].handle;
++            physicals[i]->extensions = devices[i].extensions;
++            physicals[i]->support = devices[i].present;
+         }
+     }
+-    const uint32_t total = static_cast<uint32_t>(handles.size());
++    const uint32_t total = static_cast<uint32_t>(devices.size());
+     if (!pDevices) {
+         *pCount = total;
+         ReleaseSRWLockExclusive(&g_lock);
+@@ -710,15 +723,24 @@
+ VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfoAbi* ci, const void*, VkInstance* pDevice) {
+     if (!pd || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
+     *pDevice = nullptr;
+-    auto* instance = static_cast<InstanceObject*>(static_cast<DispatchableObject*>(pd)->instance);
++    const auto* gpu = static_cast<const PhysicalObject*>(pd);
++    auto* instance = static_cast<InstanceObject*>(gpu->instance);
++    pntvk::CreateDeviceReq req{};
++    req.physical = gpu->remote_handle;
+     pntvk::PresentSupport caps{};
+     if (ci) {
+         for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
+             const char* name = ci->ppEnabledExtensionNames ? ci->ppEnabledExtensionNames[i] : nullptr;
+-            if (!name || std::strcmp(name, wsi::device_ext.extensionName) || !instance || !instance->surface)
++            if (!name) return VK_ERROR_EXTENSION_NOT_PRESENT;
++            if (!std::strcmp(name, wsi::device_ext.extensionName)) {
++                if (!instance || !instance->surface || !gpu->support.formats) return VK_ERROR_EXTENSION_NOT_PRESENT;
++                caps = gpu->support;
++            } else if (!std::strcmp(name, draw_parameters_ext.extensionName)) {
++                if (!(gpu->extensions & pntvk::kShaderDrawParameters)) return VK_ERROR_EXTENSION_NOT_PRESENT;
++                req.extensions |= pntvk::kShaderDrawParameters;
++            } else {
+                 return VK_ERROR_EXTENSION_NOT_PRESENT;
+-            if (!wsi::support(pd, caps)) return VK_ERROR_DEVICE_LOST;
+-            if (!caps.formats) return VK_ERROR_EXTENSION_NOT_PRESENT;
++            }
+         }
+         if (ci->queueCreateInfoCount != 1 || !ci->pQueueCreateInfos) return VK_ERROR_INITIALIZATION_FAILED;
+         const auto& q = ci->pQueueCreateInfos[0];
+@@ -726,9 +748,7 @@
+     }
+     pntvk::IcdClient* c = get_client();
+     if (!c) return VK_ERROR_DEVICE_LOST;
+-    pntvk::CreateDeviceReq req{};
+-    req.physical = handle_of(pd);
+-    if (ci && !feature_chain::requested(*ci, instance && instance->properties2, req.features)) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (ci && !feature_chain::requested(*ci, instance && instance->properties2, req)) return VK_ERROR_FEATURE_NOT_PRESENT;
+     pntvk::CreateDeviceReply reply{};
+     pntvk::u32 written = 0;
+     if (!c->query(pntvk::Op::CreateDevice, &req, sizeof(req), &reply, sizeof(reply), &written) ||
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+--- a/driver/vulkan/icd_properties.hpp
++++ b/driver/vulkan/icd_properties.hpp
+@@ -46,18 +46,17 @@
+     void* pNext;
+ };
+ 
+-// These extensions are not advertised. Apps can query their flags, then
++// Apps can query unsupported extension flags, then
+ // reuse the same zeroed feature chain when creating a device. Neither a
+ // disabled feature nor a loader record is a request to enable an extension.
+ size_t disabled_bytes(uint32_t type) {
+     switch (type) {
+-    case shader_draw_parameters: return sizeof(VkBool32);
+     case descriptor_indexing: return 20 * sizeof(VkBool32);
+     default: return 0;
+     }
+ }
+ 
+-bool requested(const VkDeviceCreateInfoAbi& ci, bool allow_features2, pntvk::PhysicalDeviceFeaturesPayload& out) {
++bool requested(const VkDeviceCreateInfoAbi& ci, bool allow_features2, pntvk::CreateDeviceReq& req) {
+     auto* core = ci.pEnabledFeatures;
+     for (auto* node = static_cast<const Header*>(ci.pNext); node; node = static_cast<const Header*>(node->pNext)) {
+         if (node->sType == loader_device) continue;
+@@ -66,11 +65,19 @@
+             core = &reinterpret_cast<const VkPhysicalDeviceFeatures2Abi*>(node)->features;
+             continue;
+         }
++        if (node->sType == shader_draw_parameters) {
++            // Vulkan 1.0 enables this capability by extension name alone.
++            // A promoted feature record cannot opt in without the extension.
++            VkBool32 field;
++            std::memcpy(&field, reinterpret_cast<const uint8_t*>(node) + sizeof(Header), sizeof(field));
++            if (field > 1 || (field && !(req.extensions & pntvk::kShaderDrawParameters))) return false;
++            continue;
++        }
+         const auto bytes = disabled_bytes(node->sType);
+         const auto* flags = reinterpret_cast<const uint8_t*>(node) + sizeof(Header);
+         if (!bytes || std::any_of(flags, flags + bytes, [](uint8_t v) { return v != 0; })) return false;
+     }
+-    if (core) std::memcpy(&out, core, sizeof(out));
++    if (core) std::memcpy(&req.features, core, sizeof(req.features));
+     return true;
+ }
+ }  // namespace feature_chain
+@@ -79,9 +86,15 @@
+     if (!out) return;
+     pnt_vkGetPhysicalDeviceFeatures(pd, &out->features);
+     using namespace feature_chain;
+-    for (auto* node = static_cast<Header*>(out->pNext); node; node = static_cast<Header*>(node->pNext))
+-        if (auto bytes = disabled_bytes(node->sType))
+-            std::memset(reinterpret_cast<uint8_t*>(node) + sizeof(Header), 0, bytes);
++    for (auto* node = static_cast<Header*>(out->pNext); node; node = static_cast<Header*>(node->pNext)) {
++        auto* flags = reinterpret_cast<uint8_t*>(node) + sizeof(Header);
++        if (node->sType == shader_draw_parameters) {
++            VkBool32 field = pd && (static_cast<const PhysicalObject*>(pd)->extensions & pntvk::kShaderDrawParameters);
++            std::memcpy(flags, &field, sizeof(field));
++        } else if (auto bytes = disabled_bytes(node->sType)) {
++            std::memset(flags, 0, bytes);
++        }
++    }
+ }
+ 
+ void VKAPI_CALL pnt_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceProperties2Abi* out) {
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+--- a/driver/vulkan/icd_wsi.hpp
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -70,14 +70,10 @@
+     return *count < total ? VK_INCOMPLETE : VK_SUCCESS;
+ }
+ 
+-bool support_for_handle(u64 h, PresentSupport& caps) {
+-    auto* c = get_client();
+-    u32 written = 0;
+-    return c && h && c->query(Op::PresentFormats, &h, sizeof(h), &caps, sizeof(caps), &written) && written == sizeof(caps);
+-}
+-
+ bool support(VkPhysicalDevice pd, PresentSupport& caps) {
+-    return support_for_handle(handle_of(pd), caps);
++    if (!pd) return false;
++    caps = static_cast<const PhysicalObject*>(pd)->support;
++    return true;
+ }
+ 
+ // GIPA exposes device commands if at least one enumerated physical device
+@@ -86,11 +82,10 @@
+ bool available(InstanceObject& instance) {
+     std::call_once(instance.probe, [&] {
+         auto* c = get_client();
+-        std::vector<u64> handles;
+-        if (!c || !c->enumerate_physical_devices(handles)) return;
+-        for (auto h : handles) {
+-            PresentSupport caps{};
+-            if (support_for_handle(h, caps) && caps.formats) {
++        std::vector<pntvk::PhysicalDeviceInfo> devices;
++        if (!c || !c->enumerate_physical_devices(devices)) return;
++        for (const auto& gpu : devices) {
++            if (gpu.present.formats) {
+                 instance.swapchain = true;
+                 break;
+             }
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -68,6 +68,7 @@
+     VkPhysicalDevice device = VK_NULL_HANDLE;
+     VkPhysicalDeviceProperties props{};
+     VkPhysicalDeviceFeatures features{};
++    u32 extensions = 0;
+     VkPhysicalDeviceMemoryProperties memory{};
+     u32 graphics_family = 0;
+     VkQueueFamilyProperties queue{};
+@@ -241,6 +242,7 @@
+     u32 api_version = VK_API_VERSION_1_0;
+     std::vector<VkExtensionProperties> instance_exts;
+     std::vector<u64> physical_handles;
++    std::vector<PhysicalDeviceInfo> device_info;
+     HandleTable<PhysicalDeviceState> physicals;
+     HandleTable<LogicalDeviceState> devices;
+     HandleTable<ShaderModuleState> shaders;
+@@ -304,11 +306,26 @@
+         }
+         devs.resize(dev_count);
+ 
++        // The guest sees a Vulkan 1.0 extension backed by a core 1.1
++        // feature. If the host cannot report the flag, leave it disabled.
++        PFN_vkGetPhysicalDeviceFeatures2 features2 = nullptr;
++        if (api_version >= VK_API_VERSION_1_1)
++            features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
++                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
+         for (VkPhysicalDevice pd : devs) {
+             auto st = std::make_shared<PhysicalDeviceState>();
+             st->device = pd;
+             vkGetPhysicalDeviceProperties(pd, &st->props);
+             st->features = supported_features(pd);
++            if (features2 && st->props.apiVersion >= VK_API_VERSION_1_1) {
++                VkPhysicalDeviceShaderDrawParametersFeatures draw{};
++                draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
++                VkPhysicalDeviceFeatures2 info{};
++                info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
++                info.pNext = &draw;
++                features2(pd, &info);
++                if (draw.shaderDrawParameters) st->extensions |= kShaderDrawParameters;
++            }
+             vkGetPhysicalDeviceMemoryProperties(pd, &st->memory);
+             u32 qn = 0;
+             vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, nullptr);
+@@ -517,10 +534,14 @@
+             return 0;
+         }
+         case Op::EnumeratePhysicalDevices: {
+-            out.resize(physical_handles.size() * sizeof(u64));
+-            if (!physical_handles.empty()) {
+-                std::memcpy(out.data(), physical_handles.data(), out.size());
+-            }
++            if (device_info.empty()) {
++                for (auto h : physical_handles) {
++                    auto pd = physicals.get(h);
++                    device_info.push_back({h, pd->extensions, 0, present_support(*pd)});
++                }
++            }
++            out.resize(device_info.size() * sizeof(PhysicalDeviceInfo));
++            if (!out.empty()) std::memcpy(out.data(), device_info.data(), out.size());
+             return 0;
+         }
+         case Op::GetPhysicalDeviceProperties: {
+@@ -684,14 +705,6 @@
+             }
+             return 0;
+         }
+-        case Op::PresentFormats: {
+-            auto pd = physicals.get(read_handle(in, in_size));
+-            if (!pd) return -1;
+-            const auto result = present_support(*pd);
+-            out.resize(sizeof(result));
+-            std::memcpy(out.data(), &result, sizeof(result));
+-            return 0;
+-        }
+         case Op::PresentFrame: {
+             if (in_size < sizeof(PresentFrameReq)) return -1;
+             PresentFrameReq req{};
+@@ -717,6 +730,7 @@
+                 std::memcpy(out.data(), &res, sizeof(res));
+                 return 0;
+             };
++            if (req.extensions & ~pd->extensions) return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
+             PhysicalDeviceFeaturesPayload available{};
+             std::memcpy(&available, &pd->features, sizeof(available));
+             for (u32 i = 0; i < 55; ++i)
+@@ -736,6 +750,12 @@
+             dci.pQueueCreateInfos = &qci;
+             VkDevice dev = VK_NULL_HANDLE;
+             dci.pEnabledFeatures = &enabled;
++            VkPhysicalDeviceShaderDrawParametersFeatures draw{};
++            if (req.extensions & kShaderDrawParameters) {
++                draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
++                draw.shaderDrawParameters = VK_TRUE;
++                dci.pNext = &draw;
++            }
+             auto rc = vkCreateDevice(pd->device, &dci, nullptr, &dev);
+             if (rc != VK_SUCCESS) return reply(rc);
+             auto st = std::make_shared<LogicalDeviceState>();

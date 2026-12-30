@@ -1,0 +1,831 @@
+diff --git a/driver/vulkan/draw_parameter_shader.hpp b/driver/vulkan/draw_parameter_shader.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/draw_parameter_shader.hpp
+@@ -0,0 +1,308 @@
++// On affected hosts the hardware fetches the correct vertices, but the
++// vertex shader sees the last direct draw's BaseVertex and BaseInstance.
++// Keep indirect data on the GPU. A small helper reads the two parameters
++// at DrawIndex * stride from the original argument buffer. Zero stride
++// selects the driver's normal direct-draw values.
++#pragma once
++
++#include <algorithm>
++#include <unordered_map>
++#include "../common/vk_protocol.hpp"
++#include "../gpu/spirv.hpp"
++
++namespace pntvk::draw_parameters {
++using namespace spv;
++
++constexpr u32 private_bytes = 16;
++
++// Additional Khronos SPIR-V tokens beyond those in PocketNT's writer.
++constexpr u32 cap_draw_parameters = 4427, draw_index = 4426;
++constexpr u32 cap_physical = 5347, address_physical = 5348, physical = 5349;
++constexpr u32 op_return_value = 254, op_copy_object = 83;
++
++class Rewrite {
++    using Word = const u32*;
++    static u32 opcode(Word p) { return *p & 0xffff; }
++    static u32 length(Word p) { return *p >> 16; }
++
++    u32 next = 0;
++    u32 uint_type = 0, bool_type = 0, pair_type = 0;
++    u32 draw = 0, draw_type = 0, draw_ptr = 0;
++    u32 push = 0, push_type = 0, push_word = 0, first_member = 0;
++    u32 address_type = 0, word_ptr = 0, array_type = 0, buffer_type = 0;
++    u32 fn = 0, fn_type = 0, zero = 0, one = 0, member[3]{};
++    Word types = nullptr, functions = nullptr, extensions = nullptr;
++    std::unordered_map<u32, Word> definitions;
++    std::unordered_map<u32, u32> inputs;
++
++    u32 id() { return next++; }
++    Word definition(u32 index) const {
++        const auto it = definitions.find(index);
++        return it == definitions.end() ? nullptr : it->second;
++    }
++
++    // Reject malformed instruction lengths before following any IDs. Only
++    // collect definitions in modules using DrawParameters.
++    bool scan(Word begin, Word end) {
++        for (auto p = begin; p != end; p += length(p)) {
++            const auto op = opcode(p), n = length(p);
++            if (!n || size_t(end - p) < n) return false;
++            if (!extensions && op != OpCapability) extensions = p;
++            if (op == OpMemoryModel && (n != 3 || p[1] != 0)) return false;
++            if (op == OpDecorate && n == 4 && p[2] == BuiltIn) {
++                if (p[3] == BBaseVertex || p[3] == BBaseInstance) inputs[p[1]] = p[3];
++                if (p[3] == draw_index) {
++                    if (draw && draw != p[1]) return false;
++                    draw = p[1];
++                }
++            }
++            if (op == OpFunction && !functions) functions = p;
++            if (functions) {
++                // An aliased pointer must use the same correction as the
++                // original Input variable.
++                if (op == op_copy_object && n == 4) {
++                    const auto it = inputs.find(p[3]);
++                    if (it != inputs.end()) inputs[p[2]] = it->second;
++                }
++                continue;
++            }
++            if (op >= OpTypeVoid && op <= OpTypeFunction) {
++                if (n < 2 || !p[1] || p[1] >= next) return false;
++                if (!types) types = p;
++                definitions[p[1]] = p;
++                if (op == OpTypeInt && n == 4 && p[2] == 32 && !p[3]) uint_type = p[1];
++                if (op == OpTypeBool) bool_type = p[1];
++            } else if (op == OpVariable) {
++                if (n < 4 || !p[2] || p[2] >= next) return false;
++                definitions[p[2]] = p;
++                if (p[3] == PushConstant) {
++                    if (push) return false;
++                    push = p[2];
++                }
++            }
++        }
++        return extensions && types && functions;
++    }
++
++    u32 pointee(u32 variable, u32 storage) const {
++        const auto var = definition(variable);
++        if (!var || opcode(var) != OpVariable || length(var) < 4 || var[3] != storage) return 0;
++        const auto ptr = definition(var[1]);
++        if (!ptr || opcode(ptr) != OpTypePointer || length(ptr) != 4 || ptr[2] != storage) return 0;
++        return ptr[3];
++    }
++
++    bool int32(u32 type) const {
++        const auto t = definition(type);
++        return t && opcode(t) == OpTypeInt && length(t) == 4 && t[2] == 32;
++    }
++
++    bool allocate_ids() {
++        if (push) {
++            push_type = pointee(push, PushConstant);
++            const auto type = definition(push_type);
++            if (!type || opcode(type) != OpTypeStruct || length(type) > 65532) return false;
++            first_member = length(type) - 2;
++        } else {
++            push = id();
++            push_type = id();
++        }
++        if (!uint_type) uint_type = id();
++        if (!bool_type) bool_type = id();
++        if (draw) {
++            draw_type = pointee(draw, Input);
++            if (!int32(draw_type)) return false;
++        } else {
++            draw = id();
++            draw_type = uint_type;
++        }
++        // SPIR-V non-aggregate types must be unique.
++        for (auto p = types; p != functions; p += length(p)) {
++            const auto op = opcode(p), n = length(p);
++            if (op == OpTypeVector && n == 4 && p[2] == uint_type && p[3] == 2) pair_type = p[1];
++            if (op == OpTypePointer && n == 4) {
++                if (p[2] == Input && p[3] == draw_type) draw_ptr = p[1];
++                if (p[2] == PushConstant && p[3] == uint_type) push_word = p[1];
++            }
++            if (op == OpTypeFunction && n == 5 && p[2] == uint_type && p[3] == uint_type && p[4] == uint_type)
++                fn_type = p[1];
++        }
++        if (!pair_type) pair_type = id();
++        if (!draw_ptr) draw_ptr = id();
++        if (!push_word) push_word = id();
++        if (!fn_type) fn_type = id();
++        fn = id();
++        address_type = id();
++        word_ptr = id();
++        array_type = id();
++        buffer_type = id();
++        zero = id();
++        one = id();
++        for (auto& item : member) item = id();
++        return true;
++    }
++
++    void emit(u32 op, std::initializer_list<u32> args) {
++        code.push_back((u32(args.size() + 1) << 16) | op);
++        code.insert(code.end(), args.begin(), args.end());
++    }
++
++    void annotations(u32 offset) {
++        if (!definition(draw)) emit(OpDecorate, {draw, BuiltIn, draw_index});
++        if (!definition(push)) emit(OpDecorate, {push_type, Block});
++        for (u32 i = 0; i < 3; ++i)
++            emit(OpMemberDecorate, {push_type, first_member + i, Offset, offset + 4 * i});
++        emit(OpDecorate, {array_type, ArrayStride, 4});
++        emit(OpDecorate, {buffer_type, Block});
++        emit(OpMemberDecorate, {buffer_type, 0, Offset, 0});
++        emit(OpMemberDecorate, {buffer_type, 0, NonWritable});
++        // The original uint declaration may follow the push structure.
++        emit(OpTypeInt, {uint_type, 32, 0});
++    }
++
++    void declarations() {
++        if (!definition(bool_type)) emit(OpTypeBool, {bool_type});
++        if (!definition(pair_type)) emit(OpTypeVector, {pair_type, uint_type, 2});
++        if (!definition(draw_ptr)) emit(OpTypePointer, {draw_ptr, Input, draw_type});
++        if (!definition(draw)) emit(OpVariable, {draw_ptr, draw, Input});
++        if (!definition(push)) {
++            auto ptr = id();
++            emit(OpTypeStruct, {push_type, uint_type, uint_type, uint_type});
++            emit(OpTypePointer, {ptr, PushConstant, push_type});
++            emit(OpVariable, {ptr, push, PushConstant});
++        }
++        if (!definition(push_word)) emit(OpTypePointer, {push_word, PushConstant, uint_type});
++        for (u32 i = 0; i < 3; ++i) emit(OpConstant, {uint_type, member[i], first_member + i});
++        emit(OpConstant, {uint_type, zero, 0});
++        emit(OpConstant, {uint_type, one, 1});
++        emit(OpTypeRuntimeArray, {array_type, uint_type});
++        emit(OpTypeStruct, {buffer_type, array_type});
++        emit(OpTypePointer, {address_type, physical, buffer_type});
++        emit(OpTypePointer, {word_ptr, physical, uint_type});
++        if (!definition(fn_type)) emit(OpTypeFunction, {fn_type, uint_type, uint_type, uint_type});
++    }
++
++    void helper() {
++        const auto native = id(), field = id(), start = id(), access = id(), finish = id();
++        emit(OpFunction, {uint_type, fn, 0, fn_type});
++        emit(OpFunctionParameter, {uint_type, native});
++        emit(OpFunctionParameter, {uint_type, field});
++        emit(OpLabel, {start});
++        u32 words[3];
++        for (u32 i = 0; i < 3; ++i) {
++            auto ptr = id();
++            words[i] = id();
++            emit(OpAccessChain, {push_word, ptr, push, member[i]});
++            emit(OpLoad, {uint_type, words[i], ptr});
++        }
++        auto indirect = id();
++        emit(OpINotEqual, {bool_type, indirect, words[2], zero});
++        emit(OpSelectionMerge, {finish, 0});
++        emit(OpBranchConditional, {indirect, access, finish});
++        emit(OpLabel, {access});
++        const auto pair = id(), address = id(), ordinal = id();
++        emit(OpCompositeConstruct, {pair_type, pair, words[0], words[1]});
++        emit(OpBitcast, {address_type, address, pair});
++        emit(OpLoad, {draw_type, ordinal, draw});
++        auto index = ordinal;
++        if (draw_type != uint_type) {
++            index = id();
++            emit(OpBitcast, {uint_type, index, ordinal});
++        }
++        const auto row = id(), element = id(), ptr = id(), value = id(), result = id();
++        emit(OpIMul, {uint_type, row, index, words[2]});
++        emit(OpIAdd, {uint_type, element, row, field});
++        emit(OpAccessChain, {word_ptr, ptr, address, zero, element});
++        emit(OpLoad, {uint_type, value, ptr, 2, 4});  // Aligned 4
++        emit(OpBranch, {finish});
++        emit(OpLabel, {finish});
++        emit(OpPhi, {uint_type, result, native, start, value, access});
++        emit(op_return_value, {result});
++        emit(OpFunctionEnd, {});
++    }
++
++    bool entry_point(Word p, bool all_globals) {
++        const auto n = length(p);
++        if (n < 4) return false;
++        auto list = p + 3;
++        while (list != p + n && (*list & 0xff000000u)) ++list;
++        if (list == p + n) return false;
++        ++list;
++        auto missing = [&](u32 var) { return std::find(list, p + n, var) == p + n; };
++        const bool add_draw = missing(draw), add_push = all_globals && missing(push);
++        if (n + add_draw + add_push > 65535) return false;
++        code.push_back(((n + add_draw + add_push) << 16) | OpEntryPoint);
++        code.insert(code.end(), p + 1, p + n);
++        if (add_draw) code.push_back(draw);
++        if (add_push) code.push_back(push);
++        return true;
++    }
++
++    void replace_load(Word p, bool instance) {
++        const auto original = id();
++        code.insert(code.end(), p, p + length(p));
++        code[code.size() - length(p) + 2] = original;
++        auto native = original;
++        if (p[1] != uint_type) {
++            native = id();
++            emit(OpBitcast, {uint_type, native, original});
++        }
++        const u32 result = p[1] == uint_type ? p[2] : id();
++        emit(OpFunctionCall, {uint_type, result, fn, native, instance ? one : zero});
++        if (p[1] != uint_type) emit(OpBitcast, {p[1], p[2], result});
++    }
++
++public:
++    std::vector<u32> code;  // empty if the module needs no changes
++
++    bool run(Word words, size_t count, u32 offset) {
++        if (count < 5 || words[0] != 0x07230203 || !words[3] || words[3] > 0x003fffff) return false;
++        next = words[3];
++        const auto begin = words + 5, end = words + count;
++        bool candidate = false;
++        for (auto p = begin; p != end && opcode(p) == OpCapability; p += length(p)) {
++            if (length(p) != 2 || end - p < 2 || p[1] == cap_physical) return false;
++            if (p[1] == cap_draw_parameters) candidate = true;
++        }
++        if (!candidate) return true;
++        if (!scan(begin, end)) return false;
++        if (inputs.empty()) return true;
++        if (!allocate_ids()) return false;
++        code.reserve(count + 320);
++        code.insert(code.end(), words, begin);
++        emit(OpCapability, {cap_physical});
++        for (auto p = begin; p != end; p += length(p)) {
++            const auto op = opcode(p), n = length(p);
++            if (p == extensions) {
++                constexpr char name[] = "SPV_KHR_physical_storage_buffer";
++                constexpr size_t size = (sizeof(name) + 3) / 4;
++                code.push_back(((size + 1) << 16) | OpExtension);
++                code.resize(code.size() + size);
++                std::memcpy(&code[code.size() - size], name, sizeof(name));
++            }
++            if (p == types) annotations(offset);
++            if (p == functions) declarations();
++            if (op == OpMemoryModel) {
++                emit(OpMemoryModel, {address_physical, p[2]});
++            } else if (op == OpTypeInt && n >= 2 && p[1] == uint_type) {
++                continue;
++            } else if (op == OpEntryPoint && n >= 2 && p[1] == 0) {
++                if (!entry_point(p, words[1] >= 0x00010400)) return false;
++            } else if (op == OpTypeStruct && n >= 2 && p[1] == push_type) {
++                code.push_back(((n + 3) << 16) | OpTypeStruct);
++                code.insert(code.end(), p + 1, p + n);
++                code.insert(code.end(), 3, uint_type);
++            } else if (op == OpLoad && n >= 4 && inputs.count(p[3])) {
++                if (!int32(p[1])) return false;
++                replace_load(p, inputs.at(p[3]) == BBaseInstance);
++            } else {
++                code.insert(code.end(), p, p + n);
++            }
++        }
++        helper();
++        if (next > 0x003fffff) return false;
++        code[3] = next;
++        return true;
++    }
++};
++}  // namespace pntvk::draw_parameters
+diff --git a/driver/vulkan/draw_parameters.hpp b/driver/vulkan/draw_parameters.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/draw_parameters.hpp
+@@ -0,0 +1,113 @@
++// The base-parameter correction is private to the Vulkan daemon. No host
++// address or auxiliary Vulkan feature crosses the guest ABI.
++#pragma once
++
++#include <vulkan/vulkan.h>
++#include "draw_parameter_shader.hpp"
++
++namespace pntvk::draw_parameters {
++
++struct Support {
++    u32 offset = 0;
++    bool khr = false;
++
++    const char* function_name() const {
++        return khr ? "vkGetBufferDeviceAddressKHR" : "vkGetBufferDeviceAddress";
++    }
++
++    bool probe(VkInstance instance, u32 api, VkPhysicalDevice pd, u32 bytes, PFN_vkGetPhysicalDeviceFeatures2 query) {
++        if (bytes < 128 + private_bytes) return false;
++        khr = api < VK_API_VERSION_1_2;
++        if (khr) {
++            u32 count = 0;
++            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &count, nullptr) != VK_SUCCESS) return false;
++            std::vector<VkExtensionProperties> extensions(count);
++            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &count, extensions.data()) != VK_SUCCESS) return false;
++            if (std::none_of(extensions.begin(), extensions.end(), [](const auto& e) {
++                    return !std::strcmp(e.extensionName, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
++                })) return false;
++        }
++        if (!vkGetInstanceProcAddr(instance, function_name())) return false;
++        VkPhysicalDeviceBufferDeviceAddressFeatures address{};
++        address.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
++        VkPhysicalDeviceFeatures2 info{};
++        info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
++        info.pNext = &address;
++        query(pd, &info);
++        if (!address.bufferDeviceAddress) return false;
++        offset = (bytes - private_bytes) & ~15u;
++        return true;
++    }
++};
++
++struct Layout {
++    u32 offset = 0, vertex_start = 0;
++
++    // One push range per stage. Separate the vertex stage from shared
++    // ranges, then extend only its range to cover the private tail.
++    bool prepare(u32 reserve, std::vector<VkPushConstantRange>& ranges) {
++        if (!reserve) return true;
++        offset = vertex_start = reserve;
++        for (auto& range : ranges) {
++            if (!range.stageFlags || !range.size || range.offset >= reserve || range.size > reserve - range.offset)
++                return false;
++            if (!(range.stageFlags & VK_SHADER_STAGE_VERTEX_BIT)) continue;
++            if (vertex_start != reserve) return false;
++            vertex_start = range.offset;
++            if (range.stageFlags == VK_SHADER_STAGE_ALL)
++                range.stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
++            range.stageFlags &= ~VK_SHADER_STAGE_VERTEX_BIT;
++        }
++        std::erase_if(ranges, [](const auto& range) { return !range.stageFlags; });
++        ranges.push_back({VK_SHADER_STAGE_VERTEX_BIT, vertex_start, reserve + private_bytes - vertex_start});
++        return true;
++    }
++
++    bool guest_write(u32 start, u32 bytes, u32& stages) const {
++        if (!offset) return true;
++        if (start >= offset || bytes > offset - start) return false;
++        if (stages == VK_SHADER_STAGE_ALL) stages = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
++        // Every stage covering the written bytes must be named. Guest
++        // ranges after the old vertex range now overlap its extension.
++        if (start >= vertex_start) stages |= VK_SHADER_STAGE_VERTEX_BIT;
++        else if (start + bytes > vertex_start) return false;
++        return true;
++    }
++};
++
++struct Binding {
++    VkPipelineLayout layout = VK_NULL_HANDLE;
++    u32 offset = 0;
++    bool direct = false;
++
++    void push(VkCommandBuffer cmd, VkDeviceAddress address, u32 stride) {
++        const u32 words[] = {u32(address), u32(address >> 32), u32(stride / sizeof(u32)), 0};
++        static_assert(sizeof(words) == private_bytes);
++        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, offset, sizeof(words), words);
++        direct = !stride;
++    }
++
++    void direct_draw(VkCommandBuffer cmd) {
++        if (layout && !direct) push(cmd, 0, 0);
++    }
++
++    // The caller already checked the complete strided range and offset.
++    bool indirect_draw(VkCommandBuffer cmd, VkDeviceAddress buffer, u64 start, u32 stride, bool indexed) {
++        if (!layout) return true;
++        if (!buffer) return false;
++        const u32 first = indexed ? offsetof(VkDrawIndexedIndirectCommand, vertexOffset)
++                                  : offsetof(VkDrawIndirectCommand, firstVertex);
++        push(cmd, buffer + start + first, stride);
++        return true;
++    }
++};
++
++// The indirect argument stream is now consumed by both draw-indirect
++// and vertex-shader operations, including in event and subpass barriers.
++inline u32 stages(u32 mask) {
++    return (mask & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) ? mask | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : mask;
++}
++inline u32 access(u32 mask) {
++    return (mask & VK_ACCESS_INDIRECT_COMMAND_READ_BIT) ? mask | VK_ACCESS_SHADER_READ_BIT : mask;
++}
++}  // namespace pntvk::draw_parameters
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -28,6 +28,7 @@
+ #include "../common/vk_frame.hpp"
+ #include "../common/vk_protocol.hpp"
+ #include "daemon_loop.hpp"
++#include "draw_parameters.hpp"
+ #include "handle_table.hpp"
+ #include "ring.hpp"
+ #include "server_dispatch.hpp"
+@@ -89,6 +90,7 @@
+     VkPhysicalDeviceProperties props{};
+     VkPhysicalDeviceFeatures features{};
+     u32 extensions = 0;
++    draw_parameters::Support draw_parameters;
+     VkPhysicalDeviceMemoryProperties memory{};
+     u32 graphics_family = 0;
+     VkQueueFamilyProperties queue{};
+@@ -100,6 +102,8 @@
+ #include "transfer_scratch.hpp"
+ 
+ struct LogicalDeviceState {
++    u32 draw_offset = 0;
++    PFN_vkGetBufferDeviceAddress get_address = nullptr;
+     VkPhysicalDeviceFeatures enabled{};
+     std::shared_ptr<PhysicalDeviceState> physical;
+     SubmissionState submissions;
+@@ -112,12 +116,15 @@
+ };
+ 
+ struct ShaderModuleState {
++    bool draw_parameters = false;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkShaderModule module = VK_NULL_HANDLE;
+ };
+ 
+ struct BufferState {
++    bool addressable = false;
++    VkDeviceAddress argument_address = 0;
+     MemorySlice range;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+@@ -182,6 +189,10 @@
+ };
+ 
+ struct PipelineLayoutState {
++    draw_parameters::Layout parameters;
++    ~PipelineLayoutState() {
++        if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
++    }
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+     VkPipelineLayout layout = VK_NULL_HANDLE;
+@@ -189,6 +200,9 @@
+ };
+ 
+ struct PipelineState {
++    // A later indirect draw may need the layout even after the guest
++    // destroyed its own handle. Release it with the last dependent pipeline.
++    std::shared_ptr<PipelineLayoutState> parameter_layout;
+     bool compute = false;
+     std::vector<VertexAccess> attributes;
+     u64 owner_device = 0;
+@@ -197,6 +211,7 @@
+ };
+ 
+ struct CommandBufferState {
++    draw_parameters::Binding parameters;
+     CommandUsage usage;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+@@ -230,6 +245,7 @@
+         ++revision;
+         children.clear();
+         usage.reset();
++        parameters = {};
+         clear_fragments();
+         active_framebuffer = 0;
+         contents = subpass = subpass_count = flags = 0;
+@@ -344,7 +360,11 @@
+                 info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                 info.pNext = &draw;
+                 features2(pd, &info);
+-                if (draw.shaderDrawParameters) st->extensions |= kShaderDrawParameters;
++                const bool stale_base = maleoon_916(st->props) || maleoon_920(st->props);
++                if (draw.shaderDrawParameters &&
++                    (!stale_base || st->draw_parameters.probe(instance, std::min(api_version, st->props.apiVersion),
++                                                             pd, st->props.limits.maxPushConstantsSize, features2)))
++                    st->extensions |= kShaderDrawParameters;
+             }
+             vkGetPhysicalDeviceMemoryProperties(pd, &st->memory);
+             u32 qn = 0;
+@@ -580,7 +600,8 @@
+             p.device_type = static_cast<u32>(st->props.deviceType);
+             p.max_image_dimension_2d = st->props.limits.maxImageDimension2D;
+             p.max_bound_descriptor_sets = std::min(kMaxBoundSets, st->props.limits.maxBoundDescriptorSets);
+-            p.max_push_constants_size = st->props.limits.maxPushConstantsSize;
++            p.max_push_constants_size = st->draw_parameters.offset ? st->draw_parameters.offset
++                                                                  : st->props.limits.maxPushConstantsSize;
+             p.min_uniform_buffer_offset_alignment = st->props.limits.minUniformBufferOffsetAlignment;
+             p.min_storage_buffer_offset_alignment = st->props.limits.minStorageBufferOffsetAlignment;
+             const auto& limits = st->props.limits;
+@@ -776,14 +797,34 @@
+             VkDevice dev = VK_NULL_HANDLE;
+             dci.pEnabledFeatures = &enabled;
+             VkPhysicalDeviceShaderDrawParametersFeatures draw{};
++            const char* address_extension = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
++            VkPhysicalDeviceBufferDeviceAddressFeatures address{};
+             if (req.extensions & kShaderDrawParameters) {
+                 draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+                 draw.shaderDrawParameters = VK_TRUE;
+                 dci.pNext = &draw;
++                if (pd->draw_parameters.offset) {
++                    draw.pNext = &address;
++                    address.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
++                    address.bufferDeviceAddress = VK_TRUE;
++                    if (pd->draw_parameters.khr) {
++                        dci.enabledExtensionCount = 1;
++                        dci.ppEnabledExtensionNames = &address_extension;
++                    }
++                }
+             }
+             auto rc = vkCreateDevice(pd->device, &dci, nullptr, &dev);
+             if (rc != VK_SUCCESS) return reply(rc);
+             auto st = std::make_shared<LogicalDeviceState>();
++            if (address.bufferDeviceAddress) {
++                st->draw_offset = pd->draw_parameters.offset;
++                st->get_address = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
++                    vkGetDeviceProcAddr(dev, pd->draw_parameters.function_name()));
++                if (!st->get_address) {
++                    vkDestroyDevice(dev, nullptr);
++                    return reply(VK_ERROR_EXTENSION_NOT_PRESENT);
++                }
++            }
+             st->enabled = enabled;
+             st->device = dev;
+             st->physical = pd;
+@@ -807,7 +848,7 @@
+                 (void)command_buffers.take_if(owned);
+                 for (auto& p : command_pools.take_if(owned)) vkDestroyCommandPool(p->device, p->pool, nullptr);
+                 for (auto& pl : pipelines.take_if(owned)) vkDestroyPipeline(pl->device, pl->pipeline, nullptr);
+-                for (auto& lo : pipeline_layouts.take_if(owned)) vkDestroyPipelineLayout(lo->device, lo->layout, nullptr);
++                (void)pipeline_layouts.take_if(owned);
+                 queries.destroy_device(dh);
+                 events.destroy_device(dh);
+                 st->scratch.destroy(st->device);
+@@ -891,6 +932,8 @@
+             bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+             bci.size = req.size;
+             bci.usage = req.usage;
++            const bool indirect = dev->draw_offset && (bci.usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
++            if (indirect) bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+             bci.sharingMode = static_cast<VkSharingMode>(req.sharing_mode);
+             VkBuffer buf = VK_NULL_HANDLE;
+             if (vkCreateBuffer(dev->device, &bci, nullptr, &buf) != VK_SUCCESS || buf == VK_NULL_HANDLE) return -1;
+@@ -898,6 +941,7 @@
+             st->owner_device = req.device;
+             st->device = dev->device;
+             st->buffer = buf;
++            st->addressable = indirect;
+             st->size = req.size;
+             const u64 h = buffers.insert(std::move(st));
+             if (!h) {
+@@ -1007,6 +1051,14 @@
+             mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+             mai.allocationSize = req.size;
+             mai.memoryTypeIndex = req.memory_type_index;
++            // A guest allocation can later back any number of resources.
++            // Bind-time buffer usage is unknown at allocation time.
++            VkMemoryAllocateFlagsInfo flags{};
++            if (dev->draw_offset) {
++                flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
++                flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
++                mai.pNext = &flags;
++            }
+             VkDeviceMemory mem = VK_NULL_HANDLE;
+             if (vkAllocateMemory(dev->device, &mai, nullptr, &mem) != VK_SUCCESS || mem == VK_NULL_HANDLE) return -1;
+             auto st = std::make_shared<MemoryState>();
+@@ -1063,6 +1115,15 @@
+             if (req.offset > mst->size) return -1;
+             if (vkBindBufferMemory(bst->device, bst->buffer, mst->memory, req.offset) != VK_SUCCESS) return -1;
+             bst->range = mst->slice(req.memory, req.offset, bst->size);
++            if (bst->addressable) {
++                auto dev = devices.get(req.device);
++                if (!dev || !dev->get_address) return -1;
++                VkBufferDeviceAddressInfo address{};
++                address.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
++                address.buffer = bst->buffer;
++                bst->argument_address = dev->get_address(bst->device, &address);
++                if (!bst->argument_address) return -1;
++            }
+             return 0;
+         }
+         case Op::CreateImage: {
+@@ -1364,6 +1425,14 @@
+             if (!dev) return -1;
+             PassPacket packet;
+             if (!packet.decode({in + sizeof(req), u32(in_size - sizeof(req))}, req)) return -1;
++            if (dev->draw_offset) {
++                for (auto& dep : packet.dependencies) {
++                    dep.srcStageMask = draw_parameters::stages(dep.srcStageMask);
++                    dep.dstStageMask = draw_parameters::stages(dep.dstStageMask);
++                    dep.srcAccessMask = draw_parameters::access(dep.srcAccessMask);
++                    dep.dstAccessMask = draw_parameters::access(dep.dstAccessMask);
++                }
++            }
+             const auto& limits = dev->physical->props.limits;
+             for (const auto& sub : packet.subpasses)
+                 if (sub.colorAttachmentCount > limits.maxColorAttachments ||
+@@ -1455,21 +1524,22 @@
+             const u64 dh = req.device;
+             auto dev = devices.get(dh);
+             if (!dev) return -1;
++            auto st = std::make_shared<PipelineLayoutState>();
++            if (!st->parameters.prepare(dev->draw_offset, ranges)) return -1;
+             VkPipelineLayoutCreateInfo lci{};
+             lci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+             lci.setLayoutCount = req.set_count;
+             lci.pSetLayouts = sets;
+-            lci.pushConstantRangeCount = req.push_count;
++            lci.pushConstantRangeCount = u32(ranges.size());
+             lci.pPushConstantRanges = ranges.data();
+             VkPipelineLayout lo = VK_NULL_HANDLE;
+             if (vkCreatePipelineLayout(dev->device, &lci, nullptr, &lo) != VK_SUCCESS || lo == VK_NULL_HANDLE) return -1;
+-            auto st = std::make_shared<PipelineLayoutState>();
+             st->owner_device = dh;
+             st->device = dev->device;
+             st->layout = lo;
+             st->set_count = req.set_count;
+             const u64 h = pipeline_layouts.insert(std::move(st));
+-            if (!h) { vkDestroyPipelineLayout(dev->device, lo, nullptr); return -1; }
++            if (!h) return -1;
+             out.resize(sizeof(u64));
+             std::memcpy(out.data(), &h, sizeof(h));
+             return 0;
+@@ -1481,7 +1551,6 @@
+             auto st = pipeline_layouts.get(req.handle);
+             if (!st || st->owner_device != req.device) return -1;
+             pipeline_layouts.erase(req.handle);
+-            vkDestroyPipelineLayout(st->device, st->layout, nullptr);
+             return 0;
+         }
+         case Op::CreateComputePipeline: {
+@@ -1616,6 +1685,7 @@
+             st->owner_device = req.device;
+             st->device = rps->device;
+             st->pipeline = pl;
++            if (vsh->draw_parameters) st->parameter_layout = los;
+             for (const auto& a : attributes) {
+                 for (const auto& b : bindings) {
+                     if (a.binding != b.binding) continue;
+@@ -1783,7 +1853,15 @@
+             auto pl = pipelines.get(req.pipeline);
+             if (!cs || !pl || cs->owner_device != req.device || pl->owner_device != req.device) return -1;
+             if (req.bind_point != (pl->compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS)) return -1;
+-            if (!pl->compute) cs->usage.attributes = pl->attributes;
++            if (!pl->compute) {
++                cs->usage.attributes = pl->attributes;
++                const auto& layout = pl->parameter_layout;
++                cs->parameters = {};
++                if (layout) {
++                    cs->parameters.layout = layout->layout;
++                    cs->parameters.offset = layout->parameters.offset;
++                }
++            }
+             vkCmdBindPipeline(cs->cmd, static_cast<VkPipelineBindPoint>(req.bind_point), pl->pipeline);
+             return 0;
+         }
+@@ -1794,6 +1872,7 @@
+             auto cs = command_buffers.get(req.cmd);
+             if (!cs || cs->owner_device != req.device) return -1;
+             cs->usage.draw(false, false, req.first_vertex, req.vertex_count, req.first_instance, req.instance_count);
++            cs->parameters.direct_draw(cs->cmd);
+             vkCmdDraw(cs->cmd, req.vertex_count, req.instance_count, req.first_vertex, req.first_instance);
+             return 0;
+         }
+@@ -1804,6 +1883,7 @@
+             auto cs = command_buffers.get(req.cmd);
+             if (!cs || cs->owner_device != req.device) return -1;
+             cs->usage.draw(true, false, req.first_index, req.index_count, req.first_instance, req.instance_count);
++            cs->parameters.direct_draw(cs->cmd);
+             vkCmdDrawIndexed(cs->cmd, req.index_count, req.instance_count, req.first_index, req.vertex_offset,
+                              req.first_instance);
+             return 0;
+@@ -1830,7 +1910,7 @@
+                 fence = fs->fence;
+             }
+             VkSemaphore wait_sem = VK_NULL_HANDLE, sig_sem = VK_NULL_HANDLE;
+-            VkPipelineStageFlags wait_stage = req.wait_stage;
++            VkPipelineStageFlags wait_stage = dev->draw_offset ? draw_parameters::stages(req.wait_stage) : req.wait_stage;
+             if (req.wait_semaphore) {
+                 auto ws = semaphores.get(req.wait_semaphore);
+                 if (!ws || ws->owner_device != req.device) return -1;
+diff --git a/driver/vulkan/pipeline_cache.hpp b/driver/vulkan/pipeline_cache.hpp
+--- a/driver/vulkan/pipeline_cache.hpp
++++ b/driver/vulkan/pipeline_cache.hpp
+@@ -127,6 +127,15 @@
+         auto st = std::make_shared<ShaderModuleState>();
+         st->owner_device = owner;
+         st->device = dev.device;
++        draw_parameters::Rewrite shader;
++        if (dev.draw_offset) {
++            if (!shader.run(ci.pCode, ci.codeSize / sizeof(u32), dev.draw_offset)) return VK_ERROR_FEATURE_NOT_PRESENT;
++            if (!shader.code.empty()) {
++                ci.codeSize = shader.code.size() * sizeof(u32);
++                ci.pCode = shader.code.data();
++                st->draw_parameters = true;
++            }
++        }
+         const VkResult rc = vkCreateShaderModule(dev.device, &ci, nullptr, &st->module);
+         if (rc == VK_SUCCESS) object = host.shaders.insert(st);
+         return rc;
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -57,6 +57,8 @@
+     const VkPhysicalDeviceLimits* compute;
+     const VkPhysicalDeviceFeatures& enabled;
+     u32 max_draw_count;
++    draw_parameters::Binding& parameters;
++    bool manage_parameters;
+ 
+     template<class T>
+     bool existing(Op op, RecordReader r) {
+@@ -150,6 +152,18 @@
+             b.image = image(in.image);
+             b.subresourceRange = {in.aspect, in.mip, in.levels, in.layer, in.layers};
+             if (!b.image || !in.aspect || !in.levels || !in.layers) return false;
++        }
++        if (manage_parameters) {
++            q.src_stage = draw_parameters::stages(q.src_stage);
++            q.dst_stage = draw_parameters::stages(q.dst_stage);
++            for (auto& b : memory) {
++                b.srcAccessMask = draw_parameters::access(b.srcAccessMask);
++                b.dstAccessMask = draw_parameters::access(b.dstAccessMask);
++            }
++            for (auto& b : buffers) {
++                b.srcAccessMask = draw_parameters::access(b.srcAccessMask);
++                b.dstAccessMask = draw_parameters::access(b.dstAccessMask);
++            }
+         }
+         if (wait)
+             vkCmdWaitEvents(cmd, u32(events.size()), events.data(), q.src_stage, q.dst_stage, q.memory_count,
+@@ -286,6 +300,7 @@
+         vkCmdExecuteCommands(cmd, q.count, commands.data());
+         // Primary bindings are undefined after executing secondary commands.
+         usage.discard_bindings();
++        parameters = {};
+         return true;
+     }
+ 
+@@ -343,6 +358,7 @@
+             if (!r.take(q) || !q.size || !q.stages || ((q.offset | q.size) & 3) || r.left != q.size) return false;
+             auto layout = host.pipeline_layouts.get(q.layout);
+             if (!layout || layout->owner_device != batch.device) return false;
++            if (!layout->parameters.guest_write(q.offset, q.size, q.stages)) return false;
+             vkCmdPushConstants(cmd, layout->layout, q.stages, q.offset, q.size, r.data);
+             return true;
+         }
+@@ -413,6 +429,8 @@
+                 if (q.count == 1 || q.stride == unit) usage.reads.add(args);
+                 else if (args.memory) usage.indirect_args.push_back({args, unit, q.stride});
+                 usage.draw(indexed, true);
++                if (!parameters.indirect_draw(cmd, b->argument_address, q.offset,
++                                               q.count == 1 ? unit : q.stride, indexed)) return false;
+             }
+             if (indexed) vkCmdDrawIndexedIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
+             else vkCmdDrawIndirect(cmd, b->buffer, q.offset, q.count, q.stride);
+@@ -425,6 +443,7 @@
+             auto event = host.events.get(batch.device, q.event);
+             if (!event) return false;
+             usage.events.push_back({q.event, op == RecordOp::SetEvent ? q.stages : 0, false});
++            if (manage_parameters) q.stages = draw_parameters::stages(q.stages);
+             if (op == RecordOp::SetEvent) vkCmdSetEvent(cmd, event, q.stages);
+             else vkCmdResetEvent(cmd, event, q.stages);
+             return true;
+@@ -486,7 +505,8 @@
+     if (!cs || !dev || cs->owner_device != batch.device || !cs->recording) return false;
+     Replay<Host> replay{host, batch, cs->cmd, dev->queue_family, cs->usage,
+                         dev->physical->compute() ? &dev->physical->props.limits : nullptr, dev->enabled,
+-                        dev->enabled.multiDrawIndirect ? dev->physical->props.limits.maxDrawIndirectCount : 1};
++                        dev->enabled.multiDrawIndirect ? dev->physical->props.limits.maxDrawIndirectCount : 1,
++                        cs->parameters, dev->draw_offset != 0};
+     if (!batch.offset && batch.total == r.left && !cs->received) return replay.run(r.data);
+     if (batch.offset != cs->received || (batch.offset && cs->fragments.size() != batch.total)) return false;
+     if (!batch.offset) cs->fragments.resize(batch.total);
+diff --git a/driver/vulkan/submission.hpp b/driver/vulkan/submission.hpp
+--- a/driver/vulkan/submission.hpp
++++ b/driver/vulkan/submission.hpp
+@@ -45,7 +45,7 @@
+                 auto sem = host.semaphores.get(wait.semaphore);
+                 if (!sem || sem->owner_device != handle || !wait.stages) return VK_ERROR_INITIALIZATION_FAILED;
+                 waits[w] = sem->semaphore;
+-                stages[w++] = wait.stages;
++                stages[w++] = dev.draw_offset ? draw_parameters::stages(wait.stages) : wait.stages;
+             }
+             for (u32 i = 0; i < entry.commands; ++i) {
+                 u64 id = 0;

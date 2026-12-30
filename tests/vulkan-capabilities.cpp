@@ -33,13 +33,16 @@ int main() {
     EXPECT(vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) == VK_SUCCESS);
     std::vector<VkExtensionProperties> exts(count);
     EXPECT(vkEnumerateInstanceExtensionProperties(nullptr, &count, exts.data()) == VK_SUCCESS);
-    bool surface = false, win = false;
+    bool surface = false, win = false, properties2 = false;
     for (auto& e : exts) {
         if (!std::strcmp(e.extensionName, VK_KHR_SURFACE_EXTENSION_NAME)) surface = true;
         else if (!std::strcmp(e.extensionName, "VK_KHR_win32_surface")) win = true;
-        else EXPECT(false);
+        else if (!std::strcmp(e.extensionName, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
+            EXPECT(e.specVersion == 2);
+            properties2 = true;
+        } else EXPECT(false);
     }
-    EXPECT(surface == win && count == (surface ? 2u : 0u));
+    EXPECT(surface == win && properties2 && count == (surface ? 3u : 1u));
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_0;
     const char* unsupported = "VK_OHOS_surface";
@@ -56,6 +59,8 @@ int main() {
     EXPECT(vkCreateInstance(&ci, nullptr, &instance) == VK_SUCCESS && instance);
     EXPECT(!physical(instance, "vkCreateInstance") && !physical(instance, "vkCreateBuffer"));
     EXPECT(physical(instance, "vkGetPhysicalDeviceProperties") && !physical(instance, "vkUnknown"));
+    EXPECT(!physical(instance, "vkGetPhysicalDeviceFeatures2KHR"));
+    EXPECT(!proc(instance, "vkGetPhysicalDeviceProperties2KHR"));
     LOAD(vkDestroyInstance);
     LOAD(vkEnumeratePhysicalDevices);
     LOAD(vkGetPhysicalDeviceProperties);
@@ -106,6 +111,11 @@ int main() {
     other.alphaToOne = VK_FALSE;
     EXPECT(features.samplerAnisotropy <= VK_TRUE);
     other.samplerAnisotropy = VK_FALSE;
+    EXPECT(features.textureCompressionBC <= VK_TRUE && features.textureCompressionETC2 <= VK_TRUE);
+    EXPECT(features.textureCompressionASTC_LDR <= VK_TRUE);
+    other.textureCompressionBC = other.textureCompressionETC2 = other.textureCompressionASTC_LDR = VK_FALSE;
+    EXPECT(features.shaderSampledImageArrayDynamicIndexing <= VK_TRUE);
+    other.shaderSampledImageArrayDynamicIndexing = VK_FALSE;
     EXPECT(features.occlusionQueryPrecise <= VK_TRUE);
     other.occlusionQueryPrecise = VK_FALSE;
     const VkPhysicalDeviceFeatures zero{};
@@ -124,11 +134,24 @@ int main() {
         EXPECT(!props.limits.timestampComputeAndGraphics);
     }
     EXPECT(vkEnumerateDeviceExtensionProperties(gpu, "not-a-layer", &count, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
-    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 1);
+    EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count <= 2);
     if (count) {
-        VkExtensionProperties ext{};
-        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, &ext) == VK_SUCCESS);
-        EXPECT(!std::strcmp(ext.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) && surface);
+        VkExtensionProperties extensions[2]{};
+        uint32_t partial = count - 1;
+        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &partial, extensions) == VK_INCOMPLETE);
+        EXPECT(partial + 1 == count);
+        EXPECT(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, extensions) == VK_SUCCESS);
+        bool swap = false, draw = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& e = extensions[i];
+            if (!std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+                EXPECT(!swap && surface);
+                swap = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME)) {
+                EXPECT(!draw && e.specVersion == VK_KHR_SHADER_DRAW_PARAMETERS_SPEC_VERSION);
+                draw = true;
+            } else EXPECT(false);
+        }
     }
     const float priority = 1;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};

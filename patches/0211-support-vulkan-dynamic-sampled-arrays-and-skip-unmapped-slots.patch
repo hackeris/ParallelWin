@@ -1,0 +1,117 @@
+diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
+--- a/driver/vulkan/descriptors.hpp
++++ b/driver/vulkan/descriptors.hpp
+@@ -66,6 +66,36 @@
+         // Only retain the binding metadata for immutable samplers and offsets.
+         std::shared_ptr<Layout> layout;
+         std::vector<MemorySlice> ranges;
++
++        // Optimal-tiled images and unmappable buffers need no CPU shadow.
++        // Build the index lazily when the set changes, not at every draw.
++        // Dynamic offsets still count *all* dynamic bindings in layout order.
++        struct Tracked { u32 slot, dynamic; };
++        std::vector<Tracked> tracked;
++        bool dirty = false;
++
++        void update(u32 index, MemorySlice value) {
++            if (bool(ranges[index].memory) != bool(value.memory)) dirty = true;
++            ranges[index] = value;
++        }
++
++        void copy(u32 to, const Set& src, u32 from, u32 count) {
++            if (src.dirty || !src.tracked.empty() || !tracked.empty()) dirty = true;
++            std::memmove(ranges.data() + to, src.ranges.data() + from, count * sizeof(MemorySlice));
++        }
++
++        const std::vector<Tracked>& host_ranges() {
++            if (!dirty) return tracked;
++            tracked.clear();
++            u32 offset = 0;
++            for (u32 slot = 0; slot < ranges.size(); ++slot) {
++                const bool dynamic = offset < layout->dynamic.size() && layout->dynamic[offset] == slot;
++                if (ranges[slot].memory) tracked.push_back({slot, dynamic ? offset : UINT32_MAX});
++                if (dynamic) ++offset;
++            }
++            dirty = false;
++            return tracked;
++        }
+     };
+ 
+     HandleTable<Object<VkSampler>> samplers;
+@@ -132,7 +162,7 @@
+                     if (wire.type != VK_DESCRIPTOR_TYPE_SAMPLER) {
+                         auto view = owned(host.image_views, value.argument, req.device);
+                         if (!view || value.range > UINT32_MAX) return false;
+-                        set->ranges[first + i] = view->range;
++                        set->update(first + i, view->range);
+                         im.imageView = view->view;
+                         im.imageLayout = VkImageLayout(value.range);
+                     }
+@@ -145,7 +175,7 @@
+                     if (!r.take(value)) return false;
+                     auto view = owned(views, value.object, req.device);
+                     if (!view) return false;
+-                    set->ranges[first + i] = view->range;
++                    set->update(first + i, view->range);
+                     texels.push_back(view->object);
+                 }
+                 w.pTexelBufferView = texels.data() + start;
+@@ -158,7 +188,7 @@
+                     auto buffer = owned(host.buffers, value.object, req.device);
+                     if (!buffer || value.argument >= buffer->size || !value.range ||
+                         (value.range != VK_WHOLE_SIZE && value.range > buffer->size - value.argument)) return false;
+-                    set->ranges[first + i] = buffer->range.sub(value.argument, value.range);
++                    set->update(first + i, buffer->range.sub(value.argument, value.range));
+                     buffers.push_back({buffer->buffer, value.argument, value.range});
+                 }
+                 w.pBufferInfo = buffers.data() + start;
+@@ -173,7 +203,7 @@
+             const u32 from = src->layout->start(wire.src_binding, wire.src_element, wire.count);
+             const u32 to = dst->layout->start(wire.dst_binding, wire.dst_element, wire.count);
+             if (from == UINT32_MAX || to == UINT32_MAX) return false;
+-            std::memmove(dst->ranges.data() + to, src->ranges.data() + from, wire.count * sizeof(MemorySlice));
++            dst->copy(to, *src, from, wire.count);
+             c.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+             c.srcSet = src->object;
+             c.srcBinding = wire.src_binding;
+@@ -328,21 +358,21 @@
+         const bool compute = req.bind_point == VK_PIPELINE_BIND_POINT_COMPUTE;
+         u32 next_offset = 0;
+         for (u32 i = 0; i < req.count; ++i) {
+-            const auto& set = *bound[i];
++            auto& set = *bound[i];
+             auto& resources = descriptors[req.first + i];
+             resources.reads.spans.clear();
+             resources.writes.spans.clear();
+-            auto next = set.layout->dynamic.begin();
+-            for (u32 j = 0; j < set.ranges.size(); ++j) {
+-                auto span = set.ranges[j];
+-                if (next != set.layout->dynamic.end() && j == *next) {
+-                    const auto delta = offsets[next_offset++];
++            const u32 base = next_offset;
++            next_offset += u32(set.layout->dynamic.size());
++            for (const auto& tracked : set.host_ranges()) {
++                auto span = set.ranges[tracked.slot];
++                if (tracked.dynamic != UINT32_MAX) {
++                    const auto delta = offsets[base + tracked.dynamic];
+                     if (span.end > UINT64_MAX - delta) return false;
+                     span.begin += delta;
+                     span.end += delta;
+-                    ++next;
+                 }
+-                const auto use = set.layout->access[j];
++                const auto use = set.layout->access[tracked.slot];
+                 if (use & (compute ? Layout::ComputeRead : Layout::GraphicsRead)) resources.reads.add(span);
+                 // A shader may read and write any byte of a storage descriptor.
+                 if (compute && (use & Layout::ComputeWrite)) resources.writes.add(span);
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -59,6 +59,7 @@
+     supported.depthBounds = native.depthBounds;
+     supported.alphaToOne = native.alphaToOne;
+     supported.samplerAnisotropy = native.samplerAnisotropy;
++    supported.shaderSampledImageArrayDynamicIndexing = native.shaderSampledImageArrayDynamicIndexing;
+     supported.occlusionQueryPrecise = native.occlusionQueryPrecise;
+     return supported;
+ }

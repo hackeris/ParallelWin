@@ -1,0 +1,247 @@
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -133,6 +133,7 @@
+ };
+ 
+ struct ImageState {
++    u32 pitch_slice_limit = 0;
+     MemorySlice range;
+     u64 owner_device = 0;
+     VkDevice device = VK_NULL_HANDLE;
+@@ -1159,6 +1160,9 @@
+             st->image = img;
+             st->linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
+             st->format = ici.format;
++            if (maleoon_916(dev->physical->props) &&
++                (ici.format < VK_FORMAT_D16_UNORM || ici.format > VK_FORMAT_D32_SFLOAT_S8_UINT))
++                st->pitch_slice_limit = std::max(ici.arrayLayers, ici.extent.depth);
+             st->samples = ici.samples;
+             const u64 h = images.insert(std::move(st));
+             if (!h) {
+@@ -1975,7 +1979,8 @@
+                 cs->usage.reads.add(im->range);
+                 if (!cs->usage.writes.image_copy(buf->range, region, im->format)) return -1;
+             }
+-            vkCmdCopyImageToBuffer(cs->cmd, im->image, static_cast<VkImageLayout>(req.src_layout), buf->buffer, 1, &region);
++            if (!copy_image_regions(cs->cmd, *im, static_cast<VkImageLayout>(req.src_layout), *buf, false,
++                                    1, &region)) return -1;
+             if (op == Op::CmdPresentCopy) {
+                 VkBufferMemoryBarrier b{};
+                 b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
+--- a/driver/vulkan/memory_use.hpp
++++ b/driver/vulkan/memory_use.hpp
+@@ -61,26 +61,12 @@
+     return pairs[(u32(format) - first) / 2];
+ }
+ 
+-struct AccessRanges {
+-    std::vector<MemorySlice> spans;
+-
+-    void add(MemorySlice value) {
+-        if (!value.memory || value.begin >= value.end) return;
+-        if (!spans.empty()) {
+-            auto& tail = spans.back();
+-            if (tail.memory == value.memory && value.begin <= tail.end && value.end >= tail.begin) {
+-                tail.begin = std::min(tail.begin, value.begin);
+-                tail.end = std::max(tail.end, value.end);
+-                return;
+-            }
+-        }
+-        spans.push_back(value);
+-    }
+-
+-    // A command can specify a padded image height or row pitch. In a
+-    // readback the padding belongs to the app, not to the transfer.
+-    bool image_copy(MemorySlice buffer, const VkBufferImageCopy& copy, VkFormat format) {
+-        if (!buffer.memory) return true;
++// Buffer-image pitches and offsets are shared by mapped memory tracking
++// and native copies. Validate the last touched byte before multiplying.
++struct ImageFootprint {
++    u64 row_bytes, row_count, row_stride, slice_count, slice_stride;
++
++    bool decode(const VkBufferImageCopy& copy, VkFormat format, u64 bytes) {
+         u64 width = copy.imageExtent.width, rows = copy.imageExtent.height;
+         const u64 slices = u64(copy.imageExtent.depth) * copy.imageSubresource.layerCount;
+         u64 stride = copy.bufferRowLength, height = copy.bufferImageHeight;
+@@ -102,24 +88,54 @@
+         if (!stride) stride = width;
+         if (!height) height = rows;
+         if (!unit || !width || !rows || !slices || stride < width || height < rows) return false;
+-        const u64 bytes = buffer.end - buffer.begin;
+         if (copy.bufferOffset > bytes) return false;
+         const u64 room = (bytes - copy.bufferOffset) / unit;
+         if (width > room || rows - 1 > (room - width) / stride ||
+             slices - 1 > ((room - width) / stride - (rows - 1)) / height) return false;
+-        if (width == stride) {
+-            const u64 size = unit * width * rows;
+-            if (rows == height || slices == 1) {
+-                add(buffer.sub(copy.bufferOffset, size * slices));
++        row_count = rows;
++        row_bytes = width * unit;
++        row_stride = stride * unit;
++        slice_count = slices;
++        slice_stride = slices > 1 ? height * row_stride : 0;
++        return true;
++    }
++};
++
++struct AccessRanges {
++    std::vector<MemorySlice> spans;
++
++    void add(MemorySlice value) {
++        if (!value.memory || value.begin >= value.end) return;
++        if (!spans.empty()) {
++            auto& tail = spans.back();
++            if (tail.memory == value.memory && value.begin <= tail.end && value.end >= tail.begin) {
++                tail.begin = std::min(tail.begin, value.begin);
++                tail.end = std::max(tail.end, value.end);
++                return;
++            }
++        }
++        spans.push_back(value);
++    }
++
++    // A command can specify a padded image height or row pitch. In a
++    // readback the padding belongs to the app, not to the transfer.
++    bool image_copy(MemorySlice buffer, const VkBufferImageCopy& copy, VkFormat format) {
++        if (!buffer.memory) return true;
++        ImageFootprint p{};
++        if (!p.decode(copy, format, buffer.end - buffer.begin)) return false;
++        if (p.row_bytes == p.row_stride) {
++            const u64 size = p.row_bytes * p.row_count;
++            if (p.slice_count == 1 || size == p.slice_stride) {
++                add(buffer.sub(copy.bufferOffset, size * p.slice_count));
+             } else {
+-                for (u64 z = 0; z < slices; ++z)
+-                    add(buffer.sub(copy.bufferOffset + z * height * stride * unit, size));
++                for (u64 z = 0; z < p.slice_count; ++z)
++                    add(buffer.sub(copy.bufferOffset + z * p.slice_stride, size));
+             }
+             return true;
+         }
+-        for (u64 z = 0; z < slices; ++z)
+-            for (u64 y = 0; y < rows; ++y)
+-                add(buffer.sub(copy.bufferOffset + (z * height + y) * stride * unit, width * unit));
++        for (u64 z = 0; z < p.slice_count; ++z)
++            for (u64 y = 0; y < p.row_count; ++y)
++                add(buffer.sub(copy.bufferOffset + z * p.slice_stride + y * p.row_stride, p.row_bytes));
+         return true;
+     }
+ 
+diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
+--- a/driver/vulkan/recording.hpp
++++ b/driver/vulkan/recording.hpp
+@@ -46,6 +46,64 @@
+         return n && array(n, out) && !left;
+     }
+ };
++
++// On Maleoon 916, array copies in both directions honor bufferRowLength
++// but advance by imageExtent.height instead of bufferImageHeight. Encode
++// padded color slices with their real byte offsets, without staging pixels.
++inline bool copy_image_regions(VkCommandBuffer cmd, const ImageState& image, VkImageLayout layout,
++                               const BufferState& buffer, bool upload, u32 count, const VkBufferImageCopy* regions) {
++    auto submit = [&](u32 n, const VkBufferImageCopy* items) {
++        if (upload) vkCmdCopyBufferToImage(cmd, buffer.buffer, image.image, layout, n, items);
++        else vkCmdCopyImageToBuffer(cmd, image.image, layout, buffer.buffer, n, items);
++    };
++    auto padded = [](const VkBufferImageCopy& r) {
++        return r.bufferImageHeight > r.imageExtent.height &&
++               (r.imageSubresource.layerCount > 1 || r.imageExtent.depth > 1);
++    };
++    if (image.pitch_slice_limit <= 1 || std::none_of(regions, regions + count, padded)) {
++        submit(count, regions);
++        return true;
++    }
++
++    // Limit temporary storage even when each region describes many layers.
++    VkBufferImageCopy batch[64];
++    u32 n = 0;
++    auto append = [&](const VkBufferImageCopy& r) {
++        batch[n++] = r;
++        if (n == std::size(batch)) {
++            submit(n, batch);
++            n = 0;
++        }
++    };
++    for (u32 i = 0; i < count; ++i) {
++        const auto& r = regions[i];
++        if (!padded(r)) {
++            append(r);
++            continue;
++        }
++        ImageFootprint p{};
++        if (!p.decode(r, image.format, buffer.size) || p.slice_count > image.pitch_slice_limit) return false;
++        if (p.slice_stride == p.row_stride * p.row_count) {
++            append(r);
++            continue;
++        }
++        auto copy = r;
++        copy.bufferImageHeight = 0;
++        copy.imageSubresource.layerCount = copy.imageExtent.depth = 1;
++        const bool volume = r.imageExtent.depth > 1;
++        if (volume && (r.imageSubresource.layerCount != 1 || r.imageOffset.z < 0)) return false;
++        const u32 start = volume ? u32(r.imageOffset.z) : r.imageSubresource.baseArrayLayer;
++        if (start > image.pitch_slice_limit - p.slice_count) return false;
++        for (u32 z = 0; z < p.slice_count; ++z) {
++            copy.bufferOffset = r.bufferOffset + z * p.slice_stride;
++            if (volume) copy.imageOffset.z = i32(start + z);
++            else copy.imageSubresource.baseArrayLayer = start + z;
++            append(copy);
++        }
++    }
++    if (n) submit(n, batch);
++    return true;
++}
+ 
+ template<class Host>
+ struct Replay {
+@@ -174,9 +232,10 @@
+         return true;
+     }
+ 
+-    bool read_image(const ImageState& image, VkImageLayout layout, VkBuffer dst,
++    bool copy_image(const ImageState& image, VkImageLayout layout, const BufferState& buffer, bool upload,
+                     const std::vector<VkBufferImageCopy>& regions) {
+-        if (image.format == VK_FORMAT_D32_SFLOAT || image.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++        if (!upload && (image.format == VK_FORMAT_D32_SFLOAT || image.format == VK_FORMAT_D32_SFLOAT_S8_UINT)) {
++            const auto dst = buffer.buffer;
+             auto dev = host.devices.get(batch.device);
+             if (!dev) return false;
+             const auto& p = dev->physical->props;
+@@ -195,8 +254,7 @@
+                 return true;
+             }
+         }
+-        vkCmdCopyImageToBuffer(cmd, image.image, layout, dst, u32(regions.size()), regions.data());
+-        return true;
++        return copy_image_regions(cmd, image, layout, buffer, upload, u32(regions.size()), regions.data());
+     }
+ 
+     bool transfer(RecordOp op, RecordReader r) {
+@@ -216,18 +274,16 @@
+         } else if (op == RecordOp::CopyBufferToImage || op == RecordOp::CopyImageToBuffer) {
+             std::vector<VkBufferImageCopy> regions;
+             const bool upload = op == RecordOp::CopyBufferToImage;
+-            auto b = buffer(upload ? q.src : q.dst);
+-            auto i = image(upload ? q.dst : q.src);
+-            if (!b || !i || !r.regions(q.count, regions)) return false;
++            auto b = host.buffers.get(upload ? q.src : q.dst);
+             auto image_state = host.images.get(upload ? q.dst : q.src);
+-            if (!image_state || image_state->samples != VK_SAMPLE_COUNT_1_BIT) return false;
+-            const auto memory = buffer_range(upload ? q.src : q.dst);
++            if (!b || b->owner_device != batch.device || !image_state || image_state->owner_device != batch.device ||
++                image_state->samples != VK_SAMPLE_COUNT_1_BIT || !r.regions(q.count, regions)) return false;
++            const auto memory = b->range;
+             auto& ranges = upload ? usage.reads : usage.writes;
+             for (const auto& region : regions)
+                 if (!ranges.image_copy(memory, region, image_state->format)) return false;
+             (upload ? usage.writes : usage.reads).add(image_state->range);
+-            if (upload) vkCmdCopyBufferToImage(cmd, b, i, dst_layout, q.count, regions.data());
+-            else if (!read_image(*image_state, src_layout, b, regions)) return false;
++            if (!copy_image(*image_state, upload ? dst_layout : src_layout, *b, upload, regions)) return false;
+         } else {
+             auto src = image(q.src), dst = image(q.dst);
+             if (!src || !dst) return false;

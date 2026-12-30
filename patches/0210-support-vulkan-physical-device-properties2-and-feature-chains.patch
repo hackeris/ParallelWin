@@ -1,0 +1,246 @@
+diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
+--- a/driver/vulkan/icd_dll.cpp
++++ b/driver/vulkan/icd_dll.cpp
+@@ -161,7 +161,7 @@
+ };
+ 
+ struct InstanceObject : DispatchableObject {
+-    bool surface = false, win32 = false, swapchain = false;
++    bool surface = false, win32 = false, swapchain = false, properties2 = false;
+     std::once_flag probe;
+     std::vector<std::unique_ptr<DispatchableObject>> physicals;
+ };
+@@ -410,6 +410,12 @@
+ #include "icd_descriptors.hpp"
+ #include "icd_wsi.hpp"
+ 
++constexpr VkExtensionProperties instance_exts[] = {
++    {"VK_KHR_surface", 25},
++    {"VK_KHR_win32_surface", 6},
++    {"VK_KHR_get_physical_device_properties2", 2},
++};
++
+ VkResult VKAPI_CALL pnt_vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
+     if (!pApiVersion) return VK_ERROR_INITIALIZATION_FAILED;
+     *pApiVersion = kGuestApiVersion;
+@@ -430,7 +436,7 @@
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateInstanceExtensionProperties(const char* layer, uint32_t* count, VkExtensionProperties* out) {
+     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+-    return wsi::enumerate(count, out, wsi::instance_exts, std::size(wsi::instance_exts));
++    return wsi::enumerate(count, out, instance_exts, std::size(instance_exts));
+ }
+ 
+ VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* count,
+@@ -446,11 +452,12 @@
+     *pInstance = nullptr;
+     // PocketNT's direct ICD probes request default creation with null create info.
+     if (ci && ci->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
+-    bool surface = false, win32 = false;
++    bool surface = false, win32 = false, properties2 = false;
+     for (uint32_t i = 0; ci && i < ci->enabledExtensionCount; ++i) {
+         const char* name = ci->ppEnabledExtensionNames ? ci->ppEnabledExtensionNames[i] : nullptr;
+-        if (name && !std::strcmp(name, wsi::instance_exts[0].extensionName)) surface = true;
+-        else if (name && !std::strcmp(name, wsi::instance_exts[1].extensionName)) win32 = true;
++        if (name && !std::strcmp(name, instance_exts[0].extensionName)) surface = true;
++        else if (name && !std::strcmp(name, instance_exts[1].extensionName)) win32 = true;
++        else if (name && !std::strcmp(name, instance_exts[2].extensionName)) properties2 = true;
+         else return VK_ERROR_EXTENSION_NOT_PRESENT;
+     }
+     if (win32 && !surface) return VK_ERROR_EXTENSION_NOT_PRESENT;
+@@ -459,6 +466,7 @@
+     inst->remote_handle = 1;
+     inst->surface = surface;
+     inst->win32 = win32;
++    inst->properties2 = properties2;
+     *pInstance = inst;
+     return VK_SUCCESS;
+ }
+@@ -697,6 +705,8 @@
+     *pCount = copy;
+ }
+ 
++#include "icd_properties.hpp"
++
+ VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfoAbi* ci, const void*, VkInstance* pDevice) {
+     if (!pd || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
+     *pDevice = nullptr;
+@@ -710,11 +720,6 @@
+             if (!wsi::support(pd, caps)) return VK_ERROR_DEVICE_LOST;
+             if (!caps.formats) return VK_ERROR_EXTENSION_NOT_PRESENT;
+         }
+-        // The loader may insert its own device create records (sType 48).
+-        // No extension feature structures are supported by this ICD.
+-        struct Chain { uint32_t sType; const Chain* pNext; };
+-        for (auto* p = static_cast<const Chain*>(ci->pNext); p; p = p->pNext)
+-            if (p->sType != 48) return VK_ERROR_FEATURE_NOT_PRESENT;
+         if (ci->queueCreateInfoCount != 1 || !ci->pQueueCreateInfos) return VK_ERROR_INITIALIZATION_FAILED;
+         const auto& q = ci->pQueueCreateInfos[0];
+         if (q.flags || q.queueFamilyIndex || q.queueCount != 1) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -723,7 +728,7 @@
+     if (!c) return VK_ERROR_DEVICE_LOST;
+     pntvk::CreateDeviceReq req{};
+     req.physical = handle_of(pd);
+-    if (ci && ci->pEnabledFeatures) std::memcpy(&req.features, ci->pEnabledFeatures, sizeof(req.features));
++    if (ci && !feature_chain::requested(*ci, instance && instance->properties2, req.features)) return VK_ERROR_FEATURE_NOT_PRESENT;
+     pntvk::CreateDeviceReply reply{};
+     pntvk::u32 written = 0;
+     if (!c->query(pntvk::Op::CreateDevice, &req, sizeof(req), &reply, sizeof(reply), &written) ||
+@@ -1540,6 +1545,22 @@
+ 
+ PFN_vkVoidFunction lookup_physical(InstanceObject* instance, const char* name) {
+     if (!name) return nullptr;
++    if (instance && instance->properties2) {
++        if (std::strcmp(name, "vkGetPhysicalDeviceFeatures2KHR") == 0)
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceFeatures2KHR);
++        if (std::strcmp(name, "vkGetPhysicalDeviceProperties2KHR") == 0)
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceProperties2KHR);
++        if (std::strcmp(name, "vkGetPhysicalDeviceFormatProperties2KHR") == 0)
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceFormatProperties2KHR);
++        if (std::strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2KHR") == 0)
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceImageFormatProperties2KHR);
++        if (std::strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties2KHR") == 0)
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceQueueFamilyProperties2KHR);
++        if (std::strcmp(name, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0)
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceMemoryProperties2KHR);
++        if (std::strcmp(name, "vkGetPhysicalDeviceSparseImageFormatProperties2KHR") == 0)
++            return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSparseImageFormatProperties2KHR);
++    }
+     if (std::strcmp(name, "vkCreateDevice") == 0)
+         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDevice);
+     if (std::strcmp(name, "vkEnumerateDeviceLayerProperties") == 0)
+diff --git a/driver/vulkan/icd_properties.hpp b/driver/vulkan/icd_properties.hpp
+new file mode 100644
+--- /dev/null
++++ b/driver/vulkan/icd_properties.hpp
+@@ -0,0 +1,119 @@
++// VK_KHR_get_physical_device_properties2. Keep the caller's sType, pNext
++// and unrecognized output structures intact. The base values always come
++// from the same filtered device as the original Vulkan 1.0 queries.
++struct VkPhysicalDeviceFeatures2Abi {
++    uint32_t sType;
++    void* pNext;
++    VkPhysicalDeviceFeatures features;
++};
++struct VkPhysicalDeviceProperties2Abi {
++    uint32_t sType;
++    void* pNext;
++    VkPhysicalDeviceProperties properties;
++};
++struct VkFormatProperties2Abi {
++    uint32_t sType;
++    void* pNext;
++    pntvk::FormatProperties formatProperties;
++};
++struct VkPhysicalDeviceImageFormatInfo2Abi {
++    uint32_t sType;
++    const void* pNext;
++    uint32_t format, type, tiling, usage, flags;
++};
++struct VkImageFormatProperties2Abi {
++    uint32_t sType;
++    void* pNext;
++    pntvk::ImageFormatProperties imageFormatProperties;
++};
++struct VkQueueFamilyProperties2Abi {
++    uint32_t sType;
++    void* pNext;
++    VkQueueFamilyProperties queueFamilyProperties;
++};
++struct VkPhysicalDeviceMemoryProperties2Abi {
++    uint32_t sType;
++    void* pNext;
++    VkPhysicalDeviceMemoryProperties memoryProperties;
++};
++
++namespace feature_chain {
++constexpr uint32_t loader_device = 48, features2 = 1000059000;
++constexpr uint32_t shader_draw_parameters = 1000063000, descriptor_indexing = 1000161001;
++
++struct Header {
++    uint32_t sType;
++    void* pNext;
++};
++
++// These extensions are not advertised. Apps can query their flags, then
++// reuse the same zeroed feature chain when creating a device. Neither a
++// disabled feature nor a loader record is a request to enable an extension.
++size_t disabled_bytes(uint32_t type) {
++    switch (type) {
++    case shader_draw_parameters: return sizeof(VkBool32);
++    case descriptor_indexing: return 20 * sizeof(VkBool32);
++    default: return 0;
++    }
++}
++
++bool requested(const VkDeviceCreateInfoAbi& ci, bool allow_features2, pntvk::PhysicalDeviceFeaturesPayload& out) {
++    auto* core = ci.pEnabledFeatures;
++    for (auto* node = static_cast<const Header*>(ci.pNext); node; node = static_cast<const Header*>(node->pNext)) {
++        if (node->sType == loader_device) continue;
++        if (node->sType == features2) {
++            if (!allow_features2 || core) return false;
++            core = &reinterpret_cast<const VkPhysicalDeviceFeatures2Abi*>(node)->features;
++            continue;
++        }
++        const auto bytes = disabled_bytes(node->sType);
++        const auto* flags = reinterpret_cast<const uint8_t*>(node) + sizeof(Header);
++        if (!bytes || std::any_of(flags, flags + bytes, [](uint8_t v) { return v != 0; })) return false;
++    }
++    if (core) std::memcpy(&out, core, sizeof(out));
++    return true;
++}
++}  // namespace feature_chain
++
++void VKAPI_CALL pnt_vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2Abi* out) {
++    if (!out) return;
++    pnt_vkGetPhysicalDeviceFeatures(pd, &out->features);
++    using namespace feature_chain;
++    for (auto* node = static_cast<Header*>(out->pNext); node; node = static_cast<Header*>(node->pNext))
++        if (auto bytes = disabled_bytes(node->sType))
++            std::memset(reinterpret_cast<uint8_t*>(node) + sizeof(Header), 0, bytes);
++}
++
++void VKAPI_CALL pnt_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceProperties2Abi* out) {
++    if (out) pnt_vkGetPhysicalDeviceProperties(pd, &out->properties);
++}
++
++void VKAPI_CALL pnt_vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice pd, uint32_t format,
++                                                            VkFormatProperties2Abi* out) {
++    if (out) pnt_vkGetPhysicalDeviceFormatProperties(pd, format, &out->formatProperties);
++}
++
++VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice pd,
++        const VkPhysicalDeviceImageFormatInfo2Abi* info, VkImageFormatProperties2Abi* out) {
++    if (!info || !out) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    return pnt_vkGetPhysicalDeviceImageFormatProperties(pd, info->format, info->type, info->tiling,
++                                                        info->usage, info->flags, &out->imageFormatProperties);
++}
++
++void VKAPI_CALL pnt_vkGetPhysicalDeviceQueueFamilyProperties2KHR(VkPhysicalDevice pd, uint32_t* count,
++                                                                 VkQueueFamilyProperties2Abi* out) {
++    if (!count) return;
++    if (!out) return pnt_vkGetPhysicalDeviceQueueFamilyProperties(pd, count, nullptr);
++    // The bridge exposes a single unified family.
++    *count = std::min(*count, 1u);
++    if (*count) pnt_vkGetPhysicalDeviceQueueFamilyProperties(pd, count, &out->queueFamilyProperties);
++}
++
++void VKAPI_CALL pnt_vkGetPhysicalDeviceMemoryProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2Abi* out) {
++    if (out) pnt_vkGetPhysicalDeviceMemoryProperties(pd, &out->memoryProperties);
++}
++
++void VKAPI_CALL pnt_vkGetPhysicalDeviceSparseImageFormatProperties2KHR(VkPhysicalDevice, const void*,
++                                                                       uint32_t* count, void*) {
++    if (count) *count = 0;  // same non-sparse images as the original query
++}
+diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
+--- a/driver/vulkan/icd_wsi.hpp
++++ b/driver/vulkan/icd_wsi.hpp
+@@ -16,7 +16,6 @@
+ constexpr u32 kIdentity = 1, kOpaque = 1, kFifo = 2, kSrgbNonlinear = 0;
+ constexpr u32 kTransferSrc = 1, kTransferDst = 2;
+ constexpr u32 kMinImages = 2, kMaxImages = 4;
+-constexpr VkExtensionProperties instance_exts[] = {{"VK_KHR_surface", 25}, {"VK_KHR_win32_surface", 6}};
+ constexpr VkExtensionProperties device_ext{"VK_KHR_swapchain", 70};
+ 
+ struct Extent { u32 width, height; };

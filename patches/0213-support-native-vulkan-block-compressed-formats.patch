@@ -1,0 +1,133 @@
+diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -42,6 +42,20 @@
+ }
+ 
+ static_assert(sizeof(VkPhysicalDeviceFeatures) == sizeof(PhysicalDeviceFeaturesPayload));
++
++// A compression feature guarantees these optimal tiling capabilities for
++// every member. Some implementations have only a subset. Applications can
++// still query and use those formats individually even with the flag clear.
++static bool compression_family(VkPhysicalDevice pd, VkFormat first, VkFormat last) {
++    constexpr auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
++        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
++    for (u32 i = first; i <= u32(last); ++i) {
++        VkFormatProperties properties{};
++        vkGetPhysicalDeviceFormatProperties(pd, VkFormat(i), &properties);
++        if ((properties.optimalTilingFeatures & required) != required) return false;
++    }
++    return true;
++}
+ 
+ // Expose a feature only when its complete path is present in the bridge.
+ // Other core features remain false even if the host driver advertises them.
+@@ -59,6 +73,12 @@
+     supported.depthBounds = native.depthBounds;
+     supported.alphaToOne = native.alphaToOne;
+     supported.samplerAnisotropy = native.samplerAnisotropy;
++    supported.textureCompressionBC = native.textureCompressionBC &&
++        compression_family(device, VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK);
++    supported.textureCompressionETC2 = native.textureCompressionETC2 &&
++        compression_family(device, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_EAC_R11G11_SNORM_BLOCK);
++    supported.textureCompressionASTC_LDR = native.textureCompressionASTC_LDR &&
++        compression_family(device, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+     supported.shaderSampledImageArrayDynamicIndexing = native.shaderSampledImageArrayDynamicIndexing;
+     supported.occlusionQueryPrecise = native.occlusionQueryPrecise;
+     return supported;
+@@ -372,11 +392,16 @@
+     }
+ 
+     // Filter both resource queries through the same set of bridge features.
+-    // Do not assume shaderStorageImageExtendedFormats or compression.
++    // Compressed images retain their native encoding and format capabilities.
+     static FormatProperties format_properties(const PhysicalDeviceState& pd, u32 format) {
+-        if (!format || format > VK_FORMAT_D32_SFLOAT_S8_UINT) return {};
++        if (!format || format > VK_FORMAT_ASTC_12x12_SRGB_BLOCK) return {};
+         VkFormatProperties p{};
+         vkGetPhysicalDeviceFormatProperties(pd.device, VkFormat(format), &p);
++        if (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK) {
++            constexpr auto sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
++                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
++            return {p.linearTilingFeatures & sampled, p.optimalTilingFeatures & sampled, 0};
++        }
+         VkFormatFeatureFlags images = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+             VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
+--- a/driver/vulkan/memory_use.hpp
++++ b/driver/vulkan/memory_use.hpp
+@@ -41,6 +41,26 @@
+     }
+ }
+ 
++// Vulkan 1.0 assigns consecutive format pairs (UNORM/SRGB, UNORM/SNORM,
++// or UFLOAT/SFLOAT) the same compressed texel block footprint.
++struct TexelBlock { u32 width, height, bytes; };
++
++inline TexelBlock compressed_block(VkFormat format) {
++    constexpr u32 first = VK_FORMAT_BC1_RGB_UNORM_BLOCK, last = VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
++    constexpr TexelBlock pairs[] = {
++        // BC1 RGB, BC1 RGBA, BC2, BC3, BC4, BC5, BC6H, BC7
++        {4,4,8}, {4,4,8}, {4,4,16}, {4,4,16}, {4,4,8}, {4,4,16}, {4,4,16}, {4,4,16},
++        // ETC2 RGB, RGB+A1, RGBA, EAC R, RG
++        {4,4,8}, {4,4,8}, {4,4,16}, {4,4,8}, {4,4,16},
++        // ASTC LDR
++        {4,4,16}, {5,4,16}, {5,5,16}, {6,5,16}, {6,6,16}, {8,5,16}, {8,6,16}, {8,8,16},
++        {10,5,16}, {10,6,16}, {10,8,16}, {10,10,16}, {12,10,16}, {12,12,16},
++    };
++    static_assert(std::size(pairs) * 2 == last - first + 1);
++    if (u32(format) < first || u32(format) > last) return {};
++    return pairs[(u32(format) - first) / 2];
++}
++
+ struct AccessRanges {
+     std::vector<MemorySlice> spans;
+ 
+@@ -61,19 +81,40 @@
+     // readback the padding belongs to the app, not to the transfer.
+     bool image_copy(MemorySlice buffer, const VkBufferImageCopy& copy, VkFormat format) {
+         if (!buffer.memory) return true;
+-        const u64 unit = copy_texel_bytes(format, copy.imageSubresource.aspectMask);
+-        const u64 width = copy.imageExtent.width, rows = copy.imageExtent.height;
++        u64 width = copy.imageExtent.width, rows = copy.imageExtent.height;
+         const u64 slices = u64(copy.imageExtent.depth) * copy.imageSubresource.layerCount;
+-        const u64 stride = copy.bufferRowLength ? copy.bufferRowLength : width;
+-        const u64 height = copy.bufferImageHeight ? copy.bufferImageHeight : rows;
++        u64 stride = copy.bufferRowLength, height = copy.bufferImageHeight;
++        u64 unit;
++        if (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK) {
++            // Row length and image height are in texels, even when compressed.
++            // Partial edge blocks and the smallest mips still occupy a full block.
++            const auto block = compressed_block(format);
++            if (!block.bytes || copy.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
++                copy.bufferOffset % block.bytes || stride % block.width || height % block.height) return false;
++            width = (width + block.width - 1) / block.width;
++            rows = (rows + block.height - 1) / block.height;
++            stride /= block.width;
++            height /= block.height;
++            unit = block.bytes;
++        } else {
++            unit = copy_texel_bytes(format, copy.imageSubresource.aspectMask);
++        }
++        if (!stride) stride = width;
++        if (!height) height = rows;
+         if (!unit || !width || !rows || !slices || stride < width || height < rows) return false;
+         const u64 bytes = buffer.end - buffer.begin;
+         if (copy.bufferOffset > bytes) return false;
+         const u64 room = (bytes - copy.bufferOffset) / unit;
+         if (width > room || rows - 1 > (room - width) / stride ||
+             slices - 1 > ((room - width) / stride - (rows - 1)) / height) return false;
+-        if (width == stride && (rows == height || slices == 1)) {
+-            add(buffer.sub(copy.bufferOffset, unit * width * rows * slices));
++        if (width == stride) {
++            const u64 size = unit * width * rows;
++            if (rows == height || slices == 1) {
++                add(buffer.sub(copy.bufferOffset, size * slices));
++            } else {
++                for (u64 z = 0; z < slices; ++z)
++                    add(buffer.sub(copy.bufferOffset + z * height * stride * unit, size));
++            }
+             return true;
+         }
+         for (u64 z = 0; z < slices; ++z)
