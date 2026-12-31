@@ -1,0 +1,426 @@
+diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
+--- a/kernel/src/file.hpp
++++ b/kernel/src/file.hpp
+@@ -21,6 +21,7 @@
+ 
+ enum class Device : u8 { Disk, Null, Pipe, Console, Random, Ksec, Afd, Nsi, Mount, CmNotify, Pcw, ConDrv, Sound, Android, Mmcss, Redirector, Filters, Pad };
+ 
++enum class Account : u8;
+ struct Call;
+ struct PipeInstance;
+ struct Endpoint;
+@@ -43,6 +44,7 @@
+     u32 access = 0;
+     u32 options = 0;
+     bool delete_on_close = false;
++    Account pipe_owner{};               // captured when the pipe was created
+     bool pipe_dir = false;               // \Device\NamedPipe\ itself
+     std::shared_ptr<PipeInstance> pipe;  // the server end of a named pipe instance
+     bool messages = false;               // a pipe that keeps messages apart
+@@ -110,6 +112,7 @@
+ NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::shared_ptr<File>& out);
+ bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& s);
+ // Named server ends use a transfer channel in place of the file descriptor.
++Account pipe_creator_account(u64 descriptor);
+ bool pipe_encode(const File& f, std::string& data, int& channel);
+ bool pipe_decode(File& f, const std::string& data);
+ std::u16string pipe_name(const File& f);  // from the backslash on, which is all that an anonymous one has
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -72,6 +72,7 @@
+ struct PipeInstance {
+     std::mutex mu;
+     PipeState state = PipeState::Listening;
++    Account owner = Account::User;
+     std::string address;   // of the instance; empty for an anonymous pipe
+     int marker = -1;       // holds that address
+     int client_fd = -1;    // an anonymous pipe's other end, until it is opened
+@@ -96,18 +97,21 @@
+ std::mutex g_anonymous_mu;
+ std::map<std::u16string, std::weak_ptr<PipeInstance>> g_anonymous;
+ 
+-std::string address_base(const std::u16string& name) {
+-    // Both ends use the shared session identity, including on hosts that deny fstat on the session descriptor.
+-    const u64 session = win32k::session_id();
++u64 pipe_key(const std::u16string& name) {
+     std::u16string upper = upcase(name);
+     // Other names of the pipe of lsass, as the registry has them for the driver (Services\Npfs\Aliases).
+     for (const char16_t* alias : {u"LSARPC", u"SAMR", u"NETLOGON"})
+         if (upper == alias) upper = u"LSASS";
+     u64 h = 0xCBF29CE484222325;
+     for (char16_t ch : upper) h = (h ^ ch) * 0x100000001B3;
++    return h;
++}
++
++std::string address_base(u64 key) {
++    // Both ends use the shared session identity, including on hosts that deny fstat on the session descriptor.
+     char buf[80];
+-    std::snprintf(buf, sizeof buf, "pocketnt-pipe.%llx.%016llx.", static_cast<unsigned long long>(session),
+-                  static_cast<unsigned long long>(h));
++    std::snprintf(buf, sizeof buf, "pocketnt-pipe.%llx.%016llx.", static_cast<unsigned long long>(win32k::session_id()),
++                  static_cast<unsigned long long>(key));
+     return buf;
+ }
+ 
+@@ -136,46 +140,36 @@
+     return s < 0 && errno == EADDRINUSE;
+ }
+ 
+-// The names of the session's pipes, for who lists them: an address has only a hash of one. A name stays when its pipe is gone, until
+-// its place is needed.
++// One entry for each pipe name, preserved while any instance reserves an
++// address. The key crosses the same case and alias boundaries as the socket.
+ struct PipeNames {
++    struct Name {
++        win32k::sstring text;
++        Account owner;
++        u32 slots;  // one past the highest reserved index, including gaps
++    };
+     win32k::ShmLock lock;
+-    u32 count = 0;
+-    struct Name {
+-        u16 length;
+-        char16_t text[256];
+-    } names[512];
++    win32k::smap<u64, Name> names;
++    size_t next_prune = 512;
+ };
+ 
+-u32 instances(const std::u16string& name) {
+-    const std::string base = address_base(name);
++PipeNames& pipe_names() { return win32k::shared_state<PipeNames>(win32k::SLOT_PIPES); }
++
++u32 instances(u64 key, u32 slots) {
++    const std::string base = address_base(key);
+     u32 n = 0;
+-    for (u32 i = 0, missing = 0; i < kMaxInstances && missing < 4; ++i) address_taken(base + std::to_string(i)) ? (++n, missing = 0) : ++missing;
++    for (u32 i = 0; i < slots; ++i)
++        if (address_taken(base + std::to_string(i))) ++n;
+     return n;
+ }
+ 
+-void remember_name(const std::u16string& name) {
+-    if (name.empty() || name.size() > 256) return;
+-    PipeNames& all = win32k::shared_state<PipeNames>(win32k::SLOT_PIPES);
+-    const std::u16string up = upcase(name);
+-    all.lock.lock();
+-    const auto text = [&](u32 i) { return std::u16string(all.names[i].text, all.names[i].length); };
+-    u32 at = 0;
+-    while (at < all.count && (all.names[at].length != name.size() || upcase(text(at)) != up)) ++at;
+-    if (at < all.count && instances(name) > 1) {  // it stays as its first instance has it
+-        all.lock.unlock();
+-        return;
+-    }
+-    if (at == std::size(all.names)) {
+-        at = 0;
+-        while (at < all.count && instances(text(at))) ++at;
+-    }
+-    if (at < std::size(all.names)) {
+-        std::memcpy(all.names[at].text, name.data(), name.size() * 2);
+-        all.names[at].length = static_cast<u16>(name.size());
+-        all.count = std::max(all.count, at + 1);
+-    }
+-    all.lock.unlock();
++// The caller holds the names lock when reserving the marker. Publish the
++// owner before the listener becomes reachable by clients in other processes.
++void remember_name(PipeNames& all, u64 key, const std::u16string& name, Account owner, u32 slots) {
++    all.names.insert_or_assign(key, PipeNames::Name{win32k::sstr(name), owner, slots});
++    if (all.names.size() < all.next_prune) return;
++    std::erase_if(all.names, [](const auto& entry) { return !instances(entry.first, entry.second.slots); });
++    all.next_prune = all.names.size() + 512;
+ }
+ 
+ void size_buffers(int fd, bool messages) {
+@@ -221,7 +215,7 @@
+ // An instance from another process does not hold its address: a later one may have it by now. Clients look at all of them.
+ bool own_address(PipeInstance& p, const std::u16string& name) {
+     if (p.marker >= 0) return true;
+-    const std::string base = address_base(name);
++    const std::string base = address_base(pipe_key(name));
+     for (u32 i = 0; i < kMaxInstances; ++i) {
+         const std::string address = base + std::to_string(i);
+         int s = bound_socket(SOCK_DGRAM, address);
+@@ -523,21 +517,28 @@
+ }  // namespace
+ 
+ std::vector<std::pair<std::u16string, u32>> pipe_list() {
+-    PipeNames& all = win32k::shared_state<PipeNames>(win32k::SLOT_PIPES);
++    auto& all = pipe_names();
+     std::vector<std::pair<std::u16string, u32>> found;
+-    all.lock.lock();
+-    for (u32 i = 0; i < all.count; ++i) found.push_back({std::u16string(all.names[i].text, all.names[i].length), 0});
+-    all.lock.unlock();
+-    for (auto& [name, n] : found) n = instances(name);
++    {
++        std::lock_guard lk(all.lock);
++        found.reserve(all.names.size());
++        for (const auto& [key, entry] : all.names)
++            found.emplace_back(win32k::str(entry.text), entry.slots);
++    }
++    for (auto& [name, n] : found) n = instances(pipe_key(name), n);
+     std::erase_if(found, [](const auto& p) { return !p.second; });
+     return found;
+ }
+ 
+-static NTSTATUS connect_named_pipe(const std::string& base, const std::u16string& name, u32 access, u32 options,
++static NTSTATUS connect_named_pipe(u64 key, const std::u16string& name, u32 access, u32 options,
+                                    std::shared_ptr<File>& out) {
++    const std::string base = address_base(key);
++    auto& all = pipe_names();
++    std::unique_lock lk(all.lock);
++    const auto metadata = all.names.find(key);
++    const u32 slots = metadata == all.names.end() ? 4 : metadata->second.slots;
+     bool any = false;
+-    u32 missing = 0;
+-    for (u32 i = 0; i < kMaxInstances && missing < 4; ++i) {
++    for (u32 i = 0; i < slots; ++i) {
+         std::string address = base + std::to_string(i);
+         for (int type : {SOCK_STREAM, SOCK_SEQPACKET}) {
+             int s = ::socket(AF_UNIX, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+@@ -545,16 +546,18 @@
+             sockaddr_un a;
+             socklen_t n = fill_address(a, address + "+");
+             if (::connect(s, reinterpret_cast<sockaddr*>(&a), n) == 0) {
++                const Account owner = metadata == all.names.end() ? Account::User : metadata->second.owner;
++                lk.unlock();
+                 fcntl(s, F_SETFL, 0);
+                 size_buffers(s, type == SOCK_SEQPACKET);
+                 out = pipe_file(s, name, options, type == SOCK_SEQPACKET);
++                out->pipe_owner = owner;
+                 out->access = access;
+                 return st::SUCCESS;
+             }
+             ::close(s);
+         }
+-        if (address_taken(address)) any = true, missing = 0;
+-        else ++missing;
++        if (address_taken(address)) any = true;
+     }
+     return any ? PIPE_NOT_AVAILABLE : st::OBJECT_NAME_NOT_FOUND;  // all busy: WaitNamedPipe, then again
+ }
+@@ -574,14 +577,15 @@
+             g_anonymous.erase(it);
+             if (!inst || inst->client_fd < 0) return PIPE_NOT_AVAILABLE;
+             out = pipe_file(std::exchange(inst->client_fd, -1), name, options, inst->messages);
++            out->pipe_owner = inst->owner;
+             out->access = access;
+             return st::SUCCESS;
+         }
+     }
+-    const std::string base = address_base(name);
++    const u64 key = pipe_key(name);
+     auto& listeners = win32k::pipe_listeners();
+     u32 seen = listeners.seq.load(std::memory_order_acquire);
+-    NTSTATUS status = connect_named_pipe(base, name, access, options, out);
++    NTSTATUS status = connect_named_pipe(key, name, access, options, out);
+     // Workstation starts on demand. Read the generation before checking the
+     // listener so one created during connect or the request cannot be missed.
+     static std::atomic<bool> gave_up{false};
+@@ -593,7 +597,7 @@
+     for (u64 now = win32k::now_ms(); now < end; now = win32k::now_ms()) {
+         listeners.wait(seen, end - now);
+         seen = listeners.seq.load(std::memory_order_acquire);
+-        status = connect_named_pipe(base, name, access, options, out);
++        status = connect_named_pipe(key, name, access, options, out);
+         if (status != st::OBJECT_NAME_NOT_FOUND) return status;
+     }
+     gave_up.store(true, std::memory_order_relaxed);
+@@ -616,6 +620,8 @@
+ 
+     bool messages = c.arg32(7) & 1;
+     auto inst = std::make_shared<PipeInstance>();
++    const u64 attributes = c.arg(2);
++    inst->owner = pipe_creator_account(attributes ? gp<ObjectAttributes>(attributes)->SecurityDescriptor : 0);
+     inst->messages = messages;
+     inst->max_instances = c.arg32(10);
+     inst->in_quota = c.arg32(11);
+@@ -634,17 +640,31 @@
+         std::erase_if(g_anonymous, [](auto& e) { return e.second.expired(); });
+         g_anonymous[name] = inst;
+     } else {
+-        std::string base = address_base(name);
+-        bool only = c.arg32(5) == 2;  // FILE_CREATE: the first instance or none
+-        u32 limit = only ? 1 : std::min(inst->max_instances, kMaxInstances);
+-        for (u32 i = 0; i < limit && inst->marker < 0; ++i) {
+-            inst->address = base + std::to_string(i);
+-            inst->marker = bound_socket(SOCK_DGRAM, inst->address);
+-            if (inst->marker < 0 && errno != EADDRINUSE) return st::INSUFFICIENT_RESOURCES;
+-            // Its maker may have handed that instance on and closed it. It listens all the same.
+-            if (inst->marker >= 0 && listens(inst->address)) ::close(std::exchange(inst->marker, -1));
+-        }
+-        if (inst->marker < 0) return only ? st::ACCESS_DENIED : INSTANCE_NOT_AVAILABLE;
++        const u64 key = pipe_key(name);
++        const std::string base = address_base(key);
++        {
++            auto& all = pipe_names();
++            std::lock_guard lk(all.lock);
++            const auto entry = all.names.find(key);
++            const bool exists = entry != all.names.end() && instances(key, entry->second.slots);
++            bool only = c.arg32(5) == 2;  // FILE_CREATE: the first instance or none
++            u32 limit = only ? 1 : std::min(inst->max_instances, kMaxInstances);
++            u32 slots = 0;
++            for (; slots < limit && inst->marker < 0; ++slots) {
++                inst->address = base + std::to_string(slots);
++                inst->marker = bound_socket(SOCK_DGRAM, inst->address);
++                if (inst->marker < 0 && errno != EADDRINUSE) return st::INSUFFICIENT_RESOURCES;
++                // Its maker may have handed that instance on and closed it. It listens all the same.
++                if (inst->marker >= 0 && listens(inst->address)) ::close(std::exchange(inst->marker, -1));
++            }
++            if (inst->marker < 0) return only ? st::ACCESS_DENIED : INSTANCE_NOT_AVAILABLE;
++            if (exists) {
++                inst->owner = entry->second.owner;
++                entry->second.slots = std::max(entry->second.slots, slots);
++            } else {
++                remember_name(all, key, name, inst->owner, slots);
++            }
++        }
+         // RPC keeps an instance that can neither be read nor written, so that the name stays its own. No client is to get it.
+         if (c.arg32(1) & (0xC0000000 | 0x10000000 | 0x02000000 | 0x3)) {
+             fd = listener(inst->address, messages);
+@@ -654,12 +674,12 @@
+             inst->state = PipeState::Disconnected;
+         }
+         if (fd < 0) return st::INSUFFICIENT_RESOURCES;
+-        remember_name(name);
+         pipe_writes();  // made here, before anybody needs it under a lock
+     }
+     auto f = pipe_file(fd, name, c.arg32(6), messages);
+     f->read_messages = c.arg32(8) & 1;
+     f->pipe = inst;
++    f->pipe_owner = inst->owner;
+     f->access = c.arg32(1);
+     u64 attrs = c.arg(2);
+     put_word(c.arg(0), handles().insert(f, c.arg32(1), attrs ? gp<ObjectAttributes>(attrs)->Attributes : 0));
+@@ -721,7 +741,8 @@
+     channel = -1;
+     data.clear();
+     if (!f.sock) return true;
+-    char head[3] = {'p', static_cast<char>('0' + f.messages), static_cast<char>('0' + f.read_messages)};
++    const char head[] = {'p', static_cast<char>('0' + f.messages), static_cast<char>('0' + f.read_messages),
++                         static_cast<char>('0' + static_cast<u8>(f.pipe_owner))};
+     std::string server = "-";
+     if (f.pipe) {
+         auto& pipe = *f.pipe;
+@@ -745,19 +766,22 @@
+             channel = sv[1];
+         }
+     }
+-    data = std::string(head, 3) + server + '\n' + narrow(f.nt_path) + '\n' + f.rest;
++    data = std::string(head, sizeof head) + server + '\n' + narrow(f.nt_path) + '\n' + f.rest;
+     return true;
+ }
+ 
+ bool pipe_decode(File& f, const std::string& s) {
+     if (s.size() < 3 || s[0] != 'p') return true;  // a descriptor of the host's
+-    size_t end = s.find('\n', 3);
+-    const bool server = end != std::string::npos && s[3] != '-';
++    if (s.size() < 5 || s[3] < '0' || s[3] > '0' + static_cast<u8>(Account::NetworkService)) return false;
++    f.pipe_owner = static_cast<Account>(s[3] - '0');
++    size_t end = s.find('\n', 4);
++    const bool server = end != std::string::npos && s[4] != '-';
+     if (server) {
+         f.pipe = std::make_shared<PipeInstance>();
+         auto& pipe = *f.pipe;
+-        pipe.state = static_cast<PipeState>(s[3] - '0');
+-        pipe.address = s.substr(4, end - 4);
++        pipe.owner = f.pipe_owner;
++        pipe.state = static_cast<PipeState>(s[4] - '0');
++        pipe.address = s.substr(5, end - 5);
+         pipe.messages = s[1] == '1';
+         if (!pipe.address.empty()) {
+             std::vector<int> fds;
+@@ -871,15 +895,20 @@
+     std::u16string name(gp<char16_t>(in + 14), std::min<u32>(*gp<u32>(in + 8), in_len - 14) / 2);
+     int64_t timeout = *gp<u8>(in + 12) ? *gp<int64_t>(in) : -500000;  // else the pipe's own: 50 ms
+     auto start = std::chrono::steady_clock::now();
+-    std::string base = address_base(name);
++    const u64 key = pipe_key(name);
++    const std::string base = address_base(key);
++    auto& all = pipe_names();
+     for (;;) {
++        u32 slots;
++        {
++            std::lock_guard lk(all.lock);
++            const auto entry = all.names.find(key);
++            slots = entry == all.names.end() ? 4 : entry->second.slots;
++        }
+         bool any = false;
+-        for (u32 i = 0, missing = 0; i < kMaxInstances && missing < 4; ++i) {
++        for (u32 i = 0; i < slots; ++i) {
+             std::string address = base + std::to_string(i);
+-            if (!address_taken(address)) {
+-                ++missing;
+-                continue;
+-            }
++            if (!address_taken(address)) continue;
+             any = true;
+             // Not one with somebody at the door already; there is no asking, so the client tries.
+             int s = bound_socket(SOCK_STREAM, address + "+");
+diff --git a/kernel/src/nt/security.cpp b/kernel/src/nt/security.cpp
+--- a/kernel/src/nt/security.cpp
++++ b/kernel/src/nt/security.cpp
+@@ -14,6 +14,7 @@
+ #include "../log.hpp"
+ #include "../syscall.hpp"
+ #include "../thread.hpp"
++#include "../vm.hpp"
+ #include "../win32k/session.hpp"
+ #include "token.hpp"
+ 
+@@ -104,10 +105,10 @@
+ constexpr u32 kAll = 0x1F01FF, kReadAndRun = 0x1200A9;
+ constexpr u8 kInherit = 3;  // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+ 
+-Descriptor default_descriptor() {
++Descriptor default_descriptor(Account owner = Account::User) {
+     Descriptor d;
+     alignas(4) u8 b[64] = {};
+-    d.owner.assign(reinterpret_cast<char*>(b), write_account_sid(reinterpret_cast<u64>(b), Account::User));
++    d.owner.assign(reinterpret_cast<char*>(b), write_account_sid(reinterpret_cast<u64>(b), owner));
+     d.group = d.owner;
+     d.dacl = make_dacl({{kAll, 1, {0}}}, kInherit);  // Everyone
+     d.control = kDaclPresent;
+@@ -195,6 +196,30 @@
+ 
+ }  // namespace
+ 
++Account pipe_creator_account(u64 sd) {
++    const Account creator = effective_token()->account;
++    if (!sd) return creator;
++    auto& memory = AddressSpace::get();
++    if (!memory.readable(sd, 4) || *gp<u8>(sd) != 1) return Account::User;
++    u64 owner;
++    if (*gp<u16>(sd + 2) & kSelfRelative) {
++        if (!memory.readable(sd + 4, sizeof(u32))) return Account::User;
++        const u32 offset = *gp<u32>(sd + 4);
++        owner = offset ? sd + offset : 0;
++    } else {
++        if (!memory.readable(sd + 8, sizeof(u64))) return Account::User;
++        owner = *gp<u64>(sd + 8);
++    }
++    // An ACL without an owner still gets the creator's default owner.
++    if (!owner) return creator;
++    alignas(4) u8 sid[64]{};
++    const auto size = write_account_sid(reinterpret_cast<u64>(sid), creator);
++    if (memory.readable(owner, size) && !std::memcmp(gp<void>(owner), sid, size)) return creator;
++    // Setting an owner different from the creator needs the security API's
++    // explicit owner support. Keep the existing default for that case.
++    return Account::User;
++}
++
+ void set_file_security(const std::string& path, u64 sd, u32 what) {
+     Descriptor d = descriptor_of(path), given = read_descriptor(sd);
+     if ((what & kOwner) && !given.owner.empty()) d.owner = given.owner;
+@@ -213,7 +238,10 @@
+ // NtQuerySecurityObject(Handle, SecurityInformation, Descriptor, Length, LengthNeeded)
+ NTSYS(NtQuerySecurityObject) {
+     if (!has_descriptor(c.arg(0))) return st::INVALID_HANDLE;
+-    Descriptor d = descriptor_of(path_of(c.arg(0)));
++    const auto object = handles().get(c.arg(0));
++    const auto* file = object && object->type == ObjType::File ? static_cast<File*>(object.get()) : nullptr;
++    Descriptor d = file && file->dev == Device::Pipe && !file->pipe_dir
++        ? default_descriptor(file->pipe_owner) : descriptor_of(path_of(c.arg(0)));
+     if (c.arg32(1) & kLabel) d.label = label_of(c.arg(0));
+     std::string sd = write_descriptor(d, c.arg32(1));
+     if (c.arg(4)) *gp<u32>(c.arg(4)) = static_cast<u32>(sd.size());

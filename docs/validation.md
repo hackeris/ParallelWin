@@ -193,7 +193,7 @@ done
 
 在三个架构上运行 [ServiceProfiles](../tests/service-profiles.cpp)，确认输出 `SERVICE_PROFILES_OK`。它核对 LocalService 和 NetworkService 的配置目录、AppData 和类注册表根键，再依次写入临时键，检查经另一账户、LocalSystem 和 `.DEFAULT` 路径都读不到该值。旧版共享树里的记录没有写入账户信息，升级时保留在 `.DEFAULT`，不复制到独立配置中。
 
-在测试 Windows 内依次运行三个架构的 [ServiceEnvironment](../tests/service-environment.cpp)。探针通过服务管理器为自身注册按需启动的临时服务，分别在 LocalService 和 NetworkService 下核对账户、配置目录、环境变量和当前用户注册表。每个账户分别测试默认配置和[只保留一项权限](https://learn.microsoft.com/windows/win32/api/winsvc/ns-winsvc-service_required_privileges_infow)的配置。`minimal=1` 时令牌应只含 `SeChangeNotifyPrivilege`。四次启动都应输出 `failures=0`、`cleanup=0`，最后输出 `SERVICE_ENVIRONMENT_OK`。
+在测试 Windows 内依次运行三个架构的 [ServiceEnvironment](../tests/service-environment.cpp)。探针通过服务管理器为自身注册按需启动的临时服务，分别在 LocalService 和 NetworkService 下核对账户、配置目录、环境变量和当前用户注册表。服务还创建一条使用默认描述符的命名管道。服务端、交互用户持有的客户端和继承客户端句柄的子进程都应读到创建账户，输出 `client-owner=1 inherited-owner=1`。每个账户分别测试默认配置和[只保留一项权限](https://learn.microsoft.com/windows/win32/api/winsvc/ns-winsvc-service_required_privileges_infow)的配置。`minimal=1` 时令牌应只含 `SeChangeNotifyPrivilege`。四次启动都应输出 `failures=0`、`cleanup=0`，最后输出 `SERVICE_ENVIRONMENT_OK`。
 
 [TokenPrivileges](../tests/token-privileges.cpp) 只在当前进程令牌的副本上测试[移除权限](https://learn.microsoft.com/windows/win32/api/securitybaseapi/nf-securitybaseapi-adjusttokenprivileges)和[创建受限令牌](https://learn.microsoft.com/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken)。重复复制后已移除的权限应保持缺失，原令牌应保持不变。三个架构都应输出 `TOKEN_REMOVALS_OK`。
 
@@ -203,7 +203,7 @@ done
 
 [MutantLifetime](../tests/mutant-lifetime.cpp) 测试无名互斥量。持锁线程退出后，等待方应收到一次 `WAIT_ABANDONED`，再次取得同一个锁时应返回 `WAIT_OBJECT_0`。探针分别检查单个对象等待、多选一等待和等待全部对象，成功时输出 `MUTANT_LIFETIME_OK`。
 
-运行 [PipeInherit](../tests/pipe-inherit.cpp) 时，父进程会在子进程继承管道后关闭原句柄。检查 `listening`、`connected` 和 `disconnected` 三行均为 `status=0`。子进程应能保留原实例的配额、创建第二个实例，并在重连后通过两个实例分别收发消息。子进程退出后父进程应能重新独占该名称。
+运行 [PipeInherit](../tests/pipe-inherit.cpp) 时，父进程会在子进程继承管道后关闭原句柄。检查 `listening`、`connected` 和 `disconnected` 三行均为 `status=0`。子进程应能保留原实例的配额、创建第二个实例，并在重连后通过两个实例分别收发消息。子进程退出后父进程应能重新独占该名称。另一个用例先创建七个同名实例并关闭前六个，检查剩余实例仍可等待并连接，输出 `PIPE_SURVIVING_INSTANCE status=0`。
 
 依次运行三个 [User32Init](../tests/user32-init.cpp) 探针。普通进程应能动态加载 USER32 和 OLE32，初始化 COM，在新线程创建并销毁隐藏窗口，收到窗口回调后输出 `USER32_INIT_OK`。受保护进程的启动还需要用系统服务单独验证，分别检查 DLL 初始化、服务状态和实际客户端调用。
 

@@ -2,8 +2,10 @@
 // A unique service is registered for this executable only and deleted at the end.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <aclapi.h>
 #include <userenv.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <string>
 
@@ -19,6 +21,86 @@ const Profile profiles[]{
 const Profile* current;
 wchar_t* serviceName;
 bool minimal;
+
+std::wstring pipePath(const wchar_t* name)
+{
+    return std::wstring(L"\\\\.\\pipe\\") + name;
+}
+
+bool ownerMatches(HANDLE pipe, WELL_KNOWN_SID_TYPE expected)
+{
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const auto rc = GetSecurityInfo(pipe, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                   &owner, nullptr, nullptr, nullptr, &descriptor);
+    const bool match = !rc && owner && IsWellKnownSid(owner, expected);
+    if (descriptor) LocalFree(descriptor);
+    return match;
+}
+
+DWORD checkServerPipe()
+{
+    const auto path = pipePath(serviceName);
+    HANDLE server = CreateNamedPipeW(path.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                                     PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+    if (server == INVALID_HANDLE_VALUE) return 0x800;
+    DWORD errors = ownerMatches(server, current->type) ? 0 : 0x1000;
+    OVERLAPPED connect{};
+    connect.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool connected = false;
+    if (connect.hEvent) {
+        connected = ConnectNamedPipe(server, &connect) != FALSE;
+        if (!connected) {
+            const DWORD error = GetLastError();
+            connected = error == ERROR_PIPE_CONNECTED;
+            if (error == ERROR_IO_PENDING) {
+                DWORD transferred = 0;
+                connected = WaitForSingleObject(connect.hEvent, 6000) == WAIT_OBJECT_0 &&
+                            GetOverlappedResult(server, &connect, &transferred, FALSE);
+                if (!connected) {
+                    CancelIo(server);
+                    GetOverlappedResult(server, &connect, &transferred, TRUE);
+                }
+            }
+        }
+        CloseHandle(connect.hEvent);
+    }
+    CloseHandle(server);
+    return errors | (connected ? 0 : 0x2000);
+}
+
+bool checkClientPipe(const std::wstring& image, const std::wstring& id, unsigned index)
+{
+    const auto path = pipePath(id.c_str());
+    SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 120; ++attempt) {
+        pipe = CreateFileW(path.c_str(), GENERIC_READ, 0, &inherit, OPEN_EXISTING, 0, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) break;
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PIPE_BUSY) break;
+        Sleep(50);
+    }
+    if (pipe == INVALID_HANDLE_VALUE) return false;
+    const bool client = ownerMatches(pipe, profiles[index].type);
+
+    auto command = L"\"" + image + L"\" --check-pipe-owner " +
+                   std::to_wstring(reinterpret_cast<UINT_PTR>(pipe)) + L" " + std::to_wstring(index);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION child{};
+    bool inherited = false;
+    if (CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &child)) {
+        DWORD status = 1;
+        inherited = WaitForSingleObject(child.hProcess, 6000) == WAIT_OBJECT_0 &&
+                    GetExitCodeProcess(child.hProcess, &status) && !status;
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+    }
+    CloseHandle(pipe);
+    std::printf("pipe client-owner=%d inherited-owner=%d\n", client, inherited);
+    return client && inherited;
+}
 
 DWORD inspect()
 {
@@ -86,7 +168,7 @@ void WINAPI run(DWORD, wchar_t**)
     status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     status.dwCurrentState = SERVICE_RUNNING;
     SetServiceStatus(handle, &status);
-    const DWORD errors = inspect();
+    const DWORD errors = inspect() | checkServerPipe();
     status.dwCurrentState = SERVICE_STOPPED;
     status.dwWin32ExitCode = errors ? ERROR_SERVICE_SPECIFIC_ERROR : NO_ERROR;
     status.dwServiceSpecificExitCode = errors;
@@ -121,6 +203,7 @@ bool launch(SC_HANDLE manager, const std::wstring& image, unsigned index, bool r
         }
     }
     const DWORD start = StartServiceW(service, 0, nullptr) ? 0 : GetLastError();
+    const bool pipe = !start && checkClientPipe(image, id, index);
     SERVICE_STATUS state{};
     bool stopped = false;
     for (int i = 0; i < 200; ++i) {
@@ -135,12 +218,19 @@ bool launch(SC_HANDLE manager, const std::wstring& image, unsigned index, bool r
     CloseServiceHandle(service);
     std::printf("account=%ls start=%lu stopped=%d win32=%lu failures=%lx cleanup=%lu minimal=%d\n",
                 p.name, start, stopped, state.dwWin32ExitCode, state.dwServiceSpecificExitCode, cleanup, restrictPrivileges);
-    return !start && stopped && !state.dwWin32ExitCode && !state.dwServiceSpecificExitCode && !cleanup;
+    return !start && pipe && stopped && !state.dwWin32ExitCode && !state.dwServiceSpecificExitCode && !cleanup;
 }
 }
 
 int wmain(int argc, wchar_t** argv)
 {
+    if (argc == 4 && !wcscmp(argv[1], L"--check-pipe-owner") &&
+        (!wcscmp(argv[3], L"0") || !wcscmp(argv[3], L"1"))) {
+        const auto pipe = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(std::wcstoull(argv[2], nullptr, 10)));
+        const bool ok = ownerMatches(pipe, profiles[argv[3][0] - L'0'].type);
+        CloseHandle(pipe);
+        return ok ? 0 : 1;
+    }
     if ((argc == 3 || (argc == 4 && !wcscmp(argv[3], L"minimal"))) &&
         (!wcscmp(argv[2], L"0") || !wcscmp(argv[2], L"1"))) {
         minimal = argc == 4;

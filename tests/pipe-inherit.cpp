@@ -135,6 +135,34 @@ int run(int state) {
     CloseHandle(reused);
     return 0;
 }
+
+bool surviving_instance() {
+    wchar_t path[100]{};
+    std::swprintf(path, 100, L"\\\\.\\pipe\\ParallelWin.Slots.%lu.%llu", GetCurrentProcessId(), GetTickCount64());
+    constexpr unsigned count = 7;
+    HANDLE slots[count]{};
+    unsigned created = 0;
+    for (; created < count; ++created) {
+        slots[created] = CreateNamedPipeW(path, PIPE_ACCESS_DUPLEX | (created ? 0 : FILE_FLAG_FIRST_PIPE_INSTANCE),
+                                         PIPE_TYPE_BYTE | PIPE_WAIT, count, 4096, 4096, 0, nullptr);
+        if (slots[created] == INVALID_HANDLE_VALUE) break;
+    }
+    if (created < count) {
+        while (created) CloseHandle(slots[--created]);
+        return false;
+    }
+    for (unsigned i = 0; i + 1 < count; ++i) CloseHandle(slots[i]);
+    HANDLE server = slots[count - 1];
+    HANDLE client = WaitNamedPipeW(path, timeout) ? send_value(path, first) : INVALID_HANDLE_VALUE;
+    DWORD value = 0, bytes = 0;
+    const bool connected = client != INVALID_HANDLE_VALUE &&
+                           (ConnectNamedPipe(server, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED);
+    const bool ok = connected && ReadFile(server, &value, sizeof value, &bytes, nullptr) &&
+                    bytes == sizeof value && value == first;
+    if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+    CloseHandle(server);
+    return ok;
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -149,5 +177,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("PIPE_INHERIT %s status=%d\n", states[i], status);
         ok &= status == 0;
     }
+    const bool survived = surviving_instance();
+    std::printf("PIPE_SURVIVING_INSTANCE status=%u\n", survived ? 0 : 1);
+    ok &= survived;
     return ok ? 0 : 1;
 }
