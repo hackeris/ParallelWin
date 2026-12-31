@@ -1,0 +1,298 @@
+Share live access tokens across process boundaries
+
+Reuse kernel object cells so transferred handles see later updates
+to the original token. Explicit token duplication still creates a copy.
+
+diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
+--- a/kernel/src/ke.hpp
++++ b/kernel/src/ke.hpp
+@@ -92,6 +92,9 @@
+     sstring command_line;
+     ProcessStartup* startup = nullptr;
+     Cell* wnf_event = nullptr;  // set when a state it subscribed to changed (nt/wnf.cpp)
++    // token objects. Process cells use token above for their startup snapshot.
++    std::atomic<u64> access_token{0};
++    u64 access_token_id = 0;
+     // ports
+     Port* port = nullptr;
+     // jobs, and processes that are in one
+diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+--- a/kernel/src/ke.cpp
++++ b/kernel/src/ke.cpp
+@@ -290,6 +290,14 @@
+             c->owner = m->owner;
+             c->recursion = m->recursion;
+             c->abandoned = m->abandoned;
++            break;
++        }
++        case ObjType::Token: {
++            auto& token = static_cast<Token&>(*o);
++            c = new_cell(o->type);
++            c->access_token = token_state(&token);
++            c->access_token_id = token.id;
++            token.shared_state.store(&c->access_token, std::memory_order_release);
+             break;
+         }
+         case ObjType::Job: {
+@@ -366,6 +374,13 @@
+             o = p;
+             break;
+         }
++        case ObjType::Token: {
++            auto token = make_token(c->access_token.load(std::memory_order_acquire));
++            token->id = c->access_token_id;
++            token->shared_state.store(&c->access_token, std::memory_order_release);
++            o = std::move(token);
++            break;
++        }
+         case ObjType::Port: o = alpc_port_object(c); break;
+         case ObjType::Job: o = std::make_shared<Generic>(ObjType::Job); break;
+         default: fatal("ke: no proxy for a %s", type_name(c->type));
+@@ -701,11 +716,6 @@
+             }
+             h.host_path = f->dev == Device::Afd ? afd_encode(*f) : f->dev == Device::ConDrv ? condrv_encode(*f) : f->host_path;
+             return send_fd(f->fd);
+-        }
+-        case ObjType::Token: {
+-            h.kind = 4;
+-            h.size = token_state(o.get());
+-            return true;
+         }
+         case ObjType::Key:
+             h.kind = 5;
+@@ -802,7 +812,6 @@
+             if (s->image) read_image_info(s->fd, s->img);
+             return s;
+         }
+-        case 4: return make_token(h.size);
+         case 5: return open_key_path(h.nt_path);
+         case 6: {
+             Guard g;
+diff --git a/kernel/src/nt/token.hpp b/kernel/src/nt/token.hpp
+--- a/kernel/src/nt/token.hpp
++++ b/kernel/src/nt/token.hpp
+@@ -3,7 +3,6 @@
+ #pragma once
+ #include <atomic>
+ #include <initializer_list>
+-#include <mutex>
+ #include <memory>
+ 
+ #include "../object.hpp"
+@@ -18,7 +17,7 @@
+     u32 session = 1;
+     bool impersonation = false;
+     u8 level = 2;  // SECURITY_IMPERSONATION_LEVEL
+-    std::mutex changes;
++    std::atomic<std::atomic<u64>*> shared_state{nullptr};  // points into the token's kernel cell when shared
+     std::atomic<u64> enabled{0};  // privileges, by their LUID
+     bool limited = false;  // Administrators only counts where it is denied something, and most privileges are gone
+     bool bare = false;     // of the privileges only SeChangeNotify is left
+@@ -30,6 +29,7 @@
+ std::shared_ptr<Token> make_token(u64 state);
+ // The parts that travel to another process, as one number.
+ u64 token_state(Object* token);
++std::shared_ptr<Token> token_view(const std::shared_ptr<Token>& token);
+ // Privilege numbers start at 2, leaving bit 8 (privilege 0) free.
+ // A zero state still describes the interactive user.
+ constexpr u64 kSessionZero = 1ull << 8;
+diff --git a/kernel/src/nt/token.cpp b/kernel/src/nt/token.cpp
+--- a/kernel/src/nt/token.cpp
++++ b/kernel/src/nt/token.cpp
+@@ -53,7 +53,8 @@
+         case -5:                          // NtCurrentThreadToken
+             if (!c.th || !c.th->token) s = st::NO_TOKEN;
+             return c.th ? std::static_pointer_cast<Token>(c.th->token) : nullptr;
+-        case -6: return effective_token();  // NtCurrentThreadEffectiveToken
++        case -6: return t_self && t_self->token ? std::static_pointer_cast<Token>(t_self->token)
++                                               : process_token();  // NtCurrentThreadEffectiveToken
+     }
+     return ref_as<Token>(h, ObjType::Token, s);
+ }
+@@ -234,11 +235,32 @@
+     return t;
+ }
+ 
++static u64 pack_token(const Token& t) {
++    return static_cast<u64>(t.account) | u64(t.impersonation) << 4 | u64(t.level & 3) << 5 | u64(t.bare) << 7 | t.enabled << 8 |
++           u64(t.trust & 3) << 45 | u64(t.limited) << 47 |
++           u64(t.logon) << kLogonShift | (t.session == 0 ? kSessionZero : 0);
++}
++
+ u64 token_state(Object* o) {
+     auto* t = static_cast<Token*>(o);
+-    return static_cast<u64>(t->account) | u64(t->impersonation) << 4 | u64(t->level & 3) << 5 | u64(t->bare) << 7 | t->enabled << 8 |
+-           u64(t->trust & 3) << 45 | u64(t->limited) << 47 |
+-           u64(t->logon) << kLogonShift | (t->session == 0 ? kSessionZero : 0);
++    if (auto* shared = t->shared_state.load(std::memory_order_acquire))
++        return shared->load(std::memory_order_acquire);
++    return pack_token(*t);
++}
++
++std::shared_ptr<Token> token_view(const std::shared_ptr<Token>& token) {
++    if (!token) return nullptr;
++    const auto* shared = token->shared_state.load(std::memory_order_acquire);
++    if (!shared) return token;
++    auto view = make_token(shared->load(std::memory_order_acquire));
++    view->id = token->id;
++    return view;
++}
++
++// The kernel lock serializes changes to a token and its initial publication.
++static void update_token(const Token& token, const Token& view) {
++    if (auto* shared = token.shared_state.load(std::memory_order_acquire))
++        shared->store(pack_token(view), std::memory_order_release);
+ }
+ 
+ u64 system_token_state(u32 session) { return 1 | 2 << 5 | 0x1FFFFFFFFCull << 8 | (session == 0 ? kSessionZero : 0); }
+@@ -256,8 +278,8 @@
+ }
+ 
+ std::shared_ptr<Token> effective_token() {
+-    if (t_self && t_self->token) return std::static_pointer_cast<Token>(t_self->token);
+-    return process_token();
++    if (t_self && t_self->token) return token_view(std::static_pointer_cast<Token>(t_self->token));
++    return token_view(process_token());
+ }
+ 
+ u32 write_sid(u64 at, u8 auth, std::initializer_list<u32> subs) {
+@@ -343,7 +365,7 @@
+ 
+ NTSYS(NtQueryInformationToken) {
+     NTSTATUS s;
+-    auto t = token_of(c, c.arg(0), s);
++    auto t = token_view(token_of(c, c.arg(0), s));
+     if (!t) return s;
+     u32 cls = c.arg32(1);
+     u64 buf = c.arg(2);
+@@ -586,7 +608,7 @@
+     std::shared_ptr<Token> who;
+     if (token) {
+         NTSTATUS s;
+-        who = token_of(c, token, s);
++        who = token_view(token_of(c, token, s));
+         if (!who) return s;
+     } else {
+         who = effective_token();
+@@ -738,7 +760,7 @@
+ // NtPrivilegeCheck(Token, PRIVILEGE_SET {Count, Control, [LUID, Attributes]}, Result)
+ NTSYS(NtPrivilegeCheck) {
+     NTSTATUS s;
+-    auto t = token_of(c, c.arg(0), s);
++    auto t = token_view(token_of(c, c.arg(0), s));
+     if (!t) return s;
+     u64 set = c.arg(1);
+     u32 n = *gp<u32>(set), have = 0;
+@@ -755,13 +777,24 @@
+ 
+ // ---- changes ------------------------------------------------------------------------------
+ 
++static std::shared_ptr<Token> token_for_change(u64 handle, u32 access, NTSTATUS& status) {
++    HandleEntry entry;
++    if (!handles().entry(handle, entry)) status = st::INVALID_HANDLE;
++    else if (entry.obj->type != ObjType::Token) status = st::OBJECT_TYPE_MISMATCH;
++    else if ((entry.access & access) != access) status = st::ACCESS_DENIED;
++    else return std::static_pointer_cast<Token>(entry.obj);
++    return nullptr;
++}
++
+ // NtAdjustPrivilegesToken(Token, DisableAll, NewState, BufferLength, PreviousState, ReturnLength)
+ NTSYS(NtAdjustPrivilegesToken) {
+     NTSTATUS s;
+-    auto t = token_of(c, c.arg(0), s);
+-    if (!t) return s;
+     u64 in = c.arg(2), prev = c.arg(4);
+-    std::lock_guard lock(t->changes);
++    constexpr u32 kQuery = 0x8, kAdjustPrivileges = 0x20;
++    auto token = token_for_change(c.arg(0), kAdjustPrivileges | (prev ? kQuery : 0), s);
++    if (!token) return s;
++    ke::Guard guard;
++    auto t = token_view(token);
+     const u64 available = held(*t), before = t->enabled & available;
+     u64 now = before, removed = 0;
+     bool all = true;
+@@ -797,10 +830,9 @@
+     }
+     if (!remove_privileges(*t, removed)) return st::INSUFFICIENT_RESOURCES;
+     t->enabled = now;
+-    if (t == process_token()) {
+-        ke::Guard guard;
+-        if (auto* cell = process().cell) cell->token = token_state(t.get());
+-    }
++    update_token(*token, *t);
++    if (token == process_token())
++        if (auto* cell = process().cell) cell->token = token_state(token.get());
+     return all ? st::SUCCESS : st::NOT_ALL_ASSIGNED;
+ }
+ 
+@@ -828,22 +860,30 @@
+         if (!c.arg(2)) return st::ACCESS_VIOLATION;
+         std::vector<u8> acl;
+         if (NTSTATUS s = copy_default_dacl(c.arg(2), acl); !nt_success(s)) return s;
+-        auto& token = static_cast<Token&>(*entry.obj);
+-        std::lock_guard lock(token.changes);
+-        const auto* record = logon_of(token);
++        auto token = std::static_pointer_cast<Token>(entry.obj);
++        ke::Guard guard;
++        auto t = token_view(token);
++        const auto* record = logon_of(*t);
+         auto groups = record ? std::vector<Group>(record->groups.begin(), record->groups.end())
+-                             : account_groups(token.account);
++                             : account_groups(t->account);
+         const u64 assigned = record ? record->assigned : kAllPrivileges;
+         const u64 defaults = record ? record->defaults : kDefaultEnabled;
+-        const u32 index = add_logon(logon_id(token), groups, assigned, defaults, std::span<const u8>(acl));
++        const u32 index = add_logon(logon_id(*t), groups, assigned, defaults, std::span<const u8>(acl));
+         if (!index) return st::INSUFFICIENT_RESOURCES;
+-        token.logon = index;
++        t->logon = index;
++        update_token(*token, *t);
+         return st::SUCCESS;
+     }
+     NTSTATUS s;
+-    auto t = token_of(c, c.arg(0), s);
+-    if (!t) return s;
+-    if (c.arg32(1) == 12) {  // TokenSessionId: what is started with the token is in that session.
++    const u32 cls = c.arg32(1);
++    constexpr u32 kAdjustDefault = 0x80, kAdjustSession = 0x100;
++    auto token = cls == 12 || cls == 25
++        ? token_for_change(c.arg(0), cls == 12 ? kAdjustSession : kAdjustDefault, s)
++        : token_of(c, c.arg(0), s);
++    if (!token) return s;
++    ke::Guard guard;
++    auto t = token_view(token);
++    if (cls == 12) {  // TokenSessionId: what is started with the token is in that session.
+         if (c.arg32(3) != sizeof(u32)) return st::INFO_LENGTH_MISMATCH;
+         if (!AddressSpace::get().readable(c.arg(2), sizeof(u32))) return st::ACCESS_VIOLATION;
+         const u32 to = *gp<u32>(c.arg(2));
+@@ -851,12 +891,16 @@
+         if (effective_token()->account != Account::System) return st::PRIVILEGE_NOT_HELD;
+         if (to > 1) return st::INVALID_PARAMETER;
+         t->session = to;  // lsass does so with the token of who logs on
++        update_token(*token, *t);
+         return st::SUCCESS;
+     }
+-    if (c.arg32(1) == 25) {  // TokenIntegrityLevel
++    if (cls == 25) {  // TokenIntegrityLevel
+         Group g;
+         if (c.arg32(3) < 16 || !read_group(*gp<u64>(c.arg(2)), 0, g) || g.authority != 16 || g.count != 1) return st::INVALID_PARAMETER;
+-        if (g.subs[0] < integrity(*t)) t->trust = g.subs[0] < 0x1000 ? 3 : g.subs[0] < 0x2000 ? 2 : g.subs[0] < 0x3000 ? 1 : t->trust;
++        if (g.subs[0] < integrity(*t)) {
++            t->trust = g.subs[0] < 0x1000 ? 3 : g.subs[0] < 0x2000 ? 2 : g.subs[0] < 0x3000 ? 1 : t->trust;
++            update_token(*token, *t);
++        }
+     }
+     return st::SUCCESS;
+ }
+@@ -919,9 +963,9 @@
+ 
+ NTSYS(NtCompareTokens) {
+     NTSTATUS s;
+-    auto a = token_of(c, c.arg(0), s);
++    auto a = token_view(token_of(c, c.arg(0), s));
+     if (!a) return s;
+-    auto b = token_of(c, c.arg(1), s);
++    auto b = token_view(token_of(c, c.arg(1), s));
+     if (!b) return s;
+     *gp<u8>(c.arg(2)) = a->account == b->account && a->logon == b->logon && a->limited == b->limited && a->bare == b->bare;
+     return st::SUCCESS;
