@@ -1,0 +1,410 @@
+Capture static named pipe client security at open time
+
+Associate the client token and QoS with the accepted socket and preserve
+them when the server handle is transferred to another process.
+
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -22,6 +22,7 @@
+ #include <sys/un.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
+ #include <cstring>
+@@ -36,6 +37,7 @@
+ #include "../spawn.hpp"
+ #include "../syscall.hpp"
+ #include "../thread.hpp"
++#include "../vm.hpp"
+ #include "../win32k/session.hpp"
+ #include "afd.hpp"
+ #include "token.hpp"
+@@ -45,7 +47,8 @@
+ constexpr NTSTATUS PIPE_NOT_AVAILABLE = 0xC00000AC, PIPE_CONNECTED = 0xC00000B2,
+                    PIPE_LISTENING = 0xC00000B3, PIPE_EMPTY = 0xC00000D9, PIPE_DISCONNECTED = 0xC00000B0, PIPE_CLOSING = 0xC00000B1,
+                    PIPE_IS_BROKEN = 0xC000014B, INSTANCE_NOT_AVAILABLE = 0xC00000AB, WAIT_TIMED_OUT = 0xC00000B5,
+-                   CANNOT_IMPERSONATE = 0xC000010D, MESSAGE_CUT = 0x80000005;
++                   BAD_IMPERSONATION_LEVEL = 0xC00000A5, CANNOT_IMPERSONATE = 0xC000010D,
++                   MESSAGE_CUT = 0x80000005;
+ 
+ enum class PipeState : u8 { Disconnected = 1, Listening = 2, Connected = 3 };  // as FilePipeLocalInformation has them
+ 
+@@ -72,6 +75,16 @@
+     return true;
+ }
+ 
++struct PipeClientSecurity {
++    u64 token = 0;
++    u32 version = 1;
++    u8 level = 2;  // SecurityImpersonation, the default for local pipes
++    bool dynamic = false;
++    bool effective_only = false;
++    u8 reserved = 0;
++};
++static_assert(sizeof(PipeClientSecurity) == 16);
++
+ struct PipeInstance {
+     std::mutex mu;
+     PipeState state = PipeState::Listening;
+@@ -83,6 +96,7 @@
+     u32 max_instances = 0;
+     u32 in_quota = 0, out_quota = 0;
+     std::vector<int> peers;  // channels to the other processes that have it, while it listens
++    PipeClientSecurity client_security;
+     bool client_data_read = false;
+     int read_state_fd = -1;
+     std::atomic<bool>* shared_client_data_read = nullptr;
+@@ -285,9 +299,8 @@
+     return f;
+ }
+ 
+-bool send_fd(int channel, int fd) {
+-    char ch = 0;
+-    iovec v{&ch, 1};
++bool send_client(int channel, int fd, PipeClientSecurity& security) {
++    iovec v{&security, sizeof(security)};
+     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+     msghdr m{};
+     m.msg_iov = &v;
+@@ -299,24 +312,42 @@
+     h->cmsg_type = SCM_RIGHTS;
+     h->cmsg_len = CMSG_LEN(sizeof(int));
+     std::memcpy(CMSG_DATA(h), &fd, sizeof fd);
+-    return ::sendmsg(channel, &m, MSG_DONTWAIT | MSG_NOSIGNAL) == 1;
+-}
+-
+-int receive_fd(int channel) {
+-    char ch;
+-    iovec v{&ch, 1};
++    return ::sendmsg(channel, &m, MSG_DONTWAIT | MSG_NOSIGNAL) == sizeof(security);
++}
++
++int receive_client(int channel, PipeClientSecurity& security) {
++    iovec v{&security, sizeof(security)};
+     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+     msghdr m{};
+     m.msg_iov = &v;
+     m.msg_iovlen = 1;
+     m.msg_control = control;
+     m.msg_controllen = sizeof control;
+-    if (::recvmsg(channel, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) != 1) return -1;
++    if (::recvmsg(channel, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) != sizeof(security)) return -1;
+     cmsghdr* h = CMSG_FIRSTHDR(&m);
+     if (!h || h->cmsg_type != SCM_RIGHTS) return -1;
+     int fd;
+     std::memcpy(&fd, CMSG_DATA(h), sizeof fd);
+     return fd;
++}
++
++// Both connect and accept hold the names lock until the connection's first
++// record has been sent or consumed. Guest reads see only the following data.
++int accept_pipe_socket(int listener, PipeClientSecurity& security) {
++    std::lock_guard lk(pipe_names().lock);
++    const int fd = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
++    if (fd < 0) return -1;
++    ucred peer{};
++    socklen_t len = sizeof(peer);
++    ssize_t received = -1;
++    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid()) {
++        do received = ::recv(fd, &security, sizeof(security), MSG_DONTWAIT);
++        while (received < 0 && errno == EINTR);
++    }
++    if (received == sizeof(security) && security.version == 1 && security.level <= 3) return fd;
++    ::close(fd);
++    errno = EAGAIN;
++    return -1;
+ }
+ 
+ // Takes the client that waits at a listening server end, if there is one, or gets it from another process that has the same end.
+@@ -326,12 +357,13 @@
+     auto& peers = f.pipe->peers;
+     if (f.pipe->state != PipeState::Listening) return f.pipe->state == PipeState::Connected;
+     int s = -1, from = -1;
++    PipeClientSecurity security;
+     for (int tries = 0;; ++tries) {
+-        s = ::accept4(f.fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
++        s = accept_pipe_socket(f.fd, security);
+         if (s >= 0 || peers.empty()) break;
+         const bool taken = errno == EINVAL;  // it was shut down: somebody has the client, and is about to send it
+         for (int p : peers)
+-            if (s < 0 && (s = receive_fd(p)) >= 0) from = p;
++            if (s < 0 && (s = receive_client(p, security)) >= 0) from = p;
+         if (s >= 0) break;
+         if (tries >= (taken ? 1000 : 2)) {
+             if (taken) f.pipe->state = PipeState::Disconnected;
+@@ -345,12 +377,13 @@
+     fcntl(s, F_SETFL, 0);
+     size_buffers(s, f.messages);
+     for (int p : peers) {
+-        if (p != from) send_fd(p, s);
++        if (p != from) send_client(p, s, security);
+         ::close(p);
+     }
+     peers.clear();
+     ::dup3(s, f.fd, O_CLOEXEC);  // which stops the listening
+     ::close(s);
++    f.pipe->client_security = security;
+     f.pipe->state = PipeState::Connected;
+     return true;
+ }
+@@ -699,7 +732,7 @@
+ }
+ 
+ static NTSTATUS connect_named_pipe(u64 key, const std::u16string& name, u32 access, u32 options,
+-                                   std::shared_ptr<File>& out) {
++                                   const PipeClientSecurity& security, std::shared_ptr<File>& out) {
+     const std::string base = address_base(key);
+     auto& all = pipe_names();
+     std::unique_lock lk(all.lock);
+@@ -714,6 +747,13 @@
+             sockaddr_un a;
+             socklen_t n = fill_address(a, address + "+");
+             if (::connect(s, reinterpret_cast<sockaddr*>(&a), n) == 0) {
++                ssize_t sent;
++                do sent = ::send(s, &security, sizeof(security), MSG_DONTWAIT | MSG_NOSIGNAL);
++                while (sent < 0 && errno == EINTR);
++                if (sent != sizeof(security)) {
++                    ::close(s);
++                    return PIPE_NOT_AVAILABLE;
++                }
+                 const Account owner = metadata == all.names.end() ? Account::User : metadata->second.owner;
+                 lk.unlock();
+                 fcntl(s, F_SETFL, 0);
+@@ -730,7 +770,7 @@
+     return any ? PIPE_NOT_AVAILABLE : st::OBJECT_NAME_NOT_FOUND;  // all busy: WaitNamedPipe, then again
+ }
+ 
+-NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::shared_ptr<File>& out) {
++NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, u64 attrs, std::shared_ptr<File>& out) {
+     if (name.empty()) {  // the file system root, which CreatePipe creates its pipe relative to
+         out = make_fd_file(-1, false, Device::Pipe);
+         out->pipe_dir = true;
+@@ -738,12 +778,29 @@
+         out->options = options;
+         return st::SUCCESS;
+     }
++    PipeClientSecurity security;
++    if (const u64 qos = attrs ? gp<ObjectAttributes>(attrs)->SecurityQualityOfService : 0) {
++        // SECURITY_QUALITY_OF_SERVICE has no pointer-sized fields.
++        if (!AddressSpace::get().readable(qos, 12)) return st::ACCESS_VIOLATION;
++        const u32 length = *gp<u32>(qos), level = *gp<u32>(qos + 4);
++        if (length != 12 || level > 3) return st::INVALID_PARAMETER;
++        security.level = static_cast<u8>(level);
++        security.dynamic = *gp<u8>(qos + 8) != 0;
++        security.effective_only = *gp<u8>(qos + 9) != 0;
++    }
++    const auto token = effective_token();
++    security.token = token_state(token.get());
++    if (token->impersonation) security.level = std::min(security.level, token->level);
+     {
+         std::lock_guard lk(g_anonymous_mu);
+         if (auto it = g_anonymous.find(name); it != g_anonymous.end()) {
+             auto inst = it->second.lock();
+             g_anonymous.erase(it);
+             if (!inst || inst->client_fd < 0) return PIPE_NOT_AVAILABLE;
++            {
++                std::lock_guard instance_lock(inst->mu);
++                inst->client_security = security;
++            }
+             out = pipe_file(std::exchange(inst->client_fd, -1), name, options, inst->messages);
+             out->pipe_owner = inst->owner;
+             out->access = access;
+@@ -753,7 +810,7 @@
+     const u64 key = pipe_key(name);
+     auto& listeners = win32k::pipe_listeners();
+     u32 seen = listeners.seq.load(std::memory_order_acquire);
+-    NTSTATUS status = connect_named_pipe(key, name, access, options, out);
++    NTSTATUS status = connect_named_pipe(key, name, access, options, security, out);
+     // Workstation starts on demand. Read the generation before checking the
+     // listener so one created during connect or the request cannot be missed.
+     static std::atomic<bool> gave_up{false};
+@@ -765,7 +822,7 @@
+     for (u64 now = win32k::now_ms(); now < end; now = win32k::now_ms()) {
+         listeners.wait(seen, end - now);
+         seen = listeners.seq.load(std::memory_order_acquire);
+-        status = connect_named_pipe(key, name, access, options, out);
++        status = connect_named_pipe(key, name, access, options, security, out);
+         if (status != st::OBJECT_NAME_NOT_FOUND) return status;
+     }
+     gave_up.store(true, std::memory_order_relaxed);
+@@ -776,6 +833,8 @@
+ //   CreateDisposition, CreateOptions, NamedPipeType, ReadMode, CompletionMode, MaximumInstances,
+ //   InboundQuota, OutboundQuota, DefaultTimeout)
+ NTSYS(NtCreateNamedPipeFile) {
++    if (c.th->token && !can_act_as(static_cast<const Token&>(*c.th->token)))
++        return st::BAD_IMPERSONATION_LEVEL;
+     std::u16string path;
+     NTSTATUS s = object_path(c.arg(2), path);
+     if (!nt_success(s)) return s;
+@@ -907,8 +966,9 @@
+     return std::u16string(all.substr(root.size() - 1));
+ }
+ 
+-struct PipeLimits {
++struct PipeTransfer {
+     u32 max_instances, in_quota, out_quota;
++    PipeClientSecurity client_security;
+ };
+ 
+ bool pipe_encode(const File& f, std::string& data, int& channel) {
+@@ -929,8 +989,8 @@
+         if (!pipe.address.empty()) descriptors.push_back(pipe.marker);
+         int sv[2];
+         if (::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0) return false;
+-        const PipeLimits limits{pipe.max_instances, pipe.in_quota, pipe.out_quota};
+-        if (!send_fds(sv[0], &limits, sizeof limits, descriptors)) {
++        const PipeTransfer transfer{pipe.max_instances, pipe.in_quota, pipe.out_quota, pipe.client_security};
++        if (!send_fds(sv[0], &transfer, sizeof transfer, descriptors)) {
+             ::close(sv[0]);
+             ::close(sv[1]);
+             return false;
+@@ -959,9 +1019,9 @@
+         pipe.address = s.substr(5, end - 5);
+         pipe.messages = s[1] == '1';
+         std::vector<int> fds;
+-        PipeLimits limits{};
++        PipeTransfer transfer{};
+         const size_t expected = pipe.address.empty() ? 2 : 3;
+-        if (recv_fds(f.fd, &limits, sizeof limits, fds) != sizeof limits || fds.size() != expected ||
++        if (recv_fds(f.fd, &transfer, sizeof transfer, fds) != sizeof transfer || fds.size() != expected ||
+             !pipe.map_read_state(fds[1])) {
+             for (int fd : fds) ::close(fd);
+             return false;
+@@ -972,9 +1032,10 @@
+             ::close(f.fd);
+         f.fd = fds[0];
+         if (!pipe.address.empty()) pipe.marker = fds[2];
+-        pipe.max_instances = limits.max_instances;
+-        pipe.in_quota = limits.in_quota;
+-        pipe.out_quota = limits.out_quota;
++        pipe.max_instances = transfer.max_instances;
++        pipe.in_quota = transfer.in_quota;
++        pipe.out_quota = transfer.out_quota;
++        pipe.client_security = transfer.client_security;
+     }
+     attach_endpoint(f, f.fd);
+     f.messages = s[1] == '1';
+@@ -1199,10 +1260,25 @@
+                 std::lock_guard lk(f.pipe->mu);
+                 if (!f.pipe->has_read_client()) return CANNOT_IMPERSONATE;
+             }
+-            // Client identity is still limited to the interactive token.
+-            auto t = make_token(0);
++            if (!accept_client(f)) return CANNOT_IMPERSONATE;
++            PipeClientSecurity security;
++            {
++                std::lock_guard lk(f.pipe->mu);
++                if (!f.pipe->has_read_client()) return CANNOT_IMPERSONATE;
++                security = f.pipe->client_security;
++            }
++            if (security.level == 0) return BAD_IMPERSONATION_LEVEL;
++            // A static snapshot must not stand in for dynamic tracking.
++            if (security.dynamic) return st::NOT_SUPPORTED;
++
++            auto t = make_token(security.token);
++            const auto caller = process_token();
++            constexpr u64 kSeImpersonatePrivilege = 1ull << 29;
++            if (security.level >= 2 && t->account != caller->account && !(caller->enabled & kSeImpersonatePrivilege))
++                return st::PRIVILEGE_NOT_HELD;
++            if (security.effective_only && !retain_effective_token_rights(*t)) return st::INSUFFICIENT_RESOURCES;
+             t->impersonation = true;
+-            t->level = 2;
++            t->level = security.level;
+             impersonate_as(*c.th, t);
+             return st::SUCCESS;
+         }
+diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
+--- a/kernel/src/file.hpp
++++ b/kernel/src/file.hpp
+@@ -110,7 +110,7 @@
+ bool file_can_be_replaced(const std::string& host_path);
+ 
+ // Named pipes (nt/pipe.cpp). `name` is what follows \Device\NamedPipe\.
+-NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::shared_ptr<File>& out);
++NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, u64 attrs, std::shared_ptr<File>& out);
+ bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& s);
+ // Named server ends use a transfer channel in place of the file descriptor.
+ Account pipe_creator_account(u64 descriptor);
+diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -232,6 +232,8 @@
+ 
+ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 iosb, u32 disposition,
+                           u32 options, u32 share, u64 ea = 0, u32 ea_len = 0, u32 attributes = 0) {
++    if (t_self && t_self->token && !can_act_as(static_cast<const Token&>(*t_self->token)))
++        return st::BAD_IMPERSONATION_LEVEL;
+     std::u16string path;
+     NTSTATUS s = object_path(attrs, path);
+     if (!nt_success(s)) return s;
+@@ -285,7 +287,7 @@
+         else if (d == u"CONOUT$" || d == u"CONERR$") f = make_fd_file(d == u"CONOUT$" ? 1 : 2, false, Device::Pipe);
+         else if (d == u"CONIN$") f = make_fd_file(0, false, Device::Pipe);
+         else if (d == u"NAMEDPIPE" || d.compare(0, 10, u"NAMEDPIPE\\") == 0) {
+-            s = pipe_open(rp.device.size() > 10 ? rp.device.substr(10) : u"", access, options, f);
++            s = pipe_open(rp.device.size() > 10 ? rp.device.substr(10) : u"", access, options, attrs, f);
+             if (!nt_success(s)) {
+                 PN_TRACE("    pipe open %s: 0x%x", narrow(path).c_str(), s);
+                 return s;
+diff --git a/kernel/src/nt/token.hpp b/kernel/src/nt/token.hpp
+--- a/kernel/src/nt/token.hpp
++++ b/kernel/src/nt/token.hpp
+@@ -39,6 +39,8 @@
+ std::shared_ptr<Token> process_token();  // the one this process runs with
+ void set_process_token(u64 state);
+ std::shared_ptr<Token> effective_token();  // the thread's, else the process's
++bool retain_effective_token_rights(Token& token);
++inline bool can_act_as(const Token& token) { return !token.impersonation || token.level >= 2; }
+ 
+ // What a security descriptor allows a token. generic: what the generic rights to read, write, execute and
+ // everything mean for the type of the object.
+diff --git a/kernel/src/nt/token.cpp b/kernel/src/nt/token.cpp
+--- a/kernel/src/nt/token.cpp
++++ b/kernel/src/nt/token.cpp
+@@ -280,6 +280,22 @@
+ std::shared_ptr<Token> effective_token() {
+     if (t_self && t_self->token) return token_view(std::static_pointer_cast<Token>(t_self->token));
+     return token_view(process_token());
++}
++
++bool retain_effective_token_rights(Token& token) {
++    const auto* record = logon_of(token);
++    auto groups = record ? std::vector<Group>(record->groups.begin(), record->groups.end()) : account_groups(token.account);
++    std::erase_if(groups, [](const Group& group) {
++        constexpr u32 kEnabledOrDenyOnlyOrIntegrity = 0x04 | 0x10 | 0x20;
++        return !(group.attributes & kEnabledOrDenyOnlyOrIntegrity);
++    });
++    const u64 enabled = held(token) & token.enabled;
++    const u64 defaults = (record ? record->defaults : kDefaultEnabled) & enabled;
++    const u32 index = add_logon(logon_id(token), groups, enabled, defaults, default_dacl_of(token));
++    if (!index) return false;
++    token.logon = index;
++    token.enabled = enabled;
++    return true;
+ }
+ 
+ u32 write_sid(u64 at, u8 auth, std::initializer_list<u32> subs) {
+@@ -888,7 +904,8 @@
+         if (!AddressSpace::get().readable(c.arg(2), sizeof(u32))) return st::ACCESS_VIOLATION;
+         const u32 to = *gp<u32>(c.arg(2));
+         if (to == t->session) return st::SUCCESS;
+-        if (effective_token()->account != Account::System) return st::PRIVILEGE_NOT_HELD;
++        const auto actor = effective_token();
++        if (!can_act_as(*actor) || actor->account != Account::System) return st::PRIVILEGE_NOT_HELD;
+         if (to > 1) return st::INVALID_PARAMETER;
+         t->session = to;  // lsass does so with the token of who logs on
+         update_token(*token, *t);
+diff --git a/kernel/src/nt.hpp b/kernel/src/nt.hpp
+--- a/kernel/src/nt.hpp
++++ b/kernel/src/nt.hpp
+@@ -89,6 +89,7 @@
+ constexpr NTSTATUS NO_TOKEN = 0xC000007C;
+ constexpr NTSTATUS INTEGER_DIVIDE_BY_ZERO = 0xC0000094;
+ constexpr NTSTATUS INSUFFICIENT_RESOURCES = 0xC000009A;
++constexpr NTSTATUS BAD_IMPERSONATION_LEVEL = 0xC00000A5;
+ constexpr NTSTATUS MEMORY_NOT_ALLOCATED = 0xC00000A0;
+ constexpr NTSTATUS PIPE_DISCONNECTED = 0xC00000B0;
+ constexpr NTSTATUS FILE_IS_A_DIRECTORY = 0xC00000BA;

@@ -1,0 +1,102 @@
+Release dynamic security contexts abandoned before accept
+
+Track pending security references by listener until they are
+accepted or the named pipe reservation goes away.
+
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -226,11 +226,28 @@
+         u32 slots;  // one past the highest reserved index, including gaps
+     };
+     win32k::ShmLock lock;
++    using Address = std::basic_string<char, std::char_traits<char>, win32k::ShmAlloc<char>>;
+     win32k::smap<u64, Name> names;
+-    size_t next_prune = 512;
++    // The socket has accepted the initial context record for delivery, but
++    // the server has not taken it off the listener yet.
++    win32k::smap<u64, Address> pending_contexts;
++    size_t next_prune = 512, next_context_prune = 64;
+ };
+ 
+ PipeNames& pipe_names() { return win32k::shared_state<PipeNames>(win32k::SLOT_PIPES); }
++
++// The marker reserves the name and instance slot while a listener exists.
++// Drop queued references when that reservation has gone or the listener
++// has been replaced. Call with the names lock.
++void discard_pipe_contexts(PipeNames& all, std::string_view replaced = {}) {
++    std::erase_if(all.pending_contexts, [&](const auto& entry) {
++        const std::string_view address(entry.second.data(), entry.second.size());
++        if (replaced.empty() ? address_taken(std::string(address)) : address != replaced) return false;
++        ke::Guard guard;
++        ke::unpin(reinterpret_cast<ke::Cell*>(entry.first));
++        return true;
++    });
++}
+ 
+ u32 instances(u64 key, u32 slots) {
+     const std::string base = address_base(key);
+@@ -260,6 +277,9 @@
+     for (int i = 0; i < 200; ++i) {
+         int s = bound_socket((messages ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_NONBLOCK, address + "+");
+         if (s >= 0) {
++            auto& all = pipe_names();
++            std::lock_guard lock(all.lock);
++            discard_pipe_contexts(all, address);
+             if (::listen(s, 0) == 0) {
+                 win32k::pipe_listeners().notify_all();
+                 return s;
+@@ -374,8 +394,9 @@
+ 
+ // Both connect and accept hold the names lock until the connection's first
+ // record has been sent or consumed. Guest reads see only the following data.
+-int accept_pipe_socket(int listener, PipeClientSecurity& security) {
+-    std::lock_guard lk(pipe_names().lock);
++int accept_pipe_socket(int listener, const std::string& address, PipeClientSecurity& security) {
++    auto& all = pipe_names();
++    std::lock_guard lk(all.lock);
+     const int fd = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+     if (fd < 0) return -1;
+     ucred peer{};
+@@ -385,7 +406,15 @@
+         do received = ::recv(fd, &security, sizeof(security), MSG_DONTWAIT);
+         while (received < 0 && errno == EINTR);
+     }
+-    if (received == sizeof(security) && security.version == 1 && security.level <= 3) return fd;
++    if (received == sizeof(security) && security.version == 1 && security.level <= 3) {
++        if (!security.dynamic && !security.context) return fd;
++        const auto it = all.pending_contexts.find(security.context);
++        if (security.dynamic && it != all.pending_contexts.end() &&
++            std::string_view(it->second.data(), it->second.size()) == address) {
++            all.pending_contexts.erase(it);  // accept_client takes ownership of the queued pin
++            return fd;
++        }
++    }
+     ::close(fd);
+     errno = EAGAIN;
+     return -1;
+@@ -400,7 +429,7 @@
+     int s = -1, from = -1;
+     PipeClientSecurity security;
+     for (int tries = 0;; ++tries) {
+-        s = accept_pipe_socket(f.fd, security);
++        s = accept_pipe_socket(f.fd, f.pipe->address, security);
+         if (s >= 0 || peers.empty()) break;
+         const bool taken = errno == EINVAL;  // it was shut down: somebody has the client, and is about to send it
+         for (int p : peers)
+@@ -874,7 +903,14 @@
+                     ::close(s);
+                     return PIPE_NOT_AVAILABLE;
+                 }
+-                if (context) context->cell->in_flight++;
++                if (context) {
++                    context->cell->in_flight++;
++                    all.pending_contexts.emplace(security.context, PipeNames::Address(address.begin(), address.end()));
++                    if (all.pending_contexts.size() >= all.next_context_prune) {
++                        discard_pipe_contexts(all);
++                        all.next_context_prune = all.pending_contexts.size() + 64;
++                    }
++                }
+                 const Account owner = metadata == all.names.end() ? Account::User : metadata->second.owner;
+                 lk.unlock();
+                 fcntl(s, F_SETFL, 0);

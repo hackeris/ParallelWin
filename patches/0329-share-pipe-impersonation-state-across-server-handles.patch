@@ -1,0 +1,293 @@
+Share pipe impersonation state across server handles
+
+Keep the read state and client security context in the same
+kernel object so a duplicate can query the client identity
+before adopting the accepted socket.
+
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -10,14 +10,13 @@
+ // channel to the one that it comes from: whoever takes the client sends the others its socket over that.
+ // A pipe whose type is "message" uses SOCK_SEQPACKET, which keeps messages apart.
+ //
+-// Lock order: PipeInstance::mu is a leaf, taken inside the network thread's.
++// Pipe I/O takes the file mutex before the instance mutex. Acquire the
++// pipe names and kernel object locks after the instance mutex.
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <sys/eventfd.h>
+ #include <sys/ioctl.h>
+-#include <sys/mman.h>
+-#include <sys/syscall.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ #include <unistd.h>
+@@ -28,7 +27,6 @@
+ #include <cstring>
+ #include <map>
+ #include <mutex>
+-#include <new>
+ #include <vector>
+ 
+ #include "../file.hpp"
+@@ -76,27 +74,6 @@
+     return true;
+ }
+ 
+-namespace ke {
+-
+-struct PipeContext {
+-    struct Write {
+-        Cell* token;
+-        u64 remaining;
+-        u8 level;
+-    };
+-    win32k::sdeque<Write> writes;
+-    Cell* last = nullptr;
+-    u8 last_level = 0;
+-};
+-
+-void destroy_pipe_context(PipeContext* context) {
+-    for (const auto& write : context->writes) unpin(write.token);
+-    if (context->last) unpin(context->last);
+-    win32k::shm_delete(context);
+-}
+-
+-}  // namespace ke
+-
+ struct PipeClientSecurity {
+     u64 token = 0;
+     u64 context = 0;
+@@ -107,6 +84,34 @@
+     u8 reserved = 0;
+ };
+ static_assert(sizeof(PipeClientSecurity) == 24);
++
++namespace ke {
++
++struct PipeContext {
++    struct Write {
++        Cell* token;
++        u64 remaining;
++        u8 level;
++    };
++    win32k::sdeque<Write> writes;
++    Cell* last = nullptr;
++    u8 last_level = 0;
++
++    // Transferred server handles refer to the same connection and read
++    // state even before a process adopts the accepted socket.
++    PipeClientSecurity security;
++    Cell* connection = nullptr;
++    bool data_read = false;
++};
++
++void destroy_pipe_context(PipeContext* context) {
++    for (const auto& write : context->writes) unpin(write.token);
++    if (context->last) unpin(context->last);
++    if (context->connection) unpin(context->connection);
++    win32k::shm_delete(context);
++}
++
++}  // namespace ke
+ 
+ struct PipeInstance {
+     std::mutex mu;
+@@ -121,44 +126,48 @@
+     std::vector<int> peers;  // channels to the other processes that have it, while it listens
+     PipeClientSecurity client_security;
+     std::shared_ptr<Object> context;
++    std::shared_ptr<Object> server_context;
+     bool client_data_read = false;
+-    int read_state_fd = -1;
+-    std::atomic<bool>* shared_client_data_read = nullptr;
+-
+-    // The server keeps this state locally until its handle is transferred to
+-    // another process. Both server handles then observe reads on the instance.
+-    bool map_read_state(int fd) {
+-        void* mapping = ::mmap(nullptr, sizeof(std::atomic<bool>), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+-        if (mapping == MAP_FAILED) return false;
+-        read_state_fd = fd;
+-        shared_client_data_read = static_cast<std::atomic<bool>*>(mapping);
+-        return true;
+-    }
+-
+-    bool share_read_state() {
+-        if (shared_client_data_read) return true;
+-        const int fd = static_cast<int>(::syscall(SYS_memfd_create, "pocketnt-pipe-read-state", MFD_CLOEXEC));
+-        if (fd < 0) return false;
+-        if (::ftruncate(fd, sizeof(std::atomic<bool>)) != 0 || !map_read_state(fd)) {
+-            ::close(fd);
+-            return false;
+-        }
+-        new (shared_client_data_read) std::atomic<bool>(client_data_read);
+-        return true;
+-    }
+ 
+     bool has_read_client() const {
+-        return shared_client_data_read ? shared_client_data_read->load(std::memory_order_acquire) : client_data_read;
++        if (!server_context) return client_data_read;
++        ke::Guard guard;
++        return server_context->cell->pipe_context->data_read;
+     }
+ 
+     void set_client_read(bool value) {
+-        if (shared_client_data_read) shared_client_data_read->store(value, std::memory_order_release);
++        if (server_context) {
++            ke::Guard guard;
++            server_context->cell->pipe_context->data_read = value;
++        }
+         client_data_read = value;
+     }
+ 
++    void publish_security() {
++        if (!server_context) return;
++        ke::Guard guard;
++        auto& shared = *server_context->cell->pipe_context;
++        ke::Cell* cell = context ? context->cell : nullptr;
++        if (shared.connection != cell) {
++            if (cell) cell->in_flight++;
++            if (shared.connection) ke::unpin(shared.connection);
++            shared.connection = cell;
++        }
++        shared.security = client_security;
++    }
++
++    std::shared_ptr<Object> read_security(PipeClientSecurity& security) const {
++        if (!server_context) {
++            security = client_security;
++            return context;
++        }
++        ke::Guard guard;
++        const auto& shared = *server_context->cell->pipe_context;
++        security = shared.security;
++        return shared.connection ? ke::proxy(shared.connection) : nullptr;
++    }
++
+     ~PipeInstance() {
+-        if (shared_client_data_read) ::munmap(shared_client_data_read, sizeof(std::atomic<bool>));
+-        if (read_state_fd >= 0) ::close(read_state_fd);
+         for (int p : peers) ::close(p);
+         if (client_fd >= 0) ::close(client_fd);
+         if (marker >= 0) ::close(marker);
+@@ -455,6 +464,7 @@
+     ::dup3(s, f.fd, O_CLOEXEC);  // which stops the listening
+     ::close(s);
+     f.pipe->client_security = security;
++    f.pipe->publish_security();
+     f.pipe->state = PipeState::Connected;
+     return true;
+ }
+@@ -959,6 +969,7 @@
+                 std::lock_guard instance_lock(inst->mu);
+                 inst->client_security = security;
+                 if (security.dynamic) inst->context = create_pipe_context();
++                inst->publish_security();
+             }
+             out = pipe_file(std::exchange(inst->client_fd, -1), name, options, inst->messages);
+             out->pipe_client_context = inst->context;
+@@ -1132,7 +1143,6 @@
+ 
+ struct PipeTransfer {
+     u32 max_instances, in_quota, out_quota;
+-    PipeClientSecurity client_security;
+ };
+ 
+ bool pipe_encode(const File& f, std::string& data, int& channel, u64& context) {
+@@ -1152,14 +1162,18 @@
+         auto& pipe = *f.pipe;
+         std::lock_guard lk(pipe.mu);
+         server = std::string(1, static_cast<char>('0' + static_cast<int>(pipe.state))) + pipe.address;
+-        if (!pipe.share_read_state()) return false;
++        if (!pipe.server_context) {
++            pipe.server_context = create_pipe_context();
++            pipe.set_client_read(pipe.client_data_read);
++            pipe.publish_security();
++        }
+         // Retain the marker for named instances so the name stays reserved
+         // across a transfer even when the creating process closes its handle.
+-        std::vector<int> descriptors{f.fd, pipe.read_state_fd};
++        std::vector<int> descriptors{f.fd};
+         if (!pipe.address.empty()) descriptors.push_back(pipe.marker);
+         int sv[2];
+         if (::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0) return false;
+-        const PipeTransfer transfer{pipe.max_instances, pipe.in_quota, pipe.out_quota, pipe.client_security};
++        const PipeTransfer transfer{pipe.max_instances, pipe.in_quota, pipe.out_quota};
+         if (!send_fds(sv[0], &transfer, sizeof transfer, descriptors)) {
+             ::close(sv[0]);
+             ::close(sv[1]);
+@@ -1170,11 +1184,9 @@
+         else
+             ::close(sv[0]);
+         channel = sv[1];
+-        if (pipe.context) {
+-            auto* cell = pipe.context->cell;
+-            cell->in_flight++;
+-            context = reinterpret_cast<u64>(cell);
+-        }
++        auto* cell = pipe.server_context->cell;
++        cell->in_flight++;
++        context = reinterpret_cast<u64>(cell);
+     }
+     data = std::string(head, sizeof head) + server + '\n' + narrow(f.nt_path) + '\n' + f.rest;
+     return true;
+@@ -1196,9 +1208,8 @@
+         pipe.messages = s[1] == '1';
+         std::vector<int> fds;
+         PipeTransfer transfer{};
+-        const size_t expected = pipe.address.empty() ? 2 : 3;
+-        if (recv_fds(f.fd, &transfer, sizeof transfer, fds) != sizeof transfer || fds.size() != expected ||
+-            !pipe.map_read_state(fds[1])) {
++        const size_t expected = pipe.address.empty() ? 1 : 2;
++        if (recv_fds(f.fd, &transfer, sizeof transfer, fds) != sizeof transfer || fds.size() != expected || !flow) {
+             for (int fd : fds) ::close(fd);
+             return false;
+         }
+@@ -1207,12 +1218,12 @@
+         else
+             ::close(f.fd);
+         f.fd = fds[0];
+-        if (!pipe.address.empty()) pipe.marker = fds[2];
++        if (!pipe.address.empty()) pipe.marker = fds[1];
+         pipe.max_instances = transfer.max_instances;
+         pipe.in_quota = transfer.in_quota;
+         pipe.out_quota = transfer.out_quota;
+-        pipe.client_security = transfer.client_security;
+-        pipe.context = std::move(flow);
++        pipe.server_context = std::move(flow);
++        if (pipe.state == PipeState::Connected) pipe.context = pipe.read_security(pipe.client_security);
+     } else {
+         f.pipe_client_context = std::move(flow);
+     }
+@@ -1403,6 +1414,8 @@
+             f.pipe->state = PipeState::Disconnected;
+             f.pipe->set_client_read(false);
+             f.pipe->context.reset();
++            f.pipe->client_security = {};
++            f.pipe->publish_security();
+             f.rest.clear();
+             return st::SUCCESS;
+         }
+@@ -1440,18 +1453,13 @@
+         case FSCTL_PIPE_WAIT: return wait_for_instance(c, f.synchronous(), in, in_len);
+         case FSCTL_PIPE_IMPERSONATE: {
+             if (!f.pipe) return st::INVALID_DEVICE_REQUEST;
+-            {
+-                std::lock_guard lk(f.pipe->mu);
+-                if (!f.pipe->has_read_client()) return CANNOT_IMPERSONATE;
+-            }
+-            if (!accept_client(f)) return CANNOT_IMPERSONATE;
+             PipeClientSecurity security;
+             std::shared_ptr<Object> context;
+             {
+                 std::lock_guard lk(f.pipe->mu);
++                ke::Guard guard(f.pipe->server_context != nullptr);
+                 if (!f.pipe->has_read_client()) return CANNOT_IMPERSONATE;
+-                security = f.pipe->client_security;
+-                context = f.pipe->context;
++                context = f.pipe->read_security(security);
+             }
+ 
+             std::shared_ptr<Token> source;
