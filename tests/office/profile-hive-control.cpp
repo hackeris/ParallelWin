@@ -263,13 +263,20 @@ int wmain(int argc, wchar_t** argv) {
 
     bool usable = false;
     if (separate && !classStatus) usable = verify_child(user.fd, registry, account.name);
-    if (usable && argc == 2 && !wcscmp(argv[1], L"--powerpoint")) {
+    const wchar_t* executable = nullptr;
+    if (argc == 2) {
+        if (!wcscmp(argv[1], L"--powerpoint")) executable = L"POWERPNT.EXE";
+        if (!wcscmp(argv[1], L"--word")) executable = L"WINWORD.EXE";
+        if (!wcscmp(argv[1], L"--excel")) executable = L"EXCEL.EXE";
+    }
+    if (usable && executable) {
         wchar_t image[MAX_PATH]{};
-        const wchar_t* app = L"%ProgramFiles%\\Microsoft Office\\root\\Office16\\POWERPNT.EXE";
-        const DWORD expanded = ExpandEnvironmentStringsW(app, image, MAX_PATH);
+        std::wstring path = L"%ProgramFiles%\\Microsoft Office\\root\\Office16\\";
+        path += executable;
+        const DWORD expanded = ExpandEnvironmentStringsW(path.c_str(), image, MAX_PATH);
         DWORD code{};
         usable = expanded && expanded <= MAX_PATH && launch(user.fd, image, std::wstring(L"\"") + image + L"\"", code);
-        std::printf("PowerPoint exit status=%lu observed=%d\n", code, usable);
+        std::printf("%ls exit status=%lu observed=%d\n", executable, code, usable);
     }
 
     if (loadedByService) {
