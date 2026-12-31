@@ -1,5 +1,5 @@
---- a/native/CMakeLists.txt
-+++ b/native/CMakeLists.txt
+--- a/ohos/CMakeLists.txt
++++ b/ohos/CMakeLists.txt
 @@ -53,7 +53,7 @@
      session/windows_root.cpp
      graphics/graphics_launcher.cpp)
@@ -9,8 +9,8 @@
  
  add_library(hondows_renderer SHARED
      graphics/renderer_probe.cpp
---- a/native/host/application.cpp
-+++ b/native/host/application.cpp
+--- a/ohos/host/app/application.cpp
++++ b/ohos/host/app/application.cpp
 @@ -1,5 +1,6 @@
  #include "display.hpp"
  #include "graphics_launcher.hpp"
@@ -61,8 +61,8 @@
      return string_value(env, error);
  }
  
---- a/native/host/display.cpp
-+++ b/native/host/display.cpp
+--- a/ohos/host/app/display.cpp
++++ b/ohos/host/app/display.cpp
 @@ -210,6 +210,8 @@
      return true;
  }
@@ -126,8 +126,8 @@
          close(copy_trace);
          copy_trace = -1;
      }
---- a/native/host/desktop_gl.hpp
-+++ b/native/host/desktop_gl.hpp
+--- a/ohos/host/app/desktop_gl.hpp
++++ b/ohos/host/app/desktop_gl.hpp
 @@ -5,6 +5,11 @@
  struct NativeWindow;
  
@@ -149,8 +149,8 @@
  Result prepare(NativeWindow* window, int width, int height, const uint8_t* source,
                 const pnt_desktop::DamageRegions& updates, uint64_t epoch, bool (*stable)(uint64_t),
                 Upload& out);
---- a/native/session/child_entry.cpp
-+++ b/native/session/child_entry.cpp
+--- a/ohos/host/session/child_entry.cpp
++++ b/ohos/host/session/child_entry.cpp
 @@ -16,6 +16,7 @@
  #include <vector>
  

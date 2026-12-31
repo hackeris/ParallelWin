@@ -13,8 +13,8 @@ git archive HEAD | tar xf - -C "$stage"
 cd "$stage"
 probe=tests/desktop-vulkan
 patch -s -p1 --batch --fuzz=0 <"$probe/host.patch"
-cp "$probe/presenter.cpp" native/host/desktop_gl.cpp
-cp "$probe/frame_gate.hpp" native/graphics/
+cp "$probe/presenter.cpp" ohos/host/app/desktop_gl.cpp
+cp "$probe/frame_gate.hpp" ohos/host/graphics/
 patch -s -p1 --batch --fuzz=0 <"$probe/pocketnt.patch"
-glslangValidator -V "$probe/desktop.frag" --vn shader_frag -o native/host/shader_frag.h
-glslangValidator -V "$probe/fullscreen.vert" --vn shader_vert -o native/host/shader_vert.h
+glslangValidator -V "$probe/desktop.frag" --vn shader_frag -o ohos/host/app/shader_frag.h
+glslangValidator -V "$probe/fullscreen.vert" --vn shader_vert -o ohos/host/app/shader_vert.h

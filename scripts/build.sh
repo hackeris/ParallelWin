@@ -9,11 +9,11 @@ case "$mode" in
 esac
 scripts/build-native.sh
 scripts/build-shell.sh
-scripts/stage-runtime.sh entry
+scripts/stage-runtime.sh ohos/app/entry
 mkdir -p out/hap
-ohpm install --all
-hvigorw assembleHap --mode module -p product=default -p buildMode="$mode" --no-daemon
+# The hvigor project root is ohos/app.
+(cd ohos/app && ohpm install --all && hvigorw assembleHap --mode module -p product=default -p buildMode="$mode" --no-daemon)
 hap="out/hap/ParallelWin-$mode-unsigned.hap"
-cp entry/build/default/outputs/default/entry-default-unsigned.hap "$hap"
+cp ohos/app/entry/build/default/outputs/default/entry-default-unsigned.hap "$hap"
 python3 scripts/verify-build.py "$hap"
 printf '%s\n' "$hap"

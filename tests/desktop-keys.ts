@@ -1,7 +1,7 @@
 // Compile with tsc --strict --target es2020 --module commonjs --outDir out/tests tests/desktop-keys.ts
 // and run node out/tests/tests/desktop-keys.js.
-import { keyRows, Modifier, modifierMask, strokeModifiers } from '../entry/src/main/ets/desktop/DesktopKeys';
-import { dockOffset, movedCenter } from '../entry/src/main/ets/desktop/OverlayGeometry';
+import { keyRows, Modifier, modifierMask, strokeModifiers } from '../ohos/app/entry/src/main/ets/desktop/DesktopKeys';
+import { dockOffset, movedCenter } from '../ohos/app/entry/src/main/ets/desktop/OverlayGeometry';
 
 function expect(ok: boolean, message: string): void {
   if (!ok) throw new Error(message);

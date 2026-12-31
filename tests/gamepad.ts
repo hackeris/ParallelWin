@@ -1,6 +1,6 @@
 // Compile with tsc --strict --target es2020 --module commonjs --outDir out/tests tests/gamepad.ts
 // and run node out/tests/tests/gamepad.js.
-import { GamepadButton as Button, GamepadReport, GamepadSlots } from '../entry/src/main/ets/desktop/GamepadSlots';
+import { GamepadButton as Button, GamepadReport, GamepadSlots } from '../ohos/app/entry/src/main/ets/desktop/GamepadSlots';
 
 let writable = true;
 const packets: string[] = [];

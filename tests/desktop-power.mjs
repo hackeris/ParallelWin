@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 const sdk = process.env.OHOS_NATIVE_SDK;
 const paths = sdk ? [resolve(sdk, '../ets/build-tools/ets-loader')] : [process.cwd()];
 const ts = require(require.resolve('typescript', { paths }));
-const source = new URL('../entry/src/main/ets/desktop/DesktopPower.ets', import.meta.url);
+const source = new URL('../ohos/app/entry/src/main/ets/desktop/DesktopPower.ets', import.meta.url);
 const { outputText } = ts.transpileModule(readFileSync(source, 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS }
 });

@@ -12,7 +12,7 @@ if [[ -n ${D3D12_LIBS:-} ]]; then
     fi
     with_d3d12=ON
 fi
-cmake -S native -B out/native -G Ninja \
+cmake -S ohos -B out/native -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$OHOS_NATIVE_SDK/build/cmake/ohos.toolchain.cmake" \
     -DOHOS_ARCH=arm64-v8a -DOHOS_STL=c++_static \
     -DCMAKE_BUILD_TYPE=Release -DWITH_ZINK="$with_zink" -DWITH_D3D12_TEST="$with_d3d12"

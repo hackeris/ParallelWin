@@ -37,7 +37,7 @@ PocketNT 原生组件始终使用 CMake Release（`-O2 -DNDEBUG`），Windows �
 
 将 `SIGNING_PROFILE` 指向开发者本地的签名 JSON。支持单条 HarmonyOS 签名配置，或含 `default` 签名配置的完整 DevEco 构建配置。证书、Profile 和密钥库可使用绝对路径，也可相对于签名配置文件填写。签名材料、密码和 AppGallery Connect 凭据由开发者在仓库外保管。若签名工具安装在 SDK 之外，用 `HAP_SIGN_TOOL` 指定 `hap-sign-tool.jar`。
 
-Profile 需覆盖 `app.hackeris.parallelwin`，其 ACL 需包含 [模块清单](../entry/src/main/module.json5)声明的 `ohos.permission.READ_PASTEBOARD`。发布时，隐私政策中的用户授予权限应与实际发布包的声明一致。
+Profile 需覆盖 `app.hackeris.parallelwin`，其 ACL 需包含 [模块清单](../ohos/app/entry/src/main/module.json5)声明的 `ohos.permission.READ_PASTEBOARD`。发布时，隐私政策中的用户授予权限应与实际发布包的声明一致。
 
 ### 调试签名 Release HAP
 
@@ -55,7 +55,7 @@ hdc -t "${DEVICE:?}" install -r out/hap/ParallelWin-release-signed.hap
 
 ### AppGallery 发布 APP
 
-使用发布证书及发布 Profile。`VERSION_CODE` 需大于已发布版本号，版本名称取自 [AppScope/app.json5](../AppScope/app.json5)。需要额外提供 Mesa Zink 时，将 `ZINK_LIBS` 指向[构建后的 Zink 目录](#构建-zink)。
+使用发布证书及发布 Profile。`VERSION_CODE` 需大于已发布版本号，版本名称取自 [AppScope/app.json5](../ohos/app/AppScope/app.json5)。需要额外提供 Mesa Zink 时，将 `ZINK_LIBS` 指向[构建后的 Zink 目录](#构建-zink)。
 
 ```bash
 SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSION_CODE:?}" app
@@ -93,9 +93,9 @@ scripts/build.sh release
 | 路径 | 职责 |
 | --- | --- |
 | [kernel/](../kernel)、[driver/](../driver)、[setup/](../setup)、[shell/](../shell) | PocketNT 上游源码树，已含平行窗的全部改动。`driver/wgl/` 是 OpenGL 桥接 DLL 及其宿主半边，`driver/d3d12/` 是 Direct3D 12 实验组件 |
-| [AppScope/](../AppScope)、[entry/](../entry) | 应用配置、资源和 ArkTS 入口。`pages` 负责界面，`desktop` 负责触控、剪贴板和输入法，`windows` 负责安装介质、共享目录和客体组件 |
-| [native/](../native) | `host` 负责应用原生接口和上屏，`session` 负责 Windows 会话和系统目录，`graphics` 负责宿主渲染，`cli` 提供独立命令行入口 |
-| [ohos/](../ohos) | 鸿蒙宿主专属内容：Mesa 的鸿蒙移植补丁 |
+| [ohos/app/](../ohos/app) | hvigor 工程：`AppScope/` 应用配置与资源，`entry/` ArkTS 入口。`pages` 负责界面，`desktop` 负责触控、剪贴板和输入法，`windows` 负责安装介质、共享目录和客体组件 |
+| [ohos/host/](../ohos/host)、[ohos/CMakeLists.txt](../ohos/CMakeLists.txt) | 鸿蒙宿主原生代码：`app` 负责应用原生接口和上屏，`session` 负责 Windows 会话和系统目录，`graphics` 负责渲染器启动与探针，`audio` 负责 OHAudio 播放，`cli` 提供独立命令行入口 |
+| [ohos/mesa.patch](../ohos/mesa.patch) | Mesa 的鸿蒙移植补丁 |
 | [scripts/](../scripts)、[tests/](../tests) | 构建、打包、验证脚本及宿主和 Windows 客体探针 |
 
 鸿蒙应用通过 Native Child Process 启动 NT 会话。会话启动早期创建 fork 服务，用于直接创建 Windows 子进程并恢复共享会话。ARM64 NT 与 Win32k 服务使用直接分发和异常分发，窗口回调在独立的宿主栈处理。宿主根据共享画面的变化区域更新 NativeBuffer，通过 DisplaySync 按需向全屏窗口提交。
@@ -111,4 +111,4 @@ git merge upstream/main
 
 改为分叉之前的补丁序列（`pocketnt.lock`、`patches/`）保留在 `legacy/main` 分支，只作溯源。
 
-维护应用内下载时，在 [WindowsDownload.ets](../entry/src/main/ets/windows/WindowsDownload.ets) 同步更新镜像名称、微软下载地址、文件大小和 SHA-256，并验证下载、校验、版本选择和安装。 [PocketNT 镜像来源说明](https://github.com/everettjf/PocketNT/blob/v0.3.1/docs/windows-image.md)
+维护应用内下载时，在 [WindowsDownload.ets](../ohos/app/entry/src/main/ets/windows/WindowsDownload.ets) 同步更新镜像名称、微软下载地址、文件大小和 SHA-256，并验证下载、校验、版本选择和安装。 [PocketNT 镜像来源说明](https://github.com/everettjf/PocketNT/blob/v0.3.1/docs/windows-image.md)

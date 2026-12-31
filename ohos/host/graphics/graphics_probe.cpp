@@ -1,6 +1,8 @@
 #include "graphics_launcher.hpp"
+#ifdef WITH_ZINK
 #include "opengl_probe.hpp"
 #include "opengl_renderer.hpp"
+#endif
 
 #include <IPCKit/ipc_cparcel.h>
 #include <IPCKit/ipc_cremote_object.h>
