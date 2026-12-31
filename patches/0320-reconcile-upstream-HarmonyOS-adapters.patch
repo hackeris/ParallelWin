@@ -4440,6 +4440,15 @@ diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
  
  static u32 raw_image_size(const ImageInfo& img, const ImageInfo::Sec& section) {
      const u32 aligned = section.vsize ? static_cast<u32>(align_up(section.vsize, 0x200)) : section.raw_size;
+@@ -457,7 +458,7 @@
+ static std::vector<ImageCopyRange> image_template_plan(const Section& sec, u32 bytes) {
+     const auto& img = sec.img;
+     constexpr u16 kDll = 0x2000;
+-    if (template_install_dir.empty() || g_ec || g_wow || no_atomics() ||
++    if (template_install_dir.empty() || ec_view() || g_wow || no_atomics() ||
+         img.machine != IMAGE_FILE_MACHINE_ARM64 || !(img.characteristics & kDll) ||
+         bytes < kImageTemplateMinBytes || bytes > kImageTemplateMaxBytes ||
+         img.sections.size() >= kImageTemplateMaxRanges || !sec.host_path.starts_with(template_install_dir)) return {};
 diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
@@ -5091,6 +5100,47 @@ diff --git a/kernel/src/spawn.hpp b/kernel/src/spawn.hpp
 +    MapView, UnmapView,
  #ifdef __OHOS__
      ReadMemory, WriteMemory,
+ #endif
+diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -534,6 +534,8 @@
+ }
+ 
+ void bind_syscalls(u64 base, const char* image_name, bool child) {
++    static std::mutex bind_mu;
++    std::lock_guard lk(bind_mu);
+ #ifdef __OHOS__
+     const size_t index = std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1;
+     if (g_patched[index].load(std::memory_order_acquire)) return;
+@@ -542,15 +544,19 @@
+         bind_arm64_view(base, image_name, true, child && !g_wow);
+         return;
+     }
+-    // Resolve names and service numbers from the native view. The x64
+-    // process actually runs the ARM64EC view at base.
+-    g_ec = false;
+-    NTSTATUS status;
+-    const std::string name = image_name;
+-    auto sec = open_image_section(u"\\??\\C:\\Windows\\System32\\" + std::u16string(name.begin(), name.end()), status);
+-    u64 arm64 = 0;
+-    if (sec && nt_success(map_image(sec, arm64))) bind_arm64_view(arm64, image_name, false);
+-    g_ec = true;
++    // The native view supplies the service numbers. Other threads must keep
++    // their ARM64EC view while the temporary native image is inspected.
++    {
++        struct NativeImageView {
++            const bool previous = std::exchange(t_arm64_view, true);
++            ~NativeImageView() { t_arm64_view = previous; }
++        } native_view;
++        NTSTATUS status;
++        const std::string name = image_name;
++        auto sec = open_image_section(u"\\??\\C:\\Windows\\System32\\" + std::u16string(name.begin(), name.end()), status);
++        u64 arm64 = 0;
++        if (sec && nt_success(map_image(sec, arm64))) bind_arm64_view(arm64, image_name, false);
++    }
+ #ifdef __OHOS__
+     bind_ec_stubs(base, index, image_name);
  #endif
 diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
 --- a/kernel/src/thread.hpp
@@ -5974,6 +6024,15 @@ diff --git a/kernel/src/unaligned.hpp b/kernel/src/unaligned.hpp
 diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
+@@ -724,7 +724,7 @@
+         // An x64 program has its DLLs far from what it allocates, as on Windows. x64 compilers first try addresses of 32 bits
+         // relative to the code. .NET's gives that up for good when it fails once, which is to be early: that it fails first
+         // in a dynamic method, late, makes .NET crash when the method is freed.
+-        u64 low = g_ec && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
++        u64 low = ec_view() && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
+ #ifdef __OHOS__
+         // A 39-bit native child already has host mappings near the top.
+         // Keeping relocatable x64 DLLs in the upper quarter leaves room
 @@ -758,6 +758,32 @@
      return st::SUCCESS;
  }
