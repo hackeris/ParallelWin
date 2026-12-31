@@ -1,0 +1,180 @@
+diff --git a/kernel/src/nt/token.cpp b/kernel/src/nt/token.cpp
+--- a/kernel/src/nt/token.cpp
++++ b/kernel/src/nt/token.cpp
+@@ -9,6 +9,8 @@
+ #include <bit>
+ #include <cstring>
+ #include <mutex>
++#include <optional>
++#include <span>
+ 
+ #include "../boot.hpp"
+ #include "../log.hpp"
+@@ -72,6 +74,8 @@ struct Logon {
+     // manager removed privileges from a copy of this token.
+     u64 assigned, defaults;
+     win32k::svector<Group> groups;
++    bool default_dacl_set;
++    win32k::svector<u8> default_dacl;
+ };
+ struct Logons {
+     std::atomic<u64> user{0};  // the user's logon session, once lsass has made one
+@@ -88,19 +92,34 @@ const Logon* logon_of(const Token& t) {
+     const u32 index = t.logon;
+     return index ? logons().all[index] : nullptr;
+ }
+-u32 add_logon(u64 id, const std::vector<Group>& g, u64 assigned, u64 defaults) {
++using DefaultDacl = std::optional<std::span<const u8>>;
++
++DefaultDacl default_dacl_of(const Token& t) {
++    const auto* record = logon_of(t);
++    if (!record || !record->default_dacl_set) return std::nullopt;
++    return std::span<const u8>(record->default_dacl);
++}
++
++u32 add_logon(u64 id, const std::vector<Group>& g, u64 assigned, u64 defaults, DefaultDacl default_dacl) {
+     ke::Guard lk;
+     Logons& l = logons();
+     u32 n = l.count;
+-    for (u32 i = 1; i < n; ++i)
+-        if (l.all[i]->id == id && l.all[i]->assigned == assigned && l.all[i]->defaults == defaults &&
+-            std::equal(g.begin(), g.end(), l.all[i]->groups.begin(), l.all[i]->groups.end())) return i;
++    const auto acl = default_dacl.value_or(std::span<const u8>{});
++    for (u32 i = 1; i < n; ++i) {
++        const auto& record = *l.all[i];
++        if (record.id == id && record.assigned == assigned && record.defaults == defaults &&
++            record.default_dacl_set == default_dacl.has_value() &&
++            std::equal(g.begin(), g.end(), record.groups.begin(), record.groups.end()) &&
++            std::equal(acl.begin(), acl.end(), record.default_dacl.begin(), record.default_dacl.end())) return i;
++    }
+     if (n == std::size(l.all)) return 0;
+     auto* r = win32k::shm_new<Logon>();
+     r->id = id;
+     r->assigned = assigned;
+     r->defaults = defaults;
+     r->groups.assign(g.begin(), g.end());
++    r->default_dacl_set = default_dacl.has_value();
++    if (!acl.empty()) r->default_dacl.assign(acl.begin(), acl.end());
+     l.all[n] = r;
+     l.count = n + 1;
+     return n;
+@@ -159,7 +178,7 @@ bool remove_privileges(Token& token, u64 removed) {
+                                : account_groups(token.account);
+     const u64 assigned = (record ? record->assigned : kAllPrivileges) & ~removed;
+     const u64 defaults = (record ? record->defaults : kDefaultEnabled) & assigned;
+-    const u32 index = add_logon(logon_id(token), groups, assigned, defaults);
++    const u32 index = add_logon(logon_id(token), groups, assigned, defaults, default_dacl_of(token));
+     if (!index) return false;
+     token.logon = index;
+     token.enabled &= ~removed;
+@@ -364,7 +383,16 @@ NTSYS(NtQueryInformationToken) {
+             put_privileges(*t, mask, buf + 4);
+             return st::SUCCESS;
+         }
+-        case 6: {  // TokenDefaultDacl: one entry, Everyone, everything
++        case 6: {  // TokenDefaultDacl
++            if (auto acl = default_dacl_of(*t)) {
++                const auto size = static_cast<u32>(acl->size());
++                if (!need(8 + size)) return st::BUFFER_TOO_SMALL;
++                if (!AddressSpace::get().writable(buf, 8 + size)) return st::ACCESS_VIOLATION;
++                *gp<u64>(buf) = size ? buf + 8 : 0;
++                if (size) std::memcpy(gp<void>(buf + 8), acl->data(), size);
++                return st::SUCCESS;
++            }
++            // Tokens created by the host before logon keep their existing default.
+             if (!need(8 + 8 + 20)) return st::BUFFER_TOO_SMALL;
+             u64 acl = buf + 8;
+             *gp<u64>(buf) = acl;
+@@ -594,11 +622,41 @@ NTSYS(NtDeleteObjectAuditAlarm) { return st::SUCCESS; }
+ NTSYS(NtPrivilegeObjectAuditAlarm) { return st::SUCCESS; }
+ NTSYS(NtPrivilegedServiceAuditAlarm) { return st::SUCCESS; }
+ 
+-// lsass makes the tokens of those who log on. The accounts known here are few: a SID that is not
+-// one of them counts as the user. The groups and the logon id stay as lsass gives them.
+-static NTSTATUS create_token(Call& c) {
++// Capture TOKEN_DEFAULT_DACL before storing the token in shared state.
++static NTSTATUS copy_default_dacl(u64 info, std::vector<u8>& acl) {
++    if (!info) return st::SUCCESS;
++    auto& memory = AddressSpace::get();
++    if (!memory.readable(info, sizeof(u64))) return st::ACCESS_VIOLATION;
++    const u64 at = *gp<u64>(info);
++    if (!at) return st::SUCCESS;
++    if (!memory.readable(at, 8)) return st::ACCESS_VIOLATION;
++    const u16 length = *gp<u16>(at + 2);
++    constexpr NTSTATUS invalid_acl = 0xC0000077;
++    if (length < 8) return invalid_acl;
++    if (!memory.readable(at, length)) return st::ACCESS_VIOLATION;
++    acl.assign(gp<u8>(at), gp<u8>(at) + length);
++    u16 stored_length, entries;
++    std::memcpy(&stored_length, acl.data() + 2, sizeof stored_length);
++    std::memcpy(&entries, acl.data() + 4, sizeof entries);
++    if (stored_length != length || acl[0] < 2 || acl[0] > 4) return invalid_acl;
++    size_t pos = 8;
++    for (u16 i = 0; i < entries; ++i) {
++        u16 size;
++        if (length - pos < 4) return invalid_acl;
++        std::memcpy(&size, acl.data() + pos + 2, sizeof size);
++        if (size < 4 || size % 4 || size > length - pos) return invalid_acl;
++        pos += size;
++    }
++    return st::SUCCESS;
++}
++
++// lsass makes the tokens of those who log on. A SID that is not one of the
++// supported service accounts counts as the interactive user.
++static NTSTATUS create_token(Call& c, int default_dacl_arg) {
+     u64 user = c.arg(6), groups = c.arg(7), privileges = c.arg(8);
+     if (!user) return st::INVALID_PARAMETER;
++    std::vector<u8> acl;
++    if (NTSTATUS s = copy_default_dacl(c.arg(default_dacl_arg), acl); !nt_success(s)) return s;
+     u64 sid = *gp<u64>(user);
+     auto t = make_token(0);
+     t->account = Account::User;
+@@ -632,7 +690,7 @@ static NTSTATUS create_token(Call& c) {
+         if (attr & 1) defaults |= bit;
+         if (attr & 2) enabled |= bit;
+     }
+-    t->logon = add_logon(c.arg(4) ? *gp<u64>(c.arg(4)) : 0, list, assigned, defaults);
++    t->logon = add_logon(c.arg(4) ? *gp<u64>(c.arg(4)) : 0, list, assigned, defaults, std::span<const u8>(acl));
+     if (!t->logon) return st::INSUFFICIENT_RESOURCES;
+     t->enabled = enabled;
+     t->impersonation = c.arg32(3) == 2;
+@@ -643,8 +701,8 @@ static NTSTATUS create_token(Call& c) {
+ }
+ // NtCreateToken(TokenHandle, DesiredAccess, ObjectAttributes, TokenType, AuthenticationId, ExpirationTime, User,
+ //               Groups, Privileges, ...)
+-NTSYS(NtCreateToken) { return create_token(c); }
+-NTSYS(NtCreateTokenEx) { return create_token(c); }
++NTSYS(NtCreateToken) { return create_token(c, 11); }
++NTSYS(NtCreateTokenEx) { return create_token(c, 15); }
+ 
+ // NtPrivilegeCheck(Token, PRIVILEGE_SET {Count, Control, [LUID, Attributes]}, Result)
+ NTSYS(NtPrivilegeCheck) {
+@@ -730,6 +788,27 @@ NTSYS(NtQuerySecurityAttributesToken) {
+ 
+ // (Token, Class, Information, Length)
+ NTSYS(NtSetInformationToken) {
++    if (c.arg32(1) == 6) {  // TokenDefaultDacl
++        HandleEntry entry;
++        if (!handles().entry(c.arg(0), entry)) return st::INVALID_HANDLE;
++        if (entry.obj->type != ObjType::Token) return st::OBJECT_TYPE_MISMATCH;
++        if (!(entry.access & 0x80u)) return st::ACCESS_DENIED;  // TOKEN_ADJUST_DEFAULT
++        if (c.arg32(3) < sizeof(u64)) return st::INFO_LENGTH_MISMATCH;
++        if (!c.arg(2)) return st::ACCESS_VIOLATION;
++        std::vector<u8> acl;
++        if (NTSTATUS s = copy_default_dacl(c.arg(2), acl); !nt_success(s)) return s;
++        auto& token = static_cast<Token&>(*entry.obj);
++        std::lock_guard lock(token.changes);
++        const auto* record = logon_of(token);
++        auto groups = record ? std::vector<Group>(record->groups.begin(), record->groups.end())
++                             : account_groups(token.account);
++        const u64 assigned = record ? record->assigned : kAllPrivileges;
++        const u64 defaults = record ? record->defaults : kDefaultEnabled;
++        const u32 index = add_logon(logon_id(token), groups, assigned, defaults, std::span<const u8>(acl));
++        if (!index) return st::INSUFFICIENT_RESOURCES;
++        token.logon = index;
++        return st::SUCCESS;
++    }
+     NTSTATUS s;
+     auto t = token_of(c, c.arg(0), s);
+     if (!t) return s;
