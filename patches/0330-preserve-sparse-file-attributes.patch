@@ -1,0 +1,50 @@
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -154,6 +154,7 @@
+ }
+ 
+ static bool set_attributes(const std::string& path, u32 a) {
++    ke::Guard guard;
+     a &= kKeptAttributes;
+     // Only FSCTL_SET_SPARSE changes this one.
+     if (u32 was = 0; getxattr(path.c_str(), kAttributes, &was, sizeof was) == sizeof was) a |= was & FILE_ATTRIBUTE_SPARSE_FILE;
+@@ -162,8 +163,16 @@
+ 
+ static bool set_attributes(const File& file, u32 a) {
+     a &= kKeptAttributes;
+-    if (fsetxattr(file.fd, kAttributes, &a, sizeof(a), 0) == 0) return true;
+-    const int error = errno;
++    int error;
++    {
++        ke::Guard guard;
++        u32 previous = 0;
++        const u32 sparse = fgetxattr(file.fd, kAttributes, &previous, sizeof previous) == sizeof previous
++                               ? previous & FILE_ATTRIBUTE_SPARSE_FILE : 0;
++        const u32 stored = a | sparse;
++        if (fsetxattr(file.fd, kAttributes, &stored, sizeof stored, 0) == 0) return true;
++        error = errno;
++    }
+     const auto* volume = volume_of(file.host_path);
+     struct stat sb{};
+     // Shared storage may expose an existing attribute without supporting xattrs.
+@@ -1844,12 +1853,17 @@
+ // FSCTL_SET_SPARSE. The host's files have holes in any case: what is never written takes no room and reads as zeros. So only the mark is left.
+ static NTSTATUS set_sparse(Call& c, const File& f) {
+     struct stat sb;
+-    if (::stat(f.host_path.c_str(), &sb) != 0) return errno_status(errno);
++    if (::fstat(f.fd, &sb) != 0) return errno_status(errno);
+     if (S_ISDIR(sb.st_mode)) return st::INVALID_PARAMETER;
+     if (!(file_rights(f.access) & 0x102)) return st::ACCESS_DENIED;  // FILE_WRITE_DATA, FILE_WRITE_ATTRIBUTES
+     const bool sparse = !c.arg(6) || !c.arg32(7) || *gp<u8>(c.arg(6));
+-    const u32 a = (attributes_of(sb, f.host_path) & kKeptAttributes) | (sparse ? FILE_ATTRIBUTE_SPARSE_FILE : 0);
+-    if (setxattr(f.host_path.c_str(), kAttributes, &a, sizeof a, 0) != 0) return not_sparse_status();
++    {
++        // Serialize updates to different bits of the same host attribute across guest processes.
++        ke::Guard guard;
++        const u32 a = (attributes_of(sb, f.host_path, f.fd) & kKeptAttributes) |
++                      (sparse ? FILE_ATTRIBUTE_SPARSE_FILE : 0);
++        if (fsetxattr(f.fd, kAttributes, &a, sizeof a, 0) != 0) return not_sparse_status();
++    }
+     complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, 0);
+     return st::SUCCESS;
+ }
