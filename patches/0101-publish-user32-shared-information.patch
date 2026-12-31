@@ -20,9 +20,9 @@
  #include "../syscall.hpp"
 +#include "../vm.hpp"
  #include "gdi.hpp"
+ #include "keyboard.hpp"
  #include "window.hpp"
- 
-@@ -184,6 +185,42 @@
+@@ -187,6 +188,42 @@
      return 1;
  }
  
@@ -63,9 +63,9 @@
 +#endif
 +
  NTSTATUS user_connect(u64 info, u32 size) {
-     gdi_connect();
-     the_monitor();
-@@ -192,17 +229,24 @@
+     // A process can connect to the user server before its first GUI thread is attached.
+     {
+@@ -200,17 +237,24 @@
          PN_INFO("[win32k] user connect: %u bytes of connection information is too little", size);
          return st::INFO_LENGTH_MISMATCH;
      }
@@ -93,7 +93,7 @@
      return st::SUCCESS;
 --- a/kernel/src/win32k/thread.cpp
 +++ b/kernel/src/win32k/thread.cpp
-@@ -46,7 +46,8 @@
+@@ -49,7 +49,8 @@
      // A program with windows finds the visual style in place, as after a logon.
      static std::once_flag once;
      if (*gp<u32>(peb + 0x128) == 2 /*IMAGE_SUBSYSTEM_WINDOWS_GUI*/) std::call_once(once, want_theme);

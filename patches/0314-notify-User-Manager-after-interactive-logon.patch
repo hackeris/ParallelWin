@@ -1,7 +1,6 @@
-diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -2025,6 +2025,12 @@
+@@ -2067,6 +2067,12 @@
          // Event Viewer asks the service manager whether the log's service runs, and does not start it.
          std::u16string up = upcase(sec->nt_path);
          if (up.ends_with(u"\\EVENTVIEWER.DLL")) alpc_event_log();
@@ -14,21 +13,20 @@ diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
          else if (up.ends_with(u"\\WEVTAPI.DLL") || up.ends_with(u"\\CLR.DLL")) alpc_reads_events();
      } else {
          sec = std::make_shared<Section>();
-diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -1200,7 +1200,9 @@
+@@ -1233,7 +1233,9 @@
          // These end without the resource policies and the events that others give out, which always run on Windows or start when
          // somebody looks for their interface. Here they run only when they are needed.
          const std::u16string who = upcase(n.name);
--        const std::u16string_view more = who == u"BITS"       ? std::u16string_view(u"BrokerInfrastructure\0", 21)
+-        const std::u16string_view more = who == u"BITS"       ? std::u16string_view(u"BrokerInfrastructure\0UserManager\0", 33)
 +        // BITS asks User Manager which interactive user owns a job.
 +        constexpr char16_t bits[] = u"BrokerInfrastructure\0UserManager";
 +        const std::u16string_view more = who == u"BITS"       ? std::u16string_view(bits, std::size(bits))
                                           : who == u"SCHEDULE" ? std::u16string_view(u"BrokerInfrastructure\0SystemEventsBroker\0TimeBrokerSvc\0", 54)
                                                                : std::u16string_view();
          auto* p = reinterpret_cast<const u8*>(more.data());
-@@ -1208,7 +1210,8 @@
+@@ -1241,7 +1243,8 @@
      }
      // The RPC mapper can launch these services on demand. Keep the trigger
      // records from the image, including the interface IDs for its Windows build.
@@ -38,10 +36,9 @@ diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
          erase_kids_named(n, u"TRIGGERINFO");
      u32 value;
      std::memcpy(&value, start->data.data(), 4);
-diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
-@@ -1101,7 +1101,7 @@
+@@ -1190,7 +1190,7 @@
      const char* path = write_file ? std::getenv("POCKETNT_SCREEN") : nullptr;
      auto* h = reinterpret_cast<FrameHeader*>(g_frame);
      u64 written = 0, last_reap = 0, last_drawn = 0;
@@ -50,7 +47,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
      bool unwritten = false;
      Outside outside;
      ShellKeeper keeper;
-@@ -1316,6 +1316,13 @@
+@@ -1427,6 +1427,13 @@
              logon = -1;
              display().accounts = kAccountsReady;
          }
@@ -64,7 +61,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
          if (display().theme == 1) {
              display().theme = 2;
              setenv("POCKETNT_THEME_LOADER", "1", 1);
-@@ -1326,7 +1333,7 @@
+@@ -1437,7 +1444,7 @@
          }
          // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
          if (!dirty.empty()) ::usleep(static_cast<useconds_t>(std::clamp<i64>(8000 - (now_us() - began), 1000, 8000)));
@@ -73,22 +70,55 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
      }
  }
  
-@@ -1620,6 +1627,11 @@
-     if (std::find(pending.begin(), pending.end(), service) != pending.end()) return;
-     pending.push_back(std::move(service));
-     display().triggers_pending = true;
-+    display().ev.notify_all();
-+}
-+
-+void user_manager_started() {
-+    display().user_manager_pending = true;
+@@ -1757,43 +1764,9 @@
      display().ev.notify_all();
  }
  
-diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
+-void want_service(const std::u16string& name) {
+-    if (name.empty() || name.size() >= std::size(display().service) || name.find(u'\t') != std::u16string::npos) return;
+-    for (int tries = 0; tries < 200; ++tries, ::usleep(5000)) {
+-        UserGuard g;
+-        if (display().triggered) continue;  // another one is about to start
+-        std::memcpy(display().service, name.c_str(), name.size() * 2 + 2);
+-        display().triggered = 1;
+-        display().ev.notify_all();
+-        return;
+-    }
+-}
+-
+-void user_manager_starts() {
+-    display().user_manager = 1;
++void user_manager_started() {
++    display().user_manager_pending = true;
+     display().ev.notify_all();
+-}
+-bool user_manager_ready() { return !display().user_manager; }
+-bool want_user_manager() {
+-    u32 none = 0;
+-    if (display().sign_in.compare_exchange_strong(none, 1)) display().ev.notify_all();
+-    return display().sign_in == 3;
+-}
+-
+-// Whether the translator kept anything of a program in an earlier session.
+-bool has_translations() {
+-    ResolvedPath at;
+-    if (!nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\XtaCache", at)) || !at.exists) return false;
+-    DIR* d = opendir(at.host.c_str());
+-    bool any = false;
+-    while (dirent* e = d && !any ? readdir(d) : nullptr) any = e->d_name[0] != '.';
+-    if (d) closedir(d);
+-    return any;
+-}
+-
+-void want_translations() {
+-    u32 none = 0;
+-    if (display().translations.compare_exchange_strong(none, 1)) display().ev.notify_all();
+ }
+ 
+ void want_event_log() {
 --- a/kernel/src/win32k/session.hpp
 +++ b/kernel/src/win32k/session.hpp
-@@ -160,6 +160,7 @@
+@@ -163,6 +163,7 @@
  // starts), which the host starts when a program first wants one. False: this process is one of them.
  bool want_services();
  void want_event_log();  // after want_services
@@ -96,10 +126,9 @@ diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
  void want_workstation();
  void want_service(const std::u16string& name);
  // Waits until the desktop's visual style is loaded, which the host has UXInit.dll do when a program
-diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
-@@ -598,6 +598,7 @@
+@@ -646,6 +646,7 @@
      std::atomic<u32> reading{0};  // a program looks at the screen's pixels
      std::atomic<u32> event_log{0};  // the event log service: 1 when a program wants it, 2 when it was started
      std::atomic<u32> workstation{0};  // the same for the one that knows the names of the computer and its workgroup
@@ -107,31 +136,19 @@ diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
      std::atomic<bool> triggers_pending{false};
      svector<sstring> service_requests;  // protected by UserGuard
      std::atomic<u32> services{0};  // Windows' services: 1 when a program wants them, 2 lsass runs, 3 all started
-diff --git a/shell/logon.cpp b/shell/logon.cpp
 --- a/shell/logon.cpp
 +++ b/shell/logon.cpp
-@@ -69,12 +69,48 @@
-                         &session, &token, &quotas, &sub);
+@@ -82,19 +82,28 @@
  }
  
-+static void report(const wchar_t *what, LONG status) {
-+    wchar_t text[80];
-+    wsprintfW(text, L"pntshell: %s (%08x)\n", what, status);
-+    OutputDebugStringW(text);
-+}
-+
- int log_user_on() {
-     NTSTATUS s = log_on();
--    if (s) {
--        wchar_t text[80];
--        wsprintfW(text, L"pntshell: the user cannot log on (%08x)\n", s);
--        OutputDebugStringW(text);
--    }
-+    if (s) report(L"the user cannot log on", s);
-     return s;
- }
-+
-+int present_user() {
+ int present_user() {
+-    // The service takes the user to be in the session of who tells it.
+-    DWORD session = 1;
+-    HANDLE me, user;
+-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_SESSIONID, &me) ||
+-        !SetTokenInformation(me, TokenSessionId, &session, sizeof(session)))
+-        return 1;
+-    auto find = [](const wchar_t *dll, const char *name) { return reinterpret_cast<void *>(GetProcAddress(LoadLibraryW(dll), name)); };
 +    // Report the existing interactive logon to the guest User Manager. Like
 +    // winlogon this short-lived helper runs in the active console session.
 +    DWORD session = WTSGetActiveConsoleSessionId();
@@ -147,40 +164,15 @@ diff --git a/shell/logon.cpp b/shell/logon.cpp
 +        HMODULE m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 +        return m ? reinterpret_cast<void *>(GetProcAddress(m, name)) : nullptr;
 +    };
-+    auto query = reinterpret_cast<BOOL(WINAPI *)(ULONG, HANDLE *)>(find(L"wtsapi32.dll", "WTSQueryUserToken"));
-+    auto inform = reinterpret_cast<HRESULT(WINAPI *)(HANDLE)>(find(L"usermgrcli.dll", "UMgrInformUserLogon"));
-+    if (!query || !inform) return 1;
-+    HRESULT result = E_FAIL;
+     auto query = reinterpret_cast<BOOL(WINAPI *)(ULONG, HANDLE *)>(find(L"wtsapi32.dll", "WTSQueryUserToken"));
+     auto inform = reinterpret_cast<HRESULT(WINAPI *)(HANDLE)>(find(L"usermgrcli.dll", "UMgrInformUserLogon"));
+     if (!query || !inform) return 1;
+     HRESULT result = E_FAIL;
+-    for (int i = 0; i < 250 && FAILED(result); i++) {  // it has only begun to start
+-        if (i) Sleep(20);
 +    for (int i = 0; i < 250 && FAILED(result); ++i) {
 +        if (i) Sleep(20);  // The service can still be registering its local interface.
 +        HANDLE user = nullptr;
-+        if (!query(session, &user)) {
-+            result = HRESULT_FROM_WIN32(GetLastError());
-+            continue;
-+        }
-+        result = inform(user);
-+        CloseHandle(user);
-+    }
-+    if (FAILED(result)) report(L"the User Manager does not take the user", result);
-+    return FAILED(result);
-+}
-diff --git a/shell/logon.hpp b/shell/logon.hpp
---- a/shell/logon.hpp
-+++ b/shell/logon.hpp
-@@ -2,3 +2,5 @@
- // "pntshell.exe logon", which the kernel runs as the system when lsass.exe is up: gives the user an
- // account, on a new machine, and logs it on. Programs then have a user with a name.
- int log_user_on();
-+// "pntshell.exe present", also as the system, when the User Manager service starts: tells it who is logged on.
-+int present_user();
-diff --git a/shell/main.cpp b/shell/main.cpp
---- a/shell/main.cpp
-+++ b/shell/main.cpp
-@@ -244,6 +244,7 @@
-         return bar && message && PostMessageW(bar, message, 0, 0) ? 0 : 1;
-     }
-     if (!wcscmp(line, L"logon")) return log_user_on();
-+    if (!wcscmp(line, L"present")) return present_user();
-     if (!wcscmp(line, L"native")) return native::run(true);
-     if (!wcscmp(line, L"programs")) return programs::list_for_android();
-     int count = 0;
+         if (!query(session, &user)) {
+             result = HRESULT_FROM_WIN32(GetLastError());
+             continue;

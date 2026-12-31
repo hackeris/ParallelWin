@@ -1,7 +1,6 @@
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -833,6 +833,13 @@
+@@ -885,6 +885,13 @@
                      one(builtin_uint(BLayer));
                      break;
                  case N_VIEWPORT:
@@ -15,7 +14,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
                      m_.cap(57);  // MultiViewport
                      one(builtin_uint(BViewportIndex));
                      break;
-@@ -1010,6 +1017,59 @@
+@@ -1081,6 +1088,59 @@
          if (v == vertex_output_) m_.decorate_member(vertex_type_, 0, Offset, {at});
          else m_.decorate(v, Offset, {at});
      }
@@ -75,7 +74,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
      u32 declaration_stream_ = 0;
      bool declared_so_ = false;
      void store_outputs() {
-@@ -1020,6 +1080,10 @@
+@@ -1091,6 +1151,10 @@
                  if (s.name == N_CLIP) clip_n += count(s.mask);
                  if (s.name == N_CULL) cull_n += count(s.mask);
              }
@@ -86,7 +85,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          if (!key_.feedback_only && g_block_distances && !vertex_output_ && ((!g_no_clip && clip_n) || (!g_no_cull && cull_n))) {
              vertex_block(!g_no_clip && clip_n ? m_.array(m_.f32(), clip_n) : 0,
                           !g_no_cull && cull_n ? m_.array(m_.f32(), cull_n) : 0);
-@@ -1063,9 +1127,12 @@
+@@ -1134,18 +1198,15 @@
              }
              for (auto& s : r.system) {
                  switch (s.name) {
@@ -96,14 +95,27 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 +                    break;
                  case N_LAYER:
                  case N_VIEWPORT: {
+-                    if (s.name == N_VIEWPORT && g_one_viewport) break;
+-                    if (stage_ != Stage::Geometry || inner_) {
+-                        if (g_spirv >= 0x00010500) {
+-                            m_.cap(s.name == N_LAYER ? 69 : 70);  // ShaderLayer, ShaderViewportIndex
+-                        } else {
+-                            if (!layers_) m_.ext("SPV_EXT_shader_viewport_index_layer");
+-                            layers_ = true;
+-                            m_.cap(5254);
+-                        }
 +                    if (s.name == N_VIEWPORT && (key_.viewport_planes || key_.link_all)) break;
-                     if (stage_ != Stage::Geometry) {
-                         m_.ext("SPV_EXT_shader_viewport_index_layer");
-                         m_.cap(5254);
-@@ -1551,6 +1618,10 @@
++                    if (stage_ != Stage::Geometry) {
++                        m_.ext("SPV_EXT_shader_viewport_index_layer");
++                        m_.cap(5254);
+                     } else {
+                         m_.cap(s.name == N_LAYER ? 2 : 57);
+                     }
+@@ -1794,7 +1855,10 @@
              if (op != DCL_INPUT && op != DCL_INPUT_PS) {
                  u32 name = code_[at_] & 0xFFFF;
                  if (!arrayed_input()) r.system.push_back({name, o.mask});
+-                r.plain |= is_distance(name);
 +                if (stage_ == Stage::Pixel && name == N_VIEWPORT && key_.viewport_input == 2) {
 +                    r.plain = true;
 +                    r.mode = 1; // constant interpolation
@@ -111,11 +123,11 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
                  if (stage_ == Stage::Vertex && name != N_VERTEX_ID && name != N_INSTANCE_ID) r.system.pop_back();
              } else if (stage_ == Stage::Pixel) r.plain = true;
              if (index_in_ && !arrayed_input() && !in_array_) in_array_ = m_.global(Private, m_.array(m_.f32(4), 32));
-@@ -1575,8 +1646,16 @@
+@@ -1819,8 +1883,16 @@
              if (i >= 32) fail("an output register over 31");
              bool pc = stage_ == Stage::Hull && phase_ != HS_CONTROL_POINT_PHASE;
              Reg& r = (pc ? pc_ : out_)[i];
--            if (op != DCL_OUTPUT) r.system.push_back({code_[at_] & 0xFFFF, o.mask});
+-            if (op != DCL_OUTPUT) r.system.push_back({code_[at_] & 0xFFFF, o.mask}), r.plain |= is_distance(code_[at_] & 0xFFFF);
 -            else if (stage_ != Stage::Pixel) r.plain = true;
 +            if (op != DCL_OUTPUT) {
 +                const u32 name = code_[at_] & 0xFFFF;
@@ -130,7 +142,6 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
              if (!pc && index_out_ && !out_array_ && stage_ != Stage::Hull) out_array_ = m_.global(Private, m_.array(m_.f32(4), 32));
              break;
          }
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
 --- a/driver/gpu/dxbc.hpp
 +++ b/driver/gpu/dxbc.hpp
 @@ -12,7 +12,7 @@
@@ -150,7 +161,7 @@ diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
  constexpr u32 kCubeFaces = ~0u;  // use a single view of the individual faces
  
  struct Slot {
-@@ -84,6 +85,11 @@
+@@ -87,6 +88,11 @@
      bool count_pixels = false, capture_position = false;
      bool feedback_only = false;  // preserve the distance registers but omit raster built-ins
      bool gs_xfb_block = false;  // use a per-vertex Position block on geometry output
@@ -162,7 +173,7 @@ diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
      u8 gs_stream = 0xff;         // lower only this output stream to stream zero
      bool gs_point_size = false;
      bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
-@@ -106,6 +112,8 @@
+@@ -111,6 +117,8 @@
          if (shadow_cubes != o.shadow_cubes || alpha_in_red != o.alpha_in_red) return false;
          if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
          if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
@@ -171,7 +182,7 @@ diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
          if (gs_stream != o.gs_stream || gs_point_size != o.gs_point_size) return false;
          if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
          if (second_rgb != o.second_rgb || second_alpha != o.second_alpha || second_unorm != o.second_unorm) return false;
-@@ -122,6 +130,7 @@
+@@ -128,6 +136,7 @@
  
  struct Info {
      Stage stage = Stage::Pixel;
@@ -179,10 +190,9 @@ diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
      bool reads_raster_samples = false;
      std::vector<Slot> slots;
      std::vector<u32> cube_slots;  // array resources used for shadow comparisons
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -1348,8 +1348,17 @@
+@@ -1449,8 +1449,17 @@
  template<bool upload>
  void repack_depth_stencil(const DepthStencilTransfer& t);
  
@@ -200,7 +210,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      VkCommandPool pool = {};
      VkCommandBuffer cmd = {};
      VkFence fence = {};
-@@ -1472,6 +1481,9 @@
+@@ -1603,6 +1612,9 @@
      }
      VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
      VK(vkBeginCommandBuffer(s->cmd, &bi));
@@ -208,9 +218,9 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 +    s->view_data = nullptr;
 +    s->view_used = 0;
      g_now = s;
+     ++g_begun;
      g_cmd = s->cmd;
- }
-@@ -1483,7 +1495,8 @@
+@@ -1615,7 +1627,8 @@
              constexpr u32 n = 1024;
              VkDescriptorPoolSize z[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, n * 4}, {VK_DESCRIPTOR_TYPE_SAMPLER, n * 4}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n * 6},
                                          {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, n}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n * 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n},
@@ -220,7 +230,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, n, u32(std::size(z)), z};
              VkDescriptorPool p;
              VK(vkCreateDescriptorPool(g_dev, &pi, nullptr, &p));
-@@ -1517,6 +1530,7 @@
+@@ -1649,6 +1662,7 @@
      using dxbc::Kind;
      switch (k) {
      case Kind::InputAttachment: return VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
@@ -228,7 +238,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      case Kind::Constants: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
      case Kind::Sampler: return VK_DESCRIPTOR_TYPE_SAMPLER;
      case Kind::Texture: return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-@@ -2092,6 +2106,8 @@
+@@ -2376,6 +2390,8 @@
  
  // What the command buffer has. Everything is set again when `g_fresh` says so.
  struct Recorded {
@@ -237,7 +247,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      u32 snorm_work = 0;
      bool rendering = false, input = false;
      bool fresh = true;       // nothing is set in this command buffer
-@@ -2198,6 +2214,10 @@
+@@ -2489,6 +2505,10 @@
          if (depth->image->aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) r.pStencilAttachment = &s;
      }
      if (w == ~0u) w = none.width, h = none.height, layers = 1;
@@ -248,7 +258,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      std::erase_if(g_clears, [&](auto& c) {
          if (c.view == depth) return true;
          for (u32 i = 0; i < n; ++i)
-@@ -2654,6 +2674,9 @@
+@@ -2945,6 +2965,9 @@
                      d.pBufferInfo = &bi.back();
                      break;
                  }
@@ -258,7 +268,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                  case dxbc::Kind::Statistics: {
                      const auto& counter = g_counting[StatisticsPool]->measured->pixels;
                      bi.push_back({counter.buffer, counter.offset, 8});
-@@ -2975,11 +2998,21 @@
+@@ -3294,6 +3317,15 @@
          key[2].gs_stream = x.replay ? x.replay->stream : 0;
          key[2].gs_point_size = g_can.shaderTessellationAndGeometryPointSize;
      }
@@ -272,7 +282,9 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 +        key[last_stage].viewport_depth_clip = k.clip;
 +    }
      key[3].patch = tess ? u8(x.topology - 32) : 0;
-     for (u32 i : {1, 2, 3, 4, 0}) {  // the pixel shader last: it may have to clip
+     g_merged = nullptr;
+     if (sh[2] && our_geometry()) {
+@@ -3321,6 +3353,7 @@
          g_vs[i] = nullptr;
          if (!sh[i]) continue;
          if (i == 3 && g_vs[1]) key[3].pass = g_vs[1]->info.outputs;
@@ -280,7 +292,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          if (i == 0 && !g_can.shaderClipDistance) memcpy(key[0].clip, g_vs[sh[2] ? 2 : tess ? 4 : 1]->info.clip, sizeof key[0].clip);
          key[i].texels = x.stage[i].texels;
          key[i].borders = x.stage[i].borders;
-@@ -2991,6 +3024,57 @@
+@@ -3337,6 +3370,57 @@
      g_pipe = &it->second;
      g_rec.pipeline_dirty = false;
      return g_pipe->pipeline != VK_NULL_HANDLE;
@@ -338,7 +350,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  }
  
  void set_state() {
-@@ -3014,6 +3098,10 @@
+@@ -3360,6 +3444,10 @@
          there = there && right > l && bottom > t;
          r[i] = there ? VkRect2D{{l, t}, {u32(right - l), u32(bottom - t)}} : VkRect2D{};
      }
@@ -349,7 +361,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      vkCmdSetBlendConstants(g_cmd, x.factor);
      if (g_old) {
          vkCmdSetViewport(g_cmd, 0, 1, v);
-@@ -3079,7 +3167,6 @@
+@@ -3427,7 +3515,6 @@
  }
  
  bool g_streaming = false;
@@ -357,7 +369,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  
  // Suballocate only during an active query. A page is owned by one Vulkan
  // submission so overlapping queries never wait for each other on the CPU.
-@@ -3260,9 +3347,16 @@
+@@ -3639,9 +3726,16 @@
              for (u32 i = 0; i < 5; ++i) x.stage[i].bound = false;
          g_rec.layout = g_pipe->layout;
      }

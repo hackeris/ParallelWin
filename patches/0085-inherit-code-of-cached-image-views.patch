@@ -1,8 +1,6 @@
-diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
-index 5be8871..6ecdea4 100644
 --- a/kernel/src/image_template.cpp
 +++ b/kernel/src/image_template.cpp
-@@ -160,18 +160,22 @@ void load_image_template_chunk() {
+@@ -160,18 +160,22 @@
  
  void discard_pending_image_templates() { pending.clear(); }
  
@@ -36,11 +34,9 @@ index 5be8871..6ecdea4 100644
  }
  
  }  // namespace pn
-diff --git a/kernel/src/image_template.hpp b/kernel/src/image_template.hpp
-index 10ee046..3937798 100644
 --- a/kernel/src/image_template.hpp
 +++ b/kernel/src/image_template.hpp
-@@ -28,7 +28,8 @@ bool image_templates_pending();
+@@ -28,7 +28,8 @@
  void load_image_template_chunk();
  void discard_pending_image_templates();
  
@@ -50,31 +46,31 @@ index 10ee046..3937798 100644
  
  }  // namespace pn
  
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index a08942b..875c569 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -13,8 +13,10 @@
+@@ -13,9 +13,11 @@
  #include <cstdio>
  #include <cstdlib>
  #include <cstring>
 +#include <optional>
  
+ #include "file.hpp"
  #include "image.hpp"
 +#include "image_template.hpp"
  #include "log.hpp"
  #include "oldcpu.hpp"
  #include "oldlinux.hpp"
-@@ -566,11 +568,16 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
+@@ -750,11 +752,16 @@
  }
  
  #ifdef __OHOS__
 -NTSTATUS AddressSpace::replace_image_layout(u64 at, u64 len, void* source, bool& moved) {
-+NTSTATUS AddressSpace::replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code) {
-     std::lock_guard lk(mu_);
+-    std::lock_guard lk(mu_);
 -    const auto view = allocs_.find(at);
 -    if (view == allocs_.end() || view->second.type != MEM_IMAGE || view->second.behind ||
 -        view->second.size != len) return st::CONFLICTING_ADDRESSES;
++NTSTATUS AddressSpace::replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code) {
++    std::lock_guard lk(mu_);
 +    auto view = allocs_.upper_bound(at);
 +    if (view == allocs_.begin()) return st::CONFLICTING_ADDRESSES;
 +    --view;
@@ -86,7 +82,7 @@ index a08942b..875c569 100644
  
      if (mprotect(source, len, PROT_READ | PROT_WRITE) != 0) return st::SUCCESS;
      void* target = reinterpret_cast<void*>(at);
-@@ -589,33 +596,52 @@ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared
+@@ -773,33 +780,52 @@
      NTSTATUS status = map_view(at, size, MEM_IMAGE, PAGE_READONLY, fd, 0, false, std::move(section), 0, 0, behind);
      if (!nt_success(status)) return status;
  
@@ -110,6 +106,14 @@ index a08942b..875c569 100644
 -        if (mmap(start, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
 -            status = st::NO_MEMORY;
 -            break;
+-        }
+-        if (source != MAP_FAILED) {
+-            std::memcpy(start, static_cast<const char*>(source) + part.offset, bytes);
+-        } else if (!read_image_bytes(fd, start, bytes, part.offset)) {
+-            status = st::INVALID_IMAGE_FORMAT;
+-            break;
+-        }
+-        __builtin___clear_cache(start, start + bytes);
 +        const bool eligible = templates && part.end <= image_size && part.offset <= UINT32_MAX &&
 +                              bytes >= kImageTemplateMinBytes && bytes <= kImageTemplateMaxBytes;
 +        const ImageCopyRange range{0, static_cast<u32>(part.offset), static_cast<u32>(bytes), 1};
@@ -118,12 +122,7 @@ index a08942b..875c569 100644
 +            StartupSpan lookup("image-shared-code-lookup", trace);
 +            status = use_image_template(fd, at + part.offset, range.length, {&range, 1}, moved, true);
 +            if (!nt_success(status)) break;
-         }
--        if (source != MAP_FAILED) {
--            std::memcpy(start, static_cast<const char*>(source) + part.offset, bytes);
--        } else if (!read_image_bytes(fd, start, bytes, part.offset)) {
--            status = st::INVALID_IMAGE_FORMAT;
--            break;
++        }
 +        if (moved) {
 +            StartupSpan use("image-shared-code-inherited", trace, length);
 +            if (!image_template_code_synchronized()) __builtin___clear_cache(start, start + bytes);
@@ -142,8 +141,7 @@ index a08942b..875c569 100644
 +            }
 +            __builtin___clear_cache(start, start + bytes);
 +            if (eligible) offer_image_template(fd, range.length, {&range, 1});
-         }
--        __builtin___clear_cache(start, start + bytes);
++        }
          if (mprotect(start, bytes, PROT_READ) != 0) {
              status = st::INVALID_PAGE_PROTECTION;
              break;
@@ -154,11 +152,9 @@ index a08942b..875c569 100644
      if (nt_success(status)) base = at;
      else unmap_view(at);
      return status;
-diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index 99111ab..3efd668 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -65,7 +65,7 @@ public:
+@@ -67,7 +67,7 @@
      NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
                        std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
  #ifdef __OHOS__

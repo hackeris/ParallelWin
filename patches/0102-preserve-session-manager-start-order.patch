@@ -1,12 +1,19 @@
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -1107,10 +1107,9 @@
+@@ -1180,17 +1180,9 @@
              set_dword(n, u"Type", 0x20);  // SERVICE_WIN32_SHARE_PROCESS
              break;                        // the values moved
          }
 -    if (upcase(n.name) == u"LSM") {
 -        set_dword(n, u"DelayedAutostart", 1);
 -        std::erase_if(n.values, [](auto& v) { return upcase(v.name) == u"GROUP"; });  // one in a group cannot be delayed
+-    }
+-    // It has what it keeps made by a program in an AppContainer, and there is none of those without the firewall.
+-    if (upcase(n.name) == u"XTACACHE" && std::none_of(n.values.begin(), n.values.end(), [](auto& v) { return upcase(v.name) == u"DEPENDONSERVICE"; })) {
+-        const std::u16string_view firewall(u"mpssvc\0", 8);
+-        auto* p = reinterpret_cast<const u8*>(firewall.data());
+-        std::erase_if(n.values, [](auto& v) { return upcase(v.name) == u"GROUP"; });  // its group comes before the firewall's
+-        n.values.push_back({u"DependOnService", reg::REG_MULTI_SZ, std::vector<u8>(p, p + firewall.size() * 2)});
 -    }
 +    // Keep the session manager in the image's COM Infrastructure group.
 +    // Delaying it makes clients of TermSrvReadyEvent wait for unrelated

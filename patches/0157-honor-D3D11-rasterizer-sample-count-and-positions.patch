@@ -1,4 +1,61 @@
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -2135,11 +2135,7 @@
+         }
+         case SAMPLE_INFO: {
+             Operand to = operand(), res = operand();
+-            u32 n = m_.ci(1);
+-            if (res.type == RESOURCE) {
+-                m_.cap(50);
+-                n = m_.op(OpImageQuerySamples, m_.sint(), {image(resource(res))});
+-            }
++            u32 n = sample_count(res);
+             bool integer = token >> 11 & 3;
+             u32 v = integer ? m_.op(OpBitcast, m_.f32(), {n}) : m_.op(OpConvertSToF, m_.f32(), {n});
+             store4(to, res, vec({v, m_.cf(0), m_.cf(0), m_.cf(0)}, F), F);
+@@ -2147,7 +2143,7 @@
+         }
+         case SAMPLE_POS: {
+             Operand to = operand(), res = operand(), which = operand();
+-            store4(to, res, sample_position(res.type == RESOURCE ? m_.op(OpImageQuerySamples, m_.sint(), {image(resource(res))}) : m_.ci(1), scalar(which, U)), F);
++            store4(to, res, sample_position(sample_count(res), scalar(which, U)), F);
+             return true;
+         }
+         case LOD: {
+@@ -2161,6 +2157,17 @@
+         }
+         }
+         return false;
++    }
++
++    // SAMPLE_INFO and SAMPLE_POS can query a resource or the rasterizer.
++    // The latter has no image operand and follows the current render pass.
++    u32 sample_count(const Operand& res) {
++        if (res.type == RESOURCE) {
++            m_.cap(50);
++            return m_.op(OpImageQuerySamples, m_.sint(), {image(resource(res))});
++        }
++        info_.reads_raster_samples = true;
++        return m_.ci(key_.raster_samples);
+     }
+ 
+     // The standard sample pattern, from a table of 1, 2, 4 and 8 samples.
+@@ -2175,8 +2182,13 @@
+             u32 t = m_.array(m_.f32(4), 16);
+             pattern_ = m_.global(Private, t, m_.constant(t, rows));
+         }
+-        u32 at = m_.op(OpIAdd, m_.uint(), {m_.op(OpISub, m_.uint(), {m_.op(OpBitcast, m_.uint(), {samples}), m_.cu(1)}), which});
+-        return m_.op(OpLoad, m_.f32(4), {m_.op(OpAccessChain, m_.pointer(Private, m_.f32(4)), {pattern_, m_.op(OpBitwiseAnd, m_.uint(), {at, m_.cu(15)})})});
++        const u32 n = m_.op(OpBitcast, m_.uint(), {samples});
++        const u32 at = m_.op(OpIAdd, m_.uint(), {m_.op(OpISub, m_.uint(), {n, m_.cu(1)}), which});
++        // D3D returns zero outside this pattern, not a point of the next one.
++        const u32 valid = m_.op(OpLogicalAnd, m_.bool_(), {m_.op(OpULessThan, m_.bool_(), {which, n}),
++                                                               m_.op(OpULessThan, m_.bool_(), {n, m_.cu(9)})});
++        const u32 index = m_.op(OpSelect, m_.uint(), {valid, at, m_.cu(0)});
++        return m_.op(OpLoad, m_.f32(4), {m_.op(OpAccessChain, m_.pointer(Private, m_.f32(4)), {pattern_, index})});
+     }
+ 
+     // ---- buffers ----
 --- a/driver/gpu/dxbc.hpp
 +++ b/driver/gpu/dxbc.hpp
 @@ -65,6 +65,7 @@
@@ -24,69 +81,9 @@ diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
      std::vector<Slot> slots;
      std::vector<u32> comparisons;  // resource/sampler pairs actually used by comparison instructions
      u32 inputs = 0, outputs = 0;  // registers, one bit each
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
---- a/driver/gpu/dxbc.cpp
-+++ b/driver/gpu/dxbc.cpp
-@@ -1932,11 +1932,7 @@
-         }
-         case SAMPLE_INFO: {
-             Operand to = operand(), res = operand();
--            u32 n = m_.ci(1);
--            if (res.type == RESOURCE) {
--                m_.cap(50);
--                n = m_.op(OpImageQuerySamples, m_.sint(), {image(resource(res))});
--            }
-+            u32 n = sample_count(res);
-             bool integer = token >> 11 & 3;
-             u32 v = integer ? m_.op(OpBitcast, m_.f32(), {n}) : m_.op(OpConvertSToF, m_.f32(), {n});
-             store4(to, res, vec({v, m_.cf(0), m_.cf(0), m_.cf(0)}, F), F);
-@@ -1944,7 +1940,7 @@
-         }
-         case SAMPLE_POS: {
-             Operand to = operand(), res = operand(), which = operand();
--            store4(to, res, sample_position(res.type == RESOURCE ? m_.op(OpImageQuerySamples, m_.sint(), {image(resource(res))}) : m_.ci(1), scalar(which, U)), F);
-+            store4(to, res, sample_position(sample_count(res), scalar(which, U)), F);
-             return true;
-         }
-         case LOD: {
-@@ -1958,6 +1954,17 @@
-         }
-         }
-         return false;
-+    }
-+
-+    // SAMPLE_INFO and SAMPLE_POS can query a resource or the rasterizer.
-+    // The latter has no image operand and follows the current render pass.
-+    u32 sample_count(const Operand& res) {
-+        if (res.type == RESOURCE) {
-+            m_.cap(50);
-+            return m_.op(OpImageQuerySamples, m_.sint(), {image(resource(res))});
-+        }
-+        info_.reads_raster_samples = true;
-+        return m_.ci(key_.raster_samples);
-     }
- 
-     // The standard sample pattern, from a table of 1, 2, 4 and 8 samples.
-@@ -1972,8 +1979,13 @@
-             u32 t = m_.array(m_.f32(4), 16);
-             pattern_ = m_.global(Private, t, m_.constant(t, rows));
-         }
--        u32 at = m_.op(OpIAdd, m_.uint(), {m_.op(OpISub, m_.uint(), {m_.op(OpBitcast, m_.uint(), {samples}), m_.cu(1)}), which});
--        return m_.op(OpLoad, m_.f32(4), {m_.op(OpAccessChain, m_.pointer(Private, m_.f32(4)), {pattern_, m_.op(OpBitwiseAnd, m_.uint(), {at, m_.cu(15)})})});
-+        const u32 n = m_.op(OpBitcast, m_.uint(), {samples});
-+        const u32 at = m_.op(OpIAdd, m_.uint(), {m_.op(OpISub, m_.uint(), {n, m_.cu(1)}), which});
-+        // D3D returns zero outside this pattern, not a point of the next one.
-+        const u32 valid = m_.op(OpLogicalAnd, m_.bool_(), {m_.op(OpULessThan, m_.bool_(), {which, n}),
-+                                                               m_.op(OpULessThan, m_.bool_(), {n, m_.cu(9)})});
-+        const u32 index = m_.op(OpSelect, m_.uint(), {valid, at, m_.cu(0)});
-+        return m_.op(OpLoad, m_.f32(4), {m_.op(OpAccessChain, m_.pointer(Private, m_.f32(4)), {pattern_, index})});
-     }
- 
-     // ---- buffers ----
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -1367,6 +1367,7 @@
+@@ -1493,6 +1493,7 @@
      if (s.failed) return nullptr;
      // What is bound where the shader reads no typed buffer does not make another variant.
      auto only_read = [&](const Variant& v) {
@@ -94,10 +91,11 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          std::erase_if(key.borders, [&](auto& p) {
              return std::none_of(v.info.slots.begin(), v.info.slots.end(),
                                  [&](auto& x) { return x.kind == dxbc::Kind::Sampler && x.slot == p.first; });
-@@ -2534,6 +2535,7 @@
-         samples = v->samples;
-     }
+@@ -2837,7 +2838,7 @@
+     if (!samples && raster && raster->is.forced > 1)
+         for (samples = 16; samples > 1 && (samples > raster->is.forced || !(g_props.limits.framebufferNoAttachmentsSampleCounts & samples));) samples /= 2;
      k.samples = std::max(1u, samples);
+-    k.logic = blend ? blend->is.logic : 0;
 +    key[0].raster_samples = k.samples;
      k.coverage = blend && blend->is.coverage && samples > 1;
      k.sample_mask = x.blend_mask;

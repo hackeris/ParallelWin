@@ -1,6 +1,6 @@
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -1142,6 +1142,20 @@
+@@ -1216,6 +1216,20 @@
          auto* p = reinterpret_cast<const u8*>(system.c_str());
          account->data.assign(p, p + system.size() * 2 + 2);
      }
@@ -21,12 +21,12 @@
  }
  
  // What programs scroll with: Windows' own hears from the window manager where it is, ours (driver/ui) does without.
-@@ -1249,8 +1263,6 @@
-         fix_service(n);
+@@ -1377,8 +1391,6 @@
+     add_devices(n);
      if (n.parent && upcase(n.name) == u"CONTROL" && upcase(n.parent->name).compare(0, 10, u"CONTROLSET") == 0) {
          set_dword(n, u"AutostartDelay", 1);  // seconds, for services with DelayedAutostart
 -        // With this much memory each service would get a process of its own. No phone has 64 GB.
 -        set_dword(n, u"SvcHostSplitThresholdInKB", 64u << 20);
      }
      if (n.parent && upcase(n.name) == u"SVCHOST" && upcase(n.parent->name) == u"CURRENTVERSION") fix_groups(n);
-     if (same_name(n.name, u"Windows.UI.Composition.Interactions.InteractionTracker")) fix_tracker(n);
+     // GPU Performance Counters' string table normally lives in dxgmms2.sys, which PocketNT does not unpack;

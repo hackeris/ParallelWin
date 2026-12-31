@@ -1,7 +1,114 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/dxbc.cpp
++++ b/driver/gpu/dxbc.cpp
+@@ -944,6 +944,28 @@
+ 
+     // ---- the entry point ----
+ 
++    // Instrument only a variant used during a statistics query. Count
++    // executions before the application can discard a fragment. Helpers
++    // have no side effects on the storage buffer. The host may not support
++    // 64-bit shader integers, so carry into the second word on overflow.
++    void count_pixel() {
++        const u32 buffer = m_.global(StorageBuffer, words_block(false));
++        slot(Kind::Statistics, Buffer, 0, kStatistics, buffer);
++        auto increment = [&](u32 word) {
++            const auto at = m_.op(OpAccessChain, m_.pointer(StorageBuffer, m_.uint()), {buffer, m_.cu(0), m_.cu(word)});
++            return m_.op(OpAtomicIAdd, m_.uint(), {at, m_.cu(1), m_.cu(0), m_.cu(1)});
++        };
++        const auto low = increment(0);
++        const auto carry = m_.op(OpIEqual, m_.bool_(), {low, m_.cu(~0u)});
++        const auto high = m_.id(), done = m_.id();
++        m_.put(OpSelectionMerge, {done, 0});
++        m_.put(OpBranchConditional, {carry, high, done});
++        m_.label(high);
++        increment(1);
++        m_.put(OpBranch, {done});
++        m_.label(done);
++    }
++
+     std::vector<u32> entry() {
+         static constexpr u32 kModels[] = {4, 0, 3, 1, 2, 5};  // Fragment, Vertex, Geometry, TessellationControl, TessellationEvaluation, GLCompute
+         if (stage_ != Stage::Hull && bodies_.empty()) begin(), close_function();
+@@ -963,6 +985,7 @@
+         u32 fn = m_.id(), v = m_.void_();
+         m_.put(OpFunction, {v, fn, 0, m_.type(OpTypeFunction, {v})});
+         m_.label(m_.id());
++        if (key_.count_pixels) count_pixel();
+         load_inputs();
+         if (stage_ == Stage::Hull) {
+             hull_entry();
+@@ -974,6 +997,23 @@
+         m_.put(OpReturn, {});
+         m_.put(OpFunctionEnd, {});
+         modes();
++        if (stage_ == Stage::Geometry) {
++            info_.gs_instances = gs_instances_;
++            info_.max_vertices = gs_max_;
++            info_.output_arity = gs_out_ == 1 ? 1 : gs_out_ == 3 ? 2 : 3;
++        } else if (stage_ == Stage::Hull) {
++            info_.output_arity = tess_out_ == 1 ? 1 : tess_out_ == 2 ? 2 : 3;
++        }
++        if (key_.capture_position) {
++            // Capture the actual pre-clip output on GPUs without vertex
++            // storage writes. No new shader output location is consumed.
++            const auto position = builtin(BPosition, Output, m_.f32(4));
++            m_.cap(53);  // TransformFeedback
++            m_.mode(11);  // Xfb
++            m_.decorate(position, XfbBuffer, {0});
++            m_.decorate(position, XfbStride, {16});
++            m_.decorate(position, Offset, {0});
++        }
+         return m_.finish(kModels[int(stage_)], fn);
+     }
+ 
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -12,7 +12,7 @@
+ using u32 = uint32_t;
+ 
+ enum class Stage : u8 { Pixel = 0, Vertex = 1, Geometry = 2, Hull = 3, Domain = 4, Compute = 5 };
+-enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment };
++enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics };
+ // As the bytecode numbers them (D3D10_SB_RESOURCE_DIMENSION).
+ enum Dim : u8 { Unknown, Buffer, Tex1D, Tex2D, Tex2DMS, Tex3D, Cube, Tex1DArray, Tex2DArray, Tex2DMSArray, CubeArray };
+ 
+@@ -25,7 +25,7 @@
+ constexpr u32 kMostParts = 32;
+ 
+ // Where a slot is in its stage's descriptor set.
+-constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289;
++constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289, kStatistics = kBorder + 16;
+ 
+ struct Slot {
+     Kind kind;
+@@ -69,6 +69,7 @@
+     u32 sampler_limit = 0;  // physical device limit, constant across shader variants
+     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
+     u8 out[8] = {};             // pixel shader: the same for each render target
++    bool count_pixels = false, capture_position = false;
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
+@@ -84,6 +85,7 @@
+     u32 so_id = 0;              // which declaration that is
+     bool operator==(const Key& o) const {
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
++        if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
+         if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
+@@ -102,7 +104,7 @@
+     u32 gs_input = 0;             // vertices of an input primitive
+     u32 control_points = 0;       // hull shader: output control points
+     bool writes_depth = false, has_discard = false;
+-    bool layers = false;          // it says into which layer or viewport
++    u32 gs_instances = 0, output_arity = 0, max_vertices = 0;
+     u32 group[3] = {};
+ };
+ 
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -54,6 +54,7 @@
+@@ -63,6 +63,7 @@
  #include "../common/protocol.hpp"
  #include "bptc.hpp"
  #include "dxbc.hpp"
@@ -9,7 +116,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  #include "formats.hpp"
  #include "snorm8.hpp"
  
-@@ -1136,13 +1137,34 @@
+@@ -1219,13 +1220,34 @@
      for (u32 i = kQuerySlots; i--;) g_free_slots[kind].push_back({pool, i});
  }
  
@@ -44,7 +151,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          {
              std::lock_guard lk(g_slot_mu);
              auto& f = g_free_slots[p];
-@@ -1156,6 +1178,7 @@
+@@ -1239,6 +1261,7 @@
          else vkCmdResetQueryPool(cmd, in, at, 1);
      }
      ~QuerySlot() {
@@ -52,7 +159,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          std::lock_guard lk(g_slot_mu);
          g_free_slots[pool].push_back({in, at});
      }
-@@ -1219,6 +1242,9 @@
+@@ -1313,6 +1336,9 @@
      size_t pool_at = 0;
      std::vector<std::function<void()>> trash;
      std::vector<Finished> queries;
@@ -62,7 +169,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      std::vector<Place> read_at;
      std::vector<u64> read_size;
      std::vector<DepthStencilTransfer> depth_stencil_reads;
-@@ -1242,6 +1268,10 @@
+@@ -1336,6 +1362,10 @@
      auto* out = reinterpret_cast<QueryResult*>(g_arenas[q.to.arena].map + q.to.offset);
      u64 sum[11] = {};
      for (auto& s : q.slots) {
@@ -73,7 +180,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          u64 v[11] = {};
          u32 mask = s->pool == StatisticsPool ? statistics_mask() : s->pool == StreamPool ? 3 : 1;
          const u32 bytes = __builtin_popcount(mask) * sizeof(u64);
-@@ -1265,6 +1295,10 @@
+@@ -1376,6 +1406,10 @@
          s->after.sync();
          for (size_t i = 0; i < s->read_at.size(); ++i) sync_range(s->read_at[i], s->read_size[i], false);
          for (const auto& t : s->depth_stencil_reads) repack_depth_stencil<false>(t);
@@ -84,7 +191,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          for (auto& q : s->queries) finish_query(q);
          std::atomic_thread_fence(std::memory_order_seq_cst);
          g_header->completed = s->serial;
-@@ -1883,6 +1917,7 @@
+@@ -2148,6 +2182,7 @@
  struct Context {
      // Other devices in this process may submit work between Begin and End.
      std::vector<ActiveQuery> queries;
@@ -92,7 +199,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      Stage stage[kStages];
      TargetsCmd targets{};
      UavsCmd compute{};
-@@ -1918,6 +1953,16 @@
+@@ -2183,6 +2218,16 @@
  
  std::shared_ptr<QuerySlot> g_counting[kPools];
  bool g_restart = false;  // the queries that are open have to begin again
@@ -109,7 +216,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  
  void sync_snorm(View& v, bool store);
  std::vector<std::shared_ptr<View>> g_snorm_targets;
-@@ -2354,6 +2399,12 @@
+@@ -2621,6 +2666,12 @@
                      break;
                  }
                  case dxbc::Kind::Counter: buffer(view ? view->is.counter : Place{}, 0, 4); break;
@@ -122,7 +229,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                  }
                  w.push_back(d);
              }
-@@ -2572,7 +2623,12 @@
+@@ -2863,7 +2914,12 @@
              if (e.reg < 32) key[1].in[e.reg] = format_of(e.format).type;
      key[1].link_all = tess || sh[2];
      key[4].link_all = sh[2] != nullptr;
@@ -134,9 +241,9 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 +        key[last_stage].capture_position = p_begin_xfb && !so;
 +    }
      key[3].patch = tess ? u8(x.topology - 32) : 0;
-     for (u32 i : {1, 2, 3, 4, 0}) {  // the pixel shader last: it may have to clip
-         g_vs[i] = nullptr;
-@@ -2677,6 +2733,34 @@
+     g_merged = nullptr;
+     if (sh[2] && our_geometry()) {
+@@ -2990,6 +3046,34 @@
  }
  
  bool g_streaming = false;
@@ -171,7 +278,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  
  // At the first draw: a query with nothing in it makes PowerVR lose the device.
  void start_queries(bool compute = false) {
-@@ -2697,8 +2781,18 @@
+@@ -3010,8 +3094,18 @@
              // existing render_to barrier ahead of the query, once per slot.
              if (q.pool() == StreamPool && g_props.vendorID == 0x19E5) before_use();
              s = std::make_shared<QuerySlot>(q.pool(), g_cmd);
@@ -192,7 +299,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          }
          // A stream capture can end its slot independently. An overlapping
          // occlusion query keeps its original slot and must count it once.
-@@ -2706,13 +2800,96 @@
+@@ -3019,13 +3113,96 @@
      }
  }
  
@@ -290,19 +397,21 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      begin_rendering(g_pipe->input, g_pipe->snorm_work);
      if (g_pipe->tile_blend && (g_rec.state || g_rec.layout != g_pipe->layout))
          vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 0, sizeof(x.factor), x.factor);
-@@ -2729,6 +2906,11 @@
+@@ -3042,7 +3219,12 @@
      if (g_rec.vertices) set_vertices();
      Shader* so = g_shaders.get(x.stage[2].shader);
      g_streaming = false;
+-    if (so && !so->so.empty() && !our_streams() && !g_first_pass) {
 +    if (capture.buffer) {
 +        const VkDeviceSize at = capture.offset + 16, bytes = capture.available - 16;
 +        p_bind_xfb(g_cmd, 0, 1, &capture.buffer, &at, &bytes);
 +        p_begin_xfb(g_cmd, 0, 0, nullptr, nullptr);
 +    }
-     if (p_begin_xfb && so && !so->so.empty() && !g_first_pass) {
++    if (p_begin_xfb && so && !so->so.empty() && !g_first_pass) {
          VkBuffer b[4], c[4];
          VkDeviceSize o[4], z[4], co[4];
-@@ -2754,11 +2936,18 @@
+         u32 n = 0;
+@@ -3067,11 +3249,18 @@
  }
  void close_slot(std::shared_ptr<QuerySlot>& s) {
      if (!s) return;
@@ -322,7 +431,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (g_streaming) {
          VkBuffer c[4];
          VkDeviceSize co[4];
-@@ -2828,7 +3017,7 @@
+@@ -3141,7 +3330,7 @@
  
  // Everything around a draw, whose commands f gives.
  template <typename F>
@@ -331,7 +440,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (!g_ctx) return;
      if (g_split_lists != list) {
          g_split_lists = list;
-@@ -2839,7 +3028,7 @@
+@@ -3152,7 +3341,7 @@
      for (u32 i = 0; i < g_passes; ++i) {
          g_first_pass = g_passes == 2 && i == 0;
          if (g_passes == 2) g_rec.pipeline_dirty = true;
@@ -340,7 +449,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          f();
          after_draw();
      }
-@@ -2876,10 +3065,10 @@
+@@ -3189,10 +3378,10 @@
                  issue(step, 1, k.start + p * step, k.first_instance + i);
              }
          }
@@ -355,7 +464,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (!g_ctx) return false;
      auto& s = g_ctx->stage[5];
      Shader* sh = g_shaders.get(s.shader);
-@@ -2893,6 +3082,17 @@
+@@ -3206,6 +3395,17 @@
      if (!p.pipeline) return false;
      outside();
      start_queries(true);
@@ -373,7 +482,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
      s.bound = false;
      bind_stage(s, v, p.layout, 0, VK_PIPELINE_BIND_POINT_COMPUTE, g_ctx->compute.uav, g_ctx->compute.start, g_ctx->compute.count);
-@@ -3709,6 +3909,10 @@
+@@ -4086,6 +4286,10 @@
  
  
  void run(const Command* c) {
@@ -384,7 +493,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      auto& x = *g_ctx;
      switch (c->op) {
      case Op::Pad: break;
-@@ -4105,7 +4309,7 @@
+@@ -4496,7 +4700,7 @@
          draw([&] {
              if (k.indexed) vkCmdDrawIndexedIndirect(g_cmd, q, b->at.offset + k.offset, 1, 20);
              else vkCmdDrawIndirect(g_cmd, q, b->at.offset + k.offset, 1, 16);
@@ -393,11 +502,13 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          break;
      }
      case Op::DrawAuto: {
-@@ -4118,22 +4322,27 @@
+@@ -4509,24 +4713,27 @@
              u32 end;
              memcpy(&end, g_arenas[k.counter.arena].map + k.counter.offset, 4);
              const u32 count = end > k.to ? (end - k.to) / std::max(1u, k.offset) : 0;
--            if (count) draw([&] { vkCmdDraw(g_cmd, count, 1, 0, 0); }, 0, 1);
+-            DrawCmd d{};
+-            d.count = count, d.instances = 1;
+-            if (count) draw_vertices(d, false);
 +            if (count) draw([&] { vkCmdDraw(g_cmd, count, 1, 0, 0); }, 0, 1, false, {count, 1});
              break;
          }
@@ -425,7 +536,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          break;
      }
      case Op::CopyCount: {
-@@ -4156,6 +4365,7 @@
+@@ -4549,6 +4756,7 @@
          split_queries();
          std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == k.id; });
          g_ctx->queries.push_back({k.id, QueryType(k.type), {}});
@@ -433,7 +544,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_restart = true;
          break;
      }
-@@ -4175,6 +4385,7 @@
+@@ -4568,6 +4776,7 @@
              for (auto& q : g_ctx->queries)
                  if (q.id == k.id) f.slots = q.slots;
              std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == k.id; });
@@ -441,7 +552,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              g_restart = true;
          }
          g_now->queries.push_back(f);
-@@ -4184,6 +4395,7 @@
+@@ -4577,6 +4786,7 @@
          if (std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == as<ObjectCmd>(c).id; })) {
              end_rendering();
              split_queries();
@@ -449,7 +560,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          }
          break;
      case Op::Predicate: case Op::CreateQuery: break;
-@@ -4228,7 +4440,6 @@
+@@ -4625,7 +4835,6 @@
      VK(vkCreateDescriptorSetLayout(g_dev, &el, nullptr, &g_empty_set));
      for (int kind = 0; kind < kPools; ++kind) {
          if (kind == StreamPool && !g_stream_queries) continue;
@@ -457,117 +568,6 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_counts[kind] = true;
          if (kind != StatisticsPool) add_query_pool(PoolKind(kind));
      }
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
---- a/driver/gpu/dxbc.cpp
-+++ b/driver/gpu/dxbc.cpp
-@@ -905,6 +905,28 @@
- 
-     // ---- the entry point ----
- 
-+    // Instrument only a variant used during a statistics query. Count
-+    // executions before the application can discard a fragment. Helpers
-+    // have no side effects on the storage buffer. The host may not support
-+    // 64-bit shader integers, so carry into the second word on overflow.
-+    void count_pixel() {
-+        const u32 buffer = m_.global(StorageBuffer, words_block(false));
-+        slot(Kind::Statistics, Buffer, 0, kStatistics, buffer);
-+        auto increment = [&](u32 word) {
-+            const auto at = m_.op(OpAccessChain, m_.pointer(StorageBuffer, m_.uint()), {buffer, m_.cu(0), m_.cu(word)});
-+            return m_.op(OpAtomicIAdd, m_.uint(), {at, m_.cu(1), m_.cu(0), m_.cu(1)});
-+        };
-+        const auto low = increment(0);
-+        const auto carry = m_.op(OpIEqual, m_.bool_(), {low, m_.cu(~0u)});
-+        const auto high = m_.id(), done = m_.id();
-+        m_.put(OpSelectionMerge, {done, 0});
-+        m_.put(OpBranchConditional, {carry, high, done});
-+        m_.label(high);
-+        increment(1);
-+        m_.put(OpBranch, {done});
-+        m_.label(done);
-+    }
-+
-     std::vector<u32> entry() {
-         static constexpr u32 kModels[] = {4, 0, 3, 1, 2, 5};  // Fragment, Vertex, Geometry, TessellationControl, TessellationEvaluation, GLCompute
-         if (stage_ != Stage::Hull && bodies_.empty()) begin(), close_function();
-@@ -924,6 +946,7 @@
-         u32 fn = m_.id(), v = m_.void_();
-         m_.put(OpFunction, {v, fn, 0, m_.type(OpTypeFunction, {v})});
-         m_.label(m_.id());
-+        if (key_.count_pixels) count_pixel();
-         load_inputs();
-         if (stage_ == Stage::Hull) {
-             hull_entry();
-@@ -935,6 +958,23 @@
-         m_.put(OpReturn, {});
-         m_.put(OpFunctionEnd, {});
-         modes();
-+        if (stage_ == Stage::Geometry) {
-+            info_.gs_instances = gs_instances_;
-+            info_.max_vertices = gs_max_;
-+            info_.output_arity = gs_out_ == 1 ? 1 : gs_out_ == 3 ? 2 : 3;
-+        } else if (stage_ == Stage::Hull) {
-+            info_.output_arity = tess_out_ == 1 ? 1 : tess_out_ == 2 ? 2 : 3;
-+        }
-+        if (key_.capture_position) {
-+            // Capture the actual pre-clip output on GPUs without vertex
-+            // storage writes. No new shader output location is consumed.
-+            const auto position = builtin(BPosition, Output, m_.f32(4));
-+            m_.cap(53);  // TransformFeedback
-+            m_.mode(11);  // Xfb
-+            m_.decorate(position, XfbBuffer, {0});
-+            m_.decorate(position, XfbStride, {16});
-+            m_.decorate(position, Offset, {0});
-+        }
-         return m_.finish(kModels[int(stage_)], fn);
-     }
- 
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
---- a/driver/gpu/dxbc.hpp
-+++ b/driver/gpu/dxbc.hpp
-@@ -12,7 +12,7 @@
- using u32 = uint32_t;
- 
- enum class Stage : u8 { Pixel = 0, Vertex = 1, Geometry = 2, Hull = 3, Domain = 4, Compute = 5 };
--enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment };
-+enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics };
- // As the bytecode numbers them (D3D10_SB_RESOURCE_DIMENSION).
- enum Dim : u8 { Unknown, Buffer, Tex1D, Tex2D, Tex2DMS, Tex3D, Cube, Tex1DArray, Tex2DArray, Tex2DMSArray, CubeArray };
- 
-@@ -25,7 +25,7 @@
- constexpr u32 kMostParts = 32;
- 
- // Where a slot is in its stage's descriptor set.
--constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289;
-+constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289, kStatistics = kBorder + 16;
- 
- struct Slot {
-     Kind kind;
-@@ -68,6 +68,7 @@
-     u32 sampler_limit = 0;  // physical device limit, constant across shader variants
-     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
-     u8 out[8] = {};             // pixel shader: the same for each render target
-+    bool count_pixels = false, capture_position = false;
-     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
-     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
-     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
-@@ -83,6 +84,7 @@
-     u32 so_id = 0;              // which declaration that is
-     bool operator==(const Key& o) const {
-         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
-+        if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
-         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
-         if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
-         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
-@@ -100,6 +102,7 @@
-     u32 gs_input = 0;             // vertices of an input primitive
-     u32 control_points = 0;       // hull shader: output control points
-     bool writes_depth = false, has_discard = false;
-+    u32 gs_instances = 0, output_arity = 0, max_vertices = 0;
-     u32 group[3] = {};
- };
- 
-diff --git a/driver/gpu/statistics.hpp b/driver/gpu/statistics.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/gpu/statistics.hpp
 @@ -0,0 +1,172 @@

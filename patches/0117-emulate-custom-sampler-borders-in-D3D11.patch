@@ -1,6 +1,6 @@
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -111,7 +111,7 @@
+@@ -119,7 +119,7 @@
          u32 parts = 1;  // of a typed buffer
          u32 counter = 0;
      };
@@ -9,7 +9,7 @@
      std::map<u32, Resource> srvs_, uavs_, groups_;
      std::map<u32, u32> uav_use_;  // 1 read, 2 atomic, 4 its counter
      u32 icb_ = 0;
-@@ -1594,6 +1594,32 @@
+@@ -1797,6 +1797,32 @@
          return m_.op(OpPhi, t, values);
      }
  
@@ -42,7 +42,7 @@
      bool texture(u32 op, u32 token, const int* off) {
          bool offsets = off[0] || off[1] || off[2];
          auto offset_constant = [&](Dim d) {
-@@ -1607,7 +1633,7 @@
+@@ -1810,7 +1836,7 @@
              Operand to = operand(), at = operand(), res = operand(), smp = operand();
              Resource& r = resource(res);
              u32 si = m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}), {image(r), m_.op(OpLoad, m_.type(OpTypeSampler, {}), {samplers_[smp.idx[0].imm]})});
@@ -51,7 +51,7 @@
              std::vector<u32> a{si, xy}, more;
              u32 bits = 0;
              bool lod = false;
-@@ -1629,7 +1655,7 @@
+@@ -1832,7 +1858,7 @@
                  int n = count(to.mask);
                  store(to, n == 1 ? v : m_.op(OpCompositeConstruct, m_.f32(n), std::vector<u32>(n, v)), F);
              } else {
@@ -60,7 +60,7 @@
              }
              return true;
          }
-@@ -1651,7 +1677,8 @@
+@@ -1854,7 +1880,8 @@
                  a.push_back(8);
                  a.push_back(offset_constant(r.dim));
              }
@@ -110,7 +110,7 @@
          for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -1078,7 +1078,8 @@
+@@ -1162,7 +1162,8 @@
  Table<State<DepthCmd>> g_depths;
  Table<State<RasterCmd>> g_rasters;
  struct SamplerState {
@@ -120,18 +120,26 @@
  };
  Table<SamplerState> g_samplers;
  
-@@ -1353,6 +1354,10 @@
+@@ -1494,7 +1495,17 @@
+ 
+ Variant* variant(Shader& s, dxbc::Key& key) {
      if (s.failed) return nullptr;
-     // What is bound where the shader reads no typed buffer does not make another variant.
-     auto only_read = [&](const Variant& v) {
+-    if (!s.variants.empty()) only_read(key, *s.variants[0]);
++    // What is bound where the shader reads no typed buffer does not make another variant.
++    auto only_read = [&](const Variant& v) {
 +        std::erase_if(key.borders, [&](auto& p) {
 +            return std::none_of(v.info.slots.begin(), v.info.slots.end(),
 +                                [&](auto& x) { return x.kind == dxbc::Kind::Sampler && x.slot == p.first; });
 +        });
-         std::erase_if(key.texels, [&](auto& p) {
-             return std::none_of(v.info.slots.begin(), v.info.slots.end(), [&](auto& x) { return x.kind == dxbc::Kind::TypedBuffer && x.slot == p.first; });
-         });
-@@ -1365,7 +1370,9 @@
++        std::erase_if(key.texels, [&](auto& p) {
++            return std::none_of(v.info.slots.begin(), v.info.slots.end(), [&](auto& x) { return x.kind == dxbc::Kind::TypedBuffer && x.slot == p.first; });
++        });
++    };
++    if (!s.variants.empty()) only_read(*s.variants[0]);
+     for (auto& v : s.variants)
+         if (v->key == key) return v.get();
+     auto v = std::make_unique<Variant>();
+@@ -1502,7 +1513,9 @@
          key.so = so->so;
          memcpy(key.so_stride, so->so_stride, sizeof key.so_stride);
      }
@@ -142,16 +150,34 @@
      std::vector<u32> spirv;
      std::string error;
      if (!dxbc::translate(s.code.data(), u32(s.code.size()), key, set_of(u32(s.stage)), spirv, v->info, error)) {
-@@ -1378,7 +1385,7 @@
-         if (FILE* f = fopen((std::string(to) + "/" + std::to_string(n++) + ".spv").c_str(), "wb")) fwrite(spirv.data(), 4, spirv.size(), f), fclose(f);
+@@ -1510,10 +1523,22 @@
+         s.failed = true;
+         return nullptr;
      }
-     only_read(*v);
+-    only_read(key, *v);
 -    v->key.texels = key.texels;
+-    v->module = module_of(spirv);
+-    make_set(*v, kStageBits[int(s.stage)]);
++    if (const char* to = getenv("POCKETNT_GPU_SPIRV")) {  // for looking at them
++        static int n = 0;
++        if (FILE* f = fopen((std::string(to) + "/" + std::to_string(n++) + ".spv").c_str(), "wb")) fwrite(spirv.data(), 4, spirv.size(), f), fclose(f);
++    }
++    only_read(*v);
 +    v->key = key;
-     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spirv.size() * 4, spirv.data()};
-     VK(vkCreateShaderModule(g_dev, &mi, nullptr, &v->module));
-     std::sort(v->info.slots.begin(), v->info.slots.end(), [](auto& a, auto& b) { return a.binding < b.binding; });
-@@ -1785,6 +1792,7 @@
++    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spirv.size() * 4, spirv.data()};
++    VK(vkCreateShaderModule(g_dev, &mi, nullptr, &v->module));
++    std::sort(v->info.slots.begin(), v->info.slots.end(), [](auto& a, auto& b) { return a.binding < b.binding; });
++    std::vector<VkDescriptorSetLayoutBinding> b;
++    for (auto& x : v->info.slots) {
++        b.push_back({x.binding, descriptor_type(x.kind), x.count, VkShaderStageFlags(kStageBits[int(s.stage)]), nullptr});
++        if (x.kind == dxbc::Kind::Constants) v->constants.push_back(x);
++    }
++    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, u32(b.size()), b.data()};
++    VK(vkCreateDescriptorSetLayout(g_dev, &li, nullptr, &v->set));
+     s.variants.push_back(std::move(v));
+     return s.variants.back().get();
+ }
+@@ -2061,6 +2086,7 @@
  // ---- a Direct3D device's state ----
  
  struct Stage {
@@ -159,7 +185,7 @@
      std::map<u32, dxbc::Texels> texels;
      u32 shader = 0;
      u32 constants[16] = {}, textures[128] = {}, samplers[16] = {};
-@@ -2226,10 +2234,10 @@
+@@ -2505,10 +2531,10 @@
                  View* view = nullptr;
                  if (x.kind == dxbc::Kind::InputAttachment) {
                      view = g_views.get(g_ctx->targets.target[0]);
@@ -172,7 +198,7 @@
                      view = g_views.get(s.textures[x.slot]);
                  }
                  switch (x.kind) {
-@@ -2244,7 +2252,8 @@
+@@ -2523,7 +2549,8 @@
                      break;
                  case dxbc::Kind::Sampler: {
                      auto* q = g_samplers.get(s.samplers[x.slot]);
@@ -182,7 +208,7 @@
                      d.pImageInfo = &ii.back();
                      break;
                  }
-@@ -2492,6 +2501,7 @@
+@@ -2817,6 +2844,7 @@
          if (i == 3 && g_vs[1]) key[3].pass = g_vs[1]->info.outputs;
          if (i == 0 && !g_can.shaderClipDistance) memcpy(key[0].clip, g_vs[sh[2] ? 2 : tess ? 4 : 1]->info.clip, sizeof key[0].clip);
          key[i].texels = x.stage[i].texels;
@@ -190,7 +216,7 @@
          k.stage[i] = g_vs[i] = variant(*sh[i], key[i]);
          if (!k.stage[i]) return false;
      }
-@@ -2774,6 +2784,7 @@
+@@ -3099,6 +3127,7 @@
      if (!sh) return false;
      dxbc::Key key;
      key.texels = s.texels;
@@ -198,7 +224,7 @@
      Variant* v = variant(*sh, key);
      if (!v) return false;
      auto& p = compute_pipeline(v);
-@@ -3530,7 +3541,7 @@
+@@ -3854,7 +3883,7 @@
      vkCmdFillBuffer(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + v->is.first * u64(unit), u64(v->is.count) * unit, c.u[0]);
  }
  
@@ -207,7 +233,7 @@
      VkSamplerCreateInfo i{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
      // D3D11_FILTER: mip 0x1, magnification 0x4, minification 0x10, anisotropic 0x40, comparison 0x80
      bool aniso = c.filter & 0x40;
-@@ -3552,10 +3563,19 @@
+@@ -3876,10 +3905,19 @@
      i.borderColor = c.border[0] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : c.border[3] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
      VkSamplerCustomBorderColorCreateInfoEXT own{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
      bool rgb = c.border[0] == c.border[1] && c.border[1] == c.border[2], plain = rgb && ((c.border[0] == 0 && (c.border[3] == 0 || c.border[3] == 1)) || (c.border[0] == 1 && c.border[3] == 1));
@@ -231,7 +257,7 @@
      }
      VkSampler s;
      VK(vkCreateSampler(g_dev, &i, nullptr, &s));
-@@ -3686,13 +3706,16 @@
+@@ -4010,13 +4048,16 @@
      case Op::DestroyRaster: g_rasters[as<ObjectCmd>(c).id] = nullptr; break;
      case Op::CreateSampler: {
          auto s = std::make_shared<SamplerState>();
@@ -250,7 +276,7 @@
          g_samplers[id] = nullptr;
          break;
      }
-@@ -3814,8 +3837,19 @@
+@@ -4139,8 +4180,19 @@
      }
      case Op::Samplers: {
          auto& k = as<BindCmd>(c);

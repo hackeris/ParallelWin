@@ -11,7 +11,7 @@
  
 --- a/kernel/src/nt/pipe.cpp
 +++ b/kernel/src/nt/pipe.cpp
-@@ -578,6 +578,7 @@
+@@ -708,6 +708,7 @@
          // RPC keeps an instance that can neither be read nor written, so that the name stays its own. No client is to get it.
          if (c.arg32(1) & (0xC0000000 | 0x10000000 | 0x02000000 | 0x3)) {
              fd = listener(inst->address, messages);
@@ -21,7 +21,7 @@
              inst->state = PipeState::Disconnected;
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
-@@ -57,6 +57,7 @@
+@@ -60,6 +60,7 @@
  #endif
  #include "../../../driver/common/sound.hpp"
  #include "../boot.hpp"
@@ -29,7 +29,7 @@
  #include "../fs.hpp"
  #include "../ke.hpp"
  #include "../log.hpp"
-@@ -1030,7 +1031,8 @@
+@@ -1147,7 +1148,8 @@
          }
          if (display().workstation == 1 && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
              display().workstation = 2;
@@ -37,5 +37,5 @@
 +            StartupSpan launch("workstation-launch", startup_services_enabled(), "sc.exe");
 +            launch.child(run_program("r\t--no-console\t--system\tsc.exe\tstart\tLanmanWorkstation", true));
          }
-         if (display().scheduler == 1 && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
-             display().scheduler = 2;
+         // Who had such a program before most likely starts one again, and then it is to be there for the first one.
+         if (static bool looked = false; !looked && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {

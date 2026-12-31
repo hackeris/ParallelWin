@@ -1,60 +1,15 @@
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
---- a/driver/gpu/dxbc.hpp
-+++ b/driver/gpu/dxbc.hpp
-@@ -12,7 +12,7 @@
- using u32 = uint32_t;
- 
- enum class Stage : u8 { Pixel = 0, Vertex = 1, Geometry = 2, Hull = 3, Domain = 4, Compute = 5 };
--enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics };
-+enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics, Arguments, Instance };
- // As the bytecode numbers them (D3D10_SB_RESOURCE_DIMENSION).
- enum Dim : u8 { Unknown, Buffer, Tex1D, Tex2D, Tex2DMS, Tex3D, Cube, Tex1DArray, Tex2DArray, Tex2DMSArray, CubeArray };
- 
-@@ -28,6 +28,7 @@
- constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289, kStatistics = kBorder + 16;
- 
- constexpr u32 kShadowCubes = kStatistics + 1;
-+constexpr u32 kArguments = kShadowCubes + 128, kInstances = kArguments + 1;
- constexpr u32 kCubeFaces = ~0u;  // use a single view of the individual faces
- 
- struct Slot {
-@@ -66,7 +67,13 @@
-     bool unorm = false, single_level = false;
-     bool operator==(const ColorComparison&) const = default;
- };
-+struct SteppedInput {
-+    u32 slot, format, stride, step, offset, bytes, padding;
-+    bool operator==(const SteppedInput&) const = default;
-+};
- struct Key {
-+    u32 first_instance = 0;  // word within the aligned argument view, zero for a native fetch
-+    std::map<u32, SteppedInput> stepped;
-     std::map<u32, ColorComparison> color_comparisons;  // (resource << 4) | sampler
-     std::map<u32, u32> shadow_cubes;  // SRV slot -> cube count or kCubeFaces
-     BorderColors borders;
-@@ -95,6 +102,7 @@
-     std::vector<StreamOut> so;
-     u32 so_stride[4] = {};
-     bool operator==(const Key& o) const {
-+        if (first_instance != o.first_instance || (first_instance && stepped != o.stepped)) return false;
-         if (shadow_cubes != o.shadow_cubes || alpha_in_red != o.alpha_in_red) return false;
-         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
-         if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -570,6 +570,10 @@
+@@ -579,7 +579,7 @@
          if (r.var || r.link) return r;
          T t = stage_ == Stage::Vertex && i < 32 ? T(key_.in[i] == 1 ? U : key_.in[i] == 2 ? I : F) : F;
          r.link_type = t;
+-        if (inner_) {
 +        if (key_.first_instance && key_.stepped.contains(i)) {
-+            r.var = m_.global(Private, m_.f32(4));
-+            return r;
-+        }
-         if (r.system.empty() || r.plain || arrayed_input()) {
-             u32 ty = type(t, 4);
-             if (arrayed_input()) ty = m_.array(ty, std::max(vertices_, 1u));
-@@ -652,6 +656,114 @@
+             r.var = m_.global(Private, m_.f32(4));
+             return r;
+         }
+@@ -665,6 +665,114 @@
          return m_.op(OpLoad, m_.f32(), {q});
      }
  
@@ -169,7 +124,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
      void load_inputs() {
          if (arrayed_input()) {
              if (in_array_)
-@@ -665,6 +777,10 @@
+@@ -678,6 +786,10 @@
          }
          for (auto& [i, r] : in_) {
              if (arrayed_input()) break;
@@ -180,9 +135,9 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
              if (r.link && r.var != r.link) {
                  u32 v = m_.op(OpLoad, type(T(r.link_type), 4), {r.link});
                  m_.put(OpStore, {r.var, as(v, T(r.link_type), F, 4)});
-@@ -683,9 +799,10 @@
-                 case N_VERTEX_ID:
-                 case N_INSTANCE_ID: {
+@@ -700,9 +812,10 @@
+                         break;
+                     }
                      bool vertex = s.name == N_VERTEX_ID;
 -                    m_.cap(4427);  // DrawParameters
 +                    if (!key_.first_instance) m_.cap(4427);  // DrawParameters
@@ -193,10 +148,50 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
                      u32 id = m_.op(OpISub, m_.sint(), {a, b});
                      if (key_.list_offsets) {
                          const u32 offset = m_.op(OpBitcast, m_.sint(), {blend_argument(vertex ? 2 : 3)});
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -12,7 +12,7 @@
+ using u32 = uint32_t;
+ 
+ enum class Stage : u8 { Pixel = 0, Vertex = 1, Geometry = 2, Hull = 3, Domain = 4, Compute = 5 };
+-enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics };
++enum class Kind : u8 { Constants, Sampler, Texture, TypedBuffer, RawBuffer, Image, ImageBuffer, RwBuffer, Counter, InputAttachment, Statistics, Arguments, Instance };
+ // As the bytecode numbers them (D3D10_SB_RESOURCE_DIMENSION).
+ enum Dim : u8 { Unknown, Buffer, Tex1D, Tex2D, Tex2DMS, Tex3D, Cube, Tex1DArray, Tex2DArray, Tex2DMSArray, CubeArray };
+ 
+@@ -28,6 +28,7 @@
+ constexpr u32 kConstants = 0, kSamplers = 16, kResources = 32, kUavs = 160, kCounters = 224, kAttachment = 288, kBorder = 289, kStatistics = kBorder + 16;
+ 
+ constexpr u32 kShadowCubes = kStatistics + 1;
++constexpr u32 kArguments = kShadowCubes + 128, kInstances = kArguments + 1;
+ constexpr u32 kCubeFaces = ~0u;  // use a single view of the individual faces
+ 
+ struct Slot {
+@@ -66,7 +67,13 @@
+     bool unorm = false, single_level = false;
+     bool operator==(const ColorComparison&) const = default;
+ };
++struct SteppedInput {
++    u32 slot, format, stride, step, offset, bytes, padding;
++    bool operator==(const SteppedInput&) const = default;
++};
+ struct Key {
++    u32 first_instance = 0;  // word within the aligned argument view, zero for a native fetch
++    std::map<u32, SteppedInput> stepped;
+     std::map<u32, ColorComparison> color_comparisons;  // (resource << 4) | sampler
+     std::map<u32, u32> shadow_cubes;  // SRV slot -> cube count or kCubeFaces
+     BorderColors borders;
+@@ -95,6 +102,7 @@
+     std::vector<StreamOut> so;
+     u32 so_stride[4] = {};
+     bool operator==(const Key& o) const {
++        if (first_instance != o.first_instance || (first_instance && stepped != o.stepped)) return false;
+         if (shadow_cubes != o.shadow_cubes || alpha_in_red != o.alpha_in_red) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+         if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -1178,6 +1178,23 @@
+@@ -1256,6 +1256,23 @@
  };
  Table<Image> g_images;
  Table<Buffer> g_buffers;
@@ -220,7 +215,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  Table<View> g_views;
  Table<Shader> g_shaders;
  Table<InputLayout> g_layouts;
-@@ -2549,7 +2566,8 @@
+@@ -2808,7 +2825,8 @@
                  } else if (x.binding >= dxbc::kUavs && x.binding < dxbc::kBorder) {
                      u32 i = x.slot;
                      if (i >= uav_start && i < uav_start + uav_count) view = g_views.get(uavs[i - uav_start]);
@@ -230,7 +225,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                      view = g_views.get(s.textures[x.slot]);
                  }
                  switch (x.kind) {
-@@ -2608,6 +2626,17 @@
+@@ -2867,6 +2885,17 @@
                  case dxbc::Kind::Counter:
                      buffer(view ? view->is.counter : Place{}, 0, 4, view ? view->counter.get() : nullptr);
                      break;
@@ -248,7 +243,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                  case dxbc::Kind::Statistics: {
                      const auto& counter = g_counting[StatisticsPool]->measured->pixels;
                      bi.push_back({counter.buffer, counter.offset, 8});
-@@ -2889,6 +2918,22 @@
+@@ -3171,6 +3200,22 @@
      if (auto* l = g_layouts.get(x.layout))
          for (auto& e : l->elements)
              if (e.reg < 32) key[1].in[e.reg] = format_of(e.format).type;
@@ -271,7 +266,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      key[1].link_all = tess || sh[2];
      key[4].link_all = sh[2] != nullptr;
      const u32 last_stage = sh[2] ? 2 : tess ? 4 : 1;
-@@ -4826,10 +4871,27 @@
+@@ -5129,10 +5174,27 @@
          if (g_dirty) end_rendering();
          if (!b) break;
          VkBuffer q = b->vk();

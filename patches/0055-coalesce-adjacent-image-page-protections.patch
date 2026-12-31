@@ -1,8 +1,6 @@
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index c55772f..658dccc 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -802,11 +802,28 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
+@@ -874,11 +874,28 @@
      icache.finish();
      StartupSpan protect("image-protect", count, file);
      pieces_ready(at, img, behind);
@@ -34,5 +32,5 @@ index c55772f..658dccc 100644
 +    }
 +    apply_protection();
      base = at;
-     if (g_ec) ec_mark_image(at);
+     if (ec_view()) ec_mark_image(at);
      return st::SUCCESS;

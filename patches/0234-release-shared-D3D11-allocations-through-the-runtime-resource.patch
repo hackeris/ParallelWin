@@ -1,7 +1,6 @@
-diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
 --- a/driver/umd/main.cpp
 +++ b/driver/umd/main.cpp
-@@ -55,6 +55,7 @@
+@@ -56,6 +56,7 @@
      u32 mapped;       // which part of a dynamic texture
      Surface* surface;
      UINT opened;      // the kernel's handle, of a texture that another device has made
@@ -9,7 +8,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
      u32 colors;       // of a planar texture: the image of its second plane
      u8 planes, plane;  // 2 and which one: for what is done to one after the other (plane_of)
      Resource plane_of(u32 n) const {
-@@ -315,6 +316,7 @@
+@@ -321,6 +322,7 @@
          delete s;
          return e;
      }
@@ -17,7 +16,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
      r.surface = s;
      return S_OK;
  }
-@@ -420,10 +422,12 @@
+@@ -427,10 +429,12 @@
      r.dimension = t->dimension, r.depth = t->depth, r.mips = t->mips, r.layers = t->layers, r.samples = t->samples, r.bind = t->bind;
      r.gpu_writes = true;
      r.opened = a->infos[0].handle;
@@ -31,9 +30,9 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
      bool shared = false;
      {
          Use u(h);
-@@ -444,15 +448,26 @@
-         u.c.give(r.memory);
+@@ -452,15 +456,26 @@
          if (r.surface) {
+             u.c.shown(2000000);  // the kernel may still read its last frame; no longer, should the GPU's process hang
              u.c.give(r.surface->memory);
 -            allocation = r.surface->allocation;
 +            // A view opened on a second device can also have a private

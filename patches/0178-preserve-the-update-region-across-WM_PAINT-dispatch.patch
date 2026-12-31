@@ -1,9 +1,8 @@
-diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
-@@ -1508,13 +1508,10 @@
- u64 dispatch(Call& c, const Msg& m) {
-     Window* w = window(m.hwnd);
+@@ -1558,13 +1558,10 @@
+     // but not in ours, while a menu is open or a window is moved.
+     if (m.message == WM_TIMER && m.lParam && (w || !m.hwnd)) return call_client_proc(c, w, m.lParam, false, WM_TIMER, m.wParam, tick_count());
      if (!w) return 0;
 -    u64 r = send_message(c, w, m.message, m.wParam, m.lParam);
 -    if (m.message == WM_PAINT && !w->dead) {

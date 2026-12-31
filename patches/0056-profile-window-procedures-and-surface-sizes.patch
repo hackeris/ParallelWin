@@ -13,9 +13,9 @@
  #include "../log.hpp"
  #include "../nls.hpp"
  #include "../syscall.hpp"
-@@ -293,7 +295,13 @@
-     *gp<u64>(cinfo + ci::CallbackWnd + 8) = w->pwnd;
-     *gp<u64>(cinfo + ci::CallbackWnd + 16) = w->f<u64>(wnd::actctx);
+@@ -303,7 +305,13 @@
+     *gp<u64>(cinfo + ci::CallbackWnd + 8) = in.pwnd;
+     *gp<u64>(cinfo + ci::CallbackWnd + 16) = w ? w->f<u64>(wnd::actctx) : 0;
      std::vector<u8> out;
 +    const bool trace = startup_services_enabled() && startup_counting();
 +    char detail[48]{};
@@ -35,7 +35,7 @@
  #include <cstring>
  #include <mutex>
  
-@@ -432,10 +433,14 @@
+@@ -449,10 +450,14 @@
      cy = std::min(cy, 8192);
      if (t->surf && t->surf_w == cx && t->surf_h == cy) return;
      const bool trace = startup_counting();
@@ -50,5 +50,5 @@
 -    StartupSpan initialize("gdi-window-surface-fill", trace);
 +    StartupSpan initialize("gdi-window-surface-fill", trace, detail);
      for (i32 y = 0; y < cy; ++y) {
-         i32 keep = t->surf && y < t->surf_h ? std::min(cx, t->surf_w) : 0;
-         if (keep) std::memcpy(n + size_t(y) * cx, t->surf + size_t(y) * t->surf_w, size_t(keep) * 4);
+         const i32 keep = drawn && y < t->surf_h ? std::min(cx, t->surf_w) : 0;
+         u32* row = n + size_t(y) * cx;

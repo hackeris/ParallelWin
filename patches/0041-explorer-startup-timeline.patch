@@ -6,9 +6,9 @@
  #include "boot.hpp"
 +#include "explorer_startup.hpp"
  #include "console.hpp"
- #include "registry.hpp"
- #include "oldcpu.hpp"
-@@ -598,6 +599,8 @@
+ #include "cpu.hpp"
+ #include "cpu_x64.hpp"
+@@ -649,6 +650,8 @@
  [[noreturn]] void boot(const BootSpec& spec) {
      const bool time_startup = g_verbose >= 1 && log_details();
      const auto startup_began = time_startup ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -17,10 +17,15 @@
      auto& as = AddressSpace::get();
      auto& proc = process();
      proc.pid = static_cast<u64>(getpid()) * 8;
-@@ -898,6 +901,8 @@
-     ctx.X[1] = th->param;
-     ctx.X[18] = th->teb;
-     ctx.Sp = th->stack_base;
+@@ -954,7 +957,12 @@
+     Context ctx{};
+     debug_image_mapped(narrow(exe->nt_path), eb);
+     debug_image_mapped("ntdll.dll", nb);
+-    cpu_first_context(ctx, *th);
++    ctx.X[0] = eb + exe->img.entry_rva;
++    ctx.X[1] = th->param;
++    ctx.X[18] = th->teb;
++    ctx.Sp = th->stack_base;
 +    preparation.finish();
 +    if (trace_startup) startup_count_begin();
      PN_INFO("[boot] %s at %llx, ntdll at %llx, PEB %llx, TEB %llx", narrow(image_dos).c_str(), (unsigned long long)eb,
@@ -153,7 +158,7 @@
  
  #include "fs.hpp"
  
-@@ -740,6 +741,13 @@
+@@ -777,6 +778,13 @@
  }
  
  static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
@@ -198,7 +203,7 @@
  #include <unistd.h>
  
  
-@@ -167,9 +168,11 @@
+@@ -170,9 +171,11 @@
          th->in_call.load() || process().exiting.load()) return 0;
      const int number = patched_syscall(fallback);
      if (number < 0 || !direct_leaf(number)) return 0;
@@ -210,7 +215,7 @@
          static std::atomic<bool> announced{false};
          if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
              PN_INFO("[nt] direct ARM64 event polling active");
-@@ -177,6 +180,7 @@
+@@ -180,6 +183,7 @@
      }
      if (nt != DirectNt::None) {
          if (!try_query_registry(args, nt == DirectNt::QueryValue, args[0])) return 0;
@@ -218,7 +223,7 @@
          static std::atomic<bool> announced{false};
          if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true))
              PN_INFO("[nt] direct ARM64 registry queries active");
-@@ -191,6 +195,7 @@
+@@ -194,6 +198,7 @@
      win32k::show_composition(true);
      args[0] = g_table[number].fn(c);
      win32k::user_unlock();
@@ -226,7 +231,7 @@
      static std::atomic<bool> announced[2]{};
      const bool callback = !th->callouts.empty();
      auto& reported = announced[callback];
-@@ -609,6 +614,7 @@
+@@ -598,6 +603,7 @@
  }
  
  void dispatch_syscall(u32 ssn, Call& c, [[maybe_unused]] ExplorerEvent** sample) {
@@ -234,10 +239,12 @@
      const Slot& s = g_table[ssn & 0xFFFF];
      static const NtTrace mode = nt_trace_mode();
      const bool trace_nt = mode != NtTrace::Off && !(ssn & 0x1000) && log_details();
-@@ -714,6 +720,7 @@
+@@ -704,7 +710,8 @@
+             logf("[nt1] %d %llu %llu %04x %s %s %08x", getpid(), tid, id, ssn, syscall_name(ssn),
                   s.fn ? "return" : "missing", u32(r));
      }
-     if (!c.replaced) c.x(0) = r;
+-    if (!c.replaced) c.result() = r;
++    if (!c.replaced) c.x(0) = r;
 +    startup.complete();
  }
  
@@ -250,10 +257,15 @@
  #include <cmath>
  #include <cstring>
  
-@@ -474,6 +475,14 @@
+@@ -482,10 +483,14 @@
+ NTSYS(NtUserEndPaint) {
      u64 ps = c.arg(1);
      if (ps) release_dc(*gp<u64>(ps));
-     if (Window* w = window(c.arg(0))) match_scroll_bars(w);
+-    if (Window* w = window(c.arg(0))) {
+-        w->painting = false;
+-        painted(w);
+-        match_scroll_bars(w);
++    if (Window* w = window(c.arg(0))) match_scroll_bars(w);
 +    if (startup_explorer(process().image_path)) {
 +        static std::atomic<bool> painted{false};
 +        Window* w = window(c.arg(0));
@@ -261,10 +273,9 @@
 +            !painted.exchange(true)) {
 +            StartupSpan paint("first-client-paint", true);
 +        }
-+    }
+     }
      return 1;
  }
- 
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
 @@ -3,6 +3,7 @@
@@ -275,7 +286,7 @@
  #include "../image.hpp"
  #include "../log.hpp"
  #include "../nls.hpp"
-@@ -546,6 +547,8 @@
+@@ -581,6 +582,8 @@
          set_last_error(c, 1407);  // ERROR_CANNOT_FIND_WND_CLASS: user32 then loads the class's DLL
          return 0;
      }
@@ -284,7 +295,7 @@
      Window* parent = nullptr;
      Window* owner = nullptr;
      if (hparent == static_cast<u64>(-3)) {  // HWND_MESSAGE: a message-only window
-@@ -688,18 +691,22 @@
+@@ -723,18 +726,22 @@
          convert(cs.lpszClass, c.arg(1), cname.text, names[1]);
      }
      u64 h = w->hwnd;
@@ -307,7 +318,7 @@
      // WM_SIZE and WM_MOVE report the client area; a top-level window hears when it is shown.
      if (!w->child()) {
          w->tell_size = true;
-@@ -725,6 +732,7 @@
+@@ -760,6 +767,7 @@
      PN_TRACE("[win32k] window %llx '%s' class '%s' at %d,%d %dx%d", (unsigned long long)h,
               narrow(w->title()).c_str(), narrow(str(k->name)).c_str(), w->rect().left, w->rect().top, w->rect().width(),
               w->rect().height());
@@ -315,7 +326,7 @@
      return h;
  }
  
-@@ -962,6 +970,8 @@
+@@ -1047,6 +1055,8 @@
          x = mm.max_pos[0], y = mm.max_pos[1], cx = mm.max_size[0], cy = mm.max_size[1];
          flags &= ~3u;
      }
@@ -324,7 +335,7 @@
      u64 h = w->hwnd;
      Rect before = w->rect();
      Rect before_client = w->client();
-@@ -1009,6 +1019,12 @@
+@@ -1094,6 +1104,12 @@
      bool shown = w->visible();
      if (flags & 0x40 /*SWP_SHOWWINDOW*/) w->style() |= WS_VISIBLE;
      if (flags & 0x80 /*SWP_HIDEWINDOW*/) w->style() &= ~WS_VISIBLE;

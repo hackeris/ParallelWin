@@ -1,4 +1,3 @@
-diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
 --- a/driver/common/vk_protocol.hpp
 +++ b/driver/common/vk_protocol.hpp
 @@ -16,7 +16,7 @@
@@ -60,7 +59,7 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
  
  struct AllocateCmdBufReq {
      u64 device;
-@@ -933,6 +958,7 @@
+@@ -1138,6 +1163,7 @@
      case Op::SubresourceLayout:
      case Op::SubmitBatch:
      case Op::FenceArray:
@@ -68,7 +67,6 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
      case Op::Descriptors: return 0;  // control-channel queries only
      case Op::Pad: return sizeof(Command);
      case Op::Ping:
-diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
 --- a/driver/vulkan/icd_dll.cpp
 +++ b/driver/vulkan/icd_dll.cpp
 @@ -695,19 +695,7 @@
@@ -92,7 +90,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  
  void VKAPI_CALL pnt_vkDestroyShaderModule(VkInstance device, uint64_t shaderModule, const void*) {
      if (!device || !shaderModule) return;
-@@ -1469,6 +1457,14 @@
+@@ -1988,6 +1976,14 @@
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDevice);
      if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDeviceProcAddr);
@@ -107,7 +105,6 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      if (std::strcmp(name, "vkCreateShaderModule") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateShaderModule);
      if (std::strcmp(name, "vkDestroyShaderModule") == 0)
-diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
 --- a/driver/vulkan/icd_graphics.hpp
 +++ b/driver/vulkan/icd_graphics.hpp
 @@ -26,7 +26,8 @@
@@ -141,8 +138,6 @@ diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
          if (rc != VK_SUCCESS && result == VK_SUCCESS) result = rc;
      }
      return result;
-diff --git a/driver/vulkan/icd_pipeline_cache.hpp b/driver/vulkan/icd_pipeline_cache.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/icd_pipeline_cache.hpp
 @@ -0,0 +1,122 @@
@@ -268,10 +263,9 @@ new file mode 100644
 +    *size = count;
 +    return reply.result;
 +}
-diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
 --- a/driver/vulkan/main.cpp
 +++ b/driver/vulkan/main.cpp
-@@ -158,6 +158,7 @@
+@@ -176,6 +176,7 @@
  #include "recording.hpp"
  #include "descriptors.hpp"
  #include "submission.hpp"
@@ -279,15 +273,15 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
  
  struct VulkanDaemon final : ControlHandler, Backend {
      Header* header = nullptr;
-@@ -181,6 +182,7 @@
+@@ -199,6 +200,7 @@
      HandleTable<PipelineLayoutState> pipeline_layouts;
      DescriptorResources descriptors;
      SubmissionDecoder submit_decoder;
 +    PipelineObjects pipeline_objects;
      HandleTable<PipelineState> pipelines;
      HandleTable<CommandBufferState> command_buffers;
-     u32 next_mem_id = 1;
-@@ -606,6 +608,7 @@
+     HandleTable<SurfaceState> surfaces;
+@@ -639,6 +641,7 @@
                  for (auto& pl : pipelines.take_if(owned)) vkDestroyPipeline(pl->device, pl->pipeline, nullptr);
                  for (auto& lo : pipeline_layouts.take_if(owned)) vkDestroyPipelineLayout(lo->device, lo->layout, nullptr);
                  descriptors.destroy_device(dh);
@@ -295,7 +289,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
                  for (auto& fb : framebuffers.take_if(owned)) vkDestroyFramebuffer(fb->device, fb->fb, nullptr);
                  for (auto& rp : render_passes.take_if(owned)) vkDestroyRenderPass(rp->device, rp->rp, nullptr);
                  for (auto& iv : image_views.take_if(owned)) vkDestroyImageView(iv->device, iv->view, nullptr);
-@@ -648,33 +651,18 @@
+@@ -681,33 +684,18 @@
              std::memcpy(out.data(), &res, sizeof(res));
              return 0;
          }
@@ -335,7 +329,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              return 0;
          }
          case Op::DestroyShaderModule: {
-@@ -749,7 +737,7 @@
+@@ -782,7 +770,7 @@
              MapAllocationReply reply{m->begin_map(req.offset, req.size), 0, 0};
              if (reply.result == VK_SUCCESS) {
                  do {
@@ -344,7 +338,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
                  } while (exports.contains(reply.token));
                  reply.view_size = m->view->bytes;
                  m->view->token = reply.token;
-@@ -1375,7 +1363,9 @@
+@@ -1408,7 +1396,9 @@
              pci.layout = los->layout;
              pci.renderPass = rps->rp;
              VkPipeline pl = VK_NULL_HANDLE;
@@ -355,7 +349,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
                  return -1;
              auto st = std::make_shared<PipelineState>();
              st->owner_device = req.device;
-@@ -1739,6 +1729,7 @@
+@@ -2298,6 +2288,7 @@
      bool on_map_memory(u32 flags, u64 size, u32& out_id, int& out_fd) override {
          if (flags & kMappedAllocation) {
              const auto token = flags & ~kMappedLowAddress;
@@ -363,8 +357,6 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              auto it = exports.find(token);
              if (it == exports.end()) return false;
              auto m = memories.get(it->second);
-diff --git a/driver/vulkan/pipeline_cache.hpp b/driver/vulkan/pipeline_cache.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/pipeline_cache.hpp
 @@ -0,0 +1,214 @@

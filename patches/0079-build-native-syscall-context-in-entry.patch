@@ -1,6 +1,3 @@
-diff --git a/kernel/src/native_call_frame.h b/kernel/src/native_call_frame.h
-new file mode 100644
-index 0000000..5a00e10
 --- /dev/null
 +++ b/kernel/src/native_call_frame.h
 @@ -0,0 +1,12 @@
@@ -16,11 +13,9 @@ index 0000000..5a00e10
 +#define PN_CALL_FPSIMD 464
 +#define PN_CALL_FPSR 8
 +#define PN_CALL_VREGS 16
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 758240b..0c92cd3 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -249,12 +249,13 @@ void unregister_win32k_leaf_stack() {
+@@ -252,12 +252,13 @@
  }
  
  extern "C" __attribute__((visibility("hidden")))
@@ -35,7 +30,7 @@ index 758240b..0c92cd3 100644
      StartupSyscall startup(number, true);
      if (nt == DirectNt::CallbackReturn) {
          if (th->callouts.empty()) return 0;
-@@ -263,7 +264,7 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -266,7 +267,7 @@
      }
      if (nt == DirectNt::Native) {
          if ((number & 0x1000) && !th->win32) return 0;
@@ -44,7 +39,7 @@ index 758240b..0c92cd3 100644
          return 1;
      }
      if (nt == DirectNt::Poll) {
-@@ -285,14 +286,11 @@ u64 pn_win32k_try_leaf(u64* args, u64 fallback) {
+@@ -288,14 +289,11 @@
      if (!th->win32) return 0;
      if (!win32k::user_try_lock_for(number)) {
          if (!native_dispatch_enabled()) return 0;
@@ -61,11 +56,9 @@ index 758240b..0c92cd3 100644
      win32k::show_composition(true);
      args[0] = g_table[number].fn(c);
      win32k::user_unlock();
-diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
-index 2b769e3..8cd4406 100644
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -29,7 +29,7 @@ int syscall_trap_signal();
+@@ -36,7 +36,7 @@
  void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
  void register_win32k_leaf_stack(Thread& th);
  void unregister_win32k_leaf_stack();
@@ -74,21 +67,20 @@ index 2b769e3..8cd4406 100644
  bool finish_native_callback(u64 data, u32 size, NTSTATUS status);
  class NativeServiceStack {
  public:
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 1978f44..8a3131b 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -31,6 +31,9 @@
+@@ -31,6 +31,10 @@
  #include "nt/power.hpp"
  #include "ke.hpp"
  #include "log.hpp"
 +#ifdef __OHOS__
 +#include "native_call_frame.h"
 +#endif
- #include "oldcpu.hpp"
++#include "oldcpu.hpp"
  #include "oldlinux.hpp"
- #include "unaligned.hpp"
-@@ -496,6 +499,15 @@ struct Win32kCall {
+ #include "syscall.hpp"
+ #include "vm.hpp"
+@@ -122,6 +126,15 @@
      ExplorerEvent* sample;
      u64 trapped, dispatched, resuming;
  };
@@ -104,7 +96,7 @@ index 1978f44..8a3131b 100644
  static thread_local std::vector<Win32kCall*> t_dispatch_stacks;
  static thread_local const Win32kCall* t_resume_guest = nullptr;
  
-@@ -1218,32 +1230,16 @@ static bool run_nt_service(ucontext_t* uc, u32 number, ExplorerEvent** sample, b
+@@ -684,32 +697,16 @@
  }
  
  #ifdef __OHOS__
@@ -139,7 +131,7 @@ index 1978f44..8a3131b 100644
      // There are no further records in a synthetic context. The current signal
      // mask is captured below only when a replaced context needs resumption.
      static_assert(sizeof(uc.uc_mcontext.__reserved) >= sizeof(fpsimd_context) + sizeof(_aarch64_ctx));
-@@ -1254,14 +1250,13 @@ void dispatch_native_service(u32 number, u64* frame, u64 return_pc) {
+@@ -720,14 +717,13 @@
          NativeServiceStack stack;
          changed = run_nt_service(&uc, number, nullptr, true);
      }
@@ -158,8 +150,6 @@ index 1978f44..8a3131b 100644
      raise(guest_resume_signal());
      fatal("cannot resume the replaced native NT context");
  }
-diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
-index becdb2d..f1b79b8 100644
 --- a/kernel/src/win32k_leaf.S
 +++ b/kernel/src/win32k_leaf.S
 @@ -1,4 +1,5 @@
@@ -168,7 +158,7 @@ index becdb2d..f1b79b8 100644
  // Entry from a verified ARM64 Windows export. x16 and x17 are the export's
  // scratch registers and x17 carries the address of the existing fault fallback.
  // Use only Windows ABI volatile registers until the per-thread stack is found.
-@@ -29,76 +30,92 @@ pn_win32k_leaf_entry:
+@@ -29,76 +30,92 @@
      cbz     x10, .Lfallback
      mov     x12, sp
      mov     sp, x10

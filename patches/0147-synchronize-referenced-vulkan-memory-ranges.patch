@@ -1,4 +1,3 @@
-diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
 --- a/driver/common/vk_protocol.hpp
 +++ b/driver/common/vk_protocol.hpp
 @@ -16,7 +16,7 @@
@@ -53,7 +52,7 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
  
  // Vulkan 1.0 descriptor resources travel through the reliable control path.
  // A descriptor set must fit a single update so a large list can be split
-@@ -861,6 +895,10 @@
+@@ -1066,6 +1100,10 @@
      case Op::RecordBatch:
      case Op::ResetCommandBuffer:
      case Op::GetRenderAreaGranularity:
@@ -64,7 +63,6 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
      case Op::Descriptors: return 0;  // control-channel queries only
      case Op::Pad: return sizeof(Command);
      case Op::Ping:
-diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
 --- a/driver/vulkan/descriptors.hpp
 +++ b/driver/vulkan/descriptors.hpp
 @@ -8,8 +8,35 @@
@@ -244,7 +242,6 @@ diff --git a/driver/vulkan/descriptors.hpp b/driver/vulkan/descriptors.hpp
              st->owner_device = req.device;
              st->device = device;
              auto rc = vkCreateBufferView(device, &ci, nullptr, &st->object);
-diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
 --- a/driver/vulkan/icd_dll.cpp
 +++ b/driver/vulkan/icd_dll.cpp
 @@ -75,6 +75,21 @@
@@ -337,7 +334,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  
  VkResult VKAPI_CALL pnt_vkQueueSubmit(VkInstance queue, uint32_t submitCount, const VkSubmitInfoAbi* pSubmits, uint64_t fence) {
      if (!queue || !submitCount || !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
-@@ -1705,6 +1681,12 @@
+@@ -2224,6 +2200,12 @@
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkQueueSubmit);
      if (std::strcmp(name, "vkCmdCopyImageToBuffer") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyImageToBuffer);
@@ -350,8 +347,6 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      if (std::strcmp(name, "vkMapMemory") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkMapMemory);
      if (std::strcmp(name, "vkUnmapMemory") == 0)
-diff --git a/driver/vulkan/icd_maps.hpp b/driver/vulkan/icd_maps.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/icd_maps.hpp
 @@ -0,0 +1,92 @@
@@ -447,7 +442,6 @@ new file mode 100644
 +VkResult VKAPI_CALL pnt_vkInvalidateMappedMemoryRanges(VkInstance device, uint32_t count, const VkMappedMemoryRangeAbi* ranges) {
 +    return sync_mapped(device, count, ranges, false);
 +}
-diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
 --- a/driver/vulkan/main.cpp
 +++ b/driver/vulkan/main.cpp
 @@ -19,6 +19,9 @@
@@ -473,7 +467,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
      VkDevice device = VK_NULL_HANDLE;
      VkQueue queue = VK_NULL_HANDLE;
      u32 queue_family = 0;
-@@ -60,32 +68,31 @@
+@@ -78,32 +86,31 @@
  };
  
  struct BufferState {
@@ -512,7 +506,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
      u64 owner_device = 0;
      VkDevice device = VK_NULL_HANDLE;
      VkFence fence = VK_NULL_HANDLE;
-@@ -110,6 +117,7 @@
+@@ -128,6 +135,7 @@
  };
  
  struct FramebufferState {
@@ -520,7 +514,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
      u64 owner_device = 0;
      VkDevice device = VK_NULL_HANDLE;
      VkFramebuffer fb = VK_NULL_HANDLE;
-@@ -123,12 +131,14 @@
+@@ -141,12 +149,14 @@
  };
  
  struct PipelineState {
@@ -535,15 +529,15 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
      u64 owner_device = 0;
      VkDevice device = VK_NULL_HANDLE;
      VkCommandPool pool = VK_NULL_HANDLE;
-@@ -170,6 +180,7 @@
-     HandleTable<PipelineState> pipelines;
-     HandleTable<CommandBufferState> command_buffers;
+@@ -194,6 +204,7 @@
+     HandleTable<DescriptorPoolState> descriptor_pools;
+     HandleTable<DescriptorSetState> descriptor_sets;
      u32 next_mem_id = 1;
 +    std::unordered_map<u32, u64> exports;
  
      bool init(bool probe) {
          auto version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
-@@ -355,7 +366,10 @@
+@@ -379,7 +390,10 @@
          si.pCommandBuffers = &cs->cmd;
          rc = vkQueueSubmit(dev->queue, 1, &si, VK_NULL_HANDLE);
          if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(dev->queue);
@@ -555,15 +549,15 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          vkUnmapMemory(dev->device, mem->memory);
          return rc;
      }
-@@ -563,6 +577,7 @@
+@@ -589,6 +603,7 @@
              if (vkCreateDevice(pd->device, &dci, nullptr, &dev) != VK_SUCCESS || dev == VK_NULL_HANDLE) return -1;
              auto st = std::make_shared<LogicalDeviceState>();
              st->device = dev;
 +            st->physical = pd;
              st->queue_family = qfam;
+             st->memory = pd->memory;
              vkGetDeviceQueue(dev, qfam, 0, &st->queue);
-             const u64 dh = devices.insert(std::move(st));
-@@ -595,7 +610,11 @@
+@@ -628,7 +643,11 @@
                  for (auto& sh : shaders.take_if(owned)) vkDestroyShaderModule(sh->device, sh->module, nullptr);
                  for (auto& f : fences.take_if(owned)) vkDestroyFence(f->device, f->fence, nullptr);
                  for (auto& s : semaphores.take_if(owned)) vkDestroySemaphore(s->device, s->semaphore, nullptr);
@@ -576,7 +570,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
                  vkDestroyDevice(st->device, nullptr);
              }
              return 0;
-@@ -603,12 +622,16 @@
+@@ -636,12 +655,16 @@
          case Op::DeviceWaitIdle: {
              auto st = devices.get(read_handle(in, in_size));
              if (!st || st->device == VK_NULL_HANDLE) return -1;
@@ -595,7 +589,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          }
          case Op::RunTriangleTest: {
              const u64 ph = in_size >= sizeof(u64) ? read_handle(in, in_size)
-@@ -713,12 +736,75 @@
+@@ -746,12 +769,75 @@
              std::memcpy(out.data(), &p, sizeof(p));
              return 0;
          }
@@ -672,7 +666,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              VkMemoryAllocateInfo mai{};
              mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
              mai.allocationSize = req.size;
-@@ -729,6 +815,8 @@
+@@ -762,6 +848,8 @@
              st->owner_device = req.device;
              st->device = dev->device;
              st->memory = mem;
@@ -681,7 +675,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              st->size = req.size;
              const u64 h = memories.insert(std::move(st));
              if (!h) {
-@@ -745,6 +833,11 @@
+@@ -778,6 +866,11 @@
              std::memcpy(&req, in, sizeof(req));
              auto st = memories.get(req.handle);
              if (!st || st->owner_device != req.device) return -1;
@@ -693,7 +687,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              memories.erase(req.handle);
              if (st->memory != VK_NULL_HANDLE) vkFreeMemory(st->device, st->memory, nullptr);
              return 0;
-@@ -757,7 +850,9 @@
+@@ -790,7 +883,9 @@
              auto mst = memories.get(req.memory);
              if (!bst || !mst || bst->owner_device != req.device || mst->owner_device != req.device) return -1;
              if (req.offset > mst->size) return -1;
@@ -704,7 +698,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          }
          case Op::CreateImage: {
              if (in_size < sizeof(CreateImageReq)) return -1;
-@@ -784,6 +879,8 @@
+@@ -817,6 +912,8 @@
              st->owner_device = req.device;
              st->device = dev->device;
              st->image = img;
@@ -713,7 +707,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              const u64 h = images.insert(std::move(st));
              if (!h) {
                  vkDestroyImage(dev->device, img, nullptr);
-@@ -827,7 +924,13 @@
+@@ -860,7 +957,13 @@
              auto mst = memories.get(req.memory);
              if (!ist || !mst || ist->owner_device != req.device || mst->owner_device != req.device) return -1;
              if (req.offset > mst->size) return -1;
@@ -728,7 +722,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          }
          case Op::CreateImageView: {
              if (in_size < sizeof(CreateImageViewReq)) return -1;
-@@ -850,6 +953,7 @@
+@@ -883,6 +986,7 @@
              st->owner_device = req.device;
              st->device = ist->device;
              st->view = view;
@@ -736,7 +730,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              const u64 h = image_views.insert(std::move(st));
              if (!h) {
                  vkDestroyImageView(ist->device, view, nullptr);
-@@ -910,6 +1014,9 @@
+@@ -943,6 +1047,9 @@
              auto st = fences.get(req.handle);
              if (!st || st->owner_device != req.device) return -1;
              const i32 status = static_cast<i32>(vkGetFenceStatus(st->device, st->fence));
@@ -746,7 +740,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              out.resize(sizeof(i32));
              std::memcpy(out.data(), &status, sizeof(status));
              return 0;
-@@ -921,6 +1028,9 @@
+@@ -954,6 +1061,9 @@
              auto st = fences.get(req.fence);
              if (!st || st->owner_device != req.device) return -1;
              const i32 res = static_cast<i32>(vkWaitForFences(st->device, 1, &st->fence, VK_TRUE, req.timeout_ns));
@@ -756,7 +750,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              out.resize(sizeof(i32));
              std::memcpy(out.data(), &res, sizeof(res));
              return 0;
-@@ -931,7 +1041,9 @@
+@@ -964,7 +1074,9 @@
              std::memcpy(&req, in, sizeof(req));
              auto st = fences.get(req.handle);
              if (!st || st->owner_device != req.device) return -1;
@@ -767,7 +761,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          }
          case Op::CreateSemaphore: {
              const u64 dh = read_handle(in, in_size);
-@@ -1011,6 +1123,7 @@
+@@ -1044,6 +1156,7 @@
              command_buffers.for_each([&](CommandBufferState& cs) {
                  if (cs.owner_device != req.device || cs.pool != st->pool) return;
                  cs.recording = false;
@@ -775,7 +769,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
                  cs.clear_fragments();
              });
              return 0;
-@@ -1102,6 +1215,7 @@
+@@ -1135,6 +1248,7 @@
              st->owner_device = req.device;
              st->device = rps->device;
              st->fb = fb;
@@ -783,7 +777,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              const u64 h = framebuffers.insert(std::move(st));
              if (!h) { vkDestroyFramebuffer(rps->device, fb, nullptr); return -1; }
              out.resize(sizeof(u64));
-@@ -1262,6 +1376,15 @@
+@@ -1295,6 +1409,15 @@
              st->owner_device = req.device;
              st->device = rps->device;
              st->pipeline = pl;
@@ -799,7 +793,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              const u64 h = pipelines.insert(std::move(st));
              if (!h) { vkDestroyPipeline(rps->device, pl, nullptr); return -1; }
              out.resize(sizeof(u64));
-@@ -1331,6 +1454,7 @@
+@@ -1364,6 +1487,7 @@
                  if (vkBeginCommandBuffer(st->cmd, &bi) != VK_SUCCESS) return -1;
                  st->recording = true;
              }
@@ -807,7 +801,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              st->clear_fragments();
              return 0;
          }
-@@ -1342,6 +1466,7 @@
+@@ -1375,6 +1499,7 @@
              if (!st || st->owner_device != req.device) return -1;
              if (!st->recording || st->received) return -1;
              st->recording = false;
@@ -815,7 +809,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
          }
          case Op::CmdBeginRenderPass: {
-@@ -1362,6 +1487,8 @@
+@@ -1395,6 +1520,8 @@
              bi.renderArea = {{req.x, req.y}, {req.width, req.height}};
              bi.clearValueCount = 1;
              bi.pClearValues = &clear;
@@ -824,7 +818,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              vkCmdBeginRenderPass(cs->cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
              return 0;
          }
-@@ -1381,6 +1508,7 @@
+@@ -1414,6 +1541,7 @@
              auto cs = command_buffers.get(req.cmd);
              auto pl = pipelines.get(req.pipeline);
              if (!cs || !pl || cs->owner_device != req.device || pl->owner_device != req.device) return -1;
@@ -832,7 +826,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              vkCmdBindPipeline(cs->cmd, static_cast<VkPipelineBindPoint>(req.bind_point), pl->pipeline);
              return 0;
          }
-@@ -1390,6 +1518,7 @@
+@@ -1423,6 +1551,7 @@
              std::memcpy(&req, in, sizeof(req));
              auto cs = command_buffers.get(req.cmd);
              if (!cs || cs->owner_device != req.device) return -1;
@@ -840,7 +834,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              vkCmdDraw(cs->cmd, req.vertex_count, req.instance_count, req.first_vertex, req.first_instance);
              return 0;
          }
-@@ -1399,6 +1528,7 @@
+@@ -1432,6 +1561,7 @@
              std::memcpy(&req, in, sizeof(req));
              auto cs = command_buffers.get(req.cmd);
              if (!cs || cs->owner_device != req.device) return -1;
@@ -848,7 +842,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              vkCmdDrawIndexed(cs->cmd, req.index_count, req.instance_count, req.first_index, req.vertex_offset,
                               req.first_instance);
              return 0;
-@@ -1437,7 +1567,13 @@
+@@ -1470,7 +1600,13 @@
              si.pCommandBuffers = cs ? &cs->cmd : nullptr;
              si.signalSemaphoreCount = sig_sem ? 1 : 0;
              si.pSignalSemaphores = sig_sem ? &sig_sem : nullptr;
@@ -863,7 +857,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          }
          case Op::CmdPresentCopy:
          case Op::CmdCopyImageToBuffer: {
-@@ -1469,6 +1605,10 @@
+@@ -1502,6 +1638,10 @@
                  vkCmdPipelineBarrier(cs->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                       0, 0, nullptr, 0, nullptr, 1, &b);
              }
@@ -874,7 +868,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              vkCmdCopyImageToBuffer(cs->cmd, im->image, static_cast<VkImageLayout>(req.src_layout), buf->buffer, 1, &region);
              if (op == Op::CmdPresentCopy) {
                  VkBufferMemoryBarrier b{};
-@@ -1522,6 +1662,7 @@
+@@ -1555,6 +1695,7 @@
              auto cs = command_buffers.get(req.cmd);
              auto buf = buffers.get(req.buffer);
              if (!cs || !buf || cs->owner_device != req.device || buf->owner_device != req.device) return -1;
@@ -882,7 +876,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              const VkDeviceSize off = req.offset;
              vkCmdBindVertexBuffers(cs->cmd, req.binding, 1, &buf->buffer, &off);
              return 0;
-@@ -1533,6 +1674,8 @@
+@@ -1566,6 +1707,8 @@
              auto cs = command_buffers.get(req.cmd);
              auto buf = buffers.get(req.buffer);
              if (!cs || !buf || cs->owner_device != req.device || buf->owner_device != req.device) return -1;
@@ -891,7 +885,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              vkCmdBindIndexBuffer(cs->cmd, buf->buffer, req.offset, static_cast<VkIndexType>(req.index_type));
              return 0;
          }
-@@ -1548,6 +1691,8 @@
+@@ -1581,6 +1724,8 @@
              if (req.src_offset > src->size || req.size > src->size - req.src_offset) return -1;
              if (req.dst_offset > dst->size || req.size > dst->size - req.dst_offset) return -1;
              VkBufferCopy copy{req.src_offset, req.dst_offset, req.size};
@@ -900,7 +894,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              vkCmdCopyBuffer(cs->cmd, src->buffer, dst->buffer, 1, &copy);
              return 0;
          }
-@@ -1576,7 +1721,19 @@
+@@ -2135,7 +2280,19 @@
          }
      }
  
@@ -921,8 +915,6 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          if (!size || size > kMaxMemoryMapBytes || (size & 0xFFFull) != 0) return false;
          int fd = static_cast<int>(syscall(SYS_memfd_create, "pntvk-mem", MFD_CLOEXEC));
          if (fd < 0) return false;
-diff --git a/driver/vulkan/mapped_memory.hpp b/driver/vulkan/mapped_memory.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/mapped_memory.hpp
 @@ -0,0 +1,215 @@
@@ -1141,8 +1133,6 @@ new file mode 100644
 +        }
 +    }
 +};
-diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/memory_use.hpp
 @@ -0,0 +1,151 @@
@@ -1297,7 +1287,6 @@ new file mode 100644
 +        }
 +    }
 +};
-diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
 --- a/driver/vulkan/recording.hpp
 +++ b/driver/vulkan/recording.hpp
 @@ -51,6 +51,7 @@
@@ -1403,10 +1392,9 @@ diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
      if (!batch.offset && batch.total == r.left && !cs->received) return replay.run(r.data);
      if (batch.offset != cs->received || (batch.offset && cs->fragments.size() != batch.total)) return false;
      if (!batch.offset) cs->fragments.resize(batch.total);
-diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
 --- a/kernel/src/win32k/vulkan.cpp
 +++ b/kernel/src/win32k/vulkan.cpp
-@@ -172,7 +172,9 @@
+@@ -193,7 +193,9 @@
          return st::NO_MEMORY;
      }
      u64 base = 0;

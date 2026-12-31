@@ -1,7 +1,6 @@
-diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
 --- a/kernel/src/win32k/dxgk.cpp
 +++ b/kernel/src/win32k/dxgk.cpp
-@@ -894,9 +894,14 @@
+@@ -1249,9 +1249,14 @@
      return st::SUCCESS;
  }
  
@@ -18,7 +17,6 @@ diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
      timespec t{time_t(until / 1'000'000'000), long(until % 1'000'000'000)};
      while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, nullptr) == EINTR) {}
  }
-diff --git a/kernel/src/win32k/dxgk.hpp b/kernel/src/win32k/dxgk.hpp
 --- a/kernel/src/win32k/dxgk.hpp
 +++ b/kernel/src/win32k/dxgk.hpp
 @@ -13,6 +13,7 @@
@@ -29,10 +27,9 @@ diff --git a/kernel/src/win32k/dxgk.hpp b/kernel/src/win32k/dxgk.hpp
  void wait_for_vertical_blank();
  
  // What a context of the later driver model has to do, in order.
-diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
 --- a/kernel/src/win32k/vulkan.cpp
 +++ b/kernel/src/win32k/vulkan.cpp
-@@ -16,13 +16,19 @@
+@@ -16,14 +16,19 @@
  #include <linux/futex.h>
  #include <linux/memfd.h>
  #include <poll.h>
@@ -44,7 +41,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
  #include <unistd.h>
  
 +#include <algorithm>
-+#include <atomic>
+ #include <atomic>
  #include <cerrno>
 +#include <chrono>
 +#include <condition_variable>
@@ -52,17 +49,35 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
  #include <cstring>
  #include <ctime>
  #include <mutex>
-@@ -39,6 +45,9 @@
+@@ -43,32 +48,18 @@
  
  namespace {
  
+-// Serves in the order of arrival. A thread that waits for a fence asks again every few milliseconds, and a std::mutex could let it in
+-// each time while the others stood still.
+-class TurnLock {
+-public:
+-    void lock() {
+-        const u32 mine = next_++;
+-        for (u32 now; (now = serving_) != mine;) serving_.wait(now);
+-    }
+-    void unlock() {
+-        ++serving_;
+-        serving_.notify_all();
+-    }
+-
+-private:
+-    std::atomic<u32> next_{0}, serving_{0};
+-};
+-
+-TurnLock g_vk_mu;
 +// The zygote forks before Vulkan is connected. A direct fork after that
 +// cannot inherit a live transport, a worker or possibly locked mutexes.
 +std::atomic<pid_t> g_vk_owner{0};
- std::mutex g_vk_mu;
++std::mutex g_vk_mu;
  int g_vk_sock = -1;
  Header* g_vk_header = nullptr;
-@@ -46,8 +55,8 @@
+ u64 g_vk_ring_at = 0;
  FrameMap g_frame;
  
  // One private, GPU-written BLOB per swapchain, indexed by the complete
@@ -73,7 +88,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
  struct NativeFrame {
      u64 device;
      u32 width, height;
-@@ -77,11 +86,125 @@
+@@ -98,11 +89,125 @@
  };
  std::unordered_map<u64, NativeFrame> g_native_frames;
  
@@ -199,7 +214,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      g_native_frames.clear();
      g_frame.reset();
      if (g_frame.fd >= 0) {
-@@ -266,15 +389,18 @@
+@@ -288,15 +393,18 @@
      return st::SUCCESS;
  }
  
@@ -226,7 +241,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      Bitmap b;
      b.width = width;
      b.height = height;
-@@ -289,6 +415,24 @@
+@@ -311,6 +419,24 @@
      return valid ? 0 : kSurfaceLost;
  }
  
@@ -251,7 +266,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
  NTSTATUS vk_query(Escape& e) {
      if (!e.p) return st::INVALID_PARAMETER;
      auto* qb = gp<QueryBuffer>(e.p);
-@@ -296,7 +440,7 @@
+@@ -318,7 +444,7 @@
      if (qb->in_size && !qb->in_ptr) return st::INVALID_PARAMETER;
      if (qb->out_size && !qb->out_ptr) return st::INVALID_PARAMETER;
  
@@ -260,7 +275,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      if (g_vk_sock < 0 || sock_dead(g_vk_sock)) {
          mark_lost_locked();
          return st::UNSUCCESSFUL;
-@@ -334,6 +478,27 @@
+@@ -356,6 +482,27 @@
          std::memcpy(&frame, send_buf.data() + sizeof(hdr), sizeof(frame));
          if (hdr.size != frame.packet_size() || !frame.bytes()) return st::INVALID_PARAMETER;
      }
@@ -288,7 +303,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      const NativeFrame* native = nullptr;
      if (frame.native_buffer) {
          const auto it = g_native_frames.find(frame.native_buffer);
-@@ -399,11 +564,15 @@
+@@ -421,11 +568,15 @@
          DestroyResourceReq destroy{};
          std::memcpy(&destroy, send_buf.data() + sizeof(hdr), sizeof(destroy));
          const auto it = g_native_frames.find(destroy.handle);
@@ -305,7 +320,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      } else if (op == Op::ReleaseFrame) {
          // Native mappings belong to individual buffers, not the reusable memfd.
          // Both sides must drop their mappings before shrinking the file.
-@@ -417,6 +586,7 @@
+@@ -439,6 +590,7 @@
  }  // namespace
  
  void vulkan_shutdown() {
@@ -313,7 +328,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      std::lock_guard lk(g_vk_mu);
      mark_lost_locked();
      g_vk_header = nullptr;
-@@ -424,6 +594,10 @@
+@@ -446,6 +598,10 @@
  }
  
  NTSTATUS vulkan_escape(Escape& e) {

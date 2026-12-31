@@ -1,7 +1,6 @@
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -1158,6 +1158,16 @@
+@@ -1187,6 +1187,16 @@
                  (void)st;
                  return value = m_.op(OpLoad, m_.f32(4), {from});
              };
@@ -18,7 +17,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
              if (r.link && (r.link != r.var || out_array_)) {
                  u32 value = i == 0 && key_.tile_blend.enabled() ? blend_with_tile(whole()) : whole();
                  if (i == 0 && (key_.second_rgb || key_.second_alpha)) value = weighted_source(value);
-@@ -1721,7 +1731,10 @@
+@@ -1903,7 +1913,10 @@
              info_.writes_depth = true;
              if (o.type != OUTPUT_DEPTH) m_.mode(o.type == OUTPUT_DEPTH_GREATER_EQUAL ? 14 : 15);
              break;
@@ -30,7 +29,6 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          }
      }
  
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
 --- a/driver/gpu/dxbc.hpp
 +++ b/driver/gpu/dxbc.hpp
 @@ -86,6 +86,7 @@
@@ -58,11 +56,10 @@ diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
      u32 gs_instances = 0, output_arity = 0, max_vertices = 0;
      u32 group[3] = {};
  };
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -2979,7 +2979,7 @@
-     }
+@@ -3261,7 +3261,7 @@
+         for (samples = 16; samples > 1 && (samples > raster->is.forced || !(g_props.limits.framebufferNoAttachmentsSampleCounts & samples));) samples /= 2;
      k.samples = std::max(1u, samples);
      key[0].raster_samples = k.samples;
 -    k.coverage = blend && blend->is.coverage && samples > 1;
@@ -70,7 +67,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      k.sample_mask = x.blend_mask;
      k.fill = raster ? raster->is.fill : 3;
      k.clip = raster ? raster->is.depth_clip : 1;
-@@ -3061,6 +3061,9 @@
+@@ -3365,6 +3365,9 @@
              key[4].rotate_unit_quad = true;
  #endif
      }

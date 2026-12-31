@@ -1,6 +1,6 @@
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -615,7 +615,8 @@
+@@ -628,7 +628,8 @@
              info_.outputs |= 1u << (i & 31);
          }
          if (stage_ == Stage::Hull) return r;
@@ -10,7 +10,7 @@
          if (direct) {
              r.var = r.link;
              r.storage = Output;
-@@ -764,7 +765,11 @@
+@@ -797,7 +798,11 @@
          const auto second_output = out_.find(1);
          const u32 weight = second_output == out_.end() ? zero : m_.op(OpLoad, vec, {second_output->second.var});
  
@@ -23,7 +23,7 @@
          source = clamp(source);
          const u32 second = clamp(weight);
          u32 blend_constant = 0;
-@@ -835,7 +840,9 @@
+@@ -869,7 +874,9 @@
                  return value = m_.op(OpLoad, m_.f32(4), {from});
              };
              if (r.link && (r.link != r.var || out_array_)) {
@@ -57,7 +57,7 @@
          return true;
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -55,6 +55,7 @@
+@@ -64,6 +64,7 @@
  #include "bptc.hpp"
  #include "dxbc.hpp"
  #include "formats.hpp"
@@ -65,7 +65,7 @@
  
  using namespace gpu;
  
-@@ -219,8 +220,16 @@
+@@ -241,8 +242,16 @@
      return usage;
  }
  
@@ -82,7 +82,7 @@
      u8 family_counts[kDxgiFormats];
      std::fill(std::begin(family_counts), std::end(family_counts), kSampleCounts);
      auto query = [](const Format& format, bool depth, bool sampled) -> u8 {
-@@ -235,7 +244,7 @@
+@@ -257,7 +266,7 @@
      };
      for (u32 i = 1; i < kDxgiFormats; ++i) {
          const u8 features = g_header->formats[i];
@@ -91,7 +91,7 @@
          if (format.block > 1 || !(format.color || format.depth)) continue;
          const bool color = (features & Target) && i != 40 && i != 55;  // typed depth-only formats
          const bool depth = features & Depth;
-@@ -256,6 +265,8 @@
+@@ -278,6 +287,8 @@
              counts &= query(format, true, false);
              load &= query(format, true, true);
          }
@@ -100,7 +100,7 @@
          family_counts[family] &= counts;
          const bool plane = i == 21 || i == 22 || i == 46 || i == 47;
          const bool depth_only = i == 20 || i == 40 || i == 45 || i == 55;
-@@ -1016,6 +1027,9 @@
+@@ -1099,6 +1110,9 @@
      VkFormat format = VK_FORMAT_UNDEFINED;
      u32 width = 0, height = 0, samples = 1, type = 0;
      std::shared_ptr<Image> image;
@@ -110,16 +110,16 @@
      std::vector<std::pair<u32, VkImageView>> other;  // the same as other dimensions
  };
  struct Variant {
-@@ -1562,7 +1576,7 @@
+@@ -1835,7 +1849,7 @@
      Variant* stage[5];
      u32 layout, topology;
      BlendTarget blend[8];
--    u32 coverage, sample_mask, samples;
+-    u32 coverage, sample_mask, samples, logic;
 +    u32 coverage, sample_mask, samples, snorm_work;
      VkFormat color[8], depth, stencil;
      u32 fill, clip, bias, streams;
      Baked baked;
-@@ -1570,6 +1584,7 @@
+@@ -1843,6 +1857,7 @@
  struct Pipeline {
      VkPipeline pipeline = {};
      VkPipelineLayout layout = {};
@@ -127,7 +127,7 @@
      bool tile_blend = false, input = false;
  };
  struct KeyHash {
-@@ -1634,6 +1649,7 @@
+@@ -1907,6 +1922,7 @@
          set = v->set;
          n = std::max(n, set_of(i) + 1);
      }
@@ -135,7 +135,7 @@
      p.tile_blend = k.stage[0] && k.stage[0]->key.tile_blend.enabled();
      p.input = p.tile_blend && k.stage[0]->key.tile_blend.subpass;
      p.layout = pipeline_layout(sets, n, p.tile_blend);
-@@ -1797,6 +1813,7 @@
+@@ -2073,6 +2089,7 @@
  
  // What the command buffer has. Everything is set again when `g_fresh` says so.
  struct Recorded {
@@ -143,7 +143,7 @@
      bool rendering = false, input = false;
      bool fresh = true;       // nothing is set in this command buffer
      bool state = true;       // some dynamic state changed
-@@ -1823,35 +1840,46 @@
+@@ -2100,35 +2117,46 @@
  std::shared_ptr<QuerySlot> g_counting[kPools];
  bool g_restart = false;  // the queries that are open have to begin again
  
@@ -196,7 +196,7 @@
          i.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
          i.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
          i.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-@@ -1859,10 +1887,16 @@
+@@ -2136,10 +2164,16 @@
          for (auto& c : g_clears)
              if (c.view == v && (!aspect || (c.is.flags & aspect))) {
                  i.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -215,7 +215,7 @@
      VkRenderingInfo r{VK_STRUCTURE_TYPE_RENDERING_INFO};
      if (depth) {
          attach(d, depth, 1);
-@@ -1886,7 +1920,7 @@
+@@ -2163,7 +2197,7 @@
          u32 m = 0;
          for (u32 i = 0; i < n; ++i) {
              if (!a[i].imageView) continue;
@@ -224,7 +224,7 @@
              k.samples = color[i]->samples;
              k.clears |= u32(a[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) << i;
              views[m] = a[i].imageView, clears[m++] = a[i].clearValue;
-@@ -1937,7 +1971,7 @@
+@@ -2214,7 +2248,7 @@
  
  VkSampleCountFlagBits samples_of(u32 n) { return VkSampleCountFlagBits(n ? n : 1); }
  
@@ -233,7 +233,7 @@
      auto& t = g_ctx->targets;
      if (g_rec.rendering) return true;
      std::shared_ptr<View> c[8], d = t.depth ? g_views[t.depth] : nullptr;
-@@ -1955,7 +1989,7 @@
+@@ -2232,7 +2266,7 @@
      }
      VkExtent2D none{1, 1};
      if (g_ctx->viewports.count) none = {u32(std::max(1.f, g_ctx->viewports.v[0][0] + g_ctx->viewports.v[0][2])), u32(std::max(1.f, g_ctx->viewports.v[0][1] + g_ctx->viewports.v[0][3]))};
@@ -242,7 +242,7 @@
      return true;
  }
  
-@@ -2018,6 +2052,33 @@
+@@ -2297,6 +2331,33 @@
      return v.other.back().second;
  }
  
@@ -276,7 +276,7 @@
  void create_view(const ViewCmd& c) {
      auto v = std::make_shared<View>();
      v->is = c;
-@@ -2035,10 +2096,13 @@
+@@ -2314,10 +2375,13 @@
          auto im = g_images[c.resource];
          if (!im) return;
          v->image = im;
@@ -291,7 +291,7 @@
      }
      g_views[c.id] = v;
  }
-@@ -2288,8 +2352,8 @@
+@@ -2569,8 +2633,8 @@
      if (!g_tile_blend && !g_split_lists) return nullptr;
      const auto* blend = g_blends.get(x.blend);
      const auto* target = g_views.get(x.targets.target[0]);
@@ -302,7 +302,7 @@
          !(g_header->formats[target->is.format] & Blendable)) return nullptr;
      switch (target->format) {
      case VK_FORMAT_R8G8B8A8_UNORM:
-@@ -2349,6 +2413,7 @@
+@@ -2648,6 +2712,7 @@
      auto* blend = g_blends.get(x.blend);
      auto* raster = g_rasters.get(x.raster);
      u32 samples = 0;
@@ -310,7 +310,7 @@
      dxbc::Key key[5];
      for (u32 i = 0; i < 8; ++i) {
          k.blend[i] = {0, 2, 1, 1, 2, 1, 1, 0xF};
-@@ -2357,6 +2422,7 @@
+@@ -2656,6 +2721,7 @@
              k.blend[i].mask = 0;
              continue;
          }
@@ -318,7 +318,7 @@
          k.color[i] = v->format;
          samples = v->samples;
          key[0].out[i] = v->type;
-@@ -2367,8 +2433,25 @@
+@@ -2666,8 +2732,25 @@
      if (sh[0]) {
          if (const auto* b = tile_blend(x)) {
              key[0].tile_blend = {u8(b->src), u8(b->dst), u8(b->op), u8(b->src_alpha), u8(b->dst_alpha), u8(b->op_alpha), g_split_lists};
@@ -344,7 +344,7 @@
          }
      }
      if (g_passes == 2) {
-@@ -2528,9 +2611,10 @@
+@@ -2853,9 +2936,10 @@
      if (!g_ctx || !prepare_pipeline()) return false;
      auto& x = *g_ctx;
      // Moving buffers and textures into place may need work outside of rendering: there is none now.
@@ -357,7 +357,7 @@
      if (g_pipe->tile_blend && (g_rec.state || g_rec.layout != g_pipe->layout))
          vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 0, sizeof(x.factor), x.factor);
      if (g_rec.pipeline != g_pipe->pipeline) {
-@@ -2579,6 +2663,10 @@
+@@ -2904,6 +2988,10 @@
          end_rendering();  // the next draw may go on where this one stopped
          g_dirty = true;
      }
@@ -368,18 +368,18 @@
  }
  
  // Memory of our own, such as for texels on their way to an image. Lives until the submission is done.
-@@ -2873,7 +2961,9 @@
+@@ -3197,7 +3285,9 @@
  std::shared_ptr<Image> allocate_image(const ImageCmd& c) {
      auto im = std::make_shared<Image>();
      im->is = c;
--    im->format = format_of(c.format);
+-    im->format = image_format(c.format);
 +    const bool signed_view = g_signed_target && (c.format == 31 || c.format == 27) &&
 +                             ((c.bind & 0x20) || c.samples > 1);
 +    im->format = format_of(signed_view ? 28 : c.format);
      im->deep = (c.bind & 0x40) && im->format.depth;  // D3D11_BIND_DEPTH_STENCIL
      if (!im->vk()) im->deep = im->format.depth != VK_FORMAT_UNDEFINED;
      if (!im->vk()) {
-@@ -2902,6 +2992,7 @@
+@@ -3226,6 +3316,7 @@
      i.arrayLayers = c.dimension == 3 ? 1 : c.layers;
      i.samples = samples_of(c.samples);
      i.usage = image_usage(c.bind, im->deep);
@@ -387,7 +387,7 @@
      VkImageCompressionControlEXT plain{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, i.pNext, VK_IMAGE_COMPRESSION_DISABLED_EXT};
      if (g_uncompressed) {
          if (g_compression_control) i.pNext = &plain;
-@@ -2976,6 +3067,192 @@
+@@ -3300,6 +3391,192 @@
      return image ? image->image : VK_NULL_HANDLE;
  }
  
@@ -580,7 +580,7 @@
  void resolve_image(const CopyImageCmd& k) {
      Image *to = g_images.get(k.to), *from = g_images.get(k.from);
      if (!to || !from || to->deep || from->deep) return;
-@@ -2988,6 +3265,7 @@
+@@ -3312,6 +3589,7 @@
      const VkImageSubresourceLayers source{VK_IMAGE_ASPECT_COLOR_BIT, k.from_mip, k.from_layer, 1};
      const VkImageSubresourceLayers destination{VK_IMAGE_ASPECT_COLOR_BIT, k.to_mip, k.to_layer, 1};
      const VkImageSubresourceLayers temporary{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -588,7 +588,7 @@
      const bool cast_source = from->vk() != vk, cast_destination = to->vk() != vk;
      // Vulkan resolves use identical image formats, while DXGI can specify a typed resolve of a typeless image.
      const VkImage src = cast_source ? temporary_color_image(format, extent.width, extent.height, from->is.samples) : from->image;
-@@ -3355,9 +3633,15 @@
+@@ -3679,9 +3957,15 @@
          u32 id = as<ObjectCmd>(c).id;
          flush_clears();
          if (auto v = g_views[id]) {

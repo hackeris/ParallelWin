@@ -1,7 +1,6 @@
-diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
 --- a/driver/common/protocol.hpp
 +++ b/driver/common/protocol.hpp
-@@ -146,7 +146,9 @@
+@@ -157,7 +157,9 @@
  struct QueryCmd : Command { u32 id, type; Place result; };  // CreateQuery and EndQuery say where the result goes
  struct CopyCountCmd : Command { u32 to, offset; Place counter; };
  
@@ -12,73 +11,9 @@ diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
  
  // A query's result in its arena.
  struct QueryResult {
-diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
---- a/driver/umd/main.cpp
-+++ b/driver/umd/main.cpp
-@@ -1080,7 +1080,8 @@
- 
- // ---- queries ----
- 
--enum { QEvent, QOcclusion, QTimestamp, QDisjoint, QStatistics, QOcclusionAny, QStreamStatistics, QStreamOverflow, QStatistics11 };
-+enum { QEvent, QOcclusion, QTimestamp, QDisjoint, QStatistics, QOcclusionAny, QStreamStatistics, QStreamOverflow, QStatistics11,
-+       QStream0, QStream1, QStream2, QStream3, QOverflow0, QOverflow1, QOverflow2, QOverflow3 };
- struct QueryArgs { UINT kind, misc; };
- SIZE_T WINAPI size_query(Handle, const void*) { return sizeof(Query); }
- void WINAPI create_query(Handle h, const QueryArgs* a, Handle to, Handle) {
-@@ -1090,12 +1091,14 @@
-     q.kind = a->kind;
-     q.id = u.c.new_id(Queries);
- }
--bool counts_stream(const Query& q) { return q.kind == QStreamStatistics || q.kind == QStreamOverflow || q.kind == 9 || q.kind == 13; }  // of stream 0
-+bool counts_stream(const Query& q) { return q.kind == QStreamStatistics || q.kind == QStreamOverflow || (q.kind >= QStream0 && q.kind <= QOverflow3); }
- bool pipeline_stats(const Query& q) { return q.kind == QStatistics || q.kind == QStatistics11; }
- bool measured(const Query& q) { return pipeline_stats(q) || counts_stream(q) || q.kind == QOcclusion || q.kind == QOcclusionAny || q.kind == QTimestamp; }
- QueryType type_of(const Query& q) {
-     if (pipeline_stats(q)) return QueryType::Statistics;
--    if (counts_stream(q)) return QueryType::StreamOut;
-+    if (q.kind == QStreamOverflow) return QueryType::AnyStream;
-+    if (q.kind == QStreamStatistics) return QueryType::StreamOut;
-+    if (counts_stream(q)) return QueryType(u32(QueryType::StreamOut) + (q.kind - QStream0) % 4);
-     if (q.kind == QTimestamp) return QueryType::Timestamp;
-     return q.kind == QOcclusionAny ? QueryType::OcclusionAny : QueryType::Occlusion;
- }
-@@ -1149,9 +1152,9 @@
-     case QDisjoint: v[0] = u.c.header().timestamp_frequency, n = 16; break;
-     case QStatistics: n = 64; break;
-     case QStatistics11: n = 88; break;
--    case QStreamOverflow: case 13: v[0] = v[1] > v[0], n = 4; break;
--    case 14: case 15: case 16: n = 4; break;
--    case QStreamStatistics: case 9: case 10: case 11: case 12: n = 16; break;
-+    case QStreamOverflow: case QOverflow0: case QOverflow1: case QOverflow2: case QOverflow3:
-+        v[0] = v[1] > v[0], n = 4; break;
-+    case QStreamStatistics: case QStream0: case QStream1: case QStream2: case QStream3: n = 16; break;
-     }
-     if (data) memcpy(data, v, min_u(n, size));
-     return true;
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
---- a/driver/gpu/dxbc.hpp
-+++ b/driver/gpu/dxbc.hpp
-@@ -77,6 +77,8 @@
-     bool count_pixels = false, capture_position = false;
-     bool feedback_only = false;  // preserve the distance registers but omit raster built-ins
-     bool gs_xfb_block = false;  // use a per-vertex Position block on geometry output
-+    u8 gs_stream = 0xff;         // lower only this output stream to stream zero
-+    bool gs_point_size = false;
-     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
-     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
-     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
-@@ -93,6 +95,7 @@
-         if (shadow_cubes != o.shadow_cubes) return false;
-         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
-         if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
-+        if (gs_stream != o.gs_stream || gs_point_size != o.gs_point_size) return false;
-         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
-         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass) return false;
-         if (so != o.so) return false;
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -826,16 +826,25 @@
+@@ -859,16 +859,25 @@
      // per-vertex interface. Keep each built-in's array length. Distances
      // emulated in the fragment shader stay in their original locations.
      u32 vertex_output_ = 0, vertex_type_ = 0;
@@ -107,7 +42,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          vertex_output_ = m_.global(Output, vertex_type_);
      }
      u32 position_var() {
-@@ -853,6 +862,7 @@
+@@ -886,6 +895,7 @@
          if (v == vertex_output_) m_.decorate_member(vertex_type_, 0, Offset, {at});
          else m_.decorate(v, Offset, {at});
      }
@@ -115,7 +50,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
      bool declared_so_ = false;
      void store_outputs() {
          if (stage_ == Stage::Hull) return;
-@@ -871,6 +881,13 @@
+@@ -904,6 +914,13 @@
              // Position. They are complete by the first emit.
              declare_stream_out();
              declared_so_ = true;
@@ -129,7 +64,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          }
          for (auto& register_entry : out_) {
              const auto i = register_entry.first;
-@@ -914,7 +931,7 @@
+@@ -953,7 +970,7 @@
                      if (key_.feedback_only || (is_clip ? g_no_clip : g_no_cull)) break;
                      m_.cap(is_clip ? 32 : 33);
                      const auto type = m_.array(m_.f32(), is_clip ? clip_n : cull_n);
@@ -138,7 +73,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
                      u32 var = vertex_output_ ? m_.op(OpAccessChain, m_.pointer(Output, type), {vertex_output_, m_.cu(member)})
                                           : builtin(is_clip ? BClipDistance : BCullDistance, Output, type);
                      u32& at = is_clip ? clip : cull;
-@@ -1331,7 +1348,11 @@
+@@ -1520,7 +1537,11 @@
          case DCL_INPUT_PS_SIV: declare_input(op, token); break;
          case DCL_OUTPUT:
          case DCL_OUTPUT_SGV:
@@ -151,7 +86,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          case DCL_GS_INPUT: {
              u32 p = token >> 11 & 0x3F;
              gs_in_ = p;
-@@ -1355,8 +1376,8 @@
+@@ -1544,8 +1565,8 @@
          case DCL_HS_FORK_INSTANCES:
          case DCL_HS_JOIN_INSTANCES: phase_instances_ = code_[at_]; break;
          case DCL_INDEX_RANGE:
@@ -162,10 +97,16 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          case DCL_FUNCTION_BODY:
          case DCL_FUNCTION_TABLE:
          case DCL_INTERFACE: fail("shader interfaces");
-@@ -1649,6 +1670,10 @@
+@@ -1847,12 +1868,10 @@
          case CUT_STREAM:
          case EMITTHENCUT_STREAM: {
              u32 s = operand().idx[0].imm;
+-            if (inner_) {
+-                if (op != CUT_STREAM) m_.op(OpFunctionCall, m_.void_(), {emitter(s)});
+-                if (op != EMIT_STREAM) m_.op(OpFunctionCall, m_.void_(), {cutter(s)});
+-                return true;
+-            }
+-            if (s && key_.so.empty()) return true;  // nobody takes it
 +            if (key_.gs_stream != 0xff) {
 +                if (s != key_.gs_stream) return true;
 +                s = 0;
@@ -173,10 +114,28 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
              if (op != CUT_STREAM) store_outputs();
              if (s) m_.cap(54);  // GeometryStreams
              if (op != CUT_STREAM) s ? m_.put(OpEmitStreamVertex, {m_.cu(s)}) : m_.put(OpEmitVertex, {});
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -77,6 +77,8 @@
+     bool count_pixels = false, capture_position = false;
+     bool feedback_only = false;  // preserve the distance registers but omit raster built-ins
+     bool gs_xfb_block = false;  // use a per-vertex Position block on geometry output
++    u8 gs_stream = 0xff;         // lower only this output stream to stream zero
++    bool gs_point_size = false;
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
+@@ -93,6 +95,7 @@
+         if (shadow_cubes != o.shadow_cubes) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
+         if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
++        if (gs_stream != o.gs_stream || gs_point_size != o.gs_point_size) return false;
+         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
+         if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass) return false;
+         if (so != o.so) return false;
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -111,6 +111,7 @@
+@@ -130,6 +130,7 @@
  VkPhysicalDeviceMemoryProperties g_memory;
  bool g_custom_border = false, g_stream_queries = false;
  u32 g_raster_streams = 1;
@@ -184,7 +143,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  constexpr u32 kNoRaster = ~0u;  // D3D11_SO_NO_RASTERIZED_STREAM
  VkPhysicalDeviceProperties g_props;
  u32 g_view_bits;  // a view of a typed buffer holds 2 to the power of this texels
-@@ -429,6 +430,12 @@
+@@ -448,6 +449,12 @@
          VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &xp};
          vkGetPhysicalDeviceProperties2(g_physical, &pp);
          g_stream_queries = xp.transformFeedbackQueries;
@@ -197,7 +156,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          if (xfb.geometryStreams && xp.transformFeedbackRasterizationStreamSelect)
              g_raster_streams = xp.maxTransformFeedbackStreams;
          draws_streamed = xp.transformFeedbackDraw && !lacks("streamed");
-@@ -1080,15 +1087,55 @@
+@@ -1173,15 +1180,55 @@
      std::vector<dxbc::Slot> constants;  // in the order of their bindings
      bool reads_texture[128] = {}, reads_sampler[16] = {};
  };
@@ -255,7 +214,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  };
  struct InputLayout {
      std::vector<LayoutElement> elements;
-@@ -1953,7 +2000,7 @@
+@@ -2227,7 +2274,7 @@
      Slots slots;
      PoolKind pool() const {
          if (type == QueryType::Statistics) return StatisticsPool;
@@ -264,7 +223,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      }
  };
  struct Context {
-@@ -1971,6 +2018,8 @@
+@@ -2245,6 +2292,8 @@
      ScissorsCmd scissors{};
      StreamTargetsCmd streams{};
      u32 distance_stages = 0;
@@ -273,7 +232,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  };
  std::unordered_map<u32, std::unique_ptr<Context>> g_contexts;
  Context* g_ctx;
-@@ -2624,6 +2673,7 @@
+@@ -2902,6 +2951,7 @@
      auto& x = *g_ctx;
      // The second pass emulates pixel blending. Replaying a discard draw
      // would duplicate work and the side effects of pre-raster shaders.
@@ -281,7 +240,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (auto* gs = g_shaders.get(x.stage[2].shader); gs && gs->raster_stream == kNoRaster) return false;
      if (tile_blend(x)) return false;
      auto* blend = g_blends.get(x.blend);
-@@ -2659,10 +2709,11 @@
+@@ -2955,10 +3005,11 @@
      for (u32 i = 0; i < 5; ++i) sh[i] = g_shaders.get(x.stage[i].shader);
      if (!sh[1]) return false;
      // Stream output comes with a geometry shader, or with what is only a copy of the shader before it.
@@ -295,7 +254,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (k.raster_stream != kNoRaster && k.raster_stream >= g_raster_streams) {
          static bool reported = false;
          if (!reported) log("[gpu] cannot rasterize geometry stream %u on this device", k.raster_stream);
-@@ -2776,6 +2827,10 @@
+@@ -3075,6 +3126,10 @@
      key[2].gs_xfb_block = sh[2] && (!key[2].so.empty() || key[2].capture_position) && g_props.vendorID == 0x19E5;
      if (g_feedback == FeedbackPass::Feedback) key[last_stage].feedback_only = true;
  #endif
@@ -304,9 +263,9 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 +        key[2].gs_point_size = g_can.shaderTessellationAndGeometryPointSize;
 +    }
      key[3].patch = tess ? u8(x.topology - 32) : 0;
-     for (u32 i : {1, 2, 3, 4, 0}) {  // the pixel shader last: it may have to clip
-         g_vs[i] = nullptr;
-@@ -2918,6 +2973,15 @@
+     g_merged = nullptr;
+     if (sh[2] && our_geometry()) {
+@@ -3239,6 +3294,15 @@
      for (auto& q : g_ctx->queries) {
          if (compute && q.pool() != StatisticsPool) {
              g_restart = true;
@@ -322,7 +281,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              continue;
          }
          if (q.pool() == StreamPool && g_feedback == FeedbackPass::Raster) {
-@@ -3166,6 +3230,36 @@
+@@ -3487,6 +3551,36 @@
      return any;
  }
  
@@ -359,7 +318,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  // The 916 driver can lose the device if a shader with distance
  // built-ins also runs with Xfb. The SO declaration still needs the
  // original register values before clipping. Only on devices without
-@@ -3178,7 +3272,7 @@
+@@ -3499,7 +3593,7 @@
      const bool geometry = gs && gs->stage == dxbc::Stage::Geometry;
      const bool tess = x.stage[3].shader && x.stage[4].shader && x.topology >= 33;
      const u32 last = geometry ? 2 : tess ? 4 : 1;
@@ -368,7 +327,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (!(x.distance_stages & (1u << last)) ||
          (!x.instrument && (!stream || stream->so.empty()))) return true;
      g_first_pass = false;
-@@ -3206,7 +3300,8 @@
+@@ -3527,7 +3621,8 @@
          g_rec.pipeline_dirty = true;
      }
      bool stepped = step_instances(first, count);
@@ -378,7 +337,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_passes = two_passes() ? 2 : 1;
          for (u32 i = 0; i < g_passes; ++i) {
              g_first_pass = g_passes == 2 && i == 0;
-@@ -3221,7 +3316,9 @@
+@@ -3542,7 +3637,9 @@
              g_feedback = FeedbackPass::Combined;
              g_rec.pipeline_dirty = true;
          }
@@ -389,7 +348,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (stepped) {
          std::fill_n(g_stepped, 33, Stepped{});
          g_rec.vertices = true;
-@@ -4256,6 +4353,7 @@
+@@ -4576,6 +4673,7 @@
          if (s->stage == dxbc::Stage::Vertex || s->stage == dxbc::Stage::Geometry || s->stage == dxbc::Stage::Domain)
              s->distances = !g_can.vertexPipelineStoresAndAtomics && !g_can.pipelineStatisticsQuery &&
                  dxbc::writes_distances(s->code.data(), u32(s->code.size()));
@@ -397,7 +356,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_shaders[k.id] = s;
          break;
      }
-@@ -4391,6 +4489,10 @@
+@@ -4712,6 +4810,10 @@
              const auto bit = 1u << k.value;
              if (s && s->distances) x.distance_stages |= bit;
              else x.distance_stages &= ~bit;
@@ -408,3 +367,45 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          }
          g_rec.pipeline_dirty = true;
          break;
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -1093,7 +1093,8 @@
+ 
+ // ---- queries ----
+ 
+-enum { QEvent, QOcclusion, QTimestamp, QDisjoint, QStatistics, QOcclusionAny, QStreamStatistics, QStreamOverflow, QStatistics11 };
++enum { QEvent, QOcclusion, QTimestamp, QDisjoint, QStatistics, QOcclusionAny, QStreamStatistics, QStreamOverflow, QStatistics11,
++       QStream0, QStream1, QStream2, QStream3, QOverflow0, QOverflow1, QOverflow2, QOverflow3 };
+ struct QueryArgs { UINT kind, misc; };
+ SIZE_T WINAPI size_query(Handle, const void*) { return sizeof(Query); }
+ void WINAPI create_query(Handle h, const QueryArgs* a, Handle to, Handle) {
+@@ -1103,12 +1104,14 @@
+     q.kind = a->kind;
+     q.id = u.c.new_id(Queries);
+ }
+-bool counts_stream(const Query& q) { return q.kind == QStreamStatistics || q.kind == QStreamOverflow || q.kind == 9 || q.kind == 13; }  // of stream 0
++bool counts_stream(const Query& q) { return q.kind == QStreamStatistics || q.kind == QStreamOverflow || (q.kind >= QStream0 && q.kind <= QOverflow3); }
+ bool pipeline_stats(const Query& q) { return q.kind == QStatistics || q.kind == QStatistics11; }
+ bool measured(const Query& q) { return pipeline_stats(q) || counts_stream(q) || q.kind == QOcclusion || q.kind == QOcclusionAny || q.kind == QTimestamp; }
+ QueryType type_of(const Query& q) {
+     if (pipeline_stats(q)) return QueryType::Statistics;
+-    if (counts_stream(q)) return QueryType::StreamOut;
++    if (q.kind == QStreamOverflow) return QueryType::AnyStream;
++    if (q.kind == QStreamStatistics) return QueryType::StreamOut;
++    if (counts_stream(q)) return QueryType(u32(QueryType::StreamOut) + (q.kind - QStream0) % 4);
+     if (q.kind == QTimestamp) return QueryType::Timestamp;
+     return q.kind == QOcclusionAny ? QueryType::OcclusionAny : QueryType::Occlusion;
+ }
+@@ -1162,9 +1165,9 @@
+     case QDisjoint: v[0] = u.c.header().timestamp_frequency, n = 16; break;
+     case QStatistics: n = 64; break;
+     case QStatistics11: n = 88; break;
+-    case QStreamOverflow: case 13: v[0] = v[1] > v[0], n = 4; break;
+-    case 14: case 15: case 16: n = 4; break;
+-    case QStreamStatistics: case 9: case 10: case 11: case 12: n = 16; break;
++    case QStreamOverflow: case QOverflow0: case QOverflow1: case QOverflow2: case QOverflow3:
++        v[0] = v[1] > v[0], n = 4; break;
++    case QStreamStatistics: case QStream0: case QStream1: case QStream2: case QStream3: n = 16; break;
+     }
+     if (data) memcpy(data, v, min_u(n, size));
+     return true;

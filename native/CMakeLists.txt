@@ -14,6 +14,8 @@ file(GLOB kernel_sources CONFIGURE_DEPENDS
     "${POCKETNT_SOURCE}/kernel/src/*.S"
     "${POCKETNT_SOURCE}/kernel/src/nt/*.cpp"
     "${POCKETNT_SOURCE}/kernel/src/win32k/*.cpp")
+# The HarmonyOS trap implementation handles both signal dispatch and ARM64 state.
+list(FILTER kernel_sources EXCLUDE REGEX "/trap_arm64[.]cpp$")
 add_library(nt_kernel OBJECT ${kernel_sources} filesystem/hard_links.cpp)
 target_include_directories(nt_kernel PRIVATE filesystem graphics)
 target_compile_options(nt_kernel PRIVATE

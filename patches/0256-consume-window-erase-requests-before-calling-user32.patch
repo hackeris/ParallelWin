@@ -1,7 +1,6 @@
-diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
 --- a/kernel/src/win32k/dc.cpp
 +++ b/kernel/src/win32k/dc.cpp
-@@ -472,24 +472,25 @@
+@@ -475,27 +475,25 @@
      return 0;
  }
  
@@ -19,10 +18,13 @@ diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
      }
      Rect upd = intersect(w->update, w->client());
 -    bool erase = w->erase;
+-    w->painting = true;
 +    EraseState request = w->erase;
      w->set_update(Rect{});
 -    w->erase = false;
+-    if (!upd.empty() && really_visible(w)) await_paint(w);
      repaint_children(w, upd);
+-    erase_siblings(w, upd);
 +    const bool pending = request == EraseState::Pending && !upd.empty();
 +    if (!keep_dc && !pending) return 0;
      u64 hdc = window_dc(w, false, &upd);
@@ -37,7 +39,7 @@ diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
      }
      if (ps) {
          std::memset(gp<void>(ps), 0, 0x48);
-@@ -498,6 +499,16 @@
+@@ -504,6 +502,16 @@
          *gp<Rect>(ps + 0xc) = upd.empty() ? Rect{} : to_client(w, upd);
      }
      return hdc;
@@ -54,10 +56,9 @@ diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
  }
  
  // NtUserEndPaint(hwnd, PAINTSTRUCT*)
-diff --git a/kernel/src/win32k/defwnd.cpp b/kernel/src/win32k/defwnd.cpp
 --- a/kernel/src/win32k/defwnd.cpp
 +++ b/kernel/src/win32k/defwnd.cpp
-@@ -287,10 +287,7 @@
+@@ -289,10 +289,7 @@
          return 1;
      }
      case 0x0f:  // WM_PAINT: erase and validate
@@ -69,10 +70,9 @@ diff --git a/kernel/src/win32k/defwnd.cpp b/kernel/src/win32k/defwnd.cpp
          return 0;
      case 0x10:  // WM_CLOSE
          destroy_window(c, w);
-diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
 --- a/kernel/src/win32k/paint.cpp
 +++ b/kernel/src/win32k/paint.cpp
-@@ -61,7 +61,7 @@
+@@ -62,7 +62,7 @@
      Rect cl = intersect(area, w->client());
      if (!cl.empty()) {
          w->set_update(unite(w->update, cl));
@@ -81,7 +81,7 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
      }
      // Any part outside the client area is frame.
      if (!r || area.left < w->client().left || area.top < w->client().top || area.right > w->client().right ||
-@@ -122,17 +122,29 @@
+@@ -133,17 +133,29 @@
          if (!k->dead) update_now(c, k);
  }
  
@@ -109,13 +109,13 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
          if (!u.empty()) {
              repaint_children(w, u);
 -            u64 hdc = window_dc(w, false, &u);
--            if (send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0)) w->erase = false;
+-            if (send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0)) w->erase = false, w->cleared = true;
 -            release_dc(hdc);
 +            erase_update(c, w, u);
              if (w->dead) return;
          }
      }
-@@ -366,7 +378,6 @@
+@@ -377,7 +389,6 @@
              i.bottom == w->update.bottom)
              w->set_update(Rect{});
      }
@@ -123,7 +123,7 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
      return 1;
  }
  
-@@ -392,7 +403,6 @@
+@@ -403,7 +414,6 @@
      }
      if (fl & RDW_VALIDATE) {
          w->set_update(Rect{});
@@ -131,7 +131,7 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
          if (fl & RDW_NOFRAME) w->ncpaint = false;
      }
      if (fl & RDW_NOINTERNALPAINT) w->internal_paint = false;
-@@ -418,7 +428,6 @@
+@@ -429,7 +439,6 @@
      Window* w = window(c.arg(0));
      if (!w) return 0;
      w->set_update(Rect{});
@@ -139,7 +139,7 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
      return 1;
  }
  
-@@ -428,11 +437,8 @@
+@@ -439,11 +448,8 @@
      if (!w) return 0;
      Rect u = intersect(w->update, w->client());
      if (u64 p = c.arg(1)) *gp<Rect>(p) = u.empty() ? Rect{} : to_client(w, u);
@@ -153,7 +153,7 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
      return !u.empty();
  }
  
-@@ -445,7 +451,8 @@
+@@ -456,7 +462,8 @@
          rg->rects.clear();
          if (!u.empty()) rg->rects.push_back(to_client(w, u));
          region_changed(*rg);
@@ -163,10 +163,9 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
      return u.empty() ? 1 /*NULLREGION*/ : 2 /*SIMPLEREGION*/;
  }
  
-diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
-@@ -68,6 +68,9 @@
+@@ -72,6 +72,9 @@
  // What a new surface is filled with: white to the eye, and no colour that programs use.
  constexpr u32 kUndrawn = 0x00FFFEFF;
  
@@ -176,25 +175,27 @@ diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
  struct Window {
      u64 hwnd = 0, pwnd = 0;
      WndClass* cls = nullptr;
-@@ -75,7 +78,8 @@
+@@ -79,8 +82,8 @@
      sstring text;
      u64 text_buf = 0;  // the window text in the desktop heap, for user32
      Rect update;               // what is to be painted (screen coordinates); see set_update
 -    bool erase = false, ncpaint = false;
+-    bool cleared = false;  // its ground was cleared ahead of its WM_PAINT; see erase_now
 +    EraseState erase = EraseState::None;
 +    bool ncpaint = false;
      bool internal_paint = false;  // a program wants WM_PAINT though nothing is to be painted (RDW_INTERNALPAINT)
      bool destroying = false, dead = false;
      bool telling = false;  // WM_DESTROY is with its procedure, which may destroy the window itself
-@@ -131,6 +135,7 @@
+@@ -143,7 +146,7 @@
      // user32 answers GetUpdateRect itself when the window has no update region.
      void set_update(const Rect& r) {
          update = r;
+-        cleared = cleared && !r.empty();
 +        if (r.empty()) erase = EraseState::None;
          f<u64>(wnd::hrgnUpdate) = r.empty() ? 0 : 1 /*HRGN_FULL*/;
+         if (paint_by && r.empty()) painted(this);
      }
-     Window* parent() const;
-@@ -358,6 +363,7 @@
+@@ -394,6 +397,7 @@
  // A DC for a window: client area, or the whole window.
  u64 window_dc(Window* w, bool whole, const Rect* clip = nullptr, u32 dcx = 0);
  void release_dc(u64 hdc);

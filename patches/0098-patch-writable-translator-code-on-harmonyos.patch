@@ -1,24 +1,87 @@
 --- a/kernel/src/unaligned.cpp
 +++ b/kernel/src/unaligned.cpp
-@@ -57,11 +57,15 @@
+@@ -60,72 +60,15 @@
  u32 jump(u64 from, u64 to) { return 0x14000000 | (u32(i64(to - from) / 4) & 0x3FFFFFF); }
  u64 target(u64 at, u32 w) { return at + u64(i64(i32(w << 6) >> 6) * 4); }
  
--// The translator's code need not be writable at the moment.
+-// Replace one instruction word safely, handling kernels that disallow /proc/self/mem writes
+-// and Android's restriction against executing modified file-backed pages.
+-static bool remap_patched_page(u64 at, u32 w) {
+-    const u64 page = align_down(at, kPage);
+-    void* room = mmap(nullptr, 3 * kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (room == MAP_FAILED) return false;
+-    u8* p = static_cast<u8*>(room) + kPage;
+-    bool ok = false;
+-    if (mprotect(p, kPage, PROT_READ | PROT_WRITE) == 0) {
+-        std::memcpy(p, gp<void>(page), kPage);
+-        std::memcpy(p + (at - page), &w, 4);
+-        __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + kPage));
+-        if (mprotect(p, kPage, PROT_READ | PROT_EXEC) == 0 &&
+-            mremap(p, kPage, kPage, MREMAP_MAYMOVE | MREMAP_FIXED, gp<void>(page)) != MAP_FAILED) {
+-            ok = true;
+-        }
+-    }
+-    if (ok) {
+-        munmap(room, kPage);
+-        munmap(p + kPage, kPage);
+-        __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
+-    } else {
+-        munmap(room, 3 * kPage);
+-    }
+-    return ok;
+-}
+-
+-static int win_prot_to_host(u32 prot) {
+-    switch (prot & 0xFF) {
+-    case PAGE_EXECUTE: return PROT_EXEC;
+-    case PAGE_EXECUTE_READ: return PROT_READ | PROT_EXEC;
+-    case PAGE_EXECUTE_READWRITE:
+-    case PAGE_EXECUTE_WRITECOPY: return PROT_READ | PROT_WRITE | PROT_EXEC;
+-    case PAGE_READONLY: return PROT_READ;
+-    case PAGE_READWRITE:
+-    case PAGE_WRITECOPY: return PROT_READ | PROT_WRITE;
+-    default: return PROT_READ | PROT_EXEC;
+-    }
+-}
+-
 -void put_word(u64 at, u32 w) {
+-    MemInfo m{};
+-    const bool known = AddressSpace::get().query(at, m);
+-    if (known && m.Type == MEM_IMAGE) {
+-        remap_patched_page(at, w);
+-        return;
+-    }
 +void put_word(u64 at, [[maybe_unused]] u32 expected, u32 w) {
 +#ifdef __OHOS__
 +    // The guest address space owns the writable translator code pages.
 +    AddressSpace::get().try_patch_private_code(at, expected, w);
 +#else
      static const int fd = ::open("/proc/self/mem", O_RDWR | O_CLOEXEC);
-     if (fd < 0 || pwrite(fd, &w, 4, static_cast<off_t>(at)) != 4) return;
-     __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
+-    if (fd >= 0 && pwrite(fd, &w, 4, static_cast<off_t>(at)) == 4) {
+-        __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
+-        return;
+-    }
+-    const u64 page = align_down(at, kPage);
+-    const int orig = known ? win_prot_to_host(m.Protect) : (PROT_READ | PROT_EXEC);
+-    if (orig & PROT_WRITE) {
+-        __atomic_store_n(gp<u32>(at), w, __ATOMIC_RELEASE);
+-        __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
+-        return;
+-    }
+-    if (mprotect(gp<void>(page), kPage, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+-        __atomic_store_n(gp<u32>(at), w, __ATOMIC_RELEASE);
+-        __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
+-        mprotect(gp<void>(page), kPage, orig);
+-        return;
+-    }
+-    remap_patched_page(at, w);
++    if (fd < 0 || pwrite(fd, &w, 4, static_cast<off_t>(at)) != 4) return;
++    __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
 +#endif
  }
  
  bool in_pool(u64 at) {
-@@ -127,7 +131,7 @@
+@@ -197,7 +140,7 @@
          }
          if (is_exclusive_store(found) && (found >> 5 & 31) == n && found >> 30 == w >> 30) {
              g_stores[p] = found;
@@ -27,7 +90,7 @@
              store = p;
              break;
          }
-@@ -157,7 +161,7 @@
+@@ -227,7 +170,7 @@
          w = it->second;
          const u32 now = word_at(pc);
          if (now != w && now != kStoreStop) return false;  // other code has come here since
@@ -36,7 +99,7 @@
      }
      const u32 s = w >> 16 & 31, n = w >> 5 & 31, t = w & 31, bytes = 1u << (w >> 30);
      const u64 at = n == 31 ? u64(m.sp) : u64(m.regs[n]);
-@@ -206,7 +210,7 @@
+@@ -287,7 +230,7 @@
          code[3] = w;
          __builtin___clear_cache(gp<char>(at), gp<char>(at + kDetour));
      }
@@ -44,8 +107,8 @@
 +    put_word(pc, w, jump(pc, at));
  }
  
- bool has_detour(u64 pc) {
-@@ -222,7 +226,8 @@
+ void change_code(u64 at, u32 w) {
+@@ -308,7 +251,8 @@
      const bool done = pc >= at + (is_load(w) ? 4 : 8);
      if (done) std::atomic_thread_fence(std::memory_order_seq_cst);  // the barrier may still be ahead
      pc = done ? site + 4 : site;
@@ -57,7 +120,7 @@
  }  // namespace pn
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -928,6 +928,21 @@
+@@ -1022,6 +1022,21 @@
      return true;
  }
  

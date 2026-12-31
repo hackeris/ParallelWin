@@ -1,5 +1,3 @@
-diff --git a/driver/common/gl_raster.hpp b/driver/common/gl_raster.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/common/gl_raster.hpp
 @@ -0,0 +1,12 @@
@@ -15,7 +13,6 @@ new file mode 100644
 +using SendControl = void (WINAPI*)(void*, const RasterControl*);
 +using RegisterControl = BOOL (WINAPI*)(SendControl, void*);
 +}  // namespace pntgl
-diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
 --- a/driver/common/protocol.hpp
 +++ b/driver/common/protocol.hpp
 @@ -22,6 +22,7 @@
@@ -26,7 +23,7 @@ diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
  constexpr u32 kLocalBuffer = 1u << 31;    // BufferCmd::bind: at is initial data only, or absent to clear
  constexpr u32 kDxgiFormats = 192;
  constexpr u8 kSampleCounts = 2 | 4 | 8;
-@@ -83,6 +84,7 @@
+@@ -94,6 +95,7 @@
      DepthState, Raster, StreamTargets,
      ClearTarget, ClearDepth, ClearUav, ClearRects, Draw, DrawIndexed, DrawIndirect, Dispatch, DispatchIndirect, DrawAuto, BeginQuery, EndQuery, Predicate,
      CreateQuery, DestroyQuery, CopyCount, RotateImages,
@@ -34,114 +31,6 @@ diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
  };
  
  struct Command {
-diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
---- a/driver/glicd/gl.hpp
-+++ b/driver/glicd/gl.hpp
-@@ -47,6 +47,9 @@
-     CRITICAL_SECTION lock;
-     Com<ID3D11Device> device;
-     Com<ID3D11DeviceContext> context;
-+    Com<ID3D11Buffer> raster_control;
-+    bool provoking_last = false;
-+    void provoking(bool last);
-     Com<ID3D11DeviceContext1> context1;  // null: before 11.1
-     Com<IDXGIFactory> factory;
-     // b1..b12, one per power-of-two size from 16 B to 64 KiB. Even if every
-@@ -136,7 +139,7 @@
-     std::vector<int> units;               // of each register for pictures
-     std::vector<int> block_binding;
-     bool dirty = true;
--    struct Shaders { Com<ID3D11VertexShader> vertex; Com<ID3D11GeometryShader> geometry, capture; Com<ID3D11PixelShader> fragment; Com<ID3DBlob> last; } shaders[2];  // the second ones turn textures' parts
-+    struct Shaders { Com<ID3D11VertexShader> vertex; Com<ID3D11GeometryShader> geometry, capture; Com<ID3D11PixelShader> fragment; Com<ID3DBlob> last; bool flat = false; } shaders[2];  // the second ones turn textures' parts
-     Com<ID3D11GeometryShader> wide[2];    // for points and lines
-     bool no_gradients = false;
-     Com<ID3D11Buffer> constants;
-@@ -461,6 +464,7 @@
-     GLenum cull = GL_BACK, front = GL_CCW, polygon = GL_FILL;
-     float offset_factor = 0, offset_units = 0;
-     GLuint restart = ~0u;
-+    GLenum provoking = GL_LAST_VERTEX_CONVENTION;
- 
-     Context() { std::fill_n(&color_mask[0][0], 32, true); for (auto& v : attribute) v = {{0, 0, 0, 1}}; attribute[2] = {{0, 0, 1, 1}}, attribute[3] = {{1, 1, 1, 1}}; }
-     void fail(GLenum e) { if (error == GL_NO_ERROR) error = e; }
-diff --git a/driver/glicd/glsl.hpp b/driver/glicd/glsl.hpp
---- a/driver/glicd/glsl.hpp
-+++ b/driver/glicd/glsl.hpp
-@@ -69,6 +69,7 @@
-     std::string vertex, geometry, fragment;  // HLSL, entry "main"; no geometry: empty
-     std::string points, lines;            // geometry shaders that make points and lines wider
-     bool point_sampling = false;          // integer sampling needs address, LOD and border state
-+    std::vector<std::string> flat;  // fragment input semantics
-     bool vertex_id = false;               // only these draws need first_vertex updates
-     bool sized = false;                   // the vertex shader says how large its points are
-     bool second = false;                  // two colors for blending
-diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
---- a/driver/glicd/glsl.cpp
-+++ b/driver/glicd/glsl.cpp
-@@ -1555,6 +1555,7 @@
-             if (!o) continue;  // it reads as zero
-             if (o->type.base != i.type.base || o->type.rows != i.type.rows || o->type.cols != i.type.cols || o->type.dims != i.type.dims) wrong = i.name;
-             const bool flat = i.flat || o->flat || i.type.base != Base::Float;
-+            if (&b == &f && flat) l.flat.push_back(semantic('V', all.size()));
-             const string n = "b" + to_string(all.size());
-             all.push_back({string(flat ? "nointerpolation " : i.noperspective ? "noperspective " : i.centroid ? "centroid " : "") + plain(b.structs, i.type) + " " + n + brackets(i.type) + " : " + semantic('V', all.size()),
-                            Parser::key(o->name), i.before.empty() ? Parser::key(i.name) : i.before + "[@]" + i.after});
-diff --git a/driver/glicd/main.cpp b/driver/glicd/main.cpp
---- a/driver/glicd/main.cpp
-+++ b/driver/glicd/main.cpp
-@@ -1,5 +1,6 @@
- // What opengl32.dll asks of a driver: pixel formats, contexts, and the way to the window.
- #include "gl.hpp"
-+#include "../common/gl_raster.hpp"
- 
- #include <d3dcompiler.h>
- #include <stdarg.h>
-@@ -68,12 +69,43 @@
-     return code;
- }
- 
-+// D3D11 may merge identical rasterizer objects or queue their application.
-+// Use a dedicated unbound buffer to carry explicit changes in draw order,
-+// including across WGL context switches. No constant slot or TLS is involved.
-+static void WINAPI send_control(void* context, const pntgl::RasterControl* packet) {
-+    auto& d = *static_cast<Device*>(context);
-+    d.context->UpdateSubresource(d.raster_control.get(), 0, nullptr, packet, 0, 0);
-+}
-+
-+static void register_control(Device& d) {
-+#ifdef __x86_64__
-+    HMODULE driver = GetModuleHandleW(L"pntd3d64.dll");
-+#else
-+    HMODULE driver = GetModuleHandleW(L"pntd3d.dll");
-+#endif
-+    if (!driver) return;
-+    auto attach = reinterpret_cast<pntgl::RegisterControl>(GetProcAddress(driver, "PntGLRegisterRasterControl"));
-+    if (!attach) return;
-+    D3D11_BUFFER_DESC desc{sizeof(pntgl::RasterControl), D3D11_USAGE_DEFAULT};
-+    if (SUCCEEDED(d.device->CreateBuffer(&desc, nullptr, d.raster_control.put())) && !attach(send_control, &d))
-+        d.raster_control.reset();
-+}
-+
-+void Device::provoking(bool last) {
-+    const pntgl::RasterControl packet{UINT(last)};
-+    send_control(this, &packet);
-+    provoking_last = last;
-+}
-+
- static bool start(Device& d) {
-     const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-     HRESULT r = E_FAIL;
-     for (D3D_DRIVER_TYPE kind : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
-         r = D3D11CreateDevice(nullptr, kind, nullptr, 0, want, 2, D3D11_SDK_VERSION, d.device.put(), nullptr, d.context.put());
--        if (SUCCEEDED(r)) break;
-+        if (SUCCEEDED(r)) {
-+            if (kind == D3D_DRIVER_TYPE_HARDWARE) register_control(d);
-+            break;
-+        }
-     }
-     if (FAILED(r)) return say("[pntgl] no Direct3D: %08lx", r), false;
-     d.context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(d.context1.put()));
-diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
 --- a/driver/glicd/draw.cpp
 +++ b/driver/glicd/draw.cpp
 @@ -762,10 +762,39 @@
@@ -237,7 +126,109 @@ diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
      const bool captures = c->feedback.on && c->feedback.program == c->program;
      auto* vs = packed ? packed->shader.get() : shaders->vertex.get();
      auto* gs = captures ? capturing(d, p, swizzled) : widen != kNothing ? widening(d, p, widen) : shaders->geometry.get();
-diff --git a/driver/glicd/old.cpp b/driver/glicd/old.cpp
+--- a/driver/glicd/gl.hpp
++++ b/driver/glicd/gl.hpp
+@@ -47,6 +47,9 @@
+     CRITICAL_SECTION lock;
+     Com<ID3D11Device> device;
+     Com<ID3D11DeviceContext> context;
++    Com<ID3D11Buffer> raster_control;
++    bool provoking_last = false;
++    void provoking(bool last);
+     Com<ID3D11DeviceContext1> context1;  // null: before 11.1
+     Com<IDXGIFactory> factory;
+     // b1..b12, one per power-of-two size from 16 B to 64 KiB. Even if every
+@@ -136,7 +139,7 @@
+     std::vector<int> units;               // of each register for pictures
+     std::vector<int> block_binding;
+     bool dirty = true;
+-    struct Shaders { Com<ID3D11VertexShader> vertex; Com<ID3D11GeometryShader> geometry, capture; Com<ID3D11PixelShader> fragment; Com<ID3DBlob> last; } shaders[2];  // the second ones turn textures' parts
++    struct Shaders { Com<ID3D11VertexShader> vertex; Com<ID3D11GeometryShader> geometry, capture; Com<ID3D11PixelShader> fragment; Com<ID3DBlob> last; bool flat = false; } shaders[2];  // the second ones turn textures' parts
+     Com<ID3D11GeometryShader> wide[2];    // for points and lines
+     bool no_gradients = false;
+     Com<ID3D11Buffer> constants;
+@@ -461,6 +464,7 @@
+     GLenum cull = GL_BACK, front = GL_CCW, polygon = GL_FILL;
+     float offset_factor = 0, offset_units = 0;
+     GLuint restart = ~0u;
++    GLenum provoking = GL_LAST_VERTEX_CONVENTION;
+ 
+     Context() { std::fill_n(&color_mask[0][0], 32, true); for (auto& v : attribute) v = {{0, 0, 0, 1}}; attribute[2] = {{0, 0, 1, 1}}, attribute[3] = {{1, 1, 1, 1}}; }
+     void fail(GLenum e) { if (error == GL_NO_ERROR) error = e; }
+--- a/driver/glicd/glsl.cpp
++++ b/driver/glicd/glsl.cpp
+@@ -1570,6 +1570,7 @@
+             if (!o) continue;  // it reads as zero
+             if (o->type.base != i.type.base || o->type.rows != i.type.rows || o->type.cols != i.type.cols || o->type.dims != i.type.dims) wrong = i.name;
+             const bool flat = i.flat || o->flat || i.type.base != Base::Float;
++            if (&b == &f && flat) l.flat.push_back(semantic('V', all.size()));
+             const string n = "b" + to_string(all.size());
+             all.push_back({string(flat ? "nointerpolation " : i.noperspective ? "noperspective " : i.centroid ? "centroid " : "") + plain(b.structs, i.type) + " " + n + brackets(i.type) + " : " + semantic('V', all.size()),
+                            Parser::key(o->name), i.before.empty() ? Parser::key(i.name) : i.before + "[@]" + i.after});
+--- a/driver/glicd/glsl.hpp
++++ b/driver/glicd/glsl.hpp
+@@ -69,6 +69,7 @@
+     std::string vertex, geometry, fragment;  // HLSL, entry "main"; no geometry: empty
+     std::string points, lines;            // geometry shaders that make points and lines wider
+     bool point_sampling = false;          // integer sampling needs address, LOD and border state
++    std::vector<std::string> flat;  // fragment input semantics
+     bool vertex_id = false;               // only these draws need first_vertex updates
+     bool sized = false;                   // the vertex shader says how large its points are
+     bool second = false;                  // two colors for blending
+--- a/driver/glicd/main.cpp
++++ b/driver/glicd/main.cpp
+@@ -1,5 +1,6 @@
+ // What opengl32.dll asks of a driver: pixel formats, contexts, and the way to the window.
+ #include "gl.hpp"
++#include "../common/gl_raster.hpp"
+ 
+ #include <d3dcompiler.h>
+ #include <stdarg.h>
+@@ -68,12 +69,43 @@
+     return code;
+ }
+ 
++// D3D11 may merge identical rasterizer objects or queue their application.
++// Use a dedicated unbound buffer to carry explicit changes in draw order,
++// including across WGL context switches. No constant slot or TLS is involved.
++static void WINAPI send_control(void* context, const pntgl::RasterControl* packet) {
++    auto& d = *static_cast<Device*>(context);
++    d.context->UpdateSubresource(d.raster_control.get(), 0, nullptr, packet, 0, 0);
++}
++
++static void register_control(Device& d) {
++#ifdef __x86_64__
++    HMODULE driver = GetModuleHandleW(L"pntd3d64.dll");
++#else
++    HMODULE driver = GetModuleHandleW(L"pntd3d.dll");
++#endif
++    if (!driver) return;
++    auto attach = reinterpret_cast<pntgl::RegisterControl>(GetProcAddress(driver, "PntGLRegisterRasterControl"));
++    if (!attach) return;
++    D3D11_BUFFER_DESC desc{sizeof(pntgl::RasterControl), D3D11_USAGE_DEFAULT};
++    if (SUCCEEDED(d.device->CreateBuffer(&desc, nullptr, d.raster_control.put())) && !attach(send_control, &d))
++        d.raster_control.reset();
++}
++
++void Device::provoking(bool last) {
++    const pntgl::RasterControl packet{UINT(last)};
++    send_control(this, &packet);
++    provoking_last = last;
++}
++
+ static bool start(Device& d) {
+     const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+     HRESULT r = E_FAIL;
+     for (D3D_DRIVER_TYPE kind : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+         r = D3D11CreateDevice(nullptr, kind, nullptr, 0, want, 2, D3D11_SDK_VERSION, d.device.put(), nullptr, d.context.put());
+-        if (SUCCEEDED(r)) break;
++        if (SUCCEEDED(r)) {
++            if (kind == D3D_DRIVER_TYPE_HARDWARE) register_control(d);
++            break;
++        }
+     }
+     if (FAILED(r)) return say("[pntgl] no Direct3D: %08lx", r), false;
+     d.context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(d.context1.put()));
 --- a/driver/glicd/old.cpp
 +++ b/driver/glicd/old.cpp
 @@ -635,6 +635,7 @@
@@ -248,7 +239,6 @@ diff --git a/driver/glicd/old.cpp b/driver/glicd/old.cpp
      if (what & GL_ENABLE_BIT) {
          keep(GL_ENABLE_BIT, c->on);
          for (OldUnit& u : o.units) keep(GL_ENABLE_BIT, u.on);
-diff --git a/driver/glicd/program.cpp b/driver/glicd/program.cpp
 --- a/driver/glicd/program.cpp
 +++ b/driver/glicd/program.cpp
 @@ -1,6 +1,7 @@
@@ -292,7 +282,6 @@ diff --git a/driver/glicd/program.cpp b/driver/glicd/program.cpp
              s.last = g ? g : v;
              if (!p.code) p.code = v;
              return &s;
-diff --git a/driver/glicd/state.cpp b/driver/glicd/state.cpp
 --- a/driver/glicd/state.cpp
 +++ b/driver/glicd/state.cpp
 @@ -167,6 +167,8 @@
@@ -318,12 +307,11 @@ diff --git a/driver/glicd/state.cpp b/driver/glicd/state.cpp
  void APIENTRY ClampColor(GLenum, GLenum) {}
  void APIENTRY SampleCoverage(GLfloat, GLboolean) {}
  void APIENTRY PointParameteri(GLenum, GLint) {}
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -407,6 +407,14 @@
+@@ -425,6 +425,14 @@
      auto chain = [&](auto& s) { *tail = &s, tail = &s.pNext; };
-     bool has_xfb = want("VK_EXT_transform_feedback");
+     bool has_xfb = !lacks("streams") && want("VK_EXT_transform_feedback");
      if (has_xfb) chain(xfb);
 +    VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
 +    if (want("VK_EXT_provoking_vertex")) {
@@ -336,7 +324,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (want("VK_EXT_robustness2")) chain(robust);
      const bool ext_divisor = want("VK_EXT_vertex_attribute_divisor");
      const bool khr_divisor = !ext_divisor && want("VK_KHR_vertex_attribute_divisor");
-@@ -571,6 +579,8 @@
+@@ -596,6 +604,8 @@
      // buffer atomics can return zero without updating it or lose the device.
      // Keep atomics on regular Vulkan allocations on this family of drivers.
      g_header->buffer_caps = g_props.vendorID == 0x19E5 ? kLocalUavBuffers : 0;
@@ -345,7 +333,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  #else
      auto s = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
      g_header->max_samples = s & 0xE;
-@@ -1883,7 +1893,7 @@
+@@ -2121,7 +2131,7 @@
      BlendTarget blend[8];
      u32 coverage, sample_mask, samples, snorm_work, alpha_in_red;
      VkFormat color[8], depth, stencil;
@@ -354,7 +342,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      Baked baked;
  };
  struct Pipeline {
-@@ -2004,6 +2014,9 @@
+@@ -2242,6 +2252,9 @@
          select.rasterizationStream = k.raster_stream;
          rs.pNext = &select;
      }
@@ -364,7 +352,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      rs.depthClampEnable = !k.clip && g_can.depthClamp;
      rs.polygonMode = k.fill == 2 && g_can.fillModeNonSolid ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
      rs.depthBiasEnable = k.bias;
-@@ -2136,6 +2149,7 @@
+@@ -2377,6 +2390,7 @@
      // Other devices in this process may submit work between Begin and End.
      std::vector<ActiveQuery> queries;
      bool instrument = false;
@@ -372,7 +360,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      Stage stage[kStages];
      TargetsCmd targets{};
      UavsCmd compute{};
-@@ -3083,6 +3097,7 @@
+@@ -3347,6 +3361,7 @@
      key[0].raster_samples = k.samples;
      key[0].single_coverage = k.samples == 1 && blend && blend->is.coverage;
      k.sample_mask = x.blend_mask;
@@ -380,7 +368,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      k.fill = raster ? raster->is.fill : 3;
      k.clip = raster ? raster->is.depth_clip : 1;
      k.bias = raster && (raster->is.bias || raster->is.slope != 0);
-@@ -5333,6 +5348,10 @@
+@@ -5618,6 +5633,10 @@
      }
      case Op::DepthState: x.depth = as<ObjectCmd>(c).id, x.stencil_ref = as<ObjectCmd>(c).value; g_rec.state = true; break;
      case Op::Raster: x.raster = as<ObjectCmd>(c).id; g_rec.pipeline_dirty = g_rec.state = true; break;
@@ -391,7 +379,6 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      case Op::StreamTargets: {
          auto& k = as<StreamTargetsCmd>(c);
          x.streams = k;
-diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
 --- a/driver/umd/main.cpp
 +++ b/driver/umd/main.cpp
 @@ -6,6 +6,7 @@
@@ -402,7 +389,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
  
  using namespace gpu;
  
-@@ -120,6 +121,15 @@
+@@ -121,6 +122,15 @@
      Slice result;
      bool began, ended;
  };
@@ -418,7 +405,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
  struct Device {
      Client* client;
      u32 context;
-@@ -130,6 +140,7 @@
+@@ -131,6 +141,7 @@
      HANDLE present;          // the kernel's context
      u32 cs_uav[64];
      bool skip;               // a predicate says not to draw
@@ -426,7 +413,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
      Resource* streams[4];
      Resource* vertices;      // in slot 0, for DrawAuto
      UINT vertex_stride, vertex_offset;
-@@ -431,6 +442,10 @@
+@@ -438,6 +449,10 @@
      bool shared = false;
      {
          Use u(h);
@@ -437,7 +424,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
          for (auto& s : u.d.streams)
              if (s == &r) s = nullptr;
          if (u.d.vertices == &r) u.d.vertices = nullptr;
-@@ -544,6 +559,19 @@
+@@ -552,6 +567,19 @@
      u32 at = box ? u32(box->left) : 0, end = box ? min_u(u32(box->right), r.bytes) : r.bytes;
      if (end <= at) return;
      bool all = at == 0 && end == r.bytes, shared = r.bind & 0x90;  // the GPU writes there: views may have its address
@@ -457,7 +444,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
      if (!shared && (all || (!r.gpu_writes && r.bytes <= 65536))) {
          // Drawing goes on undisturbed when the buffer moves to memory with the new contents.
          Slice s = u.c.take((r.bytes + 15) & ~15u, Upload);
-@@ -1694,6 +1722,22 @@
+@@ -1741,6 +1769,22 @@
  
  }  // namespace
  
@@ -480,7 +467,6 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
  extern "C" HRESULT WINAPI OpenAdapter10_2(OpenAdapterArgs* a) {
      if (!Client::get()) return E_FAIL;
      *a->funcs = {size_device, create_device, close_adapter, versions, caps};
-diff --git a/driver/umd/pntd3d.def b/driver/umd/pntd3d.def
 --- a/driver/umd/pntd3d.def
 +++ b/driver/umd/pntd3d.def
 @@ -1,3 +1,4 @@

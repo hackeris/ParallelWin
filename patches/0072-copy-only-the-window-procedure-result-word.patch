@@ -1,6 +1,6 @@
 --- a/kernel/src/thread.hpp
 +++ b/kernel/src/thread.hpp
-@@ -172,6 +172,7 @@
+@@ -190,6 +190,7 @@
  // of PEB->KernelCallbackTable with a copy of `in`, and this returns when that calls
  // NtCallbackReturn, with its output copied to `out`. Callbacks nest.
  NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8>* out = nullptr);
@@ -10,7 +10,7 @@
  // returns its x0. Up to 8 arguments.
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -751,6 +751,8 @@
+@@ -257,6 +257,8 @@
  struct Thread::Callout {
      sigjmp_buf back;
      std::vector<u8> out;
@@ -19,7 +19,7 @@
      NTSTATUS status = 0;
  };
  
-@@ -788,7 +790,7 @@
+@@ -285,7 +287,7 @@
      if (set_signal_stack_old(ss) != 0) fatal("sigaltstack: %s", strerror(errno));
  }
  
@@ -28,8 +28,8 @@
      Thread* th = c.th;
      if (!th || !g_ntdll.KiUserCallbackDispatcher) return st::NOT_SUPPORTED;
      size_t depth = th->callouts.size();
-@@ -810,6 +812,8 @@
-     *gp<u32>(sp + 12) = api;
+@@ -302,6 +304,8 @@
+     if (!sp) return st::STACK_OVERFLOW;
  
      Thread::Callout co;
 +    co.word = word;
@@ -37,7 +37,7 @@
      th->callouts.push_back(&co);
      u32 locked = win32k::user_unlock_all();  // user code runs without the user lock
      ucontext_t* call = th->in_call.exchange(nullptr);  // it is in its program for as long
-@@ -839,6 +843,15 @@
+@@ -326,6 +330,15 @@
      th->callouts.pop_back();
      if (out) *out = std::move(co.out);
      return co.status;
@@ -53,7 +53,7 @@
  }
  
  // The return address of a guest_call: hands x0 back through NtCallbackReturn.
-@@ -951,7 +964,10 @@
+@@ -414,7 +427,10 @@
      if (!th || th->callouts.empty()) return nullptr;
      Thread::Callout* co = th->callouts.back();
      co->status = status;
@@ -67,11 +67,17 @@
  
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
-@@ -294,21 +294,19 @@
-     *gp<u64>(cinfo + ci::CallbackWnd) = w->hwnd;
-     *gp<u64>(cinfo + ci::CallbackWnd + 8) = w->pwnd;
-     *gp<u64>(cinfo + ci::CallbackWnd + 16) = w->f<u64>(wnd::actctx);
+@@ -301,24 +301,22 @@
+     } in{w ? w->pwnd : 0, msg, 0, wp, lp, proc, pfn};
+     u64 cinfo = c.th->teb + ci::Teb;
+     u64 saved_h = *gp<u64>(cinfo + ci::CallbackWnd), saved_p = *gp<u64>(cinfo + ci::CallbackWnd + 8), saved_c = *gp<u64>(cinfo + ci::CallbackWnd + 16);
+-    *gp<u64>(cinfo + ci::CallbackWnd) = w ? w->hwnd : 0;
+-    *gp<u64>(cinfo + ci::CallbackWnd + 8) = in.pwnd;
+-    *gp<u64>(cinfo + ci::CallbackWnd + 16) = w ? w->f<u64>(wnd::actctx) : 0;
 -    std::vector<u8> out;
++    *gp<u64>(cinfo + ci::CallbackWnd) = w->hwnd;
++    *gp<u64>(cinfo + ci::CallbackWnd + 8) = w->pwnd;
++    *gp<u64>(cinfo + ci::CallbackWnd + 16) = w->f<u64>(wnd::actctx);
 +    u64 result;
      const bool trace = startup_services_enabled() && startup_counting();
      char detail[48]{};

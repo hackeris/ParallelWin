@@ -1,15 +1,15 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -36,6 +36,7 @@
+@@ -44,7 +44,7 @@
  #include <atomic>
  #include <bit>
  #include <cerrno>
+-#include <cmath>
 +#include <chrono>
  #include <condition_variable>
  #include <cstdarg>
  #include <cstdio>
-@@ -1371,6 +1372,7 @@
+@@ -1460,6 +1460,7 @@
  using ViewportTable = std::array<ViewportTransform, 16>;
  
  struct Submission {
@@ -17,7 +17,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      CacheRanges before, after;
      VkDescriptorBufferInfo view_table{};
      u8* view_data = nullptr;
-@@ -1452,10 +1454,12 @@
+@@ -1558,10 +1559,12 @@
          s->page = {};
          s->statistics_bytes = 0;
          for (auto& q : s->queries) finish_query(q);
@@ -34,7 +34,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          std::lock_guard lk(g_mu);
          g_running.pop_front();
          g_idle.push_back(s);
-@@ -3728,10 +3732,33 @@
+@@ -4032,10 +4035,33 @@
      return true;
  }
  
@@ -68,9 +68,9 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (g_split_lists != list) {
          g_split_lists = list;
          g_rec.pipeline_dirty = true;
-@@ -3830,7 +3857,8 @@
+@@ -4133,7 +4159,8 @@
+ }
  
- u32 g_flushed = 0;  // the serial of the last submission
  
 -void flush(u32 serial) {
 +void flush(u32 serial, bool signal_guest = true) {
@@ -78,7 +78,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      g_flushed = serial;
      flush_clears();
      end_rendering();
-@@ -3841,6 +3869,7 @@
+@@ -4144,6 +4171,7 @@
      g_dirty = false;
      VK(vkEndCommandBuffer(g_cmd));
      g_now->serial = serial;
@@ -86,7 +86,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
      si.commandBufferCount = 1;
      si.pCommandBuffers = &g_cmd;
-@@ -3854,6 +3883,31 @@
+@@ -4157,6 +4185,31 @@
      start_submission();
      touch_all();
      g_restart = true;
@@ -118,7 +118,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  }
  
  // For what the processor must see before it can go on. The program is told of nothing new.
-@@ -4483,6 +4537,7 @@
+@@ -4786,6 +4839,7 @@
      g_dirty = true;
      g_now->read_at.push_back(c.to);
      g_now->read_size.push_back(bytes);
@@ -126,7 +126,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  }
  
  // ClearUnorderedAccessViewUint writes the low bits of each channel.
-@@ -4821,6 +4876,7 @@
+@@ -5124,6 +5178,7 @@
      case Op::Pad: break;
      case Op::Flush: flush(as<FlushCmd>(c).serial); break;
      case Op::Context: {
@@ -134,7 +134,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          auto& k = as<ContextCmd>(c);
          flush_clears();
          end_rendering();
-@@ -5210,6 +5266,7 @@
+@@ -5513,6 +5568,7 @@
          auto& k = as<TargetsCmd>(c);
          bool same = !memcmp(k.target, x.targets.target, sizeof k.target) && k.depth == x.targets.depth;
          if (!same) {
@@ -142,7 +142,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              end_rendering();
              if (g_old && !g_can.dualSrcBlend) x.stage[0].dirty = true;
          }
-@@ -5276,6 +5333,7 @@
+@@ -5579,6 +5635,7 @@
                  if (a.aspectMask) vkCmdClearAttachments(g_cmd, 1, &a, 1, &r);
                  break;
              }
@@ -150,7 +150,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              end_rendering();
          }
          // A clear of all replaces those before it.
-@@ -5368,11 +5426,13 @@
+@@ -5671,11 +5728,13 @@
          break;
      }
      case Op::Dispatch: {

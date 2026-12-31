@@ -1,8 +1,6 @@
-diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
-index fcc482d..b060701 100644
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
-@@ -180,6 +180,7 @@ void end_members(Job* job, u32 status, i32 but) {
+@@ -199,6 +199,7 @@
  }
  
  void lock() { state().lock.lock(); }
@@ -10,11 +8,9 @@ index fcc482d..b060701 100644
  void unlock() { state().lock.unlock(); }
  u64 my_slot_bit() { return g_slot < 0 ? 0 : 1ull << g_slot; }
  
-diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
-index 6a32312..8a6ac2b 100644
 --- a/kernel/src/ke.hpp
 +++ b/kernel/src/ke.hpp
-@@ -83,9 +83,11 @@ struct Cell {
+@@ -89,9 +89,11 @@
  
  // The lock. Take wait_mutex() first if both are needed. Recursive.
  void lock();
@@ -26,8 +22,6 @@ index 6a32312..8a6ac2b 100644
      ~Guard() { if (on) unlock(); }
      Guard(const Guard&) = delete;
      bool on;
-diff --git a/kernel/src/object.cpp b/kernel/src/object.cpp
-index 9317b61..03421d9 100644
 --- a/kernel/src/object.cpp
 +++ b/kernel/src/object.cpp
 @@ -5,6 +5,7 @@
@@ -38,7 +32,7 @@ index 9317b61..03421d9 100644
  
  #include "ke.hpp"
  #include "thread.hpp"
-@@ -281,6 +282,29 @@ bool HandleTable::entry(u64 handle, HandleEntry& out) {
+@@ -325,6 +326,29 @@
      return true;
  }
  
@@ -68,11 +62,9 @@ index 9317b61..03421d9 100644
  bool HandleTable::holds(const Object* obj) {
      std::lock_guard lk(mu_);
      return std::any_of(entries_.begin(), entries_.end(), [&](auto& e) { return e.obj.get() == obj; });
-diff --git a/kernel/src/object.hpp b/kernel/src/object.hpp
-index ef5c859..10450e1 100644
 --- a/kernel/src/object.hpp
 +++ b/kernel/src/object.hpp
-@@ -131,6 +131,9 @@ public:
+@@ -143,6 +143,9 @@
      std::vector<std::pair<u64, HandleEntry>> snapshot();
      std::shared_ptr<Object> get(u64 handle);
      bool entry(u64 handle, HandleEntry& out);
@@ -82,11 +74,9 @@ index ef5c859..10450e1 100644
      NTSTATUS close(u64 handle);
      bool holds(const Object* obj);
  
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index fee9c04..2dd5633 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -86,18 +86,37 @@ thread_local LeafSlot* t_leaf_slot = nullptr;
+@@ -91,18 +91,37 @@
  thread_local bool t_leaf_registration = false;
  std::atomic<bool> leaf_stubs_ready{false};
  
@@ -130,7 +120,7 @@ index fee9c04..2dd5633 100644
  }
  }
  
-@@ -135,12 +154,20 @@ void unregister_win32k_leaf_stack() {
+@@ -140,12 +159,20 @@
  }
  
  extern "C" __attribute__((visibility("hidden")))
@@ -154,7 +144,7 @@ index fee9c04..2dd5633 100644
      // The audited handlers use only these arguments and never replace the context.
      ucontext_t uc;
      uc.uc_mcontext.regs[0] = first;
-@@ -217,7 +244,7 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
+@@ -222,7 +249,7 @@
      std::sort(sites.begin(), sites.end());
      sites.erase(std::unique(sites.begin(), sites.end()), sites.end());
      auto& vm = AddressSpace::get();
@@ -163,7 +153,7 @@ index fee9c04..2dd5633 100644
      auto branch = direct.begin();
      for (auto i = sites.begin(); i != sites.end();) {
          u64 page = align_down(i->first, kPage), size = kPage;
-@@ -240,7 +267,7 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
+@@ -245,7 +272,7 @@
      if (!direct.empty()) {
          for (const auto& leaf : direct) sites.emplace_back(leaf.fallback, leaf.number);
          std::sort(sites.begin(), sites.end());
@@ -172,25 +162,29 @@ index fee9c04..2dd5633 100644
      }
      g_patched[index].store(new Stubs(std::move(sites)), std::memory_order_release);
      if (!direct.empty()) leaf_stubs_ready.store(true, std::memory_order_release);
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
-index 8f9db8c..ba0eb40 100644
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -1240,6 +1240,9 @@ u64 next_client_id() {
- [[noreturn]] void run_initial_thread(Thread* th, const Context& ctx) {
-     t_self = th;
-     trap_thread_init(th);
+@@ -805,7 +805,16 @@
+     return next.fetch_add(4);
+ }
+ 
+-void run_initial_thread(Thread* th, const Context& ctx) {
++[[noreturn]] void run_initial_thread(Thread* th, const Context& ctx) {
++    t_self = th;
++    trap_thread_init(th);
 +#ifdef __OHOS__
 +    register_win32k_leaf_stack(*th);
 +#endif
-     // The thread starts in LdrInitializeThunk with a CONTEXT on its stack that NtContinue
-     // later resumes at RtlUserThreadStart.
-     u64 sp = align_down(ctx.Sp - sizeof(Context), 16);
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index d6b484f..d153dbc 100644
++    // The thread starts in LdrInitializeThunk with a CONTEXT on its stack that NtContinue
++    // later resumes at RtlUserThreadStart.
++    u64 sp = align_down(ctx.Sp - sizeof(Context), 16);
++    std::memcpy(gp<void>(sp), &ctx, sizeof(Context));
+     if (sigsetjmp(th->exit_jmp, 1) == 0) {
+         if (th->ending) exit_current_thread(th->ending_status);  // it never began: none of its code runs, which could take locks
+         cpu_thread_init(*th);
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -735,6 +735,19 @@ std::vector<u64> AddressSpace::open_clean(u64 addr, u64 len) {
+@@ -870,6 +870,19 @@
  }
  
  #ifdef __OHOS__
@@ -210,11 +204,9 @@ index d6b484f..d153dbc 100644
  size_t AddressSpace::copy_guest(u64 addr, void* host, size_t size, bool write) {
      if (!size || !(write ? writable(addr, size) : readable(addr, size))) return 0;
      iovec storage{host, size};
-diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index c3241a7..74ebe0a 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -80,6 +80,8 @@ public:
+@@ -81,6 +81,8 @@
      // The kernel is about to write there itself. The pages that were clean and no longer are.
      std::vector<u64> open_clean(u64 addr, u64 len);
  #ifdef __OHOS__
@@ -223,11 +215,9 @@ index c3241a7..74ebe0a 100644
      // Copy between host storage and this process's committed guest pages.
      size_t copy_guest(u64 addr, void* host, size_t size, bool write);
  #endif
-diff --git a/kernel/src/win32k/session.cpp b/kernel/src/win32k/session.cpp
-index c568154..6e5fd31 100644
 --- a/kernel/src/win32k/session.cpp
 +++ b/kernel/src/win32k/session.cpp
-@@ -207,18 +207,23 @@ void user_lock_for(u32 service) {
+@@ -210,18 +210,23 @@
      root()->service = service;
  }
  
@@ -256,11 +246,9 @@ index c568154..6e5fd31 100644
          lock.unlock();
          return false;
      }
-diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
-index fc741f4..866b31c 100644
 --- a/kernel/src/win32k/session.hpp
 +++ b/kernel/src/win32k/session.hpp
-@@ -89,6 +89,7 @@ struct ShmLock {
+@@ -92,6 +92,7 @@
      std::atomic<u32> word{0};
      u32 depth = 0;
      void lock();
@@ -268,11 +256,9 @@ index fc741f4..866b31c 100644
      void unlock();
      bool mine() const;
  };
-diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
-index 76de147..2abd782 100644
 --- a/kernel/src/win32k_leaf.S
 +++ b/kernel/src/win32k_leaf.S
-@@ -56,8 +56,8 @@ pn_win32k_leaf_entry:
+@@ -56,8 +56,8 @@
      stp     q28, q29, [sp, #576]
      stp     q30, q31, [sp, #608]
      mov     x18, x11

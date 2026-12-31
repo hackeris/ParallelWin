@@ -1,15 +1,14 @@
-diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
 --- a/kernel/src/win32k/vulkan.cpp
 +++ b/kernel/src/win32k/vulkan.cpp
-@@ -26,6 +26,7 @@
+@@ -27,6 +27,7 @@
  #include <cstring>
  #include <ctime>
  #include <mutex>
 +#include <unordered_map>
  #include <vector>
  
- #include "../log.hpp"
-@@ -44,11 +45,44 @@
+ #include "../boot.hpp"
+@@ -65,11 +66,44 @@
  u64 g_vk_ring_at = 0;
  FrameMap g_frame;
  
@@ -54,7 +53,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      g_frame.reset();
      if (g_frame.fd >= 0) {
          ::close(g_frame.fd);
-@@ -156,7 +190,42 @@
+@@ -177,7 +211,42 @@
      return g_vk_header->lost ? st::UNSUCCESSFUL : st::SUCCESS;
  }
  
@@ -97,7 +96,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      std::lock_guard lk(g_vk_mu);
      const u64 size = e.p;
      if (g_vk_sock < 0 || !size || size > kMaxMemoryMapBytes || (size & 0xFFFull) != 0) return st::INVALID_PARAMETER;
-@@ -197,7 +266,7 @@
+@@ -219,7 +288,7 @@
      return st::SUCCESS;
  }
  
@@ -106,7 +105,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      for (u32 i = 0; i < interval; ++i) dxgk::wait_for_vertical_blank();
      UserGuard lock;
      auto* w = window(frame.hwnd);
-@@ -209,7 +278,7 @@
+@@ -231,7 +300,7 @@
      Bitmap b;
      b.width = width;
      b.height = height;
@@ -115,7 +114,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      b.dib_stride = width * 4;
      const Rect bounds{0, 0, width, height};
      const u64 h = window_dc(w, false);
-@@ -239,6 +308,13 @@
+@@ -261,6 +330,13 @@
      if (qb->in_size) std::memcpy(send_buf.data() + sizeof(hdr), gp<const void>(qb->in_ptr), qb->in_size);
  
      const Op op = static_cast<Op>(hdr.op);
@@ -129,7 +128,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
      PresentFrameReq frame{};
  #ifdef PW12_TEST
      const bool dxgi = hdr.op == kDXGIPresent;
-@@ -258,7 +334,14 @@
+@@ -280,7 +356,14 @@
          std::memcpy(&frame, send_buf.data() + sizeof(hdr), sizeof(frame));
          if (hdr.size != frame.packet_size() || !frame.bytes()) return st::INVALID_PARAMETER;
      }
@@ -145,7 +144,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
          if (!g_frame.reserve(frame, false)) {
              *gp<i32>(qb->out_ptr) = dxgi ? i32(0x8007000eu) : -1;
              qb->bytes_written = sizeof(i32);
-@@ -297,12 +380,32 @@
+@@ -319,12 +402,32 @@
          i32 result;
          std::memcpy(&result, recv_buf.data() + sizeof(reply), sizeof(result));
          if (!result) {

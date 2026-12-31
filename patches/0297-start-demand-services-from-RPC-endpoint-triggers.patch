@@ -1,48 +1,138 @@
-diff --git a/kernel/src/nt/triggers.hpp b/kernel/src/nt/triggers.hpp
-new file mode 100644
---- /dev/null
-+++ b/kernel/src/nt/triggers.hpp
-@@ -0,0 +1,14 @@
-+// RPC endpoint service triggers. See nt/triggers.cpp.
-+#pragma once
-+#include <memory>
-+
-+#include "../nt.hpp"
-+
-+namespace pn {
-+
-+void register_trigger_provider(u64 data, u64 handle, const std::shared_ptr<struct Object>& provider);
-+void service_trigger_event(u64 handle, u64 fields, u32 size);
-+void trigger_key_changed(const struct RegNode& key);  // under RegistryLock, including journal replay
-+void prepare_trigger_lookup(const std::u16string& path);
-+
-+}  // namespace pn
-diff --git a/kernel/src/nt/triggers.cpp b/kernel/src/nt/triggers.cpp
-new file mode 100644
---- /dev/null
+--- a/kernel/src/nt/alpc.cpp
++++ b/kernel/src/nt/alpc.cpp
+@@ -1079,29 +1079,6 @@
+ void alpc_event_log() {
+     alpc_reads_events();
+     wait_for_service(u"\\RPC Control\\eventlog");
+-}
+-
+-// On Windows it always runs. Here it starts with the first program that has its client's DLL, which finds it through RPC's endpoint mapper
+-// and would only hear that there is none.
+-void alpc_task_scheduler() {
+-    if (upcase(process().image_path).ends_with(u"\\SVCHOST.EXE")) return;  // it may be the one that is to start
+-    if (!win32k::want_services()) return;
+-    for (int i = 0; i < 1000 && !win32k::want_scheduler(); ++i) ::usleep(15000);
+-}
+-
+-// The User Manager knows of nobody until winlogon tells it who has logged on, and who asks it for the user hears that there is no such
+-// logon session. It starts with the first program that has its client's DLL: then "pntshell.exe present" makes winlogon's call, and who
+-// comes to ask waits for that.
+-void alpc_user_manager(bool starts) {
+-    const std::u16string who = upcase(process().image_path);
+-    if (starts) {
+-        if (who.ends_with(u"\\SVCHOST.EXE")) win32k::user_manager_starts();
+-        return;
+-    }
+-    if (who.ends_with(u"\\PNTSHELL.EXE")) return;  // it may be the one that tells
+-    if (win32k::want_services())  // not a service, which may be the one that is to start
+-        for (int i = 0; i < 1000 && !win32k::want_user_manager(); ++i) ::usleep(15000);
+-    for (int i = 0; i < 500 && !win32k::user_manager_ready(); ++i) ::usleep(10000);
+ }
+ 
+ bool PortObject::signaled(Thread*) const {
+--- a/kernel/src/nt/alpc.hpp
++++ b/kernel/src/nt/alpc.hpp
+@@ -38,8 +38,6 @@
+ bool alpc_nsi_notify(const std::vector<u8>& ndr);
+ // Starts the event log service if it does not run, and waits for it.
+ void alpc_event_log();
+-void alpc_task_scheduler();  // starts it and waits
+-void alpc_user_manager(bool starts);  // the service is loaded, or the DLL to ask it with
+ // This process can read event logs, not only write them.
+ void alpc_reads_events();
+ // Queues a packet on an I/O completion port (nt/iocp.cpp). wait_mutex() held.
+--- a/kernel/src/nt/file.cpp
++++ b/kernel/src/nt/file.cpp
+@@ -2026,9 +2026,6 @@
+         // Event Viewer asks the service manager whether the log's service runs, and does not start it.
+         std::u16string up = upcase(sec->nt_path);
+         if (up.ends_with(u"\\EVENTVIEWER.DLL")) alpc_event_log();
+-        else if (up.ends_with(u"\\TASKSCHD.DLL")) alpc_task_scheduler();
+-        else if (up.ends_with(u"\\USERMGR.DLL")) alpc_user_manager(true);
+-        else if (up.ends_with(u"\\USERMGRCLI.DLL")) alpc_user_manager(false);
+         else if (up.ends_with(u"\\WEVTAPI.DLL") || up.ends_with(u"\\CLR.DLL")) alpc_reads_events();
+     } else {
+         sec = std::make_shared<Section>();
+--- a/kernel/src/nt/registry.cpp
++++ b/kernel/src/nt/registry.cpp
+@@ -248,6 +248,7 @@
+     if (!nt_success(s)) return s;
+     bool open_link = (attributes_of(oa) & OBJ_OPENLINK) || (options & reg::OPTION_OPEN_LINK);
+     std::shared_ptr<RegNode> n;
++    prepare_trigger_lookup(path);
+     s = reg_open(path, open_link, n);
+     PN_TRACE("    key %s -> %08x", narrow(path).c_str(), s);
+     if (!nt_success(s)) return s;
+--- a/kernel/src/nt/system.cpp
++++ b/kernel/src/nt/system.cpp
+@@ -1064,12 +1064,13 @@
+ NTSYS(NtTraceControl) {
+     const u32 code = c.arg32(0) & 0x7FFFFFFF;  // the highest bit: for a 32-bit program
+     switch (code) {
+-        case 0x0F: {  // register a provider: its handle, and that it is not enabled, but for one
++        case 0x0F: {  // register a provider and enable the RPC endpoint subscription
+             u64 out = c.arg(3);
+             if (!out || c.arg32(4) < 0xA0) return st::BUFFER_TOO_SMALL;
+-            const bool triggers = provider_of_triggers(out);
+-            *gp<u64>(out + 0x18) = handles().insert(std::make_shared<Event>(true, false), 0x1F0003);
+-            if (triggers) g_triggers = *gp<u64>(out + 0x18);
++            auto event = std::make_shared<Event>(true, false);
++            const u64 handle = handles().insert(event, 0x1F0003);
++            register_trigger_provider(out, handle, event);
++            *gp<u64>(out + 0x18) = handle;
+             if (c.arg(5)) *gp<u32>(c.arg(5)) = 0xA0;
+             return st::SUCCESS;
+         }
+@@ -1161,9 +1162,8 @@
+     PN_INFO("[trace] control code %x not supported", c.arg32(0));
+     return st::NOT_SUPPORTED;
+ }
+-// NtTraceEvent(Provider, Flags, Size, Fields). Nobody reads events, but for those that start services.
+ NTSYS(NtTraceEvent) {
+-    if (c.arg(0) && c.arg(0) == g_triggers) trigger_services(c.arg(3), c.arg32(2));
++    service_trigger_event(c.arg(0), c.arg(3), c.arg32(2));
+     return st::SUCCESS;
+ }
+ // NtQueryLicenseValue(Name, Type, Data, DataSize, ResultSize): what this edition of Windows has, from
+--- a/kernel/src/nt/triggers.cpp
 +++ b/kernel/src/nt/triggers.cpp
-@@ -0,0 +1,180 @@
+@@ -1,124 +1,178 @@
+-// Services that start when somebody looks for them. A service can have triggers in the registry, and one kind says: start when a program
+-// looks for this interface of remote procedure calls. RPC's endpoint mapper, which is asked for it, has a list of such interfaces. If
+-// the one that is asked for is on it and nobody has it yet, the mapper writes an event with its name, and who asked waits until the
+-// interface is there. On Windows the service manager reads the event. Here no events go through trace sessions, so the kernel takes this
+-// one, and has the service started.
+-//
+-// The mapper reads its list for every question. A service that is disabled is not on it: who asks then hears at once that nobody has
+-// the interface, and does not wait for a minute.
+-//
+-// Only the services that fix_service (registry.cpp) leaves their triggers start this way, and what installers add.
 +// Based on PocketNT a4116e092899abe8189bde36d00d2f7e12ea940a.
 +// The endpoint mapper consults a volatile list of RPC interfaces and writes an
 +// ETW event before waiting for the service to register. Our trace sessions don't
 +// transport events. Route only the mapper's subscription to the session host.
-+#include "triggers.hpp"
-+
+ #include "triggers.hpp"
+ 
+-#include <cstring>
 +#include <array>
 +#include <atomic>
 +#include <map>
 +#include <mutex>
 +#include <vector>
-+
-+#include "../log.hpp"
+ 
+ #include "../log.hpp"
 +#include "../object.hpp"
-+#include "../registry.hpp"
+ #include "../registry.hpp"
 +#include "../vm.hpp"
-+#include "../win32k/session.hpp"
-+
-+namespace pn {
-+namespace {
-+
+ #include "../win32k/session.hpp"
+ 
+ namespace pn {
+-
+ namespace {
+ 
+-// Microsoft-Windows-EndpointTriggerProvider. Its one event has two texts: the kind of trigger, and what it is for.
+-constexpr Guid kProvider = {0x92AAB24D, 0x4A60D9A9, 0x1F20949F, 0x883E3EED};
+-constexpr const char16_t* kInterface = u"bc90d167-9470-4139-a9ba-be0bbbf5b74d";  // RPC_INTERFACE_EVENT_GUID
 +// Microsoft-Windows-EndpointTriggerProvider and RPC_INTERFACE_EVENT_GUID, in memory order.
 +constexpr std::array<u32, 4> kProvider = {0x92aab24d, 0x4a60d9a9, 0x1f20949f, 0x883e3eed};
 +constexpr std::array<u32, 4> kRpc = {0xbc90d167, 0x41399470, 0x0bbebaa9, 0x4db7f5bb};
@@ -61,14 +151,20 @@ new file mode 100644
 +std::shared_ptr<RegNode> services, directory;
 +Index active;
 +bool dirty = true;
-+
-+u32 number(RegNode& n, const std::u16string& name) {
+ 
+ u32 number(RegNode& n, const std::u16string& name) {
+-    const RegValue* v = reg_value(n, name);
 +    const auto* v = reg_value(n, name);
-+    u32 x = 0;
+     u32 x = 0;
+-    if (v && v->data.size() >= 4) std::memcpy(&x, v->data.data(), 4);
 +    if (v && v->type == reg::REG_DWORD && v->data.size() == sizeof x) std::memcpy(&x, v->data.data(), sizeof x);
-+    return x;
-+}
-+
+     return x;
+ }
+ 
+-std::u16string until_zero(const u8* p, size_t bytes) {
+-    std::u16string s(bytes / 2, 0);
+-    std::memcpy(s.data(), p, s.size() * 2);
+-    return s.substr(0, s.find(u'\0'));
 +bool interface_name(const std::u16string& text) {
 +    if (text.size() != 36) return false;
 +    for (size_t i = 0; i < text.size(); ++i) {
@@ -78,8 +174,9 @@ new file mode 100644
 +        } else if (!(c >= u'0' && c <= u'9') && !(c >= u'A' && c <= u'F') && !(c >= u'a' && c <= u'f')) return false;
 +    }
 +    return true;
-+}
-+
+ }
+ 
+-bool disabled(RegNode& service) { return number(service, u"Start") == 4; }
 +// Trigger data and ETW strings may include the trailing UTF-16 zero.
 +std::u16string identifier(const void* data, size_t bytes) {
 +    if (bytes != 72 && bytes != 74) return {};
@@ -87,7 +184,21 @@ new file mode 100644
 +    std::memcpy(text, data, bytes);
 +    return text[36] ? std::u16string() : upcase(std::u16string(text, 36));
 +}
-+
+ 
+-// Calls f(interface) for all that this service starts for.
+-template <class F>
+-void each_interface(RegNode& service, F f) {
+-    constexpr u32 kEndpoint = 6, kStart = 1, kText = 2;  // SERVICE_TRIGGER_...
+-    Guid interface;
+-    parse_guid("{" + narrow(kInterface) + "}", interface);
+-    RegNode* triggers = reg_child(service, u"TriggerInfo");
+-    if (!triggers) return;
+-    reg_load(*triggers);
+-    for (auto& t : reg_kids(*triggers)) {
+-        const RegValue *kind = reg_value(*t, u"Guid"), *data = reg_value(*t, u"Data0");
+-        if (number(*t, u"Type") != kEndpoint || number(*t, u"Action") != kStart || number(*t, u"DataType0") != kText) continue;
+-        if (!kind || kind->data.size() != sizeof interface || std::memcmp(kind->data.data(), interface.data(), sizeof interface) || !data) continue;
+-        f(until_zero(data->data.data(), data->data.size()));
 +void collect(RegNode& service, Index& next) {
 +    if (number(service, u"Start") == 4 || !(number(service, u"Type") & 0x30)) return;
 +    RegNode* info = reg_child(service, u"TriggerInfo");
@@ -103,9 +214,22 @@ new file mode 100644
 +        if (!interface_name(id)) continue;
 +        auto& names = next[id];
 +        if (names.empty() || names.back() != service.name) names.push_back(service.name);
-+    }
-+}
-+
+     }
+ }
+ 
+-// Calls f(service, interface) for all services that start this way.
+-template <class F>
+-void each_trigger(F f) {
+-    std::shared_ptr<RegNode> services;
+-    if (!nt_success(reg_open(u"\\Registry\\Machine\\System\\CurrentControlSet\\Services", false, services))) return;
+-    for (auto& s : reg_kids(*services))
+-        if (!disabled(*s)) each_interface(*s, [&](const std::u16string& interface) { f(s->name, interface); });
+-}
+-
+-// The mapper's list. On Windows the service manager keeps it.
+-void list(const std::u16string& interface, bool wanted) {
+-    if (interface.empty() || interface.find(u'\\') != std::u16string::npos) return;
+-    std::u16string path = u"\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion";
 +bool refresh() {
 +    if (!dirty && directory && !directory->deleted) return true;
 +    if (!services && !nt_success(reg_open(u"\\Registry\\Machine\\System\\CurrentControlSet\\Services", false, services))) return false;
@@ -115,7 +239,13 @@ new file mode 100644
 +    // SystemEventsBroker clears the list when it starts, even if other services
 +    // are already waiting. Rebuild the volatile entries on the next mapper lookup.
 +    bool made;
-+    std::shared_ptr<RegNode> key;
+     std::shared_ptr<RegNode> key;
+-    for (const std::u16string& part : {std::u16string(u"NetworkServiceTriggers"), std::u16string(u"Triggers"), std::u16string(kInterface), interface}) {
+-        bool created;
+-        path += u"\\" + part;
+-        if (!nt_success(wanted ? reg_create(path, reg::OPTION_VOLATILE, u"", key, created) : reg_open(path, false, key))) return;
+-    }
+-    if (!wanted) reg_delete(*key);
 +    if (!nt_success(reg_create(kNetwork, reg::OPTION_VOLATILE, u"", key, made)) ||
 +        !nt_success(reg_create(kBase, reg::OPTION_VOLATILE, u"", key, made)) ||
 +        !nt_success(reg_create(kDirectory, reg::OPTION_VOLATILE, u"", directory, made))) return false;
@@ -126,10 +256,19 @@ new file mode 100644
 +    active.swap(next);
 +    dirty = false;
 +    return true;
-+}
-+
-+}  // namespace
-+
+ }
+ 
+ }  // namespace
+ 
+-bool provider_of_triggers(u64 registration) {
+-    if (std::memcmp(gp<u8>(registration), kProvider.data(), sizeof kProvider)) return false;
+-    // TRACE_ENABLE_INFO: enabled, for all levels and keywords, and with ENABLE_KEYWORD_0 for an event that has none.
+-    u32* info = gp<u32>(registration + 0x70);
+-    info[0] = 1, info[1] = 0xFF, info[2] = 0x40, info[3] = 0;
+-    info[4] = info[5] = ~0u, info[6] = info[7] = 0;
+-    RegistryLock lk;
+-    each_trigger([](const std::u16string&, const std::u16string& interface) { list(interface, true); });
+-    return true;
 +void register_trigger_provider(u64 data, u64 handle, const std::shared_ptr<Object>& event) {
 +    if (!handle || std::memcmp(gp<u8>(data), kProvider.data(), sizeof kProvider)) return;
 +    {
@@ -142,8 +281,12 @@ new file mode 100644
 +    std::memcpy(gp<void>(data + 0x70), enable, sizeof enable);
 +    RegistryLock lock;
 +    refresh();
-+}
-+
+ }
+ 
+-void service_set(RegNode& service, const std::u16string& name) {
+-    if (upcase(name) != u"START") return;
+-    RegistryLock lk;
+-    each_interface(service, [&](const std::u16string& interface) { list(interface, !disabled(service)); });
 +void trigger_key_changed(const RegNode& key) {
 +    if (dirty || !services) return;
 +    // Start, service removal, and changes to TriggerInfo and its numbered children.
@@ -155,8 +298,11 @@ new file mode 100644
 +        }
 +    }
 +    if (&key == directory.get() || key.parent == directory.get()) dirty = true;
-+}
-+
+ }
+ 
+-void trigger_services(u64 fields, u32 size) {
+-    if (!fields || size < 0x60) return;
+-    // {..., +0x28: EVENT_DESCRIPTOR, ..., +0x54: how many, +0x58: EVENT_DATA_DESCRIPTORs of {address, bytes, kind}}
 +void prepare_trigger_lookup(const std::u16string& path) {
 +    if (!subscription || path.size() != kDirectory.size() + 37 || path[kDirectory.size()] != u'\\') return;
 +    if (upcase(path.substr(0, kDirectory.size())) != kDirectoryUpper) return;
@@ -174,104 +320,78 @@ new file mode 100644
 +    // NtTraceEvent fields contain an array of EVENT_DATA_DESCRIPTORs at +0x58.
 +    auto& memory = AddressSpace::get();
 +    if (!fields || size < 0x60 || !memory.readable(fields, 0x60)) return;
-+    const u32 count = *gp<u32>(fields + 0x54);
-+    const u64 all = *gp<u64>(fields + 0x58);
+     const u32 count = *gp<u32>(fields + 0x54);
+     const u64 all = *gp<u64>(fields + 0x58);
 +    if (!all || count < 2 || count > 128 || !memory.readable(all, count * 16)) return;
-+    std::u16string text[2];
-+    u32 n = 0;
+     std::u16string text[2];
+     u32 n = 0;
+-    for (u32 i = 0; all && i < count && n < 2; ++i) {
 +    for (u32 i = 0; i < count && n < 2; ++i) {
-+        const u64 at = all + 16 * i;
+         const u64 at = all + 16 * i;
+-        if (*gp<u8>(at + 12) || !*gp<u32>(at + 8)) continue;  // about the provider, not of the event
+-        text[n++] = until_zero(gp<u8>(*gp<u64>(at)), *gp<u32>(at + 8));
 +        const u32 len = *gp<u32>(at + 8);
 +        if (*gp<u8>(at + 12) || !len) continue;  // skip metadata
 +        const u64 p = *gp<u64>(at);
 +        if (!p || len > 74 || !memory.readable(p, len)) return;
 +        text[n++] = identifier(gp<void>(p), len);
-+    }
+     }
+-    if (n < 2 || upcase(text[0]) != upcase(kInterface)) return;
+-    std::vector<std::u16string> found;
 +    if (n != 2 || text[0] != upcase(kType)) return;
 +    std::vector<std::u16string> wanted;
-+    {
+     {
+-        RegistryLock lk;
+-        each_trigger([&](const std::u16string& service, const std::u16string& interface) {
+-            if (upcase(interface) == upcase(text[1])) found.push_back(service);
+-        });
 +        RegistryLock lock;
 +        if (!refresh()) return;
 +        auto it = active.find(text[1]);
 +        if (it != active.end()) wanted = it->second;
-+    }
+     }
+-    for (const std::u16string& service : found) {
+-        PN_INFO("[services] somebody looks for %s of %s", narrow(text[1]).c_str(), narrow(service).c_str());
 +    for (const auto& service : wanted) {
 +        PN_INFO("[services] RPC trigger for %s", narrow(service).c_str());
-+        win32k::want_service(service);
-+    }
-+}
-+
-+}  // namespace pn
-diff --git a/kernel/src/nt/system.cpp b/kernel/src/nt/system.cpp
---- a/kernel/src/nt/system.cpp
-+++ b/kernel/src/nt/system.cpp
-@@ -20,6 +20,7 @@
- #include "../vm.hpp"
- #include "../win32k/host.hpp"
- #include "token.hpp"
-+#include "triggers.hpp"
- 
- namespace pn {
- 
-@@ -973,10 +974,13 @@
- NTSYS(NtTraceControl) {
-     const u32 code = c.arg32(0) & 0x7FFFFFFF;  // the highest bit: for a 32-bit program
-     switch (code) {
--        case 0x0F: {  // register a provider: its handle, and that it is not enabled
-+        case 0x0F: {  // register a provider and enable the RPC endpoint subscription
-             u64 out = c.arg(3);
-             if (!out || c.arg32(4) < 0xA0) return st::BUFFER_TOO_SMALL;
--            *gp<u64>(out + 0x18) = handles().insert(std::make_shared<Event>(true, false), 0x1F0003);
-+            auto event = std::make_shared<Event>(true, false);
-+            const u64 handle = handles().insert(event, 0x1F0003);
-+            register_trigger_provider(out, handle, event);
-+            *gp<u64>(out + 0x18) = handle;
-             if (c.arg(5)) *gp<u32>(c.arg(5)) = 0xA0;
-             return st::SUCCESS;
-         }
-@@ -1068,7 +1072,10 @@
-     PN_INFO("[trace] control code %x not supported", c.arg32(0));
-     return st::NOT_SUPPORTED;
+         win32k::want_service(service);
+     }
  }
--NTSYS(NtTraceEvent) { return st::SUCCESS; }
-+NTSYS(NtTraceEvent) {
-+    service_trigger_event(c.arg(0), c.arg(3), c.arg32(2));
-+    return st::SUCCESS;
-+}
- // NtQueryLicenseValue(Name, Type, Data, DataSize, ResultSize): what this edition of Windows has, from
- // the table its image keeps in ProductOptions\ProductPolicy: a header of 20 bytes, then for each value
- // its size, those of name and data, the type, flags, name and data.
-diff --git a/kernel/src/nt/registry.cpp b/kernel/src/nt/registry.cpp
---- a/kernel/src/nt/registry.cpp
-+++ b/kernel/src/nt/registry.cpp
-@@ -8,6 +8,7 @@
- #include "../vm.hpp"
- #include "accounts.hpp"
- #include "token.hpp"
-+#include "triggers.hpp"
+--- a/kernel/src/nt/triggers.hpp
++++ b/kernel/src/nt/triggers.hpp
+@@ -1,14 +1,14 @@
++// RPC endpoint service triggers. See nt/triggers.cpp.
+ #pragma once
++#include <memory>
++
+ #include "../nt.hpp"
  
  namespace pn {
  
-@@ -240,6 +241,7 @@
-     if (!nt_success(s)) return s;
-     bool open_link = (attributes_of(oa) & OBJ_OPENLINK) || (options & reg::OPTION_OPEN_LINK);
-     std::shared_ptr<RegNode> n;
-+    prepare_trigger_lookup(path);
-     s = reg_open(path, open_link, n);
-     PN_TRACE("    key %s -> %08x", narrow(path).c_str(), s);
-     if (!nt_success(s)) return s;
-diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+-// Services that start because of an event (nt/triggers.cpp).
+-// What a provider of events hands in to register, and gets back. True if services start by its events: it is told that they are wanted.
+-bool provider_of_triggers(u64 registration);
+-// An event of that provider.
+-void trigger_services(u64 fields, u32 size);
+-// A service has a new value of this name: it may be disabled now, or no longer.
+-void service_set(struct RegNode& service, const std::u16string& name);
++void register_trigger_provider(u64 data, u64 handle, const std::shared_ptr<struct Object>& provider);
++void service_trigger_event(u64 handle, u64 fields, u32 size);
++void trigger_key_changed(const struct RegNode& key);  // under RegistryLock, including journal replay
++void prepare_trigger_lookup(const std::u16string& path);
+ 
+ }  // namespace pn
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -30,6 +30,7 @@
+@@ -36,6 +36,7 @@
  #include "hostinfo.hpp"
  #include "log.hpp"
  #include "oldcpu.hpp"
 +#include "nt/triggers.hpp"
  #include "../../shell/texts.hpp"
+ #include "win32k/gpu.hpp"
  #include "win32k/session.hpp"
- 
-@@ -367,6 +368,7 @@
+@@ -376,6 +377,7 @@
  void replay();
  
  void journal(u32 op, const RegNode& n, const std::u16string& name, u32 type, const u8* data, size_t size) {
@@ -279,7 +399,7 @@ diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
      if (g_replaying || g_journal < 0) return;
      if (!persistent(n)) op |= kVolatile;
      // The host's roots (load_roots): each process that looks at them has made them itself, and crypt32 writes all of them again.
-@@ -986,7 +988,7 @@
+@@ -1058,7 +1060,7 @@
  
  // Which of Windows' services run. The rest of those that would start with the system need
  // drivers and other services that do not exist here; a program can still start them by name.
@@ -288,12 +408,13 @@ diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
  // The local session manager waits for a sign of life from the session's csrss, which is this kernel, so
  // it never says that it has started, though it answers. It may not keep the others: it starts after them.
  static void set_dword(RegNode& n, const char16_t* name, u32 value) {
-@@ -1131,13 +1133,14 @@
+@@ -1203,14 +1205,14 @@
          auto* p = reinterpret_cast<const u8*>(more.data());
          v.data.insert(v.data.begin(), p, p + more.size() * 2);
      }
--    // Without its triggers a service no longer starts because of a device, a network, a policy...
--    erase_kids_named(n, u"TRIGGERINFO");
+-    // Without its triggers a service no longer starts because of a device, a network, a policy... Those of the one that
+-    // adds packages of drivers stay: it ends when it had nothing to do for some minutes, and starts again by them (nt/triggers.cpp).
+-    if (upcase(n.name) != u"DEVICEINSTALL") erase_kids_named(n, u"TRIGGERINFO");
 +    // The RPC mapper can launch these services on demand. Keep the trigger
 +    // records from the image, including the interface IDs for its Windows build.
 +    if (!same_name(n.name, u"Schedule") && !same_name(n.name, u"sppsvc")) erase_kids_named(n, u"TRIGGERINFO");
@@ -306,87 +427,35 @@ diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
          const std::u16string system = u"LocalSystem";
          auto* p = reinterpret_cast<const u8*>(system.c_str());
          account->data.assign(p, p + system.size() * 2 + 2);
-diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
---- a/kernel/src/nt/file.cpp
-+++ b/kernel/src/nt/file.cpp
-@@ -1984,7 +1984,6 @@
-         // Event Viewer asks the service manager whether the log's service runs, and does not start it.
-         std::u16string up = upcase(sec->nt_path);
-         if (up.ends_with(u"\\EVENTVIEWER.DLL")) alpc_event_log();
--        else if (up.ends_with(u"\\TASKSCHD.DLL")) alpc_task_scheduler();
-         else if (up.ends_with(u"\\WEVTAPI.DLL") || up.ends_with(u"\\CLR.DLL")) alpc_reads_events();
-     } else {
-         sec = std::make_shared<Section>();
-diff --git a/kernel/src/nt/alpc.cpp b/kernel/src/nt/alpc.cpp
---- a/kernel/src/nt/alpc.cpp
-+++ b/kernel/src/nt/alpc.cpp
-@@ -1050,14 +1050,6 @@
- void alpc_event_log() {
-     alpc_reads_events();
-     wait_for_service(u"\\RPC Control\\eventlog");
--}
--
--// On Windows it always runs. Here it starts with the first program that has its client's DLL, which finds it through RPC's endpoint mapper
--// and would only hear that there is none.
--void alpc_task_scheduler() {
--    if (upcase(process().image_path).ends_with(u"\\SVCHOST.EXE")) return;  // it may be the one that is to start
--    if (!win32k::want_services()) return;
--    for (int i = 0; i < 1000 && !win32k::want_scheduler(); ++i) ::usleep(15000);
- }
- 
- bool PortObject::signaled(Thread*) const {
-diff --git a/kernel/src/nt/alpc.hpp b/kernel/src/nt/alpc.hpp
---- a/kernel/src/nt/alpc.hpp
-+++ b/kernel/src/nt/alpc.hpp
-@@ -38,7 +38,6 @@
- bool alpc_nsi_notify(const std::vector<u8>& ndr);
- // Starts the event log service if it does not run, and waits for it.
- void alpc_event_log();
--void alpc_task_scheduler();  // starts it and waits
- // This process can read event logs, not only write them.
- void alpc_reads_events();
- // Queues a packet on an I/O completion port (nt/iocp.cpp). wait_mutex() held.
-diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
---- a/kernel/src/win32k/window.hpp
-+++ b/kernel/src/win32k/window.hpp
-@@ -597,7 +597,8 @@
-     std::atomic<u32> reading{0};  // a program looks at the screen's pixels
-     std::atomic<u32> event_log{0};  // the event log service: 1 when a program wants it, 2 when it was started
-     std::atomic<u32> workstation{0};  // the same for the one that knows the names of the computer and its workgroup
--    std::atomic<u32> scheduler{0};    // the same for the Task Scheduler; 3 when that is done
-+    std::atomic<bool> triggers_pending{false};
-+    svector<sstring> service_requests;  // protected by UserGuard
-     std::atomic<u32> services{0};  // Windows' services: 1 when a program wants them, 2 lsass runs, 3 all started
-     std::atomic<u32> accounts{0};  // nt/accounts.cpp: kAccounts...
-     std::atomic<u32> theme{0};     // the visual style: 1 wanted, 2 being loaded, 3 done
-diff --git a/kernel/src/win32k/session.hpp b/kernel/src/win32k/session.hpp
---- a/kernel/src/win32k/session.hpp
-+++ b/kernel/src/win32k/session.hpp
-@@ -161,7 +161,7 @@
- bool want_services();
- void want_event_log();  // after want_services
- void want_workstation();
--bool want_scheduler();  // whether it runs by now
-+void want_service(const std::u16string& name);
- // Waits until the desktop's visual style is loaded, which the host has UXInit.dll do when a program
- // first looks for it. Without a theme in the image it does nothing.
- void want_theme();
-diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
-@@ -1101,7 +1101,7 @@
+@@ -1190,7 +1190,7 @@
      const char* path = write_file ? std::getenv("POCKETNT_SCREEN") : nullptr;
      auto* h = reinterpret_cast<FrameHeader*>(g_frame);
      u64 written = 0, last_reap = 0, last_drawn = 0;
--    pid_t loader = -1, lsass = -1, logon = -1, scheduler = -1;
+-    pid_t loader = -1, lsass = -1, logon = -1, scheduler = -1, manager = -1, present = -1;
 +    pid_t loader = -1, lsass = -1, logon = -1;
      bool unwritten = false;
      Outside outside;
      ShellKeeper keeper;
-@@ -1301,13 +1301,16 @@
+@@ -1412,27 +1412,16 @@
              StartupSpan launch("workstation-launch", startup_services_enabled(), "sc.exe");
              launch.child(run_program("r\t--no-console\t--system\tsc.exe\tstart\tLanmanWorkstation", true));
          }
+-        // Who had such a program before most likely starts one again, and then it is to be there for the first one.
+-        if (static bool looked = false; !looked && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
+-            looked = true;
+-            if (has_translations()) want_translations();
+-        }
+-        if (display().translations == 1 && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
+-            display().translations = 2;
+-            make_folders(u"\\??\\C:\\Windows\\XtaCache");  // it makes none, and ends without
+-            run_program("r\t--no-console\t--system\tsc.exe\tstart\tXtaCache", true);
+-        }
+-        if (display().triggered && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
+-            run_program("r\t--no-console\t--system\tsc.exe\tstart\t" + narrow(display().service), true);
+-            display().triggered = 0;
+-        }
 -        if (display().scheduler == 1 && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
 -            display().scheduler = 2;
 -            scheduler = run_program("r\t--no-console\t--system\tnet.exe\tstart\tSchedule", true);  // ends when the service runs
@@ -407,16 +476,18 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
          }
          if (logon > 0 && !host_process_alive(logon)) {
              logon = -1;
-@@ -1323,7 +1326,7 @@
+@@ -1448,9 +1437,7 @@
          }
          // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
          if (!dirty.empty()) ::usleep(static_cast<useconds_t>(std::clamp<i64>(8000 - (now_us() - began), 1000, 8000)));
--        ev->wait(seen, display().theme == 2 || display().services == 2 || logon > 0 || scheduler > 0 ? 10 : unwritten && path ? 50 : asleep ? 1000 : 250);
+-        else if (held) ::usleep(1000);  // not at once again for each thing that a program draws
+-        const u64 most = display().theme == 2 || display().services == 2 || logon > 0 || scheduler > 0 || manager > 0 || present > 0 ? 10 : unwritten && path ? 50 : asleep ? 1000 : 250;
+-        ev->wait(seen, blank ? std::min(blank, most) : most);
 +        ev->wait(seen, display().theme == 2 || display().services == 2 || logon > 0 || display().triggers_pending ? 10 : unwritten && path ? 50 : asleep ? 1000 : 250);
      }
  }
  
-@@ -1608,10 +1611,16 @@
+@@ -1758,10 +1745,16 @@
      if (display().workstation.compare_exchange_strong(none, 1)) display().ev.notify_all();
  }
  
@@ -436,4 +507,38 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
 +    display().ev.notify_all();
  }
  
- void want_event_log() {
+ void want_service(const std::u16string& name) {
+--- a/kernel/src/win32k/session.hpp
++++ b/kernel/src/win32k/session.hpp
+@@ -164,13 +164,7 @@
+ bool want_services();
+ void want_event_log();  // after want_services
+ void want_workstation();
+-void want_translations();
+-bool has_translations();
+-bool want_scheduler();  // whether it runs by now
+-void want_service(const std::u16string& name);  // one that has a trigger (nt/triggers.cpp)
+-void user_manager_starts();
+-bool user_manager_ready();  // it does not start just now
+-bool want_user_manager();   // whether it runs by now
++void want_service(const std::u16string& name);
+ // Waits until the desktop's visual style is loaded, which the host has UXInit.dll do when a program
+ // first looks for it. Without a theme in the image it does nothing.
+ void want_theme();
+--- a/kernel/src/win32k/window.hpp
++++ b/kernel/src/win32k/window.hpp
+@@ -645,12 +645,8 @@
+     std::atomic<u32> reading{0};  // a program looks at the screen's pixels
+     std::atomic<u32> event_log{0};  // the event log service: 1 when a program wants it, 2 when it was started
+     std::atomic<u32> workstation{0};  // the same for the one that knows the names of the computer and its workgroup
+-    std::atomic<u32> translations{0};  // the same for the one that keeps translated code
+-    std::atomic<u32> scheduler{0};    // the same for the Task Scheduler; 3 when that is done
+-    std::atomic<u32> sign_in{0};      // the same for the User Manager
+-    std::atomic<u32> triggered{0};    // `service` is to start
+-    char16_t service[128];
+-    std::atomic<u32> user_manager{0};  // 1 when that service starts, 2 while it is told who is logged on, then 0
++    std::atomic<bool> triggers_pending{false};
++    svector<sstring> service_requests;  // protected by UserGuard
+     std::atomic<u32> services{0};  // Windows' services: 1 when a program wants them, 2 lsass runs, 3 all started
+     std::atomic<u32> accounts{0};  // nt/accounts.cpp: kAccounts...
+     std::atomic<u32> logged_on{0};  // 1 when the service that knows the sessions has been told of the user

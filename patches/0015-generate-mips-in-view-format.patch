@@ -1,6 +1,6 @@
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -975,6 +975,7 @@
+@@ -1058,6 +1058,7 @@
      u32 width(u32 mip) const { return std::max(1u, is.width >> mip); }
      u32 height(u32 mip) const { return std::max(1u, is.height >> mip); }
      u32 depth(u32 mip) const { return std::max(1u, is.depth >> mip); }
@@ -8,16 +8,37 @@
  };
  struct Buffer {
      Place at;
-@@ -2648,7 +2649,7 @@
+@@ -3182,28 +3183,7 @@
      vkCmdCopyBufferToImage(g_cmd, buffer, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
  }
  
+-// Between three 32-bit numbers of the program and the four that the image has (g_no_rgb32).
+-void transfer_padded(const TransferCmd& k, const Image& im, bool up) {
+-    auto [buffer, p] = scratch(u64(k.w) * k.h * k.d * 16, up ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+-    VkBufferImageCopy r = region(k, im);
+-    r.bufferOffset = r.bufferRowLength = r.bufferImageHeight = 0;
+-    std::vector<std::function<void()>> trash;
+-    if (!up) {
+-        vkCmdCopyImageToBuffer(g_cmd, im.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &r);
+-        trash.swap(g_now->trash);  // the buffer is in it, and flush() may already start this submission anew
+-        flush_and_wait();
+-    }
+-    auto* ours = static_cast<u8*>(p);
+-    for (u32 z = 0; z < k.d; ++z)
+-        for (u32 y = 0; y < k.h; ++y) {
+-            u8* theirs = g_arenas[k.at.arena].map + k.at.offset + u64(z) * k.slice_pitch + u64(y) * k.row_pitch;
+-            for (u32 x = 0; x < k.w; ++x, ours += 16, theirs += 12) memcpy(up ? ours : theirs, up ? theirs : ours, 12);
+-        }
+-    if (up) vkCmdCopyBufferToImage(g_cmd, buffer, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+-    for (auto& f : trash) f();
+-}
+-
 -void create_image(const ImageCmd& c) {
 +std::shared_ptr<Image> allocate_image(const ImageCmd& c) {
      auto im = std::make_shared<Image>();
      im->is = c;
-     im->format = format_of(c.format);
-@@ -2656,7 +2657,7 @@
+     im->format = image_format(c.format);
+@@ -3211,7 +3191,7 @@
      if (!im->vk()) im->deep = im->format.depth != VK_FORMAT_UNDEFINED;
      if (!im->vk()) {
          log("[gpu] an image of format %u", c.format);
@@ -26,7 +47,7 @@
      }
      VkImageCreateInfo i{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
      // Adreno's driver 512.615 spoils an image that a pass goes on drawing on, all but its first tile, if views may have other formats: often
-@@ -2692,7 +2693,7 @@
+@@ -3247,7 +3227,7 @@
      }
      if (VkResult r = vkCreateImage(g_dev, &i, nullptr, &im->image)) {
          log("[gpu] an image of format %u, %ux%u, bind %x cannot be made (%d)", c.format, c.width, c.height, c.bind, r);
@@ -35,7 +56,7 @@
      }
      VkMemoryRequirements r;
      vkGetImageMemoryRequirements(g_dev, im->image, &r);
-@@ -2724,7 +2725,21 @@
+@@ -3279,7 +3259,21 @@
          barrier();
          g_dirty = true;
      }
@@ -58,7 +79,7 @@
  }
  
  VkImage temporary_color_image(u32 format, u32 width, u32 height, u32 samples) {
-@@ -2736,14 +2751,8 @@
+@@ -3291,14 +3285,8 @@
      c.mips = c.layers = 1;
      c.samples = samples;
      c.bind = 0x20;
@@ -75,7 +96,7 @@
  }
  
  void resolve_image(const CopyImageCmd& k) {
-@@ -2778,13 +2787,8 @@
+@@ -3333,13 +3321,8 @@
      g_dirty = true;
  }
  
@@ -91,7 +112,7 @@
          VkImageBlit b{};
          b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, first, layers};
          b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, first, layers};
-@@ -2803,6 +2807,58 @@
+@@ -3358,6 +3341,58 @@
      });
  }
  
@@ -150,7 +171,7 @@
  static std::shared_ptr<Image> g_resolve_image;
  
  static Image* resolve_target(const Image& im) {
-@@ -2810,10 +2866,8 @@
+@@ -3365,10 +3400,8 @@
          g_resolve_image->is.width != im.is.width || g_resolve_image->is.height != im.is.height) {
          if (g_resolve_image) drop_image(g_resolve_image);
          ImageCmd r = im.is;

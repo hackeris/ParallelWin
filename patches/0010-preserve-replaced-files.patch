@@ -1,6 +1,6 @@
 --- a/kernel/src/nt.hpp
 +++ b/kernel/src/nt.hpp
-@@ -93,6 +93,7 @@
+@@ -94,6 +94,7 @@
  constexpr NTSTATUS FILE_IS_A_DIRECTORY = 0xC00000BA;
  constexpr NTSTATUS NOT_SUPPORTED = 0xC00000BB;
  constexpr NTSTATUS NOT_SAME_DEVICE = 0xC00000D4;
@@ -10,7 +10,7 @@
  constexpr NTSTATUS DIRECTORY_NOT_EMPTY = 0xC0000101;
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -51,16 +51,28 @@
+@@ -53,16 +53,28 @@
  NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& f, u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info,
                      bool& completed);
  
@@ -44,7 +44,7 @@
  }
  
  std::shared_ptr<File> make_fd_file(int fd, bool owns, Device dev) {
-@@ -786,13 +798,19 @@
+@@ -827,13 +839,19 @@
              };
              set(t[0], b.LastAccessTime);
              set(t[1], b.LastWriteTime);
@@ -65,7 +65,7 @@
              struct stat sb;
              std::error_code ec;
              if ((fl & 0x11) == 1 && !f->directory && !f->link && !f->host_path.empty() && stat(f->host_path.c_str(), &sb) == 0 &&
-@@ -843,19 +861,32 @@
+@@ -898,27 +916,34 @@
          case 11:
          case 72: {  // FileLinkInformation(Ex)
              const bool link = cls == 11 || cls == 72, ex = cls == 65 || cls == 72;
@@ -96,11 +96,21 @@
              ResolvedPath rp;
              s = resolve_nt_path(name, rp);
              if (!nt_success(s)) return s;
+-            // The file itself is not in the way of its own name in another case. The new name is spelled as it is asked for.
+-            while (name.ends_with(u'\\')) name.pop_back();
+-            const std::u16string asked = name.substr(name.find_last_of(u"\\/") + 1);
+-            auto is_asked = [&](const std::string& host) { return fold(widen(base_name(host))) == fold(asked); };
+-            const bool itself = !link && (rp.exists || rp.link) && is_asked(f->host_path) && same_entry(rp.host, f->host_path);
+-            std::string named = is_asked(rp.host) ? rp.host.substr(0, rp.host.rfind('/') + 1) + narrow(asked) : rp.host;
+-            if ((rp.exists || rp.link) && !replace && !itself) return st::OBJECT_NAME_COLLISION;
+-            if (rp.exists && !rp.link && !itself && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
 +            if (!path_names_open_file(*f)) return st::FILE_RENAMED;
-             if ((rp.exists || rp.link) && !replace) return st::OBJECT_NAME_COLLISION;
-             if (rp.exists && !rp.link && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
++            if ((rp.exists || rp.link) && !replace) return st::OBJECT_NAME_COLLISION;
++            if (rp.exists && !rp.link && rp.host != f->host_path && !file_can_be_replaced(rp.host)) return st::ACCESS_DENIED;
              if (link) {
-@@ -1199,6 +1230,7 @@
+                 s = rp.exists && rp.host == f->host_path ? st::SUCCESS : another_name(f->host_path, rp.host);
+                 if (!nt_success(s)) return s;
+@@ -1274,6 +1299,7 @@
      ResolvedPath rp;
      s = resolve_nt_path(path, rp);
      if (!nt_success(s)) return s;

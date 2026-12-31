@@ -1,8 +1,6 @@
-diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
-index 7c39d25..caa2704 100644
 --- a/kernel/src/win32k/dc.cpp
 +++ b/kernel/src/win32k/dc.cpp
-@@ -99,6 +99,23 @@ static void set_origin(Dc& d) {
+@@ -104,6 +104,23 @@
      }
  }
  
@@ -26,15 +24,20 @@ index 7c39d25..caa2704 100644
  std::shared_ptr<Dc> dc_get(u64 hdc) {
      auto d = gdi_get_as<Dc>(hdc, GDI_DC);
      if (!d) return nullptr;
-@@ -117,13 +134,17 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
+@@ -121,17 +138,18 @@
+             base.push_back(Rect{0, 0, screen()->width, screen()->height});
              d->wide = screen()->width;
          } else if (w) {
-             Window* t = w->top();
--            ensure_surface(t);
+-            Window* t = w->canvas();
+-            // Nothing can be drawn on a window that does not show, and many never do: its picture is made when it shows.
+-            if (really_visible(w)) ensure_surface(t);
++            Window* t = w->top();
 +            const u64 deferred = !t->surf && !really_visible(t) ? t->hwnd : 0;
 +            if (!deferred) ensure_surface(t);
              gen = layout_generation();
--            if (!d->surface || d->surface->external != t->surf || d->surface->width != t->surf_w) {
+-            if (!t->surf) {
+-                d->surface = gdi_get_as<Bitmap>(stock_object(21), GDI_BITMAP);  // the least there is, as in a new memory DC
+-            } else if (!d->surface || d->surface->external != t->surf || d->surface->width != t->surf_w) {
 +            const Point size = window_surface_size(t);
 +            if (!d->surface || d->surface->external != t->surf || d->surface->deferred_window != deferred ||
 +                d->surface->width != size.x || d->surface->height != size.y) {
@@ -48,7 +51,7 @@ index 7c39d25..caa2704 100644
              }
              d->top_x = t->rect().left;
              d->top_y = t->rect().top;
-@@ -133,7 +154,7 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
+@@ -141,7 +159,7 @@
              d->wide = r.width();
              if (!t->own_picture)
                  base = intersect_with(shifted(visible_region(w, d->whole, d->clip_children, d->clip_siblings), -d->top_x, -d->top_y),
@@ -57,11 +60,9 @@ index 7c39d25..caa2704 100644
          }
      } else if (d->surface) {
          base.push_back(Rect{0, 0, d->surface->width, d->surface->height});
-diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
-index 648fc03..b6d10f4 100644
 --- a/kernel/src/win32k/gdi.hpp
 +++ b/kernel/src/win32k/gdi.hpp
-@@ -43,6 +43,7 @@ struct Bitmap : GdiObject {
+@@ -43,6 +43,7 @@
      u16 bpp = 32, planes = 1;
      std::vector<u32> pixels;
      u32* external = nullptr;  // pixels kept elsewhere: a window's surface
@@ -69,24 +70,23 @@ index 648fc03..b6d10f4 100644
      // A DIB section: its pixels are the program's memory. 32-bit ones are drawn on in place;
      // others through `pixels`, read (load) before and written back (store) after.
      u64 dib_bits = 0;
-@@ -53,7 +54,11 @@ struct Bitmap : GdiObject {
+@@ -58,8 +59,11 @@
      void load();
      void store(i32 top, i32 bottom);
      u64 selected_into = 0;  // HDC
 -    u32* bits() { return external ? external : pixels.data(); }
+-    u8* dib_row(i32 y) const { return gp<u8>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride); }  // from the top
 +    void attach_window_pixels();
 +    u32* bits() {
 +        if (deferred_window) attach_window_pixels();
 +        return external ? external : pixels.data();
 +    }
      u32* row(i32 y) {
-         if (dib_bits && !shadow) return gp<u32>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride);
+         if (dib_bits && !shadow) return reinterpret_cast<u32*>(dib_row(y));
          return bits() + size_t(y) * width;
-diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
-index 7ed9a6d..c77df35 100644
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
-@@ -423,10 +423,12 @@ MinMaxInfo min_max_info(Call& c, Window* w) {
+@@ -444,10 +444,12 @@
  
  // ---- surfaces and z-order -----------------------------------------------------------------
  
@@ -102,8 +102,6 @@ index 7ed9a6d..c77df35 100644
      if (t->surf && t->surf_w == cx && t->surf_h == cy) return;
      const bool trace = startup_counting();
      char detail[96]{};
-diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
-index 47cf4de..57c60c5 100644
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
 @@ -10,6 +10,7 @@
@@ -114,7 +112,7 @@ index 47cf4de..57c60c5 100644
  
  // ---- atoms (atom.cpp) ---------------------------------------------------------------------
  
-@@ -190,6 +191,7 @@ void each_descendant(Window* w, F&& f) {
+@@ -219,6 +220,7 @@
      }
  }
  Window* window_from_point(i32 x, i32 y, bool all = false);

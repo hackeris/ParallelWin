@@ -1,8 +1,6 @@
-diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
-index 5c06489..bbc119e 100644
 --- a/kernel/src/fs.cpp
 +++ b/kernel/src/fs.cpp
-@@ -215,8 +215,9 @@ static bool device_name(const std::u16string& name, std::u16string& dev) {
+@@ -241,8 +241,9 @@
      return false;
  }
  
@@ -13,23 +11,23 @@ index 5c06489..bbc119e 100644
      std::u16string p = nt_in;
      for (auto& c : p)
          if (c == u'/') c = u'\\';
-@@ -352,6 +353,7 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct
-                 out.parent_exists = k + 1 == comps.size();
+@@ -387,6 +388,7 @@
+                 }
                  return out.parent_exists ? st::SUCCESS : st::OBJECT_PATH_NOT_FOUND;
              }
 +            if (requested_leaf && k + 1 == comps.size() && name != real) *requested_leaf = dir + "/" + name;
              cur = dir + "/" + real;
              have_parent = false;
              if (check_components || k + 1 == comps.size()) found = lstat(cur.c_str(), &sb) == 0;
-diff --git a/kernel/src/fs.hpp b/kernel/src/fs.hpp
-index d823e4c..5671550 100644
 --- a/kernel/src/fs.hpp
 +++ b/kernel/src/fs.hpp
-@@ -48,7 +48,10 @@ struct ResolvedPath {
+@@ -52,9 +52,10 @@
  
  // If out.exists, info receives the metadata of the resolved host file.
  // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
 -NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info = nullptr);
+-// Makes a folder and those it is in, if they are not there in any case.
+-void make_folders(const std::u16string& nt);
 +// If the final component matched a different spelling, optionally return the
 +// path using the requested spelling and the already resolved parent.
 +NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info = nullptr,
@@ -37,11 +35,9 @@ index d823e4c..5671550 100644
  // Links that Windows' programs make, junctions and symbolic links, are symbolic links of the host's, so that it follows them.
  // Those of the host's own are not shown as links. What tells them apart is the way the target is written: "//x" is a junction
  // to /x, "///x" a symbolic link to it, "./x" a relative one; one to a directory ends with a slash.
-diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index a48430e..d83e561 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -13,6 +13,7 @@
+@@ -12,6 +12,7 @@
  #include <unistd.h>
  
  #include <algorithm>
@@ -49,7 +45,7 @@ index a48430e..d83e561 100644
  #include <limits>
  
  #include "../debug.hpp"
-@@ -52,13 +53,15 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& f, u32 code, u64 in, u
+@@ -55,12 +56,14 @@
  
  // An open descriptor survives a rename. The remembered path can already
  // name a different file, especially on a drive that the host also edits.
@@ -62,13 +58,12 @@ index a48430e..d83e561 100644
 +           lstat(path.c_str(), &named) == 0 &&
             opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
  }
- 
-+static bool path_names_open_file(const File& file) { return path_names_open_file(file, file.host_path); }
 +
++static bool path_names_open_file(const File& file) { return path_names_open_file(file, file.host_path); }
+ 
  File::~File() {
      if (sock) afd_closed(*this);
-     if (directory && state && !whole) notify_cancel(*this, 0, nullptr, true);
-@@ -123,11 +126,13 @@ static std::string base_name(const std::string& p) {
+@@ -123,11 +126,13 @@
  constexpr char kAttributes[] = "user.nt.attributes";
  constexpr u32 kKeptAttributes = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x2000;  // read-only, hidden, system, archive, temporary, not indexed
  
@@ -84,10 +79,12 @@ index a48430e..d83e561 100644
      else {
          a = type ? type : FILE_ATTRIBUTE_ARCHIVE;
          std::string name = base_name(path);
-@@ -151,6 +156,21 @@ static bool set_attributes(const std::string& path, u32 a) {
+@@ -151,6 +156,21 @@
+     // Only FSCTL_SET_SPARSE changes this one.
+     if (u32 was = 0; getxattr(path.c_str(), kAttributes, &was, sizeof was) == sizeof was) a |= was & FILE_ATTRIBUTE_SPARSE_FILE;
      return setxattr(path.c_str(), kAttributes, &a, sizeof a, 0) == 0;
- }
- 
++}
++
 +static bool set_attributes(const File& file, u32 a) {
 +    a &= kKeptAttributes;
 +    if (fsetxattr(file.fd, kAttributes, &a, sizeof(a), 0) == 0) return true;
@@ -101,12 +98,10 @@ index a48430e..d83e561 100644
 +    PN_TRACE("    file attributes %#x could not be set: %s", a, std::strerror(error));
 +    errno = error;
 +    return false;
-+}
-+
+ }
+ 
  struct BasicInfo {
-     u64 CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
-     u32 FileAttributes, pad;
-@@ -629,7 +649,8 @@ static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written)
+@@ -645,7 +665,8 @@
              return s;
          }
          case 22: {  // FileStreamInformation {next, name's bytes, size, allocated, name}: a file has the one without a name, a directory none
@@ -116,10 +111,35 @@ index a48430e..d83e561 100644
              constexpr char16_t name[] = u"::$DATA";
              constexpr u32 bytes = sizeof name - 2;
              if (len < 24) return st::INFO_LENGTH_MISMATCH;
-@@ -728,6 +749,61 @@ NTSYS(NtQueryInformationFile) {
+@@ -760,31 +781,59 @@
      return s;
  }
  
+-// Whether both paths are one entry of one directory, to which a link may lead.
+-static bool same_entry(const std::string& a, const std::string& b) {
+-    struct stat x, y;
+-    auto same = [&] { return x.st_dev == y.st_dev && x.st_ino == y.st_ino; };
+-    if (lstat(a.c_str(), &x) != 0 || lstat(b.c_str(), &y) != 0 || !same()) return false;
+-    const std::string in_a = a.substr(0, a.rfind('/') + 1), in_b = b.substr(0, b.rfind('/') + 1);
+-    return stat(in_a.c_str(), &x) == 0 && stat(in_b.c_str(), &y) == 0 && same();
+-}
+-
+-// Gives a file its own name in another case. In Android's shared storage both are one name, and it takes a third one in between.
+-static int respell(const std::string& from, const std::string& to) {
+-    struct stat sb;
+-    if (from == to || lstat(to.c_str(), &sb) != 0) return rename(from.c_str(), to.c_str());
+-    std::string via = to;
+-    do via.insert(to.rfind('/') + 1, "~");
+-    while (lstat(via.c_str(), &sb) == 0);
+-    if (rename(from.c_str(), via.c_str()) != 0) return -1;
+-    if (rename(via.c_str(), to.c_str()) == 0) {
+-        unlink(via.c_str());  // renaming one name of a file to another does nothing
+-        return 0;
+-    }
+-    const int e = errno;
+-    rename(via.c_str(), from.c_str());
+-    errno = e;
+-    return -1;
 +// Some shared file systems resolve either spelling in lstat(). Check the
 +// directory entries to distinguish that alias from two actual hard links.
 +enum class CaseAlias { None, AlreadySpelled, ChangeSpelling };
@@ -173,12 +193,10 @@ index a48430e..d83e561 100644
 +        return error;
 +    }
 +    return st::OBJECT_NAME_COLLISION;
-+}
-+
+ }
+ 
  // A second name for a file. Android does not let apps have hard links, so there it becomes a copy.
- static NTSTATUS another_name(const std::string& from, const std::string& to) {
-     struct stat sb;
-@@ -780,11 +856,7 @@ NTSYS(NtSetInformationFile) {
+@@ -839,11 +888,7 @@
              };
              set(t[0], b.LastAccessTime);
              set(t[1], b.LastWriteTime);
@@ -191,7 +209,7 @@ index a48430e..d83e561 100644
              if (t[0].tv_nsec != UTIME_OMIT || t[1].tv_nsec != UTIME_OMIT) futimens(f->fd, t);
              break;
          }
-@@ -866,20 +938,40 @@ NTSYS(NtSetInformationFile) {
+@@ -939,26 +984,41 @@
                  name = dir.nt_path + u"\\" + name;
              }
              ResolvedPath rp;
@@ -222,8 +240,14 @@ index a48430e..d83e561 100644
                  break;
              }
 -            journal(f->host_path, kOldName);
--            if (rename(f->host_path.c_str(), rp.host.c_str()) != 0) return errno_status(errno);
--            journal(rp.host, kNewName);
+-            if (itself) {
+-                if (respell(f->host_path, named) != 0) return errno_status(errno);
+-            } else {
+-                if (rename(f->host_path.c_str(), rp.host.c_str()) != 0) return errno_status(errno);
+-                if (named != rp.host && rename(rp.host.c_str(), named.c_str()) != 0) named = rp.host;
+-            }
+-            journal(named, kNewName);
+-            f->host_path = named;
 +            if (case_only) rp.host = std::move(requested_leaf);
 +            if ((alias == CaseAlias::None || alias == CaseAlias::ChangeSpelling)) journal(f->host_path, kOldName);
 +            if (alias == CaseAlias::ChangeSpelling) {
@@ -235,6 +259,7 @@ index a48430e..d83e561 100644
 +                if (renamed != 0) return errno_status(errno);
 +            }
 +            if ((alias == CaseAlias::None || alias == CaseAlias::ChangeSpelling)) journal(rp.host, kNewName);
-             f->host_path = rp.host;
++            f->host_path = rp.host;
              f->nt_path = name;
              break;
+         }

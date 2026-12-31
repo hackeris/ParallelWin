@@ -1,7 +1,6 @@
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -407,6 +407,7 @@
+@@ -404,6 +404,7 @@
      u64 dispatched;
      u64 resuming;
      u64 restored;
@@ -9,7 +8,7 @@ diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
  };
  
  namespace {
-@@ -420,7 +421,7 @@
+@@ -417,7 +418,7 @@
      ExplorerEvent events[kTraceCapacity];
  };
  
@@ -18,7 +17,7 @@ diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
  
  std::atomic<ExplorerTrace*> active_explorer_trace{nullptr};
  
-@@ -441,7 +442,7 @@
+@@ -438,7 +439,7 @@
      if (mapping == MAP_FAILED) return nullptr;
  
      auto* trace = new (mapping) ExplorerTrace;
@@ -27,7 +26,7 @@ diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
      trace->realtime = timestamp(CLOCK_REALTIME);
      trace->monotonic = timestamp(CLOCK_MONOTONIC);
      trace->claimed = 0;
-@@ -492,6 +493,10 @@
+@@ -489,6 +490,10 @@
          event->tid = static_cast<u32>(c.th->tid);
          event->number = ssn;
          if (name) std::strncpy(event->name, name, sizeof(event->name) - 1);
@@ -38,7 +37,7 @@ diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
          __atomic_store_n(&event->began, timestamp(CLOCK_MONOTONIC), __ATOMIC_RELEASE);
      }
  
-@@ -538,6 +543,9 @@
+@@ -556,6 +561,9 @@
      if (ssn & 0x1000) win32k::show_composition(true);
      if (user) {
          if (c.th && !c.th->win32) win32k::thread_attach(c);
@@ -46,12 +45,11 @@ diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
 +        ExplorerMessageTimer lock_time(c, &ExplorerMessage::user_lock);
 +#endif
          win32k::user_lock_for(ssn);
-     }
-     if (s.fn) {
-diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
+         // What a service draws on a window comes after a frame that was presented to it before and that the GPU still draws.
+         if (win32k::frame_coming(c, s.name)) win32k::user_unlock(), win32k::frames_shown(), win32k::user_lock_for(ssn);
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -28,6 +28,33 @@
+@@ -39,6 +39,33 @@
  struct ExplorerEvent;
  #ifdef __OHOS__
  u64 explorer_trace_time();
@@ -85,12 +83,11 @@ diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
  void trace_explorer_bridge(ExplorerEvent* event, u64 trapped, u64 dispatched, u64 resuming);
  #endif
  void dispatch_syscall(u32 ssn, Call& c, ExplorerEvent** sample = nullptr);
-diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
 --- a/kernel/src/thread.hpp
 +++ b/kernel/src/thread.hpp
-@@ -97,11 +97,16 @@
+@@ -116,11 +116,16 @@
  std::shared_ptr<Process> process_ref();
- extern thread_local Thread* t_self;
+ extern constinit thread_local Thread* t_self;
  
 +struct ExplorerMessage;
 +
@@ -103,12 +100,11 @@ diff --git a/kernel/src/thread.hpp b/kernel/src/thread.hpp
 +    ExplorerMessage* explorer_message = nullptr;
 +#endif
  
-     u64& x(int i) { return reinterpret_cast<u64*>(uc->uc_mcontext.regs)[i]; }
-     u64 sp() const { return uc->uc_mcontext.sp; }
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
+     u64& result() { return uc_result(uc); }
+     u64 sp() const { return uc_sp(uc); }
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -589,6 +589,9 @@
+@@ -266,13 +266,24 @@
      th->callouts.push_back(&co);
      u32 locked = win32k::user_unlock_all();  // user code runs without the user lock
      ucontext_t* call = th->in_call.exchange(nullptr);  // it is in its program for as long
@@ -117,8 +113,7 @@ diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
 +#endif
      if (sigsetjmp(co.back, 1) == 0) {
          set_signal_stack(th->callout_stacks[depth]);
-         u64 regs[33] = {};
-@@ -600,7 +603,15 @@
+         cpu_enter_callback(c, sp);
      }
      ENTER_HOST();
      th->in_call.store(call);
@@ -134,7 +129,7 @@ diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
      th->callouts.pop_back();
      if (out) *out = std::move(co.out);
      return co.status;
-@@ -660,6 +671,9 @@
+@@ -331,12 +342,23 @@
      Thread::Callout co;
      th->callouts.push_back(&co);
      u32 locked = win32k::user_unlock_all();  // user code runs without the user lock
@@ -143,9 +138,7 @@ diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
 +#endif
      if (sigsetjmp(co.back, 1) == 0) {
          set_signal_stack(th->callout_stacks[depth]);
-         u64 regs[33] = {};
-@@ -687,7 +701,15 @@
-         pn_enter(regs);
+         cpu_enter_function(c, fn, args);
      }
      ENTER_HOST();
 +#ifdef __OHOS__
@@ -160,10 +153,9 @@ diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
      th->callouts.pop_back();
      u64 r = 0;
      if (co.out.size() >= 8) std::memcpy(&r, co.out.data(), 8);
-diff --git a/kernel/src/win32k/message.cpp b/kernel/src/win32k/message.cpp
 --- a/kernel/src/win32k/message.cpp
 +++ b/kernel/src/win32k/message.cpp
-@@ -440,7 +440,14 @@
+@@ -491,7 +491,14 @@
          }
          u32 seen = q.ev.seq.load();
          u32 depth = user_unlock_all();

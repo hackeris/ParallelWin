@@ -1,6 +1,6 @@
 --- a/kernel/src/boot.cpp
 +++ b/kernel/src/boot.cpp
-@@ -650,7 +650,7 @@
+@@ -703,7 +703,7 @@
      g_ntdll.KiUserEmulationDispatcher = pe_export(nb, "KiUserEmulationDispatcher");
      g_ntdll.LdrSystemDllInitBlock = pe_export(nb, "LdrSystemDllInitBlock");
      if (!g_ntdll.LdrInitializeThunk || !g_ntdll.RtlUserThreadStart) fatal("ntdll.dll lacks its entry points");
@@ -9,7 +9,7 @@
      if (g_wow) {
          auto other = open_image_section(u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll", s);
          if (!other || !nt_success(s = map_image(other, g_ntdll32))) fatal("cannot map the 32-bit ntdll.dll (0x%x)", s);
-@@ -921,6 +921,9 @@
+@@ -980,6 +980,9 @@
          child_report_ready(p, pp, th->tid);
          StartupSpan resume("child-wait-resume", program != nullptr, program ? program : "");
          child_wait_resume();
@@ -17,8 +17,8 @@
 +        finish_child_syscalls();
 +#endif
      }
-     run_initial_thread(th.get(), ctx);
- }
+     console_watch();
+     trap_thread_init(th.get());
 --- /dev/null
 +++ b/kernel/src/child_stubs.hpp
 @@ -0,0 +1,64 @@
@@ -88,7 +88,7 @@
 +}  // namespace pn
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
-@@ -881,6 +881,7 @@
+@@ -917,6 +917,7 @@
              if (!write) a.bytes.resize(size);
              a.a[0] = as.copy_guest(q.a[0], write ? q.bytes.data() : a.bytes.data(), size, write);
              if (!write) a.bytes.resize(a.a[0]);
@@ -109,7 +109,7 @@
  #include <fcntl.h>
  #include <sys/mman.h>
  #endif
-@@ -72,6 +74,13 @@
+@@ -75,6 +77,13 @@
  // Separate tables for ntdll, win32u and the WOW64 Win32k thunks. Signal
  // handlers can read a table after its guest instructions have been replaced.
  std::atomic<const BoundStubs*> g_patched[3];
@@ -123,7 +123,7 @@
  #endif
  }  // namespace
  
-@@ -399,6 +408,29 @@
+@@ -402,6 +411,29 @@
      if (!direct.empty()) leaf_stubs_ready.store(true, std::memory_order_release);
  }
  
@@ -153,7 +153,7 @@
  void bind_wow64win_syscalls(u64 base, const ImageInfo& image) {
      constexpr size_t wow64win = 2;
      if (image.machine != IMAGE_FILE_MACHINE_ARM64 || g_patched[wow64win].load(std::memory_order_acquire)) return;
-@@ -442,7 +474,7 @@
+@@ -445,7 +477,7 @@
  
  #endif
  
@@ -162,7 +162,7 @@
  #ifdef __OHOS__
      Stubs sites;
  #endif
-@@ -477,18 +509,19 @@
+@@ -480,18 +512,19 @@
      });
  #ifdef __OHOS__
      if (!total) fatal("no ARM64 NT service stubs in %s", image_name);
@@ -187,7 +187,7 @@
      // Resolve names and service numbers from the native view. The x64
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -20,7 +20,7 @@
+@@ -21,7 +21,7 @@
  };
  
  // Binds every Nt* export of a loaded image that is a system call stub.
@@ -196,7 +196,7 @@
  
  // Windows' DLLs call a service with svc #number, which the seccomp filter of trap.cpp turns into a signal. Where Linux does not pass
  // every one to the filter, map_image() makes them hvc #number, which no program may use, so that it faults.
-@@ -32,6 +32,9 @@
+@@ -33,6 +33,9 @@
  constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
  int patched_syscall(u64 pc);
  int syscall_trap_signal();

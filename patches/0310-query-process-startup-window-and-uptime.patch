@@ -1,7 +1,6 @@
-diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
 --- a/kernel/src/boot.cpp
 +++ b/kernel/src/boot.cpp
-@@ -68,6 +68,7 @@
+@@ -71,6 +71,7 @@
  
  u64 system_time_100ns() { return now_100ns(CLOCK_REALTIME) + kEpochDelta; }
  u64 interrupt_time_100ns() { return now_100ns(CLOCK_BOOTTIME); }
@@ -9,7 +8,7 @@ diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
  
  static void put_ksystem_time(u8* at, u64 v) {
      // Readers retry until High1Time == High2Time.
-@@ -557,7 +558,7 @@
+@@ -607,7 +608,7 @@
  constexpr u32 MaximumLength = 0x0, Length = 0x4, Flags = 0x8, ConsoleHandle = 0x10,
                StandardInput = 0x20, StandardOutput = 0x28, StandardError = 0x30, CurrentDirectory = 0x38,
                CurrentDirectoryHandle = 0x48, DllPath = 0x50, ImagePathName = 0x60, CommandLine = 0x70,
@@ -18,7 +17,7 @@ diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
                ShellInfo = 0xD0, RuntimeData = 0xE0, EnvironmentSize = 0x3F0, Size = 0x448;
  }
  
-@@ -891,7 +892,8 @@
+@@ -945,7 +946,8 @@
      put_ustr(pp + upp::DllPath, pool, spec.dll_path);
      put_ustr(pp + upp::ImagePathName, pool, image_dos);
      put_ustr(pp + upp::CommandLine, pool, cmdline);
@@ -28,7 +27,7 @@ diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
      put_ustr(pp + upp::DesktopInfo, pool, spec.desktop.empty() ? u"WinSta0\\Default" : spec.desktop);
      put_ustr(pp + upp::ShellInfo, pool, spec.shell_info);
      {  // RuntimeData is bytes: the C runtime's table of inherited descriptors
-@@ -951,15 +953,32 @@
+@@ -1003,15 +1005,32 @@
      proc.params = pp;
      proc.command_line = cmdline;
      proc.image = image_information(exe->img);
@@ -62,21 +61,19 @@ diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
  #ifdef __OHOS__
          finish_child_syscalls();
  #endif
-diff --git a/kernel/src/boot.hpp b/kernel/src/boot.hpp
 --- a/kernel/src/boot.hpp
 +++ b/kernel/src/boot.hpp
-@@ -37,6 +37,7 @@
- u64 system_time_100ns();
+@@ -39,6 +39,7 @@
+ u64 shown_time_100ns();  // as programs read it: up to a step behind
  bool deadline_of(u64 timeout_ptr, std::chrono::steady_clock::time_point& out);  // of an NT timeout; false: none
  u64 interrupt_time_100ns();
 +u64 unbiased_time_100ns();
  u32 tick_count();
- // What QueryPerformanceCounter tells: the processor's counter, which ntdll reads by itself. Where the firmware has not
- // said how fast that is, it is a clock of 10 MHz, and a system call.
-diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
+ // What QueryPerformanceCounter tells: the processor's counter, which ntdll reads by itself. On x64 it is a clock of 10 MHz, and a system call.
+ #ifdef __x86_64__
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
-@@ -117,6 +117,7 @@
+@@ -118,6 +118,7 @@
      else s.cells = c->next;
      if (c->next) c->next->prev = c->prev;
      if (c->port) alpc_port_gone(c->port);
@@ -84,7 +81,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
      if (c->block) shm_free(c->block);
      c->magic = 0;
      shm_delete(c);
-@@ -488,12 +489,20 @@
+@@ -507,12 +508,20 @@
      return std::any_of(s.threads.begin(), s.threads.end(), [tid](const HostThread& t) { return t.tid == tid; });
  }
  
@@ -103,17 +100,22 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
      u64 bit = my_slot_bit(), wake = 0;
 +    mark_ended(me.process);
      me.process->exit_status = status;
+     keep_usage(me.process);
      leave_jobs(me.process);
-     // Threads that are still running may use a cell once more; the memory is not theirs any longer,
-@@ -543,6 +552,7 @@
+@@ -563,10 +572,8 @@
          if (s.host_pid != pid) continue;
          u64 bit = 1ull << i, wake = 0;
          if (s.process && s.process->exit_status == st::PENDING) s.process->exit_status = 0xC0000005;
+-        if (s.process) {
+-            if (!s.process->ended) s.process->ended = shown_time_100ns();
+-            leave_jobs(s.process);
+-        }
 +        mark_ended(s.process);
-         if (s.process) leave_jobs(s.process);
++        if (s.process) leave_jobs(s.process);
          for (Cell *c = state().cells, *next; c; c = next) {
              next = c->next;
-@@ -1051,10 +1061,8 @@
+             if (!(c->holders & bit)) continue;
+@@ -1087,10 +1094,8 @@
          // Snapshot the same creation time as ProcessTimes, before the slot
          // can be recycled. Sessions 0 and 1 begin with their first process.
          const u64 boot = boot_time();
@@ -125,10 +127,9 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
          Guard g;
          Cell& proc = *slot.process;
          proc.created = slot.usage.created;
-diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
 --- a/kernel/src/ke.hpp
 +++ b/kernel/src/ke.hpp
-@@ -48,6 +48,15 @@
+@@ -49,6 +49,15 @@
      } ring[kRing] = {};
      u32 flags() const { return *reinterpret_cast<const u32*>(limits + 16); }
      u32 active_limit() const { return *reinterpret_cast<const u32*>(limits + 40); }
@@ -144,18 +145,17 @@ diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
  };
  
  struct Cell {
-@@ -77,6 +86,7 @@
-     u64 image_dev = 0, image_ino = 0;
+@@ -81,6 +90,7 @@
+     HostThread main_used;
      SectionImageInformation info{};
      sstring command_line;
 +    ProcessStartup* startup = nullptr;
      Cell* wnf_event = nullptr;  // set when a state it subscribed to changed (nt/wnf.cpp)
      // ports
      Port* port = nullptr;
-diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
 --- a/kernel/src/nt/process.cpp
 +++ b/kernel/src/nt/process.cpp
-@@ -245,7 +245,9 @@
+@@ -250,7 +250,9 @@
  }
  
  // PROCESSINFOCLASS values are shared by the ARM64 and WoW64 entry points.
@@ -165,7 +165,7 @@ diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
  constexpr u32 ProcessSequenceNumber = 92;
  
  // ProcessTelemetryIdInformation, followed by a SID and NUL-terminated UTF-16
-@@ -258,6 +260,43 @@
+@@ -263,6 +265,43 @@
      u32 sid, path, package, app, command;
  };
  static_assert(sizeof(ProcessTelemetry) == 96);
@@ -209,7 +209,7 @@ diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
  
  static NTSTATUS query_process_identity(Call& c) {
      auto p = process_ref();
-@@ -280,6 +319,12 @@
+@@ -285,6 +324,12 @@
      if (c.arg32(1) == ProcessSequenceNumber) return put_fixed(buf, len, ret, p->cell->sequence);
  
      const auto& data = *p->cell;
@@ -222,7 +222,7 @@ diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
      const u64 boot = ke::boot_time();
      ProcessTelemetry info{};
      info.size = sizeof(info);
-@@ -318,8 +363,12 @@
+@@ -323,8 +368,12 @@
  }
  
  NTSYS(NtQueryInformationProcess) {
@@ -237,7 +237,7 @@ diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
      if (const u32 cls = c.arg32(1); cls == 7 || cls == 0x1E || cls == 0x1F) return query_debugger(c, cls);
      if (c.arg32(1) == 0x2C) return query_runs_file(c);
      if (auto rp = remote_process(c.arg(0))) return query_remote_process(*rp, c.arg32(1), c.arg(2), c.arg32(3), out_ptr<u32>(c.arg(4)));
-@@ -431,8 +480,7 @@
+@@ -436,8 +485,7 @@
              *gp<u16>(buf) = 0;
              return st::SUCCESS;
          case 0x31: return put_fixed<u64>(buf, len, ret, 0);         // ProcessConsoleHostProcess

@@ -1,7 +1,6 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -410,7 +410,7 @@
+@@ -432,7 +432,7 @@
      tile.shaderTileImageColorReadAccess = g_tile_blend;
      tile.shaderTileImageDepthReadAccess = tile.shaderTileImageStencilReadAccess = VK_FALSE;
      bool draws_streamed = false;
@@ -10,7 +9,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          VkPhysicalDeviceTransformFeedbackPropertiesEXT xp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};
          VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &xp};
          vkGetPhysicalDeviceProperties2(g_physical, &pp);
-@@ -2613,7 +2613,9 @@
+@@ -2956,7 +2956,9 @@
              later([s] {});  // the commands name it, whoever still asks for the result
              vkCmdBeginQuery(g_cmd, s->in, s->at, s->pool == OcclusionPool && g_can.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
          }
@@ -21,7 +20,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      }
  }
  
-@@ -2663,6 +2665,12 @@
+@@ -3006,6 +3008,12 @@
      }
      return true;
  }
@@ -34,7 +33,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  void after_draw() {
      if (g_streaming) {
          VkBuffer c[4];
-@@ -2671,6 +2679,13 @@
+@@ -3014,6 +3022,13 @@
          for (; n < 4 && g_buffers.get(g_ctx->streams.buffer[n]); ++n) c[n] = g_arenas[g_ctx->streams.counter[n].arena].buffer, co[n] = g_ctx->streams.counter[n].offset;
          p_end_xfb(g_cmd, 0, n, c, co);
          end_rendering();  // the next draw may go on where this one stopped
@@ -48,7 +47,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_dirty = true;
      }
      // A subsequent blend must see a saturated, quantized destination. When
-@@ -2800,8 +2815,7 @@
+@@ -3143,8 +3158,7 @@
  
  void split_queries() {
      g_restart = true;
@@ -57,4 +56,4 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 +    for (auto& s : g_counting) close_slot(s);
  }
  
- u32 g_flushed = 0;  // the serial of the last submission
+ 

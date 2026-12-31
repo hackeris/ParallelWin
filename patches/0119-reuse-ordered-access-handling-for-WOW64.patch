@@ -1,14 +1,349 @@
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -190,7 +190,9 @@
-         std::atomic_thread_fence(std::memory_order_release);
-         std::memcpy(gp<void>(at), &v, bytes);
-     }
--    if (g_ec) unaligned_again(m.pc);
+@@ -57,7 +57,345 @@
+     return false;
+ }
+ 
+-std::atomic<u32> g_faults[3];  // for POCKETNT_COUNT: unaligned accesses that had to be done here, and other faults
++// ---- register state -------------------------------------------------------------------
++
++static fpsimd_context* fpsimd_of(ucontext_t* uc) {
++    auto* p = reinterpret_cast<u8*>(uc->uc_mcontext.__reserved);
++    auto* end = p + sizeof(uc->uc_mcontext.__reserved);
++    while (p + sizeof(_aarch64_ctx) <= end) {
++        auto* h = reinterpret_cast<_aarch64_ctx*>(p);
++        if (!h->magic || !h->size) return nullptr;
++        if (h->magic == FPSIMD_MAGIC) return reinterpret_cast<fpsimd_context*>(h);
++        p += h->size;
++    }
++    return nullptr;
++}
++
++static u64 fault_esr(ucontext_t* uc) {
++    auto* p = reinterpret_cast<u8*>(uc->uc_mcontext.__reserved);
++    auto* end = p + sizeof(uc->uc_mcontext.__reserved);
++    while (p + sizeof(_aarch64_ctx) <= end) {
++        auto* h = reinterpret_cast<_aarch64_ctx*>(p);
++        if (!h->magic || !h->size) return 0;
++        if (h->magic == ESR_MAGIC) return reinterpret_cast<esr_context*>(h)->esr;
++        p += h->size;
++    }
++    return 0;
++}
++
++void context_from_uc(const ucontext_t* ucc, Context& c) {
++    auto* uc = const_cast<ucontext_t*>(ucc);
++    std::memset(&c, 0, sizeof(c));
++    c.ContextFlags = CONTEXT_FULL;
++    c.Cpsr = static_cast<u32>(uc->uc_mcontext.pstate);
++    for (int i = 0; i < 31; ++i) c.X[i] = uc->uc_mcontext.regs[i];
++    c.Sp = uc->uc_mcontext.sp;
++    c.Pc = uc->uc_mcontext.pc;
++    if (auto* f = fpsimd_of(uc)) {
++        std::memcpy(c.V, f->vregs, sizeof(c.V));
++        c.Fpcr = f->fpcr;
++        c.Fpsr = f->fpsr;
++    }
++}
++
++void context_to_uc(const Context& c, ucontext_t* uc) {
++    u32 fl = c.ContextFlags;
++    if ((fl & CONTEXT_INTEGER) == CONTEXT_INTEGER)
++        for (int i = 0; i < 29; ++i) uc->uc_mcontext.regs[i] = c.X[i];
++    if ((fl & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
++        uc->uc_mcontext.regs[29] = c.X[29];
++        uc->uc_mcontext.regs[30] = c.X[30];
++        uc->uc_mcontext.sp = c.Sp;
++        uc->uc_mcontext.pc = c.Pc;
++        // Only the condition flags come from user mode.
++        uc->uc_mcontext.pstate = (uc->uc_mcontext.pstate & ~0xF0000000ull) | (c.Cpsr & 0xF0000000u);
++    }
++    const bool all = (fl & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
++    if (all || (fl & CONTEXT_FLOATING_POINT_X64) == CONTEXT_FLOATING_POINT_X64) {
++        if (auto* f = fpsimd_of(uc)) {
++            std::memcpy(f->vregs, c.V, all ? sizeof(c.V) : sizeof(c.V) / 2);
++            f->fpcr = c.Fpcr;
++            f->fpsr = c.Fpsr;
++        }
++    }
++}
++
++// ---- host x18 -----------------------------------------------------------------------------
++
++// Windows keeps the TEB in x18. The kernel is built with x18 reserved, but libc may be
++// built with a shadow call stack that uses it, so host code entered from Windows code
++// gets its own x18 area. The signal return restores the Windows value.
++static thread_local u64 t_fallback_scs[256];
++#define ENTER_HOST()                                                          \
++    do {                                                                      \
++        u64* scs_ = t_self ? t_self->host_scs : t_fallback_scs;               \
++        asm volatile("mov x18, %0" ::"r"(scs_) : "memory");                   \
++    } while (0)
++
++// ---- exceptions ---------------------------------------------------------------------------
++
++void raise_exception(ucontext_t* uc, const ExceptionRecord& rec) {
++    Context ctx;
++    context_from_uc(uc, ctx);
++    u64 sp = align_down(ctx.Sp - 0x450, 16);
++    if (!AddressSpace::get().writable(sp, 0x450)) {
++        logf("[exception] %08x at %llx: no room on the stack, terminating", rec.ExceptionCode,
++             (unsigned long long)rec.ExceptionAddress);
++        exit_process(rec.ExceptionCode);
++    }
++    std::memcpy(gp<void>(sp), &ctx, sizeof(ctx));
++    *gp<u64>(sp + 0x390) = ctx.Sp;  // machine frame
++    *gp<u64>(sp + 0x398) = ctx.Pc;
++    std::memcpy(gp<void>(sp + 0x3B0), &rec, sizeof(rec));
++    uc->uc_mcontext.sp = sp;
++    uc->uc_mcontext.pc = g_ntdll.KiUserExceptionDispatcher;
++}
++
++// The translator keeps x64's memory order with ARM64's ordered loads and stores, and does x64's exchanges with ARM64's atomic
++// instructions. Both need aligned addresses where x64 does not. Done here, such an access costs one signal, and not a round
++// through the program's exception handling.
++static bool run_unaligned(ucontext_t* uc) {
++    auto& m = uc->uc_mcontext;
++    const u32 w = *gp<u32>(m.pc), size = w >> 30, n = w >> 5 & 31, t = w & 31;
++    i64 off = 0;
++    bool load, is_signed = false, wide = true;
++    if ((w & 0x3FBFFC00) == 0x089FFC00) {  // STLR, LDAR
++        load = w >> 22 & 1;
++    } else if ((w & 0x3FFFFC00) == 0x38BFC000) {  // LDAPR
++        load = true;
++    } else if ((w & 0x3F200C00) == 0x19000000) {  // STLUR, LDAPUR and the ones that extend the sign
++        const u32 opc = w >> 22 & 3;
++        if (opc == 3 && size > 1) return false;
++        if (opc == 2 && size == 3) return false;
++        load = opc != 0, is_signed = opc > 1, wide = opc != 3;
++        off = static_cast<i64>(static_cast<u64>(w >> 12 & 0x1FF) << 55) >> 55;
++    } else {
++        return has_detour(m.pc) || run_stopped_store(uc) || run_unaligned_exclusive(uc) || run_unaligned_atomic(uc);
++    }
++    const u64 at = (n == 31 ? m.sp : m.regs[n]) + static_cast<u64>(off), bytes = 1ull << size;
++    auto& as = AddressSpace::get();
++    if (load ? !as.readable(at, bytes) : !as.writable(at, bytes)) return false;
++    u64 v = 0;
++    if (load) {
++        std::memcpy(&v, gp<void>(at), bytes);
++        std::atomic_thread_fence(std::memory_order_acquire);
++        if (is_signed) v = static_cast<u64>(static_cast<i64>(v << (64 - 8 * bytes)) >> (64 - 8 * bytes));
++        if (!wide) v = static_cast<u32>(v);
++        if (t != 31) m.regs[t] = v;
++    } else {
++        if (t != 31) v = m.regs[t];
++        std::atomic_thread_fence(std::memory_order_release);
++        std::memcpy(gp<void>(at), &v, bytes);
++    }
 +    // WOW64 uses the same ordered ARM64 accesses and already reserves space
 +    // for the translator's fast path. Reuse the EC handling on repeated faults.
 +    if (g_ec || g_wow) unaligned_again(m.pc);
-     m.pc += 4;
-     return true;
- }
++    m.pc += 4;
++    return true;
++}
++
++// x64's locked instructions work at any address, ARM64's atomic ones only within 16 bytes. Where one would reach beyond, the
++// translator asks the kernel, with brk #0xF800 + log2 of the size: x0 is the address, and the new value is
++// ((old & ~x4) ^ x3) + x2, or with x1 = 1, x2 if the old one is x3. The old value goes back in x0, or the new one with
++// x1 = 2. (Seen by running each of them.)
++static bool run_split_lock(ucontext_t* uc, u32 size) {
++    auto& r = uc->uc_mcontext.regs;
++    const u64 at = r[0], bytes = 1ull << size;
++    if (!AddressSpace::get().writable(at, bytes)) return false;
++    u64 old = 0;
++    SplitLock lock;
++    std::memcpy(&old, gp<void>(at), bytes);
++    const u64 mask = ~0ull >> (64 - 8 * bytes);
++    const bool differs = r[1] == 1 && old != (r[3] & mask);
++    const u64 now = r[1] == 1 ? r[2] : ((old & ~r[4]) ^ r[3]) + r[2];
++    if (!differs) std::memcpy(gp<void>(at), &now, bytes);
++    r[0] = r[1] == 2 ? now & mask : old;
++    uc->uc_mcontext.pc += 4;
++    return true;
++}
++
++// In an x64 program: when the thread is to go on in x64 code, the translator takes it there.
++static void to_emulator(ucontext_t* uc) {
++    if (!g_ec || ec_native(uc->uc_mcontext.pc) || !g_ntdll.KiUserEmulationDispatcher) return;
++    Context ctx;
++    context_from_uc(uc, ctx);
++    const u64 sp = align_down(ctx.Sp - sizeof(Context), 16);
++    std::memcpy(gp<void>(sp), &ctx, sizeof ctx);
++    uc->uc_mcontext.sp = sp;
++    uc->uc_mcontext.pc = g_ntdll.KiUserEmulationDispatcher;
++}
++
++bool deliver_apc(ucontext_t* uc, u32 status_for_x0) {
++    Thread* th = t_self;
++    if (!th) return false;
++    Apc apc;
++    {
++        std::lock_guard lk(wait_mutex());
++        if (th->apcs.empty()) return false;
++        apc = th->apcs.front();
++        th->apcs.pop_front();
++    }
++    Context ctx;
++    context_from_uc(uc, ctx);
++    ctx.X[0] = status_for_x0;
++    u64 sp = align_down(ctx.Sp - (0x30 + sizeof(Context)), 16);
++    std::memset(gp<void>(sp), 0, 0x30);
++    *gp<u64>(sp + 0x00) = apc.routine;
++    *gp<u64>(sp + 0x08) = apc.arg1;
++    *gp<u64>(sp + 0x10) = apc.arg2;
++    *gp<u64>(sp + 0x18) = apc.arg3;
++    *gp<u32>(sp + 0x20) = 1;  // the context resumes with alerts tested again
++    std::memcpy(gp<void>(sp + 0x30), &ctx, sizeof(ctx));
++    uc->uc_mcontext.sp = sp;
++    uc->uc_mcontext.pc = g_ntdll.KiUserApcDispatcher;
++    return true;
++}
++
++static void dump_and_die(const char* what, siginfo_t* si, ucontext_t* uc) {
++    auto& m = uc->uc_mcontext;
++    logf("[crash] %s in %s code: addr=%llx pc=%llx lr=%llx sp=%llx x18=%llx", what,
++         host_pc(m.pc) ? "kernel" : "Windows", (unsigned long long)si->si_addr, (unsigned long long)m.pc,
++         (unsigned long long)m.regs[30], (unsigned long long)m.sp, (unsigned long long)m.regs[18]);
++    for (int i = 0; i < 30; i += 4)
++        logf("  x%-2d %016llx %016llx %016llx %016llx", i, (unsigned long long)m.regs[i],
++             (unsigned long long)m.regs[i + 1], (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0),
++             (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
++    _exit(128 + si->si_signo);
++}
++
++void dump_state(ucontext_t* uc, u64 addr) {
++    MemInfo mi;
++    if (addr && AddressSpace::get().query(addr, mi))
++        logf("  memory at %llx: base %llx alloc %llx size %llx state %x protect %x type %x",
++             (unsigned long long)addr, (unsigned long long)mi.BaseAddress,
++             (unsigned long long)mi.AllocationBase, (unsigned long long)mi.RegionSize, mi.State,
++             mi.Protect, mi.Type);
++    auto& m = uc->uc_mcontext;
++    u64 mask = AddressSpace::get().limit() - 1;
++    u64 fp = m.regs[29];
++    std::string bt;
++    for (int k = 0; k < 32 && fp && AddressSpace::get().readable(fp, 16); ++k) {
++        char b[24];
++        std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(*gp<u64>(fp + 8) & mask));
++        bt += b;
++        fp = *gp<u64>(fp);
++    }
++    logf("  backtrace: lr=%llx%s", (unsigned long long)(m.regs[30] & mask), bt.c_str());
++    for (int r = 0; r < 31; r += 4)
++        logf("  x%-2d %016llx %016llx %016llx %016llx", r, (unsigned long long)m.regs[r],
++             (unsigned long long)m.regs[r + 1], (unsigned long long)(r + 2 < 31 ? m.regs[r + 2] : 0),
++             (unsigned long long)(r + 3 < 31 ? m.regs[r + 3] : 0));
++    if (g_wow) {
++        u64 esp = m.regs[28];  // xtajit.dll has ESP there; in a system call it is in what wow64.dll keeps
++        if (const u64 cpu = t_self && t_self->teb ? *gp<u64>(t_self->teb + 0x1488) : 0; (esp < 0x10000 || esp >> 32 || !AddressSpace::get().readable(esp, 0x800)) && cpu)
++            esp = *gp<u32>(cpu + 4 + 0xC4);
++        std::string calls;  // what may be return addresses
++        for (u32 i = 0, n = 0; i < 0x400 && n < 48; ++i) {
++            if (!(i & 0x3F) && !AddressSpace::get().readable(esp + i * 4, 0x100)) break;
++            const u32 v = gp<u32>(esp)[i];
++            MemInfo at;
++            if (v < 0x10000 || !AddressSpace::get().query(v, at) || !(at.Protect & 0xF0)) continue;
++            char one[16];
++            std::snprintf(one, sizeof one, " %x", v);
++            calls += one, ++n;
++        }
++        logf("  32-bit: esp=%llx, calls%s", (unsigned long long)esp, calls.c_str());
++    }
++    // At -vv, the memory x0, x1, x19 and x20 point at (often the object being worked on).
++    if (g_verbose >= 2)
++        for (int n : {0, 1, 19, 20}) {
++            if (!AddressSpace::get().readable(m.regs[n], 0x100)) continue;
++            for (u64 o = 0; o < (n == 19 ? 0x100 : 0x40); o += 0x20) {
++                const u32* q = gp<u32>(m.regs[n] + o);
++                logf("  [x%d+%02llx] %08x %08x %08x %08x %08x %08x %08x %08x", n, (unsigned long long)o, q[0], q[1], q[2],
++                     q[3], q[4], q[5], q[6], q[7]);
++            }
++        }
++}
++
++// Windows lets user mode read (and a few runtimes write/probe) several ARM64 system registers
++// that Linux traps with SIGILL. MRS is 1101 0101 0011 op0(1) op1(3) CRn(4) CRm(4) op2(3) Rt(5)
++// and MSR is 1101 0101 0001 op0(1) op1(3) CRn(4) CRm(4) op2(3) Rt(5).
++static bool emulate_sysreg(ucontext_t* uc) {
++    u64 pc = uc->uc_mcontext.pc;
++    if (!AddressSpace::get().readable(pc, 4)) return false;
++    u32 insn = *gp<u32>(pc);
++    const u32 op = insn & 0xFFF00000;
++    const u32 sysreg = (insn >> 5) & 0x7FFF;  // o0:op1:CRn:CRm:op2
++    const u32 rt = insn & 0x1F;
++    if (op == 0xD5100000) {  // MSR: ignore writes to EL0 PMU registers instead of faulting
++        switch (sysreg) {
++            case 0x5CE0:  // PMCR_EL0
++            case 0x5CE1:  // PMCNTENSET_EL0
++            case 0x5CE2:  // PMCNTENCLR_EL0
++            case 0x5CE3:  // PMOVSCLR_EL0
++            case 0x5CE4:  // PMSWINC_EL0
++            case 0x5CE5:  // PMSELR_EL0
++            case 0x5CE8:  // PMCCNTR_EL0
++            case 0x5CE9:  // PMXEVTYPER_EL0
++            case 0x5CEA:  // PMXEVCNTR_EL0
++            case 0x5CF0:  // PMUSERENR_EL0
++            case 0x5CF3:  // PMOVSSET_EL0
++                uc->uc_mcontext.pc = pc + 4;
++                return true;
++            default:
++                return false;
++        }
++    }
++    if (op != 0xD5300000) return false;  // MRS
++    u64 value;
++    switch (sysreg) {
++        case 0x5CE8:  // PMCCNTR_EL0 (S3_3_C9_C13_0), the cycle counter: 2 GHz, as the cycles of threads and processes are
++            value = interrupt_time_100ns() * 200;
++            break;
++        case 0x5F01:  // CNTPCT_EL0 (S3_3_C14_C0_1): some kernels restrict physical counter access
++        case 0x5F02:  // CNTVCT_EL0 (S3_3_C14_C0_2)
++            asm volatile("mrs %0, cntvct_el0" : "=r"(value));
++            break;
++        case 0x5F00:  // CNTFRQ_EL0 (S3_3_C14_C0_0)
++            asm volatile("mrs %0, cntfrq_el0" : "=r"(value));
++            break;
++        case 0x5CE0:  // PMCR_EL0 (S3_3_C9_C12_0)
++        case 0x5CE1:  // PMCNTENSET_EL0 (S3_3_C9_C12_1)
++        case 0x5CE2:  // PMCNTENCLR_EL0 (S3_3_C9_C12_2)
++        case 0x5CE3:  // PMOVSCLR_EL0 (S3_3_C9_C12_3)
++        case 0x5CE5:  // PMSELR_EL0 (S3_3_C9_C12_5)
++        case 0x5CE6:  // PMCEID0_EL0 (S3_3_C9_C12_6)
++        case 0x5CE7:  // PMCEID1_EL0 (S3_3_C9_C12_7)
++        case 0x5CE9:  // PMXEVTYPER_EL0 (S3_3_C9_C13_1)
++        case 0x5CEA:  // PMXEVCNTR_EL0 (S3_3_C9_C13_2)
++        case 0x5CF0:  // PMUSERENR_EL0 (S3_3_C9_C14_0)
++        case 0x5CF3:  // PMOVSSET_EL0 (S3_3_C9_C14_3)
++            value = 0;
++            break;
++        default:
++            return false;
++    }
++    if (rt != 31) uc->uc_mcontext.regs[rt] = value;
++    uc->uc_mcontext.pc = pc + 4;
++    return true;
++}
++
++// The kernel does the work of an instruction this processor does not have (oldcpu.hpp). A fault meanwhile is the program's.
++struct Stand {
++    sigjmp_buf back;
++    int sig = 0, code = 0;
++    u64 addr = 0;
++};
++static thread_local Stand* t_stand = nullptr;
++
++// A write to a page whose code Windows' translator has translated. It handles this exception, and the write is done again.
++static void raise_code_written(ucontext_t* uc, u64 addr) {
++    ExceptionRecord rec{};
++    rec.ExceptionCode = 0xC0000006;  // STATUS_IN_PAGE_ERROR
++    rec.ExceptionAddress = uc->uc_mcontext.pc;
++    rec.NumberParameters = 3;
++    rec.ExceptionInformation[0] = 1;
++    rec.ExceptionInformation[1] = addr;
++    rec.ExceptionInformation[2] = 0xFFFFFFFFC0000723ull;  // STATUS_EXECUTABLE_MEMORY_WRITE, a signed number
++    if (g_verbose >= 2) logf("[exception] translated code written at %llx, pc=%llx", (unsigned long long)addr, (unsigned long long)rec.ExceptionAddress);
++    raise_exception(uc, rec);
++}
+ 
+ void about_to_write(u64 addr, u64 len) {
+     auto pages = AddressSpace::get().open_clean(addr, len);

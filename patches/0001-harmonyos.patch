@@ -103,26 +103,34 @@
  
  struct Header {
      volatile u32 head;       // bytes written, ever
-@@ -32,8 +40,11 @@
-     volatile u32 submitted;  // the last submission that was given to the GPU
+@@ -33,10 +41,12 @@
      u32 max_samples;         // bits: 2, 4, 8
+     u32 level_11_1;          // the GPU has what feature level 11.1 asks for
      u64 timestamp_frequency;
 -    u8 formats[192];         // Features of each DXGI format
+-    volatile u32 answers, answer;  // Remote: how many arenas were asked for and answered, and the number of the last one or 0
 +    u8 formats[kDxgiFormats]; // Features of each DXGI format
 +    u32 sample_caps_version;
 +    MultisampleCaps samples[kDxgiFormats];
  };
+-enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, NoBuffers = 64, Filtered = 128 };
 +static_assert(sizeof(Header) <= kHeader);
- enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, Decoded = 64, Filtered = 128 };
++enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, Decoded = 64, Filtered = 128 };
  
  // D3DKMTEscape on the GPU adapter: driver-private data for the kernel.
+ struct Escape {
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -720,7 +720,9 @@
+@@ -762,10 +762,11 @@
+         for (auto& [i, r] : out_) output(i);  // a geometry shader may emit a vertex before it has written to all of them
+         u32 distances[2] = {}, at[2] = {};  // how many there are that clip and that cull, and how many of them are stored
          for (auto& [i, r] : out_)
-             for (auto& s : r.system) (s.name == N_CLIP ? clip_n : s.name == N_CULL ? cull_n : clip) += s.name == N_CLIP || s.name == N_CULL ? count(s.mask) : 0;
-         clip = 0;
+-            for (auto& s : r.system)
+-                if (is_distance(s.name) && !(s.name == N_CLIP ? g_no_clip : g_no_cull)) distances[s.name == N_CULL] += count(s.mask);
+-        if (!per_vertex_ && (distances[0] || distances[1])) declare_per_vertex(distances[0], distances[1]);
 -        for (auto& [i, r] : out_) {
++            for (auto& s : r.system) (s.name == N_CLIP ? clip_n : s.name == N_CULL ? cull_n : clip) += s.name == N_CLIP || s.name == N_CULL ? count(s.mask) : 0;
++        clip = 0;
 +        for (auto& register_entry : out_) {
 +            const auto i = register_entry.first;
 +            auto& r = register_entry.second;
@@ -131,7 +139,7 @@
                  if (value) return value;
 --- a/driver/gpu/formats.hpp
 +++ b/driver/gpu/formats.hpp
-@@ -85,4 +85,14 @@
+@@ -96,4 +96,14 @@
      return all;
  }
  
@@ -148,44 +156,46 @@
  }  // namespace gpu
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -8,10 +8,13 @@
+@@ -11,6 +11,9 @@
  //
  // `pntgpu --probe` only finds out whether the driver has what this takes, and draws a little to be sure. It prints
  // what it is, and in the end "ok" or "no" and the reason; a driver that crashes ends it before that.
 +#ifdef __ANDROID__
- #include <android/hardware_buffer.h>
++#include <android/hardware_buffer.h>
 +#endif
  #include <fcntl.h>
- #include <linux/futex.h>
  #include <pthread.h>
-+#include <signal.h>
- #include <sys/ioctl.h>
- #include <sys/mman.h>
- #include <sys/prctl.h>
-@@ -20,7 +23,14 @@
- #include <sys/syscall.h>
+ #include <signal.h>
+@@ -29,10 +32,12 @@
  #include <unistd.h>
  #include <vulkan/vulkan.h>
-+#ifdef __ANDROID__
+ #ifdef __ANDROID__
+-#include <android/hardware_buffer.h>
  #include <vulkan/vulkan_android.h>
+-#else
+-struct AHardwareBuffer;
 +#endif
 +#ifdef __OHOS__
 +#include <native_buffer/native_buffer.h>
 +#include <native_window/external_window.h>
 +#include <vulkan/vulkan_ohos.h>
-+#endif
+ #endif
  
  #include <algorithm>
- #include <atomic>
-@@ -62,6 +72,7 @@
+@@ -76,11 +81,7 @@
      (void)!write(2, s, size_t(n));
  }
  bool g_verbose = false, g_probe = false;
+-#ifdef __APPLE__
+-const char* g_self;
+-#else
+-constexpr const char* g_self = "/proc/self/exe";
+-#endif
 +struct ProbeFailure {};
  
  Header* g_header;
  u8* g_ring;
-@@ -72,7 +83,7 @@
+@@ -101,7 +102,7 @@
      if (g_probe) {
          printf("no: %s (%d)\n", why, code);
          fflush(stdout);
@@ -194,7 +204,7 @@
      }
      log("[gpu] %s (%d)", why, code);
      if (g_header) {
-@@ -100,6 +111,9 @@
+@@ -132,6 +133,9 @@
  VkPhysicalDeviceProperties g_props;
  u32 g_view_bits;  // a view of a typed buffer holds 2 to the power of this texels
  PFN_vkGetMemoryFdKHR p_fd;
@@ -204,7 +214,7 @@
  PFN_vkCmdBindTransformFeedbackBuffersEXT p_bind_xfb;
  PFN_vkCmdBeginTransformFeedbackEXT p_begin_xfb;
  PFN_vkCmdEndTransformFeedbackEXT p_end_xfb;
-@@ -109,8 +123,13 @@
+@@ -141,13 +145,13 @@
  // rendering, the state in the pipelines, and things with nothing in them where a descriptor would be null.
  bool g_old = false;
  bool g_dma_buf = false;
@@ -212,16 +222,44 @@
 +u32 g_queue_family = 0;
 +u32 g_timestamp_bits = 0;
  PFN_vkGetMemoryFdPropertiesKHR p_fd_types;
-+#ifdef __ANDROID__
+ #ifdef __ANDROID__
  PFN_vkGetAndroidHardwareBufferPropertiesANDROID p_android;
-+#endif
+-#else
+-constexpr bool p_android = false;
+ #endif
+-PFN_vkGetMemoryHostPointerPropertiesEXT p_host;
  VkPhysicalDeviceFeatures g_can;
  
  // These are of Vulkan 1.2 and 1.3: an older driver may have them as extensions.
-@@ -181,9 +200,85 @@
+@@ -218,37 +222,85 @@
      return t;
  }
  
+-// A computer may have several: the fastest kind, unless POCKETNT_GPU has a part of another one's name. One that is only a program
+-// for the processor (Mesa's lavapipe) is not taken by itself, since Windows has its own, WARP.
+-VkPhysicalDevice choose_device(VkInstance instance) {
+-    u32 n = 0;
+-    vkEnumeratePhysicalDevices(instance, &n, nullptr);
+-    std::vector<VkPhysicalDevice> all(n);
+-    vkEnumeratePhysicalDevices(instance, &n, all.data());
+-#ifdef __ANDROID__
+-    return n ? all[0] : nullptr;
+-#else
+-    const char* wanted = getenv("POCKETNT_GPU");
+-    VkPhysicalDevice best = nullptr;
+-    int most = 0;
+-    for (VkPhysicalDevice d : all) {
+-        VkPhysicalDeviceProperties p;
+-        vkGetPhysicalDeviceProperties(d, &p);
+-        const int worth = wanted && *wanted ? strcasestr(p.deviceName, wanted) != nullptr
+-                        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU   ? 4
+-                        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
+-                        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? 2
+-                        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_OTHER          ? 1
+-                                                                                 : 0;
+-        if (worth > most) most = worth, best = d;
+-    }
+-    return best;
 +VkImageCreateFlags image_flags(const Format& format, bool depth) {
 +    if (depth) return 0;
 +    if (format.block > 1 && !format.decode) return VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -291,8 +329,9 @@
 +                  g_header->samples[28].target, g_header->samples[87].target,
 +                  g_header->samples[45].target, g_header->samples[40].target);
 +}
-+#endif
-+
+ #endif
+-}
+ 
  void init_device() {
      VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
 -    app.apiVersion = VK_API_VERSION_1_3;
@@ -305,7 +344,7 @@
      VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
      ic.pApplicationInfo = &app;
      VK(vkCreateInstance(&ic, nullptr, &g_instance));
-@@ -206,7 +301,8 @@
+@@ -271,7 +323,8 @@
      dxbc::texels_in_view(g_view_bits);
      if (lacks("align")) g_props.limits.minTexelBufferOffsetAlignment = std::max<VkDeviceSize>(g_props.limits.minTexelBufferOffsetAlignment, 64);
      if (g_props.apiVersion < VK_API_VERSION_1_1) die("Vulkan is older than 1.1", int(g_props.apiVersion));
@@ -315,7 +354,7 @@
      // Arm's own list of faults (SDEN-3735689) and what others found: up to r47, vkCmdBindVertexBuffers2 gives the strides to the wrong
      // buffers, so that nothing is drawn where it should be (#148, #67); state set while drawing goes wrong up to r44 and, on GPUs such
      // as the G57, again up to r50 (#182); and so does rendering without a render pass, up to r51.
-@@ -214,6 +310,17 @@
+@@ -279,6 +332,17 @@
      g_old = !new_api || old_mali || getenv("POCKETNT_GPU_OLD");
      g_xclipse = g_props.vendorID == 0x144Du || strstr(g_props.deviceName, "Xclipse") != nullptr;
      if (g_xclipse && (g_probe || g_verbose)) log("[gpu] xclipse fast path: plain memory, persistent pipeline cache");
@@ -333,10 +372,11 @@
      vkGetPhysicalDeviceMemoryProperties(g_physical, &g_memory);
      if (g_verbose)
          for (u32 i = 0; i < g_memory.memoryTypeCount; ++i)
-@@ -233,7 +340,12 @@
+@@ -298,8 +362,12 @@
          return false;
      };
      if (want("VK_KHR_external_memory_fd")) g_dma_buf = want("VK_EXT_external_memory_dma_buf");
+-    const bool takes_host = want("VK_EXT_external_memory_host");
 +#ifdef __ANDROID__
      if (want("VK_ANDROID_external_memory_android_hardware_buffer")) want("VK_EXT_queue_family_foreign");
 +#endif
@@ -346,7 +386,7 @@
      if (g_verbose) log("[gpu] %s, %u vertex bindings", g_props.deviceName, g_props.limits.maxVertexInputBindings);
      VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
      VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
-@@ -246,10 +358,11 @@
+@@ -312,10 +380,11 @@
      if (!new_api) {  // what the newer versions took in
          f.pNext = &demote;
          tail = &draw.pNext;
@@ -361,7 +401,7 @@
          want("VK_KHR_sampler_mirror_clamp_to_edge");
          want("VK_EXT_shader_viewport_index_layer");
          dxbc::write_older();
-@@ -285,7 +398,6 @@
+@@ -351,7 +420,6 @@
      g_divisor = divisor.vertexAttributeInstanceRateDivisor && !lacks("divisor");
      g_null = robust.nullDescriptor && !lacks("null");
      if (!v13.dynamicRendering) g_old = true;
@@ -369,9 +409,9 @@
      if ((new_api ? !v13.shaderDemoteToHelperInvocation : !demote.shaderDemoteToHelperInvocation) || lacks("demote")) dxbc::kill_pixels();
      // Qualcomm's own driver 512.615, and no other: many phones have a 512, and only this one was tried. The first number has 10 bits, more
      // than VK_API_VERSION_MAJOR takes.
-@@ -302,9 +414,14 @@
-     f.features.pipelineStatisticsQuery = VK_FALSE;
-     if (lacks("clip")) f.features.shaderClipDistance = f.features.shaderCullDistance = VK_FALSE;
+@@ -372,9 +440,14 @@
+     if (g_no_geometry) dxbc::no_geometry();
+     if (!f.features.multiViewport) dxbc::one_viewport();
      dxbc::clip_in_pixels(!f.features.shaderClipDistance, !f.features.shaderCullDistance);
 +    if (lacks("host-query-reset")) v12.hostQueryReset = reset.hostQueryReset = VK_FALSE;
 +    if (lacks("geometry")) f.features.geometryShader = VK_FALSE;
@@ -384,7 +424,7 @@
      q.queueCount = 1;
      q.pQueuePriorities = &priority;
      VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f};
-@@ -313,18 +430,34 @@
+@@ -383,25 +456,34 @@
      dc.enabledExtensionCount = u32(use.size());
      dc.ppEnabledExtensionNames = use.data();
      VK(vkCreateDevice(g_physical, &dc, nullptr, &g_dev));
@@ -406,10 +446,15 @@
          proc(p_end_xfb, "vkCmdEndTransformFeedbackEXT");
          if (draws_streamed) proc(p_draw_xfb, "vkCmdDrawIndirectByteCountEXT");
      }
-+#ifdef __ANDROID__
+-    g_no_streams = !p_begin_xfb;
+-    g_one_stream = !xfb.geometryStreams || g_props.vendorID == 0x13B5;  // Mali says that it has more, and loses most of what goes to them
+-    g_strips_turn = g_props.vendorID == 0x13B5;
+-    if (g_no_streams) g_stream_queries = false;
+ #ifdef __ANDROID__
      proc(p_android, "vkGetAndroidHardwareBufferPropertiesANDROID");
--    if (!p_fd && !p_android) die("no vkGetMemoryFdKHR");
-+#endif
+ #endif
+-    if (takes_host) proc(p_host, "vkGetMemoryHostPointerPropertiesEXT");
+-    if (!p_fd && !p_android && !p_host) die("no vkGetMemoryFdKHR");
 +    if (!p_fd
 +#ifdef __ANDROID__
 +        && !p_android
@@ -421,7 +466,7 @@
      proc(p_fd_types, "vkGetMemoryFdPropertiesKHR");
  
      auto missing = [](std::initializer_list<VkFormat> formats, VkFormatFeatureFlags need) {
-@@ -362,9 +495,13 @@
+@@ -444,10 +526,13 @@
          g_header->formats[i] = r;
          if (x.block > 1 && !(r & Sampled)) log("[gpu] block format %u is missing", i);
      }
@@ -430,13 +475,14 @@
 +#else
      auto s = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
      g_header->max_samples = s & 0xE;
+-    g_header->level_11_1 = g_can.logicOp && g_can.fragmentStoresAndAtomics;
 -    g_header->timestamp_frequency = u64(1e9 / g_props.limits.timestampPeriod);
 +#endif
 +    g_header->timestamp_frequency = g_timestamp_bits ? u64(1e9 / g_props.limits.timestampPeriod) : 0;
  }
  
  // ---- memory ----
-@@ -376,6 +513,10 @@
+@@ -459,6 +544,10 @@
      u64 size;
      bool cached;
      bool sync_cache;  // exported memory that needs explicit CPU cache maintenance
@@ -447,17 +493,9 @@
  };
  std::mutex g_arena_mu;
  Arena g_arenas[1024];
-@@ -424,6 +565,7 @@
-     return int(r.fd);
- }
- 
-+#ifdef __ANDROID__
- // Android's own memory, which every driver has to take. Its file comes out where Android passes such memory to another process.
- int android_memory(u64 size, AHardwareBuffer*& b) {
-     AHardwareBuffer_Desc d{};
-@@ -461,27 +603,111 @@
-     return fd;
- }
+@@ -553,30 +642,112 @@
+ void AHardwareBuffer_release(AHardwareBuffer*) {}
+ #endif
  
 +#endif
 +
@@ -468,6 +506,7 @@
      DmaBuf,    // exported as what Linux' drivers share among themselves
      Imported,  // the other way round: Linux' memory, given to the driver
 -    Android,   // the same with Android's memory
+-    Host,      // the same with ordinary memory of this process: what every driver for a computer has, and hardly one for a phone
 +#ifdef __ANDROID__
 +    Android,
 +#endif
@@ -476,7 +515,7 @@
 +#endif
      kWays
  };
--constexpr const char* kWayNames[] = {"exported", "plain", "dmabuf", "imported", "android"};
+-constexpr const char* kWayNames[] = {"exported", "plain", "dmabuf", "imported", "android", "host"};
 +constexpr const char* kWayNames[] = {"exported", "plain", "dmabuf", "imported"
 +#ifdef __ANDROID__
 +    , "android"
@@ -545,7 +584,7 @@
 +#endif
  
  int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
--    const auto handle = way == Android ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID : way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+-    const auto handle = way == Host ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT : way == Android ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID : way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 +#ifdef __OHOS__
 +    if (way == NativeBuffer) return share_native_buffer(q, a, why);
 +#endif
@@ -557,7 +596,9 @@
      a = {};
      a.size = q.size;
      a.cached = q.kind == Readback;
+     const u64 given_size = (q.size + 0xFFFF) & ~u64(0xFFFF);  // of Host: whole pages, however large they are
      int fd = -1;
+-    void* given_at = MAP_FAILED;
 +#ifdef __ANDROID__
 +    const bool android = way == Android;
      AHardwareBuffer* theirs = nullptr;
@@ -568,13 +609,13 @@
          if (theirs) AHardwareBuffer_release(theirs);
 +#endif
          if (a.map) munmap(a.map, q.size);
+         if (given_at != MAP_FAILED) munmap(given_at, given_size);
          if (a.buffer) vkDestroyBuffer(g_dev, a.buffer, nullptr);
-         if (a.memory) vkFreeMemory(g_dev, a.memory, nullptr);  // and what is mapped of it
-@@ -489,8 +715,13 @@
+@@ -585,8 +756,13 @@
          a = {};
          return -1;
      };
--    if (way == Android ? !p_android : !p_fd) return fail("the driver has no such way");
+-    if (way == Host ? !p_host : way == Android ? !p_android : !p_fd) return fail("the driver has no such way");
 +#ifdef __ANDROID__
 +    if (way == Android && !p_android) return fail("no Android hardware buffer import");
 +#else
@@ -585,22 +626,34 @@
      if (way == Imported && !p_fd_types) return fail("no vkGetMemoryFdPropertiesKHR");
  
      VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VkExternalMemoryHandleTypeFlags(handle)};
-@@ -521,6 +752,7 @@
+@@ -617,26 +793,6 @@
          if (p_fd_types(g_dev, handle, fd, &fp)) return fail("the driver does not know Linux' memory");
          r.memoryTypeBits &= fp.memoryTypeBits;
      }
-+#ifdef __ANDROID__
+-    VkImportMemoryHostPointerInfoEXT hi{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr, handle, nullptr};
+-    if (way == Host) {
+-#ifdef __APPLE__
+-        char own_name[] = "/tmp/pntgpu.XXXXXX";  // of a probe, which shares nothing
+-        fd = g_file ? open_shared(g_file) : mkstemp(own_name);
+-        if (!g_file) unlink(own_name);
+-        if (fd < 0 || (!g_file && ftruncate(fd, off_t(given_size)))) return fail("there is no such file");
+-#else
+-        fd = static_cast<int>(syscall(SYS_memfd_create, "pntgpu-arena", 1 /*MFD_CLOEXEC*/));
+-        if (fd < 0 || ftruncate(fd, off_t(given_size))) return fail("Linux gives no memory");
+-#endif
+-        given_at = mmap(nullptr, given_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, 0);
+-        if (given_at == MAP_FAILED) return fail("the file cannot be mapped");
+-        VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+-        if (r.size > given_size || p_host(g_dev, handle, given_at, &hp)) return fail("the driver does not take this process's memory");
+-        r.memoryTypeBits &= hp.memoryTypeBits;
+-        ma.allocationSize = given_size;
+-        hi.pHostPointer = given_at;
+-        ma.pNext = &hi;
+-    }
+ #ifdef __ANDROID__
      VkImportAndroidHardwareBufferInfoANDROID ai{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, nullptr, nullptr};
      if (way == Android) {
-         a.cached = false;  // CacheRanges sees to it: Vulkan may not map this
-@@ -533,13 +765,14 @@
-         ai.buffer = theirs;
-         ma.pNext = &ai;
-     }
-+#endif
-     // Cached memory is quicker to read back, when there is any for the buffer (Adreno has none).
-     constexpr u32 kSeen = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, kSame = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, kCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-     u32 t = ~0u;
+@@ -657,7 +813,7 @@
      if (a.cached) t = find_memory(r.memoryTypeBits, kSeen | kCached);
      if (t == ~0u) t = find_memory(r.memoryTypeBits, kSeen | kSame, kCached);
      if (t == ~0u && way == Imported && !snooped) t = find_memory(r.memoryTypeBits, kSeen);
@@ -609,16 +662,16 @@
      if (t == ~0u) return fail("no memory that the processor sees");
      if (g_memory.memoryTypes[t].propertyFlags & kSame) a.cached = false;
      ma.memoryTypeIndex = t;
-@@ -552,7 +785,7 @@
+@@ -675,7 +831,7 @@
+         return fd;
      }
-     if (vkBindBufferMemory(g_dev, a.buffer, a.memory, 0)) return fail("the memory does not fit the buffer");
      void* m = nullptr;
 -    const bool given = way == Imported || way == Android;
 +    const bool given = way == Imported || android;
      if (!given) {
          VkMemoryGetFdInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, a.memory, handle};
          if (p_fd(g_dev, &gi, &fd)) return fd = -1, fail("the memory has no file");
-@@ -562,9 +795,11 @@
+@@ -685,9 +841,11 @@
      void* other = mmap(nullptr, q.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
      if (other == MAP_FAILED) return fail("the file cannot be mapped");
      // The processor's cache is between the two: some drivers do not look into it although they say so.
@@ -631,16 +684,18 @@
          a.map = static_cast<u8*>(other);
          return fd;
      }
-@@ -599,8 +834,16 @@
+@@ -722,12 +880,16 @@
          if (fd < 0) log("[gpu] no memory of %llu bytes: %s", static_cast<unsigned long long>(q.size), why);
      } else {
          const char* wanted = getenv("POCKETNT_GPU_MEMORY");
--        static constexpr Way kXclipseOrder[kWays] = {Plain, Exported, DmaBuf, Imported, Android};
--        static constexpr Way kDefaultOrder[kWays] = {Exported, Plain, DmaBuf, Imported, Android};
+-        static constexpr Way kXclipseOrder[kWays] = {Plain, Exported, DmaBuf, Imported, Android, Host};
 +        static constexpr Way kXclipseOrder[kWays] = {Plain, Exported, DmaBuf, Imported
-+#ifdef __ANDROID__
+ #ifdef __ANDROID__
+-        static constexpr Way kDefaultOrder[kWays] = {Exported, Plain, DmaBuf, Imported, Android, Host};
+-#else
+-        static constexpr Way kDefaultOrder[kWays] = {Host, Exported, Plain, DmaBuf, Imported, Android};
 +            , Android
-+#endif
+ #endif
 +        };
 +        static constexpr Way kDefaultOrder[kWays] = {Exported, Plain, DmaBuf, Imported
 +#ifdef __ANDROID__
@@ -650,7 +705,7 @@
          const Way* order = g_xclipse ? kXclipseOrder : kDefaultOrder;
          for (u32 i = 0; i < kWays && fd < 0; ++i) {
              const Way w = order[i];
-@@ -824,7 +1067,7 @@
+@@ -989,7 +1151,7 @@
      PoolKind pool;
      VkQueryPool in;
      u32 at;
@@ -659,7 +714,7 @@
          {
              std::lock_guard lk(g_slot_mu);
              auto& f = g_free_slots[p];
-@@ -834,7 +1077,8 @@
+@@ -999,7 +1161,8 @@
              in = f.back().in, at = f.back().at;
              f.pop_back();
          }
@@ -669,7 +724,7 @@
      }
      ~QuerySlot() {
          std::lock_guard lk(g_slot_mu);
-@@ -972,6 +1216,7 @@
+@@ -1173,6 +1336,7 @@
      if (!s) {
          s = new Submission;
          VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -677,7 +732,7 @@
          VK(vkCreateCommandPool(g_dev, &pi, nullptr, &s->pool));
          VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
          VK(vkAllocateCommandBuffers(g_dev, &ai, &s->cmd));
-@@ -1991,6 +2236,12 @@
+@@ -2381,6 +2545,12 @@
      if (sh[2] && sh[2]->stage != dxbc::Stage::Geometry) sh[2] = nullptr;
      bool tess = sh[3] && sh[4] && x.topology >= 33;
      if (!tess) sh[3] = sh[4] = nullptr;
@@ -690,7 +745,7 @@
      auto* blend = g_blends.get(x.blend);
      auto* raster = g_rasters.get(x.raster);
      u32 samples = 0;
-@@ -2155,9 +2406,9 @@
+@@ -2571,9 +2741,9 @@
          auto& s = g_counting[q.pool()];
          if (!s) {
              if (!g_counts[q.pool()]) continue;
@@ -702,7 +757,7 @@
          }
          q.slots.push_back(s);
      }
-@@ -2415,8 +2666,7 @@
+@@ -3051,8 +3221,7 @@
      const bool spoiled = g_list_formats && !im->deep && (c.bind & 0xA0) == 0x20;
      const bool pair = spoiled && (im->vk() == VK_FORMAT_B8G8R8A8_UNORM || im->vk() == VK_FORMAT_B8G8R8A8_SRGB);
      // A pair has no VK_IMAGE_CREATE_ALIAS_BIT, which Vulkan wants here: with it the driver spoils them again.
@@ -712,7 +767,7 @@
      if (c.misc & 4) i.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;  // D3D11_RESOURCE_MISC_TEXTURECUBE
      if (c.dimension == 3 && (c.bind & 0x20)) i.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
      std::vector<VkFormat> formats;
-@@ -2429,11 +2679,7 @@
+@@ -3065,11 +3234,7 @@
      i.mipLevels = c.mips;
      i.arrayLayers = c.dimension == 3 ? 1 : c.layers;
      i.samples = samples_of(c.samples);
@@ -725,7 +780,7 @@
      VkImageCompressionControlEXT plain{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, i.pNext, VK_IMAGE_COMPRESSION_DISABLED_EXT};
      if (g_uncompressed) {
          if (g_compression_control) i.pNext = &plain;
-@@ -2479,6 +2725,57 @@
+@@ -3115,6 +3280,57 @@
          g_dirty = true;
      }
      g_images[c.id] = im;
@@ -783,7 +838,7 @@
  }
  
  void generate_mips(const View& v) {
-@@ -2813,16 +3110,7 @@
+@@ -3455,16 +3671,7 @@
          g_dirty = true;
          break;
      }
@@ -801,9 +856,9 @@
      case Op::GenerateMips:
          if (View* v = g_views.get(as<ObjectCmd>(c).id)) generate_mips(*v);
          break;
-@@ -3063,8 +3351,11 @@
+@@ -3720,8 +3927,11 @@
          auto& k = as<QueryCmd>(c);
-         Finished f{QueryType(k.type), k.result, {}};
+         Finished f{QueryType(k.type), k.result, {}, {}};
          if (f.type == QueryType::Timestamp) {
 -            f.slots.push_back(std::make_shared<QuerySlot>(TimestampPool));
 -            vkCmdWriteTimestamp(g_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.slots[0]->in, f.slots[0]->at);
@@ -815,7 +870,7 @@
          } else {
              flush_clears();
              end_rendering();
-@@ -3414,7 +3705,7 @@
+@@ -4086,7 +4296,7 @@
  
  // Fills a picture with a colour and reads it back through memory that another process could share: this takes the
  // device, a queue, rendering, and the export of memory, all of which every program needs. Then draws as programs do.
@@ -824,7 +879,7 @@
      constexpr u32 kSide = 64, kColor = 0xFF8040C0;  // A, B, G, R
      static Header own;  // nobody else looks at it
      g_header = &own;
-@@ -3453,6 +3744,7 @@
+@@ -4125,6 +4335,7 @@
      VK(vkCreateImageView(g_dev, &vc, nullptr, &view));
  
      VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -832,7 +887,7 @@
      VkCommandPool pool;
      VK(vkCreateCommandPool(g_dev, &pc, nullptr, &pool));
      VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-@@ -3545,16 +3837,19 @@
+@@ -4217,16 +4428,19 @@
      }
      begin();
      if (!draws_right()) {
@@ -842,7 +897,7 @@
          if (g_old) die("nothing is drawn right");
          // Once more without the newer ways to draw. The app has Windows' programs do the same when it reads this.
          setenv("POCKETNT_GPU_OLD", "1", 1);
-         execl("/proc/self/exe", "pntgpu", "--probe", nullptr);
+         execl(g_self, "pntgpu", "--probe", nullptr);
          die("cannot try again", errno);
 +#endif
      }
@@ -853,8 +908,8 @@
  }
  
  }  // namespace
-@@ -3564,7 +3859,12 @@
-     g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
+@@ -4241,7 +4455,12 @@
+ #endif
      if (argc > 1 && !strcmp(argv[1], "--probe")) {
          g_probe = true;
 -        probe();
@@ -865,11 +920,11 @@
 +            return 1;
 +        }
      }
-     if (argc > 1 && !strcmp(argv[1], "--info")) {
-         DeviceInfo info = query_device_info();
+     int ring = kRingFd, answer = argc > 1 && !strcmp(argv[1], "--info") ? 1 : -1;
+ #ifdef __APPLE__
 --- a/driver/umd/main.cpp
 +++ b/driver/umd/main.cpp
-@@ -1088,12 +1088,24 @@
+@@ -1101,12 +1101,24 @@
  
  // ---- what there is ----
  
@@ -898,7 +953,7 @@
      if (x & Blendable) r |= 4;
      if (x & Vertex) r |= 0x100;
      if (x & Storage) r |= 0x200;
-@@ -1101,11 +1113,8 @@
+@@ -1114,11 +1126,8 @@
      *caps = r ? r : 0x80000000;
  }
  void WINAPI sample_quality(Handle h, UINT f, UINT count, UINT* levels) {
@@ -914,7 +969,7 @@
      if (flags) *levels = 0;  // of tiled resources, which there are none of
 --- a/kernel/src/fs.cpp
 +++ b/kernel/src/fs.cpp
-@@ -325,13 +325,18 @@
+@@ -351,13 +351,18 @@
      struct stat local;
      struct stat& sb = info ? *info : local;
      out.parent_exists = true;
@@ -935,7 +990,7 @@
          if (!have_parent) cur = volume->host;
          for (size_t k = have_parent ? comps.size() - 1 : 0; k < comps.size(); ++k) {
              std::string name = narrow(comps[k]);
-@@ -339,7 +344,10 @@
+@@ -365,7 +370,10 @@
                  dir = cur == "/" ? "" : cur;
                  cur = dir + "/" + name;
                  found = lstat(cur.c_str(), &sb) == 0;
@@ -947,7 +1002,7 @@
                  have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
              }
              std::string real;
-@@ -350,7 +358,8 @@
+@@ -381,7 +389,8 @@
              }
              cur = dir + "/" + real;
              have_parent = false;
@@ -959,8 +1014,8 @@
      Link link;
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -70,8 +70,13 @@
- bool x64_allowed() {
+@@ -76,8 +76,13 @@
+     if (kX64) return false;  // no translator is needed
      static const bool yes = [] {
          const char* v = std::getenv("POCKETNT_X64");  // 0: do without
 -        ResolvedPath rp;
@@ -975,7 +1030,7 @@
      }();
      return yes;
  }
-@@ -121,6 +126,25 @@
+@@ -127,6 +132,25 @@
      const u64 m = *gp<u64>(base + cfg + 0xC8);
      return m >= base && m + 0x60 <= base + size ? m : 0;
  }
@@ -1001,7 +1056,7 @@
  void ec_mark_image(u64 base) {
      const u64 m = chpe_of(base);
      if (!m) return;
-@@ -428,12 +452,12 @@
+@@ -463,12 +487,12 @@
      pieces_mapped(start, bytes);
  }
  
@@ -1016,7 +1071,7 @@
  }
  
  // ---- images that processes share ----
-@@ -553,7 +577,13 @@
+@@ -590,7 +614,13 @@
  }
  
  int shared_image(const Section& sec, Origin& o) {
@@ -1031,7 +1086,7 @@
      bool installed = false;
      for (auto& d : g_installed) installed |= sec.host_path.compare(0, d.size(), d) == 0;
      if (!installed || !origin_of(sec.fd, sec.host_path, o)) return -1;
-@@ -596,10 +626,18 @@
+@@ -633,10 +663,18 @@
          s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READONLY, fd, 0, false, sec, below, 0, behind);
          if (!nt_success(s)) return s;
      }
@@ -1051,20 +1106,22 @@
      if (at != made_for) {
          u64 b = at, n = img.size_of_headers;
          u32 old;
-@@ -620,7 +658,11 @@
+@@ -657,8 +695,12 @@
          as.protect(b, n, PAGE_READONLY, old);
      }
      for (auto& sc : img.sections)
 -        if (!runs_code(sc)) protect_section(at, img, sc, section_protection(sc.chars));
+-    if (ec_view()) ec_mark_image(at);
 +        if (!runs_code(sc)) protected_all &= protect_section(at, img, sc, section_protection(sc.chars));
 +    if (!protected_all) {
 +        as.unmap_view(at);
 +        return st::INVALID_PAGE_PROTECTION;
 +    }
-     if (g_ec) ec_mark_image(at);
++    if (g_ec) ec_mark_image(at);
      base = at;
      return st::SUCCESS;
-@@ -682,6 +724,10 @@
+ }
+@@ -719,6 +761,10 @@
  }  // namespace
  
  void images_init(const std::string& root, bool tidy) {
@@ -1075,7 +1132,7 @@
      if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
      g_images = root + (old_cpu() ? ".images-old-cpu" : ".images");
      if (mkdir(g_images.c_str(), 0700) != 0 && errno != EEXIST) return g_images.clear();
-@@ -699,7 +745,7 @@
+@@ -736,7 +782,7 @@
      if (int fd = shared_image(*sec, o); fd >= 0) {
          NTSTATUS s = map_shared_image(sec, fd, o.base, base, below);
          ::close(fd);
@@ -1086,9 +1143,9 @@
      // How much follows the image is known once it is laid out, so that is done apart first where something does.
 --- a/kernel/src/image.hpp
 +++ b/kernel/src/image.hpp
-@@ -107,6 +107,9 @@
- constexpr u32 kPebEcCodeBitMap = 0x368, kPebChpeV2ProcessInfo = 0x338, kTebChpeV2CpuAreaInfo = 0x1788;
- extern bool g_ec;                                // this is one
+@@ -114,6 +114,9 @@
+ extern constinit thread_local bool t_arm64_view;           // this thread maps a DLL as ARM64 programs see it, all the same
+ inline bool ec_view() { return g_ec && !t_arm64_view; }
  bool x64_allowed();                              // the translator is there
 +#ifdef __OHOS__
 +std::vector<std::pair<u64, u64>> ec_code_ranges(u64 base);
@@ -1106,7 +1163,7 @@
  #include <thread>
  #include <unordered_map>
  
-@@ -733,6 +734,9 @@
+@@ -756,6 +757,9 @@
      u32 n = static_cast<u32>(m.objects.size());
      raw(&n, 4);
      for (auto& h : m.objects) s += encode_handle(h);
@@ -1116,7 +1173,7 @@
      u32 len = static_cast<u32>(s.size() - 4);
      std::memcpy(s.data(), &len, 4);
      return s;
-@@ -752,6 +756,9 @@
+@@ -775,6 +779,9 @@
          if (!decode_handle(s, at, h)) return false;
          m.objects.push_back(std::move(h));
      }
@@ -1126,7 +1183,7 @@
      return true;
  }
  
-@@ -861,6 +868,22 @@
+@@ -897,6 +904,22 @@
              pthread_sigmask(SIG_SETMASK, &mine, nullptr);
              break;
          }
@@ -1149,7 +1206,7 @@
          default: a.status = st::NOT_IMPLEMENTED; break;
      }
  }
-@@ -883,7 +906,15 @@
+@@ -919,7 +942,15 @@
          socklen_t n = sizeof who;
          Message q, a;
          if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) == 0 && who.uid == getuid() && receive_message(fd, q)) {
@@ -1168,7 +1225,7 @@
          close_all(q.fds);
 --- a/kernel/src/ke.hpp
 +++ b/kernel/src/ke.hpp
-@@ -178,6 +178,9 @@
+@@ -186,6 +186,9 @@
      u64 a[6] = {};
      std::vector<SpecHandle> objects;
      std::vector<int> fds;
@@ -1180,7 +1237,7 @@
  bool call(i32 host_pid, Message& in, Message& out);
 --- a/kernel/src/main.cpp
 +++ b/kernel/src/main.cpp
-@@ -60,7 +60,12 @@
+@@ -63,7 +63,12 @@
      return stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode);
  }
  
@@ -1196,7 +1253,7 @@
      int i = 1;
 --- a/kernel/src/nt.hpp
 +++ b/kernel/src/nt.hpp
-@@ -72,6 +72,7 @@
+@@ -73,6 +73,7 @@
  constexpr NTSTATUS OBJECT_NAME_COLLISION = 0xC0000035;
  constexpr NTSTATUS OBJECT_PATH_NOT_FOUND = 0xC000003A;
  constexpr NTSTATUS OBJECT_PATH_SYNTAX_BAD = 0xC000003B;
@@ -1204,7 +1261,7 @@
  constexpr NTSTATUS SHARING_VIOLATION = 0xC0000043;
  constexpr NTSTATUS INVALID_PAGE_PROTECTION = 0xC0000045;
  constexpr NTSTATUS MUTANT_NOT_OWNED = 0xC0000046;
-@@ -101,6 +102,7 @@
+@@ -102,6 +103,7 @@
  constexpr NTSTATUS DLL_NOT_FOUND = 0xC0000135;
  constexpr NTSTATUS ENTRYPOINT_NOT_FOUND = 0xC0000139;
  constexpr NTSTATUS INVALID_ADDRESS = 0xC0000141;
@@ -1214,9 +1271,10 @@
  constexpr NTSTATUS PORT_NOT_SET = 0xC0000353;
 --- a/kernel/src/nt/dns.cpp
 +++ b/kernel/src/nt/dns.cpp
-@@ -1,5 +1,7 @@
+@@ -1,6 +1,7 @@
  // A name server for the programs in here. Android keeps its name servers to itself and answers
  // through its resolver, so the questions Windows' resolver sends are answered with getaddrinfo.
+-// On another Linux they go to its name servers (linux.cpp).
 +#include <sys/time.h>
 +
  #include <arpa/inet.h>
@@ -1240,7 +1298,7 @@
  #include "../syscall.hpp"
  #include "../vm.hpp"
  #include "../win32k/session.hpp"
-@@ -1634,6 +1636,48 @@
+@@ -1723,6 +1725,48 @@
  
  // ---- sections -----------------------------------------------------------------------------
  
@@ -1289,7 +1347,7 @@
  static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u64 size_ptr, u32 prot,
                                 u32 alloc_attrs, u64 file_handle) {
      std::shared_ptr<Section> sec;
-@@ -1642,24 +1686,30 @@
+@@ -1731,24 +1775,30 @@
          auto f = file_of(file_handle, s);
          if (!f) return s;
          if (!disc_fill(f->host_path)) return 0xC0000006 /* STATUS_IN_PAGE_ERROR */;
@@ -1335,15 +1393,13 @@
          sec->size = sec->img.size_of_image;
          // Event Viewer asks the service manager whether the log's service runs, and does not start it.
          std::u16string up = upcase(sec->nt_path);
-@@ -1677,11 +1727,18 @@
-             if (!f) return s;
-             if (!disc_fill(f->host_path)) return 0xC0000006 /* STATUS_IN_PAGE_ERROR */;
+@@ -1770,10 +1820,16 @@
              struct stat sb;
--            fstat(f->fd, &sb);
-+            if (fstat(f->fd, &sb) != 0) return errno_status(errno);
+             if (fstat(f->fd, &sb) != 0) return errno_status(errno);
              if (!size) size = sb.st_size;
 -            if (!size) return 0xC0000156;  // STATUS_MAPPED_FILE_SIZE_ZERO
--            if (size > static_cast<u64>(sb.st_size) && wants_write(f->access)) ftruncate(f->fd, size);
+-            if (size > static_cast<u64>(sb.st_size) && wants_write(f->access) && ftruncate(f->fd, size) != 0)
+-                return errno_status(errno);
 -            sec->use_file(reopen_file(f->fd));
 +            if (!size) return st::MAPPED_FILE_SIZE_ZERO;
 +            if (size > static_cast<u64>(std::numeric_limits<off_t>::max())) return st::SECTION_TOO_BIG;
@@ -1358,9 +1414,9 @@
              sec->host_path = f->host_path;
              sec->nt_path = f->nt_path;
          } else {
-@@ -1778,11 +1835,13 @@
-         *gp<u64>(base_ptr) = base;
-         if (size_ptr) *gp<u64>(size_ptr) = sec->img.size_of_image;
+@@ -1862,11 +1918,13 @@
+         if (!nt_success(s)) return s;
+         size = sec->img.size_of_image;
          PN_INFO("[image] %s at %llx", narrow(sec->nt_path).c_str(), (unsigned long long)base);
 -        if (g_ec && !g_translator && sec->nt_path.find(u"\\xtajit64") != std::u16string::npos)
 -            g_translator_end = base + sec->img.size_of_image, g_translator = base;
@@ -1375,17 +1431,24 @@
              const auto is = [&](std::u16string_view n) { return up.size() >= n.size() && up.compare(up.size() - n.size(), n.size(), n) == 0; };
              if (is(u"\\SYSTEM32\\WIN32U.DLL")) win32k::bind(base);
              if (g_wow && is(u"\\WOW64WIN.DLL")) {  // it makes the calls itself; their numbers are in the 64-bit win32u.dll
-@@ -1812,6 +1871,10 @@
-     *gp<u64>(base_ptr) = base;
-     if (size_ptr) *gp<u64>(size_ptr) = align_up(size, kPage);
-     if (offset_ptr) *gp<u64>(offset_ptr) = aligned_off;
+@@ -1893,9 +1951,14 @@
+     }
+     s = AddressSpace::get().map_view(base, size, MEM_MAPPED | (type & MEM_REPLACE_PLACEHOLDER), prot, sec->fd, sec->fd_base + aligned_off, shared, sec, zero_bits, committed);
+     if (!nt_success(s)) return s;
+-    size = align_up(size, kPage);
+-    offset = aligned_off;
+-    if (sec->translated) room_behind(base, size);
++    *gp<u64>(base_ptr) = base;
++    if (size_ptr) *gp<u64>(size_ptr) = align_up(size, kPage);
++    if (offset_ptr) *gp<u64>(offset_ptr) = aligned_off;
 +    PN_TRACE("    mapped section %llx + %llx, backing offset %llx, section size %llx, %s",
 +             static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
 +             static_cast<unsigned long long>(sec->fd_base + aligned_off), static_cast<unsigned long long>(sec->size),
 +             sec->host_path.c_str());
-     (void)c;
++    (void)c;
      return st::SUCCESS;
  }
+ 
 --- a/kernel/src/nt/icmp.cpp
 +++ b/kernel/src/nt/icmp.cpp
 @@ -2,6 +2,8 @@
@@ -1431,7 +1494,7 @@
  #include <cerrno>
  #include <cstring>
  #include "../image.hpp"
-@@ -325,8 +326,40 @@
+@@ -328,8 +329,40 @@
  NTSYS(NtLockVirtualMemory) { return st::SUCCESS; }
  NTSYS(NtUnlockVirtualMemory) { return st::SUCCESS; }
  
@@ -1473,7 +1536,7 @@
      iovec l{gp<void>(local), n}, r{reinterpret_cast<void*>(remote), n};
      ssize_t k = write ? process_vm_writev(p.host_pid, &l, 1, &r, 1, 0) : process_vm_readv(p.host_pid, &l, 1, &r, 1, 0);
      if (done_out) *gp<u64>(done_out) = k > 0 ? static_cast<u64>(k) : 0;
-@@ -335,10 +368,18 @@
+@@ -338,10 +371,18 @@
          return st::ACCESS_DENIED;
      }
      return static_cast<u64>(k) == n ? st::SUCCESS : st::PARTIAL_COPY;
@@ -1493,7 +1556,7 @@
      if (!is_self(c.arg(0))) return st::NOT_SUPPORTED;
      u64 n = c.arg(3);
      if (!AddressSpace::get().readable(c.arg(1), n)) return st::PARTIAL_COPY;
-@@ -349,6 +390,11 @@
+@@ -352,6 +393,11 @@
  
  NTSYS(NtWriteVirtualMemory) {
      if (auto rp = remote_process(c.arg(0))) {
@@ -1737,16 +1800,19 @@
      ::close(sv[0]);
  }
  
-@@ -424,21 +521,44 @@
+@@ -424,23 +521,44 @@
  }
  
  bool gpu_available() {
+-    static const bool yes = !gpu_program().empty() || std::getenv("POCKETNT_GPU_HOST");  // on the Mac around this Linux
 +#ifdef __OHOS__
 +    return g_gpu_launcher && fcntl(win32k::kGpuLauncherFd, F_GETFD) >= 0;
 +#else
-     static const bool yes = !gpu_program().empty();
++    static const bool yes = !gpu_program().empty();
      return yes;
 -}
+-
+-bool gpu_tried() { return std::getenv("POCKETNT_GPU_HOST") || gpu_program().ends_with("/libpntgpu.so"); }
 -
 -static int request(decltype(Request::what) what, const std::vector<int>& fds) {
 +#endif
@@ -1787,7 +1853,7 @@
      if (r.alive) all.push_back(win32k::kLivenessFd);
      all.insert(all.end(), fds.begin(), fds.end());
      const bool sent = send_fds(win32k::kZygoteFd, data.data(), data.size(), all);
-@@ -452,11 +572,63 @@
+@@ -454,11 +572,63 @@
      ::close(sv[0]);
      return n == sizeof(pid) ? pid : -1;
  }
@@ -1868,10 +1934,11 @@
  // kernel_args are the options every child kernel gets (root, log, verbosity...).
  void spawn_init(const std::vector<std::string>& kernel_args);
  
-@@ -79,7 +82,10 @@
+@@ -79,8 +82,10 @@
  int spawn_child(const std::vector<int>& fds);
  // Starts the process with the Vulkan driver, with these as its descriptors 0, 1 and 2.
  bool gpu_available();
+-bool gpu_tried();  // the app, or the Mac's program, has made sure that it works before it started this
 -int spawn_gpu(const std::vector<int>& fds);
 +#ifdef __OHOS__
 +bool set_gpu_launcher(int fd);
@@ -1880,10 +1947,12 @@
  // Runs pntgpu --info, which asks the Vulkan driver what the phone's GPU is and writes it to
  // descriptor 1 before ending. `fds` are its descriptors 0, 1 and 2.
  int spawn_gpu_info(const std::vector<int>& fds);
-@@ -103,6 +109,9 @@
+@@ -104,8 +109,9 @@
      GiveHandle,  // an object: puts it in its table
      ConsoleReference,  // its console, for a process that attaches to it
      ConsoleControl,    // (event): runs its console control handlers
+-    MapView,           // a section, (base, offset, size, type, prot, zero_bits)
+-    UnmapView,         // (address, keep the placeholder)
 +#ifdef __OHOS__
 +    ReadMemory, WriteMemory,
 +#endif
@@ -1892,7 +1961,7 @@
  // Descriptor numbers in a child: 0-2 the terminal, then these, then the inherited ones.
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -41,27 +41,97 @@
+@@ -44,26 +44,97 @@
  
  Slot g_table[0x10000];
  std::deque<std::string> g_names;  // owns the names of unimplemented services (never moves them)
@@ -1920,15 +1989,15 @@
 +
  SyscallRegistration::SyscallRegistration(const char* name, Handler h) { registry()[name] = h; }
  
--void bind_syscalls(u64 base, const char* image_name) {
--    if (g_ec) {  // the numbers are the ones of the ARM64 view
--        g_ec = false;
+-static void bind_names(u64 base, const char* image_name) {
+-    if (ec_view()) {  // the numbers are the ones of the ARM64 view; only for this thread, as others may start meanwhile
+-        t_arm64_view = true;
 -        NTSTATUS s;
 -        const std::string n = image_name;
 -        auto sec = open_image_section(u"\\??\\C:\\Windows\\System32\\" + std::u16string(n.begin(), n.end()), s);
 -        u64 at = 0;
--        if (sec && nt_success(map_image(sec, at))) bind_syscalls(at, image_name);
--        g_ec = true;
+-        if (sec && nt_success(map_image(sec, at))) bind_names(at, image_name);
+-        t_arm64_view = false;
 -        return;
 -    }
 +#ifdef __OHOS__
@@ -1984,7 +2053,8 @@
      int bound = 0, total = 0;
      pe_exports(base, [&](const char* name, u64 va) {
 -        if (name[0] != 'N' || name[1] != 't') return;
--        u32 insn = *gp<u32>(va);
+-        u32 ssn = 0;
+-        if (!service_stub(va, ssn)) return;
 +        const bool nt = name[0] == 'N' && name[1] == 't';
 +#ifdef __OHOS__
 +        const bool zw = name[0] == 'Z' && name[1] == 'w';
@@ -1994,8 +2064,7 @@
 +#endif
 +        if (!AddressSpace::get().readable(va, sizeof(u32))) return;
 +        const u32 insn = *gp<u32>(va);
-         if (!is_service_call(insn)) return;
--        u32 ssn = (insn >> 5) & 0xFFFF;
++        if (!is_service_call(insn)) return;
 +        const u32 ssn = (insn >> 5) & 0xFFFF;
 +#ifdef __OHOS__
 +        if (patch) sites.emplace_back(va, ssn);
@@ -2004,7 +2073,7 @@
          ++total;
          auto it = registry().find(name);
          Slot& s = g_table[ssn];
-@@ -74,7 +144,34 @@
+@@ -76,17 +147,34 @@
              s.name = g_names.back().c_str();
          }
      });
@@ -2013,9 +2082,16 @@
 +    if (patch) publish_stubs(std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1, std::move(sites), image_name);
 +#endif
      PN_INFO("[syscall] %s: %d services, %d implemented", image_name, total, bound);
-+}
-+
-+void bind_syscalls(u64 base, const char* image_name) {
+ }
+ 
+-// Once for each of the two DLLs: the numbers are the same wherever it is mapped again, and by then other threads may run.
+ void bind_syscalls(u64 base, const char* image_name) {
+-    static std::mutex mu;
+-    static std::vector<std::string> done;
+-    std::lock_guard lk(mu);
+-    if (std::find(done.begin(), done.end(), image_name) != done.end()) return;
+-    done.push_back(image_name);
+-    bind_names(base, image_name);
 +#ifdef __OHOS__
 +    const size_t index = std::strcmp(image_name, "ntdll.dll") == 0 ? 0 : 1;
 +    if (g_patched[index].load(std::memory_order_acquire)) return;
@@ -2041,15 +2117,28 @@
  u32 syscall_number(std::string_view name) {
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -27,6 +27,11 @@
+@@ -28,20 +28,11 @@
  constexpr u32 kSvc = 0xD4000001, kHvc = 0xD4000002;
  inline bool g_untrapped = false;
  constexpr bool is_service_call(u32 insn) { return (insn & 0xFFE0001F) == kSvc || (insn & 0xFFE0001F) == kHvc; }
+-// Whether a function of theirs begins as one that calls a service, and which.
+-inline bool service_stub(u64 at, u32& number) {
+-#ifdef __x86_64__
+-    static constexpr u8 kStart[] = {0x4C, 0x8B, 0xD1, 0xB8};  // mov r10, rcx; mov eax, number
+-    if (std::memcmp(gp<void>(at), kStart, sizeof kStart) != 0) return false;
+-    std::memcpy(&number, gp<void>(at + 4), 4);
+-    if (number >> 16 == 1) number &= 0xFFFF;  // two have this bit (keep_from_linux in image.cpp)
+-    return number < 0x2000;
+-#else
+-    const u32 insn = *gp<u32>(at);
+-    number = insn >> 5 & 0xFFFF;
+-    return is_service_call(insn);
 +#ifdef __OHOS__
 +// An ARM64 Windows stub rewritten in the guest mapping to BRK, with its original SVC number.
 +constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
 +int patched_syscall(u64 pc);
-+#endif
+ #endif
+-}
  void dispatch_syscall(u32 ssn, Call& c);
  void log_recent_syscalls(u32 count);  // the last ones, kept at -v and above
  const char* syscall_name(u32 ssn);
@@ -2062,11 +2151,11 @@
  #include <sys/system_properties.h>
 +#endif
  
+ #include <chrono>
  #include <cstdlib>
- #include <cstring>
-@@ -165,9 +167,13 @@
- 
+@@ -168,9 +170,13 @@
  std::string host_zone() {
+     if (on_linux()) return linux_zone();
      if (const char* tz = std::getenv("TZ"); tz && *tz) return tz[0] == ':' ? tz + 1 : tz;
 +#ifdef __ANDROID__
      char value[PROP_VALUE_MAX] = "";
@@ -2080,19 +2169,26 @@
  const char* zone_of(const std::string& place) {
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -1,6 +1,8 @@
+@@ -1,5 +1,8 @@
  #include <algorithm>
  #include <atomic>
 +#ifndef __OHOS__
- #include <asm/sigcontext.h>
++#include <asm/sigcontext.h>
 +#endif
  #include <linux/audit.h>
  #include <linux/filter.h>
  #include <linux/seccomp.h>
-@@ -478,15 +480,73 @@
+@@ -99,23 +102,76 @@
      return true;
  }
  
+-static void dump_and_die(const char* what, siginfo_t* si, ucontext_t* uc) {
+-    logf("[crash] %s in %s code: addr=%llx pc=%llx", what, host_pc(uc_pc(uc)) ? "kernel" : "Windows", (unsigned long long)si->si_addr,
+-         (unsigned long long)uc_pc(uc));
+-    dump_registers(uc);
+-    _exit(128 + si->si_signo);
+-}
+-
 +#ifndef __OHOS__
  static void on_sigsys(int, siginfo_t* si, void* ucv);
 +
@@ -2154,19 +2250,30 @@
  static void on_fault(int sig, siginfo_t* si, void* ucv) {
      ENTER_HOST();
      auto* uc = static_cast<ucontext_t*>(ucv);
+-    if (cpu_service_fault(sig, uc)) return on_sigsys(sig, si, ucv);
+-    if (cpu_lost_segment(sig, uc)) return;
+-    const u64 pc = uc_pc(uc);
+-    Fault f{sig, si->si_code, 0, false, false, StackGrowth::None, false};
+-    cpu_describe(sig, si, uc, f);
 +#ifndef __OHOS__
-     if (g_untrapped && sig == SIGILL && !host_pc(uc->uc_mcontext.pc) && is_service_call(*gp<u32>(uc->uc_mcontext.pc))) {
-         uc->uc_mcontext.pc += 4;  // as after an svc
-         return on_sigsys(sig, si, ucv);
-     }
++    if (g_untrapped && sig == SIGILL && !host_pc(uc->uc_mcontext.pc) && is_service_call(*gp<u32>(uc->uc_mcontext.pc))) {
++        uc->uc_mcontext.pc += 4;  // as after an svc
++        return on_sigsys(sig, si, ucv);
++    }
 +#endif
-     u64 pc = uc->uc_mcontext.pc;
-     const u64 at = reinterpret_cast<u64>(si->si_addr);
-     const bool write = fault_esr(uc) >> 6 & 1;
-@@ -512,6 +572,17 @@
-         siglongjmp(s->back, 1);
++    u64 pc = uc->uc_mcontext.pc;
++    const u64 at = reinterpret_cast<u64>(si->si_addr);
++    const bool write = fault_esr(uc) >> 6 & 1;
+     // Whether there is memory we know ourselves. si_code may be wrong: Android's Linux 5.10 says SEGV_MAPERR for every fault of a process
+     // with several threads.
+     if (sig != SIGBUS) g_faults[sig == SIGSEGV ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+@@ -130,8 +186,18 @@
+         f.guarded = !cpu_standing() && !host_pc(pc) && AddressSpace::get().clear_guard(f.at);
+         if (!f.guarded && AddressSpace::get().allowed_since(f.at, f.write ? PROT_WRITE : f.execute ? PROT_EXEC : PROT_READ)) return;
      }
-     if (sig == SIGSEGV && host_pc(pc) && pass_over(uc, at)) return;
+-    cpu_stand_fault(si, sig, f.at);
+-    if (sig == SIGSEGV && host_pc(pc) && pass_over(uc, f.at)) return;
++    if (sig == SIGSEGV && host_pc(pc) && pass_over(uc, at)) return;
 +#ifdef __OHOS__
 +    if (sig == SIGTRAP && t_self) {
 +        const int number = patched_syscall(pc);
@@ -2179,23 +2286,28 @@
 +    }
 +#endif
      if (host_pc(pc) || !g_ntdll.KiUserExceptionDispatcher) dump_and_die(strsignal(sig), si, uc);
-     leave_piece(uc);
-     leave_detour(uc, true);
-@@ -713,6 +784,10 @@
- // The return address of a guest_call: hands x0 back through NtCallbackReturn.
- static u64 guest_return_stub() {
-     static u64 stub = [] {
+     cpu_leave_patches(uc, true);
+     cpu_exception(uc, f);
+@@ -202,6 +268,46 @@
+     return co.status;
+ }
+ 
++// The return address of a guest_call: hands x0 back through NtCallbackReturn.
++static u64 guest_return_stub() {
++    static u64 stub = [] {
 +#ifdef __OHOS__
 +        u64 svc = pe_export(g_ntdll.base, "NtCallbackReturn");
 +        if (!svc) fatal("ntdll has no NtCallbackReturn");
 +#endif
-         u64 base = 0, size = kPage;
-         auto& as = AddressSpace::get();
-         if (!nt_success(as.allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
-@@ -722,16 +797,25 @@
-         p[1] = 0x910003E0;  // mov x0, sp
-         p[2] = 0xD2800101;  // mov x1, #8
-         p[3] = 0xD2800002;  // mov x2, #0
++        u64 base = 0, size = kPage;
++        auto& as = AddressSpace::get();
++        if (!nt_success(as.allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
++            fatal("no memory for the guest call stub");
++        u32* p = gp<u32>(base);
++        p[0] = 0xF81F0FE0;  // str x0, [sp, #-16]!
++        p[1] = 0x910003E0;  // mov x0, sp
++        p[2] = 0xD2800101;  // mov x1, #8
++        p[3] = 0xD2800002;  // mov x2, #0
 +#ifdef __OHOS__
 +        // Return through the registered NtCallbackReturn stub so its trap can
 +        // be recognized by guest PC, without emitting a host SVC.
@@ -2203,24 +2315,27 @@
 +        p[5] = 0xD61F0200;  // br x16
 +        std::memcpy(p + 10, &svc, sizeof svc);
 +#else
-         p[4] = (g_untrapped ? kHvc : kSvc) | syscall_number("NtCallbackReturn") << 5;  // svc. Not read from ntdll: programs put hooks there
-         p[5] = 0xD4200000;  // brk #0
++        p[4] = (g_untrapped ? kHvc : kSvc) | syscall_number("NtCallbackReturn") << 5;  // svc. Not read from ntdll: programs put hooks there
++        p[5] = 0xD4200000;  // brk #0
 +#endif
-         // An x64 function returns to p[7], with its result in rax. The translator only goes back to what follows a call.
-         p[6] = 0xD63F0200;  // blr x16
-         p[7] = 0xAA0803E0;  // mov x0, x8
-         p[8] = 0x17FFFFF8;  // b to the first
-         u32 old = 0;
--        as.protect(base, size, PAGE_EXECUTE_READ, old);
++        // An x64 function returns to p[7], with its result in rax. The translator only goes back to what follows a call.
++        p[6] = 0xD63F0200;  // blr x16
++        p[7] = 0xAA0803E0;  // mov x0, x8
++        p[8] = 0x17FFFFF8;  // b to the first
++        u32 old = 0;
 +        if (!nt_success(as.protect(base, size, PAGE_EXECUTE_READ, old)))
 +            fatal("cannot make the guest call stub executable");
-         ec_mark(base, size, true);
--        __builtin___clear_cache(gp<char>(base), gp<char>(base + 36));
++        ec_mark(base, size, true);
 +        __builtin___clear_cache(gp<char>(base), gp<char>(base + 48));
-         return base;
-     }();
-     return stub;
-@@ -786,6 +870,12 @@
++        return base;
++    }();
++    return stub;
++}
++
+ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
+     Thread* th = c.th;
+     if (!th || !fn) return 0;
+@@ -227,6 +333,12 @@
      return r;
  }
  
@@ -2233,7 +2348,7 @@
  NTSYS(NtCallbackReturn) {
      Thread* th = c.th;
      if (!th || th->callouts.empty()) return st::NO_CALLBACK_ACTIVE;
-@@ -794,7 +884,18 @@
+@@ -235,7 +347,18 @@
      u32 n = c.arg32(1);
      co->status = static_cast<NTSTATUS>(c.arg32(2));
      if (p && n && AddressSpace::get().readable(p, n)) co->out.assign(gp<u8>(p), gp<u8>(p) + n);
@@ -2252,18 +2367,10 @@
  }
  
  extern "C" char __executable_start;
-@@ -1018,26 +1119,16 @@
+@@ -432,6 +555,30 @@
      ke::thread_ended(th->tid);
  }
  
--// Where the test in install_seccomp() makes a system call; 0 once it was seen.
--static volatile u64 g_probe;
--
--static void on_sigsys(int, siginfo_t* si, void* ucv) {
--    ENTER_HOST();
--    auto* uc = static_cast<ucontext_t*>(ucv);
--    if (g_probe && uc->uc_mcontext.pc == g_probe) {
--        g_probe = 0;
 +static void run_nt_service(ucontext_t* uc, u32 number) {
 +    if (t_self) t_self->in_call.store(uc);
 +    Call c{uc, t_self};
@@ -2271,38 +2378,43 @@
 +#ifdef __OHOS__
 +    if (uc->uc_mcontext.pc == reinterpret_cast<u64>(finish_guest_callback)) {
 +        t_self->in_call.store(nullptr);
-         return;
-     }
--    if (t_self) t_self->in_call.store(uc);
--    u64 pc = uc->uc_mcontext.pc;
--    u32 insn = *gp<u32>(pc - 4);
--    if (!is_service_call(insn)) dump_and_die("unexpected system call", si, uc);
--    if (g_untrapped && (insn & 0xFFE0001F) == kSvc) {  // it came here by chance
--        static std::atomic<int> told;
--        if (told++ < 5) logf("[trap] a system call that was not replaced, at %llx", (unsigned long long)(pc - 4));
--    }
--    Call c{uc, t_self};
--    dispatch_syscall((insn >> 5) & 0xFFFF, c);
++        return;
++    }
 +#endif
-     if (stopped()) park();
-     if (Thread* th = t_self) {
-         // Whoever suspends it takes in_call for a sign that it will look here.
-@@ -1047,6 +1138,28 @@
-         to_emulator(uc);
-     }
- }
++    if (stopped()) park();
++    if (Thread* th = t_self) {
++        // Whoever suspends it takes in_call for a sign that it will look here.
++        th->in_call.store(nullptr);
++        if (th->control.load()) obey(th, uc);
++        tell_translator(uc);
++        to_emulator(uc);
++    }
++}
 +
 +#ifndef __OHOS__
 +// Where the test in install_seccomp() makes a system call; 0 once it was seen.
 +static volatile u64 g_probe;
 +
-+static void on_sigsys(int, siginfo_t* si, void* ucv) {
-+    ENTER_HOST();
-+    auto* uc = static_cast<ucontext_t*>(ucv);
-+    if (g_probe && uc->uc_mcontext.pc == g_probe) {
-+        g_probe = 0;
-+        return;
-+    }
+ static void on_sigsys(int, siginfo_t* si, void* ucv) {
+     ENTER_HOST();
+     auto* uc = static_cast<ucontext_t*>(ucv);
+@@ -439,19 +586,16 @@
+         g_probe = 0;
+         return;
+     }
+-    if (t_self) t_self->in_call.store(uc);
+-    u32 number = 0;
+-    if (!cpu_service(uc, number)) dump_and_die("unexpected system call", si, uc);
+-    Call c{uc, t_self};
+-    dispatch_syscall(number, c);
+-    if (stopped()) park();
+-    if (Thread* th = t_self) {
+-        // Whoever suspends it takes in_call for a sign that it will look here.
+-        th->in_call.store(nullptr);
+-        if (th->control.load()) obey(th, uc);
+-        cpu_before_return(uc);
+-    }
+-}
 +    u64 pc = uc->uc_mcontext.pc;
 +    u32 insn = *gp<u32>(pc - 4);
 +    if (!is_service_call(insn)) dump_and_die("unexpected system call", si, uc);
@@ -2316,44 +2428,72 @@
  
  static void on_stop(int, siginfo_t*, void* ucv) {
      ENTER_HOST();
-@@ -1062,6 +1175,19 @@
+@@ -466,37 +610,41 @@
  
  // ---- seccomp ------------------------------------------------------------------------------
  
+-#ifdef __x86_64__
+-constexpr u32 kAuditArch = AUDIT_ARCH_X86_64;
+-#else
+-constexpr u32 kAuditArch = AUDIT_ARCH_AARCH64;
+-#endif
+-
+-static void install_seccomp() {
 +static void record_host_text() {
-+    FILE* f = std::fopen("/proc/self/maps", "re");
-+    if (!f) fatal("cannot read /proc/self/maps");
-+    char line[512];
-+    while (std::fgets(line, sizeof(line), f)) {
-+        unsigned long long a, b;
-+        char perms[8] = {};
+     FILE* f = std::fopen("/proc/self/maps", "re");
+     if (!f) fatal("cannot read /proc/self/maps");
+     char line[512];
+     while (std::fgets(line, sizeof(line), f)) {
+         unsigned long long a, b;
+         char perms[8] = {};
+-        if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) != 3 || perms[2] != 'x') continue;
+-        if (a >> 63) continue;  // x64's [vsyscall], in the kernel's half: nothing here calls it
+-        g_host_text.emplace_back(a, b);
 +        if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[2] == 'x') g_host_text.emplace_back(a, b);
-+    }
-+    std::fclose(f);
+     }
+     std::fclose(f);
+-
+-    // Merge adjacent executable mappings and check the range containing pocketnt itself first,
+-    // since the vast majority of host Linux syscalls originate from our own binary or libc.
+-    std::sort(g_host_text.begin(), g_host_text.end());
+-    std::vector<std::pair<u64, u64>> merged;
+-    for (auto [a, b] : g_host_text) {
+-        if (!merged.empty() && merged.back().second >= a) merged.back().second = std::max(merged.back().second, b);
+-        else merged.emplace_back(a, b);
+-    }
+-    const u64 self_ip = reinterpret_cast<u64>(&install_seccomp);
+-    auto self_it = std::find_if(merged.begin(), merged.end(), [&](auto& r) { return self_ip >= r.first && self_ip < r.second; });
+-    if (self_it != merged.end() && self_it != merged.begin()) std::rotate(merged.begin(), self_it, self_it + 1);
+-
 +}
 +
 +#ifndef __OHOS__
- // Does the filter see calls with any number? The Android side of newer Huawei tablets answers those that it has none for with ENOSYS,
- // before the filter, and Windows' own calls have whatever is in x8 (#471).
- static bool untrapped() {
-@@ -1084,16 +1210,6 @@
- }
- 
- static void install_seccomp() {
--    FILE* f = std::fopen("/proc/self/maps", "re");
--    if (!f) fatal("cannot read /proc/self/maps");
--    char line[512];
--    while (std::fgets(line, sizeof(line), f)) {
--        unsigned long long a, b;
--        char perms[8] = {};
--        if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[2] == 'x') g_host_text.emplace_back(a, b);
--    }
--    std::fclose(f);
--
++// Does the filter see calls with any number? The Android side of newer Huawei tablets answers those that it has none for with ENOSYS,
++// before the filter, and Windows' own calls have whatever is in x8 (#471).
++static bool untrapped() {
++    void* page = mmap(nullptr, kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (page == MAP_FAILED) return false;
++    const u32 code[] = {0xAA0003E8, kSvc, 0xD65F03C0};  // mov x8, x0; svc #0; ret
++    std::memcpy(page, code, sizeof code);
++    bool missed = false;
++    if (mprotect(page, kPage, PROT_READ | PROT_EXEC) == 0) {
++        __builtin___clear_cache(static_cast<char*>(page), static_cast<char*>(page) + sizeof code);
++        for (u64 number : {0x5000ull, 0x12345678ull, 0x20FB8DEA00ull}) {
++            g_probe = reinterpret_cast<u64>(page) + 8;
++            reinterpret_cast<u64 (*)(u64)>(page)(number);
++            missed |= g_probe != 0;
++        }
++        g_probe = 0;
++    }
++    munmap(page, kPage);
++    return missed;
++}
++
++static void install_seccomp() {
      // Split ranges so each lies within one 4 GiB window; BPF compares 32 bits at a time.
      std::vector<std::pair<u64, u64>> parts;
-     for (auto [a, b] : g_host_text) {
-@@ -1132,6 +1248,7 @@
+     for (auto [a, b] : merged) {
+@@ -535,6 +683,7 @@
      if (g_untrapped) PN_INFO("[trap] this Linux does not pass every svc to the filter: Windows' DLLs get another instruction");
      if (std::getenv("POCKETNT_UNTRAPPED")) g_untrapped = true;  // for tests
  }
@@ -2361,22 +2501,28 @@
  
  // Without the handler the question where a thread is would end its process.
  void trap_report_init() {
-@@ -1150,8 +1267,11 @@
-     struct sigaction sa{};
-     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
-     sigemptyset(&sa.sa_mask);
+@@ -546,11 +695,29 @@
+ }
+ 
+ void trap_init() {
+-    handle_signal(SIGSYS, on_sigsys, 0);
++    struct sigaction sa{};
++    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
++    sigemptyset(&sa.sa_mask);
 +    record_host_text();
 +#ifndef __OHOS__
-     sa.sa_sigaction = on_sigsys;
-     sigaction(SIGSYS, &sa, nullptr);
++    sa.sa_sigaction = on_sigsys;
++    sigaction(SIGSYS, &sa, nullptr);
 +#endif
      trap_report_init();
-     sa.sa_sigaction = on_stop;
-     sa.sa_flags |= SA_RESTART;
-@@ -1159,7 +1279,14 @@
-     sa.sa_flags &= ~SA_RESTART;
-     sa.sa_sigaction = on_fault;
-     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) sigaction(s, &sa, nullptr);
+-    handle_signal(SIGUSR1, on_stop, SA_RESTART);
+-    for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) handle_signal(s, on_fault, 0);
++    sa.sa_sigaction = on_stop;
++    sa.sa_flags |= SA_RESTART;
++    sigaction(SIGUSR1, &sa, nullptr);
++    sa.sa_flags &= ~SA_RESTART;
++    sa.sa_sigaction = on_fault;
++    for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) sigaction(s, &sa, nullptr);
 +#ifndef __OHOS__
      install_seccomp();
 +#else
@@ -2388,7 +2534,7 @@
  }
  
  void trap_thread_init(Thread* th) {
-@@ -1253,6 +1380,10 @@
+@@ -645,6 +812,20 @@
      sigaltstack(&ss, nullptr);
      munmap(th->altstack, kAltStack);
      for (void* s : th->callout_stacks) munmap(s, kAltStack);
@@ -2396,12 +2542,22 @@
 +    for (void* stack : t_dispatch_stacks) munmap(stack, kDispatchStack);
 +    t_dispatch_stacks.clear();
 +#endif
-     u64 b = th->stack_alloc, z = 0;
-     if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
-     if (g_ec) {  // what the translator had for it, its stack too
++    u64 b = th->stack_alloc, z = 0;
++    if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
++    if (g_ec) {  // what the translator had for it, its stack too
++        u64 area;
++        {
++            std::lock_guard lk(wait_mutex());  // for who looks for the doorbell
++            area = std::exchange(*gp<u64>(th->teb + kTebChpeV2CpuAreaInfo), 0);
++        }
++        if (area) AddressSpace::get().free(area, z = 0, MEM_RELEASE);
++    }
+     while (main_thread) pause();
+     t_self = nullptr;  // the object may go now, and with it what x18 points to
+     ENTER_HOST();
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -750,6 +750,17 @@
+@@ -870,6 +870,17 @@
      return host & access && protect_page(page, host, clean_.count(page));
  }
  
@@ -2421,7 +2577,7 @@
      u64 page = align_down(addr, kPage);
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -79,6 +79,10 @@
+@@ -80,6 +80,10 @@
      bool clean(u64 addr);
      // The kernel is about to write there itself. The pages that were clean and no longer are.
      std::vector<u64> open_clean(u64 addr, u64 len);
@@ -2434,12 +2590,21 @@
      // it is only to be done again.
 --- a/kernel/src/win32k/caret.cpp
 +++ b/kernel/src/win32k/caret.cpp
-@@ -36,6 +36,12 @@
-     r = place(caret());
-     if (Window* w = window(caret().hwnd); w && in) *in = w->client();
+@@ -61,17 +61,10 @@
      return !r.empty();
-+}
-+
+ }
+ 
+-// NtUserConsoleControl(what, info, size): what a console host tells of its window: the caret, the foreground, which
+-// program the window belongs to. Only the caret matters here: a phone's keyboard is to come when the console is touched.
+-NTSYS(NtUserConsoleControl) {
+-    constexpr u32 SET_CARET_INFO = 3;
+-    struct Info { u64 hwnd; Rect at; };
+-    if (c.arg32(0) != SET_CARET_INFO || !c.arg(1) || c.arg32(2) < sizeof(Info)) return st::SUCCESS;
+-    const Info info = *gp<Info>(c.arg(1));
+-    if (!window(info.hwnd)) return st::SUCCESS;
+-    caret().console = info.hwnd;
+-    caret().console_at = info.at;
+-    return st::SUCCESS;
 +bool has_text_caret(u64 hwnd) {
 +    if (!session_has(SLOT_CARET)) return false;
 +    const auto& k = caret();
@@ -2496,7 +2661,7 @@
      auto* i = shm_new<ClipItem>();
 --- a/kernel/src/win32k/dxgk.cpp
 +++ b/kernel/src/win32k/dxgk.cpp
-@@ -32,6 +32,9 @@
+@@ -38,6 +38,9 @@
  #include "internal.hpp"
  #include "win32k.hpp"
  #include "window.hpp"
@@ -2506,7 +2671,7 @@
  
  namespace pn::win32k {
  
-@@ -48,13 +51,17 @@
+@@ -54,13 +57,17 @@
  // D3DKMT_ADAPTERINFO {hAdapter, LUID, NumOfSources, bPrecisePresentRegionsPreferred}
  // The one that shows has the display: the software adapter where it is alone.
  constexpr u32 kAdapterInfo[2][5] = {{kGpu, kGpuLuidLow, kLuidHigh, 1, 0}, {kAdapter, kLuidLow, kLuidHigh, 0, 0}}, kAlone[5] = {kAdapter, kLuidLow, kLuidHigh, 1, 0};
@@ -2518,14 +2683,14 @@
  bool have_gpu() {
      static const bool yes = [] {
          const char* v = std::getenv("POCKETNT_GPU");  // 0: do without it
-         if ((v && *v == '0') || !gpu_available()) return false;
+         if ((v && *v == '0') || !gpu_usable()) return false;
          ResolvedPath rp;
 -        return nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\pntd3d.dll", rp)) && rp.exists;  // and the driver
 +        return nt_success(resolve_nt_path(dos_to_nt(gpu_driver()), rp)) && rp.exists;
      }();
      return yes;
  }
-@@ -226,7 +233,7 @@
+@@ -266,7 +273,7 @@
      case 1:  // UMDRIVERNAME {version, name[260]}
          if (size < 0x20C) return st::BUFFER_TOO_SMALL;
          if (gpu && *gp<u32>(data) > 2) return 0xC000000F;  // for Direct3D 10 and 11 only. STATUS_NO_SUCH_FILE
@@ -2534,7 +2699,7 @@
          return st::SUCCESS;
      case 2: {  // UMOPENGLINFO {name[260], version, flags}: what opengl32.dll loads for OpenGL after 1.1
          if (size < 0x210) return st::BUFFER_TOO_SMALL;
-@@ -976,6 +983,9 @@
+@@ -1330,6 +1337,9 @@
      // WARP, about to use an allocation {what, hAllocation} that it has opened and not made.
      if ((code == 0 || code == 0xD) && size == 8) return find(gp<u32>(data)[1], Object::Allocation) ? st::SUCCESS : st::INVALID_PARAMETER;
      if (code == 4) return st::SUCCESS;
@@ -2546,18 +2711,22 @@
      if (*gp<u32>(p) == kGpu && vulkan_available() && code == ::pntvk::Escape::kMagic && size >= sizeof(::pntvk::Escape))
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
-@@ -58,6 +58,7 @@
+@@ -61,6 +61,7 @@
  #include "../ke.hpp"
  #include "../log.hpp"
  #include "../oldlinux.hpp"
 +#include "../spawn.hpp"
  #include "../nls.hpp"
+ #include "../nt/nsi.hpp"
  #include "../nt/pad.hpp"
- #include "../nt/power.hpp"
-@@ -143,6 +144,12 @@
+@@ -152,10 +153,12 @@
      i32 seen_x = -1, seen_y = -1;  // the pointer, as last told: where it is and which buttons are down
      u32 seen_buttons = ~0u;
      Rect clip;             // where the mouse can go, as last told
+-    bool mouse_held = false;  // whether a game holds it, as last told
+-    Rect unseen;           // of a view: what changed since it was drawn
+-    u64 told_at = 0;
+-    bool late = false;     // it took too long to copy, and is not waited for until it has caught up
 +#ifdef __OHOS__
 +    u64 ime_target = 0;
 +    bool ime_password = false;
@@ -2567,7 +2736,7 @@
      ~Client() {
          if (frame) munmap(frame, kFrameHeader + size_t(frame_w) * frame_h * 4);
          if (memory >= 0) ::close(memory);
-@@ -520,18 +527,22 @@
+@@ -598,18 +601,22 @@
          bool minimized;
          sstring title;
      };
@@ -2590,7 +2759,7 @@
          i32 n = 0;
          std::map<u64, Known> now;
          for (Window* w = desktop()->first_child(); w; w = w->next()) {
-@@ -568,7 +579,28 @@
+@@ -646,7 +653,28 @@
  
  // What each connection is told of its own part.
  void look_at(Client& c, std::vector<std::string>& out) {
@@ -2619,7 +2788,7 @@
      if (c.view) {
          Window* w = window(c.view);
          if (!w || !w->visible()) {
-@@ -951,7 +983,7 @@
+@@ -1069,7 +1097,7 @@
              display().services = 2;
              lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
          } else if (display().services == 2) {
@@ -2628,10 +2797,26 @@
                  ke::reap_dead();
                  if (display().accounts.exchange(0) != kAccountsMaking) display().accounts = kAccountsReady;
                  else lsass = run_program("r\t--no-console\t--system\tlsass.exe", true);
-@@ -976,11 +1008,11 @@
+@@ -1111,27 +1139,11 @@
              display().scheduler = 2;
              scheduler = run_program("r\t--no-console\t--system\tnet.exe\tstart\tSchedule", true);  // ends when the service runs
          }
+-        if (display().sign_in == 1 && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
+-            display().sign_in = 2;
+-            manager = run_program("r\t--no-console\t--system\tnet.exe\tstart\tUserManager", true);  // ends when the service runs
+-        }
+-        if (display().sign_in == 2 && (manager <= 0 || kill(manager, 0) != 0)) {
+-            manager = -1;
+-            display().sign_in = 3;
+-        }
+-        if (display().user_manager == 1) {
+-            display().user_manager = 2;
+-            present = run_program("r\t--no-console\t--system\tpntshell.exe\tpresent", true);
+-        } else if (present > 0 && kill(present, 0) != 0) {
+-            present = -1;
+-            u32 told = 2;
+-            display().user_manager.compare_exchange_strong(told, 0);
+-        }
 -        if (scheduler > 0 && kill(scheduler, 0) != 0) {
 +        if (scheduler > 0 && !host_process_alive(scheduler)) {
              scheduler = -1;
@@ -2642,7 +2827,7 @@
              logon = -1;
              display().accounts = kAccountsReady;
          }
-@@ -989,7 +1021,7 @@
+@@ -1140,7 +1152,7 @@
              setenv("POCKETNT_THEME_LOADER", "1", 1);
              loader = run_program("r\t--no-console\trundll32.exe\tUXInit.dll,ThemesOnEarlyCreateSession", true);
              unsetenv("POCKETNT_THEME_LOADER");
@@ -2651,7 +2836,7 @@
              display().theme = 3;
          }
          // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
-@@ -1010,6 +1042,9 @@
+@@ -1163,6 +1175,9 @@
          at = next;
      }
      if (args.size() == g_args.size() + 1) return -1;
@@ -2661,7 +2846,7 @@
      std::vector<char*> argv;
      for (auto& a : args) argv.push_back(a.data());
      argv.push_back(nullptr);
-@@ -1024,10 +1059,65 @@
+@@ -1177,10 +1192,65 @@
      }
      execv("/proc/self/exe", argv.data());
      _exit(127);
@@ -2728,7 +2913,7 @@
      if (line[0] == 'r') {
          int edge = 0;
          if (std::sscanf(line.c_str(), "r\tpntshell.exe\tedge\t%d", &edge) == 1) g_edge = edge;
-@@ -1164,6 +1254,12 @@
+@@ -1332,6 +1402,12 @@
                  take_line(line, c.get());
                  line.clear();
              } else {
@@ -2743,7 +2928,7 @@
          }
 --- a/kernel/src/win32k/input.cpp
 +++ b/kernel/src/win32k/input.cpp
-@@ -453,18 +453,19 @@
+@@ -609,18 +609,19 @@
  
  namespace {
  
@@ -2769,7 +2954,7 @@
      if (!dx && !dy) look_under_mouse();  // a window that has just opened hears of the mouse before it is clicked
      Window* over = window_from_point(in.x, in.y);
      Window* cap = window(in.capture);
-@@ -475,7 +476,10 @@
+@@ -631,7 +632,10 @@
          in.touch_y = in.y;
          in.touch = 2;
      }
@@ -2781,7 +2966,7 @@
      Queue& q = queue_of(w->tid);
      if (q.hover_due) q.hover_due = now_ms() + q.hover_time;
      // The thread that gets it finds out what part of which window it is (message.cpp).
-@@ -490,6 +494,10 @@
+@@ -646,6 +650,10 @@
          q.input.push_back(Msg{w->hwnd, msg, mouse_keys(), 0, static_cast<u32>(now_ms()), in.x, in.y, true});
          q.notify(msg == 0x200 ? 0x2 : 0x4);
      };
@@ -2792,7 +2977,7 @@
      static const struct { u32 bit, down; } kButtons[] = {{1, 0x201}, {2, 0x204}, {4, 0x207}};
      bool any = false;
      for (auto& b : kButtons) {
-@@ -508,7 +516,7 @@
+@@ -665,7 +673,7 @@
          }
          if (!quiet) send((buttons & b.bit) ? b.down : b.down + 1);
      }
@@ -2801,10 +2986,12 @@
  }
  
  void wheel(i32 delta, bool sideways = false) {
-@@ -534,6 +542,38 @@
+@@ -758,6 +766,38 @@
+     Window* w = k.target ? window(k.target) : nullptr;
+     if (!w) w = keyboard_target();
      post_input(w, k.msg, k.legacy_vk, k.legacy_lp);
- }
- 
++}
++
 +#ifdef __OHOS__
 +bool paste_clipboard_text(const std::u16string& text) {
 +    Window* focus = keyboard_target();
@@ -2835,12 +3022,10 @@
 +    if (!edit && name != u"scintilla" && !has_text_caret(focus->hwnd)) return 0;
 +    password = edit && (focus->style() & 0x20 /*ES_PASSWORD*/);
 +    return focus->hwnd;
-+}
-+
+ }
+ 
  void input_line(const std::string& line) {
-     if (line.size() < 2) return;
-     const char* a = line.c_str() + 2;
-@@ -558,6 +598,39 @@
+@@ -789,6 +829,39 @@
          for (char16_t ch : s) character(ch == u'\n' ? u'\r' : ch);
          break;
      }
@@ -2879,8 +3064,8 @@
 +#endif
      case 'w': {
          int d = 0;
-         if (std::sscanf(a, "%d", &d) == 1) wheel(d);
-@@ -579,17 +652,7 @@
+         if (std::sscanf(a, "%d", &d) == 1) wheel_came(d, false);
+@@ -810,17 +883,7 @@
          clipboard_set_image(line);
          break;
      case 'p': {
@@ -3051,7 +3236,7 @@
 +}
 --- a/kernel/src/win32k/session.cpp
 +++ b/kernel/src/win32k/session.cpp
-@@ -327,8 +327,8 @@
+@@ -346,8 +346,8 @@
  
  bool session_has(Slot i) { return root()->slots[i] != 0; }
  
@@ -3062,7 +3247,7 @@
      if (kill(p, 0) != 0) return errno != ESRCH;
      char path[48], buf[256];
      snprintf(path, sizeof path, "/proc/%d/stat", p);
-@@ -341,6 +341,8 @@
+@@ -360,6 +360,8 @@
      const char* e = strrchr(buf, ')');
      return !e || (e[2] != 'Z' && e[2] != 'X');  // a zombie is gone
  }
@@ -3071,10 +3256,13 @@
  
  u64 now_ms() {
      timespec ts;
-@@ -449,7 +451,9 @@
+@@ -469,10 +471,9 @@
      snprintf(at, sizeof at, "%llx", static_cast<unsigned long long>(g_session_base));
      setenv("POCKETNT_SESSION", at, 1);
      display_init(w, h);
+-    // The Android UI must stay responsive while the whole Windows process
+-    // group sleeps. Do this before the zygote or any of its helpers fork.
+-    if (!socket.empty() && std::getenv("POCKETNT_PRIVATE_GROUP")) setpgid(0, 0);
 +#ifndef __OHOS__
      zygote_start();
 +#endif
@@ -3104,7 +3292,7 @@
  // After AddressSpace::init: records the mapping, so Windows code sees it as memory.
  void session_register();
  
-@@ -142,6 +148,7 @@
+@@ -145,6 +151,7 @@
  
  bool session_has(Slot i);  // whether the slot's state exists yet
  bool process_alive(u32 pid);  // a Windows process id of the session
@@ -3114,19 +3302,21 @@
  
 --- a/kernel/src/win32k/view.cpp
 +++ b/kernel/src/win32k/view.cpp
-@@ -56,6 +56,9 @@
+@@ -60,7 +60,10 @@
      const Rect old{0, 0, d.w, d.h};
      d.w = w;
      d.h = h;
+-    if (resized) paint_background(w, h);
 +#ifdef __OHOS__
 +    PN_INFO("[display] Windows desktop %d x %d at %u DPI", w, h, d.dpi);
 +#endif
-     paint_background(w, h);
++    paint_background(w, h);
      d.dirty = Rect{0, 0, w, h};
      if (!session_has(SLOT_SHARED) || !session_has(SLOT_WINDOWS) || !session_has(SLOT_QUEUES)) return;
+     // What the taskbar takes stays as wide.
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
-@@ -533,6 +533,13 @@
+@@ -568,6 +568,13 @@
      register_system_classes(c);
      // The versioned name, from the activation context, is the one that counts.
      WndClass* k = find_class(vname.atom || !vname.text.empty() ? vname : cname, hinst);
@@ -3142,7 +3332,7 @@
                  narrow(vname.text).c_str(), cname.atom);
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
-@@ -564,6 +564,8 @@
+@@ -622,6 +622,8 @@
  // Draws the caret; r: the part of the frame being composed.
  void draw_caret(u32* pixels, i32 width, i32 height, const Rect& r);
  bool caret_position(Rect& r, Rect* in = nullptr);  // in: the window that has it
@@ -3151,7 +3341,7 @@
  // The caret of a program that draws its own (drawncaret.cpp), found in what a picture's changes look like.
  class DrawnCaret {
  public:
-@@ -581,8 +583,13 @@
+@@ -639,8 +641,13 @@
  u32 clipboard_sequence();
  std::string clipboard_image();
  void clipboard_set_image(const std::string& line);
@@ -3168,7 +3358,7 @@
  void menus_gone(u32 pid);
 --- a/setup/main.cpp
 +++ b/setup/main.cpp
-@@ -281,6 +281,16 @@
+@@ -282,6 +282,16 @@
  }
  
  const Wim::Edition& edition(const Wim& wim, const char* index) {
@@ -3184,8 +3374,8 @@
 +    }
      for (auto& e : wim.editions())
          if (e.index == std::atoi(index)) {
-             if (e.architecture != 12) fail("This edition is not for ARM64. PocketNT needs Windows 11 for Arm.");
-@@ -454,7 +464,7 @@
+             // The kernel runs the Windows of its own processor. On a computer of another kind this makes roots for both.
+@@ -461,7 +471,7 @@
  }  // namespace
  }  // namespace setup
  
@@ -3196,7 +3386,7 @@
      } catch (const setup::Error& e) {
 --- a/shell/ui.cpp
 +++ b/shell/ui.cpp
-@@ -80,31 +80,33 @@
+@@ -105,32 +105,33 @@
  
  const wchar_t *word(Word w) {
      // Where Windows has the string, and what to say if it does not.
@@ -3219,6 +3409,7 @@
 -        {L"Taskbar.dll", 602, L"Power"},
 -        {L"Taskbar.dll", 11100, L"Task Switching"},
 -        {L"sendmail.dll", 21, L"Desktop (create shortcut)"},
+-        {L"Taskbar.dll", 543, L"Show hidden icons"},
 -        {L"", 0, L"PocketNT menu"},
 +    static const struct { const wchar_t *file; UINT id; const wchar_t *fallback; const wchar_t *zh_cn; } kFrom[] = {
 +        {L"Taskbar.dll", 578, L"Start", L"开始"},
@@ -3251,8 +3442,8 @@
          wchar_t text[200];
          HMODULE m = LoadLibraryExW(from.file, nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
          int n = m ? LoadStringW(m, from.id, text, 200) : 0;
-@@ -216,4 +218,4 @@
-     if (t) CloseHandle(t);
+@@ -242,4 +243,4 @@
+     return t;
  }
  
 -}

@@ -1,4 +1,3 @@
-diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
 --- a/kernel/src/win32k/dc.cpp
 +++ b/kernel/src/win32k/dc.cpp
 @@ -116,6 +116,7 @@
@@ -17,10 +16,9 @@ diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
                  d->surface->deferred_window = deferred;
              }
              d->top_x = t->rect().left;
-diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
 --- a/kernel/src/win32k/draw.cpp
 +++ b/kernel/src/win32k/draw.cpp
-@@ -264,6 +264,7 @@
+@@ -287,6 +287,7 @@
      d.surface->width = t->surf_w;
      d.surface->height = t->surf_h;
      d.surface->external = t->surf;
@@ -28,7 +26,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
      d.hwnd = w->hwnd;
      d.top_x = t->rect().left;
      d.top_y = t->rect().top;
-@@ -505,6 +506,8 @@
+@@ -528,6 +529,8 @@
      bool same = to.width() == from.width();
      Window* shown = window(dst.hwnd);
      u32 opaque = shown && shown->top()->glass ? 0xFF000000 : 0;
@@ -37,7 +35,6 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
      std::vector<i32> column;  // the source column of each destination column
      if (!same) {
          column.resize(at.width());
-diff --git a/kernel/src/win32k/drawncaret.cpp b/kernel/src/win32k/drawncaret.cpp
 --- a/kernel/src/win32k/drawncaret.cpp
 +++ b/kernel/src/win32k/drawncaret.cpp
 @@ -102,6 +102,7 @@
@@ -48,7 +45,6 @@ diff --git a/kernel/src/win32k/drawncaret.cpp b/kernel/src/win32k/drawncaret.cpp
  
  void DrawnCaret::before(const u32* px, i32 w, i32 h, u64 view, const Rect& dirty) {
      State& s = *s_;
-diff --git a/kernel/src/win32k/dwm.cpp b/kernel/src/win32k/dwm.cpp
 --- a/kernel/src/win32k/dwm.cpp
 +++ b/kernel/src/win32k/dwm.cpp
 @@ -66,6 +66,7 @@
@@ -59,7 +55,6 @@ diff --git a/kernel/src/win32k/dwm.cpp b/kernel/src/win32k/dwm.cpp
          u32 now = w->surf[size_t(y) * w->surf_w + x];
          bool changed = now != last || of != w->hwnd;
          if (changed) logf("[watch] window %llx: %08x to %08x", static_cast<unsigned long long>(w->hwnd), last, now);
-diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
 --- a/kernel/src/win32k/gdi.hpp
 +++ b/kernel/src/win32k/gdi.hpp
 @@ -36,6 +36,8 @@
@@ -79,7 +74,7 @@ diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
      u64 deferred_window = 0;  // hidden window that has no backing pixels yet
      // A DIB section: its pixels are the program's memory. 32-bit ones are drawn on in place;
      // others through `pixels`, read (load) before and written back (store) after.
-@@ -58,6 +61,7 @@
+@@ -63,6 +66,7 @@
      void attach_window_pixels();
      u32* bits() {
          if (deferred_window) attach_window_pixels();
@@ -87,10 +82,9 @@ diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
          return external ? external : pixels.data();
      }
      u32* row(i32 y) {
-diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
-@@ -472,6 +472,169 @@
+@@ -542,6 +542,169 @@
      return parts;
  }
  
@@ -260,7 +254,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
  // Keep the usual one-pass z-order walk. Only the initial list changes.
  void compose(const Rect& dirty, const pnt_desktop::FrameDamage* parts = nullptr) {
      Rects left;
-@@ -484,6 +647,7 @@
+@@ -554,6 +717,7 @@
      } else {
          left.push_back(dirty);
      }
@@ -268,9 +262,9 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
      struct Later { Window* w; Rects r; Rect frame; };
      std::vector<Later> later;
      if (ready()) {
-@@ -966,7 +1130,8 @@
-             UserGuard g;
-             arrange(all);
+@@ -1058,7 +1222,8 @@
+             if (u32 klid = std::exchange(display().keyboard_notice, 0u))
+                 lines.push_back(numbers('L', {static_cast<i32>(klid), display().only_keyboard}));
              if (g_waits && now_ms() >= g_waits) g_waits = 0, damage(Rect{0, 0, screen_w(), screen_h()});
 -            if (now_ms() >= display().not_before) {
 +            auto& direct = display().direct;
@@ -278,16 +272,16 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
                  std::swap(dirty, display().dirty);
                  if (unseen.empty() && display().parts.count > 1) parts = display().parts;
                  display().parts.count = 0;
-@@ -1001,7 +1166,7 @@
+@@ -1105,7 +1270,7 @@
                      }
                  }
              }
--            if (seen_by_nobody && !display().reading) {
+-            if ((seen_by_nobody && !display().reading) || desktop_held || blank) {
 +            if (seen_by_nobody && !direct.pending && !display().reading) {
                  unseen = unite(unseen, dirty);
                  dirty = Rect{};
              } else {
-@@ -1018,12 +1183,17 @@
+@@ -1122,12 +1287,17 @@
                      if (parts.count) parts = separate_damage(parts, dirty, work);
                  } else parts.count = 0;
  #ifdef __OHOS__
@@ -306,10 +300,9 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
          }
          for (auto& c : all)
              for (auto& l : own[c.get()]) say(*c, l);
-diff --git a/kernel/src/win32k/misc.cpp b/kernel/src/win32k/misc.cpp
 --- a/kernel/src/win32k/misc.cpp
 +++ b/kernel/src/win32k/misc.cpp
-@@ -641,6 +641,7 @@
+@@ -644,6 +644,7 @@
      if (w->dead) return 0;
      if (auto src = c.arg(4) ? dc_get(c.arg(4)) : nullptr; src && src->surface) {
          ensure_surface(w);
@@ -317,10 +310,9 @@ diff --git a/kernel/src/win32k/misc.cpp b/kernel/src/win32k/misc.cpp
          const i32 fx = c.arg(5) ? gp<i32>(c.arg(5))[0] : 0, fy = c.arg(5) ? gp<i32>(c.arg(5))[1] : 0;
          const Rect part = on_surface(*src, Rect{fx, fy, fx + cx, fy + cy});
          const i32 sx = part.left, sy = part.top;
-diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
 --- a/kernel/src/win32k/paint.cpp
 +++ b/kernel/src/win32k/paint.cpp
-@@ -463,6 +463,7 @@
+@@ -475,6 +475,7 @@
      ensure_surface(t);
      i32 ox = t->rect().left, oy = t->rect().top;
      if (!ok.empty() && !t->own_picture) {
@@ -328,7 +320,6 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
          Rect b = intersect(bounds(ok), offset(Rect{0, 0, t->surf_w, t->surf_h}, ox, oy));
          std::vector<u32> copy(size_t(b.width()) * b.height());
          // Read the source before changing any destination. Clip once, keeping
-diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
 @@ -220,7 +220,10 @@
@@ -343,7 +334,7 @@ diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
      w->surf = nullptr;
      if (w->over) shm_free(reinterpret_cast<u64>(w->over));
      w->over = nullptr;
-@@ -434,6 +437,7 @@
+@@ -451,6 +454,7 @@
  void ensure_surface(Window* t) {
      const auto [cx, cy] = window_surface_size(t);
      if (t->surf && t->surf_w == cx && t->surf_h == cy) return;
@@ -351,18 +342,36 @@ diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
      const bool trace = startup_counting();
      char detail[96]{};
      if (trace) std::snprintf(detail, sizeof(detail), "hwnd=0x%llx %dx%d->%dx%d %s",
-@@ -1440,6 +1444,7 @@
-     unlink(w);
-     link(w, p, nullptr);
-     if (w->surf) {
+@@ -1552,8 +1556,24 @@
+ NTSYS(NtUserSetParent) {
+     Window* w = window(c.arg(0));
+     if (!w) return 0;
+-    Window* p = !c.arg(1) ? desktop() : c.arg32(1) == 0xFFFFFFFD ? message_root() : window(c.arg(1));
+-    return p ? set_parent(c, w, p) : 0;
++    Window* p = !c.arg(1) || c.arg32(1) == 0xFFFFFFFD ? desktop() : window(c.arg(1));
++    if (!p) return 0;
++    Window* old = w->parent();
++    if (c.arg32(1) == 0xFFFFFFFD) p = message_root();
++    if (really_visible(w)) uncover(w, w->rect());
++    Rect r = to_parent(w, w->rect());
++    unlink(w);
++    link(w, p, nullptr);
++    if (w->surf) {
 +        display().direct.forget(w->surf);
-         shm_free(reinterpret_cast<u64>(w->surf));
-         w->surf = nullptr;
-     }
-diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
++        shm_free(reinterpret_cast<u64>(w->surf));
++        w->surf = nullptr;
++    }
++    Rect nr = from_parent(w, r);
++    offset_window(w, nr.left - w->rect().left, nr.top - w->rect().top);
++    if (w->over || w->overlays) w->top()->overlays = true;
++    if (really_visible(w)) expose(w);
++    return old ? old->hwnd : 0;
+ }
+ 
+ // NtUserDefSetText(hwnd, LARGE_STRING*)
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
-@@ -552,7 +552,25 @@
+@@ -600,7 +600,25 @@
      std::atomic<u64> until{0};
  };
  
@@ -386,9 +395,9 @@ diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
  struct Display {
 +    DirectClient direct;
      i32 w = 0, h = 0;  // the screen
-     u32 dpi = 96;      // of the whole session: every program is told that it draws at it
+     std::atomic<u32> dpi{96};  // shared by the desktop and all its views
      u32 mode_pid = 0;  // the program that wanted a screen of another size, which w and h are then
-@@ -597,6 +615,7 @@
+@@ -654,6 +672,7 @@
      DrawnCaret(const DrawnCaret&) = delete;
      // Around composing the dirty part of the desktop (view 0) or of a view. after(): whether it has news.
      void before(const u32* px, i32 w, i32 h, u64 view, const Rect& dirty);

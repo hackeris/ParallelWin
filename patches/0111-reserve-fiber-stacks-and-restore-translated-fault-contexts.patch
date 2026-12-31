@@ -1,6 +1,6 @@
 --- a/kernel/src/nt/process.cpp
 +++ b/kernel/src/nt/process.cpp
-@@ -398,24 +398,33 @@
+@@ -406,24 +406,33 @@
      return st::SUCCESS;
  }
  
@@ -48,9 +48,9 @@
      // ProcessPriorityClass {Foreground u8, PriorityClass u8} and ProcessPriorityClassEx {valid u16: 2 the class,
      // PriorityClass u8, Foreground u8}
      if (const bool ex = c.arg32(1) == 0x6C; (ex && c.arg32(3) >= 4) || (c.arg32(1) == 0x12 && c.arg32(3) >= 2)) {
-@@ -641,6 +650,11 @@
-     Context ctx;
-     std::memcpy(&ctx, gp<void>(c.arg(1)), sizeof(ctx));
+@@ -664,6 +673,11 @@
+     std::memcpy(&rec, gp<void>(c.arg(0)), sizeof(rec));
+     const u64 ctx = c.arg(1);
      bool first_chance = c.flag(2);
 +    // Prism can re-raise a translated fault with the application PC, SP
 +    // and registers but no selection mask. Dispatch from that context:

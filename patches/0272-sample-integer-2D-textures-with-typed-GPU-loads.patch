@@ -1,4 +1,3 @@
-diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
 --- a/driver/glicd/draw.cpp
 +++ b/driver/glicd/draw.cpp
 @@ -90,8 +90,15 @@
@@ -19,7 +18,7 @@ diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
  
  D3D11_BLEND blend_of(GLenum f, bool alpha) {
      switch (f) {
-@@ -609,12 +616,14 @@
+@@ -586,12 +593,14 @@
          if (bound_draw.blocks.changed(1, n, buffers))
              x.VSSetConstantBuffers(1, n, buffers), x.GSSetConstantBuffers(1, n, buffers), x.PSSetConstantBuffers(1, n, buffers);
      }
@@ -37,7 +36,7 @@ diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
          x.UpdateSubresource(driver_constants.get(), 0, nullptr, &driver_values, 0, 0);
      }
      ID3D11Buffer* b = driver_constants.get();
-@@ -647,7 +656,20 @@
+@@ -624,7 +633,20 @@
                  }
              }
              views[v.location + k] = u.t[slot]->view(d);
@@ -59,7 +58,7 @@ diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
          }
      }
      // Linkage assigns common registers across stages. Set only the runs
-@@ -845,7 +867,9 @@
+@@ -822,7 +844,9 @@
      Widen widen = kNothing;  // pixels that Direct3D would leave out
      const bool own_size = c->enabled(GL_PROGRAM_POINT_SIZE) && p.l.sized;
      if (!geometry && !c->feedback.on) widen = w.mode == GL_POINTS && (own_size || c->point_size > 1) ? kPoints : lines && c->line_width >= 1.5f ? kLines : kNothing;
@@ -70,7 +69,7 @@ diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
      if (p.l.vertex_id) values.first_vertex = w.type ? w.base : build ? 0 : w.first;
      values.size = widen == kPoints ? own_size ? 0 : c->point_size : roundf(c->line_width);
      for (int i = 0; i < 2; ++i) values.window[i] = float(std::max(c->viewport[2 + i], 1));
-@@ -888,6 +912,7 @@
+@@ -865,6 +889,7 @@
              const auto cmd = batch->at(i);
              if (!cmd.count || !cmd.instances) continue;
              const GLint first = GLint(from ? cmd.fourth : cmd.first);
@@ -78,7 +77,6 @@ diff --git a/driver/glicd/draw.cpp b/driver/glicd/draw.cpp
              if (p.l.vertex_id && driver_values.first_vertex != first) {
                  driver_values.first_vertex = first;
                  x.UpdateSubresource(driver_constants.get(), 0, nullptr, &driver_values, 0, 0);
-diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
 --- a/driver/glicd/gl.hpp
 +++ b/driver/glicd/gl.hpp
 @@ -182,6 +182,7 @@
@@ -97,10 +95,9 @@ diff --git a/driver/glicd/gl.hpp b/driver/glicd/gl.hpp
  ID3D11SamplerState* sampler(Device& d, const Sampling& s, bool compares, bool rectangle);
  void release_textures(Context& c, const std::shared_ptr<Texture>& t);
  
-diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
 --- a/driver/glicd/glsl.cpp
 +++ b/driver/glicd/glsl.cpp
-@@ -758,6 +758,19 @@
+@@ -734,6 +734,19 @@
              else ref = a[next++].s;
          } else if (a[1].t.rows > n) p += "." + upto("xyzw", n);
          if (k == "2DRect") p = "(" + p + " / float2(size2D(" + t + ")))";
@@ -120,7 +117,7 @@ diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
          string more;
          const char* how = nullptr;
          if (lod) more = ", " + a[next++].s, how = "SampleLevel";
-@@ -1240,7 +1253,15 @@
+@@ -1230,7 +1243,15 @@
  int3 size2DArray(Texture2DArray<T> t, int l) { uint w, h, d, n; t.GetDimensions(l, w, h, d, n); return int3(w, h, d); } \
  int sizeBuffer(Buffer<T> t) { uint w; t.GetDimensions(w); return w; }
  SIZES(float4) SIZES(int4) SIZES(uint4)
@@ -137,7 +134,7 @@ diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
  #ifdef SWIZZLED
  #define PICKS(T, U) U pick_part(T v, uint s) { return s < 4 ? v[s] : (U)(s - 4); } T pick_parts(T v, uint4 s) { return T(pick_part(v, s.x), pick_part(v, s.y), pick_part(v, s.z), pick_part(v, s.w)); }
  PICKS(float4, float) PICKS(int4, int) PICKS(uint4, uint)
-@@ -1248,6 +1269,59 @@
+@@ -1238,6 +1259,59 @@
  #else
  #define SWIZZLE(n, v) v
  #endif
@@ -197,11 +194,12 @@ diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
  )";
  
  struct Old { const char* name; int rows, cols, dim; };
-@@ -1377,7 +1451,14 @@
+@@ -1367,8 +1441,14 @@
      if (blocks.size() > 12) return fail("ERROR: more than 12 uniform blocks");
  
      auto beginning = [&](const Shader& s) {
 -        string t = string(no_gradients ? "#define NO_GRADIENTS\n" : "") + kHelpers;
+-        if (s.body.find("resize") != string::npos) t += resizes();
 +        string t = no_gradients ? "#define NO_GRADIENTS\n" : "";
 +        if (s.point_sampling) {
 +            l.point_sampling = true;
@@ -213,7 +211,6 @@ diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
          for (const Struct& x : s.structs) {
              // Shared GLSL headers can declare unused types whose members
              // exceed SM5 array limits. Never shrink a live type or its layout.
-diff --git a/driver/glicd/glsl.hpp b/driver/glicd/glsl.hpp
 --- a/driver/glicd/glsl.hpp
 +++ b/driver/glicd/glsl.hpp
 @@ -45,6 +45,7 @@
@@ -232,7 +229,6 @@ diff --git a/driver/glicd/glsl.hpp b/driver/glicd/glsl.hpp
      bool vertex_id = false;               // only these draws need first_vertex updates
      bool sized = false;                   // the vertex shader says how large its points are
      bool second = false;                  // two colors for blending
-diff --git a/driver/glicd/texture.cpp b/driver/glicd/texture.cpp
 --- a/driver/glicd/texture.cpp
 +++ b/driver/glicd/texture.cpp
 @@ -160,6 +160,15 @@
@@ -269,7 +265,7 @@ diff --git a/driver/glicd/texture.cpp b/driver/glicd/texture.cpp
      if (rectangle && w.AddressU == D3D11_TEXTURE_ADDRESS_WRAP) w.AddressU = w.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
      w.MipLODBias = std::clamp(s.bias, -16.f, 15.99f);
      w.MaxAnisotropy = UINT(std::clamp(s.anisotropy, 1.f, 16.f));
-@@ -475,7 +475,7 @@
+@@ -476,7 +476,7 @@
      return false;
  }
  template <typename T>
@@ -278,7 +274,7 @@ diff --git a/driver/glicd/texture.cpp b/driver/glicd/texture.cpp
      switch (what) {
      case GL_TEXTURE_MIN_FILTER: return *to = T(s.min), 1;
      case GL_TEXTURE_MAG_FILTER: return *to = T(s.mag), 1;
-@@ -488,18 +488,22 @@
+@@ -489,18 +489,22 @@
      case GL_TEXTURE_MAX_ANISOTROPY_EXT: return *to = T(s.anisotropy), 1;
      case GL_TEXTURE_COMPARE_MODE: return *to = T(s.compare_mode), 1;
      case GL_TEXTURE_COMPARE_FUNC: return *to = T(s.compare), 1;
@@ -303,7 +299,7 @@ diff --git a/driver/glicd/texture.cpp b/driver/glicd/texture.cpp
          for (int i = 0; i < 4; ++i) t->s.border[i] = std::is_same_v<T, GLint> ? float((2. * v[i] + 1) / 4294967295.) : float(v[i]);
          return;
      case GL_TEXTURE_BASE_LEVEL: return int(v[0]) < 0 ? c->fail(GL_INVALID_VALUE) : void(t->base = int(v[0]));
-@@ -524,10 +528,10 @@
+@@ -525,10 +529,10 @@
  void APIENTRY TexParameteriv(GLenum t, GLenum w, const GLint* v) { parameter(t, w, v, true); }
  void APIENTRY TexParameterfv(GLenum t, GLenum w, const GLfloat* v) { parameter(t, w, v, true); }
  template <typename T>
@@ -318,7 +314,7 @@ diff --git a/driver/glicd/texture.cpp b/driver/glicd/texture.cpp
      switch (what) {
      case GL_TEXTURE_BASE_LEVEL: return void(*to = T(t->base));
      case GL_TEXTURE_MAX_LEVEL: return void(*to = T(t->max));
-@@ -537,19 +541,11 @@
+@@ -538,19 +542,11 @@
      }
      c->fail(GL_INVALID_ENUM);
  }
@@ -343,7 +339,7 @@ diff --git a/driver/glicd/texture.cpp b/driver/glicd/texture.cpp
  void APIENTRY GetTexParameteriv(GLenum t, GLenum w, GLint* to) { get_parameter(t, w, to); }
  void APIENTRY GetTexParameterfv(GLenum t, GLenum w, GLfloat* to) { get_parameter(t, w, to); }
  
-@@ -663,31 +659,32 @@
+@@ -664,31 +660,32 @@
      c->units[unit].sampler = s, c->units[unit].sampler_name = n;
  }
  template <typename T>

@@ -1,6 +1,6 @@
 --- a/kernel/src/sxs.cpp
 +++ b/kernel/src/sxs.cpp
-@@ -116,7 +116,8 @@
+@@ -121,7 +121,8 @@
  }
  
  struct Private {
@@ -9,8 +9,8 @@
 +    u32 flags = 0;
  };
  
- using Guid = std::array<u32, 4>;  // as in memory
-@@ -219,8 +220,11 @@
+ // What manifests register for COM.
+@@ -213,8 +214,11 @@
          } else if (name == "file") {
              const std::u16string dll = widen(value("name"));
              if (dll.empty()) continue;
@@ -24,7 +24,7 @@
              file = alone ? std::u16string() : dll;
          } else if (name == "comClass" && !file.empty()) {
              ComClass k{};
-@@ -444,7 +448,7 @@
+@@ -438,7 +442,7 @@
          u32 bytes = static_cast<u32>(dlls[i].directory.size() * 2);
          u32 d = o.reserve(0x14), segment = o.reserve(8);
          o.put(segment, {bytes, path - redirect});

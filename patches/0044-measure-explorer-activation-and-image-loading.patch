@@ -1,6 +1,6 @@
 --- a/kernel/src/boot.cpp
 +++ b/kernel/src/boot.cpp
-@@ -600,7 +600,8 @@
+@@ -651,7 +651,8 @@
      const bool time_startup = g_verbose >= 1 && log_details();
      const auto startup_began = time_startup ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
      const bool trace_startup = startup_explorer(spec.image);
@@ -10,14 +10,14 @@
      auto& as = AddressSpace::get();
      auto& proc = process();
      proc.pid = static_cast<u64>(getpid()) * 8;
-@@ -916,6 +917,7 @@
+@@ -976,6 +977,7 @@
      ke::start();
      if (spec.child) {
          child_report_ready(p, pp, th->tid);
 +        StartupSpan resume("child-wait-resume", program != nullptr, program ? program : "");
          child_wait_resume();
      }
-     run_initial_thread(th.get(), ctx);
+     console_watch();
 --- a/kernel/src/explorer_startup.hpp
 +++ b/kernel/src/explorer_startup.hpp
 @@ -17,13 +17,21 @@
@@ -47,7 +47,7 @@
  inline u64 startup_clock(clockid_t clock) {
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -742,7 +742,7 @@
+@@ -779,7 +779,7 @@
  
  static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
      std::string_view file;
@@ -56,7 +56,7 @@
      if (count) {
          file = sec->host_path;
          file.remove_prefix(file.find_last_of('/') + 1);
-@@ -752,10 +752,15 @@
+@@ -789,10 +789,15 @@
      // A 32-bit program that looks into a 64-bit file has to get it where its pointers reach.
      const u64 below = img.wide ? zero_bits : 0;
      Origin o;
@@ -76,7 +76,7 @@
      }
      auto& as = AddressSpace::get();
      // How much follows the image is known once it is laid out, so that is done apart first where something does.
-@@ -777,6 +782,7 @@
+@@ -814,6 +819,7 @@
          s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
          if (!nt_success(s)) return s;
      }
@@ -84,7 +84,7 @@
      if (apart) {
          std::memcpy(gp<void>(at), apart.get(), img.size_of_image);
          if (behind) std::memcpy(gp<u8>(at) + align_up(img.size_of_image, kPage), pieces.data(), pieces.size() * 4);
-@@ -785,8 +791,14 @@
+@@ -822,8 +828,14 @@
          as.unmap_view(at);
          return st::INVALID_IMAGE_FORMAT;
      }
@@ -146,7 +146,7 @@
  
  #include <sys/mman.h>
  #include <sys/stat.h>
-@@ -469,7 +471,11 @@
+@@ -559,7 +561,11 @@
  // Android does not let an app run pages of a file that were changed. They become memory of no file then, in one
  // step: other threads may be running there.
  static bool detach_from_file(u64 start, u64 end, int prot) {
@@ -160,7 +160,7 @@
      if (room == MAP_FAILED) return false;
 --- a/kernel/src/win32k/input.cpp
 +++ b/kernel/src/win32k/input.cpp
-@@ -6,6 +6,7 @@
+@@ -7,6 +7,7 @@
  
  #include "../nt/pad.hpp"
  #include "../boot.hpp"
@@ -168,11 +168,13 @@
  #include "../log.hpp"
  #include "../nls.hpp"
  #include "../syscall.hpp"
-@@ -371,6 +372,7 @@
-         }
+@@ -492,7 +493,8 @@
+         if (to_ll_hooks(ll_owner, lk, call)) return;
      }
      if (quiet) return;
+-    post_input(tgt, msg, legacy_vk, lp);
 +    StartupSpan enter("input-enter", vk == 13 && down && startup_trace_enabled());
-     post_input(keyboard_target(), msg, legacy_vk, lp);
++    post_input(keyboard_target(), msg, legacy_vk, lp);
  }
  
+ // A character that no key stands for comes as the key VK_PACKET, of which TranslateMessage makes WM_CHAR. WM_CHAR alone would do for

@@ -1,8 +1,7 @@
-diff --git a/driver/glicd/glsl.cpp b/driver/glicd/glsl.cpp
 --- a/driver/glicd/glsl.cpp
 +++ b/driver/glicd/glsl.cpp
-@@ -1220,6 +1220,7 @@
- float4x3 resize4x3(float4x4 m) { return (float4x3)m; }
+@@ -1236,6 +1236,7 @@
+ }
  #define SIZES(T) \
  int size1D(Texture1D<T> t, int l) { uint w, n; t.GetDimensions(l, w, n); return w; } \
 +int2 size1DArray(Texture1DArray<T> t, int l) { uint w, d, n; t.GetDimensions(l, w, d, n); return int2(w, d); } \

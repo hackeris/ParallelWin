@@ -1,8 +1,6 @@
-diff --git a/setup/main.cpp b/setup/main.cpp
-index a1d92d2..b002740 100644
 --- a/setup/main.cpp
 +++ b/setup/main.cpp
-@@ -303,10 +303,24 @@ const Wim::Edition& edition(const Wim& wim, const char* index) {
+@@ -311,10 +311,24 @@
  
  void unpack(const Entry& root, const Wim& wim, const std::string& out, bool resume = false);
  
@@ -15,7 +13,8 @@ index a1d92d2..b002740 100644
 +void install(const Wim& wim, const char* index, const std::string& out, bool edge, bool record) {
      const Wim::Edition& e = edition(wim, index);
      const std::unique_ptr<Node> image = wim.tree(e.index);
-     unpack(choose(*image, e.language.empty() ? "en-US" : e.language, edge), wim, out);
+-    unpack(choose(*image, e.language.empty() ? "en-US" : e.language, e.architecture == 9 ? "amd64" : "arm64", edge), wim, out);
++    unpack(choose(*image, e.language.empty() ? "en-US" : e.language, edge), wim, out);
 +    if (record) {
 +        const auto path = out + "/.parallelwin-edition";
 +        const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
@@ -28,7 +27,7 @@ index a1d92d2..b002740 100644
  }
  
  bool whole(const std::string& path, u64 size, const Sha1& hash) {
-@@ -448,11 +462,14 @@ int run(int argc, char** argv) {
+@@ -456,11 +470,14 @@
      if (!open_iso(fd, source)) source = std::make_unique<Source>(fd);
      const Wim wim(std::move(source));
      if (what == "list") {
@@ -47,11 +46,9 @@ index a1d92d2..b002740 100644
          std::printf("ok\n");
      } else if (what == "add") {
          add(wim, argv[3], argv[4], argv[5], argc > 6 ? argv[6] : "");
-diff --git a/shell/main.cpp b/shell/main.cpp
-index 1413e98..7f520da 100644
 --- a/shell/main.cpp
 +++ b/shell/main.cpp
-@@ -248,6 +248,11 @@ static void CALLBACK space_icons(HWND progman, UINT, UINT_PTR timer, DWORD) {
+@@ -342,6 +342,11 @@
  }
  
  int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR line, int) {
@@ -61,40 +58,36 @@ index 1413e98..7f520da 100644
 +        return bar && message && PostMessageW(bar, message, 0, 0) ? 0 : 1;
 +    }
      if (!wcscmp(line, L"logon")) return log_user_on();
+     if (!wcscmp(line, L"present")) return present_user();
      if (!wcscmp(line, L"native")) return native::run(true);
-     if (!wcscmp(line, L"programs")) return programs::list_for_android();
-diff --git a/shell/taskbar.cpp b/shell/taskbar.cpp
-index 319082a..e828766 100644
 --- a/shell/taskbar.cpp
 +++ b/shell/taskbar.cpp
-@@ -313,6 +313,11 @@ UINT look_message() {
-     return message;
- }
+@@ -389,6 +389,11 @@
  
-+UINT shutdown_message() {
-+    static const UINT message = RegisterWindowMessageW(L"PntShutdown");
+ UINT look_message() {
+     static const UINT message = RegisterWindowMessageW(L"PntLook");
 +    return message;
 +}
 +
- void bring(HWND w) {
-     if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
-     SetForegroundWindow(GetLastActivePopup(w));
-@@ -471,6 +476,10 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
++UINT shutdown_message() {
++    static const UINT message = RegisterWindowMessageW(L"PntShutdown");
+     return message;
+ }
+ 
+@@ -565,6 +570,10 @@
+         }
+         refresh();
          changed();
-         return 0;
-     }
-+    if (const UINT shutdown = shutdown_message(); shutdown && msg == shutdown) {
-+        ui::end_session(false);
 +        return 0;
 +    }
++    if (const UINT shutdown = shutdown_message(); shutdown && msg == shutdown) {
++        ui::end_session(false);
+         return 0;
+     }
      if (msg == look_message()) {
-         ui::load_theme();
-         // Start and the other popups are drawn as they open. One that is open closes, as when another window comes to the front.
-diff --git a/shell/taskbar.hpp b/shell/taskbar.hpp
-index e2f5bab..9fe9048 100644
 --- a/shell/taskbar.hpp
 +++ b/shell/taskbar.hpp
-@@ -8,6 +8,7 @@ void set_desktop(HWND desktop);
+@@ -8,6 +8,7 @@
  HWND desktop();     // null until shell32 has made it
  void set_edge(int edge);  // what to leave free at both sides, before start()
  UINT look_message();      // to its window later on; wParam: as many pixels. The theme may be another one too
@@ -102,28 +95,29 @@ index e2f5bab..9fe9048 100644
  constexpr ULONG_PTR kStartProgram = 0x504E5453;  // to its window as WM_COPYDATA: the path of a program from the list
  
  // For the shell's other windows, on the same thread.
-diff --git a/shell/ui.cpp b/shell/ui.cpp
-index 42a0042..e83129b 100644
 --- a/shell/ui.cpp
 +++ b/shell/ui.cpp
-@@ -4,6 +4,7 @@
- 
+@@ -5,8 +5,6 @@
  #include <shellapi.h>
  
-+#include <atomic>
+ #include <atomic>
+-#include <map>
+-#include <mutex>
  #include <string>
+ #include <tuple>
  
- #include "texts.hpp"
-@@ -186,6 +187,8 @@ void run_dialog(HWND owner) {
+@@ -211,7 +209,9 @@
+     if (t) CloseHandle(t);
  }
  
- void end_session(bool restart) {
+-HANDLE end_session(bool restart) {
++void end_session(bool restart) {
 +    static std::atomic_bool closing{false};
 +    if (closing.exchange(true)) return;
      HANDLE t = CreateThread(nullptr, 0, [](void *restart) -> DWORD {
          // A program that has something to save says no, and asks its user.
          HWND no = nullptr;
-@@ -208,13 +211,16 @@ void end_session(bool restart) {
+@@ -234,13 +234,16 @@
                  SendMessageTimeoutW(w, WM_ENDSESSION, go, 0, SMTO_ABORTIFHUNG, 3000, &done);
              return TRUE;
          }, no == nullptr);
@@ -139,8 +133,12 @@ index 42a0042..e83129b 100644
 +        closing = false;
          return 0;
      }, reinterpret_cast<void *>(static_cast<INT_PTR>(restart)), 0, nullptr);
-     if (t) CloseHandle(t);
+-    return t;
+-}
+-
+-}
++    if (t) CloseHandle(t);
 +    else closing = false;
- }
- 
- }
++}
++
++}

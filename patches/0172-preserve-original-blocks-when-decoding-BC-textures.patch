@@ -1,7 +1,6 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -1034,6 +1034,9 @@
+@@ -1124,6 +1124,9 @@
      Piece memory;
      ImageCmd is{};
      Format format;
@@ -11,7 +10,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      bool deep = false;  // a depth format
      VkImage other{};    // the same memory in the other of UNORM and SRGB (create_image)
      VkFormat vk() const { return deep ? format.depth : format.color; }
-@@ -3384,15 +3387,62 @@
+@@ -3862,15 +3865,62 @@
      return true;
  }
  
@@ -77,7 +76,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              for (u32 x = 0; x < bw; ++x) {
                  u8 a[16][4];
                  u16 h[16][4];
-@@ -3420,6 +3470,7 @@
+@@ -3898,6 +3948,7 @@
      r.imageOffset = {int(k.x), int(k.y), int(k.z)};
      r.imageExtent = {std::min(k.w, im.width(k.mip) - k.x), std::min(k.h, im.height(k.mip) - k.y), k.d};  // whole blocks may reach over the edge
      vkCmdCopyBufferToImage(g_cmd, buffer, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
@@ -85,18 +84,19 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  }
  
  std::shared_ptr<Image> allocate_image(const ImageCmd& c) {
-@@ -4267,8 +4318,8 @@
+@@ -4749,9 +4800,8 @@
          bool up = c->op == Op::ImageUpload;
          outside();
          if (im->format.decode) {
--            if (up) upload_decoded(k, *im), g_dirty = true;
+-            if (im->format.decode == 8) transfer_padded(k, *im, up), g_dirty = true;
+-            else if (up) upload_decoded(k, *im), g_dirty = true;
 -            else log("[gpu] reading back format %u is not implemented", im->is.format);
 +            if (!transfer_decoded(k, *im, up)) log("[gpu] invalid BC transfer for format %u", im->is.format);
 +            else if (up) g_dirty = true;
              break;
          }
          if (im->aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) {
-@@ -4320,6 +4371,18 @@
+@@ -4803,6 +4853,18 @@
          if (!to || !from) break;
          outside();
          VkImageCopy r{{from->aspects(), k.from_mip, k.from_layer, 1}, {int(k.fx), int(k.fy), int(k.fz)}, {to->aspects(), k.to_mip, k.to_layer, 1}, {int(k.x), int(k.y), int(k.z)}, {k.w, k.h, k.d}};

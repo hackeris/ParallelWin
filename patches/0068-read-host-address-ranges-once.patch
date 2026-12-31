@@ -1,6 +1,6 @@
 --- a/kernel/src/main.cpp
 +++ b/kernel/src/main.cpp
-@@ -212,9 +212,9 @@
+@@ -235,9 +235,9 @@
      // The system account, with the privileges a service starts with (all but a few).
      if (as_system) set_process_token(system_token_state());
      StartupSpan host_setup("worker-host-setup", program);
@@ -14,7 +14,7 @@
      boot(spec);
 --- a/kernel/src/thread.hpp
 +++ b/kernel/src/thread.hpp
-@@ -135,7 +135,7 @@
+@@ -151,7 +151,7 @@
  void context_to_uc(const Context& c, ucontext_t* uc);
  
  // Installs signal handlers and the seccomp filter. Call before mapping any Windows code.
@@ -25,7 +25,7 @@
  void trap_thread_init(Thread* th);
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -1306,18 +1306,6 @@
+@@ -741,18 +741,6 @@
  
  // ---- seccomp ------------------------------------------------------------------------------
  
@@ -44,8 +44,8 @@
  #ifndef __OHOS__
  // Does the filter see calls with any number? The Android side of newer Huawei tablets answers those that it has none for with ENOSYS,
  // before the filter, and Windows' own calls have whatever is in x8 (#471).
-@@ -1394,11 +1382,11 @@
-     sigaction(SIGUSR2, &sa, nullptr);
+@@ -825,11 +813,11 @@
+     }, SA_RESTART);
  }
  
 -void trap_init() {
@@ -68,7 +68,7 @@
  #include <cstdio>
  #include <cstring>
  
-@@ -49,7 +50,7 @@
+@@ -50,7 +51,7 @@
      return PROT_NONE;
  }
  
@@ -77,7 +77,7 @@
      // Phones often give user space 39 bits (512 GB); desktops and boards give 47 or 48.
      // The stack is in the upper half of it, whether or not the last page is free.
      const u64 stack = reinterpret_cast<u64>(__builtin_frame_address(0));
-@@ -62,19 +63,34 @@
+@@ -63,19 +64,34 @@
              break;
          }
      }
@@ -131,8 +131,8 @@
      u64 limit() const { return limit_; }                  // first address user mode cannot use
      // What programs are told: Windows' own number. Phones often have 39 bits of address space, which some
      // programs take for a mistake; that nothing can be had above limit() looks like memory in use.
-@@ -138,7 +139,7 @@
-     void apply(u64 start, u64 end, u32 state, u32 prot);
+@@ -145,7 +146,7 @@
+     Region* region_at(u64 addr, u64 alloc_base);
      u64 discard_range(u64 start, u64 end);
      bool undo_reset_range(u64 start, u64 end);
 -    void reload_host_ranges();

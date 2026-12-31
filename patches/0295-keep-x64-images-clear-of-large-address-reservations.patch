@@ -1,10 +1,11 @@
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -632,6 +632,13 @@
+@@ -724,7 +724,14 @@
+         // An x64 program has its DLLs far from what it allocates, as on Windows. x64 compilers first try addresses of 32 bits
          // relative to the code. .NET's gives that up for good when it fails once, which is to be early: that it fails first
          // in a dynamic method, late, makes .NET crash when the method is freed.
-         u64 low = g_ec && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
+-        u64 low = ec_view() && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
++        u64 low = g_ec && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
 +#ifdef __OHOS__
 +        // A 39-bit native child already has host mappings near the top.
 +        // Keeping relocatable x64 DLLs in the upper quarter leaves room

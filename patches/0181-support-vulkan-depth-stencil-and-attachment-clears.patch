@@ -1,4 +1,3 @@
-diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
 --- a/driver/common/vk_protocol.hpp
 +++ b/driver/common/vk_protocol.hpp
 @@ -16,7 +16,7 @@
@@ -144,8 +143,6 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
  
  struct CmdBindPipelineReq {
      u64 device;
-diff --git a/driver/vulkan/attachments.hpp b/driver/vulkan/attachments.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/attachments.hpp
 @@ -0,0 +1,61 @@
@@ -210,8 +207,6 @@ new file mode 100644
 +    out.back = face(state.back);
 +    return out;
 +}
-diff --git a/driver/vulkan/icd_attachments.hpp b/driver/vulkan/icd_attachments.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/icd_attachments.hpp
 @@ -0,0 +1,138 @@
@@ -353,7 +348,6 @@ new file mode 100644
 +    if (cmd) static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::SetStencilReference,
 +                                                      pntvk::StencilValueReq{faces, value});
 +}
-diff --git a/driver/vulkan/icd_client.cpp b/driver/vulkan/icd_client.cpp
 --- a/driver/vulkan/icd_client.cpp
 +++ b/driver/vulkan/icd_client.cpp
 @@ -305,26 +305,10 @@
@@ -410,10 +404,9 @@ diff --git a/driver/vulkan/icd_client.cpp b/driver/vulkan/icd_client.cpp
  }
  
  bool IcdClient::cmd_end_render_pass(u64 device, u64 cmd) {
-diff --git a/driver/vulkan/icd_client.hpp b/driver/vulkan/icd_client.hpp
 --- a/driver/vulkan/icd_client.hpp
 +++ b/driver/vulkan/icd_client.hpp
-@@ -69,19 +69,15 @@
+@@ -69,33 +69,16 @@
      bool queue_wait_idle(u64 device);
  
      // Offscreen render pass, framebuffer, pipeline, command buffer recording, and submit.
@@ -422,7 +415,21 @@ diff --git a/driver/vulkan/icd_client.hpp b/driver/vulkan/icd_client.hpp
 -    bool create_framebuffer(const CreateFramebufferReq& req, u64& out_handle);
      bool destroy_framebuffer(u64 device, u64 handle);
      bool create_pipeline_layout(u64 device, u64& out_handle);
+     bool create_pipeline_layout(const CreatePipelineLayoutReq& req, u64& out_handle);
      bool destroy_pipeline_layout(u64 device, u64 handle);
+-    bool create_sampler(const CreateSamplerReq& req, u64& out_handle);
+-    bool destroy_sampler(u64 device, u64 handle);
+-    bool create_descriptor_set_layout(const CreateDescriptorSetLayoutReq& req, u64& out_handle);
+-    bool destroy_descriptor_set_layout(u64 device, u64 handle);
+-    bool create_descriptor_pool(const CreateDescriptorPoolReq& req, u64& out_handle);
+-    bool destroy_descriptor_pool(u64 device, u64 handle);
+-    bool reset_descriptor_pool(u64 device, u64 pool, u32 flags);
+-    bool allocate_descriptor_set(u64 device, u64 pool, u64 set_layout, u64& out_handle);
+-    bool free_descriptor_set(u64 device, u64 pool, u64 set);
+-    bool update_descriptor_set(const UpdateDescriptorSetReq& req);
+-    bool cmd_bind_descriptor_sets(const CmdBindDescriptorSetsReq& req);
+-    bool cmd_copy_buffer_to_image(const CmdCopyBufferToImageReq& req);
+-    bool cmd_image_memory_barrier(const CmdImageMemoryBarrierReq& req);
 -    bool create_graphics_pipeline(const CreateGraphicsPipelineReq& req, u64& out_handle);
      bool destroy_pipeline(u64 device, u64 handle);
      bool allocate_command_buffer(u64 device, u64 pool, u32 level, u64& out_handle);
@@ -433,7 +440,6 @@ diff --git a/driver/vulkan/icd_client.hpp b/driver/vulkan/icd_client.hpp
      bool cmd_end_render_pass(u64 device, u64 cmd);
      bool cmd_bind_pipeline(u64 device, u64 cmd, u64 pipeline, u32 bind_point);
      bool cmd_draw(const CmdDrawReq& req);
-diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
 --- a/driver/vulkan/icd_dll.cpp
 +++ b/driver/vulkan/icd_dll.cpp
 @@ -74,6 +74,11 @@
@@ -548,7 +554,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  }
  
  void VKAPI_CALL pnt_vkCmdEndRenderPass(VkInstance cmd) {
-@@ -1591,6 +1542,12 @@
+@@ -2110,6 +2061,12 @@
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetDepthBias);
      if (std::strcmp(name, "vkCmdSetBlendConstants") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetBlendConstants);
@@ -561,7 +567,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      if (std::strcmp(name, "vkCmdClearAttachments") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdClearAttachments);
      if (std::strcmp(name, "vkCmdDrawIndirect") == 0)
-@@ -1607,6 +1564,8 @@
+@@ -2126,6 +2083,8 @@
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyImage);
      if (std::strcmp(name, "vkCmdBlitImage") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBlitImage);
@@ -570,7 +576,6 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      if (std::strcmp(name, "vkCmdClearColorImage") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdClearColorImage);
      if (std::strcmp(name, "vkCmdFillBuffer") == 0)
-diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
 --- a/driver/vulkan/icd_graphics.hpp
 +++ b/driver/vulkan/icd_graphics.hpp
 @@ -25,12 +25,21 @@
@@ -688,7 +693,6 @@ diff --git a/driver/vulkan/icd_graphics.hpp b/driver/vulkan/icd_graphics.hpp
  }
  
  void record_indirect(VkInstance cmd, pntvk::RecordOp op, uint64_t buffer, uint64_t offset, uint32_t count, uint32_t stride) {
-diff --git a/driver/vulkan/icd_transfer.hpp b/driver/vulkan/icd_transfer.hpp
 --- a/driver/vulkan/icd_transfer.hpp
 +++ b/driver/vulkan/icd_transfer.hpp
 @@ -120,6 +120,17 @@
@@ -709,10 +713,9 @@ diff --git a/driver/vulkan/icd_transfer.hpp b/driver/vulkan/icd_transfer.hpp
  void VKAPI_CALL pnt_vkCmdFillBuffer(VkInstance cmd, uint64_t buffer, VkDeviceSize offset, VkDeviceSize size, uint32_t value) {
      if (!cmd) return;
      const pntvk::WriteBufferReq req{buffer, offset, size, value, 0};
-diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
 --- a/driver/vulkan/main.cpp
 +++ b/driver/vulkan/main.cpp
-@@ -117,10 +117,12 @@
+@@ -139,10 +139,12 @@
      u64 owner_device = 0;
      VkDevice device = VK_NULL_HANDLE;
      VkRenderPass rp = VK_NULL_HANDLE;
@@ -726,7 +729,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
      u64 owner_device = 0;
      VkDevice device = VK_NULL_HANDLE;
      VkFramebuffer fb = VK_NULL_HANDLE;
-@@ -158,6 +160,7 @@
+@@ -180,6 +182,7 @@
  };
  
  #include "recording.hpp"
@@ -734,7 +737,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
  #include "descriptors.hpp"
  #include "submission.hpp"
  #include "pipeline_cache.hpp"
-@@ -281,12 +284,12 @@
+@@ -364,12 +367,12 @@
      }
  
      // Filter both resource queries through the same set of bridge features.
@@ -750,7 +753,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
              VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
              VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-@@ -318,7 +321,8 @@
+@@ -401,7 +404,8 @@
      static ImageFormatReply image_format_properties(const PhysicalDeviceState& pd, const FormatQuery& req) {
          constexpr ImageFormatReply unsupported{{}, VK_ERROR_FORMAT_NOT_SUPPORTED, 0};
          constexpr u32 usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -760,7 +763,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          constexpr u32 flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
          if (!req.usage || (req.usage & ~usage) || (req.flags & ~flags) || req.type > VK_IMAGE_TYPE_3D ||
              req.tiling > VK_IMAGE_TILING_LINEAR) return unsupported;
-@@ -326,6 +330,8 @@
+@@ -409,6 +413,8 @@
          const auto features = req.tiling == VK_IMAGE_TILING_LINEAR ? props.linear_features : props.optimal_features;
          if (!features || ((req.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) ||
              ((req.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) ||
@@ -769,7 +772,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              ((req.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))
              return unsupported;
          VkImageFormatProperties p{};
-@@ -1177,37 +1183,17 @@
+@@ -1273,37 +1279,17 @@
              std::memcpy(&req, in, sizeof(req));
              auto dev = devices.get(req.device);
              if (!dev) return -1;
@@ -813,7 +816,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              const u64 h = render_passes.insert(std::move(st));
              if (!h) { vkDestroyRenderPass(dev->device, rp, nullptr); return -1; }
              out.resize(sizeof(u64));
-@@ -1229,24 +1215,33 @@
+@@ -1325,24 +1311,33 @@
              CreateFramebufferReq req{};
              std::memcpy(&req, in, sizeof(req));
              auto rps = render_passes.get(req.render_pass);
@@ -854,7 +857,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              const u64 h = framebuffers.insert(std::move(st));
              if (!h) { vkDestroyFramebuffer(rps->device, fb, nullptr); return -1; }
              out.resize(sizeof(u64));
-@@ -1321,9 +1316,9 @@
+@@ -1417,9 +1412,9 @@
              auto los = pipeline_layouts.get(req.layout);
              auto vsh = shaders.get(req.vert_shader);
              auto fsh = shaders.get(req.frag_shader);
@@ -866,7 +869,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              VkPipelineShaderStageCreateInfo stages[2]{};
              stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
              stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-@@ -1331,17 +1326,17 @@
+@@ -1427,17 +1422,17 @@
              stages[0].pName = "main";
              stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
              stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -888,7 +891,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              VkPipelineVertexInputStateCreateInfo vis{};
              vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
              vis.vertexBindingDescriptionCount = state.binding_count;
-@@ -1386,10 +1381,11 @@
+@@ -1482,10 +1477,11 @@
              cba.colorWriteMask = req.color_write_mask;
              VkPipelineColorBlendStateCreateInfo cb{};
              cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -902,7 +905,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              VkPipelineDynamicStateCreateInfo ds{};
              ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
              ds.pDynamicStates = dynamic;
-@@ -1399,14 +1395,15 @@
+@@ -1495,14 +1491,15 @@
              pci.flags = state.flags;
              pci.pDynamicState = ds.dynamicStateCount ? &ds : nullptr;
              pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -920,7 +923,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              pci.layout = los->layout;
              pci.renderPass = rps->rp;
              VkPipeline pl = VK_NULL_HANDLE;
-@@ -1522,17 +1519,21 @@
+@@ -1618,17 +1615,21 @@
              auto fbs = framebuffers.get(req.framebuffer);
              if (!cs || !rps || !fbs) return -1;
              if (cs->owner_device != req.device || rps->owner_device != req.device || fbs->owner_device != req.device) return -1;
@@ -948,7 +951,6 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              vkCmdBeginRenderPass(cs->cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
              return 0;
          }
-diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
 --- a/driver/vulkan/memory_use.hpp
 +++ b/driver/vulkan/memory_use.hpp
 @@ -1,5 +1,4 @@
@@ -992,7 +994,6 @@ diff --git a/driver/vulkan/memory_use.hpp b/driver/vulkan/memory_use.hpp
          const u64 width = copy.imageExtent.width, rows = copy.imageExtent.height;
          const u64 slices = u64(copy.imageExtent.depth) * copy.imageSubresource.layerCount;
          const u64 stride = copy.bufferRowLength ? copy.bufferRowLength : width;
-diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
 --- a/driver/vulkan/recording.hpp
 +++ b/driver/vulkan/recording.hpp
 @@ -8,7 +8,8 @@

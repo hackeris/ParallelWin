@@ -1,9 +1,10 @@
 --- a/kernel/src/fs.cpp
 +++ b/kernel/src/fs.cpp
-@@ -1,16 +1,24 @@
+@@ -1,18 +1,25 @@
  #include "fs.hpp"
 +#include "explorer_startup.hpp"
  #include "image.hpp"
+ #include "log.hpp"
  
  #include <dirent.h>
 +#include <fcntl.h>
@@ -21,12 +22,13 @@
  #include <mutex>
 +#include <optional>
  #include <unordered_map>
+-#include <algorithm>
 +#include <unordered_set>
  #include <vector>
  
  namespace pn {
-@@ -87,10 +95,109 @@
-     return s;
+@@ -99,10 +106,109 @@
+     return out;
  }
  
 +constexpr u32 fold_ascii(u32 c) { return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c; }
@@ -135,7 +137,7 @@
  }
  
  // The names in a directory, for as long as its modification time stands. Most lookups are for
-@@ -105,23 +212,22 @@
+@@ -117,23 +223,22 @@
      bool settled = false;  // read long enough after the last change to have it all
      bool twins = false;    // there are names that differ in case only
      int watch = -1;
@@ -168,7 +170,7 @@
      }
  };
  static std::mutex g_listings_mu;
-@@ -161,7 +267,7 @@
+@@ -173,7 +278,7 @@
              } else if (l.twins) {
                  unwatch(l);
              } else {
@@ -177,7 +179,7 @@
              }
          }
      }
-@@ -203,7 +309,8 @@
+@@ -215,7 +320,8 @@
          l.ino = sb.st_ino;
          l.changed = sb.st_mtim;
          l.settled = (now.tv_sec - sb.st_mtim.tv_sec) * 1000000000ll + now.tv_nsec - sb.st_mtim.tv_nsec > 50000000;
@@ -187,7 +189,7 @@
              unwatch(l);
              return nullptr;
          }
-@@ -214,13 +321,12 @@
+@@ -226,13 +332,12 @@
  // Finds the entry of dir whose name matches comp case-insensitively.
  static bool find_entry(const std::string& dir, const struct stat& sb, const std::string& comp, std::string& out) {
      const char* path = dir.empty() ? "/" : dir.c_str();
@@ -203,7 +205,7 @@
      return true;
  }
  
-@@ -241,7 +347,7 @@
+@@ -253,7 +358,7 @@
      };
      std::vector<Key> keys;
      keys.reserve(listing->names.size());
@@ -222,7 +224,7 @@
  #include <memory>
  #include <string>
  #include <sys/stat.h>
-@@ -24,6 +25,7 @@
+@@ -28,6 +29,7 @@
  // A sorted snapshot from the local directory-name cache. Callers enumerate
  // the directory themselves if its names cannot be cached without loss.
  std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string& path);
@@ -232,7 +234,7 @@
      char16_t letter;
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -1330,25 +1330,23 @@
+@@ -1358,25 +1358,23 @@
              for (const auto& entry : *names)
                  if (matches(entry.folded)) f->entries.push_back(entry.name);
          } else {

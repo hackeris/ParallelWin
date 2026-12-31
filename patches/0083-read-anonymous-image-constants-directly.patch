@@ -1,5 +1,3 @@
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index 00b2266..69a366b 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
 @@ -11,6 +11,7 @@
@@ -9,8 +7,8 @@ index 00b2266..69a366b 100644
 +#include <cstdlib>
  #include <cstring>
  
- #include "image.hpp"
-@@ -644,7 +645,7 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
+ #include "file.hpp"
+@@ -737,7 +738,7 @@
      }
      len -= behind;
      regions_[start] = Region{start + len, start, prot, MEM_COMMIT, prot, type, shared && fd >= 0};
@@ -19,7 +17,7 @@ index 00b2266..69a366b 100644
      if (behind) regions_[start + len] = Region{start + len + behind, start + len, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
      if (committed && committed < len) {
          mprotect(reinterpret_cast<void*>(start + committed), len - committed, PROT_NONE);
-@@ -846,7 +847,10 @@ bool AddressSpace::try_read_guest(u64 addr, void* dest, size_t size) {
+@@ -955,7 +956,10 @@
      if (!lk.owns_lock()) return false;
      const Region* region = accessible_region(addr, size, false);
      if (!region) return false;
@@ -31,11 +29,9 @@ index 00b2266..69a366b 100644
          std::memcpy(dest, gp<const void>(addr), size);
          return true;
      }
-diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index 132f938..e22fba4 100644
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
-@@ -120,6 +120,7 @@ private:
+@@ -127,6 +127,7 @@
          u64 offset = 0;  // of the view in the section's file
          // Address space held for something to be put there. Programs cut placeholders up and join them again.
          bool placeholder = false;

@@ -41,7 +41,7 @@
  struct StartupCounters {
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -741,6 +741,7 @@
+@@ -778,6 +778,7 @@
  }
  
  static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
@@ -51,7 +51,7 @@
      if (count) {
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -2,6 +2,8 @@
+@@ -3,6 +3,8 @@
  #include "nt/nsi.hpp"
  #include "fs.hpp"
  #include "registry.hpp"
@@ -60,7 +60,7 @@
  
  #include "roots.hpp"
  
-@@ -1675,6 +1677,7 @@
+@@ -2115,6 +2117,7 @@
  }
  
  void registry_init(const std::string& root, const std::u16string& user_sid) {
@@ -70,8 +70,8 @@
      g_root = make_node(u"REGISTRY", false);
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -735,6 +735,11 @@
-             for (int i = 0; i < 4; ++i) args[i] = c.x(i);
+@@ -726,6 +726,11 @@
+             for (int i = 0; i < 4; ++i) args[i] = c.arg(i);
              began = std::chrono::steady_clock::now();
          }
 +        static const bool trace_startup_process = startup_services_enabled() &&
@@ -82,7 +82,7 @@
          const u32 bad_before = c.th ? std::exchange(c.th->bad_pointer, 0) : 0;  // of the service that called back to here
          try {
              r = s.fn(c);
-@@ -746,6 +751,7 @@
+@@ -737,6 +742,7 @@
              PN_INFO("[syscall] %s: access violation", s.name);
              r = (ssn & 0x1000) ? 0 : st::ACCESS_VIOLATION;
          }
@@ -108,15 +108,17 @@
  #include <sys/syscall.h>
  #include <unistd.h>
  
-@@ -21,6 +24,7 @@
+@@ -20,7 +23,8 @@
+ #include <unordered_map>
  
  #include "boot.hpp"
- #include "debug.hpp"
+-#include "cpu.hpp"
++#include "debug.hpp"
 +#include "explorer_startup.hpp"
  #include "console.hpp"
  #include "image.hpp"
  #include "spawn.hpp"
-@@ -548,6 +552,29 @@
+@@ -170,6 +174,29 @@
  }
  #endif
  
@@ -146,7 +148,7 @@
  static void on_fault(int sig, siginfo_t* si, void* ucv) {
      ENTER_HOST();
      auto* uc = static_cast<ucontext_t*>(ucv);
-@@ -558,6 +585,18 @@
+@@ -180,6 +207,18 @@
      }
  #endif
      u64 pc = uc->uc_mcontext.pc;
@@ -165,10 +167,19 @@
      const u64 at = reinterpret_cast<u64>(si->si_addr);
      const bool write = fault_esr(uc) >> 6 & 1;
      // Whether there is memory we know ourselves. si_code may be wrong: Android's Linux 5.10 says SEGV_MAPERR for every fault of a process
-@@ -1450,6 +1489,13 @@
-         regs[18] = th->teb;
-         regs[31] = sp;
-         regs[32] = g_ntdll.LdrInitializeThunk;
+@@ -876,9 +915,20 @@
+     u64 sp = align_down(ctx.Sp - sizeof(Context), 16);
+     std::memcpy(gp<void>(sp), &ctx, sizeof(Context));
+     if (sigsetjmp(th->exit_jmp, 1) == 0) {
+-        if (th->ending) exit_current_thread(th->ending_status);  // it never began: none of its code runs, which could take locks
+-        cpu_thread_init(*th);
+-        cpu_enter_thread(*th, ctx);
++        u64 regs[33] = {};
++        regs[0] = sp;
++        regs[1] = g_ntdll.base;  // LdrInitializeThunk(Context, NtdllBase)
++        regs[18] = th->teb;
++        regs[31] = sp;
++        regs[32] = g_ntdll.LdrInitializeThunk;
 +        if (startup_services_enabled() && th->tid == process().main_tid) {
 +            if (const char* program = startup_program(process().image_path, process().command_line)) {
 +                startup_guest_usage.emplace();
@@ -176,6 +187,7 @@
 +                startup_initial_loader.emplace("guest-initial-loader", true, program);
 +            }
 +        }
-         pn_enter(regs);
++        pn_enter(regs);
      }
      // NtTerminateThread jumped back here.
+     {

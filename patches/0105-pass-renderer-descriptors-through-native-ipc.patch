@@ -1,9 +1,8 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -873,11 +873,11 @@
+@@ -966,11 +966,11 @@
  }
- 
+ #else
  // The kernel's requests, on a thread of their own: whoever asks is about to write to that memory.
 -void socket_thread() {
 +void socket_thread(int socket_fd) {
@@ -15,7 +14,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          while (n < 0 && errno == EINTR);
          if (n != sizeof q) _exit(0);  // the process has ended
          int fd = make_arena(q);
-@@ -896,7 +896,9 @@
+@@ -989,7 +989,9 @@
              c->cmsg_len = CMSG_LEN(sizeof(int));
              memcpy(CMSG_DATA(c), &fd, sizeof fd);
          }
@@ -26,20 +25,21 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          if (fd >= 0) close(fd);
      }
  }
-@@ -4108,7 +4110,7 @@
+@@ -4717,7 +4719,8 @@
  }
  #endif
  
 -int main(int argc, char** argv) {
 +int pocketnt_gpu_run(int argc, char** argv, int socket_fd, int ring_fd) {
-     prctl(PR_SET_NAME, "pntgpu");
++    prctl(PR_SET_NAME, "pntgpu");
      g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
-     if (argc > 1 && !strcmp(argv[1], "--probe")) {
-@@ -4133,15 +4135,19 @@
+ #ifdef __APPLE__
+     g_self = argv[0];
+@@ -4761,15 +4764,19 @@
          _exit(0);
      }
      signal(SIGPIPE, SIG_IGN);
--    void* m = mmap(nullptr, kHeader + kRingSize, PROT_READ | PROT_WRITE, MAP_SHARED, kRingFd, 0);
+-    void* m = mmap(nullptr, kHeader + kRingSize, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0);
 +    void* m = mmap(nullptr, kHeader + kRingSize, PROT_READ | PROT_WRITE, MAP_SHARED, ring_fd, 0);
      if (m == MAP_FAILED) return 1;
      g_header = static_cast<Header*>(m);

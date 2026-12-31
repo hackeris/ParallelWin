@@ -1,6 +1,6 @@
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -530,7 +530,25 @@
+@@ -539,9 +539,25 @@
          }
          return v;
      }
@@ -21,12 +21,14 @@
 +    }
 +
      u32 builtin_uint(u32 b) {
+-        if (inner_ && b == BPrimitiveId) return get(primitive_);
+-        if (inner_ && b == BInvocationId) return get(copy_);
 +        if (b == BPrimitiveId && stage_ == Stage::Pixel && key_.tile_blend.subpass)
 +            return blend_argument(1);  // pre-split primitive number, per instance
          u32 v = builtin(b, Input, m_.sint(), true);
-         if (b == BPrimitiveId && stage_ == Stage::Pixel) m_.cap(2);  // Geometry
+         if (b == BPrimitiveId && stage_ == Stage::Pixel) m_.cap(g_no_geometry ? 3 : 2);  // Geometry, or Tessellation: either will do
          return m_.op(OpBitcast, m_.uint(), {m_.op(OpLoad, m_.sint(), {v})});
-@@ -662,7 +680,12 @@
+@@ -681,7 +697,12 @@
                      m_.cap(4427);  // DrawParameters
                      u32 a = m_.op(OpLoad, m_.sint(), {builtin(vertex ? BVertexIndex : BInstanceIndex, Input, m_.sint())});
                      u32 b = m_.op(OpLoad, m_.sint(), {builtin(vertex ? BBaseVertex : BBaseInstance, Input, m_.sint())});
@@ -40,7 +42,7 @@
                      break;
                  }
                  case N_PRIMITIVE_ID: one(builtin_uint(BPrimitiveId)); break;
-@@ -719,12 +742,25 @@
+@@ -754,12 +775,25 @@
          const u32 vec = m_.f32(4);
          const u32 zero = m_.null(vec);
          const u32 one = m_.splat(m_.cf(1), vec, 4);
@@ -72,7 +74,7 @@
          const auto second_output = out_.find(1);
          const u32 weight = second_output == out_.end() ? zero : m_.op(OpLoad, vec, {second_output->second.var});
  
-@@ -733,14 +769,7 @@
+@@ -768,14 +802,7 @@
          const u32 second = clamp(weight);
          u32 blend_constant = 0;
          const auto constant = [&] {
@@ -88,15 +90,19 @@
              return blend_constant;
          };
          const auto alpha = [&](u32 v) { return m_.op(OpVectorShuffle, vec, {v, v, 3, 3, 3, 3}); };
-@@ -1211,7 +1240,7 @@
+@@ -1401,10 +1428,8 @@
              u32 i = o.dims == 2 ? o.idx[1].imm : o.idx[0].imm;
              if (i >= 32) fail("an input register over 31");
              Reg& r = in_[i];
 -            if (op == DCL_INPUT_PS || op == DCL_INPUT_PS_SIV || op == DCL_INPUT_PS_SGV) r.mode = token >> 11 & 0xF;
+-            if (stage_ == Stage::Pixel && key_.linked_id && op != DCL_INPUT_PS && (code_[at_] & 0xFFFF) == N_PRIMITIVE_ID) {
+-                r.plain = true, r.mode = 1;
+-            } else if (op != DCL_INPUT && op != DCL_INPUT_PS) {
 +            if (op == DCL_INPUT_PS || (!r.plain && (op == DCL_INPUT_PS_SIV || op == DCL_INPUT_PS_SGV))) r.mode = token >> 11 & 0xF;
-             if (op != DCL_INPUT && op != DCL_INPUT_PS) {
++            if (op != DCL_INPUT && op != DCL_INPUT_PS) {
                  u32 name = code_[at_] & 0xFFFF;
                  if (!arrayed_input()) r.system.push_back({name, o.mask});
+                 r.plain |= is_distance(name);
 --- a/driver/gpu/dxbc.hpp
 +++ b/driver/gpu/dxbc.hpp
 @@ -11,7 +11,7 @@
@@ -144,7 +150,7 @@
          return true;
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -210,7 +210,10 @@
+@@ -232,7 +232,10 @@
  VkImageUsageFlags image_usage(u32 bind, bool depth) {
      VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
      if (bind & 0x8) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -156,7 +162,7 @@
      if (depth && (bind & 0x40)) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
      if (bind & 0x80) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
      return usage;
-@@ -1282,7 +1285,7 @@
+@@ -1396,7 +1399,7 @@
              constexpr u32 n = 1024;
              VkDescriptorPoolSize z[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, n * 4}, {VK_DESCRIPTOR_TYPE_SAMPLER, n * 4}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n * 6},
                                          {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, n}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n * 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n},
@@ -165,7 +171,7 @@
              VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, n, u32(std::size(z)), z};
              VkDescriptorPool p;
              VK(vkCreateDescriptorPool(g_dev, &pi, nullptr, &p));
-@@ -1315,6 +1318,7 @@
+@@ -1429,6 +1432,7 @@
  VkDescriptorType descriptor_type(dxbc::Kind k) {
      using dxbc::Kind;
      switch (k) {
@@ -173,7 +179,7 @@
      case Kind::Constants: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
      case Kind::Sampler: return VK_DESCRIPTOR_TYPE_SAMPLER;
      case Kind::Texture: return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-@@ -1475,6 +1479,11 @@
+@@ -1600,6 +1604,11 @@
  std::unordered_map<Bytes, VkPipelineLayout, BytesHash> g_pipeline_layouts;
  VkDescriptorSetLayout g_empty_set;
  
@@ -185,7 +191,7 @@
  VkPipelineLayout pipeline_layout(const VkDescriptorSetLayout* sets, u32 n, bool tile_blend = false) {
      Bytes k;
      k.b.assign(reinterpret_cast<const u8*>(sets), reinterpret_cast<const u8*>(sets + n));
-@@ -1482,7 +1491,7 @@
+@@ -1607,7 +1616,7 @@
      auto& l = g_pipeline_layouts[k];
      if (!l) {
          VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, n, sets};
@@ -194,7 +200,7 @@
          if (tile_blend) {
              li.pushConstantRangeCount = 1;
              li.pPushConstantRanges = &blend_factor;
-@@ -1496,6 +1505,7 @@
+@@ -1769,6 +1778,7 @@
  // same: the pipelines are made for one that loads everything.
  struct PassKey {
      VkFormat color[8], deep;
@@ -202,7 +208,7 @@
      u32 samples, clears;  // clears: a bit for each colour, 0x100 depth, 0x200 stencil
  };
  struct PassHash {
-@@ -1528,6 +1538,16 @@
+@@ -1801,6 +1811,16 @@
      s.pColorAttachments = color;
      s.pDepthStencilAttachment = k.deep ? &deep : nullptr;
      VkRenderPassCreateInfo i{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, n, a, 1, &s, 0, nullptr};
@@ -219,7 +225,7 @@
      VK(vkCreateRenderPass(g_dev, &i, nullptr, &it->second));
      return it->second;
  }
-@@ -1550,7 +1570,7 @@
+@@ -1823,7 +1843,7 @@
  struct Pipeline {
      VkPipeline pipeline = {};
      VkPipelineLayout layout = {};
@@ -228,7 +234,7 @@
  };
  struct KeyHash {
      size_t operator()(const PipelineKey& k) const { return hash(&k, sizeof k); }
-@@ -1615,6 +1635,7 @@
+@@ -1888,6 +1908,7 @@
          n = std::max(n, set_of(i) + 1);
      }
      p.tile_blend = k.stage[0] && k.stage[0]->key.tile_blend.enabled();
@@ -236,7 +242,7 @@
      p.layout = pipeline_layout(sets, n, p.tile_blend);
      std::vector<VkPipelineShaderStageCreateInfo> stages;
      for (u32 i = 0; i < 5; ++i)
-@@ -1715,6 +1736,7 @@
+@@ -1991,6 +2012,7 @@
      if (g_old) {
          PassKey pass{};
          memcpy(pass.color, k.color, sizeof pass.color);
@@ -244,7 +250,7 @@
          pass.deep = k.depth;
          pass.samples = k.samples;
          gi.pNext = nullptr;
-@@ -1775,7 +1797,7 @@
+@@ -2051,7 +2073,7 @@
  
  // What the command buffer has. Everything is set again when `g_fresh` says so.
  struct Recorded {
@@ -253,7 +259,7 @@
      bool fresh = true;       // nothing is set in this command buffer
      bool state = true;       // some dynamic state changed
      bool vertices = true;
-@@ -1821,7 +1843,8 @@
+@@ -2098,7 +2120,8 @@
      return x;
  }
  
@@ -263,7 +269,7 @@
      before_use();
      VkRenderingAttachmentInfo a[8], d{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, s;
      u32 w = ~0u, h = ~0u, layers = ~0u;
-@@ -1856,6 +1879,7 @@
+@@ -2133,6 +2156,7 @@
      });
      if (g_old) {
          PassKey k{};
@@ -271,7 +277,7 @@
          k.samples = 1;
          VkImageView views[9];
          VkClearValue clears[9];
-@@ -1913,7 +1937,7 @@
+@@ -2190,7 +2214,7 @@
  
  VkSampleCountFlagBits samples_of(u32 n) { return VkSampleCountFlagBits(n ? n : 1); }
  
@@ -280,7 +286,7 @@
      auto& t = g_ctx->targets;
      if (g_rec.rendering) return true;
      std::shared_ptr<View> c[8], d = t.depth ? g_views[t.depth] : nullptr;
-@@ -1931,7 +1955,7 @@
+@@ -2208,7 +2232,7 @@
      }
      VkExtent2D none{1, 1};
      if (g_ctx->viewports.count) none = {u32(std::max(1.f, g_ctx->viewports.v[0][0] + g_ctx->viewports.v[0][2])), u32(std::max(1.f, g_ctx->viewports.v[0][1] + g_ctx->viewports.v[0][3]))};
@@ -289,7 +295,7 @@
      return true;
  }
  
-@@ -1975,6 +1999,7 @@
+@@ -2254,6 +2278,7 @@
      VkImageViewUsageCreateInfo u{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
      u.usage = c.kind == ViewKind::Texture ? VK_IMAGE_USAGE_SAMPLED_BIT : c.kind == ViewKind::Target ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
              : c.kind == ViewKind::Depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
@@ -297,7 +303,7 @@
      i.pNext = &u;
      VkImageView v;
      if (VkResult r = vkCreateImageView(g_dev, &i, nullptr, &v)) {
-@@ -2135,13 +2160,19 @@
+@@ -2414,13 +2439,19 @@
                      d.pBufferInfo = &bi.back();
                  };
                  View* view = nullptr;
@@ -318,7 +324,7 @@
                  case dxbc::Kind::Constants:
                      bi.push_back({buffers[cb] ? buffers[cb] : g_nothing[0].buffer, 0, buffers[cb] ? 65536 : VK_WHOLE_SIZE});
                      ++cb;
-@@ -2250,8 +2281,11 @@
+@@ -2531,8 +2562,11 @@
      return false;
  }
  
@@ -331,7 +337,7 @@
      const auto* blend = g_blends.get(x.blend);
      const auto* target = g_views.get(x.targets.target[0]);
      if (!blend || !blend->is.target[0].enable || !uses_second_source(blend->is.target[0]) ||
-@@ -2332,7 +2366,8 @@
+@@ -2631,7 +2665,8 @@
      if (k.blend[0].enable && g_can.dualSrcBlend) key[0].dual_source = uses_second_source(k.blend[0]);
      if (sh[0]) {
          if (const auto* b = tile_blend(x)) {
@@ -341,7 +347,7 @@
              k.blend[0].enable = 0;
          }
      }
-@@ -2493,10 +2528,11 @@
+@@ -2818,10 +2853,11 @@
      if (!g_ctx || !prepare_pipeline()) return false;
      auto& x = *g_ctx;
      // Moving buffers and textures into place may need work outside of rendering: there is none now.
@@ -355,7 +361,7 @@
      if (g_rec.pipeline != g_pipe->pipeline) {
          vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe->pipeline);
          g_rec.pipeline = g_pipe->pipeline;
-@@ -2592,8 +2628,12 @@
+@@ -2917,8 +2953,12 @@
  
  // Everything around a draw, whose commands f gives.
  template <typename F>
@@ -369,12 +375,46 @@
      bool stepped = step_instances(first, count);
      g_passes = two_passes() ? 2 : 1;
      for (u32 i = 0; i < g_passes; ++i) {
-@@ -2609,6 +2649,34 @@
-         std::fill_n(g_stepped, 33, Stepped{});
-         g_rec.vertices = true;
+@@ -2936,204 +2976,32 @@
      }
-+}
-+
+ }
+ 
+-u32 g_flushed = 0;  // the serial of the last submission
+-void flush_and_wait();
+-
+-// Small pieces of memory for the shaders, from blocks that live until the submission is done.
+-VkDescriptorBufferInfo words(const std::vector<u32>& w) {
+-    constexpr u32 kBlock = 256 << 10;
+-    static VkBuffer block;
+-    static u8* map;
+-    static u32 at;
+-    static u64 of;
+-    const u32 size = u32(w.size() * 4), align = u32(std::max<VkDeviceSize>(16, g_props.limits.minStorageBufferOffsetAlignment));
+-    if (of != g_begun || at + size > kBlock) {
+-        auto [b, p] = scratch(kBlock, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+-        block = b, map = static_cast<u8*>(p), at = 0, of = g_begun;
+-    }
+-    memcpy(map + at, w.data(), size);
+-    VkDescriptorBufferInfo i{block, at, size};
+-    at = (at + size + align - 1) / align * align;
+-    return i;
+-}
+-
+-// The set from which a merged shader fetches its vertices.
+-void bind_fetch(const Merged& m, const DrawCmd& k, u32 primitives, VkPipelineBindPoint point, VkPipelineLayout layout, VkBuffer records = {}, u32 count = 0, u32 first = 0) {
+-    auto& x = *g_ctx;
+-    const bool indexed = m.how.index_bits;
+-    std::vector<u32> w{indexed ? k.start : 0, indexed ? u32(k.base) : k.start, k.first_instance, primitives, count, first, 0, 0};
+-    std::vector<VkDescriptorBufferInfo> b(3 + m.buffers);
+-    auto piece = [&](u32 i, u32 id, u32 offset, u32& begin, u32& end) {
+-        Buffer* q = use_buffer(id);
+-        b[i] = {g_nothing[0].buffer, 0, VK_WHOLE_SIZE};
+-        begin = end = 0;
+-        if (!q || offset >= q->size) return;
+-        const u32 align = u32(std::max<VkDeviceSize>(4, g_props.limits.minStorageBufferOffsetAlignment)), from = (q->at.offset + offset) / align * align;
+-        begin = q->at.offset + offset - from;
+-        end = (q->at.offset + q->size - from + 3) & ~3u;
+-        b[i] = {g_arenas[q->at.arena].buffer, from, end};
 +// A single primitive cannot cover a sample twice. A list may overlap
 +// itself, so a whole-draw destination pass followed by a source pass would
 +// blend against the wrong color. Keep the subpass and pipeline bound.
@@ -386,7 +426,52 @@
 +    auto issue = [&](u32 n, u32 instances, u32 start, u32 instance) {
 +        if (indexed) vkCmdDrawIndexed(g_cmd, n, instances, start, k.base, instance);
 +        else vkCmdDraw(g_cmd, n, instances, start, instance);
-+    };
+     };
+-    if (indexed) {
+-        u32 begin, end;
+-        piece(1, x.index, x.index_offset, begin, end);
+-        w[6] = begin, w[7] = end;
+-    }
+-    if (records) b[2] = {records, 0, VK_WHOLE_SIZE};
+-    if (auto* l = g_layouts.get(m.layout))
+-        for (u32 i = 0; i < m.buffers; ++i) {
+-            auto& v = x.vertex[l->slots[i] & 31];
+-            u32 begin, end;
+-            piece(3 + i, v.buffer, v.offset, begin, end);
+-            w.insert(w.end(), {v.stride, begin, end});
+-        }
+-    b[0] = words(w);
+-    VkDescriptorSet set = take_set(m.vertex.fetch);
+-    std::vector<VkWriteDescriptorSet> d;
+-    for (u32 i = 0; i < b.size(); ++i)
+-        if (b[i].buffer) d.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &b[i], nullptr});
+-    vkUpdateDescriptorSets(g_dev, u32(d.size()), d.data(), 0, nullptr);
+-    vkCmdBindDescriptorSets(g_cmd, point, layout, 3, 1, &set, 0, nullptr);
+-}
+-
+-
+-// What the GPU wrote down goes to the program's buffers, in its order: strips as single primitives, and each whole or not at all.
+-struct Streaming {
+-    const Shader& so;
+-    Buffer* buffer[4];
+-    u32 at[4];
+-    u64 written = 0, needed = 0;  // of the first stream
+-
+-    void primitive(u32 stream, const u32* const* corner, u32 corners) {
+-        bool room = true, any = false;
+-        u32 slots = 0;
+-        for (auto& s : so.so)
+-            if (s.stream == stream) slots |= 1u << (s.slot & 3);
+-        for (u32 i = 0; i < 4; ++i)
+-            if ((slots >> i & 1) && buffer[i]) any = true, room &= u64(at[i]) + u64(so.so_stride[i]) * corners <= buffer[i]->size;
+-        if (!stream) ++needed, written += room && any;
+-        if (!room || !any) return;
+-        for (u32 c = 0; c < corners; ++c) {
+-            const u32* v = corner[c] + 1;
+-            for (auto& s : so.so) {
+-                if (s.reg == 0xFF) continue;
+-                if (s.stream == stream && buffer[s.slot & 3]) memcpy(g_arenas[buffer[s.slot & 3]->at.arena].map + buffer[s.slot & 3]->at.offset + at[s.slot & 3] + s.offset, v, s.count * 4);
+-                v += s.count;
 +    draw([&] {
 +        if (!g_pipe->input) return issue(k.count, k.instances, k.start, k.first_instance);
 +        const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -398,13 +483,128 @@
 +                const u32 ids[]{p, indexed ? 0 : p * step, i};
 +                vkCmdPushConstants(g_cmd, g_pipe->layout, kBlendStages, 16, sizeof ids, ids);
 +                issue(step, 1, k.start + p * step, k.first_instance + i);
-+            }
+             }
+-            for (u32 i = 0; i < 4; ++i)
+-                if (slots >> i & 1) at[i] += so.so_stride[i];
+-        }
+-    }
+-    void record(const u32* r, u32 words, u32 corners) {
+-        const u32* last[4][3] = {};
+-        u32 n[4] = {};
+-        for (u32 i = 0; i < r[0]; ++i) {
+-            const u32* v = r + 1 + i * words;
+-            u32 s = v[0] >> 1 & 3;
+-            if (v[0] & 1) n[s] = 0;
+-            auto& l = last[s];
+-            l[0] = l[1], l[1] = l[2], l[2] = v;
+-            if (++n[s] < corners) continue;
+-            const u32* c[3] = {l[3 - corners], l[corners == 3 ? 1 : 2], l[2]};
+-            if (corners == 3 && !(n[s] & 1)) std::swap(c[1], c[2]);  // every other triangle of a strip
+-            primitive(s, c, corners);
+-        }
+-    }
+-};
+-
+-void stream_out(const DrawCmd& k) {
+-    auto& x = *g_ctx;
+-    Shader *vertex = g_shaders.get(x.stage[1].shader), *so = g_shaders.get(x.stage[2].shader), *geometry = so && so->stage == dxbc::Stage::Geometry ? so : nullptr;
+-    const u32 primitives = primitives_of(x.topology, k.count);
+-    if (!vertex || !so || !primitives || !k.instances) return;
+-    if (std::none_of(x.streams.buffer, x.streams.buffer + 4, [](u32 b) { return g_buffers.get(b); })) return;
+-    dxbc::Key keys[2];
+-    keys[0].texels = x.stage[1].texels;
+-    if (geometry) keys[1].texels = x.stage[2].texels;
+-    Merged* m = merged(vertex, geometry, keys, x.layout, x.topology, g_index_bits, x.stage[2].shader);
+-    if (!m) return;
+-
+-    static VkBuffer records;
+-    static VkDeviceMemory memory;
+-    static u32* map;
+-    static u64 size;
+-    const u64 total = u64(primitives) * k.instances * m->is.copies, bytes = u64(m->is.record) * 4;
+-    const u64 batch = std::clamp<u64>(std::min<u64>(64u << 20, g_props.limits.maxStorageBufferRange) / bytes, 1, 64 * 65535), need = std::min(batch, total) * bytes;
+-    if (need > size) {  // nothing uses the old one: each draw waits for its own
+-        if (records) vkDestroyBuffer(g_dev, records, nullptr), vkFreeMemory(g_dev, memory, nullptr);
+-        size = std::max<u64>(need, 1 << 20);
+-        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+-        VK(vkCreateBuffer(g_dev, &bi, nullptr, &records));
+-        VkMemoryRequirements q;
+-        vkGetBufferMemoryRequirements(g_dev, records, &q);
+-        constexpr VkMemoryPropertyFlags kShared = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+-        u32 type = find_memory(q.memoryTypeBits, kShared | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);  // the processor reads all of it
+-        VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, q.size, type != ~0u ? type : memory_type(q.memoryTypeBits, kShared)};
+-        VK(vkAllocateMemory(g_dev, &ma, nullptr, &memory));
+-        VK(vkBindBufferMemory(g_dev, records, memory, 0));
+-        VK(vkMapMemory(g_dev, memory, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&map)));
+-    }
+-    Streaming out{*so, {}, {}};
+-    for (u32 i = 0; i < 4; ++i) out.buffer[i] = x.streams.counter[i].arena ? g_buffers.get(x.streams.buffer[i]) : nullptr;
+-    for (u64 first = 0; first < total; first += batch) {
+-        const u32 n = u32(std::min(batch, total - first));
+-        outside();
+-        vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m->pipeline);
+-        x.stage[1].bound = x.stage[2].bound = false;
+-        bind_stage(x.stage[1], &m->vertex, m->pipeline_layout, set_of(1), VK_PIPELINE_BIND_POINT_COMPUTE, nullptr, 0, 0);
+-        if (geometry) bind_stage(x.stage[2], &m->geometry, m->pipeline_layout, set_of(2), VK_PIPELINE_BIND_POINT_COMPUTE, nullptr, 0, 0);
+-        bind_fetch(*m, k, primitives, VK_PIPELINE_BIND_POINT_COMPUTE, m->pipeline_layout, records, n, u32(first));
+-        for (u32 i = 0; i < 4; ++i)
+-            if (use_buffer(x.streams.buffer[i], true)) track(x.streams.counter[i], 4, true);
+-        vkCmdDispatch(g_cmd, (n + 63) / 64, 1, 1);
+-        g_dirty = true;
+-        flush_and_wait();
+-        if (!first)
+-            for (u32 i = 0; i < 4; ++i)
+-                if (out.buffer[i]) {
+-                    sync_range(x.streams.counter[i], 4, false);
+-                    memcpy(&out.at[i], g_arenas[x.streams.counter[i].arena].map + x.streams.counter[i].offset, 4);
+-                }
+-        for (u32 i = 0; i < n; ++i) out.record(map + u64(i) * m->is.record, m->is.words, m->is.corners);
+-    }
+-    for (u32 i = 0; i < 4; ++i)
+-        if (out.buffer[i]) {
+-            memcpy(g_arenas[x.streams.counter[i].arena].map + x.streams.counter[i].offset, &out.at[i], 4);
+-            sync_range(x.streams.counter[i], 4, true);
+-            sync_range(out.buffer[i]->at, out.buffer[i]->size, true);
+-        }
+-    for (auto& q : g_queries)
+-        if (q.type == QueryType::StreamOut) q.value[0] += out.written, q.value[1] += out.needed;
+-}
+-
+-// Whether a draw is our own work, for which its numbers have to be known.
+-bool makes_geometry() {
+-    Shader* s = g_ctx ? g_shaders.get(g_ctx->stage[2].shader) : nullptr;
+-    return s && (our_geometry() || our_streams());
+-}
+-
+-void draw_vertices(const DrawCmd& k, bool indexed) {
+-    auto plain = [&] {
+-        if (indexed) vkCmdDrawIndexed(g_cmd, k.count, k.instances, k.start, k.base, k.first_instance);
+-        else vkCmdDraw(g_cmd, k.count, k.instances, k.start, k.first_instance);
+-    };
+-    if (!makes_geometry()) return draw(plain, k.first_instance, k.instances);
+-    auto& x = *g_ctx;
+-    const u32 bits = !indexed ? 0 : x.index_format == 42 ? 32 : 16;
+-    if (bits != g_index_bits) g_rec.pipeline_dirty = true;
+-    g_index_bits = bits;
+-    if (our_streams()) {
+-        if (x.topology < 33) stream_out(k);
+-        else log("[gpu] stream output after tessellation: this GPU has none, and ours is only for vertex and geometry shaders");
+-    }
+-    if (!our_geometry()) return draw(plain, k.first_instance, k.instances);
+-    const u32 primitives = primitives_of(x.topology, k.count);
+-    if (!primitives) return;
+-    draw([&] {
+-        if (!g_merged) return plain();
+-        const u64 n = u64(primitives) * g_merged->is.vertices;
+-        bind_fetch(*g_merged, k, primitives, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe->layout);
+-        vkCmdDraw(g_cmd, u32(std::min<u64>(n, ~0u)), k.instances, 0, 0);
+-    }, k.first_instance, k.instances);
 +        }
 +    }, k.first_instance, k.instances, list);
  }
  
  bool before_dispatch() {
-@@ -3469,7 +3537,10 @@
+@@ -3994,7 +3862,10 @@
      case Op::Targets: {
          auto& k = as<TargetsCmd>(c);
          bool same = !memcmp(k.target, x.targets.target, sizeof k.target) && k.depth == x.targets.depth;
@@ -416,17 +616,17 @@
          if (k.uav_count || x.targets.uav_count) {
              end_rendering();
              g_dirty = true;
-@@ -3576,12 +3647,12 @@
+@@ -4101,12 +3972,12 @@
  
      case Op::Draw: {
          auto& k = as<DrawCmd>(c);
--        draw([&] { vkCmdDraw(g_cmd, k.count, k.instances, k.start, k.first_instance); }, k.first_instance, k.instances);
+-        draw_vertices(k, false);
 +        draw_direct(k, false);
          break;
      }
      case Op::DrawIndexed: {
          auto& k = as<DrawCmd>(c);
--        if (x.index) draw([&] { vkCmdDrawIndexed(g_cmd, k.count, k.instances, k.start, k.base, k.first_instance); }, k.first_instance, k.instances);
+-        if (x.index) draw_vertices(k, true);
 +        if (x.index) draw_direct(k, true);
          break;
      }

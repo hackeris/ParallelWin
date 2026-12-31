@@ -1,9 +1,8 @@
-diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
 --- a/driver/umd/main.cpp
 +++ b/driver/umd/main.cpp
-@@ -137,6 +137,20 @@
-     Resource* vertices;      // in slot 0, for DrawAuto
-     UINT vertex_stride, vertex_offset;
+@@ -142,6 +142,20 @@
+     int spare[4];            // of the last frames: how much longer it could have, before the GPU had to wait for the next frame
+     UINT presents;
  
 +    // Plain bindings sent to this context, under the client lock. Zero
 +    // matches the initial GPU context. Forget object numbers on destruction
@@ -22,7 +21,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
      void error(HRESULT e) { reinterpret_cast<void (WINAPI*)(Handle, HRESULT)>(callbacks[0])(core, e); }
  };
  
-@@ -410,6 +424,8 @@
+@@ -418,6 +432,8 @@
          for (auto& s : u.d.streams)
              if (s == &r) s = nullptr;
          if (u.d.vertices == &r) u.d.vertices = nullptr;
@@ -31,7 +30,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
          u.c.give(r.written);
          if (auto* o = r.id && !r.buffer ? g_shares.find(r.id) : nullptr) {
              shared = true;
-@@ -677,6 +693,9 @@
+@@ -686,6 +702,9 @@
  void WINAPI destroy_view(Handle h, Handle o) {
      Use u(h);
      auto& v = *static_cast<ViewObject*>(o.p);
@@ -41,7 +40,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
      u.object(Op::DestroyView, v.id);
      u.c.free_id(Views, v.id);
      u.c.give(v.counter);
-@@ -690,6 +709,8 @@
+@@ -699,6 +718,8 @@
      Use u(h);
      u32 id = static_cast<Numbered*>(o.p)->id;
      u.object(O, id);
@@ -50,7 +49,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
      if (T != Layouts) u.c.free_id(T, id);
  }
  u32 id_of(Handle h) { return h.p ? static_cast<Numbered*>(h.p)->id : 0; }
-@@ -795,31 +816,46 @@
+@@ -808,31 +829,46 @@
  void WINAPI set_shader_ifaces(Handle h, Handle o, UINT, const UINT*, const void*) { set_shader<S>(h, o); }
  
  template <Op O, StageNumber S>
@@ -116,7 +115,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
  }
  
  void WINAPI set_layout(Handle h, Handle o) { Use(h).object(Op::Layout, id_of(o)); }
-@@ -851,24 +887,46 @@
+@@ -864,24 +900,46 @@
  }
  void WINAPI set_viewports(Handle h, UINT n, UINT, const float (*v)[6]) {
      Use u(h);

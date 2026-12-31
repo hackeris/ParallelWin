@@ -1,7 +1,6 @@
-diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
 --- a/kernel/src/win32k/dxgk.cpp
 +++ b/kernel/src/win32k/dxgk.cpp
-@@ -534,17 +534,27 @@
+@@ -710,17 +710,27 @@
      if (!p || !is_adapter(*gp<u32>(p))) return st::INVALID_PARAMETER;
      auto o = std::make_shared<Object>();
      o->type = Object::Device;
@@ -31,7 +30,7 @@ diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
      o->size = kBuffers;
      o->owned = nt_success(AddressSpace::get().allocate(o->memory, o->size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
      if (!o->owned) return st::NO_MEMORY;
-@@ -565,7 +575,9 @@
+@@ -741,7 +751,9 @@
  // size@0x28, count@0x2C, infos*@0x30, flags@0x38}; info {hAllocation, memory*@8, data*@0x10, size@0x18, ...}
  NTSYS(NtGdiDdDDICreateAllocation) {
      u64 p = c.arg(0);
@@ -42,7 +41,7 @@ diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
      u32 n = *gp<u32>(p + 0x2C), flags = *gp<u32>(p + 0x38);
      u64 infos = *gp<u64>(p + 0x30);
      if (flags & ~1u) PN_INFO("[dxgk] allocation flags %x", flags);
-@@ -858,6 +870,7 @@
+@@ -1186,6 +1198,7 @@
      u32 flags = p ? *gp<u32>(p + 0x58) : 0;
      PN_TRACE("    present to %llx, flags %x, interval %u, %u rects", p ? *gp<u64>(p + 8) : 0, flags, p ? *gp<u32>(p + 0x54) : 0, p ? *gp<u32>(p + 0x40) : 0);
      if (!ctx || !src || !src->memory) return st::INVALID_PARAMETER;
@@ -50,7 +49,7 @@ diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
      auto& a = src->what;
      // DXGI formats: B8G8R8A8, B8G8R8X8 and R8G8B8A8, each with their sRGB and typeless kin.
      bool bgra = (a.format >= 87 && a.format <= 88) || (a.format >= 90 && a.format <= 93), rgba = a.format >= 27 && a.format <= 29;
-@@ -870,8 +883,9 @@
+@@ -1198,8 +1211,9 @@
      PN_TRACE("    from %d,%d,%d,%d to %d,%d,%d,%d", from.left, from.top, from.right, from.bottom, to.left, to.top, to.right, to.bottom);
      {
          std::unique_lock lk(g_mu);  // the frame has to be drawn
@@ -59,9 +58,9 @@ diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
              PN_INFO("[dxgk] a frame is not ready after 500 ms");
 +        if (ctx->stopped()) return kDeviceRemoved;
      }
-     std::vector<u32> made;
-     if (other_bits) to_8_bits(a, src->memory, made);
-@@ -981,6 +995,7 @@
+     // A flip without a window and without a token is of a program that has the whole screen for itself.
+     const bool whole = (flags & 4) && !*gp<u64>(p + 8) && !*gp<u32>(p + 0x168);
+@@ -1336,6 +1350,7 @@
      u64 p = c.arg(0);
      auto o = p ? find(*gp<u32>(p), Object::Context) : nullptr;
      if (!o) return st::INVALID_PARAMETER;
@@ -69,7 +68,7 @@ diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
      // d3d10warp.dll draws by itself, on threads of its own. What it sends is SYNC {size, event,
      // event}, the events nought when nobody has to wait, and it looks for SYAK in the same place.
      u32* command = gp<u32>(o->memory + gp<u32>(p)[1]);
-@@ -1003,12 +1018,33 @@
+@@ -1358,12 +1373,33 @@
      return st::SUCCESS;
  }
  
@@ -106,7 +105,6 @@ diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
      case 3: gp<u32>(p)[2] = 0; return st::SUCCESS;  // reset: none happened
      }
      PN_INFO("[dxgk] device state %u is not known", gp<u32>(p)[1]);
-diff --git a/kernel/src/win32k/dxgk.hpp b/kernel/src/win32k/dxgk.hpp
 --- a/kernel/src/win32k/dxgk.hpp
 +++ b/kernel/src/win32k/dxgk.hpp
 @@ -1,5 +1,6 @@
@@ -135,7 +133,6 @@ diff --git a/kernel/src/win32k/dxgk.hpp b/kernel/src/win32k/dxgk.hpp
      // An allocation. d3d10warp.dll describes what it wants to the driver in this form.
      struct {
          u32 kind, width, height, depth, format, pitch, size, mips;
-diff --git a/kernel/src/win32k/dxgk_work.cpp b/kernel/src/win32k/dxgk_work.cpp
 --- a/kernel/src/win32k/dxgk_work.cpp
 +++ b/kernel/src/win32k/dxgk_work.cpp
 @@ -156,16 +156,17 @@

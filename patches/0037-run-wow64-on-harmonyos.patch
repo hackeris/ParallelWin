@@ -1,8 +1,6 @@
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 5457e74..2bfa8bd 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -573,7 +573,8 @@ int shared_image(const Section& sec, Origin& o) {
+@@ -620,7 +620,8 @@
      // The loader rewrites service stubs in these modules in every Windows process.
      const char* filename = std::strrchr(sec.host_path.c_str(), '/');
      if (!(sec.img.characteristics & IMAGE_FILE_DLL) || !filename ||
@@ -12,11 +10,9 @@ index 5457e74..2bfa8bd 100644
  #endif
      bool installed = false;
      for (auto& d : g_installed) installed |= sec.host_path.compare(0, d.size(), d) == 0;
-diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index 878dfec..60c5641 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -1533,9 +1533,10 @@ NTSYS(NtSetEaFile) { return 0xC00000BB; }
+@@ -1878,9 +1878,10 @@
  static std::shared_ptr<Section> app_opengl_section(const File& file, u32 attrs) {
      constexpr u32 no_execute_image = SEC_IMAGE | 0x10000000u;
      const char* drivers = std::getenv("HONDOWS_OPENGL_DIR");
@@ -28,7 +24,7 @@ index 878dfec..60c5641 100644
  
      ResolvedPath image;
      if (!nt_success(resolve_nt_path(process().image_path, image)) || !image.exists) return {};
-@@ -1547,7 +1548,8 @@ static std::shared_ptr<Section> app_opengl_section(const File& file, u32 attrs)
+@@ -1892,7 +1893,8 @@
      if (nt_success(resolve_nt_path(executable.substr(0, slash + 1) + u"opengl32.dll", local)) && local.exists)
          return {};
  
@@ -38,7 +34,7 @@ index 878dfec..60c5641 100644
      const int fd = ::open(driver.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
      if (fd < 0) return {};
      auto sec = std::make_shared<Section>();
-@@ -1556,7 +1558,7 @@ static std::shared_ptr<Section> app_opengl_section(const File& file, u32 attrs)
+@@ -1901,7 +1903,7 @@
      if (!nt_success(read_image_info(fd, sec->img)) || !sec->img.runs()) return {};
      sec->host_path = driver;
      sec->nt_path = file.nt_path;
@@ -47,7 +43,7 @@ index 878dfec..60c5641 100644
      return sec;
  }
  #endif
-@@ -1710,10 +1712,13 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
+@@ -2066,10 +2068,13 @@
              debug_image_mapped(narrow(sec->nt_path), base);
              const auto is = [&](std::u16string_view n) { return up.size() >= n.size() && up.compare(up.size() - n.size(), n.size(), n) == 0; };
              if (is(u"\\SYSTEM32\\WIN32U.DLL")) win32k::bind(base);
@@ -62,11 +58,9 @@ index 878dfec..60c5641 100644
              }
          }
          return st::SUCCESS;  // wherever it is: it has been relocated, and its header says so
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 959f1e7..f8c82d5 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
-@@ -50,8 +50,9 @@ std::deque<std::string> g_names;  // owns the names of unimplemented services (n
+@@ -55,8 +55,9 @@
  #ifdef __OHOS__
  using Stub = std::pair<u64, u32>;
  using Stubs = std::vector<Stub>;
@@ -78,7 +72,7 @@ index 959f1e7..f8c82d5 100644
  #endif
  }  // namespace
  
-@@ -90,7 +91,7 @@ bool leaf_enabled() {
+@@ -95,7 +96,7 @@
      static const bool enabled = std::getenv("POCKETNT_WIN32K_DIRECT") &&
          !std::getenv("HONDOWS_EXPLORER_TRACE_DIR") && !std::getenv("POCKETNT_SLOW") &&
          !std::getenv("POCKETNT_COUNT") && !std::getenv("POCKETNT_WATCH");
@@ -87,10 +81,12 @@ index 959f1e7..f8c82d5 100644
  }
  
  bool direct_leaf(u32 number) {
-@@ -245,6 +246,27 @@ static void publish_stubs(size_t index, Stubs sites, const char* image_name) {
+@@ -248,6 +249,27 @@
+     }
+     g_patched[index].store(new Stubs(std::move(sites)), std::memory_order_release);
      if (!direct.empty()) leaf_stubs_ready.store(true, std::memory_order_release);
- }
- 
++}
++
 +void bind_wow64win_syscalls(u64 base, const ImageInfo& image) {
 +    constexpr size_t wow64win = 2;
 +    if (image.machine != IMAGE_FILE_MACHINE_ARM64 || g_patched[wow64win].load(std::memory_order_acquire)) return;
@@ -110,16 +106,12 @@ index 959f1e7..f8c82d5 100644
 +        }
 +    }
 +    if (!sites.empty()) publish_stubs(wow64win, std::move(sites), "wow64win.dll");
-+}
-+
+ }
+ 
  static void bind_ec_stubs(u64 base, size_t index, const char* image_name) {
-     Stubs sites;
-     for (const auto& [start, end] : ec_code_ranges(base)) {
-diff --git a/kernel/src/syscall.hpp b/kernel/src/syscall.hpp
-index f2450f0..b4a73c2 100644
 --- a/kernel/src/syscall.hpp
 +++ b/kernel/src/syscall.hpp
-@@ -24,6 +24,7 @@ void bind_syscalls(u64 image_base, const char* image_name);
+@@ -32,6 +32,7 @@
  // An ARM64 Windows stub rewritten in the guest mapping to BRK, with its original SVC number.
  constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
  int patched_syscall(u64 pc);
@@ -127,11 +119,9 @@ index f2450f0..b4a73c2 100644
  void register_win32k_leaf_stack(Thread& th);
  void unregister_win32k_leaf_stack();
  #endif
-diff --git a/kernel/src/win32k/dxgk.cpp b/kernel/src/win32k/dxgk.cpp
-index 9ee9dba..290796f 100644
 --- a/kernel/src/win32k/dxgk.cpp
 +++ b/kernel/src/win32k/dxgk.cpp
-@@ -50,6 +50,7 @@ constexpr u32 kLuidLow = 0x9A5E, kGpuLuidLow = 0x9A5F, kLuidHigh = 0;
+@@ -59,6 +59,7 @@
  constexpr u32 kAdapterInfo[2][5] = {{kGpu, kGpuLuidLow, kLuidHigh, 1, 0}, {kAdapter, kLuidLow, kLuidHigh, 0, 0}}, kAlone[5] = {kAdapter, kLuidLow, kLuidHigh, 1, 0};
  
  const char16_t* gpu_driver() {
@@ -139,15 +129,15 @@ index 9ee9dba..290796f 100644
      return g_ec ? u"C:\\Windows\\System32\\pntd3d64.dll" : u"C:\\Windows\\System32\\pntd3d.dll";
  }
  
-diff --git a/setup/main.cpp b/setup/main.cpp
-index ea9cbd5..010abe8 100644
 --- a/setup/main.cpp
 +++ b/setup/main.cpp
-@@ -182,7 +182,10 @@ Entry choose(const Node& image, const std::string& lang, bool edge) {
+@@ -190,8 +190,11 @@
+         for (const char* what : {"NTUSER.DAT", "AppData/Roaming/Microsoft"})
              if (const Node* n = at(image, std::string("Users/Default/") + what)) root.path(std::string(user) + what).put(*n);
  
-     common_controls(root, image, lang, "arm64", "Windows/System32");
+-    common_controls(root, image, lang, cpu, "Windows/System32");
 -    choose_x86(root, image, lang);
++    common_controls(root, image, lang, "arm64", "Windows/System32");
 +    // The full ARM64 installation image includes WOW64. Reduced images can
 +    // still install an ARM64 system and add the matching x86 files later.
 +    if (at(image, "Windows/SysWOW64/ntdll.dll") && at(image, "Windows/System32/xtajit.dll"))

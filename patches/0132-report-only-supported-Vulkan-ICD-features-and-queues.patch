@@ -1,4 +1,3 @@
-diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
 --- a/driver/vulkan/icd_dll.cpp
 +++ b/driver/vulkan/icd_dll.cpp
 @@ -13,6 +13,7 @@
@@ -199,8 +198,8 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      pProps->driverVersion = p.driver_version;
      pProps->vendorID = p.vendor_id;
      pProps->deviceID = p.device_id;
-@@ -276,14 +307,9 @@
-     pProps->limits.minStorageBufferOffsetAlignment = p.min_storage_buffer_offset_alignment;
+@@ -273,14 +304,9 @@
+     std::memcpy(&pProps->limits, p.limits, sizeof(pProps->limits));
  }
  
 -void VKAPI_CALL pnt_vkGetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* pFeatures) {
@@ -217,7 +216,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  }
  
  void VKAPI_CALL pnt_vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties* pMem) {
-@@ -336,8 +362,23 @@
+@@ -333,8 +359,23 @@
      *pCount = copy;
  }
  
@@ -243,7 +242,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      pntvk::IcdClient* c = get_client();
      if (!c) return VK_ERROR_DEVICE_LOST;
      pntvk::u64 pd_handle = handle_of(pd);
-@@ -697,7 +738,7 @@
+@@ -694,7 +735,7 @@
  }
  
  VkResult VKAPI_CALL pnt_vkCreateCommandPool(VkInstance device, const VkCommandPoolCreateInfoAbi* ci, const void*, uint64_t* pPool) {
@@ -252,7 +251,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      pntvk::IcdClient* c = get_client();
      if (!c) return VK_ERROR_DEVICE_LOST;
      auto* dev = reinterpret_cast<DispatchableObject*>(device);
-@@ -732,10 +773,10 @@
+@@ -729,10 +770,10 @@
  }
  
  // A device has one queue here, which goes by the device's handle.
@@ -265,7 +264,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      static std::mutex mu;
      std::lock_guard lk(mu);
      auto* dev = reinterpret_cast<DispatchableObject*>(device);
-@@ -1300,30 +1341,12 @@
+@@ -1826,73 +1867,12 @@
      return pOut->ok ? VK_SUCCESS : (pOut->vk_result ? pOut->vk_result : VK_ERROR_INITIALIZATION_FAILED);
  }
  
@@ -275,9 +274,52 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
 -    return lookup_proc(pName);
 -}
 -
+-void VKAPI_CALL pnt_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, uint32_t, void* pFormatProperties) {
+-    if (pFormatProperties) std::memset(pFormatProperties, 0, 12);
+-}
+-
+-VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice, uint32_t, uint32_t, uint32_t,
+-                                                                 VkFlags, VkFlags, void* pImageFormatProperties) {
+-    if (pImageFormatProperties) {
+-        std::memset(pImageFormatProperties, 0, 32);
+-        auto* p = reinterpret_cast<uint32_t*>(pImageFormatProperties);
+-        p[0] = p[1] = 4096;  // maxExtent.width, height
+-        p[2] = 256;          // maxExtent.depth
+-        p[3] = 13;           // maxMipLevels
+-        p[4] = 256;          // maxArrayLayers
+-        p[5] = 1;            // sampleCounts = VK_SAMPLE_COUNT_1_BIT
+-    }
+-    return VK_SUCCESS;
+-}
+-
+-void VKAPI_CALL pnt_vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice, uint32_t, uint32_t, uint32_t,
+-                                                                   VkFlags, uint32_t, uint32_t* pPropertyCount, void*) {
+-    if (pPropertyCount) *pPropertyCount = 0;
+-}
+-
+-VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice, const char* pLayerName, uint32_t* pCount,
+-                                                             VkExtensionProperties*) {
+-    if (pLayerName) return VK_ERROR_EXTENSION_NOT_PRESENT;
+-    if (pCount) *pCount = 0;
+-    return VK_SUCCESS;
+-}
+-
+-VkResult VKAPI_CALL pnt_vkEnumerateDeviceLayerProperties(VkPhysicalDevice, uint32_t* pCount, void*) {
+-    if (pCount) *pCount = 0;
+-    return VK_SUCCESS;
+-}
+-
+-PFN_vkVoidFunction lookup_proc(const char* name);
+-
+-PFN_vkVoidFunction VKAPI_CALL pnt_vkGetInstanceProcAddr(VkInstance, const char* pName) {
+-    return lookup_proc(pName);
+-}
+-
 -PFN_vkVoidFunction lookup_proc(const char* name) {
 +PFN_vkVoidFunction lookup_physical(const char* name) {
      if (!name) return nullptr;
+-    if (std::strcmp(name, "vkGetInstanceProcAddr") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetInstanceProcAddr);
 -    if (std::strcmp(name, "vkEnumerateInstanceVersion") == 0)
 -        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateInstanceVersion);
 -    if (std::strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0)
@@ -299,10 +341,20 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      if (std::strcmp(name, "vkGetPhysicalDeviceProperties") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceProperties);
      if (std::strcmp(name, "vkGetPhysicalDeviceFeatures") == 0)
-@@ -1332,6 +1355,17 @@
+@@ -1901,16 +1881,17 @@
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceMemoryProperties);
      if (std::strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceQueueFamilyProperties);
+-    if (std::strcmp(name, "vkGetPhysicalDeviceFormatProperties") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceFormatProperties);
+-    if (std::strcmp(name, "vkGetPhysicalDeviceImageFormatProperties") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceImageFormatProperties);
+-    if (std::strcmp(name, "vkGetPhysicalDeviceSparseImageFormatProperties") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSparseImageFormatProperties);
+-    if (std::strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateDeviceExtensionProperties);
+-    if (std::strcmp(name, "vkEnumerateDeviceLayerProperties") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateDeviceLayerProperties);
 +    if (std::strcmp(name, "vk_pntRunTriangleTest") == 0)
 +        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkRunTriangleTest);
 +    return nullptr;
@@ -317,10 +369,58 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      if (std::strcmp(name, "vkCreateShaderModule") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateShaderModule);
      if (std::strcmp(name, "vkDestroyShaderModule") == 0)
-@@ -1438,9 +1472,25 @@
+@@ -2017,57 +1998,25 @@
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetViewport);
      if (std::strcmp(name, "vkCmdSetScissor") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetScissor);
+-    if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceSupportKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfaceSupportKHR);
+-    if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+-    if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfaceFormatsKHR);
+-    if (std::strcmp(name, "vkGetPhysicalDeviceSurfacePresentModesKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfacePresentModesKHR);
+-    if (std::strcmp(name, "vkCreateWin32SurfaceKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateWin32SurfaceKHR);
+-    if (std::strcmp(name, "vkDestroySurfaceKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroySurfaceKHR);
+-    if (std::strcmp(name, "vkCreateSwapchainKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateSwapchainKHR);
+-    if (std::strcmp(name, "vkDestroySwapchainKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroySwapchainKHR);
+-    if (std::strcmp(name, "vkGetSwapchainImagesKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetSwapchainImagesKHR);
+-    if (std::strcmp(name, "vkAcquireNextImageKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkAcquireNextImageKHR);
+-    if (std::strcmp(name, "vkQueuePresentKHR") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkQueuePresentKHR);
+-    if (std::strcmp(name, "vkCreateSampler") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateSampler);
+-    if (std::strcmp(name, "vkDestroySampler") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroySampler);
+-    if (std::strcmp(name, "vkCreateDescriptorSetLayout") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDescriptorSetLayout);
+-    if (std::strcmp(name, "vkDestroyDescriptorSetLayout") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDescriptorSetLayout);
+-    if (std::strcmp(name, "vkCreateDescriptorPool") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDescriptorPool);
+-    if (std::strcmp(name, "vkDestroyDescriptorPool") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDescriptorPool);
+-    if (std::strcmp(name, "vkResetDescriptorPool") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkResetDescriptorPool);
+-    if (std::strcmp(name, "vkAllocateDescriptorSets") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkAllocateDescriptorSets);
+-    if (std::strcmp(name, "vkFreeDescriptorSets") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkFreeDescriptorSets);
+-    if (std::strcmp(name, "vkUpdateDescriptorSets") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkUpdateDescriptorSets);
+-    if (std::strcmp(name, "vkCmdBindDescriptorSets") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBindDescriptorSets);
+-    if (std::strcmp(name, "vkCmdCopyBufferToImage") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyBufferToImage);
+-    if (std::strcmp(name, "vkCmdPipelineBarrier") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPipelineBarrier);
 -    if (std::strcmp(name, "vk_pntRunTriangleTest") == 0)
 -        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkRunTriangleTest);
      return nullptr;
@@ -345,7 +445,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  }
  
  }  // namespace
-@@ -1458,7 +1508,7 @@
+@@ -2085,7 +2034,7 @@
  }
  
  PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInstance, const char* pName) {
@@ -354,7 +454,6 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  }
  
  }  // extern "C"
-diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
 --- a/driver/vulkan/main.cpp
 +++ b/driver/vulkan/main.cpp
 @@ -41,7 +41,8 @@
@@ -367,7 +466,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
  };
  
  struct LogicalDeviceState {
-@@ -201,15 +202,23 @@
+@@ -251,15 +252,23 @@
              vkGetPhysicalDeviceMemoryProperties(pd, &st->memory);
              u32 qn = 0;
              vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, nullptr);
@@ -396,7 +495,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          if (probe) {
              auto first = physicals.get(physical_handles[0]);
              const u32 v = first ? first->props.apiVersion : api_version;
-@@ -218,7 +227,7 @@
+@@ -268,7 +277,7 @@
                          VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v),
                          physical_handles.size());
          }
@@ -405,7 +504,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
      }
  
      ~VulkanDaemon() override {
-@@ -285,19 +294,14 @@
+@@ -337,19 +346,14 @@
          case Op::GetPhysicalDeviceQueueFamilies: {
              auto st = physicals.get(read_handle(in, in_size));
              if (!st) return -1;
@@ -433,7 +532,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              return 0;
          }
          case Op::GetPhysicalDeviceMemoryProperties: {
-@@ -334,13 +338,7 @@
+@@ -386,13 +390,7 @@
          case Op::CreateDevice: {
              auto pd = physicals.get(read_handle(in, in_size));
              if (!pd) return -1;
@@ -448,7 +547,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              const float prio = 1.0f;
              VkDeviceQueueCreateInfo qci{};
              qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-@@ -760,7 +758,8 @@
+@@ -819,7 +817,8 @@
              if (!dev) return -1;
              VkCommandPoolCreateInfo cpci{};
              cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;

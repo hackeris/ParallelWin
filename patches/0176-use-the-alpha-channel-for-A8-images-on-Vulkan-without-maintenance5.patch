@@ -1,7 +1,6 @@
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -619,7 +619,7 @@
+@@ -632,7 +632,7 @@
              info_.outputs |= 1u << (i & 31);
          }
          if (stage_ == Stage::Hull) return r;
@@ -10,7 +9,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          bool direct = !packed && !tile_output && r.system.empty() && t == F && !index_out_ && key_.so.empty();
          if (direct) {
              r.var = r.link;
-@@ -906,6 +906,8 @@
+@@ -939,6 +939,8 @@
              };
              if (r.link && (r.link != r.var || out_array_)) {
                  u32 value = i == 0 && key_.tile_blend.enabled() ? blend_with_tile(whole()) : whole();
@@ -19,7 +18,6 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
                  if (stage_ == Stage::Pixel && i < 8 && (key_.snorm8 & (1u << i)))
                      value = m_.glsl(UnpackUnorm4x8, m_.f32(4), {m_.glsl(PackSnorm4x8, m_.uint(), {value})});
                  m_.put(OpStore, {r.link, as(value, F, T(r.link_type), 4)});
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
 --- a/driver/gpu/dxbc.hpp
 +++ b/driver/gpu/dxbc.hpp
 @@ -80,6 +80,7 @@
@@ -39,38 +37,38 @@ diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
          if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
          if (feedback_only != o.feedback_only || gs_xfb_block != o.gs_xfb_block) return false;
          if (gs_stream != o.gs_stream || gs_point_size != o.gs_point_size) return false;
-diff --git a/driver/gpu/formats.hpp b/driver/gpu/formats.hpp
 --- a/driver/gpu/formats.hpp
 +++ b/driver/gpu/formats.hpp
-@@ -12,6 +12,7 @@
+@@ -12,8 +12,7 @@
  inline bool g_decode_bptc = false;  // the GPU has no BC6H and BC7: their images are of plain texels
  inline bool g_decode_bc = false;    // the same for BC1, BC2 and BC3 (Mali)
  inline bool g_decode_rgtc = false;  // and for BC4 and BC5 (Mali, Xclipse)
+-inline bool g_no_a8 = false;        // the GPU has no texels of alpha alone: they are of red alone (Vulkan before maintenance5)
+-inline bool g_no_4444 = false;      // the GPU has no A4R4G4B4: its texels are of B4G4R4A4, the same bits for other colours (Vulkan before 1.3)
 +inline bool g_alpha_in_red = false; // no native A8 image format
  inline bool g_no_d24 = false;       // the GPU has no 24 bits of depth with a stencil: they are 32 (Xclipse)
+ inline bool g_no_rgb32 = false;     // the GPU has no images of three 32-bit numbers: theirs have a fourth (Adreno). Buffers have three
  
- struct Format {
-@@ -49,7 +50,7 @@
+@@ -53,7 +52,7 @@
      D(53, R16_UNORM, D16_UNORM, 2, 0, 0) F(54, R16_SFLOAT, 2, 0) D(55, R16_UNORM, D16_UNORM, 2, 0, 0) D(56, R16_UNORM, D16_UNORM, 2, 0, 0)
      F(57, R16_UINT, 2, 1) F(58, R16_SNORM, 2, 0) F(59, R16_SINT, 2, 2)
      F(60, R8_UNORM, 1, 0) F(61, R8_UNORM, 1, 0) F(62, R8_UINT, 1, 1) F(63, R8_SNORM, 1, 0) F(64, R8_SINT, 1, 2)
--    F(65, A8_UNORM_KHR, 1, 0)
+-    case 65: return g_no_a8 ? Format{VK_FORMAT_R8_UNORM, VK_FORMAT_UNDEFINED, 1, 0, 1, 4} : Format{VK_FORMAT_A8_UNORM_KHR, VK_FORMAT_UNDEFINED, 1};
 +    case 65: return {g_alpha_in_red ? VK_FORMAT_R8_UNORM : VK_FORMAT_A8_UNORM_KHR, VK_FORMAT_UNDEFINED, 1};
      F(67, E5B9G9R9_UFLOAT_PACK32, 4, 0)
  #define P(id, name, bytes, plain, which) \
      case id: return (which > 3 ? g_decode_rgtc : g_decode_bc) ? Format{VK_FORMAT_##plain, VK_FORMAT_UNDEFINED, bytes, 0, 4, 0, which} : Format{VK_FORMAT_##name, VK_FORMAT_UNDEFINED, bytes, 0, 4};
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -521,6 +521,7 @@
+@@ -544,6 +544,7 @@
                                            VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK}, kTexture);
      g_decode_rgtc = lacks("rgtc") || missing({VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC4_SNORM_BLOCK, VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC5_SNORM_BLOCK}, kTexture);
      g_decode_bptc = lacks("bptc") || missing({VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC6H_SFLOAT_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK}, kTexture);
 +    g_alpha_in_red = !m5.maintenance5 || missing({VK_FORMAT_A8_UNORM_KHR}, kTexture | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
      g_no_d24 = lacks("d24") || missing({VK_FORMAT_D24_UNORM_S8_UINT}, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
-     if (tell && (g_decode_bc || g_decode_rgtc || g_decode_bptc))
-         log("[gpu] unpacks%s%s%s itself", g_decode_bc ? " BC1-3" : "", g_decode_rgtc ? " BC4-5" : "", g_decode_bptc ? " BC6-7" : "");
-@@ -1784,7 +1785,7 @@
+     g_no_a8 = lacks("a8") || !m5.maintenance5 || missing({VK_FORMAT_A8_UNORM_KHR}, kTexture);
+     g_no_4444 = lacks("4444") || missing({VK_FORMAT_A4R4G4B4_UNORM_PACK16}, kTexture);
+@@ -2040,7 +2041,7 @@
      Variant* stage[5];
      u32 layout, topology;
      BlendTarget blend[8];
@@ -79,7 +77,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      VkFormat color[8], depth, stencil;
      u32 fill, clip, bias, raster_stream;
      Baked baked;
-@@ -1924,6 +1925,19 @@
+@@ -2180,6 +2181,19 @@
          static constexpr VkBlendOp kOps[] = {VK_BLEND_OP_ADD, VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX};
          at[i] = {b.enable, blend_factor(b.src, false), blend_factor(b.dst, false), kOps[b.op % 6], blend_factor(b.src_alpha, true), blend_factor(b.dst_alpha, true),
                   kOps[b.op_alpha % 6], b.mask & 0xF};
@@ -98,8 +96,8 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 +        }
      }
      VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-     cb.attachmentCount = colors;
-@@ -2110,6 +2124,7 @@
+     static constexpr u8 kLogic[] = {0, 15, 3, 12, 5, 10, 1, 14, 7, 8, 6, 9, 2, 4, 11, 13};  // D3D11_LOGIC_OP -> VkLogicOp
+@@ -2369,6 +2383,7 @@
          }
      } else {
          memcpy(x.color.float32, c.f, 16);
@@ -107,16 +105,18 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      }
      return x;
  }
-@@ -2267,6 +2282,8 @@
+@@ -2526,8 +2541,8 @@
      if (im.deep && c.kind != ViewKind::Depth) aspect = f.view == 3 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
      if (im.deep && f.view == 3) i.components = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
      if (f.view == 1 && c.kind == ViewKind::Texture) i.components.a = VK_COMPONENT_SWIZZLE_ONE;
+-    if (f.view == 4 && c.kind == ViewKind::Texture) i.components = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R};
+-    if (f.view == 5 && c.kind == ViewKind::Texture) i.components = {VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_B};
 +    if (g_alpha_in_red && c.format == 65 && c.kind == ViewKind::Texture)
 +        i.components = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R};
      if (im.is.dimension == 3 && c.kind != ViewKind::Target) i.viewType = VK_IMAGE_VIEW_TYPE_3D;
      bool volume = i.viewType == VK_IMAGE_VIEW_TYPE_3D;
      u32 layers = volume ? 1 : std::max(1u, c.count);
-@@ -2779,9 +2796,11 @@
+@@ -3060,9 +3075,11 @@
          }
          if (v->signed8) signed_mask |= 1u << i;
          key[0].out[i] = v->type;
@@ -128,7 +128,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      if (k.blend[0].enable && g_can.dualSrcBlend) key[0].dual_source = uses_second_source(k.blend[0]);
      if (sh[0]) {
          if (const auto* b = tile_blend(x)) {
-@@ -4136,6 +4155,7 @@
+@@ -4441,6 +4458,7 @@
          return uint_clear_format(format, value);
      }
      std::memcpy(value.float32, command.f, sizeof(value.float32));

@@ -1,4 +1,3 @@
-diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
 --- a/kernel/src/win32k/dc.cpp
 +++ b/kernel/src/win32k/dc.cpp
 @@ -5,6 +5,7 @@
@@ -148,7 +147,7 @@ diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
      if (d.memory && d.surface && d.wide != d.surface->width) {
          d.wide = d.surface->width;
          if (d.mirrored()) *gp<u32>(d.user + dca::flXform) |= 0xE000u;
-@@ -367,20 +437,17 @@
+@@ -370,20 +440,17 @@
      u32 mode = c.arg32(2);
      if (!d || (mode != 1 && !c.arg(1))) return 0;
      const float* x = gp<float>(c.arg(1));
@@ -180,7 +179,7 @@ diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
      update_matrix(*d);
      return 1;
  }
-@@ -390,9 +457,13 @@
+@@ -393,9 +460,13 @@
  NTSYS(NtGdiGetTransform) {
      auto d = gdi_get_as<Dc>(c.arg(0), GDI_DC);
      if (!d || !c.arg(2)) return 0;
@@ -197,7 +196,7 @@ diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
      switch (c.arg32(1)) {
      case 0x203: std::memcpy(out, d->world, sizeof out); break;
      case 0x304: std::memcpy(out, page, sizeof out); break;
-@@ -417,13 +488,23 @@
+@@ -420,13 +491,23 @@
  NTSYS(NtGdiTransformPoints) {
      auto d = dc_get(c.arg(0));
      if (!d) return 0;
@@ -225,7 +224,7 @@ diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
      }
      return 1;
  }
-@@ -444,8 +525,8 @@
+@@ -447,8 +528,8 @@
      switch (c.arg32(1)) {
      case 0: return 0x4000;  // DRIVERVERSION
      case 2: return 1;     // TECHNOLOGY: DT_RASDISPLAY
@@ -236,10 +235,9 @@ diff --git a/kernel/src/win32k/dc.cpp b/kernel/src/win32k/dc.cpp
      case 8: return static_cast<u64>(screen()->width);   // HORZRES
      case 10: return static_cast<u64>(screen()->height); // VERTRES
      case 12: return 32;   // BITSPIXEL
-diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
 --- a/kernel/src/win32k/draw.cpp
 +++ b/kernel/src/win32k/draw.cpp
-@@ -412,6 +412,19 @@
+@@ -435,6 +435,19 @@
      const Rect to = on_surface(dst, Rect{x, y, x + cx, y + cy});
      const Rect part = src ? on_surface(*src, Rect{xs, ys, xs + cxs, ys + cys}) : Rect{};
      if (src && dst.mirrored() != src->mirrored() && !(dst.dir & 8 /*LAYOUT_BITMAPORIENTATIONPRESERVED*/)) mx = !mx;
@@ -258,17 +256,19 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
 +    }
      Bitmap* sb = src ? src->surface.get() : nullptr;
      // Monochrome sources map 0 to the destination's text colour and 1 to its background.
-     u32 fg = to_pixel(*gp<u32>(dst.user + dca::crForeground) & 0xFFFFFF);
-@@ -421,7 +434,7 @@
+     u32 fg = to_pixel(plain_color(*gp<u32>(dst.user + dca::crForeground)));
+@@ -443,8 +456,8 @@
+     if (sb && sb == screen().get() && &db != sb) sb = shown_screen();
      bool mono = sb && sb->bpp == 1 && db.bpp != 1;
      bool to_mono = sb && sb->bpp != 1 && db.bpp == 1;  // the source's background becomes 1, the rest 0
-     u32 src_bg = to_mono && src->user ? to_pixel(*gp<u32>(src->user + dca::crBackground) & 0xFFFFFF) : 0;
+-    u32 src_bg = to_mono && src->user ? to_pixel(plain_color(*gp<u32>(src->user + dca::crBackground))) : 0;
 -    if (sb && code == 0xCC && !mono && !to_mono && !op && !mx && !my && *gp<u8>(dst.user + dca::jStretchBltMode) == 4 &&
++    u32 src_bg = to_mono && src->user ? to_pixel(*gp<u32>(src->user + dca::crBackground) & 0xFFFFFF) : 0;
 +    if (sb && !dst.scaled() && code == 0xCC && !mono && !to_mono && !op && !mx && !my && *gp<u8>(dst.user + dca::jStretchBltMode) == 4 &&
          cxs >= cx && cys >= cy && (cxs > cx || cys > cy)) {
          if (part.left >= 0 && part.top >= 0 && part.right <= sb->width && part.bottom <= sb->height) {
              Dc small;
-@@ -431,19 +444,20 @@
+@@ -454,19 +467,20 @@
              return blit(dst, x, y, cx, cy, &small, 0, 0, cx, cy, rop);
          }
      }
@@ -301,7 +301,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
      Rect done;
      for (const Rect& k : dst.clips) {
          Rect r = intersect(to, k);
-@@ -456,11 +470,12 @@
+@@ -479,11 +493,12 @@
                  i32 j = cys == cy ? py - to.top : static_cast<i32>(i64(py - to.top) * cys / cy);
                  if (my) j = cys - 1 - j;
                  if (sy0 + j < 0 || sy0 + j >= sb->height) continue;
@@ -316,7 +316,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
                  if (!op) {
                      blit_rop_row(row + r.left, srow, r.width(), pat, code);
                      continue;
-@@ -476,7 +491,7 @@
+@@ -499,7 +514,7 @@
                      i32 i = cxs == cx ? px - to.left : static_cast<i32>(i64(px - to.left) * cxs / cx);
                      if (mx) i = cxs - 1 - i;
                      if (sx0 + i < 0 || sx0 + i >= sb->width) continue;
@@ -325,7 +325,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
                      if (mono) s = (s & 0xFFFFFF) ? bg : fg;
                      if (to_mono) s = (s & 0xFFFFFF) == src_bg ? 0xFFFFFF : 0;
                  }
-@@ -593,7 +608,9 @@
+@@ -615,7 +630,9 @@
      u64 pdx = c.arg(7);
      float kx, ky;
      world_scale(*d, kx, ky);
@@ -336,7 +336,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
      if (!f) return 0;
      auto to_x = [&](i32 v) { return static_cast<i32>(std::lround(v * kx)); };
      auto to_y = [&](i32 v) { return static_cast<i32>(std::lround(v * ky)); };
-@@ -641,7 +658,9 @@
+@@ -663,7 +680,9 @@
      if (prc) {
          Rect r = *gp<Rect>(prc);
          r = {to_x(r.left), to_y(r.top), to_x(r.right), to_y(r.bottom)};
@@ -347,7 +347,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
          if (flags & 2) fill(*d, dr, bg);  // ETO_OPAQUE
          if (flags & 4) {                   // ETO_CLIPPED
              d->clips = intersect_with(d->clips, dr);
-@@ -655,7 +674,7 @@
+@@ -677,7 +696,7 @@
          draw_turned(*d, *f, float(d->org_x) + px, float(d->org_y) + py, left - x, top - y, width, s, n, fg, opaque ? &bg : nullptr,
                      dx.empty() ? nullptr : dx.data(), glyphs, dy.empty() ? nullptr : dy.data());
      } else if (n) {
@@ -356,7 +356,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
          if (*gp<u32>(d->user + dca::lBkMode) == 2 && !(flags & 2))
              fill(*d, box, bg);
          draw_text(*d, *f, box.left, d->org_y + baseline, s, n, fg, dx.empty() ? nullptr : dx.data(),
-@@ -910,7 +929,7 @@
+@@ -932,7 +951,7 @@
                          double q = (double(x - a.x) * (e.y - a.y) - double(e.x - a.x) * (y - a.y)) / area;
                          double s = (double(b.x - a.x) * (y - a.y) - double(x - a.x) * (b.y - a.y)) / area;
                          auto ch = [&](u16 i, u16 j, u16 k) { return u32(std::clamp(i + (j - i) * q + (k - i) * s, 0.0, 65535.0)) >> 8; };
@@ -365,7 +365,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
                               ch(a.r, b.r, e.r) << 16 | ch(a.g, b.g, e.g) << 8 | ch(a.b, b.b, e.b));
                      }
              continue;
-@@ -957,7 +976,10 @@
+@@ -979,7 +998,10 @@
      i32 x0 = *gp<i32>(d->user + dca::ptlCurrent), y0 = *gp<i32>(d->user + dca::ptlCurrent + 4);
      bool null = false;
      u32 px = pen_pixel(*d, null);
@@ -377,7 +377,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
      *gp<i32>(d->user + dca::ptlCurrent) = x;
      *gp<i32>(d->user + dca::ptlCurrent + 4) = y;
      return 1;
-@@ -976,7 +998,7 @@
+@@ -998,7 +1020,7 @@
      for (u32 k = 0; k < nc; ++k) {
          u32 n = gp<u32>(counts)[k];
          std::vector<Point> v;
@@ -386,7 +386,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
          if (type == 3) v = flatten_bezier(v);
          if (type == 1) fill_polygon(*d, v, *gp<u64>(d->user + dca::hbrush));
          if (!null) stroke(*d, v, type == 1, px, pen_width(*d));
-@@ -993,7 +1015,7 @@
+@@ -1015,7 +1037,7 @@
  NTSYS(NtGdiGetPixel) {
      auto d = dc_of(c.arg(0));
      if (!d || !d->surface) return 0xFFFFFFFF;
@@ -395,7 +395,7 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
      if (clipped_out(*d, x, y)) return 0xFFFFFFFF;
      Bitmap* from = d->surface == screen() ? shown_screen() : d->surface.get();
      return to_colorref(from->row(y)[x]);
-@@ -1002,7 +1024,7 @@
+@@ -1024,7 +1046,7 @@
  NTSYS(NtGdiSetPixel) {
      auto d = dc_of(c.arg(0));
      if (!d) return 0xFFFFFFFF;
@@ -404,7 +404,6 @@ diff --git a/kernel/src/win32k/draw.cpp b/kernel/src/win32k/draw.cpp
      fill(*d, Rect{x, y, x + 1, y + 1}, to_pixel(c.arg32(3) & 0xFFFFFF));
      return c.arg32(3) & 0xFFFFFF;
  }
-diff --git a/kernel/src/win32k/draw.hpp b/kernel/src/win32k/draw.hpp
 --- a/kernel/src/win32k/draw.hpp
 +++ b/kernel/src/win32k/draw.hpp
 @@ -1,5 +1,8 @@
@@ -477,7 +476,6 @@ diff --git a/kernel/src/win32k/draw.hpp b/kernel/src/win32k/draw.hpp
  // A closed polygon, or n of them, with so many points each; and an ellipse or rounded rectangle as one.
  Rects polygon_rects(const std::vector<Point>& v);
  Rects polygon_rects(const Point* p, const u32* counts, u32 n, bool winding);
-diff --git a/kernel/src/win32k/fontsvc.cpp b/kernel/src/win32k/fontsvc.cpp
 --- a/kernel/src/win32k/fontsvc.cpp
 +++ b/kernel/src/win32k/fontsvc.cpp
 @@ -395,7 +395,7 @@
@@ -489,10 +487,9 @@ diff --git a/kernel/src/win32k/fontsvc.cpp b/kernel/src/win32k/fontsvc.cpp
      if (!f) return 0xFFFFFFFF;
      u32 ch = c.arg32(1), fmt = c.arg32(2);
      const u16 glyph = fmt & 0x80 ? static_cast<u16>(ch) : f->glyph_id(ch);
-diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
 --- a/kernel/src/win32k/gdi.hpp
 +++ b/kernel/src/win32k/gdi.hpp
-@@ -118,6 +118,12 @@
+@@ -124,6 +124,12 @@
      bool bounds_on = false;
      i32 base_x = 0, base_y = 0;       // device origin on the surface
      i32 org_x = 0, org_y = 0;         // where the program's (0, 0) is: with its viewport and window origins
@@ -505,7 +502,7 @@ diff --git a/kernel/src/win32k/gdi.hpp b/kernel/src/win32k/gdi.hpp
      // LAYOUT_*: with LAYOUT_RTL (1) x counts from the right edge of the window or bitmap, `wide` pixels from the left one.
      // Everything here stays as it is on the surface; what the program says goes through on_surface and pixel_x (draw.hpp).
      u32 dir = 0;
-@@ -137,7 +143,7 @@
+@@ -145,7 +151,7 @@
      bool memory = false;
      u64 bitmap = 0;  // selected bitmap of a memory DC
      u64 font = 0;    // selected font

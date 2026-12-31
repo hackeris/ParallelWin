@@ -1,4 +1,23 @@
-diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
+--- a/kernel/src/boot.cpp
++++ b/kernel/src/boot.cpp
+@@ -989,6 +989,7 @@
+     proc.params = pp;
+     proc.command_line = cmdline;
+     proc.image = image_information(exe->img);
++    proc.cell->timestamp = exe->img.timestamp;
+     proc.image.TransferAddress = eb + exe->img.entry_rva;
+     g_wow_up = g_wow;
+     ensure_namespace();
+--- a/kernel/src/image.cpp
++++ b/kernel/src/image.cpp
+@@ -260,6 +260,7 @@
+     out.size_of_image = rd<u32>(oh + 0x38);
+     out.size_of_headers = rd<u32>(oh + 0x3C);
+     out.checksum = rd<u32>(oh + 0x40);
++    out.timestamp = rd<u32>(fh + 4);
+     out.subsystem = rd<u16>(oh + 0x44);
+     out.dll_characteristics = rd<u16>(oh + 0x46);
+     out.stack_reserve = wide ? rd<u64>(oh + 0x48) : rd<u32>(oh + 0x48);
 --- a/kernel/src/image.hpp
 +++ b/kernel/src/image.hpp
 @@ -27,7 +27,7 @@
@@ -10,42 +29,6 @@ diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
      u32 file_size = 0;
      bool contains_code = false;
      u32 reloc_rva = 0, reloc_size = 0;
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
---- a/kernel/src/image.cpp
-+++ b/kernel/src/image.cpp
-@@ -254,6 +254,7 @@
-     out.size_of_image = rd<u32>(oh + 0x38);
-     out.size_of_headers = rd<u32>(oh + 0x3C);
-     out.checksum = rd<u32>(oh + 0x40);
-+    out.timestamp = rd<u32>(fh + 4);
-     out.subsystem = rd<u16>(oh + 0x44);
-     out.dll_characteristics = rd<u16>(oh + 0x46);
-     out.stack_reserve = wide ? rd<u64>(oh + 0x48) : rd<u32>(oh + 0x48);
-diff --git a/kernel/src/boot.cpp b/kernel/src/boot.cpp
---- a/kernel/src/boot.cpp
-+++ b/kernel/src/boot.cpp
-@@ -930,6 +930,7 @@
-     proc.params = pp;
-     proc.command_line = cmdline;
-     proc.image = image_information(exe->img);
-+    proc.cell->timestamp = exe->img.timestamp;
-     proc.image.TransferAddress = eb + exe->img.entry_rva;
-     g_wow_up = g_wow;
-     ensure_namespace();
-diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
---- a/kernel/src/ke.hpp
-+++ b/kernel/src/ke.hpp
-@@ -68,7 +68,8 @@
-     sstring nt_path;
-     std::basic_string<char, std::char_traits<char>, win32k::ShmAlloc<char>> host_path;
-     // processes
--    u32 exit_status = st::PENDING;
-+    u32 exit_status = st::PENDING, timestamp = 0;
-+    u64 sequence = 0, created = 0, unbiased = 0, session_created = 0;
-     u64 pid = 0, parent = 0, peb = 0, params = 0, main_tid = 0;
-     i32 host_pid = 0;
-     u64 token = 0;  // token_state() of what it runs with
-diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
 @@ -61,6 +61,7 @@
@@ -56,7 +39,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
  };
  
  State& state() { return shared_state<State>(SLOT_KE); }
-@@ -474,6 +475,7 @@
+@@ -493,6 +494,7 @@
      c->pid = static_cast<u64>(getpid()) * 8;
      c->host_pid = getpid();
      c->parent = parent_pid;
@@ -64,7 +47,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
      c->token = token_state(process_token().get());
      me.process = c;
      adopt(c, process_ref());
-@@ -1042,6 +1044,24 @@
+@@ -1078,6 +1080,24 @@
      std::thread(listen_loop, s).detach();
      Slot& slot = state().slots[g_slot];
      sample_usage(slot);
@@ -89,18 +72,31 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
      std::thread(bridge_loop, &slot).detach();
  }
  
-diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
+--- a/kernel/src/ke.hpp
++++ b/kernel/src/ke.hpp
+@@ -69,7 +69,8 @@
+     sstring nt_path;
+     std::basic_string<char, std::char_traits<char>, win32k::ShmAlloc<char>> host_path;
+     // processes
+-    u32 exit_status = st::PENDING;
++    u32 exit_status = st::PENDING, timestamp = 0;
++    u64 sequence = 0, created = 0, unbiased = 0, session_created = 0;
+     u64 pid = 0, parent = 0, peb = 0, params = 0, main_tid = 0;
+     i32 host_pid = 0;
+     u64 token = 0;  // token_state() of what it runs with
 --- a/kernel/src/nt/process.cpp
 +++ b/kernel/src/nt/process.cpp
-@@ -179,7 +179,6 @@
-         case 0x1D: return put_fixed<u32>(buf, len, ret, 0);  // ProcessBreakOnTermination
+@@ -184,9 +184,6 @@
          case 0x21: return put_fixed<u32>(buf, len, ret, 2);  // ProcessIoPriority: normal
+         case 0x22: return put_fixed<u32>(buf, len, ret, 0x0A);  // ProcessExecuteFlags: NX enabled, permanent
          case 0x27: return put_fixed<u32>(buf, len, ret, 5);  // ProcessPagePriority: normal
+-        case 0x31: return put_fixed<u64>(buf, len, ret, 0);  // ProcessConsoleHostProcess
+-        case 0x4B: return put_fixed<u32>(buf, len, ret, 0);  // ProcessSubsystemInformation: SubsystemInformationTypeWin32
 -        case 0x5C: return put_fixed<u32>(buf, len, ret, 0);  // ProcessUptimeInformation-ish (matches self)
          case 0x3D: return put_fixed<u8>(buf, len, ret, p.cell ? p.cell->protection : 0);
          case 0x34: {
              if (len < 8) return st::INFO_LENGTH_MISMATCH;
-@@ -245,7 +244,82 @@
+@@ -252,7 +249,82 @@
      return st::SUCCESS;
  }
  
@@ -183,7 +179,7 @@ diff --git a/kernel/src/nt/process.cpp b/kernel/src/nt/process.cpp
      if (const u32 cls = c.arg32(1); cls == 7 || cls == 0x1E || cls == 0x1F) return query_debugger(c, cls);
      if (c.arg32(1) == 0x2C) return query_runs_file(c);
      if (auto rp = remote_process(c.arg(0))) return query_remote_process(*rp, c.arg32(1), c.arg(2), c.arg32(3), out_ptr<u32>(c.arg(4)));
-@@ -359,7 +433,6 @@
+@@ -366,7 +438,6 @@
          case 0x31: return put_fixed<u64>(buf, len, ret, 0);         // ProcessConsoleHostProcess
          case 0x2D: return put_fixed<u32>(buf, len, ret, 0);         // ProcessCookie-like flags (ProcessTlsInformation etc.)
          case 0x58: return put_fixed<u32>(buf, len, ret, 0);         // ProcessEnableReadWriteVmLogging

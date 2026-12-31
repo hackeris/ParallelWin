@@ -1,6 +1,6 @@
 --- a/kernel/src/boot.cpp
 +++ b/kernel/src/boot.cpp
-@@ -379,7 +379,7 @@
+@@ -413,7 +413,7 @@
          *gp<u64>(block + 0x18 + 8 * i) = kShared[i] ? pe_export(g_ntdll32, kShared[i]) : g_ntdll32;
  }
  
@@ -9,7 +9,7 @@
      auto& as = AddressSpace::get();
      u64 t = 0, ts = g_wow ? 0x4000 : 0x2000;
      VmPlacement low;
-@@ -429,6 +429,13 @@
+@@ -463,6 +463,13 @@
      *gp<u64>(t + teb::DeallocationStack) = sb;
      *gp<u32>(t + teb::ClientDpiContext) = win32k::thread_dpi_context();
      if (g_wow && !wow_thread(th, reserve32)) return st::NO_MEMORY;
@@ -47,7 +47,7 @@
                          f->total--;
 --- a/kernel/src/nt/process.cpp
 +++ b/kernel/src/nt/process.cpp
-@@ -780,15 +780,13 @@
+@@ -815,15 +815,13 @@
  
  // ---- thread creation and APCs ---------------------------------------------------------------
  
@@ -76,10 +76,14 @@
  // PS_ATTRIBUTE numbers (the low 16 bits of the attribute value).
 --- a/kernel/src/thread.hpp
 +++ b/kernel/src/thread.hpp
-@@ -142,8 +142,11 @@
+@@ -156,10 +156,13 @@
+ // Per-thread setup: alternate signal stack and host x18 area.
+ void trap_thread_init(Thread* th);
  
- // Starts a Windows thread at ntdll!LdrInitializeThunk; never returns.
- [[noreturn]] void run_initial_thread(Thread* th, const Context& ctx);
+-// Runs a Windows thread from ntdll!LdrInitializeThunk to its end. Does not return for the first one of the process.
+-void run_initial_thread(Thread* th, const Context& ctx);
++// Starts a Windows thread at ntdll!LdrInitializeThunk; never returns.
++[[noreturn]] void run_initial_thread(Thread* th, const Context& ctx);
 +constexpr u32 THREAD_CREATE_FLAGS_CREATE_SUSPENDED = 0x1;
 +constexpr u32 THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH = 0x2;
 +constexpr u32 THREAD_CREATE_FLAGS_SKIP_LOADER_INIT = 0x20;
@@ -89,19 +93,20 @@
                         std::shared_ptr<Thread>& out);
  // Ends the calling Windows thread. Called from a system call.
  [[noreturn]] void exit_current_thread(u32 status);
-@@ -189,7 +192,7 @@
+@@ -207,8 +210,7 @@
  extern NtdllEntry g_ntdll;
  
  // Allocates a TEB and stack for a new thread.
 -NTSTATUS setup_thread_memory(Thread* th, u64 stack_reserve, u64 stack_commit);
+-void free_thread_memory(Thread* th);  // when it runs no more, or never did
 +NTSTATUS setup_thread_memory(Thread* th, u64 stack_reserve, u64 stack_commit, u32 flags = 0);
  u64 next_client_id();
  
  // Live threads of this process, by thread id.
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -1618,12 +1618,13 @@
-     run_initial_thread(th.get(), ctx);
+@@ -1080,15 +1080,14 @@
+     return nullptr;
  }
  
 -NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 commit, std::shared_ptr<Thread>& out) {
@@ -111,8 +116,12 @@
      th->start = start;
      th->param = param;
      th->suspend_count = suspended ? 1 : 0;
--    NTSTATUS s = setup_thread_memory(th.get(), reserve, commit);
+-    if (NTSTATUS s = setup_thread_memory(th.get(), reserve, commit); !nt_success(s)) {
+-        free_thread_memory(th.get());
+-        return s;
+-    }
 +    NTSTATUS s = setup_thread_memory(th.get(), reserve, commit, flags);
-     if (!nt_success(s)) return s;
++    if (!nt_success(s)) return s;
      StartInfo si;
      si.th = th;
+     update_control(*th);

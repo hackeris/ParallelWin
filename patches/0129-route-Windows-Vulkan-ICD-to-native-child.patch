@@ -1,4 +1,69 @@
-diff --git a/kernel/src/spawn.cpp b/kernel/src/spawn.cpp
+--- a/driver/vulkan/main.cpp
++++ b/driver/vulkan/main.cpp
+@@ -205,10 +205,9 @@
+     u32 next_mem_id = 1;
+ 
+     bool init(bool probe) {
+-        if (auto enum_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+-                vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
+-            if (enum_ver(&api_version) != VK_SUCCESS) api_version = VK_API_VERSION_1_0;
+-        }
++        auto version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
++            vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
++        if (!version || version(&api_version) != VK_SUCCESS) api_version = VK_API_VERSION_1_0;
+         u32 ext_count = 0;
+         if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count) {
+             instance_exts.resize(ext_count);
+@@ -1885,7 +1884,13 @@
+ 
+ }  // namespace
+ 
++#ifdef __OHOS__
++// A native child already owns its IPC descriptors. Use the handles received
++// from the launcher without replacing unrelated descriptors in that process.
++extern "C" __attribute__((visibility("default"))) int HondowsVulkanRun(int socket_fd, int ring_fd) {
++#else
+ int main(int argc, char** argv) {
++    constexpr int socket_fd = kSocketFd, ring_fd = kRingFd;
+     if (argc > 1 && std::strcmp(argv[1], "--probe") == 0) {
+         VulkanDaemon daemon;
+         return daemon.init(true) ? 0 : 1;
+@@ -1897,8 +1902,9 @@
+         return first && run_triangle_test(first->device) ? 0 : 1;
+     }
+ 
++#endif
+     const size_t map_size = static_cast<size_t>(kHeaderBytes) + kRingSize;
+-    void* map = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, kRingFd, 0);
++    void* map = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, ring_fd, 0);
+     if (map == MAP_FAILED) return 1;
+ 
+     auto* header = reinterpret_cast<Header*>(map);
+@@ -1907,6 +1913,9 @@
+     header->version = kProtocolVersion;
+     if (!daemon.init(false)) {
+         __atomic_store_n(&header->lost, 1u, __ATOMIC_RELEASE);
++        // Completing the handshake on failure lets the caller see lost
++        // without sleeping until its startup timeout.
++        __atomic_store_n(&header->ready, 1u, __ATOMIC_RELEASE);
+         wake_all(&header->ready);
+         munmap(map, map_size);
+         return 1;
+@@ -1918,12 +1927,12 @@
+ 
+     RingView ring{reinterpret_cast<u8*>(map) + kHeaderBytes, kRingSize, &header->head, &header->tail};
+     for (;;) {
+-        const int cr = serve_control_once(kSocketFd, daemon);
++        const int cr = serve_control_once(socket_fd, daemon);
+         if (cr < 0) break;
+         const DispatchStatus rs = serve_ring_once(*header, ring, daemon, 64);
+         if (rs == DispatchStatus::Malformed || rs == DispatchStatus::HandlerError) break;
+         if (cr == 0 && rs == DispatchStatus::Empty) {
+-            pollfd p{kSocketFd, POLLIN, 0};
++            pollfd p{socket_fd, POLLIN, 0};
+             (void)poll(&p, 1, 2);
+             if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
+         }
 --- a/kernel/src/spawn.cpp
 +++ b/kernel/src/spawn.cpp
 @@ -22,6 +22,7 @@
@@ -55,76 +120,9 @@ diff --git a/kernel/src/spawn.cpp b/kernel/src/spawn.cpp
  #else
      return request(Request::GpuInfo, fds, g_child_args);
  #endif
-diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
---- a/driver/vulkan/main.cpp
-+++ b/driver/vulkan/main.cpp
-@@ -155,9 +155,9 @@
-     u32 next_mem_id = 1;
- 
-     bool init(bool probe) {
--        if (vkEnumerateInstanceVersion) {
--            if (vkEnumerateInstanceVersion(&api_version) != VK_SUCCESS) api_version = VK_API_VERSION_1_0;
--        }
-+        auto version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
-+            vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
-+        if (!version || version(&api_version) != VK_SUCCESS) api_version = VK_API_VERSION_1_0;
-         u32 ext_count = 0;
-         if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count) {
-             instance_exts.resize(ext_count);
-@@ -1282,7 +1282,13 @@
- 
- }  // namespace
- 
-+#ifdef __OHOS__
-+// A native child already owns its IPC descriptors. Use the handles received
-+// from the launcher without replacing unrelated descriptors in that process.
-+extern "C" __attribute__((visibility("default"))) int HondowsVulkanRun(int socket_fd, int ring_fd) {
-+#else
- int main(int argc, char** argv) {
-+    constexpr int socket_fd = kSocketFd, ring_fd = kRingFd;
-     if (argc > 1 && std::strcmp(argv[1], "--probe") == 0) {
-         VulkanDaemon daemon;
-         return daemon.init(true) ? 0 : 1;
-@@ -1294,8 +1300,9 @@
-         return first && run_triangle_test(first->device) ? 0 : 1;
-     }
- 
-+#endif
-     const size_t map_size = static_cast<size_t>(kHeaderBytes) + kRingSize;
--    void* map = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, kRingFd, 0);
-+    void* map = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, ring_fd, 0);
-     if (map == MAP_FAILED) return 1;
- 
-     auto* header = reinterpret_cast<Header*>(map);
-@@ -1304,6 +1311,9 @@
-     header->version = kProtocolVersion;
-     if (!daemon.init(false)) {
-         __atomic_store_n(&header->lost, 1u, __ATOMIC_RELEASE);
-+        // Completing the handshake on failure lets the caller see lost
-+        // without sleeping until its startup timeout.
-+        __atomic_store_n(&header->ready, 1u, __ATOMIC_RELEASE);
-         wake_all(&header->ready);
-         munmap(map, map_size);
-         return 1;
-@@ -1315,12 +1325,12 @@
- 
-     RingView ring{reinterpret_cast<u8*>(map) + kHeaderBytes, kRingSize, &header->head, &header->tail};
-     for (;;) {
--        const int cr = serve_control_once(kSocketFd, daemon);
-+        const int cr = serve_control_once(socket_fd, daemon);
-         if (cr < 0) break;
-         const DispatchStatus rs = serve_ring_once(*header, ring, daemon, 64);
-         if (rs == DispatchStatus::Malformed || rs == DispatchStatus::HandlerError) break;
-         if (cr == 0 && rs == DispatchStatus::Empty) {
--            pollfd p{kSocketFd, POLLIN, 0};
-+            pollfd p{socket_fd, POLLIN, 0};
-             (void)poll(&p, 1, 2);
-             if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
-         }
-diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
 --- a/kernel/src/win32k/vulkan.cpp
 +++ b/kernel/src/win32k/vulkan.cpp
-@@ -96,6 +96,7 @@
+@@ -117,6 +117,7 @@
          }
          int sv[2];
          if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
@@ -132,7 +130,7 @@ diff --git a/kernel/src/win32k/vulkan.cpp b/kernel/src/win32k/vulkan.cpp
              ::close(mem);
              return st::INSUFFICIENT_RESOURCES;
          }
-@@ -105,6 +106,7 @@
+@@ -126,6 +127,7 @@
          ::close(sv[1]);
          ::close(mem);
          if (pid < 0) {

@@ -1,6 +1,6 @@
 --- a/kernel/src/fs.hpp
 +++ b/kernel/src/fs.hpp
-@@ -86,6 +86,8 @@
+@@ -88,6 +88,8 @@
  #ifdef __OHOS__
  constexpr char kReparseAttribute[] = "user.nt.reparse";
  constexpr int kReparseMax = 16 * 1024;
@@ -9,6 +9,40 @@
  NTSTATUS write_reparse(const std::string& host, const struct stat& sb, const std::vector<u8>& data);
  bool guest_link(const std::string& host, const struct stat& sb, Link& out, std::vector<u8>* raw = nullptr);
  #endif
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -2409,6 +2409,31 @@
+         for (const char16_t* k : {u"SOFTWARE", u"WOW6432Node", u"Microsoft", u"EdgeUpdate"}) updates = &ensure(*updates, k, false);
+         const std::u16string view = u"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+         RegNode &states = ensure(*updates, u"ClientState", false), &clients = ensure(*updates, u"Clients", false);
++        const std::string version = narrow(sz_of(ensure(clients, view, false), u"pv"));
++        std::error_code e;
++        if (const fs::path edges = of / "Edge/Application" / version; !version.empty() && !fs::exists(ours, e) && fs::exists(edges / "msedgewebview2.exe", e)) {
++            // Under another name until it is whole: this may be the last thing the process does.
++            const fs::path making = of / ("EdgeWebView." + std::to_string(getpid())), to = making / "Application" / version;
++            fs::create_directories(to, e);
++            for (auto i = fs::recursive_directory_iterator(edges, e); !e && i != fs::recursive_directory_iterator(); i.increment(e)) {
++                const fs::path name = i->path().lexically_relative(edges);
++                if (i->is_directory(e)) fs::create_directory(to / name, e);
++                else {
++                    // Keep a separate file name per component so a WebView2 update cannot
++                    // replace Edge's directory. Compute the target for the published tree.
++                    const auto target = (edges / name).lexically_relative((ours / version / name).parent_path());
++#ifdef __OHOS__
++                    if (const int error = create_relative_file_link(to / name, target))
++                        e.assign(error, std::generic_category());
++#else
++                    fs::create_symlink(target, to / name, e);
++#endif
++                }
++                if (e) break;
++            }
++            if (!e) fs::rename(making, of / "EdgeWebView", e);
++            if (e) fs::remove_all(making, e);
++        }
+         bool there = false;
+         if (sh.edge_webview_checked) {
+             there = sh.edge_webview_present != 0;
 --- a/kernel/src/reparse.cpp
 +++ b/kernel/src/reparse.cpp
 @@ -6,7 +6,9 @@
@@ -54,24 +88,3 @@
  NTSTATUS write_reparse(const std::string& host, const struct stat& sb, const std::vector<u8>& data) {
      Link link;
      const NTSTATUS status = decode_link(host, sb, data, link);
---- a/kernel/src/registry.cpp
-+++ b/kernel/src/registry.cpp
-@@ -1840,7 +1840,17 @@
-             for (auto i = fs::recursive_directory_iterator(edges, e); !e && i != fs::recursive_directory_iterator(); i.increment(e)) {
-                 const fs::path name = i->path().lexically_relative(edges);
-                 if (i->is_directory(e)) fs::create_directory(to / name, e);
--                else fs::create_symlink((of / "Edge/Application" / version / name).lexically_relative((of / "EdgeWebView/Application" / version / name).parent_path()), to / name, e);
-+                else {
-+                    // Keep a separate file name per component so a WebView2 update cannot
-+                    // replace Edge's directory. Compute the target for the published tree.
-+                    const auto target = (edges / name).lexically_relative((ours / version / name).parent_path());
-+#ifdef __OHOS__
-+                    if (const int error = create_relative_file_link(to / name, target))
-+                        e.assign(error, std::generic_category());
-+#else
-+                    fs::create_symlink(target, to / name, e);
-+#endif
-+                }
-                 if (e) break;
-             }
-             if (!e) fs::rename(making, of / "EdgeWebView", e);

@@ -1,25 +1,50 @@
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
 --- a/kernel/src/trap.cpp
 +++ b/kernel/src/trap.cpp
-@@ -740,6 +740,7 @@
+@@ -275,29 +275,48 @@
+     NTSTATUS status = 0;
+ };
  
- constexpr size_t kAltStack = 512 * 1024;
- 
-+#ifndef __OHOS__
- // Linux before 4.7 has no SS_AUTODISARM, and does not let a handler change the stack that it runs on. All it looks at for
- // that is the stack pointer, so this has it point elsewhere for the call: to where no stack ever is. Nothing is written
- // there, as no signal can come meanwhile.
-@@ -759,17 +760,26 @@
-     return r < 0 ? -1 : 0;
- }
- 
-+#endif
+-// Aligned, so that a handler finds the top of the one it runs on.
+-static void* new_signal_stack() {
+-    auto* p = static_cast<u8*>(mmap(nullptr, 2 * kAltStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+-    if (p == MAP_FAILED) return nullptr;
+-    auto* at = reinterpret_cast<u8*>(align_up(reinterpret_cast<u64>(p), kAltStack));
+-    if (at != p) munmap(p, at - p);
+-    if (const size_t rest = p + kAltStack - at; rest) munmap(at + kAltStack, rest);
+-    return at;
+-}
+-
+-static std::atomic<bool> g_old_signal_stack{pretend_old_linux()};  // without SS_AUTODISARM: it stays in use while a handler runs
++constexpr size_t kAltStack = 512 * 1024;
 +
++#ifndef __OHOS__
++// Linux before 4.7 has no SS_AUTODISARM, and does not let a handler change the stack that it runs on. All it looks at for
++// that is the stack pointer, so this has it point elsewhere for the call: to where no stack ever is. Nothing is written
++// there, as no signal can come meanwhile.
++static int set_signal_stack_old(const stack_t& ss) {
++    sigset_t all, before;
++    sigfillset(&all);
++    pthread_sigmask(SIG_SETMASK, &all, &before);
++    register long x0 __asm__("x0") = reinterpret_cast<long>(&ss);
++    register long x1 __asm__("x1") = 0;
++    register long x8 __asm__("x8") = SYS_sigaltstack;
++    register u64 nowhere __asm__("x9") = 16;
++    __asm__ volatile("mov x10, sp\n mov sp, x9\n svc #0\n mov sp, x10"
++                     : "+r"(x0) : "r"(x1), "r"(x8), "r"(nowhere) : "x10", "memory", "cc");
++    const long r = x0;
++    pthread_sigmask(SIG_SETMASK, &before, nullptr);
++    if (r < 0) errno = static_cast<int>(-r);
++    return r < 0 ? -1 : 0;
++}
++
++#endif
+ 
  static void set_signal_stack(void* p) {
--    static std::atomic<bool> old{pretend_old_linux()};
      stack_t ss{};
      ss.ss_sp = p;
-     ss.ss_size = kAltStack;
+-    ss.ss_size = kAltStack - kAltStackTop;
+-    cpu_signal_stack(p);
++    ss.ss_size = kAltStack;
 +#ifdef __OHOS__
 +    // Win32k dispatches callbacks after sigreturn. Keep the alternate stack
 +    // enabled so a later host signal cannot overwrite the Windows exception
@@ -28,16 +53,16 @@ diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
 +#else
 +    static std::atomic<bool> old{pretend_old_linux()};
      ss.ss_flags = SS_AUTODISARM;
-     if (!old && sigaltstack(&ss, nullptr) == 0) return;
-     if (!old && errno != EINVAL) fatal("sigaltstack: %s", strerror(errno));
-     old = true;
+     if (!g_old_signal_stack && sigaltstack(&ss, nullptr) == 0) return;
+     if (!g_old_signal_stack && errno != EINVAL) fatal("sigaltstack: %s", strerror(errno));
+     g_old_signal_stack = true;
      ss.ss_flags = 0;
      if (set_signal_stack_old(ss) != 0) fatal("sigaltstack: %s", strerror(errno));
 +#endif
  }
  
  static NTSTATUS call_user(Call& c, u32 api, const void* in, u32 len, std::vector<u8>* out, u64* word) {
-@@ -777,9 +787,7 @@
+@@ -305,9 +324,7 @@
      if (!th || !g_ntdll.KiUserCallbackDispatcher) return st::NOT_SUPPORTED;
      size_t depth = th->callouts.size();
      if (depth >= 64) return st::STACK_OVERFLOW;
@@ -46,5 +71,5 @@ diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
 -    // what lets us register another; its sigreturn brings its own back.
 +    // Signals land on the stack for the next depth while the callback runs.
      while (th->callout_stacks.size() <= depth) {
-         void* p = mmap(nullptr, kAltStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-         if (p == MAP_FAILED) return st::NO_MEMORY;
+         void* p = new_signal_stack();
+         if (!p) return st::NO_MEMORY;

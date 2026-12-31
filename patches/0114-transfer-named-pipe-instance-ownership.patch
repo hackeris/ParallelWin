@@ -1,7 +1,6 @@
-diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
 --- a/kernel/src/file.hpp
 +++ b/kernel/src/file.hpp
-@@ -106,8 +106,9 @@
+@@ -107,8 +107,9 @@
  // Named pipes (nt/pipe.cpp). `name` is what follows \Device\NamedPipe\.
  NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::shared_ptr<File>& out);
  bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& s);
@@ -13,10 +12,9 @@ diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
  std::u16string pipe_name(const File& f);  // from the backslash on, which is all that an anonymous one has
  
  }  // namespace pn
-diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
-@@ -597,7 +597,7 @@
+@@ -622,7 +622,7 @@
              h.nt_path = f->nt_path;
              if (f->dev == Device::Pipe) {
                  int channel;
@@ -25,7 +23,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
                  const bool ok = send_fd(channel >= 0 ? channel : f->fd);
                  if (channel >= 0) ::close(channel);
                  return ok;
-@@ -673,7 +673,10 @@
+@@ -698,7 +698,10 @@
              f->options = h.options;
              if (f->dev == Device::Afd) afd_decode(*f, h.host_path), f->host_path.clear();
              if (f->dev == Device::ConDrv) f->con = h.con, condrv_decode(*f, h.host_path), f->host_path.clear();
@@ -37,7 +35,6 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
              return f;
          }
          case 1: {
-diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
 --- a/kernel/src/nt/pipe.cpp
 +++ b/kernel/src/nt/pipe.cpp
 @@ -5,6 +5,7 @@
@@ -48,7 +45,7 @@ diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
  // While an end listens, its descriptor is the listening socket. A process that gets it then, by inheritance or by DuplicateHandle, gets a
  // channel to the one that it comes from: whoever takes the client sends the others its socket over that.
  // A pipe whose type is "message" uses SOCK_SEQPACKET, which keeps messages apart.
-@@ -28,6 +29,7 @@
+@@ -30,6 +31,7 @@
  #include "../file.hpp"
  #include "../explorer_startup.hpp"
  #include "../log.hpp"
@@ -56,7 +53,7 @@ diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
  #include "../syscall.hpp"
  #include "../thread.hpp"
  #include "../win32k/session.hpp"
-@@ -604,52 +606,80 @@
+@@ -776,53 +778,80 @@
      return std::u16string(all.substr(root.size() - 1));
  }
  
@@ -68,10 +65,11 @@ diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
 +bool pipe_encode(const File& f, std::string& data, int& channel) {
      channel = -1;
 -    if (!f.sock) return "";
+-    char head[3] = {'p', static_cast<char>('0' + f.messages), static_cast<char>('0' + (f.read_messages | f.no_wait << 1))};
+-    // A server's end: which instance it is, and whether a client is there.
 +    data.clear();
 +    if (!f.sock) return true;
-     char head[3] = {'p', static_cast<char>('0' + f.messages), static_cast<char>('0' + f.read_messages)};
--    // A server's end: which instance it is, and whether a client is there.
++    char head[3] = {'p', static_cast<char>('0' + f.messages), static_cast<char>('0' + f.read_messages)};
      std::string server = "-";
      if (f.pipe) {
 -        std::lock_guard lk(f.pipe->mu);
@@ -125,7 +123,6 @@ diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
 -                f.pipe->peers.push_back(fcntl(f.fd, F_DUPFD_CLOEXEC, 3));
 -                ::dup3(l, f.fd, O_CLOEXEC);
 -                ::close(l);
--            }
 +        auto& pipe = *f.pipe;
 +        pipe.state = static_cast<PipeState>(s[3] - '0');
 +        pipe.address = s.substr(4, end - 4);
@@ -136,7 +133,7 @@ diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
 +            if (recv_fds(f.fd, &limits, sizeof limits, fds) != sizeof limits || fds.size() != 2) {
 +                for (int fd : fds) ::close(fd);
 +                return false;
-+            }
+             }
 +            if (pipe.state == PipeState::Listening)
 +                pipe.peers.push_back(f.fd);
 +            else
@@ -150,8 +147,10 @@ diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
      }
      attach_endpoint(f, f.fd);
      f.messages = s[1] == '1';
-     f.read_messages = s[2] == '1';
+-    f.read_messages = (s[2] - '0') & 1;
+-    f.no_wait = (s[2] - '0') & 2;
 -    if (end == std::string::npos) return;
++    f.read_messages = s[2] == '1';
 +    if (end == std::string::npos) return true;
      const size_t name = end + 1;
      end = s.find('\n', name);

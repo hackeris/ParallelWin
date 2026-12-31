@@ -1,4 +1,3 @@
-diff --git a/driver/common/desktop_damage.hpp b/driver/common/desktop_damage.hpp
 --- a/driver/common/desktop_damage.hpp
 +++ b/driver/common/desktop_damage.hpp
 @@ -32,18 +32,70 @@
@@ -117,10 +116,9 @@ diff --git a/driver/common/desktop_damage.hpp b/driver/common/desktop_damage.hpp
      }
      return regions;
  }
-diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
 --- a/kernel/src/win32k/host.cpp
 +++ b/kernel/src/win32k/host.cpp
-@@ -439,8 +439,51 @@
+@@ -509,8 +509,51 @@
      return blank;
  }
  
@@ -174,7 +172,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
      struct Later { Window* w; Rects r; Rect frame; };
      std::vector<Later> later;
      if (ready()) {
-@@ -765,7 +808,7 @@
+@@ -846,7 +889,7 @@
          }
          if (!c->view && (c->fresh || other)) send_frame(*c, kFrameFd, g_w, g_h);
          if (c->view && c->fresh && c->frame) send_frame(*c, c->memory, c->frame_w, c->frame_h);
@@ -183,7 +181,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
          c->fresh = false;
      }
  }
-@@ -913,6 +956,7 @@
+@@ -1002,6 +1045,7 @@
          const i64 began = now_us();
          u32 seen = ev->seq.load();
          Rect dirty;
@@ -191,20 +189,23 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
          std::vector<std::string> lines;
          std::vector<std::shared_ptr<Client>> all = clients();
          std::map<Client*, std::vector<std::string>> own;
-@@ -922,7 +966,11 @@
-             UserGuard g;
-             arrange(all);
+@@ -1014,12 +1058,10 @@
+             if (u32 klid = std::exchange(display().keyboard_notice, 0u))
+                 lines.push_back(numbers('L', {static_cast<i32>(klid), display().only_keyboard}));
              if (g_waits && now_ms() >= g_waits) g_waits = 0, damage(Rect{0, 0, screen_w(), screen_h()});
--            if (now_ms() >= display().not_before) std::swap(dirty, display().dirty);
+-            // A window is about to paint itself for its new size, or after it has scrolled.
+-            if (const u64 now = now_ms(); now < display().not_before) {
+-                blank = display().not_before - now;
+-            } else {
 +            if (now_ms() >= display().not_before) {
-+                std::swap(dirty, display().dirty);
+                 std::swap(dirty, display().dirty);
+-                display().scroll_by = 0;
 +                if (unseen.empty() && display().parts.count > 1) parts = display().parts;
 +                display().parts.count = 0;
-+            }
+             }
              dirty = intersect(dirty, Rect{0, 0, g_w, g_h});
              // Views first, then the screen: it is not composed while nobody looks.
-             for (auto& c : all) {
-@@ -967,12 +1015,13 @@
+@@ -1077,12 +1119,13 @@
                      const Rect work = work_area();
                      if (dirty.left <= work.left + 1) dirty.left = 0;
                      if (dirty.right >= work.right - 1) dirty.right = g_w;
@@ -220,7 +221,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
                  if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
              }
          }
-@@ -984,7 +1033,9 @@
+@@ -1094,7 +1137,9 @@
              __atomic_store_n(&h->height, static_cast<u32>(g_h), __ATOMIC_RELAXED);
              __atomic_store_n(&h->stride, static_cast<u32>(g_w * 4), __ATOMIC_RELAXED);
              const u64 sequence = h->frames.load(std::memory_order_relaxed) + 1;
@@ -231,7 +232,7 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
              __atomic_store_n(&update.bounds.left, dirty.left, __ATOMIC_RELAXED);
              __atomic_store_n(&update.bounds.top, dirty.top, __ATOMIC_RELAXED);
              __atomic_store_n(&update.bounds.right, dirty.right, __ATOMIC_RELAXED);
-@@ -1451,6 +1502,7 @@
+@@ -1646,6 +1691,7 @@
  #ifdef __OHOS__
      fh->damage = {};
      fh->damage.magic = pnt_desktop::kDamageMagic;
@@ -239,10 +240,9 @@ diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
  #endif
      std::thread([] { keep_time(g_time_step); }).detach();
      if (!socket.empty()) {
-diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
 --- a/kernel/src/win32k/paint.cpp
 +++ b/kernel/src/win32k/paint.cpp
-@@ -36,7 +36,13 @@
+@@ -37,7 +37,13 @@
      Display& s = display();
      bool first = s.dirty.empty();
      s.dirty = unite(s.dirty, r);
@@ -257,7 +257,6 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
  }
  
  Rect shadow_bounds(Rect r) {
-diff --git a/kernel/src/win32k/view.cpp b/kernel/src/win32k/view.cpp
 --- a/kernel/src/win32k/view.cpp
 +++ b/kernel/src/win32k/view.cpp
 @@ -47,7 +47,7 @@
@@ -268,8 +267,7 @@ diff --git a/kernel/src/win32k/view.cpp b/kernel/src/win32k/view.cpp
 +    display().redraw_screen(w, h);
  }
  
- void resize_screen(i32 w, i32 h) {
-diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+ void resize_screen(i32 w, i32 h, u32 dpi) {
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
 @@ -3,6 +3,7 @@
@@ -280,16 +278,19 @@ diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
  #include "gdi.hpp"
  #include "internal.hpp"
  #include "session.hpp"
-@@ -558,6 +559,12 @@
+@@ -606,8 +607,13 @@
      u32 mode_bits = 32;         // what it hears of the colors: they stay as they are
      i32 own_w = 0, own_h = 0;   // the size without it
      Rect dirty;
+-    u64 not_before = 0;  // in now_ms(): a window has a new size, has scrolled or paints, and is not whole until it has
+-    u64 scroll_by = 0;   // the same for all that scrolled or paint since the last picture: that comes then at the latest
 +    // Protected together by UserGuard. Empty parts always mean the whole dirty rectangle.
 +    pnt_desktop::FrameDamage parts;
 +    void redraw_screen(i32 width, i32 height) {
 +        dirty = Rect{0, 0, width, height};
 +        parts.count = 0;
 +    }
-     u64 not_before = 0;  // in now_ms(): a window has a new size, and is about to paint itself for it
++    u64 not_before = 0;  // in now_ms(): a window has a new size, and is about to paint itself for it
      ShmEvent ev;
      u64 background = 0, background_size = 0;  // the desktop's own pixels
+     u32 views = 0;   // how many windows are in views of their own

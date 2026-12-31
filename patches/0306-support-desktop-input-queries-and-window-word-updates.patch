@@ -1,15 +1,14 @@
-diff --git a/kernel/src/win32k/misc.cpp b/kernel/src/win32k/misc.cpp
 --- a/kernel/src/win32k/misc.cpp
 +++ b/kernel/src/win32k/misc.cpp
-@@ -9,6 +9,7 @@
- 
+@@ -10,6 +10,7 @@
+ #include "../nt/devices.hpp"
  #include "../log.hpp"
  #include "../syscall.hpp"
 +#include "../vm.hpp"
  #include "draw.hpp"
  #include "window.hpp"
  #include "../boot.hpp"
-@@ -944,6 +945,42 @@
+@@ -961,6 +962,42 @@
  }
  NTSYS(NtUserThreadMessageQueueAttached) { return 0; }
  
@@ -50,16 +49,23 @@ diff --git a/kernel/src/win32k/misc.cpp b/kernel/src/win32k/misc.cpp
 +NTSYS(NtUserGetAutoRotationState) { return desktop_property(c, 0x10 /*AR_NOSENSOR*/); }
 +
  NTSYS(NtUserRegisterTouchHitTestingWindow) { return 1; }
- // Direct Manipulation asks for a window's touches before the program sees them. It gets none: a finger that scrolls comes as the
- // mouse's wheel here, which programs understand anyway. But those that use it (Zed) want it to start.
-diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
+ NTSYS(NtUserModifyWindowTouchCapability) { return 1; }        // RegisterTouchWindow: a finger is a mouse here
+ NTSYS(NtUserSetProcessLaunchForegroundPolicy) { return 1; }  // any program may bring its window to the front
 --- a/kernel/src/win32k/paint.cpp
 +++ b/kernel/src/win32k/paint.cpp
-@@ -81,6 +81,25 @@
-     for (Window* k = w->first_child(); k; k = k->next())
+@@ -83,15 +83,24 @@
          if (k->visible() && !intersect(area, k->rect()).empty()) invalidate(k, &area, true, true);
  }
-+
+ 
+-// w draws over the siblings below it that do not clip it. One of them whose ground was cleared ahead of its WM_PAINT, which is
+-// still to come, clears it again then.
+-void erase_siblings(Window* w, const Rect& area) {
+-    if (!w->child() || area.empty() || (w->exstyle() & WS_EX_TRANSPARENT)) return;
+-    for (Window* p = w->parent(); p; p = p->parent())
+-        if (p->exstyle() & WS_EX_COMPOSITED) return;  // the other way round there
+-    for (Window* k = w->next(); k; k = k->next())
+-        if (k->visible() && k->cleared && !(k->style() & WS_CLIPSIBLINGS) && !intersect(area, k->update).empty()) k->erase = true;
+-}
 +// Redrawing a caption or frame must not force a repaint of the application
 +// content. Coalesce both requests into the pending WM_NCPAINT.
 +static u64 redraw_nonclient(Call& c) {
@@ -81,10 +87,9 @@ diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
  
  void paint_frame(Call& c, Window* w) {
      w->ncpaint = false;
-diff --git a/kernel/src/win32k/thread.cpp b/kernel/src/win32k/thread.cpp
 --- a/kernel/src/win32k/thread.cpp
 +++ b/kernel/src/win32k/thread.cpp
-@@ -14,6 +14,34 @@
+@@ -16,6 +16,34 @@
      if (on != hidden || !t_self || !t_self->win32) return;
      hidden = !on;
      *gp<u64>(t_self->teb + ci::Teb + ci::pDeskInfo) = desktop_info(on);
@@ -119,18 +124,18 @@ diff --git a/kernel/src/win32k/thread.cpp b/kernel/src/win32k/thread.cpp
  }
  
  void thread_attach(Call& c) {
-@@ -35,6 +63,7 @@
+@@ -37,7 +65,7 @@
      {
          // Before the service that made this a GUI thread takes the lock: all threads of all processes share these.
          UserGuard g;
+-        layouts_init();  // before desktop_info builds the keyboard-dependent system metrics
 +        if (disable_process_ime) disable_ime(*th);
          static bool found = false;
          if (g_wow && !std::exchange(found, true)) find_narrow_procedures();
          *gp<u64>(cinfo + ci::pDeskInfo) = desktop_info();
-diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
 --- a/kernel/src/win32k/window.cpp
 +++ b/kernel/src/win32k/window.cpp
-@@ -1348,6 +1348,34 @@
+@@ -1433,6 +1433,34 @@
  // NtUserGetCPD(hwnd, flags, proc) -> handle: flags 1 the procedure is Unicode, 2 it is ANSI
  NTSYS(NtUserGetCPD) { return call_proc_handle(c, c.arg(2), (c.arg32(1) & 2) != 0); }
  
@@ -163,12 +168,11 @@ diff --git a/kernel/src/win32k/window.cpp b/kernel/src/win32k/window.cpp
 +}
 +
  // NtUserSetWindowLongPtr / NtUserSetWindowLong(hwnd, index, value, bAnsi) -> old value
- static u64 set_window_long(Call& c, Window* w, i32 index, u64 v, bool ptr, bool ansi) {
-     // 64-bit Windows rejects SetWindowLong (non-Ptr) on pointer-sized indices so a 32-bit call
-diff --git a/kernel/src/win32k/window.hpp b/kernel/src/win32k/window.hpp
+ 
+ // SetParent -> the old parent, or 0. A window that came to lie in itself would have no end for whoever walks the tree,
 --- a/kernel/src/win32k/window.hpp
 +++ b/kernel/src/win32k/window.hpp
-@@ -80,6 +80,7 @@
+@@ -84,6 +84,7 @@
      Rect update;               // what is to be painted (screen coordinates); see set_update
      EraseState erase = EraseState::None;
      bool ncpaint = false;

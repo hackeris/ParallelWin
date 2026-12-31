@@ -1,8 +1,6 @@
-diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index b4099c5..9f73aeb 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -17,6 +17,7 @@
+@@ -16,6 +16,7 @@
  #include <limits>
  
  #include "../debug.hpp"
@@ -10,7 +8,7 @@ index b4099c5..9f73aeb 100644
  #include "../boot.hpp"
  #include "../console.hpp"
  #include "../file.hpp"
-@@ -1267,8 +1268,12 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1330,8 +1331,12 @@
          return st::INVALID_INFO_CLASS;
      }
      std::lock_guard lk(f->mu);
@@ -23,17 +21,18 @@ index b4099c5..9f73aeb 100644
          const std::u16string mask = mask_ptr ? read_ustr(mask_ptr) : u"";
          const std::string pattern = directory_pattern(mask);
          // Patterns ending in .* also match names without a dot.
-@@ -1308,7 +1313,9 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1377,7 +1382,9 @@
          f->listed = true;
          f->next_entry = 0;
          PN_TRACE("    list %s for '%s'", f->host_path.c_str(), narrow(mask).c_str());
+-    }
 +        snapshot.finish(5000000);
-     }
++    }
 +    StartupSpan entries("directory-entries", trace, detail);
      u64 at = buf, prev = 0;
      u32 used = 0;
      int count = 0;
-@@ -1352,6 +1359,7 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32
+@@ -1421,6 +1428,7 @@
          return e;
      }
      put_iosb(iosb, st::SUCCESS, used);
@@ -41,11 +40,9 @@ index b4099c5..9f73aeb 100644
      (void)c;
      return st::SUCCESS;
  }
-diff --git a/kernel/src/nt/spawn.cpp b/kernel/src/nt/spawn.cpp
-index c7f2a69..5f0f9a3 100644
 --- a/kernel/src/nt/spawn.cpp
 +++ b/kernel/src/nt/spawn.cpp
-@@ -126,7 +126,10 @@ static NTSTATUS start_child(const BootSpec& spec, std::vector<int> fds, const st
+@@ -126,7 +126,10 @@
      int sv[2];
      if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return st::INSUFFICIENT_RESOURCES;
      fds[kChildCtlFd] = sv[1];
@@ -56,11 +53,9 @@ index c7f2a69..5f0f9a3 100644
      launch.child(pid);
      ::close(sv[1]);
      for (int d : owned) ::close(d);
-diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
-index 9f54b02..f7e11c5 100644
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -1875,7 +1875,9 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
+@@ -2374,7 +2374,9 @@
          return;
      }
      if (first) sh.session_start = sh.end = static_cast<u64>(lseek(g_journal, 0, SEEK_END));
@@ -68,13 +63,11 @@ index 9f54b02..f7e11c5 100644
      replay();
 +    journal_time.finish();
      sh.lock.unlock();
-     if (first) leave_temporary_profile(root);
- }
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index 55817db..199b28a 100644
+     if (first) {
+         leave_temporary_profile(root);
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -639,8 +639,9 @@ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared
+@@ -733,8 +733,9 @@
      NTSTATUS status = map_view(at, size, MEM_IMAGE, PAGE_READONLY, fd, 0, false, std::move(section), 0, 0, behind);
      if (!nt_success(status)) return status;
  
@@ -86,18 +79,19 @@ index 55817db..199b28a 100644
      for (const auto& part : code) {
          const u64 bytes = part.end - part.offset;
          char length[24]{};
-@@ -649,21 +650,25 @@ NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared
+@@ -743,21 +744,25 @@
          StartupSpan load("image-private-code", trace, length);
          auto* start = gp<char>(at + part.offset);
          if (mmap(start, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
 -            unmap_view(at);
 -            return st::NO_MEMORY;
-+            status = st::NO_MEMORY;
-+            break;
-         }
+-        }
 -        if (!read_image_bytes(fd, start, bytes, part.offset)) {
 -            unmap_view(at);
 -            return st::INVALID_IMAGE_FORMAT;
++            status = st::NO_MEMORY;
++            break;
++        }
 +        if (source != MAP_FAILED) {
 +            std::memcpy(start, static_cast<const char*>(source) + part.offset, bytes);
 +        } else if (!read_image_bytes(fd, start, bytes, part.offset)) {
@@ -108,12 +102,14 @@ index 55817db..199b28a 100644
          if (mprotect(start, bytes, PROT_READ) != 0) {
 -            unmap_view(at);
 -            return st::INVALID_PAGE_PROTECTION;
-+            status = st::INVALID_PAGE_PROTECTION;
-+            break;
-         }
-     }
+-        }
+-    }
 -    base = at;
 -    return st::SUCCESS;
++            status = st::INVALID_PAGE_PROTECTION;
++            break;
++        }
++    }
 +    if (source != MAP_FAILED) munmap(source, layout_size);
 +    if (nt_success(status)) base = at;
 +    else unmap_view(at);

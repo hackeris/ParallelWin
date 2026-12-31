@@ -1,98 +1,14 @@
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
---- a/driver/gpu/dxbc.hpp
-+++ b/driver/gpu/dxbc.hpp
-@@ -41,6 +41,7 @@
- struct StreamOut {
-     u8 stream, reg, first, count, slot;  // reg 0xFF: a gap
-     u32 offset;
-+    bool operator==(const StreamOut&) const = default;
- };
- 
- struct TileBlend {
-@@ -74,6 +75,7 @@
-     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
-     u8 out[8] = {};             // pixel shader: the same for each render target
-     bool count_pixels = false, capture_position = false;
-+    bool gs_xfb_block = false;  // use a per-vertex Position block on geometry output
-     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
-     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
-     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
-@@ -86,12 +88,15 @@
-     std::map<u32, Texels> texels;  // by SRV slot, where it is not the usual
-     std::vector<StreamOut> so;
-     u32 so_stride[4] = {};
--    u32 so_id = 0;              // which declaration that is
-     bool operator==(const Key& o) const {
-         if (shadow_cubes != o.shadow_cubes) return false;
-         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
-+        if (gs_xfb_block != o.gs_xfb_block) return false;
-         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
--        if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
-+        if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass) return false;
-+        if (so != o.so) return false;
-+        if (!so.empty())
-+            for (int i = 0; i < 4; ++i) if (so_stride[i] != o.so_stride[i]) return false;
-         if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
-         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
-         for (int i = 0; i < 8; ++i) if (out[i] != o.out[i]) return false;
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
---- a/driver/gpu/server.cpp
-+++ b/driver/gpu/server.cpp
-@@ -1488,10 +1488,6 @@
-     for (auto& v : s.variants)
-         if (v->key == key) return v.get();
-     auto v = std::make_unique<Variant>();
--    if (Shader* so = g_shaders.get(key.so_id)) {
--        key.so = so->so;
--        memcpy(key.so_stride, so->so_stride, sizeof key.so_stride);
--    }
-     // Reserve an equal share of the pipeline limit for each graphics stage.
-     const auto& limits = g_props.limits;
-     key.sampler_limit = std::min(limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetSamplers / 5);
-@@ -2656,7 +2652,7 @@
-     for (u32 i = 0; i < 5; ++i) sh[i] = g_shaders.get(x.stage[i].shader);
-     if (!sh[1]) return false;
-     // Stream output comes with a geometry shader, or with what is only a copy of the shader before it.
--    u32 so = sh[2] && !sh[2]->so.empty() ? x.stage[2].shader : 0;
-+    const Shader* so = sh[2] && !sh[2]->so.empty() ? sh[2] : nullptr;
-     // Take the stream from the declaration before eliding a pass-through
-     // geometry shader. Rasterization is independent of the SO target binds.
-     k.raster_stream = sh[2] ? sh[2]->raster_stream : 0;
-@@ -2756,11 +2752,21 @@
-     key[1].link_all = tess || sh[2];
-     key[4].link_all = sh[2] != nullptr;
-     const u32 last_stage = sh[2] ? 2 : tess ? 4 : 1;
--    key[last_stage].so_id = so;
-+    // The DDI object number can be reused after destroying a declaration.
-+    // Pass-through SO variants live on the preceding shader, so compare
-+    // the components and strides of the live declaration before lookup.
-+    if (so) {
-+        auto& last = key[last_stage];
-+        last.so = so->so;
-+        memcpy(last.so_stride, so->so_stride, sizeof last.so_stride);
-+    }
-     if (x.instrument && !g_first_pass) {
-         key[0].count_pixels = g_can.fragmentStoresAndAtomics;
-         key[last_stage].capture_position = p_begin_xfb && !so;
-     }
-+#ifdef __OHOS__
-+    key[2].gs_xfb_block = sh[2] && (so || key[2].capture_position) && g_props.vendorID == 0x19E5;
-+#endif
-     key[3].patch = tess ? u8(x.topology - 32) : 0;
-     for (u32 i : {1, 2, 3, 4, 0}) {  // the pixel shader last: it may have to clip
-         g_vs[i] = nullptr;
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -81,6 +81,7 @@
- 
-     std::vector<u32> run() {
+@@ -90,6 +90,7 @@
+     }
+     void body() {
          stage_ = Stage(code_[0] >> 16);
 +        if (!key_.gs_xfb_block) declare_stream_out();
          info_ = {};
          info_.stage = stage_;
          end_ = std::min(end_, code_[1]);
-@@ -820,7 +821,41 @@
+@@ -853,7 +854,41 @@
          return m_.op(OpVectorShuffle, vec, {rgb, a, 0, 1, 2, 7});
      }
  
@@ -132,18 +48,18 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 +            declared_so_ = true;
 +        }
          if (stage_ == Stage::Hull) return;
-         u32 clip_n = 0, cull_n = 0, clip = 0, cull = 0;
-         for (auto& [i, r] : out_)
-@@ -849,7 +884,7 @@
+         for (auto& [i, r] : out_) output(i);  // a geometry shader may emit a vertex before it has written to all of them
+         u32 distances[2] = {}, at[2] = {};  // how many there are that clip and that cull, and how many of them are stored
+@@ -883,7 +918,7 @@
              }
              for (auto& s : r.system) {
                  switch (s.name) {
--                case N_POSITION: m_.put(OpStore, {builtin(BPosition, Output, m_.f32(4)), whole()}); break;
+-                case N_POSITION: m_.put(OpStore, {position(), whole()}); break;
 +                case N_POSITION: m_.put(OpStore, {position_target(), whole()}); break;
                  case N_LAYER:
                  case N_VIEWPORT: {
-                     if (stage_ != Stage::Geometry) {
-@@ -891,17 +926,31 @@
+                     if (s.name == N_VIEWPORT && g_one_viewport) break;
+@@ -930,17 +965,31 @@
      void declare_stream_out() {
          if (key_.so.empty()) return;
          m_.cap(53);  // TransformFeedback
@@ -180,7 +96,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          }
      }
  
-@@ -970,12 +1019,12 @@
+@@ -1009,12 +1058,12 @@
          if (key_.capture_position) {
              // Capture the actual pre-clip output on GPUs without vertex
              // storage writes. No new shader output location is consumed.
@@ -195,17 +111,18 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          }
          return m_.finish(kModels[int(stage_)], fn);
      }
-@@ -2502,9 +2551,6 @@
+@@ -2705,10 +2754,6 @@
          (void)token;
          fail("instruction " + std::to_string(op));
      }
 -
 -public:
 -    void prepare() { declare_stream_out(); }
+-    static std::vector<u32> merge(Module& m, Translator& v, Translator* g, const Merge& k, Merged& out) { return merged(m, v, g, k, out); }
  };
  
- }  // namespace
-@@ -2524,7 +2570,6 @@
+ std::vector<u32> Translator::merged(Module& m, Translator& v, Translator* g, const Merge& k, Merged& out) {
+@@ -2928,7 +2973,6 @@
      }
      Translator t(code, words, key, set, info);
      try {
@@ -213,3 +130,84 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          out = t.run();
      } catch (const Failure& f) {
          error = f.why;
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -41,6 +41,7 @@
+ struct StreamOut {
+     u8 stream, reg, first, count, slot;  // reg 0xFF: a gap
+     u32 offset;
++    bool operator==(const StreamOut&) const = default;
+ };
+ 
+ struct TileBlend {
+@@ -74,6 +75,7 @@
+     u8 in[32] = {};             // vertex shader: the type of each input register: 0 float, 1 unsigned, 2 signed
+     u8 out[8] = {};             // pixel shader: the same for each render target
+     bool count_pixels = false, capture_position = false;
++    bool gs_xfb_block = false;  // use a per-vertex Position block on geometry output
+     bool link_all = false;      // the next stage is not the rasterizer: it reads system values as plain registers
+     bool dual_source = false;   // pixel shader: o1 is the second source of target 0's blending
+     bool second_first = false;  // pixel shader: o1 goes where o0 does, for GPUs without dual source blending
+@@ -86,12 +88,15 @@
+     std::map<u32, Texels> texels;  // by SRV slot, where it is not the usual
+     std::vector<StreamOut> so;
+     u32 so_stride[4] = {};
+-    u32 so_id = 0;              // which declaration that is
+     bool operator==(const Key& o) const {
+         if (shadow_cubes != o.shadow_cubes) return false;
+         if (texels != o.texels || borders != o.borders || color_comparisons != o.color_comparisons) return false;
++        if (gs_xfb_block != o.gs_xfb_block) return false;
+         if (count_pixels != o.count_pixels || capture_position != o.capture_position) return false;
+-        if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass || so_id != o.so_id) return false;
++        if (link_all != o.link_all || dual_source != o.dual_source || second_first != o.second_first || patch != o.patch || pass != o.pass) return false;
++        if (so != o.so) return false;
++        if (!so.empty())
++            for (int i = 0; i < 4; ++i) if (so_stride[i] != o.so_stride[i]) return false;
+         if (list_offsets != o.list_offsets || tile_blend != o.tile_blend || snorm8 != o.snorm8) return false;
+         for (int i = 0; i < 32; ++i) if (in[i] != o.in[i] || clip[i] != o.clip[i]) return false;
+         for (int i = 0; i < 8; ++i) if (out[i] != o.out[i]) return false;
+--- a/driver/gpu/server.cpp
++++ b/driver/gpu/server.cpp
+@@ -1611,10 +1611,6 @@
+     for (auto& v : s.variants)
+         if (v->key == key) return v.get();
+     auto v = std::make_unique<Variant>();
+-    if (Shader* so = g_shaders.get(key.so_id)) {
+-        key.so = so->so;
+-        memcpy(key.so_stride, so->so_stride, sizeof key.so_stride);
+-    }
+     // Reserve an equal share of the pipeline limit for each graphics stage.
+     const auto& limits = g_props.limits;
+     key.sampler_limit = std::min(limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetSamplers / 5);
+@@ -2952,7 +2948,7 @@
+     for (u32 i = 0; i < 5; ++i) sh[i] = g_shaders.get(x.stage[i].shader);
+     if (!sh[1]) return false;
+     // Stream output comes with a geometry shader, or with what is only a copy of the shader before it.
+-    u32 so = sh[2] && !sh[2]->so.empty() ? x.stage[2].shader : 0;
++    const Shader* so = sh[2] && !sh[2]->so.empty() ? sh[2] : nullptr;
+     // Take the stream from the declaration before eliding a pass-through
+     // geometry shader. Rasterization is independent of the SO target binds.
+     k.raster_stream = sh[2] ? sh[2]->raster_stream : 0;
+@@ -3055,11 +3051,21 @@
+     key[1].link_all = tess || sh[2];
+     key[4].link_all = sh[2] != nullptr;
+     const u32 last_stage = sh[2] ? 2 : tess ? 4 : 1;
+-    key[last_stage].so_id = so;
++    // The DDI object number can be reused after destroying a declaration.
++    // Pass-through SO variants live on the preceding shader, so compare
++    // the components and strides of the live declaration before lookup.
++    if (so) {
++        auto& last = key[last_stage];
++        last.so = so->so;
++        memcpy(last.so_stride, so->so_stride, sizeof last.so_stride);
++    }
+     if (x.instrument && !g_first_pass) {
+         key[0].count_pixels = g_can.fragmentStoresAndAtomics;
+         key[last_stage].capture_position = p_begin_xfb && !so;
+     }
++#ifdef __OHOS__
++    key[2].gs_xfb_block = sh[2] && (so || key[2].capture_position) && g_props.vendorID == 0x19E5;
++#endif
+     key[3].patch = tess ? u8(x.topology - 32) : 0;
+     g_merged = nullptr;
+     if (sh[2] && our_geometry()) {

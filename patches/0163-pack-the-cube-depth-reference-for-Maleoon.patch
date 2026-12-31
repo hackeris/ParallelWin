@@ -1,26 +1,16 @@
-diff --git a/driver/gpu/dxbc.hpp b/driver/gpu/dxbc.hpp
---- a/driver/gpu/dxbc.hpp
-+++ b/driver/gpu/dxbc.hpp
-@@ -115,6 +115,7 @@
- void write_older();
- // Past the end of a typed buffer some GPUs read an alpha of one: shaders look for themselves then.
- void check_buffers();
-+void pack_cube_reference();
- // How many texels fit in one view of a typed buffer: 2 to the power of this.
- void texels_in_view(u32 log2);
- // For a GPU where a pixel cannot be dropped and go on for its neighbours' sake: it ends there.
-diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
 --- a/driver/gpu/dxbc.cpp
 +++ b/driver/gpu/dxbc.cpp
-@@ -8,6 +8,7 @@
+@@ -9,7 +9,8 @@
  namespace dxbc {
  namespace {
  
+-bool g_check_buffers = false, g_kill = false, g_work = false, g_no_clip = false, g_no_cull = false, g_no_geometry = false, g_one_viewport = false;
 +bool g_pack_cube_reference = false;
- bool g_check_buffers = false, g_kill = false, g_work = false, g_no_clip = false, g_no_cull = false;
++bool g_check_buffers = false, g_kill = false, g_work = false, g_no_clip = false, g_no_cull = false;
  u32 g_view_bits = 27;
  
-@@ -1776,6 +1777,11 @@
+ using namespace spv;
+@@ -1979,6 +1980,11 @@
              if (auto i = key_.color_comparisons.find(pair); i != key_.color_comparisons.end())
                  return color_comparison(op, r, i->second, args);
          }
@@ -32,7 +22,7 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
          const int n = op == OpImageDrefGather ? 4 : 1;
          const u32 t = m_.f32(n), base = m_.op(op, t, args);
          const auto i = smp.idx[0].imm;
-@@ -2413,6 +2419,7 @@
+@@ -2815,6 +2821,7 @@
  
  void write_older() { g_spirv = 0x00010400; }
  void check_buffers() { g_check_buffers = true; }
@@ -40,10 +30,19 @@ diff --git a/driver/gpu/dxbc.cpp b/driver/gpu/dxbc.cpp
  void texels_in_view(u32 log2) { g_view_bits = log2; }
  void kill_pixels() { g_kill = true; }
  void clip_in_pixels(bool clip, bool cull) { g_no_clip = clip, g_no_cull = cull; }
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
+--- a/driver/gpu/dxbc.hpp
++++ b/driver/gpu/dxbc.hpp
+@@ -149,6 +149,7 @@
+ void write_older();
+ // Past the end of a typed buffer some GPUs read an alpha of one: shaders look for themselves then.
+ void check_buffers();
++void pack_cube_reference();
+ // How many texels fit in one view of a typed buffer: 2 to the power of this.
+ void texels_in_view(u32 log2);
+ // For a GPU where a pixel cannot be dropped and go on for its neighbours' sake: it ends there.
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -534,6 +534,7 @@
+@@ -565,6 +565,7 @@
      }
  #ifdef __OHOS__
      init_multisample_caps(tell);

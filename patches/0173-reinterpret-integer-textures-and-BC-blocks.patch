@@ -1,27 +1,29 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -533,6 +533,7 @@
+@@ -565,9 +565,8 @@
+         if (o & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) r |= Storage;
          if (d.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) r |= Depth;
          if (p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) r |= Vertex;
-         if (x.block > 1) r &= Sampled | Filtered;
+-        if (x.block > 1 || x.view >= 4) r &= Sampled | Filtered;
+-        if (x.view >= 4) r |= NoBuffers;  // a view of a buffer cannot turn the colours
+-        if (image_format(i).decode == 8) r |= g_header->formats[i - 4] & (Sampled | Filtered);
++        if (x.block > 1) r &= Sampled | Filtered;
 +        if (x.decode) r |= Decoded;
          g_header->formats[i] = r;
          if (x.block > 1 && !(r & Sampled)) log("[gpu] block format %u is missing", i);
      }
-diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
 --- a/driver/umd/main.cpp
 +++ b/driver/umd/main.cpp
-@@ -52,7 +52,7 @@
-     Slice memory;     // a buffer's, a staging or dynamic texture's
+@@ -54,7 +54,7 @@
      Slice shown;      // of a swap chain's last buffer: the frame that is on the screen, as the present has copied it
+     u32 shown_busy;   // the submission that copies it there
      u32 busy;         // the last submission that uses a staging resource
 -    u32 depth_readback;  // the last submission that packs depth and stencil into staging memory
 +    u32 cpu_hazard;  // last GPU transfer or deferred CPU packing touching this staging memory
      u32 mapped;       // which part of a dynamic texture
      Surface* surface;
      UINT opened;      // the kernel's handle, of a texture that another device has made
-@@ -583,6 +583,23 @@
+@@ -592,6 +592,23 @@
          q = r.linear(sub);
          return q.offset + z * q.slice + y / f.block * q.row + x / f.block * f.bytes;
      };
@@ -45,7 +47,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
      Resource::Part q;
      if (to.staging && from.staging) {
          u.c.wait(from.busy);
-@@ -592,18 +609,38 @@
+@@ -601,18 +618,38 @@
          u32 at = offset(from, from_sub, u32(b.left), u32(b.top), u32(b.front), q), dst = offset(to, to_sub, x, y, z, r);
          copy_rows(u.c.at(to.memory) + dst, r.row, r.slice, u.c.at(from.memory) + at, q.row, q.slice, (w + f.block - 1) / f.block * f.bytes, (h + f.block - 1) / f.block, d);
      } else if (to.staging) {

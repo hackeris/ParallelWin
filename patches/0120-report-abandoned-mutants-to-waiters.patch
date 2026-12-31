@@ -1,41 +1,6 @@
-diff --git a/kernel/src/object.hpp b/kernel/src/object.hpp
---- a/kernel/src/object.hpp
-+++ b/kernel/src/object.hpp
-@@ -105,6 +105,7 @@
-     bool abandoned = false;
-     u64 owner_now() const;
-     u32 depth() const;
-+    bool was_abandoned() const;
-     bool drop(u64 tid, i32* before);  // false if the thread does not have it
-     bool waitable() const override { return true; }
-     bool signaled(Thread* t) const override;
-diff --git a/kernel/src/object.cpp b/kernel/src/object.cpp
---- a/kernel/src/object.cpp
-+++ b/kernel/src/object.cpp
-@@ -181,6 +181,7 @@
- 
- u64 Mutant::owner_now() const { return cell ? cell->owner : owner; }
- u32 Mutant::depth() const { return cell ? cell->recursion : recursion; }
-+bool Mutant::was_abandoned() const { return cell ? cell->abandoned : abandoned; }
- 
- bool Mutant::signaled(Thread* t) const {
-     u64 o = owner_now();
-@@ -190,9 +191,11 @@
- void Mutant::consume(Thread* t) {
-     u64 tid = t ? t->tid : 0;
-     if (cell) {
-+        cell->abandoned = false;
-         cell->owner = tid;
-         cell->recursion++;
-     } else {
-+        abandoned = false;
-         owner = tid;
-         ++recursion;
-     }
-diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
-@@ -192,8 +192,7 @@
+@@ -211,8 +211,7 @@
  void unlock() { state().lock.unlock(); }
  u64 my_slot_bit() { return g_slot < 0 ? 0 : 1ull << g_slot; }
  
@@ -45,7 +10,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
      State& s = state();
      while (slots) {
          int i = __builtin_ctzll(slots);
-@@ -202,6 +201,8 @@
+@@ -221,6 +220,8 @@
          futex(&s.slots[i].seq, FUTEX_WAKE, 0x7FFFFFFF);
      }
  }
@@ -54,7 +19,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
  
  void changed(Cell* c) { wake_holders(c->holders); }
  
-@@ -266,6 +267,7 @@
+@@ -285,6 +286,7 @@
              c = new_cell(o->type);
              c->owner = m->owner;
              c->recursion = m->recursion;
@@ -62,7 +27,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
              break;
          }
          case ObjType::Job: {
-@@ -396,7 +398,9 @@
+@@ -417,7 +419,9 @@
              c->abandoned = true;
              wake |= c->holders;
          }
@@ -73,10 +38,9 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
  }
  
  // ---- names --------------------------------------------------------------------------------
-diff --git a/kernel/src/nt/sync.cpp b/kernel/src/nt/sync.cpp
 --- a/kernel/src/nt/sync.cpp
 +++ b/kernel/src/nt/sync.cpp
-@@ -148,6 +148,9 @@
+@@ -147,6 +147,9 @@
      if (path.empty()) {
          if (open_only) return st::OBJECT_PATH_SYNTAX_BAD;
          obj = make();
@@ -86,7 +50,7 @@ diff --git a/kernel/src/nt/sync.cpp b/kernel/src/nt/sync.cpp
      } else {
          std::lock_guard lk(wait_mutex());
          ke::Guard g;
-@@ -276,6 +279,33 @@
+@@ -282,6 +285,33 @@
                                  [] { return std::shared_ptr<Mutant>(); }, true);
  }
  
@@ -120,10 +84,17 @@ diff --git a/kernel/src/nt/sync.cpp b/kernel/src/nt/sync.cpp
  NTSYS(NtReleaseMutant) {
      NTSTATUS s;
      auto m = ref_as<Mutant>(c.arg(0), ObjType::Mutant, s);
-@@ -373,18 +403,25 @@
-         std::optional<ke::Guard> g;
-         if (shared) g.emplace();  // looking and taking are one step for every process
-         auto ready = [&](Object* o) { return !o->waitable() || o->signaled(me); };
+@@ -392,8 +422,34 @@
+             me->alerted = false;
+             return st::ALERTED;
+         }
+-        NTSTATUS result;
+-        if (take_signaled(objs, all, me, result)) return result;
++        bool shared = false;
++        for (auto& o : objs) shared |= o->cell != nullptr;
++        std::optional<ke::Guard> g;
++        if (shared) g.emplace();  // looking and taking are one step for every process
++        auto ready = [&](Object* o) { return !o->waitable() || o->signaled(me); };
 +        // Read abandonment and acquire under the same locks. WaitAll must
 +        // leave every object alone until the whole set is ready.
 +        auto take = [&](Object* o) {
@@ -131,22 +102,54 @@ diff --git a/kernel/src/nt/sync.cpp b/kernel/src/nt/sync.cpp
 +            o->consume(me);
 +            return abandoned ? st::ABANDONED : st::SUCCESS;
 +        };
-         if (all) {
-             bool ok = true;
-             for (auto& o : objs) ok = ok && ready(o.get());
-             if (ok) {
--                for (auto& o : objs) o->consume(me);
--                return st::SUCCESS;
++        if (all) {
++            bool ok = true;
++            for (auto& o : objs) ok = ok && ready(o.get());
++            if (ok) {
 +                NTSTATUS status = st::SUCCESS;
 +                for (auto& o : objs) status |= take(o.get());
 +                return status;
-             }
-         } else {
-             for (size_t i = 0; i < objs.size(); ++i) {
-                 if (ready(objs[i].get())) {
--                    objs[i]->consume(me);
--                    return static_cast<NTSTATUS>(i);
++            }
++        } else {
++            for (size_t i = 0; i < objs.size(); ++i) {
++                if (ready(objs[i].get())) {
 +                    return take(objs[i].get()) + static_cast<NTSTATUS>(i);
-                 }
-             }
-         }
++                }
++            }
++        }
++        g.reset();
+         if (timed) {
+             if (Clock::now() >= deadline) return st::TIMEOUT;
+             waiter.wait(lk, &deadline);
+--- a/kernel/src/object.cpp
++++ b/kernel/src/object.cpp
+@@ -225,6 +225,7 @@
+ 
+ u64 Mutant::owner_now() const { return cell ? cell->owner : owner; }
+ u32 Mutant::depth() const { return cell ? cell->recursion : recursion; }
++bool Mutant::was_abandoned() const { return cell ? cell->abandoned : abandoned; }
+ 
+ bool Mutant::signaled(Thread* t) const {
+     u64 o = owner_now();
+@@ -234,9 +235,11 @@
+ void Mutant::consume(Thread* t) {
+     u64 tid = t ? t->tid : 0;
+     if (cell) {
++        cell->abandoned = false;
+         cell->owner = tid;
+         cell->recursion++;
+     } else {
++        abandoned = false;
+         owner = tid;
+         ++recursion;
+     }
+--- a/kernel/src/object.hpp
++++ b/kernel/src/object.hpp
+@@ -117,6 +117,7 @@
+     bool abandoned = false;
+     u64 owner_now() const;
+     u32 depth() const;
++    bool was_abandoned() const;
+     bool drop(u64 tid, i32* before);  // false if the thread does not have it
+     bool waitable() const override { return true; }
+     bool signaled(Thread* t) const override;

@@ -1,15 +1,15 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -1039,6 +1039,7 @@
+@@ -1135,7 +1135,7 @@
      VkDescriptorSetLayout set = {};
      std::vector<VkDescriptorPoolSize> sizes;
      std::vector<dxbc::Slot> constants;  // in the order of their bindings
+-    VkDescriptorSetLayout fetch = {};   // of a merged shader: its set for the vertices
 +    bool reads_texture[128] = {}, reads_sampler[16] = {};
  };
  struct Shader {
      std::vector<u32> code;
-@@ -1393,6 +1394,8 @@
+@@ -1549,6 +1549,8 @@
      for (auto& x : v->info.slots) {
          b.push_back({x.binding, descriptor_type(x.kind), x.count, VkShaderStageFlags(kStageBits[int(s.stage)]), nullptr});
          if (x.kind == dxbc::Kind::Constants) v->constants.push_back(x);
@@ -18,7 +18,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      }
      VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, u32(b.size()), b.data()};
      VK(vkCreateDescriptorSetLayout(g_dev, &li, nullptr, &v->set));
-@@ -2402,7 +2405,15 @@
+@@ -2732,7 +2734,15 @@
  bool prepare_pipeline() {
      auto& x = *g_ctx;
      static PipelineKey k;
@@ -35,7 +35,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      memset(&k, 0, sizeof k);
      g_pipe = nullptr;
      Shader* sh[5];
-@@ -3842,6 +3853,11 @@
+@@ -4198,6 +4208,11 @@
          auto& s = x.stage[k.stage];
          memcpy(s.textures + k.start, &k + 1, k.count * 4);
          for (u32 i = k.start; i < k.start + k.count; ++i) {
@@ -47,7 +47,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              View* v = g_views.get(s.textures[i]);
              const dxbc::Texels in = v ? v->in : dxbc::Texels{};
              if (in != dxbc::Texels{}) {
-@@ -3850,15 +3866,15 @@
+@@ -4206,15 +4221,15 @@
                  old = in;
              } else if (s.texels.erase(i)) g_rec.pipeline_dirty = true;
          }
@@ -66,7 +66,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                  const auto* s = g_samplers.get(stage.samplers[i]);
                  if (s && s->white) {
                      auto& old = stage.borders[i];
-@@ -3867,7 +3883,6 @@
+@@ -4223,7 +4238,6 @@
                  } else if (stage.borders.erase(i)) g_rec.pipeline_dirty = true;
              }
          }

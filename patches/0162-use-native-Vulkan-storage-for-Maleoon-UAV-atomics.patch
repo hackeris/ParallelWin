@@ -1,4 +1,3 @@
-diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
 --- a/driver/common/protocol.hpp
 +++ b/driver/common/protocol.hpp
 @@ -21,6 +21,8 @@
@@ -10,7 +9,7 @@ diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
  constexpr u32 kDxgiFormats = 192;
  constexpr u8 kSampleCounts = 2 | 4 | 8;
  
-@@ -43,6 +45,7 @@
+@@ -44,6 +46,7 @@
      u8 formats[kDxgiFormats]; // Features of each DXGI format
      u32 sample_caps_version;
      MultisampleCaps samples[kDxgiFormats];
@@ -18,49 +17,9 @@ diff --git a/driver/common/protocol.hpp b/driver/common/protocol.hpp
  };
  static_assert(sizeof(Header) <= kHeader);
  enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, Decoded = 64, Filtered = 128 };
-diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
---- a/driver/umd/main.cpp
-+++ b/driver/umd/main.cpp
-@@ -343,13 +343,23 @@
-     if (r.buffer) {
-         r.bytes = r.width;
-         r.id = u.c.new_id(Buffers);
--        r.memory = u.c.take((r.bytes + 15) & ~15u, r.staging ? Readback : Upload);
--        if (!r.memory) return u.d.error(E_OUTOFMEMORY);
--        if (a->data) memcpy(u.c.at(r.memory), a->data[0].memory, r.bytes);
--        else memset(u.c.at(r.memory), 0, r.bytes);
-+        // Default GPU-writeable buffers have no direct CPU mapping. The
-+        // renderer can keep them in its own memory, just like a texture.
-+        const bool local = (u.c.header().buffer_caps & kLocalUavBuffers) &&
-+                           (r.bind & 0x80) && !a->usage && !a->map;
-+        if (!local || a->data) {
-+            r.memory = u.c.take((r.bytes + 15) & ~15u, r.staging ? Readback : Upload);
-+            if (!r.memory) return u.d.error(E_OUTOFMEMORY);
-+            if (a->data) memcpy(u.c.at(r.memory), a->data[0].memory, r.bytes);
-+            else memset(u.c.at(r.memory), 0, r.bytes);
-+        }
-         auto& k = u.add<BufferCmd>(Op::CreateBuffer);
-         k.id = r.id, k.size_bytes = r.bytes, k.at = r.memory.place(), k.bind = r.bind, k.stride = r.stride;
-+        if (local) k.bind |= kLocalBuffer;
-         u.c.push();
-+        // give() defers reuse until the GPU has consumed the upload.
-+        // UpdateSubresource on these resources uses CopyBuffer, not a rename.
-+        if (local) u.c.give(r.memory), r.memory = {};
-         return;
-     }
-     if (r.dimension == kCube) r.layers = max_u(r.layers, 6);
-@@ -459,6 +469,7 @@
- void WINAPI map(Handle h, Handle o, UINT sub, UINT type, UINT flags, Mapped* m) {
-     Use u(h);
-     auto& r = *static_cast<Resource*>(o.p);
-+    if (r.buffer && !r.memory) return u.d.error(E_INVALIDARG);
-     if (type == 4 || (!r.staging && type != 5)) {  // WRITE_DISCARD: another piece of memory
-         if (!r.staging) {
-             Slice s = u.c.take(r.buffer ? (r.bytes + 15) & ~15u : r.linear_size() + 16, Upload);
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -534,6 +534,10 @@
+@@ -565,6 +565,10 @@
      }
  #ifdef __OHOS__
      init_multisample_caps(tell);
@@ -71,7 +30,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  #else
      auto s = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
      g_header->max_samples = s & 0xE;
-@@ -1025,12 +1029,28 @@
+@@ -1121,12 +1125,28 @@
      u32 depth(u32 mip) const { return std::max(1u, is.depth >> mip); }
      VkExtent3D extent(u32 mip) const { return {width(mip), height(mip), depth(mip)}; }
  };
@@ -100,7 +59,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      dxbc::Texels in;
      VkImageView view = {};
      std::vector<VkBufferView> texels;
-@@ -1310,7 +1330,7 @@
+@@ -1435,7 +1455,7 @@
  
  Buffer* use_buffer(u32 id, bool written = false) {
      Buffer* b = g_buffers.get(id);
@@ -109,7 +68,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      return b;
  }
  
-@@ -2191,9 +2211,53 @@
+@@ -2470,9 +2490,53 @@
      return v.snorm_view != VK_NULL_HANDLE;
  }
  
@@ -163,7 +122,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      Format f = format_of(c.format);
      v->type = f.type;
      v->format = f.color;
-@@ -2231,7 +2295,7 @@
+@@ -2510,7 +2574,7 @@
      u64 at = b->at.offset + u64(v.is.first - v.in.prefix) * bytes, left = u64(std::max(1u, v.is.count)) + v.in.prefix;
      for (VkBufferView& x : v.texels) {
          const u64 n = std::min(left, most);
@@ -172,7 +131,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          if (VkResult r = vkCreateBufferView(g_dev, &i, nullptr, &x)) {
              log("[gpu] a buffer view of format %u cannot be made (%d)", v.is.format, r);
              x = {};
-@@ -2312,7 +2376,7 @@
+@@ -2591,7 +2655,7 @@
      bool same = !s.dirty && s.set_for == v;
      for (auto& c : v->constants) {
          Buffer* b = use_buffer(s.constants[c.slot]);
@@ -181,7 +140,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          offsets[n] = b ? b->at.offset + s.constants_at[c.slot] : 0;
          if (same && buffers[n] != s.set_buffers[n]) same = false;
          ++n;
-@@ -2329,10 +2393,12 @@
+@@ -2608,10 +2672,12 @@
              u32 cb = 0;
              for (auto& x : v->info.slots) {
                  VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.set, x.binding, 0, 1, descriptor_type(x.kind)};
@@ -198,7 +157,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                      d.pBufferInfo = &bi.back();
                  };
                  View* view = nullptr;
-@@ -2382,11 +2448,13 @@
+@@ -2661,11 +2727,13 @@
                  case dxbc::Kind::RwBuffer: {
                      Buffer* b = view && view->is.dimension == dxbc::Buffer ? g_buffers.get(view->is.resource) : nullptr;
                      u32 unit = !b ? 0 : (view->is.flags & 1) ? 4 : b->stride ? b->stride : 4;
@@ -214,7 +173,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                  case dxbc::Kind::Statistics: {
                      const auto& counter = g_counting[StatisticsPool]->measured->pixels;
                      bi.push_back({counter.buffer, counter.offset, 8});
-@@ -2706,7 +2774,7 @@
+@@ -3030,7 +3098,7 @@
                  b[n] = g_stepped[n].buffer, o[n] = 0, stride[n] = v.stride, ++n;
                  continue;
              }
@@ -223,7 +182,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              o[n] = q ? q->at.offset + v.offset : 0;
              stride[n++] = q ? v.stride : 0;
          }
-@@ -2717,7 +2785,7 @@
+@@ -3041,7 +3109,7 @@
          vkCmdBindVertexBuffers2(g_cmd, 0, n, b, o, nullptr, stride);
      }
      if (Buffer* q = use_buffer(x.index))
@@ -232,7 +191,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      g_rec.vertices = false;
  }
  
-@@ -2832,7 +2900,7 @@
+@@ -3156,7 +3224,7 @@
              if (begin < end && end - begin <= 8u << 20) {
                  // Copy commands start at a DWORD even for a 16-bit index.
                  const u64 aligned = begin & ~3ULL;
@@ -241,7 +200,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                                                     ((end + 3) & ~3ULL) - aligned);
                  d.indices = reinterpret_cast<const u8*>(data) + (begin - aligned);
                  d.index_size = size, d.index_bytes = end - begin;
-@@ -2908,7 +2976,7 @@
+@@ -3232,7 +3300,7 @@
              if (Buffer* q = use_buffer(x.streams.buffer[i], true)) {
                  track(x.streams.counter[i], 4, true);
                  if (n != i) break;
@@ -250,7 +209,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
                  o[n] = q->at.offset;
                  z[n] = q->size;
                  c[n] = g_arenas[x.streams.counter[i].arena].buffer;
-@@ -2997,7 +3065,7 @@
+@@ -3321,7 +3389,7 @@
          if (!any) outside();
          any = true;
          VkBuffer b = scratch(u64(first + count) * v.stride, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT).first;
@@ -259,7 +218,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_stepped[at].buffer = b;
      }
      if (any) g_dirty = g_rec.vertices = true;
-@@ -3820,7 +3888,7 @@
+@@ -4143,7 +4211,7 @@
      const u32 unit = raw ? 4 : structured ? b->stride : f.bytes;
      const u64 first = u64(view.first) * unit, size = u64(view.count) * unit;
      if (!size || first > b->size || size > b->size - first) return;
@@ -268,7 +227,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      const u64 offset = b->at.offset + first;
      const bool aligned = !((offset | size) & 3);
      // Raw and structured clears repeat the first DWORD, even across a
-@@ -4004,7 +4072,11 @@
+@@ -4327,7 +4395,11 @@
      case Op::CreateBuffer: {
          auto& k = as<BufferCmd>(c);
          auto b = std::make_shared<Buffer>();
@@ -281,7 +240,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_buffers[k.id] = b;
          break;
      }
-@@ -4026,6 +4098,7 @@
+@@ -4349,6 +4421,7 @@
          if (auto v = g_views[id]) {
              if (v->signed8) end_rendering();
              g_views[id] = nullptr;
@@ -289,7 +248,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              later([v] {
                  if (v->view) vkDestroyImageView(g_dev, v->view, nullptr);
                  if (v->snorm_view) vkDestroyImageView(g_dev, v->snorm_view, nullptr);
-@@ -4141,7 +4214,7 @@
+@@ -4465,7 +4538,7 @@
          sync_range(src, k.bytes, true);
          sync_range(dst, k.bytes, true);
          VkBufferCopy r{src.offset, dst.offset, k.bytes};
@@ -298,7 +257,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          if (g_arenas[dst.arena].cached) g_now->read_at.push_back(dst), g_now->read_size.push_back(k.bytes);
          g_dirty = true;
          break;
-@@ -4247,12 +4320,8 @@
+@@ -4571,12 +4644,8 @@
          }
          x.targets = k;
          for (u32 i = 0; i < k.uav_count; ++i)
@@ -313,7 +272,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_rec.pipeline_dirty = g_rec.state = true;
          break;
      }
-@@ -4261,12 +4330,8 @@
+@@ -4585,12 +4654,8 @@
          x.compute = k;
          x.stage[5].dirty = true;
          for (u32 i = 0; i < k.count; ++i)
@@ -328,16 +287,29 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          break;
      }
      case Op::Viewports: x.viewports = as<ViewportsCmd>(c); g_rec.state = true; break;
-@@ -4359,7 +4424,7 @@
+@@ -4683,20 +4748,7 @@
          Buffer* b = use_buffer(k.buffer);
          if (g_dirty) end_rendering();
          if (!b) break;
 -        VkBuffer q = g_arenas[b->at.arena].buffer;
+-        if (makes_geometry()) {
+-            flush_and_wait();
+-            Place at{b->at.arena, u32(b->at.offset + k.offset)};
+-            u32 v[5] = {};
+-            sync_range(at, k.indexed ? 20 : 16, false);
+-            memcpy(v, g_arenas[at.arena].map + at.offset, k.indexed ? 20 : 16);
+-            DrawCmd d{};
+-            d.count = v[0], d.instances = v[1], d.start = v[2];
+-            if (k.indexed) d.base = int32_t(v[3]), d.first_instance = v[4];
+-            else d.first_instance = v[3];
+-            draw_vertices(d, k.indexed);
+-            break;
+-        }
 +        VkBuffer q = b->vk();
          draw([&] {
              if (k.indexed) vkCmdDrawIndexedIndirect(g_cmd, q, b->at.offset + k.offset, 1, 20);
              else vkCmdDrawIndirect(g_cmd, q, b->at.offset + k.offset, 1, 16);
-@@ -4393,8 +4458,8 @@
+@@ -4730,8 +4782,8 @@
      case Op::DispatchIndirect: {
          auto& k = as<IndirectCmd>(c);
          Buffer* b = use_buffer(k.buffer);
@@ -348,7 +320,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
              g_dirty = true;
          }
          break;
-@@ -4404,10 +4469,15 @@
+@@ -4741,10 +4793,15 @@
          Buffer* b = g_buffers.get(k.to);
          if (!b || !k.counter.arena) break;
          outside();
@@ -368,3 +340,41 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_dirty = true;
          break;
      }
+--- a/driver/umd/main.cpp
++++ b/driver/umd/main.cpp
+@@ -350,13 +350,23 @@
+     if (r.buffer) {
+         r.bytes = r.width;
+         r.id = u.c.new_id(Buffers);
+-        r.memory = u.c.take((r.bytes + 15) & ~15u, r.staging ? Readback : Upload);
+-        if (!r.memory) return u.d.error(E_OUTOFMEMORY);
+-        if (a->data) memcpy(u.c.at(r.memory), a->data[0].memory, r.bytes);
+-        else memset(u.c.at(r.memory), 0, r.bytes);
++        // Default GPU-writeable buffers have no direct CPU mapping. The
++        // renderer can keep them in its own memory, just like a texture.
++        const bool local = (u.c.header().buffer_caps & kLocalUavBuffers) &&
++                           (r.bind & 0x80) && !a->usage && !a->map;
++        if (!local || a->data) {
++            r.memory = u.c.take((r.bytes + 15) & ~15u, r.staging ? Readback : Upload);
++            if (!r.memory) return u.d.error(E_OUTOFMEMORY);
++            if (a->data) memcpy(u.c.at(r.memory), a->data[0].memory, r.bytes);
++            else memset(u.c.at(r.memory), 0, r.bytes);
++        }
+         auto& k = u.add<BufferCmd>(Op::CreateBuffer);
+         k.id = r.id, k.size_bytes = r.bytes, k.at = r.memory.place(), k.bind = r.bind, k.stride = r.stride;
++        if (local) k.bind |= kLocalBuffer;
+         u.c.push();
++        // give() defers reuse until the GPU has consumed the upload.
++        // UpdateSubresource on these resources uses CopyBuffer, not a rename.
++        if (local) u.c.give(r.memory), r.memory = {};
+         return;
+     }
+     if (r.dimension == kCube) r.layers = max_u(r.layers, 6);
+@@ -468,6 +478,7 @@
+ void WINAPI map(Handle h, Handle o, UINT sub, UINT type, UINT flags, Mapped* m) {
+     Use u(h);
+     auto& r = *static_cast<Resource*>(o.p);
++    if (r.buffer && !r.memory) return u.d.error(E_INVALIDARG);
+     if (type == 4 || (!r.staging && type != 5)) {  // WRITE_DISCARD: another piece of memory
+         if (!r.staging) {
+             Slice s = u.c.take(r.buffer ? (r.bytes + 15) & ~15u : r.linear_size() + 16, Upload);

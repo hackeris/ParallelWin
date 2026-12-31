@@ -1,8 +1,6 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
-index 7727b5c..14ee208 100644
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -3977,6 +3977,16 @@ void probe() {
+@@ -4707,6 +4707,16 @@
  
  }  // namespace
  
@@ -17,18 +15,17 @@ index 7727b5c..14ee208 100644
 +#endif
 +
  int main(int argc, char** argv) {
-     prctl(PR_SET_NAME, "pntgpu");
      g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
-diff --git a/kernel/src/spawn.cpp b/kernel/src/spawn.cpp
-index b8be337..cd8360f 100644
+ #ifdef __APPLE__
 --- a/kernel/src/spawn.cpp
 +++ b/kernel/src/spawn.cpp
-@@ -613,12 +613,11 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds,
+@@ -618,12 +618,11 @@
      return n == sizeof(pid) ? pid : -1;
  }
  int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds, g_child_args); }
 -int spawn_gpu(const std::vector<int>& fds, bool opengl) {
- #ifdef __OHOS__
+-#ifdef __OHOS__
++#ifdef __OHOS__
 +static int launch_graphics(const std::vector<int>& fds, char command) {
      if (!gpu_available() || fds.size() != 3) return -1;
      int pair[2];
@@ -37,7 +34,7 @@ index b8be337..cd8360f 100644
      const bool sent = send_fds(win32k::kGpuLauncherFd, &command, sizeof(command), {pair[1], fds[0], fds[1], fds[2]});
      ::close(pair[1]);
      int32_t pid = -1;
-@@ -628,6 +627,12 @@ int spawn_gpu(const std::vector<int>& fds, bool opengl) {
+@@ -633,6 +632,12 @@
      }
      ::close(pair[0]);
      return pid;
@@ -50,7 +47,7 @@ index b8be337..cd8360f 100644
  #else
      if (opengl) return -1;
      return request(Request::Gpu, fds, g_child_args);
-@@ -663,8 +668,7 @@ int spawn_vulkan(const std::vector<int>& fds) {
+@@ -668,8 +673,7 @@
  
  int spawn_gpu_info(const std::vector<int>& fds) {
  #ifdef __OHOS__

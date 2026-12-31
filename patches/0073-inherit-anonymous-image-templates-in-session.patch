@@ -8,10 +8,24 @@
  
  #include "fs.hpp"
  
-@@ -422,14 +423,40 @@
+@@ -429,20 +430,30 @@
      return out;
  }
  
+-#endif
+-
+-#ifdef __x86_64__
+-// Two of Windows' numbers are calls of Linux that no filter keeps from it: uretprobe (335, since 6.11) and uprobe (336, since 6.18). With
+-// one more bit, which cpu_service does not look at, they are none of Linux'.
+-static void keep_from_linux(u8* image, const ImageInfo& img) {
+-    static constexpr u8 kStart[] = {0x4C, 0x8B, 0xD1, 0xB8};  // mov r10, rcx; mov eax, number
+-    for (auto& s : img.sections) {
+-        if (!runs_code(s) || s.va >= img.size_of_image) continue;
+-        u8 *at = image + s.va, *end = at + std::min(s.vsize, img.size_of_image - s.va);
+-        for (; (at = std::search(at, end, std::begin(kStart), std::end(kStart))) != end; ++at)
+-            if (end - at >= 8)
+-                if (const u32 number = rd<u32>(at + 4); number == 335 || number == 336) at[6] = 1;
+-    }
 +static u32 raw_image_size(const ImageInfo& img, const ImageInfo::Sec& section) {
 +    const u32 aligned = section.vsize ? static_cast<u32>(align_up(section.vsize, 0x200)) : section.raw_size;
 +    return std::min({section.raw_size, aligned, img.size_of_image - std::min(section.va, img.size_of_image)});
@@ -36,12 +50,10 @@
 +        if (raw && section.raw_off) ranges.push_back({section.va, section.raw_off, raw});
 +    }
 +    return ranges;
-+}
-+#endif
-+
- // The image as it is in memory, into writable zeros, but for the address it is at. `pieces` is what has to follow it
- // (oldcpu.hpp), from its last page on.
- static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
+ }
+ #endif
+ 
+@@ -452,8 +463,7 @@
      const ImageInfo& img = sec.img;
      if (!read_image_bytes(sec.fd, image, std::min<u32>(img.size_of_headers, img.file_size), 0)) return false;
      for (auto& sc : img.sections) {
@@ -51,7 +63,7 @@
          if (!raw || !sc.raw_off) continue;
          u8* start = image + sc.va;
  #ifdef __OHOS__
-@@ -766,6 +793,7 @@
+@@ -803,6 +813,7 @@
  
  void images_init(const std::string& root, bool tidy) {
  #ifdef __OHOS__
@@ -59,7 +71,7 @@
      const char* enabled = std::getenv("POCKETNT_SHARED_IMAGES");
      if (!enabled || *enabled != '1') return;
  #endif
-@@ -824,7 +852,23 @@
+@@ -861,7 +872,23 @@
          if (!nt_success(s)) return s;
      }
      StartupSpan layout("image-layout", count, file);
@@ -84,7 +96,7 @@
          std::memcpy(gp<void>(at), apart.get(), img.size_of_image);
          if (behind) std::memcpy(gp<u8>(at) + align_up(img.size_of_image, kPage), pieces.data(), pieces.size() * 4);
          apart.reset();
-@@ -833,6 +877,9 @@
+@@ -870,6 +897,9 @@
          return st::INVALID_IMAGE_FORMAT;
      }
      layout.finish();
@@ -421,7 +433,7 @@
  bool decode_spec(const std::string& data, BootSpec& s);
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -655,6 +655,22 @@
+@@ -749,6 +749,22 @@
  }
  
  #ifdef __OHOS__

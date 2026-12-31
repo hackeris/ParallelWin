@@ -1,4 +1,3 @@
-diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
 --- a/driver/common/vk_protocol.hpp
 +++ b/driver/common/vk_protocol.hpp
 @@ -16,7 +16,7 @@
@@ -57,7 +56,7 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
  
  struct Record {
      RecordOp op;
-@@ -1001,6 +1031,7 @@
+@@ -1206,6 +1236,7 @@
      case Op::FenceArray:
      case Op::PipelineObjects:
      case Op::CreateComputePipeline:
@@ -65,7 +64,7 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
      case Op::Descriptors: return 0;  // control-channel queries only
      case Op::Pad: return sizeof(Command);
      case Op::Ping:
-@@ -1120,7 +1151,9 @@
+@@ -1339,7 +1370,9 @@
      u32 max_framebuffer_height;
      u32 framebuffer_color_samples, framebuffer_depth_samples, framebuffer_stencil_samples, framebuffer_empty_samples;
      u32 sampled_color_samples, sampled_integer_samples, sampled_depth_samples, sampled_stencil_samples;
@@ -76,7 +75,7 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
      u32 discrete_queue_priorities;
      float point_size_granularity;
      float line_width_granularity;
-@@ -1131,7 +1164,7 @@
+@@ -1350,7 +1383,7 @@
      u64 optimal_buffer_copy_row_pitch_alignment;
      u64 non_coherent_atom_size;
  };
@@ -85,7 +84,7 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
  
  struct DescriptorLimitsPayload {
      u32 max_image_dimension_cube;
-@@ -1177,7 +1210,7 @@
+@@ -1396,7 +1429,7 @@
      DescriptorLimitsPayload descriptors;
      ComputeLimits compute;
  };
@@ -94,7 +93,6 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
  
  struct QueueFamilyPropsPayload {
      u32 queue_flags;
-diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
 --- a/driver/vulkan/icd_dll.cpp
 +++ b/driver/vulkan/icd_dll.cpp
 @@ -39,6 +39,7 @@
@@ -122,7 +120,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  
  VkResult VKAPI_CALL pnt_vkCreateSemaphore(VkInstance device, const void*, const void*, uint64_t* pSemaphore) {
      if (!device || !pSemaphore) return VK_ERROR_INITIALIZATION_FAILED;
-@@ -1425,6 +1429,22 @@
+@@ -1944,6 +1948,22 @@
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDevice);
      if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetDeviceProcAddr);
@@ -145,8 +143,6 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      if (std::strcmp(name, "vkCreatePipelineCache") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreatePipelineCache);
      if (std::strcmp(name, "vkDestroyPipelineCache") == 0)
-diff --git a/driver/vulkan/icd_queries.hpp b/driver/vulkan/icd_queries.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/icd_queries.hpp
 @@ -0,0 +1,100 @@
@@ -250,10 +246,9 @@ new file mode 100644
 +    static_cast<CommandObject*>(cmd)->append(pntvk::RecordOp::CopyQueryPoolResults,
 +                                            pntvk::QueryCopy{pool, dst, offset, stride, first, count, flags, 0});
 +}
-diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
 --- a/driver/vulkan/main.cpp
 +++ b/driver/vulkan/main.cpp
-@@ -169,6 +169,7 @@
+@@ -191,6 +191,7 @@
  #include "submission.hpp"
  #include "pipeline_cache.hpp"
  #include "compute.hpp"
@@ -261,15 +256,15 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
  
  struct VulkanDaemon final : ControlHandler, Backend {
      Header* header = nullptr;
-@@ -193,6 +194,7 @@
+@@ -215,6 +216,7 @@
      DescriptorResources descriptors;
      SubmissionDecoder submit_decoder;
      PipelineObjects pipeline_objects;
 +    QueryPools queries;
      HandleTable<PipelineState> pipelines;
      HandleTable<CommandBufferState> command_buffers;
-     u32 next_mem_id = 1;
-@@ -521,6 +523,10 @@
+     HandleTable<SurfaceState> surfaces;
+@@ -608,6 +610,10 @@
              p.graphics.viewport_sub_pixel_bits = limits.viewportSubPixelBits;
              p.graphics.max_framebuffer_width = limits.maxFramebufferWidth;
              p.graphics.max_framebuffer_height = limits.maxFramebufferHeight;
@@ -280,7 +275,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              p.graphics.max_sample_mask_words = std::min(2u, limits.maxSampleMaskWords);
              p.graphics.framebuffer_color_samples = sample_counts(limits, limits.framebufferColorSampleCounts);
              p.graphics.framebuffer_depth_samples = sample_counts(limits, limits.framebufferDepthSampleCounts);
-@@ -552,6 +558,7 @@
+@@ -641,6 +647,7 @@
              p.queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT;
              if (st->compute()) p.queue_flags |= VK_QUEUE_COMPUTE_BIT;
              p.queue_count = 1;
@@ -288,7 +283,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              p.min_image_transfer_granularity[0] = st->queue.minImageTransferGranularity.width;
              p.min_image_transfer_granularity[1] = st->queue.minImageTransferGranularity.height;
              p.min_image_transfer_granularity[2] = st->queue.minImageTransferGranularity.depth;
-@@ -671,6 +678,7 @@
+@@ -767,6 +774,7 @@
                  for (auto& p : command_pools.take_if(owned)) vkDestroyCommandPool(p->device, p->pool, nullptr);
                  for (auto& pl : pipelines.take_if(owned)) vkDestroyPipeline(pl->device, pl->pipeline, nullptr);
                  for (auto& lo : pipeline_layouts.take_if(owned)) vkDestroyPipelineLayout(lo->device, lo->layout, nullptr);
@@ -296,7 +291,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
                  st->scratch.destroy(st->device);
                  descriptors.destroy_device(dh);
                  pipeline_objects.destroy_device(dh);
-@@ -716,6 +724,7 @@
+@@ -812,6 +820,7 @@
              std::memcpy(out.data(), &res, sizeof(res));
              return 0;
          }
@@ -304,8 +299,6 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          case Op::PipelineObjects: return pipeline_objects.control(*this, {in, in_size}, out);
          case Op::CreateShaderModule: {
              if (in_size < sizeof(CreateShaderModuleReq)) return -1;
-diff --git a/driver/vulkan/queries.hpp b/driver/vulkan/queries.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/queries.hpp
 @@ -0,0 +1,168 @@
@@ -477,7 +470,6 @@ new file mode 100644
 +        }
 +    }
 +};
-diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
 --- a/driver/vulkan/recording.hpp
 +++ b/driver/vulkan/recording.hpp
 @@ -151,7 +151,7 @@
@@ -502,7 +494,6 @@ diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
          case RecordOp::SetStencilCompareMask:
          case RecordOp::SetStencilWriteMask:
          case RecordOp::SetStencilReference: {
-diff --git a/driver/vulkan/transfer_scratch.hpp b/driver/vulkan/transfer_scratch.hpp
 --- a/driver/vulkan/transfer_scratch.hpp
 +++ b/driver/vulkan/transfer_scratch.hpp
 @@ -1,3 +1,10 @@

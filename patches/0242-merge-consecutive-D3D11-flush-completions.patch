@@ -1,10 +1,24 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -1424,6 +1424,16 @@
+@@ -1512,21 +1512,14 @@
      for (u32 i = 0; i < (q.type == QueryType::Statistics ? 11u : 2u); ++i) out->value[i] = sum[i];
  }
  
+-// Programs have depth of 24 bits in their memory, and stencil or nothing in the other 8. Where the GPU has 32 bits instead, as a floating
+-// point number, they are converted there: after they are read, or before the GPU gets them, and then back.
+-void convert(const Depths& d, bool to_float) {
+-    for (u32 z = 0; z < d.d; ++z)
+-        for (u32 y = 0; y < d.h; ++y) {
+-            u8* row = g_arenas[d.at.arena].map + d.at.offset + z * d.slice_pitch + y * d.row_pitch;
+-            for (u32 x = 0; x < d.w; ++x, row += 4) {
+-                u32 v;
+-                float f;
+-                memcpy(&v, row, 4);
+-                if (to_float) f = float((v & 0xFFFFFF) / 16777215.0), memcpy(&v, &f, 4);
+-                else memcpy(&f, row, 4), v = u32(std::lround(double(std::clamp(f, 0.f, 1.f)) * 16777215.0));
+-                memcpy(row, &v, 4);
+-            }
+-        }
 +// Publish after all readbacks, cache maintenance and query counters. An
 +// event ending without GPU work still needs a serial for GetData and the
 +// kernel's fence waiters. Always publish under g_mu, in submission order.
@@ -13,12 +27,10 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 +    g_header->completed = serial;
 +    std::atomic_thread_fence(std::memory_order_seq_cst);
 +    if (g_header->waiting) wake(&g_header->completed);
-+}
-+
+ }
+ 
  void completion_thread() {
-     for (;;) {
-         Submission* s;
-@@ -1454,13 +1464,8 @@
+@@ -1559,13 +1552,8 @@
          s->page = {};
          s->statistics_bytes = 0;
          for (auto& q : s->queries) finish_query(q);
@@ -33,9 +45,9 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          g_running.pop_front();
          g_idle.push_back(s);
          g_cv.notify_all();
-@@ -3857,6 +3862,25 @@
+@@ -4159,6 +4147,25 @@
+ }
  
- u32 g_flushed = 0;  // the serial of the last submission
  
 +// Only consecutive guest Flush commands (ignoring ring padding) qualify.
 +// A draw-free batch may still have transfers, queries or deferred deletes.
@@ -59,7 +71,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  void flush(u32 serial, bool signal_guest = true) {
      if (g_batch.draws) g_batch.eligible = false;  // at most one early submission per frame
      g_flushed = serial;
-@@ -4871,10 +4895,17 @@
+@@ -5173,10 +5180,17 @@
      // indefinitely. Break only between commands, using the previous serial
      // so this internal submission cannot signal a guest fence early.
      if (g_now->statistics_bytes >= 8u << 20 && c->op != Op::Flush) flush(g_flushed);

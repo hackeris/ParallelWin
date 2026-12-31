@@ -1,8 +1,6 @@
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 0c4ae67..86f3205 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -426,7 +426,20 @@ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
+@@ -454,7 +454,20 @@
      for (auto& sc : img.sections) {
          u32 raw = std::min<u32>(sc.raw_size, sc.vsize ? static_cast<u32>(align_up(sc.vsize, 0x200)) : sc.raw_size);
          raw = std::min<u32>(raw, img.size_of_image - std::min(sc.va, img.size_of_image));
@@ -23,4 +21,4 @@ index 0c4ae67..86f3205 100644
 +        if (!read_image_bytes(sec.fd, start, raw, sc.raw_off)) return false;
      }
      make_changes(image, img.size_of_image, img.changes);
-     if (no_atomics() && img.wide) {
+ #ifdef __x86_64__

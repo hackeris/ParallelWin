@@ -1,52 +1,84 @@
-diff --git a/kernel/src/hostinfo.hpp b/kernel/src/hostinfo.hpp
+--- a/kernel/src/hostinfo.cpp
++++ b/kernel/src/hostinfo.cpp
+@@ -98,7 +98,7 @@
+ 
+ }  // namespace
+ 
+-// Where Android does not say how busy the processors are: what this app's processes used, which are all that it sees.
++// Where host CPU totals are unavailable, count the Windows session's usage.
+ // Counted on, so that it does not go back when one ends.
+ static CpuTimes used_here() {
+     static std::mutex mu;
+@@ -106,18 +106,18 @@
+     static CpuTimes sum;
+     std::lock_guard lk(mu);
+     std::map<int, std::pair<u64, u64>> now;
+-    if (DIR* d = opendir("/proc")) {
+-        while (dirent* e = readdir(d)) {
++    {
++        ke::Guard guard;
++        for (const auto* process : ke::processes()) {
+             HostProcess h;
+-            const int pid = atoi(e->d_name);
+-            if (!pid || !host_process(pid, h, false, HP_STAT)) continue;
++            const int pid = process->host_pid;
++            if (!ke::process_snapshot(pid, h, false)) continue;
+             auto was = before.find(pid);
+             const bool same = was != before.end() && h.user >= was->second.first && h.kernel >= was->second.second;
+             sum.user += h.user - (same ? was->second.first : 0);
+             sum.kernel += h.kernel - (same ? was->second.second : 0);
+             now[pid] = {h.user, h.kernel};
+         }
+-        closedir(d);
+     }
+     before = std::move(now);
+     return sum;
+@@ -348,6 +348,7 @@
+ }
+ 
+ bool host_process(int pid, HostProcess& out, bool with_threads, u32 fields) {
++    if (pid != getpid()) return ke::process_snapshot(pid, out, with_threads && (fields & HP_THREADS));
+     char state;
+     char path[64], buf[4096];
+     bool any = false;
+@@ -415,6 +416,17 @@
+ }
+ 
+ bool host_thread(int host_pid, u64 win_tid, HostThread& out) {
++    if (host_pid != getpid()) {
++        HostProcess p;
++        if (ke::process_snapshot(host_pid, p, true)) {
++            for (const auto& t : p.threads) {
++                if (t.tid != win_tid) continue;
++                out = t;
++                return true;
++            }
++        }
++        return false;
++    }
+     char path[64], buf[1024], state;
+     const int tid = static_cast<int>(win_tid / 8);
+     if (!tid) return false;
 --- a/kernel/src/hostinfo.hpp
 +++ b/kernel/src/hostinfo.hpp
-@@ -18,11 +18,13 @@
-     u64 user = 0, kernel = 0, created = 0;
+@@ -19,14 +19,13 @@
      bool running = false;
+     u64 cpu = 0;  // both together; exact for this process' own
  };
--struct HostProcess {
+-struct HostUsage {
+-    u64 user = 0, kernel = 0, created = 0;  // 100 ns, in steps of 10 ms; created: a system time
+-    u64 cpu = 0;                            // both together, exact
 +struct ProcessUsage {
-     u64 user = 0, kernel = 0, created = 0;  // 100 ns; created: a system time
++    u64 user = 0, kernel = 0, created = 0;  // 100 ns; created: a system time
      u64 virtual_size = 0, working_set = 0, private_size = 0;
      u64 read_ops = 0, write_ops = 0, read_bytes = 0, write_bytes = 0;
      u32 faults = 0, handles = 0;
-+};
+ };
+-struct HostProcess : HostUsage {
 +struct HostProcess : ProcessUsage {
      std::vector<HostThread> threads;
  };
  // Bytes that programs can still have; includes what Linux only caches.
-diff --git a/kernel/src/ke.hpp b/kernel/src/ke.hpp
---- a/kernel/src/ke.hpp
-+++ b/kernel/src/ke.hpp
-@@ -13,6 +13,7 @@
- #include <string>
- #include <vector>
- 
-+#include "hostinfo.hpp"
- #include "image.hpp"
- #include "object.hpp"
- #include "spawn.hpp"
-@@ -130,7 +131,8 @@
- u32 mail_seen();
- void wait_mail(u32 seen, const std::chrono::steady_clock::time_point* deadline);  // no lock held
- u64 my_slot_bit();
--// Mutants a thread that ended still had.
-+// Track Windows threads and release their abandoned mutants on exit.
-+void thread_started(u64 tid);
- void thread_ended(u64 tid);
- 
- // Named objects, for all processes. Guard held.
-@@ -164,6 +166,8 @@
- void adopt_process(u64 pid, const std::shared_ptr<Process>& p);
- std::vector<Cell*> processes();  // Guard held
- u64 process_of_thread(u64 tid);
-+// A snapshot of a member of this session. Only the owning process reads its /proc files.
-+bool process_snapshot(int host_pid, HostProcess& out, bool threads);
- 
- // ---- objects on the way between processes ----
- 
-diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
 --- a/kernel/src/ke.cpp
 +++ b/kernel/src/ke.cpp
 @@ -45,6 +45,13 @@
@@ -63,7 +95,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
  };
  
  struct State {
-@@ -370,8 +377,17 @@
+@@ -391,8 +398,17 @@
      drop(c, my_slot_bit());
  }
  
@@ -81,7 +113,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
      u64 wake = 0;
      for (Cell* c = state().cells; c; c = c->next)
          if (c->type == ObjType::Mutant && c->owner == tid) {
-@@ -444,6 +460,10 @@
+@@ -465,6 +481,10 @@
      if (g_slot < 0) fatal("too many processes in the session");
      Slot& me = s.slots[g_slot];
      me.host_pid = getpid();
@@ -92,7 +124,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
      Cell* c = new_cell(ObjType::Process);
      c->pid = static_cast<u64>(getpid()) * 8;
      c->host_pid = getpid();
-@@ -453,12 +473,16 @@
+@@ -474,12 +494,16 @@
      adopt(c, process_ref());
  }
  
@@ -108,9 +140,9 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
 -    u64 bit = my_slot_bit(), pid = static_cast<u64>(getpid()) * 8, wake = 0;
 +    u64 bit = my_slot_bit(), wake = 0;
      me.process->exit_status = status;
+     keep_usage(me.process);
      leave_jobs(me.process);
-     // Threads that are still running may use a cell once more; the memory is not theirs any longer,
-@@ -466,7 +490,7 @@
+@@ -488,7 +512,7 @@
      for (Cell *c = s.cells, *next; c; c = next) {
          next = c->next;
          if (!(c->holders & bit)) continue;
@@ -119,7 +151,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
              c->owner = 0;
              c->recursion = 0;
              c->abandoned = true;
-@@ -474,6 +498,7 @@
+@@ -496,6 +520,7 @@
          wake |= c->holders;
          drop(c, bit);
      }
@@ -127,7 +159,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
      me.process = nullptr;
      me.host_pid = 0;
      g_slot = -1;
-@@ -511,7 +536,7 @@
+@@ -536,7 +561,7 @@
          for (Cell *c = state().cells, *next; c; c = next) {
              next = c->next;
              if (!(c->holders & bit)) continue;
@@ -136,7 +168,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
                  c->owner = 0;
                  c->recursion = 0;
                  c->abandoned = true;
-@@ -519,6 +544,7 @@
+@@ -544,6 +569,7 @@
              wake |= c->holders;
              drop(c, bit);
          }
@@ -144,7 +176,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
          s.process = nullptr;
          s.host_pid = 0;
          wake_holders(wake & ~bit);
-@@ -559,16 +585,46 @@
+@@ -584,16 +610,46 @@
  }
  
  u64 process_of_thread(u64 tid) {
@@ -201,7 +233,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
  }
  
  // ---- objects on the way -------------------------------------------------------------------
-@@ -927,8 +983,9 @@
+@@ -965,8 +1021,9 @@
      }
  }
  
@@ -212,7 +244,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
      for (;;) {
          u32 seen = seq->load();
          {
-@@ -936,6 +993,7 @@
+@@ -974,6 +1031,7 @@
              alpc_announce();
              wake_shared();
          }
@@ -220,7 +252,7 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
          while (seq->load() == seen) futex(seq, FUTEX_WAIT, seen);
      }
  }
-@@ -974,7 +1032,9 @@
+@@ -1014,7 +1072,9 @@
      if (s < 0 || ::bind(s, reinterpret_cast<sockaddr*>(&a), n) != 0 || ::listen(s, 16) != 0)
          fatal("ke: cannot listen for other processes: %s", strerror(errno));
      std::thread(listen_loop, s).detach();
@@ -231,27 +263,41 @@ diff --git a/kernel/src/ke.cpp b/kernel/src/ke.cpp
  }
  
  }  // namespace pn::ke
-diff --git a/kernel/src/trap.cpp b/kernel/src/trap.cpp
---- a/kernel/src/trap.cpp
-+++ b/kernel/src/trap.cpp
-@@ -1389,8 +1389,11 @@
- static std::unordered_map<u64, std::weak_ptr<Thread>> g_threads;
+--- a/kernel/src/ke.hpp
++++ b/kernel/src/ke.hpp
+@@ -139,7 +139,8 @@
+ u32 mail_seen();
+ void wait_mail(u32 seen, const std::chrono::steady_clock::time_point* deadline);  // no lock held
+ u64 my_slot_bit();
+-// Mutants a thread that ended still had.
++// Track Windows threads and release their abandoned mutants on exit.
++void thread_started(u64 tid);
+ void thread_ended(u64 tid);
  
- void register_thread(const std::shared_ptr<Thread>& th) {
--    std::lock_guard lk(g_threads_mu);
--    g_threads[th->tid] = th;
-+    {
-+        std::lock_guard lk(g_threads_mu);
-+        g_threads[th->tid] = th;
-+    }
-+    ke::thread_started(th->tid);
+ // Named objects, for all processes. Guard held.
+@@ -173,6 +174,8 @@
+ void adopt_process(u64 pid, const std::shared_ptr<Process>& p);
+ std::vector<Cell*> processes();  // Guard held
+ u64 process_of_thread(u64 tid);
++// A snapshot of a member of this session. Only the owning process reads its /proc files.
++bool process_snapshot(int host_pid, HostProcess& out, bool threads);
+ 
+ // ---- objects on the way between processes ----
+ 
+--- a/kernel/src/nt/spawn.cpp
++++ b/kernel/src/nt/spawn.cpp
+@@ -101,7 +101,7 @@
  }
  
- void unregister_thread(Thread* th) {
-diff --git a/kernel/src/nt/system.cpp b/kernel/src/nt/system.cpp
+ std::shared_ptr<Thread> open_thread(u64 pid, u64 tid) {
+-    if (auto t = find_thread(tid)) return t;
++    if (auto t = find_thread(tid)) return (!pid || pid == process().pid) ? t : nullptr;
+     u64 of = ke::process_of_thread(tid);
+     if (!of || (pid && of != pid)) return nullptr;
+     auto p = ke::open_process(of);
 --- a/kernel/src/nt/system.cpp
 +++ b/kernel/src/nt/system.cpp
-@@ -81,17 +81,14 @@
+@@ -83,17 +83,14 @@
          e.host.threads.push_back({s.pid + 4, 0, 0, e.host.created, false});
          all.push_back(std::move(e));
      }
@@ -272,77 +318,19 @@ diff --git a/kernel/src/nt/system.cpp b/kernel/src/nt/system.cpp
      std::erase_if(all, [](const Entry& e) { return e.pid && e.host.threads.empty(); });
  
      if (kind == ProcessList::Basic) {  // {next, id, parent, a number no other process had, name}
-diff --git a/kernel/src/nt/spawn.cpp b/kernel/src/nt/spawn.cpp
---- a/kernel/src/nt/spawn.cpp
-+++ b/kernel/src/nt/spawn.cpp
-@@ -101,7 +101,7 @@
- }
+--- a/kernel/src/trap.cpp
++++ b/kernel/src/trap.cpp
+@@ -896,8 +896,11 @@
+ static std::unordered_map<u64, std::weak_ptr<Thread>> g_threads;
  
- std::shared_ptr<Thread> open_thread(u64 pid, u64 tid) {
--    if (auto t = find_thread(tid)) return t;
-+    if (auto t = find_thread(tid)) return (!pid || pid == process().pid) ? t : nullptr;
-     u64 of = ke::process_of_thread(tid);
-     if (!of || (pid && of != pid)) return nullptr;
-     auto p = ke::open_process(of);
-diff --git a/kernel/src/hostinfo.cpp b/kernel/src/hostinfo.cpp
---- a/kernel/src/hostinfo.cpp
-+++ b/kernel/src/hostinfo.cpp
-@@ -91,7 +91,7 @@
- 
- }  // namespace
- 
--// Where Android does not say how busy the processors are: what this app's processes used, which are all that it sees.
-+// Where host CPU totals are unavailable, count the Windows session's usage.
- // Counted on, so that it does not go back when one ends.
- static CpuTimes used_here() {
-     static std::mutex mu;
-@@ -99,18 +99,18 @@
-     static CpuTimes sum;
-     std::lock_guard lk(mu);
-     std::map<int, std::pair<u64, u64>> now;
--    if (DIR* d = opendir("/proc")) {
--        while (dirent* e = readdir(d)) {
+ void register_thread(const std::shared_ptr<Thread>& th) {
+-    std::lock_guard lk(g_threads_mu);
+-    g_threads[th->tid] = th;
 +    {
-+        ke::Guard guard;
-+        for (const auto* process : ke::processes()) {
-             HostProcess h;
--            const int pid = atoi(e->d_name);
--            if (!pid || !host_process(pid, h, false, HP_STAT)) continue;
-+            const int pid = process->host_pid;
-+            if (!ke::process_snapshot(pid, h, false)) continue;
-             auto was = before.find(pid);
-             const bool same = was != before.end() && h.user >= was->second.first && h.kernel >= was->second.second;
-             sum.user += h.user - (same ? was->second.first : 0);
-             sum.kernel += h.kernel - (same ? was->second.second : 0);
-             now[pid] = {h.user, h.kernel};
-         }
--        closedir(d);
-     }
-     before = std::move(now);
-     return sum;
-@@ -330,6 +330,7 @@
- }
- 
- bool host_process(int pid, HostProcess& out, bool with_threads, u32 fields) {
-+    if (pid != getpid()) return ke::process_snapshot(pid, out, with_threads && (fields & HP_THREADS));
-     char state;
-     char path[64], buf[4096];
-     bool any = false;
-@@ -390,6 +391,17 @@
- }
- 
- bool host_thread(int host_pid, u64 win_tid, HostThread& out) {
-+    if (host_pid != getpid()) {
-+        HostProcess p;
-+        if (ke::process_snapshot(host_pid, p, true)) {
-+            for (const auto& t : p.threads) {
-+                if (t.tid != win_tid) continue;
-+                out = t;
-+                return true;
-+            }
-+        }
-+        return false;
++        std::lock_guard lk(g_threads_mu);
++        g_threads[th->tid] = th;
 +    }
-     char path[64], buf[1024], state;
-     const int tid = static_cast<int>(win_tid / 8);
-     if (!tid) return false;
++    ke::thread_started(th->tid);
+ }
+ 
+ void unregister_thread(Thread* th) {

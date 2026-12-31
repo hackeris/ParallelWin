@@ -1,8 +1,6 @@
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 08c69ea..c4e3ad8 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -15,11 +15,13 @@
+@@ -16,11 +16,13 @@
  #include <unistd.h>
  
  #include <algorithm>
@@ -14,9 +12,9 @@ index 08c69ea..c4e3ad8 100644
  #include <cstring>
 +#include <optional>
  
+ #include "counter.hpp"
  #include "file.hpp"
- #include "log.hpp"
-@@ -327,9 +329,9 @@ static u32 section_protection(u32 chars) {
+@@ -334,9 +336,9 @@
  
  static bool runs_code(const ImageInfo::Sec& s) { return s.chars & 0x20000000; }
  
@@ -29,7 +27,7 @@ index 08c69ea..c4e3ad8 100644
      if (!img.reloc_rva || !img.reloc_size || u64{img.reloc_rva} + img.reloc_size > img.size_of_image) return;
      const u8 *p = image + img.reloc_rva, *end = p + img.reloc_size;
      while (p + 8 <= end) {
-@@ -338,13 +340,23 @@ static void relocate(u8* image, const ImageInfo& img, u64 delta, F&& before) {
+@@ -345,13 +347,23 @@
          if (page < img.size_of_image) before(page);
          for (const u8* e = p + 8; e + 2 <= p + block; e += 2) {
              const u16 v = rd<u16>(e);
@@ -57,7 +55,7 @@ index 08c69ea..c4e3ad8 100644
                  default: logf("[image] unsupported relocation type %u", v >> 12);
              }
          }
-@@ -353,13 +365,15 @@ static void relocate(u8* image, const ImageInfo& img, u64 delta, F&& before) {
+@@ -360,13 +372,15 @@
  }
  
  // The mapped headers carry the actual base, as the Windows memory manager does.
@@ -77,7 +75,7 @@ index 08c69ea..c4e3ad8 100644
      }
  }
  
-@@ -429,6 +443,7 @@ static u32 raw_image_size(const ImageInfo& img, const ImageInfo::Sec& section) {
+@@ -437,6 +451,7 @@
  
  #ifdef __OHOS__
  static std::string template_install_dir;
@@ -85,21 +83,21 @@ index 08c69ea..c4e3ad8 100644
  
  static std::vector<ImageCopyRange> image_template_plan(const Section& sec, u32 bytes) {
      const auto& img = sec.img;
-@@ -445,6 +460,13 @@ static std::vector<ImageCopyRange> image_template_plan(const Section& sec, u32 b
+@@ -452,6 +467,13 @@
+     for (const auto& section : img.sections) {
          const u32 raw = raw_image_size(img, section);
          if (raw && section.raw_off) ranges.push_back({section.va, section.raw_off, raw});
-     }
++    }
 +    // A sub-page data section can write to the same page as executable bytes.
 +    for (const auto& section : img.sections) {
 +        if (!runs_code(section)) continue;
 +        const auto [start, end] = section_pages(0, img, section);
 +        for (auto& range : ranges)
 +            if (range.target_offset < end && u64{range.target_offset} + range.length > start) range.executable = 1;
-+    }
+     }
      return ranges;
  }
- #endif
-@@ -480,10 +502,11 @@ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
+@@ -499,10 +521,11 @@
      return true;
  }
  
@@ -114,7 +112,7 @@ index 08c69ea..c4e3ad8 100644
  }
  
  // The pieces are in memory behind the image that is at `at`.
-@@ -592,7 +615,7 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
+@@ -613,7 +636,7 @@
      pieces.resize(align_up(pieces.size() * 4, kPage) / 4);
      const u64 behind = pieces.size() * 4, end_of_all = size + behind;
      o.base = moves ? new_base(end_of_all) : img.image_base;
@@ -123,7 +121,7 @@ index 08c69ea..c4e3ad8 100644
      ok = ok && o.base && (fd = mkostemp(temp.data(), O_CLOEXEC)) >= 0 &&
           ftruncate(fd, static_cast<off_t>(end_of_all + kPage)) == 0 &&
           (!behind || pwrite(fd, pieces.data(), behind, static_cast<off_t>(size)) == static_cast<ssize_t>(behind));
-@@ -717,8 +740,8 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
+@@ -738,8 +761,8 @@
                  u64 p = at + page, two = 2 * kPage;  // a value may reach into the next page
                  as.protect(p, two, PAGE_READWRITE, old);
              }
@@ -134,7 +132,7 @@ index 08c69ea..c4e3ad8 100644
          for (auto& sc : img.sections)
              if (runs_code(sc)) protect_section(at, img, sc, section_protection(sc.chars));
          b = at, n = img.size_of_headers;
-@@ -853,6 +876,16 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
+@@ -874,6 +897,16 @@
      StartupSpan layout("image-layout", count, file);
      bool inherited = false;
  #ifdef __OHOS__
@@ -151,7 +149,7 @@ index 08c69ea..c4e3ad8 100644
      const u32 template_bytes = align_up(img.size_of_image, kPage);
      const auto plan = image_template_plan(*sec, template_bytes);
      if (!plan.empty()) {
-@@ -863,10 +896,19 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
+@@ -884,10 +917,19 @@
              return s;
          }
      }
@@ -171,7 +169,7 @@ index 08c69ea..c4e3ad8 100644
      } else if (apart) {
          std::memcpy(gp<void>(at), apart.get(), img.size_of_image);
          if (behind) std::memcpy(gp<u8>(at) + align_up(img.size_of_image, kPage), pieces.data(), pieces.size() * 4);
-@@ -880,13 +922,32 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
+@@ -901,13 +943,32 @@
      if (!inherited && !plan.empty()) offer_image_template(sec->fd, template_bytes, plan);
  #endif
      StartupSpan relocate_image("image-relocate", count, file);
@@ -205,8 +203,6 @@ index 08c69ea..c4e3ad8 100644
          if (start < end) __builtin___clear_cache(gp<char>(start), gp<char>(end));
      }
      if (behind) {
-diff --git a/kernel/src/image_template.cpp b/kernel/src/image_template.cpp
-index c4dd58a..5be8871 100644
 --- a/kernel/src/image_template.cpp
 +++ b/kernel/src/image_template.cpp
 @@ -4,6 +4,7 @@
@@ -217,10 +213,12 @@ index c4dd58a..5be8871 100644
  #include <unistd.h>
  
  #include <algorithm>
-@@ -35,6 +36,20 @@ bool file_stamp(int fd, FileStamp& stamp) {
+@@ -33,6 +34,20 @@
+     if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size < 0) return false;
+     stamp = {info.st_dev, info.st_ino, info.st_size, info.st_ctim.tv_sec, info.st_ctim.tv_nsec};
      return true;
- }
- 
++}
++
 +bool source_settled(const FileStamp& stamp) {
 +    timespec cutoff;
 +    if (clock_gettime(CLOCK_REALTIME, &cutoff) != 0) return false;
@@ -233,12 +231,10 @@ index c4dd58a..5be8871 100644
 +    }
 +    return stamp.ctime_seconds < cutoff.tv_sec ||
 +           (stamp.ctime_seconds == cutoff.tv_sec && stamp.ctime_nanos <= cutoff.tv_nsec);
-+}
-+
+ }
+ 
  struct ImageTemplate {
-     FileStamp stamp;
-     u32 bytes;
-@@ -73,13 +88,28 @@ bool image_templates_enabled() {
+@@ -73,13 +88,28 @@
      return enabled;
  }
  
@@ -268,7 +264,7 @@ index c4dd58a..5be8871 100644
      for (const auto& range : ranges) {
          if (!range.length || u64(range.target_offset) + range.length > bytes ||
              u64(range.file_offset) + range.length > u64(stamp.size)) return false;
-@@ -107,8 +137,10 @@ void load_image_template_chunk() {
+@@ -107,8 +137,10 @@
      auto& job = *pending.front();
      const auto& range = job.ranges[job.range];
      const u32 length = std::min(kChunk, range.length - job.copied);
@@ -281,11 +277,9 @@ index c4dd58a..5be8871 100644
          job.copied += length;
          if (job.copied < range.length) return;
          job.copied = 0;
-diff --git a/kernel/src/image_template.hpp b/kernel/src/image_template.hpp
-index 2a8cbef..10ee046 100644
 --- a/kernel/src/image_template.hpp
 +++ b/kernel/src/image_template.hpp
-@@ -12,6 +12,7 @@ struct ImageCopyRange {
+@@ -12,6 +12,7 @@
      u32 target_offset;
      u32 file_offset;
      u32 length;
@@ -293,7 +287,7 @@ index 2a8cbef..10ee046 100644
      bool operator==(const ImageCopyRange&) const = default;
  };
  
-@@ -20,6 +21,7 @@ constexpr u32 kImageTemplateMinBytes = 512 << 10;
+@@ -20,6 +21,7 @@
  constexpr u32 kImageTemplateMaxBytes = 24 << 20;
  
  bool image_templates_enabled();

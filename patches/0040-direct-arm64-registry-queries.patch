@@ -1,11 +1,10 @@
-diff --git a/kernel/src/nt/registry.cpp b/kernel/src/nt/registry.cpp
-index bb1d3d6..7b41e3a 100644
 --- a/kernel/src/nt/registry.cpp
 +++ b/kernel/src/nt/registry.cpp
-@@ -358,6 +358,59 @@ NTSYS(NtQueryValueKey) {
+@@ -401,6 +401,59 @@
+     if (!nt_success(s)) return s;
      return copy_out(blob, fixed, c.arg(3), c.arg32(4), c.arg(5));
  }
- 
++
 +#ifdef __OHOS__
 +bool try_query_registry(const u64* args, bool value_query, u64& result) {
 +    auto& vm = AddressSpace::get();
@@ -58,15 +57,12 @@ index bb1d3d6..7b41e3a 100644
 +    });
 +}
 +#endif
-+
+ 
  NTSYS(NtEnumerateValueKey) {
      // (KeyHandle, Index, KeyValueInformationClass, KeyValueInformation, Length, ResultLength)
-     NTSTATUS s;
-diff --git a/kernel/src/object.cpp b/kernel/src/object.cpp
-index 03421d9..2c77142 100644
 --- a/kernel/src/object.cpp
 +++ b/kernel/src/object.cpp
-@@ -284,24 +284,19 @@ bool HandleTable::entry(u64 handle, HandleEntry& out) {
+@@ -328,24 +328,19 @@
  
  #ifdef __OHOS__
  bool HandleTable::try_poll_event(u64 handle, NTSTATUS& result) {
@@ -104,11 +100,9 @@ index 03421d9..2c77142 100644
  }
  #endif
  
-diff --git a/kernel/src/object.hpp b/kernel/src/object.hpp
-index 10450e1..5812493 100644
 --- a/kernel/src/object.hpp
 +++ b/kernel/src/object.hpp
-@@ -133,6 +133,15 @@ public:
+@@ -145,6 +145,15 @@
      bool entry(u64 handle, HandleEntry& out);
  #ifdef __OHOS__
      bool try_poll_event(u64 handle, NTSTATUS& result);  // wait_mutex() must be held
@@ -124,14 +118,13 @@ index 10450e1..5812493 100644
  #endif
      NTSTATUS close(u64 handle);
      bool holds(const Object* obj);
-diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
-index 5235350..3bd9eff 100644
 --- a/kernel/src/registry.cpp
 +++ b/kernel/src/registry.cpp
-@@ -846,6 +846,14 @@ RegistryLock::RegistryLock() : lk_(registry_mutex()) {
+@@ -1044,6 +1044,14 @@
+     replay();
      sh.lock.unlock();
  }
- 
++
 +#ifdef __OHOS__
 +RegistryLock::RegistryLock(std::try_to_lock_t) : lk_(registry_mutex(), std::try_to_lock) {
 +    // When the journal is ahead, the ordinary service applies it first.
@@ -139,15 +132,12 @@ index 5235350..3bd9eff 100644
 +        (!win32k::session_has(win32k::SLOT_REGISTRY) || g_replaying || shared().end != g_seen)) lk_.unlock();
 +}
 +#endif
-+
+ 
  // Which of Windows' services run. The rest of those that would start with the system need
  // drivers and other services that do not exist here; a program can still start them by name.
- // All use the system account: one Android user is behind every account anyway.
-diff --git a/kernel/src/registry.hpp b/kernel/src/registry.hpp
-index e06629d..4194531 100644
 --- a/kernel/src/registry.hpp
 +++ b/kernel/src/registry.hpp
-@@ -54,6 +54,10 @@ std::recursive_mutex& registry_mutex();
+@@ -58,6 +58,10 @@
  class RegistryLock {
  public:
      RegistryLock();
@@ -158,8 +148,8 @@ index e06629d..4194531 100644
  private:
      std::unique_lock<std::recursive_mutex> lk_;
  };
-@@ -88,4 +92,8 @@ struct Object;
- std::u16string key_path(Object* key);
+@@ -117,4 +121,8 @@
+ std::shared_ptr<RegNode> key_node(Object* key);
  std::shared_ptr<Object> open_key_path(const std::u16string& path);
  
 +#ifdef __OHOS__
@@ -167,8 +157,6 @@ index e06629d..4194531 100644
 +#endif
 +
  }  // namespace pn
-diff --git a/kernel/src/syscall.cpp b/kernel/src/syscall.cpp
-index 2dd5633..b2adc58 100644
 --- a/kernel/src/syscall.cpp
 +++ b/kernel/src/syscall.cpp
 @@ -10,6 +10,7 @@
@@ -179,7 +167,7 @@ index 2dd5633..b2adc58 100644
  #include "vm.hpp"
  
  #include <cstdlib>
-@@ -95,16 +96,20 @@ bool leaf_enabled(size_t index) {
+@@ -100,16 +101,20 @@
      return (index == 0 ? nt : index == 1 && win32k) && !measured && !g_ec && !g_wow && g_verbose < 2;
  }
  
@@ -204,7 +192,7 @@ index 2dd5633..b2adc58 100644
  }
  
  bool try_poll(Thread& thread, u64 handle, u64 alertable, u64 timeout, u64& result) {
-@@ -154,27 +159,35 @@ void unregister_win32k_leaf_stack() {
+@@ -159,27 +164,35 @@
  }
  
  extern "C" __attribute__((visibility("hidden")))
@@ -246,11 +234,9 @@ index 2dd5633..b2adc58 100644
      win32k::user_unlock();
      static std::atomic<bool> announced[2]{};
      const bool callback = !th->callouts.empty();
-diff --git a/kernel/src/vm.cpp b/kernel/src/vm.cpp
-index d153dbc..e4cfc96 100644
 --- a/kernel/src/vm.cpp
 +++ b/kernel/src/vm.cpp
-@@ -735,19 +735,53 @@ std::vector<u64> AddressSpace::open_clean(u64 addr, u64 len) {
+@@ -870,16 +870,50 @@
  }
  
  #ifdef __OHOS__
@@ -275,9 +261,9 @@ index d153dbc..e4cfc96 100644
 +    const Region* region = accessible_region(addr, sizeof(value), false);
 +    if (!region || region->type != MEM_PRIVATE) return false;
      std::memcpy(&value, gp<const void>(addr), sizeof(value));
-     return true;
- }
- 
++    return true;
++}
++
 +bool AddressSpace::try_read_guest(u64 addr, void* dest, size_t size) {
 +    if (!size) return true;
 +    std::unique_lock lk(mu_, std::try_to_lock);
@@ -303,14 +289,9 @@ index d153dbc..e4cfc96 100644
 +    }
 +    for (const auto& write : writes)
 +        if (write.size) std::memcpy(gp<void>(write.addr), write.data, write.size);
-+    return true;
-+}
-+
- size_t AddressSpace::copy_guest(u64 addr, void* host, size_t size, bool write) {
-     if (!size || !(write ? writable(addr, size) : readable(addr, size))) return 0;
-     iovec storage{host, size};
-diff --git a/kernel/src/vm.hpp b/kernel/src/vm.hpp
-index 74ebe0a..9dee52b 100644
+     return true;
+ }
+ 
 --- a/kernel/src/vm.hpp
 +++ b/kernel/src/vm.hpp
 @@ -6,6 +6,7 @@
@@ -321,7 +302,7 @@ index 74ebe0a..9dee52b 100644
  #include <memory>
  #include <atomic>
  #include <mutex>
-@@ -82,6 +83,9 @@ public:
+@@ -83,6 +84,9 @@
  #ifdef __OHOS__
      // Read a poll deadline without waiting for the address space lock.
      bool try_read_private_word(u64 addr, u64& value);
@@ -331,7 +312,7 @@ index 74ebe0a..9dee52b 100644
      // Copy between host storage and this process's committed guest pages.
      size_t copy_guest(u64 addr, void* host, size_t size, bool write);
  #endif
-@@ -127,6 +131,7 @@ private:
+@@ -139,6 +143,7 @@
      void reload_host_ranges();
      void avoid(u64 base, u64 size);
      auto host_after(u64 base) const;
@@ -339,11 +320,9 @@ index 74ebe0a..9dee52b 100644
  
      std::recursive_mutex mu_;
      u64 limit_ = 1ull << 39;
-diff --git a/kernel/src/win32k_leaf.S b/kernel/src/win32k_leaf.S
-index 2abd782..0ea6d74 100644
 --- a/kernel/src/win32k_leaf.S
 +++ b/kernel/src/win32k_leaf.S
-@@ -56,8 +56,8 @@ pn_win32k_leaf_entry:
+@@ -56,8 +56,8 @@
      stp     q28, q29, [sp, #576]
      stp     q30, q31, [sp, #608]
      mov     x18, x11

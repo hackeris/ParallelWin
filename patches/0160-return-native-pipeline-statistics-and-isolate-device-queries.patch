@@ -1,15 +1,14 @@
-diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 --- a/driver/gpu/server.cpp
 +++ b/driver/gpu/server.cpp
-@@ -447,7 +447,6 @@
+@@ -469,7 +469,6 @@
      if (tell && (g_old || !g_null)) log("[gpu] %s, null descriptors %u", g_old ? "as for Vulkan 1.1" : "dynamic rendering", g_null);
      f.features.robustBufferAccess = VK_FALSE;  // the arenas are the process's own memory
      robust.robustBufferAccess2 = VK_FALSE;
 -    f.features.pipelineStatisticsQuery = VK_FALSE;
      if (lacks("clip")) f.features.shaderClipDistance = f.features.shaderCullDistance = VK_FALSE;
-     dxbc::clip_in_pixels(!f.features.shaderClipDistance, !f.features.shaderCullDistance);
-     if (lacks("host-query-reset")) v12.hostQueryReset = reset.hostQueryReset = VK_FALSE;
-@@ -1111,7 +1110,14 @@
+     if (lacks("geometry")) f.features.geometryShader = VK_FALSE;
+     g_no_geometry = !f.features.geometryShader;
+@@ -1194,7 +1193,14 @@
  
  // ---- submissions ----
  
@@ -25,7 +24,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
  constexpr u32 kQuerySlots = 4096;  // of one pool
  struct FreeSlot {
      VkQueryPool in;
-@@ -1122,8 +1128,9 @@
+@@ -1205,8 +1211,9 @@
  std::mutex g_slot_mu;
  
  void add_query_pool(PoolKind kind) {
@@ -37,11 +36,11 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      VkQueryPool pool;
      VK(vkCreateQueryPool(g_dev, &qi, nullptr, &pool));
      for (u32 i = kQuerySlots; i--;) g_free_slots[kind].push_back({pool, i});
-@@ -1233,15 +1240,16 @@
+@@ -1327,15 +1334,16 @@
  
  void finish_query(const Finished& q) {
      auto* out = reinterpret_cast<QueryResult*>(g_arenas[q.to.arena].map + q.to.offset);
--    u64 sum[2] = {};
+-    u64 sum[2] = {q.value[0], q.value[1]};
 +    u64 sum[11] = {};
      for (auto& s : q.slots) {
 -        u64 v[2] = {};
@@ -61,8 +60,8 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 +    for (u32 i = 0; i < (q.type == QueryType::Statistics ? 11u : 2u); ++i) out->value[i] = sum[i];
  }
  
- void completion_thread() {
-@@ -1863,7 +1871,18 @@
+ // Programs have depth of 24 bits in their memory, and stencil or nothing in the other 8. Where the GPU has 32 bits instead, as a floating
+@@ -2128,7 +2136,18 @@
      u32 offsets[16] = {};
      bool bound = false;
  };
@@ -81,7 +80,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      Stage stage[kStages];
      TargetsCmd targets{};
      UavsCmd compute{};
-@@ -1897,13 +1916,6 @@
+@@ -2162,14 +2181,6 @@
  };
  std::vector<Clear> g_clears;  // wait for the next rendering to their view
  
@@ -89,13 +88,14 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
 -    u32 id;
 -    QueryType type;
 -    Slots slots;
+-    u64 value[2] = {};  // what the processor counted: primitives written, and those there were
 -    PoolKind pool() const { return type == QueryType::StreamOut ? StreamPool : OcclusionPool; }
 -};
 -std::vector<ActiveQuery> g_queries;
  std::shared_ptr<QuerySlot> g_counting[kPools];
  bool g_restart = false;  // the queries that are open have to begin again
  
-@@ -2667,12 +2679,16 @@
+@@ -2981,12 +2992,16 @@
  bool g_streaming = false;
  
  // At the first draw: a query with nothing in it makes PowerVR lose the device.
@@ -115,7 +115,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          auto& s = g_counting[q.pool()];
          if (!s) {
              if (!g_counts[q.pool()]) continue;
-@@ -2876,6 +2892,7 @@
+@@ -3190,6 +3205,7 @@
      auto& p = compute_pipeline(v);
      if (!p.pipeline) return false;
      outside();
@@ -123,7 +123,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
      s.bound = false;
      bind_stage(s, v, p.layout, 0, VK_PIPELINE_BIND_POINT_COMPUTE, g_ctx->compute.uav, g_ctx->compute.start, g_ctx->compute.count);
-@@ -3700,6 +3717,7 @@
+@@ -4078,6 +4094,7 @@
          auto& k = as<ContextCmd>(c);
          flush_clears();
          end_rendering();
@@ -131,25 +131,26 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          if (k.end) {
              g_contexts.erase(k.id);
              g_ctx = nullptr;
-@@ -4136,8 +4154,8 @@
+@@ -4530,8 +4547,8 @@
          flush_clears();
          end_rendering();
          split_queries();
 -        std::erase_if(g_queries, [&](auto& q) { return q.id == k.id; });
--        g_queries.push_back({k.id, QueryType(k.type), {}});
+-        g_queries.push_back({k.id, QueryType(k.type), {}, {}});
 +        std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == k.id; });
 +        g_ctx->queries.push_back({k.id, QueryType(k.type), {}});
          g_restart = true;
          break;
      }
-@@ -4154,16 +4172,19 @@
+@@ -4548,16 +4565,19 @@
              flush_clears();
              end_rendering();
              split_queries();
 -            for (auto& q : g_queries)
-+            for (auto& q : g_ctx->queries)
-                 if (q.id == k.id) f.slots = q.slots;
+-                if (q.id == k.id) f.slots = q.slots, memcpy(f.value, q.value, sizeof f.value);
 -            std::erase_if(g_queries, [&](auto& q) { return q.id == k.id; });
++            for (auto& q : g_ctx->queries)
++                if (q.id == k.id) f.slots = q.slots;
 +            std::erase_if(g_ctx->queries, [&](auto& q) { return q.id == k.id; });
              g_restart = true;
          }
@@ -165,7 +166,7 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
          break;
      case Op::Predicate: case Op::CreateQuery: break;
      }
-@@ -4207,8 +4228,9 @@
+@@ -4605,8 +4625,9 @@
      VK(vkCreateDescriptorSetLayout(g_dev, &el, nullptr, &g_empty_set));
      for (int kind = 0; kind < kPools; ++kind) {
          if (kind == StreamPool && !g_stream_queries) continue;
@@ -176,10 +177,9 @@ diff --git a/driver/gpu/server.cpp b/driver/gpu/server.cpp
      }
      SamplerCmd plain{};
      plain.filter = 0x15;
-diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
 --- a/driver/umd/main.cpp
 +++ b/driver/umd/main.cpp
-@@ -1080,8 +1080,14 @@
+@@ -1093,8 +1093,14 @@
      q.id = u.c.new_id(Queries);
  }
  bool counts_stream(const Query& q) { return q.kind == QStreamStatistics || q.kind == QStreamOverflow || q.kind == 9 || q.kind == 13; }  // of stream 0
@@ -196,7 +196,7 @@ diff --git a/driver/umd/main.cpp b/driver/umd/main.cpp
  void query_command(Use& u, Op op, const Query& q) {
      auto& k = u.add<QueryCmd>(op);
      k.id = q.id, k.type = u32(type_of(q)), k.result = q.result.place();
-@@ -1121,8 +1127,10 @@
+@@ -1134,8 +1140,10 @@
          }
      }
      u64 v[11] = {};

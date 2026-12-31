@@ -1,8 +1,6 @@
-diff --git a/kernel/src/file.hpp b/kernel/src/file.hpp
-index 876ef0b..d79ac94 100644
 --- a/kernel/src/file.hpp
 +++ b/kernel/src/file.hpp
-@@ -63,6 +63,7 @@ struct File : Object {
+@@ -64,6 +64,7 @@
      bool shared() const override { return wait_on != nullptr || Object::shared(); }
  
      std::mutex mu;
@@ -10,11 +8,9 @@ index 876ef0b..d79ac94 100644
      // The current offset is the host descriptor's, which duplicates share, in other processes too.
      u64 pos() const { off_t p = ::lseek(fd, 0, SEEK_CUR); return p < 0 ? 0 : static_cast<u64>(p); }
      void set_pos(u64 p) { ::lseek(fd, static_cast<off_t>(p), SEEK_SET); }
-diff --git a/kernel/src/image.cpp b/kernel/src/image.cpp
-index 9f7f0ca..9fb5231 100644
 --- a/kernel/src/image.cpp
 +++ b/kernel/src/image.cpp
-@@ -29,12 +29,13 @@ Section::~Section() {
+@@ -34,12 +34,13 @@
      if (fd >= 0) ::close(fd);
  }
  
@@ -31,11 +27,9 @@ index 9f7f0ca..9fb5231 100644
  }
  
  void Section::use_file(int file) {
-diff --git a/kernel/src/image.hpp b/kernel/src/image.hpp
-index 720d5e1..bf6acdf 100644
 --- a/kernel/src/image.hpp
 +++ b/kernel/src/image.hpp
-@@ -94,7 +94,7 @@ struct Section : Object {
+@@ -99,7 +99,7 @@
      std::u16string nt_path;  // for images: \??\C:\... of the file
      void use_file(int file);  // takes it for its own; `image` is set already
  };
@@ -44,11 +38,9 @@ index 720d5e1..bf6acdf 100644
  
  // ---- x64 programs ---------------------------------------------------------------------------
  // Windows brings their translator, xtajit64.dll; docs/architecture.md says what the kernel does for it. In the process of such
-diff --git a/kernel/src/nt/file.cpp b/kernel/src/nt/file.cpp
-index d83e561..23f739b 100644
 --- a/kernel/src/nt/file.cpp
 +++ b/kernel/src/nt/file.cpp
-@@ -74,6 +74,7 @@ File::~File() {
+@@ -77,6 +77,7 @@
                  PN_TRACE("    %s stays: %s", host_path.c_str(), std::strerror(errno));
          }
      }
@@ -56,18 +48,18 @@ index d83e561..23f739b 100644
      if (fd >= 0 && owns_fd) ::close(fd);
  }
  
-@@ -217,6 +218,10 @@ static bool wants_write(u32 access) {
-     return access & (0x2 | 0x4 | 0x40000000 | 0x10000000 | 0x02000000);  // WRITE/APPEND/GENERIC_WRITE/ALL/MAX
- }
+@@ -218,6 +219,10 @@
  
-+static bool append_only(u32 access) {
-+    return (access & 6) == 4 && !(access & 0x52000000);
+ static bool wants_write(u32 access) {
+     return access & (0x2 | 0x4 | 0x40000000 | 0x10000000 | 0x02000000);  // WRITE/APPEND/GENERIC_WRITE/ALL/MAX
 +}
 +
++static bool append_only(u32 access) {
++    return (access & 6) == 4 && !(access & 0x52000000);
+ }
+ 
  static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 iosb, u32 disposition,
-                           u32 options, u32 share, u64 ea = 0, u32 ea_len = 0, u32 attributes = 0) {
-     std::u16string path;
-@@ -348,7 +353,8 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
+@@ -363,7 +368,8 @@
      } else if (dir) {
          fd = ::open(rp.host.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
      } else {
@@ -77,7 +69,7 @@ index d83e561..23f739b 100644
          if (fd < 0) fd = ::open(rp.host.c_str(), O_RDONLY | O_CLOEXEC);
      }
      if (fd < 0) return errno_status(errno);
-@@ -452,6 +458,28 @@ NTSYS(NtReadFile) {
+@@ -468,6 +474,28 @@
      return st::SUCCESS;
  }
  
@@ -106,7 +98,7 @@ index d83e561..23f739b 100644
  NTSYS(NtWriteFile) {
      NTSTATUS s;
      auto f = file_of(c.arg(0), s);
-@@ -479,17 +507,15 @@ NTSYS(NtWriteFile) {
+@@ -495,17 +523,15 @@
      } else {
          std::lock_guard lk(f->mu);
          int64_t off = off_ptr ? *gp<int64_t>(off_ptr) : -2;
@@ -114,18 +106,19 @@ index d83e561..23f739b 100644
          // FILE_WRITE_TO_END_OF_FILE, or a file opened to append (FILE_APPEND_DATA without FILE_WRITE_DATA).
 -        if (off == -1 || ((f->access & 6) == 4 && !(f->access & 0x52000000))) {
 -            struct stat sb;
--            fstat(f->fd, &sb);
+-            if (fstat(f->fd, &sb) != 0) return errno_status(errno);
 -            at = sb.st_size;
 +        if (off == -1 || append_only(f->access)) {
 +            n = append_to_file(*f, gp<void>(buf), len);
          } else {
 -            at = (off == -2 || !off_ptr) ? f->pos() : static_cast<u64>(off);
+-        }
+-        n = pwrite(f->fd, gp<void>(buf), len, at);
+-        if (n > 0) f->set_pos(at + n), f->changed = true;
 +            const u64 at = (off == -2 || !off_ptr) ? f->pos() : static_cast<u64>(off);
 +            n = pwrite(f->fd, gp<void>(buf), len, at);
 +            if (n > 0) f->set_pos(at + n);
-         }
--        n = pwrite(f->fd, gp<void>(buf), len, at);
--        if (n > 0) f->set_pos(at + n), f->changed = true;
++        }
 +        if (n > 0) f->changed = true;
      }
      if (n < 0) return errno_status(errno);

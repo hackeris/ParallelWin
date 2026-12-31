@@ -1,17 +1,19 @@
-diff --git a/kernel/src/win32k/paint.cpp b/kernel/src/win32k/paint.cpp
-index c219dd9..ff698c2 100644
 --- a/kernel/src/win32k/paint.cpp
 +++ b/kernel/src/win32k/paint.cpp
-@@ -415,13 +415,22 @@ static Rects scroll_bits(Window* w, i32 dx, i32 dy, const Rect& area, const Rect
+@@ -469,15 +469,28 @@
+     ensure_surface(t);
      i32 ox = t->rect().left, oy = t->rect().top;
      if (!ok.empty() && !t->own_picture) {
-         Rect b = intersect(bounds(ok), offset(Rect{0, 0, t->surf_w, t->surf_h}, ox, oy));
--        std::vector<u32> copy(size_t(std::max(b.width(), 0)) * std::max(b.height(), 0));
--        for (i32 y = b.top; y < b.bottom; ++y)
--            for (i32 x = b.left; x < b.right; ++x) {
--                i32 sx = x - dx - ox, sy = y - dy - oy;
--                if (sx >= 0 && sy >= 0 && sx < t->surf_w && sy < t->surf_h)
--                    copy[size_t(y - b.top) * b.width() + (x - b.left)] = t->surf[size_t(sy) * t->surf_w + sx];
+-        const Rect all{ox, oy, ox + t->surf_w, oy + t->surf_h}, b = intersect(intersect(bounds(ok), all), offset(all, dx, dy));
+-        // In place: first the rows, and in a row the parts, that nothing is still to be read from.
+-        std::sort(ok.begin(), ok.end(), [&](const Rect& p, const Rect& q) { return dx > 0 ? p.left > q.left : p.left < q.left; });
+-        for (i32 i = 0; i < b.height(); ++i) {
+-            const i32 y = dy > 0 ? b.bottom - 1 - i : b.top + i;
+-            u32* row = t->surf + ptrdiff_t(y - oy) * t->surf_w - ox;
+-            for (const Rect& r0 : ok)
+-                if (const Rect r = intersect(r0, b); y >= r.top && y < r.bottom)
+-                    std::memmove(row + r.left, row - ptrdiff_t(dy) * t->surf_w + r.left - dx, size_t(r.width()) * 4);
++        Rect b = intersect(bounds(ok), offset(Rect{0, 0, t->surf_w, t->surf_h}, ox, oy));
 +        std::vector<u32> copy(size_t(b.width()) * b.height());
 +        // Read the source before changing any destination. Clip once, keeping
 +        // the zero-filled pixels wherever the source falls outside the surface.
@@ -26,8 +28,13 @@ index c219dd9..ff698c2 100644
 +                auto* row = copy.data() + size_t(y - sy) * b.width() + (left - sx);
 +                const auto* source = t->surf + size_t(y) * t->surf_w + left;
 +                std::memcpy(row, source, size_t(right - left) * sizeof(u32));
-             }
++            }
 +        }
-         for (const Rect& r0 : ok) {
-             Rect r = intersect(r0, b);
-             for (i32 y = r.top; y < r.bottom; ++y)
++        for (const Rect& r0 : ok) {
++            Rect r = intersect(r0, b);
++            for (i32 y = r.top; y < r.bottom; ++y)
++                std::memcpy(t->surf + size_t(y - oy) * t->surf_w + (r.left - ox),
++                            copy.data() + size_t(y - b.top) * b.width() + (r.left - b.left), size_t(r.width()) * 4);
+         }
+         damage(b);
+     }

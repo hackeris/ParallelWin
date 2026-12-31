@@ -1,4 +1,3 @@
-diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
 --- a/driver/common/vk_protocol.hpp
 +++ b/driver/common/vk_protocol.hpp
 @@ -16,7 +16,7 @@
@@ -99,7 +98,7 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
  
  struct PresentFrameReq {
      u64 device, cmd, memory, hwnd;
-@@ -687,7 +754,9 @@
+@@ -892,7 +959,9 @@
      case Op::PresentFrame:
      case Op::ReleaseFrame:
      case Op::GetFormatProperties:
@@ -110,7 +109,6 @@ diff --git a/driver/common/vk_protocol.hpp b/driver/common/vk_protocol.hpp
      case Op::Pad: return sizeof(Command);
      case Op::Ping:
      case Op::GetInstanceVersion:
-diff --git a/driver/vulkan/handle_table.hpp b/driver/vulkan/handle_table.hpp
 --- a/driver/vulkan/handle_table.hpp
 +++ b/driver/vulkan/handle_table.hpp
 @@ -65,6 +65,15 @@
@@ -129,7 +127,6 @@ diff --git a/driver/vulkan/handle_table.hpp b/driver/vulkan/handle_table.hpp
      // Atomically removes and returns all live objects matching `pred` so callers
      // can destroy underlying driver handles outside the table lock.
      template <typename Pred>
-diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
 --- a/driver/vulkan/icd_dll.cpp
 +++ b/driver/vulkan/icd_dll.cpp
 @@ -17,6 +17,7 @@
@@ -149,7 +146,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  
  struct DeviceObject : DispatchableObject {
      uint64_t physical = 0;
-@@ -481,6 +484,7 @@
+@@ -478,6 +481,7 @@
          pntvk::u64 dh = obj->remote_handle;
          (void)c->query(pntvk::Op::DestroyDevice, &dh, sizeof(dh), nullptr, 0, nullptr);
      }
@@ -157,7 +154,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      delete obj->queue;
      delete obj;
  }
-@@ -830,18 +834,19 @@
+@@ -827,18 +831,19 @@
  
  void VKAPI_CALL pnt_vkDestroyCommandPool(VkInstance device, uint64_t pool, const void*) {
      if (!device || !pool) return;
@@ -183,7 +180,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  }
  
  VkResult VKAPI_CALL pnt_vkDeviceWaitIdle(VkInstance device) {
-@@ -1173,61 +1178,74 @@
+@@ -1180,61 +1185,74 @@
  
  VkResult VKAPI_CALL pnt_vkAllocateCommandBuffers(VkInstance device, const VkCommandBufferAllocateInfoAbi* ai, VkInstance* pCmds) {
      if (!device || !ai || !pCmds || !ai->commandBufferCount) return VK_ERROR_INITIALIZATION_FAILED;
@@ -294,7 +291,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      pntvk::CmdBeginRenderPassReq req{};
      req.device = obj->owner_device;
      req.cmd = obj->remote_handle;
-@@ -1240,42 +1258,35 @@
+@@ -1247,42 +1265,35 @@
      if (bi->clearValueCount && bi->pClearValues) {
          std::memcpy(req.clear_rgba, bi->pClearValues[0].color, sizeof(req.clear_rgba));
      }
@@ -349,7 +346,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  }
  
  struct VkImageSubresourceLayersAbi { uint32_t aspectMask, mipLevel, baseArrayLayer, layerCount; };
-@@ -1294,71 +1305,36 @@
+@@ -1301,71 +1312,36 @@
  void VKAPI_CALL pnt_vkCmdBindVertexBuffers(VkInstance cmd, uint32_t firstBinding, uint32_t bindingCount,
                                             const uint64_t* pBuffers, const VkDeviceSize* pOffsets) {
      if (!cmd || !bindingCount || !pBuffers || !pOffsets) return;
@@ -439,7 +436,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
  }
  
  VkResult VKAPI_CALL pnt_vkMapMemory(VkInstance device, uint64_t memory, VkDeviceSize offset, VkDeviceSize size,
-@@ -1401,7 +1377,9 @@
+@@ -1408,7 +1384,9 @@
      pntvk::IcdClient* c = get_client();
      if (!c) return VK_ERROR_DEVICE_LOST;
      auto* qobj = reinterpret_cast<DispatchableObject*>(queue);
@@ -450,7 +447,7 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      pntvk::SubmitCmdReq req{};
      req.device = qobj->remote_handle;
      req.cmd = cobj->remote_handle;
-@@ -1526,6 +1504,22 @@
+@@ -2052,6 +2030,22 @@
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkAllocateCommandBuffers);
      if (std::strcmp(name, "vkFreeCommandBuffers") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkFreeCommandBuffers);
@@ -473,8 +470,6 @@ diff --git a/driver/vulkan/icd_dll.cpp b/driver/vulkan/icd_dll.cpp
      if (std::strcmp(name, "vkBeginCommandBuffer") == 0)
          return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkBeginCommandBuffer);
      if (std::strcmp(name, "vkEndCommandBuffer") == 0)
-diff --git a/driver/vulkan/icd_recording.hpp b/driver/vulkan/icd_recording.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/icd_recording.hpp
 @@ -0,0 +1,107 @@
@@ -585,8 +580,6 @@ new file mode 100644
 +};
 +
 +CommandRegistry g_commands;
-diff --git a/driver/vulkan/icd_transfer.hpp b/driver/vulkan/icd_transfer.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/icd_transfer.hpp
 @@ -0,0 +1,136 @@
@@ -726,7 +719,6 @@ new file mode 100644
 +    if (auto* out = obj->append(pntvk::RecordOp::UpdateBuffer, req, size))
 +        std::memcpy(out, data, static_cast<size_t>(size));
 +}
-diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
 --- a/driver/vulkan/icd_wsi.hpp
 +++ b/driver/vulkan/icd_wsi.hpp
 @@ -14,8 +14,7 @@
@@ -766,10 +758,9 @@ diff --git a/driver/vulkan/icd_wsi.hpp b/driver/vulkan/icd_wsi.hpp
          ci->imageSharingMode || ci->preTransform != kIdentity || ci->compositeAlpha != kOpaque || ci->presentMode != kFifo)
          return VK_ERROR_FEATURE_NOT_PRESENT;
  
-diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
 --- a/driver/vulkan/main.cpp
 +++ b/driver/vulkan/main.cpp
-@@ -131,7 +131,17 @@
+@@ -149,33 +149,17 @@
      VkDevice device = VK_NULL_HANDLE;
      VkCommandPool pool = VK_NULL_HANDLE;
      VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -782,12 +773,37 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
 +        std::vector<u8>().swap(fragments);
 +    }
  };
-+
+ 
+-struct SamplerState {
+-    u64 owner_device = 0;
+-    VkDevice device = VK_NULL_HANDLE;
+-    VkSampler sampler = VK_NULL_HANDLE;
+-};
+-
+-struct DescriptorSetLayoutState {
+-    u64 owner_device = 0;
+-    VkDevice device = VK_NULL_HANDLE;
+-    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+-};
+-
+-struct DescriptorPoolState {
+-    u64 owner_device = 0;
+-    VkDevice device = VK_NULL_HANDLE;
+-    VkDescriptorPool pool = VK_NULL_HANDLE;
+-};
+-
+-struct DescriptorSetState {
+-    u64 owner_device = 0;
+-    u64 owner_pool = 0;
+-    VkDevice device = VK_NULL_HANDLE;
+-    VkDescriptorPool pool = VK_NULL_HANDLE;
+-    VkDescriptorSet set = VK_NULL_HANDLE;
+-};
 +#include "recording.hpp"
  
  struct VulkanDaemon final : ControlHandler, Backend {
      Header* header = nullptr;
-@@ -252,13 +262,15 @@
+@@ -302,13 +286,15 @@
          VkFormatProperties p{};
          vkGetPhysicalDeviceFormatProperties(pd.device, VkFormat(format), &p);
          // Transfer feature bits require Vulkan 1.1 or VK_KHR_maintenance1.
@@ -806,7 +822,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          if (!req.usage || (req.usage & ~usage) || req.flags || req.type > VK_IMAGE_TYPE_3D ||
              req.tiling > VK_IMAGE_TILING_LINEAR) return unsupported;
          const auto props = format_properties(pd, req.format);
-@@ -279,13 +291,21 @@
+@@ -329,13 +315,21 @@
              if ((pd.memory.memoryTypes[i].propertyFlags & required) == required) can_read = true;
          if (!can_read) return {};
  
@@ -830,7 +846,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              support.formats |= 1u << i;
              support.max_width = std::min(support.max_width, p.maxExtent.width);
              support.max_height = std::min(support.max_height, p.maxExtent.height);
-@@ -920,7 +940,13 @@
+@@ -979,7 +973,13 @@
              std::memcpy(&req, in, sizeof(req));
              auto st = command_pools.get(req.pool);
              if (!st || st->owner_device != req.device) return -1;
@@ -845,7 +861,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          }
          case Op::CreateRenderPass: {
              if (in_size < sizeof(CreateRenderPassReq)) return -1;
-@@ -935,13 +961,8 @@
+@@ -994,13 +994,8 @@
              att.storeOp = static_cast<VkAttachmentStoreOp>(req.store_op);
              att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
              att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -861,7 +877,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              VkAttachmentReference cref{0, static_cast<VkImageLayout>(req.attachment_layout)};
              VkSubpassDescription sub{};
              sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-@@ -1157,16 +1178,27 @@
+@@ -1233,16 +1228,27 @@
              vkFreeCommandBuffers(st->device, st->pool, 1, &st->cmd);
              return 0;
          }
@@ -893,7 +909,7 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
          }
          case Op::EndCommandBuffer: {
              if (in_size < sizeof(DestroyResourceReq)) return -1;
-@@ -1174,6 +1206,8 @@
+@@ -1250,6 +1256,8 @@
              std::memcpy(&req, in, sizeof(req));
              auto st = command_buffers.get(req.handle);
              if (!st || st->owner_device != req.device) return -1;
@@ -902,8 +918,6 @@ diff --git a/driver/vulkan/main.cpp b/driver/vulkan/main.cpp
              return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
          }
          case Op::CmdBeginRenderPass: {
-diff --git a/driver/vulkan/recording.hpp b/driver/vulkan/recording.hpp
-new file mode 100644
 --- /dev/null
 +++ b/driver/vulkan/recording.hpp
 @@ -0,0 +1,234 @@
