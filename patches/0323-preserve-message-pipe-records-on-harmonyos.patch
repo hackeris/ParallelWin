@@ -1,0 +1,76 @@
+Preserve message pipe records after short reads on HarmonyOS
+
+Use the queued byte count as a receive buffer bound when the host
+reports the copied byte count for a truncated peek. Retain the
+rest of the current record independently of later records.
+
+diff --git a/kernel/src/nt/pipe.cpp b/kernel/src/nt/pipe.cpp
+--- a/kernel/src/nt/pipe.cpp
++++ b/kernel/src/nt/pipe.cpp
+@@ -322,11 +322,26 @@
+     return f.pipe->state == PipeState::Listening ? PIPE_LISTENING : PIPE_DISCONNECTED;
+ }
+ 
+-// How many bytes the next message has, -1 for none yet, -2 for a broken pipe.
+-long next_message(int fd) {
++// The next record's length, or an upper bound when the caller only needs
++// room for a read. Returns -1 for an empty queue and -2 for a broken pipe.
++long next_message(int fd, bool exact = false) {
+     char ch;
++    iovec buffer{&ch, 1};
+     for (;;) {
+-        ssize_t n = ::recv(fd, &ch, 1, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
++        msghdr message{};
++        message.msg_iov = &buffer;
++        message.msg_iovlen = 1;
++        ssize_t n = ::recvmsg(fd, &message, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
++        if (n == 1 && (message.msg_flags & MSG_TRUNC)) {
++            // HarmonyOS reports only the copied byte. FIONREAD can include
++            // more than one record, so use it only as a buffer size.
++            int queued = 0;
++            if (::ioctl(fd, FIONREAD, &queued) != 0) return -2;
++            if (!queued) return -1;
++            if (!exact) return queued;
++            std::string record(static_cast<size_t>(queued), 0);
++            n = ::recv(fd, record.data(), record.size(), MSG_PEEK | MSG_DONTWAIT);
++        }
+         if (n > 0) return n;
+         if (n == 0) return -2;
+         if (errno != EINTR) return errno == EAGAIN ? -1 : -2;
+@@ -520,13 +535,20 @@
+         if (size == -1) return false;
+         if (size == -2) return s = PIPE_IS_BROKEN, true;
+         if (static_cast<u64>(size) > len) {
+-            std::string whole(static_cast<size_t>(size), 0);
+-            ssize_t n = ::recv(f.fd, whole.data(), whole.size(), MSG_DONTWAIT);
+-            if (n < static_cast<ssize_t>(len)) return n < 0 && errno == EAGAIN ? false : (s = PIPE_IS_BROKEN, true);
+-            std::memcpy(gp<void>(buf), whole.data(), len);
+-            f.rest.assign(whole, len, static_cast<size_t>(n) - len);
+-            info = len;
+-            if (f.read_messages) s = MESSAGE_CUT;
++            std::string tail(static_cast<size_t>(size) - len, 0);
++            iovec buffers[] = {{gp<void>(buf), len}, {tail.data(), tail.size()}};
++            msghdr message{};
++            message.msg_iov = buffers;
++            message.msg_iovlen = std::size(buffers);
++            ssize_t n;
++            do n = ::recvmsg(f.fd, &message, MSG_DONTWAIT);
++            while (n < 0 && errno == EINTR);
++            if (n < 0 && errno == EAGAIN) return false;
++            if (n <= 0) return s = n < 0 && errno == EFAULT ? st::ACCESS_VIOLATION : PIPE_IS_BROKEN, true;
++            info = std::min<u64>(len, n);
++            tail.resize(static_cast<size_t>(n) - info);
++            f.rest.swap(tail);
++            if (f.read_messages && !f.rest.empty()) s = MESSAGE_CUT;
+             return true;
+         }
+     } else if (!len) {  // asks whether there is anything
+@@ -967,7 +989,7 @@
+     if (f.fd >= 0) {
+         if (ioctl(f.fd, FIONREAD, &avail) != 0) avail = 0;
+         if (f.rest.empty() || (!f.messages && data.size() < room)) {
+-            long n = f.sock ? next_message(f.fd) : avail;
++            long n = f.sock ? next_message(f.fd, f.messages) : avail;
+             if (n == -2 && data.empty()) return PIPE_IS_BROKEN;
+             if (f.messages && n > 0) message = n;
+             if (n > 0 && room > data.size() && f.sock) {
