@@ -14,7 +14,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 llvm = Path(os.environ["OHOS_NATIVE_SDK"]) / "llvm/bin"
-kernel = root / "out/native/pocketnt"
+kernel = root / "build/ohos/native/pocketnt"
 NTDLL = """
 .text
 .globl LdrInitializeThunk, RtlUserThreadStart, NtTerminateProcess, KiUserExceptionDispatcher
@@ -85,7 +85,7 @@ def run_qemu(work, linux_image, windows_root):
     guest = work / "guest"
     if windows_root:
         shutil.copytree(windows_root, guest, symlinks=True, copy_function=stage_file)
-        shell = root / "out/guest/pntshell.exe"
+        shell = root / "build/guest/pntshell.exe"
         if shell.is_file():
             target = guest / "Windows/System32/pntshell.exe"
             target.unlink(missing_ok=True)

@@ -6,7 +6,7 @@
 
 在平行窗的应用私有 `files/hondows/` 中将 `trace.startup` 写为 `1`，重开 Windows。测量基线时关闭 `trace.startup-services`、`trace.latency`、`trace.explorer`。后两项会停用直接分发，适合另开一轮定位慢调用。
 
-Android 对照包的构建入口是 [scripts/build-android-explorer.sh](../scripts/build-android-explorer.sh)。当前锁定的 PocketNT 源码需要先适配该脚本使用的 `win32k/host.cpp` 诊断补丁。在已有的 Android 对照包中，可将 `POCKETNT_EXPLORER_STARTUP=1` 写入 `files/environment` 开启记录，建立 `files/explorer-probe-drive-d` 目录可提供 D 盘。比较前核对对照包的基线提交。
+Android 对照包的构建入口是 [scripts/build_android_explorer.sh](../scripts/build_android_explorer.sh)。对照包以 `legacy/main` 记录的上游提交为基线，诊断补丁取自同一分支。在已有的 Android 对照包中，可将 `POCKETNT_EXPLORER_STARTUP=1` 写入 `files/environment` 开启记录，建立 `files/explorer-probe-drive-d` 目录可提供 D 盘。比较前核对对照包的基线提交。
 
 打开新会话，让回收站图标可见，确认 `explorer.exe` 尚未运行。安装 Pillow 后，从构建机记录输入、会话日志和截图。`PLATFORM` 取 `harmony` 或 `android`，`DEVICE` 是 HDC 地址或 ADB 序列号。
 
@@ -22,9 +22,9 @@ python3 tests/explorer-startup.py capture "${PLATFORM:?}" "${DEVICE:?}" "${CAPTU
 ## 测量「此电脑」导航
 
 ```bash
-mkdir -p out/probes
+mkdir -p build/probes
 zig c++ -target aarch64-windows-gnu -O2 -std=c++20 -Wl,--subsystem,windows \
-  tests/explorer-navigation.cpp -o out/probes/ExplorerNavigation.exe -luser32 -lgdi32
+  tests/explorer-navigation.cpp -o build/probes/ExplorerNavigation.exe -luser32 -lgdi32
 ```
 
 将回收站窗口最大化，确认「此电脑」入口、返回按钮和两条蓝色容量条的坐标，回到回收站。从 Windows「运行」打开探针，参数为逗号分隔的八个数，依次为入口 X、入口 Y、返回 X、返回 Y、C 盘容量条 X、D 盘容量条 X、两条容量条的共同 Y、重复次数。
@@ -54,9 +54,9 @@ python3 tests/explorer-syscalls.py "${EXPLORER_TRACE:?}" \
 ## 区分分发与客体开销
 
 ```bash
-mkdir -p out/probes
+mkdir -p build/probes
 zig c++ -target aarch64-windows-gnu -O2 -std=c++20 tests/explorer-host-probe.cpp \
-  -o out/probes/ExplorerHostProbe.exe -luser32 -lgdi32 -ladvapi32
+  -o build/probes/ExplorerHostProbe.exe -luser32 -lgdi32 -ladvapi32
 ```
 
 在两个平台的同一 Windows 环境运行探针，读取 `C:\ExplorerHostProbe.txt`。它分别测量纯计算、NT 查询、零超时事件轮询、窗口属性查询、Win32k 回调和 GDI 填充。记录诊断开关状态，按相同设置对照。对比宿主差异时，实际首窗和容量条仍以整条用户路径采集。

@@ -7,8 +7,8 @@
 准备 `qemu-system-aarch64`、`cpio` 和支持 QEMU `virt` 的 4 KiB 页 ARM64 Linux 内核。测试会生成自用 PE 夹具，校验独立入口、NT 返回值、会话帧缓冲区握手，以及 `fork` 子进程能否加入使用非默认地址的共享会话。 [Debian ARM64 netboot 内核](https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux)
 
 ```bash
-scripts/build-native.sh
-source scripts/environment.sh
+ohos/build_kernel.sh
+source ohos/environment.sh
 python3 tests/smoke.py --kernel "${ARM64_KERNEL:?}"
 ```
 
@@ -20,10 +20,10 @@ python3 tests/smoke.py --kernel "${ARM64_KERNEL:?}"
 
 ```bash
 kernel=kernel/src
-mkdir -p out/probes
+mkdir -p build/probes
 c++ -std=c++20 -O2 -D__OHOS__ -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread -I"$kernel" \
-  tests/child-stubs-host.cpp "$kernel/vm.cpp" "$kernel/oldlinux.cpp" -o out/probes/child-stubs-host
-out/probes/child-stubs-host
+  tests/child-stubs-host.cpp "$kernel/vm.cpp" "$kernel/oldlinux.cpp" -o build/probes/child-stubs-host
+build/probes/child-stubs-host
 ```
 
 预期输出 `CHILD_STUBS_OK`。跨页分段、乱序和重叠写入应与单次完整写入一致。缺字节、内容被覆盖、页面不可执行或已释放时应跳过该入口，并保留保护页标志。
@@ -34,10 +34,10 @@ out/probes/child-stubs-host
 
 ```bash
 kernel=kernel/src
-mkdir -p out/probes
+mkdir -p build/probes
 c++ -std=c++20 -O2 -D__OHOS__ -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=open -pthread -I"$kernel" \
-  tests/session-lock-host.cpp "$kernel/win32k/session.cpp" -o out/probes/session-lock-host
-out/probes/session-lock-host
+  tests/session-lock-host.cpp "$kernel/win32k/session.cpp" -o build/probes/session-lock-host
+build/probes/session-lock-host
 ```
 
 主线程和工作线程各有存活、退出两个用例，四项均应输出 `OK`。持锁线程存活时，等待方跨过两次超时仍须等到递归锁完全释放。持锁线程退出后，等待方应能接管锁，即使该线程所在的进程还在运行。
@@ -66,79 +66,79 @@ out/probes/session-lock-host
 以下例子使用 `PATH` 中的 Zig，从项目根目录执行。探针放入共享盘，在 Windows 中运行。从应用的会话日志和探针输出读取结果。
 
 ```bash
-mkdir -p out/probes
+mkdir -p build/probes
 zig c++ -target aarch64-windows-gnu -O2 -Wl,--subsystem,windows \
-  tests/message-wait.cpp -o out/probes/MessageWait.exe -luser32
-zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o out/probes/X64.exe
-zig c++ -target x86_64-windows-gnu -O2 tests/x64-reservation.cpp -o out/probes/X64Reservation.exe
+  tests/message-wait.cpp -o build/probes/MessageWait.exe -luser32
+zig c++ -target x86_64-windows-gnu -O2 tests/x64-probe.cpp -o build/probes/X64.exe
+zig c++ -target x86_64-windows-gnu -O2 tests/x64-reservation.cpp -o build/probes/X64Reservation.exe
 for arch in x86 x86_64; do
-  zig c++ -target "$arch"-windows-gnu -O2 tests/translated-unaligned.cpp -o "out/probes/Unaligned-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -O2 tests/translated-unaligned.cpp -o "build/probes/Unaligned-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -s -fno-exceptions -fno-rtti \
-    tests/translated-order.cpp -o "out/probes/Order-$arch.exe"
+    tests/translated-order.cpp -o "build/probes/Order-$arch.exe"
 done
-zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o out/probes/X86.exe -luser32
+zig c++ -target x86-windows-gnu -O2 tests/x86-probe.cpp -o build/probes/X86.exe -luser32
 for arch in aarch64 x86_64 x86; do
-  zig c++ -target "$arch"-windows-gnu -O2 tests/user32-init.cpp -o "out/probes/User32Init-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -O2 tests/user32-init.cpp -o "build/probes/User32Init-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/desktop-api.cpp -luser32 -limm32 -o "out/probes/DesktopApi-$arch.exe"
+    tests/desktop-api.cpp -luser32 -limm32 -o "build/probes/DesktopApi-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/gdi-mapping.cpp -lgdi32 -luser32 -o "out/probes/GdiMapping-$arch.exe"
+    tests/gdi-mapping.cpp -lgdi32 -luser32 -o "build/probes/GdiMapping-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/d3dkmt-device-state.cpp -lgdi32 -o "out/probes/D3dKmtDeviceState-$arch.exe"
+    tests/d3dkmt-device-state.cpp -lgdi32 -o "build/probes/D3dKmtDeviceState-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
-    tests/pipe-inherit.cpp -o "out/probes/PipeInherit-$arch.exe"
+    tests/pipe-inherit.cpp -o "build/probes/PipeInherit-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/thread-init.cpp -o "out/probes/ThreadInit-$arch.exe"
+    tests/thread-init.cpp -o "build/probes/ThreadInit-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -DTHREAD_INIT_DLL -shared \
-    tests/thread-init.cpp -o "out/probes/ThreadInit-$arch.dll"
+    tests/thread-init.cpp -o "build/probes/ThreadInit-$arch.dll"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
-    tests/session-processes.cpp -o "out/probes/SessionProcesses-$arch.exe"
+    tests/session-processes.cpp -o "build/probes/SessionProcesses-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/process-info.cpp -o "out/probes/ProcessInfo-$arch.exe"
+    tests/process-info.cpp -o "build/probes/ProcessInfo-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/known-folders.cpp -lshell32 -lole32 -luuid -o "out/probes/KnownFolders-$arch.exe"
+    tests/known-folders.cpp -lshell32 -lole32 -luuid -o "build/probes/KnownFolders-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/local-pipe.cpp -lnetapi32 -o "out/probes/LocalPipe-$arch.exe"
+    tests/local-pipe.cpp -lnetapi32 -o "build/probes/LocalPipe-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/sync-cancel.cpp -lws2_32 -o "out/probes/SyncCancel-$arch.exe"
+    tests/sync-cancel.cpp -lws2_32 -o "build/probes/SyncCancel-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/power-notifications.cpp -lpowrprof -luser32 -o "out/probes/PowerNotifications-$arch.exe"
+    tests/power-notifications.cpp -lpowrprof -luser32 -o "build/probes/PowerNotifications-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode \
-    tests/registry-replay.cpp -ladvapi32 -o "out/probes/RegistryReplay-$arch.exe"
+    tests/registry-replay.cpp -ladvapi32 -o "build/probes/RegistryReplay-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/guest/src/regwatch.cpp -ladvapi32 -o "out/probes/RegWatch-$arch.exe"
+    tests/guest/src/regwatch.cpp -ladvapi32 -o "build/probes/RegWatch-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/registry-notification.cpp -ladvapi32 -o "out/probes/RegistryNotification-$arch.exe"
+    tests/registry-notification.cpp -ladvapi32 -o "build/probes/RegistryNotification-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/service-profiles.cpp -ladvapi32 -o "out/probes/ServiceProfiles-$arch.exe"
+    tests/service-profiles.cpp -ladvapi32 -o "build/probes/ServiceProfiles-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 -municode \
-    tests/service-environment.cpp -ladvapi32 -luserenv -o "out/probes/ServiceEnvironment-$arch.exe"
+    tests/service-environment.cpp -ladvapi32 -luserenv -o "build/probes/ServiceEnvironment-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/token-privileges.cpp -ladvapi32 -o "out/probes/TokenPrivileges-$arch.exe"
+    tests/token-privileges.cpp -ladvapi32 -o "build/probes/TokenPrivileges-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/bits-logon.cpp -lole32 -o "out/probes/BitsLogon-$arch.exe"
+    tests/bits-logon.cpp -lole32 -o "build/probes/BitsLogon-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/rpc-service.cpp -lole32 -ladvapi32 -o "out/probes/RpcService-$arch.exe"
+    tests/rpc-service.cpp -lole32 -ladvapi32 -o "build/probes/RpcService-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/guest/src/unanswered.cpp -lrpcrt4 -luser32 -o "out/probes/RpcCancel-$arch.exe"
+    tests/guest/src/unanswered.cpp -lrpcrt4 -luser32 -o "build/probes/RpcCancel-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/alpc-listener.cpp -lntdll -o "out/probes/AlpcListener-$arch.exe"
+    tests/alpc-listener.cpp -lntdll -o "build/probes/AlpcListener-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/guest/src/clientgone.cpp -lrpcrt4 -luser32 -lntdll -o "out/probes/ClientGone-$arch.exe"
+    tests/guest/src/clientgone.cpp -lrpcrt4 -luser32 -lntdll -o "build/probes/ClientGone-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/mutant-lifetime.cpp -o "out/probes/MutantLifetime-$arch.exe"
+    tests/mutant-lifetime.cpp -o "build/probes/MutantLifetime-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/cim-process.cpp -ladvapi32 -o "out/probes/CimProcess-$arch.exe"
+    tests/cim-process.cpp -ladvapi32 -o "build/probes/CimProcess-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/process-identity.cpp -ladvapi32 -o "out/probes/ProcessIdentity-$arch.exe"
+    tests/process-identity.cpp -ladvapi32 -o "build/probes/ProcessIdentity-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/process-startup.cpp -o "out/probes/ProcessStartup-$arch.exe"
+    tests/process-startup.cpp -o "build/probes/ProcessStartup-$arch.exe"
 done
 for arch in aarch64 x86_64; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/processor-features.cpp -o "out/probes/ProcessorFeatures-$arch.exe"
+    tests/processor-features.cpp -o "build/probes/ProcessorFeatures-$arch.exe"
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 \
-    tests/thread-teb.cpp -o "out/probes/ThreadTeb-$arch.exe"
+    tests/thread-teb.cpp -o "build/probes/ThreadTeb-$arch.exe"
 done
 ```
 
@@ -154,7 +154,7 @@ done
 
 并发测试让 4 个线程分别读取自己的管道，每轮只取消其中一个线程的读取。其余 3 个线程应保持等待，直到收到本轮的数据。32 轮后应输出 `concurrent cancels=32 reads=96`。再用 VS Code 打开本地文件并关闭最后一个窗口，核对主进程和子进程都已退出。
 
-在构建机上执行 `source scripts/environment.sh` 和 `node tests/desktop-power.mjs`。测试使用模拟的鸿蒙事件，覆盖充放电、无电池、熄屏、省电、待机和连接恢复。空闲时应停止查询电源状态，结束会话后旧订阅应失效。
+在构建机上执行 `source ohos/environment.sh` 和 `node tests/desktop-power.mjs`。测试使用模拟的鸿蒙事件，覆盖充放电、无电池、熄屏、省电、待机和连接恢复。空闲时应停止查询电源状态，结束会话后旧订阅应失效。
 
 在 Windows 中分别运行三个架构的 [PowerNotifications](../tests/power-notifications.cpp)。[电源回调](https://learn.microsoft.com/windows/win32/api/powersetting/nf-powersetting-powersettingregisternotification)应在注册后收到当前值。探针还让窗口延迟处理 `WM_POWERBROADCAST`，检查它收到的电源来源和电量是否与回调、系统查询一致。电池在位状态也应与设备相符。成功时输出 `POWER_NOTIFICATIONS_OK`。加上 `--watch` 可等待一次真实变化，例如电量下降或插拔电源。十分钟内没有变化时，探针会报告未观测到更新。
 
@@ -241,7 +241,7 @@ webview2.exe
 
 ```bash
 for cpu in aarch64 x86_64 x86; do
-  dir="out/probes/$cpu"
+  dir="build/probes/$cpu"
   mkdir -p "$dir"
   for probe in edit-font guard-page fiber-stack; do
     zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 "tests/$probe.cpp" \
@@ -303,11 +303,11 @@ done
 ```bash
 for probe in file-save file-replacement file-append file-flush file-reparse file-hardlink; do
   zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode \
-    "tests/$probe.cpp" -o "out/probes/$probe.exe"
+    "tests/$probe.cpp" -o "build/probes/$probe.exe"
 done
 for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -D_WIN32_WINNT=0x0a00 \
-    tests/volume-identity.cpp -o "out/probes/VolumeIdentity-$arch.exe"
+    tests/volume-identity.cpp -o "build/probes/VolumeIdentity-$arch.exe"
 done
 ```
 

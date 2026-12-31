@@ -47,13 +47,13 @@ def sdk_root():
 
 
 def main():
-    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "out/d3d12").resolve()
+    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "build/ohos/d3d12").resolve()
     targets = {"Renderer.exe": HERE.parent / "sdl3-renderer.c", "Sprites.exe": HERE / "sdl3-sprites.c"}
     targets["Atlas.exe"] = HERE / "sdl3-atlas.c"
     for cpu in CPUS:
         for name in ("dxgi.dll", "d3d12.dll"):
             if not (libs / cpu / name).is_file():
-                sys.exit(f"Missing {name} for {cpu}, run scripts/build-d3d12.sh or set D3D12_LIBS")
+                sys.exit(f"Missing {name} for {cpu}, run scripts/build_d3d12.sh or set D3D12_LIBS")
     sdk = sdk_root()
     zig = os.getenv("ZIG") or shutil.which("zig")
     compiler = [zig] if zig else [sys.executable, "-m", "ziglang"]

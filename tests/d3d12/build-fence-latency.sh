@@ -9,7 +9,7 @@ if (( $# > 2 )); then
     exit 2
 fi
 out="${FENCE_OUT:-$root/out/d3d12-fence}"
-libs=("${1:-${D3D12_LIBS:-$root/out/d3d12}}")
+libs=("${1:-${D3D12_LIBS:-$root/build/ohos/d3d12}}")
 if (( $# == 2 )); then
     libs+=("$2")
 fi

@@ -70,12 +70,12 @@ int WINAPI WinMain(HINSTANCE current, HINSTANCE previous, LPSTR line, int show) 
 def build():
     work = ROOT / "out/d3d12-build/amd"
     dest = ROOT / "out/d3d12-amd"
-    libs = Path(os.environ.get("D3D12_LIBS") or ROOT / "out/d3d12").resolve()
+    libs = Path(os.environ.get("D3D12_LIBS") or ROOT / "build/ohos/d3d12").resolve()
     architectures = ("aarch64", "x86_64")
     for arch in architectures:
         for name in ("d3d12.dll", "dxgi.dll"):
             if not (libs / arch / name).is_file():
-                sys.exit(f"Missing {name} for {arch}, run scripts/build-d3d12.sh or set D3D12_LIBS")
+                sys.exit(f"Missing {name} for {arch}, run scripts/build_d3d12.sh or set D3D12_LIBS")
     src = prepare(work)
     zig = os.environ.get("ZIG") or shutil.which("zig")
     compiler = [zig] if zig else [sys.executable, "-m", "ziglang"]

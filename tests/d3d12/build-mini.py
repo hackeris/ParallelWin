@@ -29,11 +29,11 @@ def prepare(work):
 
 
 def main():
-    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "out/d3d12").resolve()
-    work = Path(os.getenv("D3D12_WORK") or ROOT / "out/d3d12-build").resolve()
+    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "build/ohos/d3d12").resolve()
+    work = Path(os.getenv("D3D12_WORK") or ROOT / "build/ohos/d3d12-build").resolve()
     dxc = os.getenv("DXC") or work / "compiler/bin/dxc"
     if not shutil.which(str(dxc)):
-        sys.exit("Set DXC to a DirectX Shader Compiler executable or run scripts/build-d3d12.sh first.")
+        sys.exit("Set DXC to a DirectX Shader Compiler executable or run scripts/build_d3d12.sh first.")
     work = work / "mini"
     source = prepare(work)
     shader = work / "transform.dxil"

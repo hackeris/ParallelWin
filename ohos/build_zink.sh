@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
+# Builds Mesa's Zink (OpenGL on Vulkan) for HarmonyOS into build/ohos/zink: libEGL_hondows.so, libgallium and libc++_shared.so
+# with their notices, from pinned libdrm and mesa-ohos sources; ohos/mesa.patch is applied to Mesa. MESA_SOURCE and LIBDRM_SOURCE
+# name local checkouts with the pinned commits; otherwise the sources are fetched into .temp/ref. Needs Meson, Ninja, pkg-config
+# and the HarmonyOS Native SDK. Pass the printed directory as ZINK_LIBS to build_app.sh or sign_app.sh.
+#   ohos/build_zink.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source scripts/environment.sh
+source ohos/environment.sh
 
 project=$PWD
-work=$project/out/zink-build
+work=$project/build/ohos/zink-build
 prefix=$work/prefix
 cross=$work/arm64-ohos.ini
-output=$project/out/zink
+output=$project/build/ohos/zink
 mkdir -p "$work" "$output"
 exec 9>"$work/build.lock"
 flock 9

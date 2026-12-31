@@ -39,9 +39,9 @@ def prepare(sample):
 
 
 def build(sample):
-    driver = Path(os.environ.get("D3D12_LIBS") or ROOT / "out/d3d12").resolve()
+    driver = Path(os.environ.get("D3D12_LIBS") or ROOT / "build/ohos/d3d12").resolve()
     if not (driver / "aarch64/d3d12.dll").is_file():
-        sys.exit("Build the driver package first with scripts/build-d3d12.sh")
+        sys.exit("Build the driver package first with scripts/build_d3d12.sh")
     zig = os.environ.get("ZIG") or shutil.which("zig")
     compiler = [zig] if zig else [sys.executable, "-m", "ziglang"]
     dxc = os.environ.get("DXC") or shutil.which("dxc") or WORK.parent / "compiler/bin/dxc"

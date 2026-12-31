@@ -15,8 +15,8 @@ if ! git -C "$source_dir" cat-file -e "$revision^{commit}" 2>/dev/null; then
     exit 2
 fi
 
-mkdir -p "$project/out"
-stage=$(mktemp -d "$project/out/android-explorer.XXXXXXXX")
+mkdir -p "$project/build"
+stage=$(mktemp -d "$project/build/android-explorer.XXXXXXXX")
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$stage"' EXIT
 git -C "$source_dir" archive "$revision" | tar -x -C "$stage"
 
@@ -176,5 +176,5 @@ command -v zig >/dev/null
 export ANDROID_HOME="$sdk"
 export POCKETNT_APP_ID=${POCKETNT_APP_ID:-com.pocketnt.app.explorerprobe}
 bash "$stage/scripts/build_apk.sh"
-install -m 0644 "$stage/build-apk/PocketNT.apk" "$project/out/PocketNT-Explorer.apk"
-printf '%s\n' "$project/out/PocketNT-Explorer.apk"
+install -m 0644 "$stage/build-apk/PocketNT.apk" "$project/build/PocketNT-Explorer.apk"
+printf '%s\n' "$project/build/PocketNT-Explorer.apk"

@@ -1,5 +1,5 @@
-// Compile with tsc --strict --target es2020 --module commonjs --outDir out/tests tests/desktop-keys.ts
-// and run node out/tests/tests/desktop-keys.js.
+// Compile with tsc --strict --target es2020 --module commonjs --outDir build/tests tests/desktop-keys.ts
+// and run node build/tests/tests/desktop-keys.js.
 import { keyRows, Modifier, modifierMask, strokeModifiers } from '../ohos/app/entry/src/main/ets/desktop/DesktopKeys';
 import { dockOffset, movedCenter } from '../ohos/app/entry/src/main/ets/desktop/OverlayGeometry';
 

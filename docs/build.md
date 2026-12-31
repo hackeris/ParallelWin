@@ -20,18 +20,18 @@ SDK 和工具使用绝对路径。源码仓库可使用相对于项目根目录�
 ## 本地构建
 
 ```bash
-scripts/build.sh release
+ohos/build_app.sh release
 ```
 
-将 `release` 换成 `debug` 可构建 Debug HAP。只构建原生库和 ARM64 命令行工具时，可运行 `scripts/build-native.sh`，无需 Zig 或 Hvigor。
+将 `release` 换成 `debug` 可构建 Debug HAP。只构建内核、命令行工具和原生库时，运行 `ohos/build_kernel.sh` 和 `ohos/build_host.sh`，无需 Zig 或 Hvigor；Windows 组件由上游脚本 `scripts/build_driver.sh`、`scripts/build_shell.sh` 构建。
 
 | 产物 | 路径 |
 | --- | --- |
-| 未签名 HAP | `out/hap/ParallelWin-release-unsigned.hap` 或 `out/hap/ParallelWin-debug-unsigned.hap` |
-| PocketNT 和镜像提取命令行工具 | `out/native/pocketnt`、`out/native/pntsetup` |
-| Windows 桌面程序及客体 DLL | `out/guest/pntshell.exe`、`out/guest/pntd3d*.dll`、`out/guest/pntgl*.dll`、`out/guest/pntvk*.dll` 等 |
+| 未签名 HAP | `build/ohos/hap/ParallelWin-release-unsigned.hap` 或 `build/ohos/hap/ParallelWin-debug-unsigned.hap` |
+| PocketNT 和镜像提取命令行工具 | `build/ohos/native/pocketnt`、`build/ohos/native/pntsetup` |
+| Windows 桌面程序及客体 DLL | `build/guest/pntshell.exe`、`build/guest/pntd3d*.dll`、`build/guest/pntgl*.dll`、`build/guest/pntvk*.dll` 等 |
 
-PocketNT 原生组件始终使用 CMake Release（`-O2 -DNDEBUG`），Windows 组件使用 Zig 的 `-O2 -s`。两组优化设置独立于 HAP 模式和签名。依赖和补丁固定到仓库里的输入，Hvigor 的打包时间可能改变包文件的字节内容。
+PocketNT 原生组件始终使用 CMake Release（`-O2 -DNDEBUG`），Windows 组件使用 Zig 的 `-O2 -s`。两组优化设置独立于 HAP 模式和签名。依赖固定到仓库里的输入，Hvigor 的打包时间可能改变包文件的字节内容。`build/` 被 Git 忽略。
 
 ## 签名真机包和发布包
 
@@ -44,13 +44,13 @@ Profile 需覆盖 `app.hackeris.parallelwin`，其 ACL 需包含 [模块清单](
 使用覆盖测试设备的调试 Profile。覆盖安装时，签名需兼容设备上的已装包，`VERSION_CODE` 需大于或等于已装版本号。
 
 ```bash
-SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSION_CODE:?}" hap
+SIGNING_PROFILE="${SIGNING_PROFILE:?}" ohos/sign_app.sh "${VERSION_CODE:?}" hap
 ```
 
-产物为 `out/hap/ParallelWin-release-signed.hap`。可在连接测试设备后安装。
+产物为 `build/ohos/hap/ParallelWin-release-signed.hap`。可在连接测试设备后安装。
 
 ```bash
-hdc -t "${DEVICE:?}" install -r out/hap/ParallelWin-release-signed.hap
+hdc -t "${DEVICE:?}" install -r build/ohos/hap/ParallelWin-release-signed.hap
 ```
 
 ### AppGallery 发布 APP
@@ -58,30 +58,30 @@ hdc -t "${DEVICE:?}" install -r out/hap/ParallelWin-release-signed.hap
 使用发布证书及发布 Profile。`VERSION_CODE` 需大于已发布版本号，版本名称取自 [AppScope/app.json5](../ohos/app/AppScope/app.json5)。需要额外提供 Mesa Zink 时，将 `ZINK_LIBS` 指向[构建后的 Zink 目录](#构建-zink)。
 
 ```bash
-SIGNING_PROFILE="${SIGNING_PROFILE:?}" scripts/build-signed-release.sh "${VERSION_CODE:?}" app
+SIGNING_PROFILE="${SIGNING_PROFILE:?}" ohos/sign_app.sh "${VERSION_CODE:?}" app
 ```
 
-产物为 `out/app/ParallelWin-release-signed.app`。脚本验证外层 APP 签名，以及内嵌 HAP 的包名、版本、Release 模式、权限声明和运行时组件。
+产物为 `build/ohos/app/ParallelWin-release-signed.app`。脚本验证外层 APP 签名，以及内嵌 HAP 的包名、版本、Release 模式、权限声明和运行时组件。
 
 ### 构建 Zink
 
 在基本环境上准备 Meson、pkg-config、Bison、Flex、glslangValidator 和 Python Mako。
 
 ```bash
-scripts/build-zink.sh
-export ZINK_LIBS="$PWD/out/zink"
+ohos/build_zink.sh
+export ZINK_LIBS="$PWD/build/ohos/zink"
 ```
 
-[构建脚本](../scripts/build-zink.sh)固定 Mesa、libdrm 的提交并应用 [鸿蒙移植补丁](../ohos/mesa.patch)。签名脚本从 `ZINK_LIBS` 将库和许可证一并加入 HAP 或 APP。
+[构建脚本](../ohos/build_zink.sh)固定 Mesa、libdrm 的提交并应用 [鸿蒙移植补丁](../ohos/mesa.patch)。签名脚本从 `ZINK_LIBS` 将库和许可证一并加入 HAP 或 APP。
 
 ### 构建 Direct3D 12 实验组件
 
 默认构建保留 Windows 自带的 Direct3D 12。需要单独验证硬件路径时，安装 Meson、Ninja、Wine 的 `widl` 或 MinGW 的 `x86_64-w64-mingw32-widl`，准备支持 `tarfile` 安全解包的 Python。运行以下命令。
 
 ```bash
-scripts/build-d3d12.sh
-export D3D12_LIBS="$PWD/out/d3d12"
-scripts/build.sh release
+scripts/build_d3d12.sh
+export D3D12_LIBS="$PWD/build/ohos/d3d12"
+ohos/build_app.sh release
 ```
 
 真机安装需在同一环境中[签名打包](#签名真机包和发布包)。`D3D12_LIBS` 只将鸿蒙端渲染库和许可证加入包内。Windows 端的 `d3d12.dll`、`dxgi.dll` 按架构放在测试程序旁，见[图形验证](graphics.md#direct3d-12-实验路径)。普通打包前执行 `unset D3D12_LIBS`。
@@ -96,7 +96,8 @@ scripts/build.sh release
 | [ohos/app/](../ohos/app) | hvigor 工程：`AppScope/` 应用配置与资源，`entry/` ArkTS 入口。`pages` 负责界面，`desktop` 负责触控、剪贴板和输入法，`windows` 负责安装介质、共享目录和客体组件 |
 | [ohos/host/](../ohos/host)、[ohos/CMakeLists.txt](../ohos/CMakeLists.txt) | 鸿蒙宿主原生代码：`app` 负责应用原生接口和上屏，`session` 负责 Windows 会话和系统目录，`graphics` 负责渲染器启动与探针，`audio` 负责 OHAudio 播放，`cli` 提供独立命令行入口 |
 | [ohos/mesa.patch](../ohos/mesa.patch) | Mesa 的鸿蒙移植补丁 |
-| [scripts/](../scripts)、[tests/](../tests) | 构建、打包、验证脚本及宿主和 Windows 客体探针 |
+| [ohos/](../ohos) 的 `build_kernel.sh`、`build_host.sh`、`build_app.sh`、`sign_app.sh`、`stage_runtime.sh`、`verify_build.py`、`build_zink.sh` | 鸿蒙宿主的构建脚本，与上游 `linux/build_desktop.sh`、`macos/build_host.sh` 同一组织方式；产物进 `build/ohos/` |
+| [scripts/](../scripts)、[tests/](../tests) | 上游共享构建脚本（`build_driver.sh`、`build_shell.sh` 扩展了 OpenGL 桥接）、`build_d3d12.sh`，以及宿主和 Windows 客体探针 |
 
 鸿蒙应用通过 Native Child Process 启动 NT 会话。会话启动早期创建 fork 服务，用于直接创建 Windows 子进程并恢复共享会话。ARM64 NT 与 Win32k 服务使用直接分发和异常分发，窗口回调在独立的宿主栈处理。宿主根据共享画面的变化区域更新 NativeBuffer，通过 DisplaySync 按需向全屏窗口提交。
 

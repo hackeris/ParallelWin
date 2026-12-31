@@ -31,12 +31,12 @@ def build(version):
     suffix = "" if version == VERSIONS[0] else f"-{version}"
     work = ROOT / f"out/d3d12-build/imgui{suffix}"
     dest = ROOT / f"out/d3d12-imgui{suffix}"
-    libs = Path(os.environ.get("D3D12_LIBS") or ROOT / "out/d3d12").resolve()
+    libs = Path(os.environ.get("D3D12_LIBS") or ROOT / "build/ohos/d3d12").resolve()
     architectures = ("aarch64", "x86_64")
     for arch in architectures:
         for name in ("d3d12.dll", "dxgi.dll"):
             if not (libs / arch / name).is_file():
-                sys.exit(f"Missing {name} for {arch}, run scripts/build-d3d12.sh or set D3D12_LIBS")
+                sys.exit(f"Missing {name} for {arch}, run scripts/build_d3d12.sh or set D3D12_LIBS")
     prepare(work, suffix)
     zig = os.environ.get("ZIG") or shutil.which("zig")
     compiler = [zig] if zig else [sys.executable, "-m", "ziglang"]

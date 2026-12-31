@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Linux Vulkan regression. To build the native library first, from the repository root run
-# python3 driver/d3d12/tools/build-host.py --native --fetch --work out/d3d12-build --out out/d3d12
+# python3 driver/d3d12/tools/build-host.py --native --fetch --work build/ohos/d3d12-build --out build/ohos/d3d12
 # For offline builds set VKD3D_SRC to the pinned checkout and omit --fetch.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-work=${D3D12_WORK:-"$root/out/d3d12-build"}
-libs=${D3D12_LIBS:-"$root/out/d3d12"}/native
+work=${D3D12_WORK:-"$root/build/ohos/d3d12-build"}
+libs=${D3D12_LIBS:-"$root/build/ohos/d3d12"}/native
 if [[ ! -f "$libs/libpw_d3d12_host.so" || ! -s "$work/vkd3d-source" ]]; then
     echo "Build the Linux library with build-host.py --native before running this check." >&2
     exit 2

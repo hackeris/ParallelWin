@@ -23,7 +23,7 @@ def main():
     sources = ROOT / "out/d3d12-build/nuklear" / lock["revision"]
     local = os.getenv("NUKLEAR_SRC")
     url = "https://raw.githubusercontent.com/Immediate-Mode-UI/Nuklear/" + lock["revision"] + "/"
-    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "out/d3d12")
+    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "build/ohos/d3d12")
     zig = os.getenv("ZIG") or shutil.which("zig")
     compiler = [zig] if zig else [sys.executable, "-m", "ziglang"]
     for name, digest in lock["files"].items():

@@ -44,10 +44,10 @@ tests/desktop-vulkan/prepare.sh out/desktop-vulkan
 ## 基础绘制和上屏
 
 ```bash
-mkdir -p out/probes
+mkdir -p build/probes
 for cpu in aarch64 x86_64 x86; do
   zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/graphics.cpp \
-    -o "out/probes/Graphics-$cpu.exe" -ld3d11 -lopengl32 -luser32 -lgdi32
+    -o "build/probes/Graphics-$cpu.exe" -ld3d11 -lopengl32 -luser32 -lgdi32
 done
 ```
 
@@ -69,7 +69,7 @@ for %a in (aarch64 x86_64 x86) do @for /L %i in (1,1,20) do @(Graphics-%a.exe ha
 
 ## 驱动回归
 
-在[构建环境](build.md#构建环境)中运行 `python3 tests/drivers.py build`，把 `out/driver-tests` 整个目录复制到测试 Windows，执行 `run.cmd`。将生成的 `report.txt` 复制回构建机，运行 `python3 tests/drivers.py check report.txt`。检查器核对每组程序、运行模式、退出码和预期结果，也会拒绝中断或拼接的报告。
+在[构建环境](build.md#构建环境)中运行 `python3 tests/drivers.py build`，把 `build/driver-tests` 整个目录复制到测试 Windows，执行 `run.cmd`。将生成的 `report.txt` 复制回构建机，运行 `python3 tests/drivers.py check report.txt`。检查器核对每组程序、运行模式、退出码和预期结果，也会拒绝中断或拼接的报告。
 
 窗口测试期间请保持桌面在前台。
 
@@ -206,12 +206,12 @@ godot.exe --path godot --rendering-driver d3d12 --rendering-method mobile --audi
 用以下探针区分纹理提交、窗口合成和裁剪问题。三个架构分别编译，测试时保持桌面原始分辨率，确保窗口无遮挡。
 
 ```bash
-mkdir -p out/probes
+mkdir -p build/probes
 for cpu in aarch64 x86_64 x86; do
   zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/dcomposition.cpp \
-    -o "out/probes/dcomposition-$cpu.exe" -ld3d11 -ldcomp -lole32 -luuid -luser32 -lgdi32
+    -o "build/probes/dcomposition-$cpu.exe" -ld3d11 -ldcomp -lole32 -luuid -luser32 -lgdi32
   zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 tests/winrt-composition.cpp \
-    -o "out/probes/winrt-composition-$cpu.exe" -lole32 -luuid -luser32 -lgdi32
+    -o "build/probes/winrt-composition-$cpu.exe" -lole32 -luuid -luser32 -lgdi32
 done
 ```
 
@@ -231,12 +231,12 @@ python3 tests/check-composition.py winrt winrt.png
 for cpu in aarch64 x86_64 x86; do
   for probe in d3d11-mips d3d11-uav-clear d3d11-depth-stencil d3d11-dual-source d3d11-snorm d3d11-border; do
     zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 "tests/$probe.cpp" \
-      -o "out/probes/$probe-$cpu.exe" -ld3d11
+      -o "build/probes/$probe-$cpu.exe" -ld3d11
   done
   for probe in opengl-share opengl-samplers opengl-timer opengl-dual-source \
       opengl-advanced-blend opengl-instancing; do
     zig c++ -target "$cpu-windows-gnu" -std=c++20 -O2 "tests/$probe.cpp" \
-      -o "out/probes/$probe-$cpu.exe" -lopengl32 -luser32 -lgdi32
+      -o "build/probes/$probe-$cpu.exe" -lopengl32 -luser32 -lgdi32
   done
 done
 ```
@@ -257,12 +257,12 @@ Maleoon 916 和 920 已验证 Direct3D 11 和 Zink 的基础绘制、像素读�
 有 3D 渲染进程问题时可运行[图形通道探针](../tests/graphics-transport.cpp)，验证 Vulkan 拷贝、设备时间戳以及上传和读回缓冲区。
 
 ```bash
-scripts/build-shell.sh
-mkdir -p out/probes
+scripts/build_shell.sh
+mkdir -p build/probes
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 \
   -I driver/umd -I driver/gpu \
   tests/graphics-transport.cpp driver/umd/client.cpp \
-  -o out/probes/GraphicsTransport.exe -lntdll
+  -o build/probes/GraphicsTransport.exe -lntdll
 ```
 
 默认检查多轮拷贝和像素内容。传入 `growth` 额外检查缓冲扩容、复用和纹理重建，传入 `hold` 可保留渲染进程用于内存采样。
@@ -281,9 +281,9 @@ out/vulkan-descriptor-transport
 在安装了 ARM64 浏览器的 Windows 中测试，使用浏览器随附的同一套 `libEGL.dll` 和 `libGLESv2.dll`。将它们所在目录的绝对路径作为唯一参数传给以下探针。
 
 ```bash
-mkdir -p out/probes
+mkdir -p build/probes
 zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode \
-  tests/angle-formats.cpp -o out/probes/AngleFormats.exe -ld3d11
+  tests/angle-formats.cpp -o build/probes/AngleFormats.exe -ld3d11
 ```
 
 核对 DXGI 27 至 32 的采样数、ANGLE 渲染器名称和 `ANGLE_RGBA8_OK`。再用浏览器打开 [browser-graphics.html](../tests/browser-graphics.html)，确认 Canvas、WebGL 和 WebGL 2 的像素检查均通过。页面在 90 帧检查结束后，单独统计 120 个动画回调间隔，显示 `BROWSER_GRAPHICS_OK`。回调频率只反映浏览器调度。检查 Edge 实际启用的加速项时，以 `edge://gpu` 中的各项状态为准。
@@ -295,19 +295,19 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -municode \
 下面的命令同时构建 SDL Renderer 和 SDL GPU 两组用例。SDL GPU 通过 Vulkan 提交着色器，需要 `glslangValidator` 生成 SPIR-V 头文件。
 
 ```bash
-mkdir -p out/probes
+mkdir -p build/probes
 for stage in vert frag; do
-  glslangValidator -V "tests/sdl3-gpu.$stage" --vn "$stage" -o "out/probes/sdl3-gpu-$stage.h"
+  glslangValidator -V "tests/sdl3-gpu.$stage" --vn "$stage" -o "build/probes/sdl3-gpu-$stage.h"
 done
 for cpu in aarch64 x86_64 x86; do
   lib=x86
   if [[ "$cpu" == aarch64 ]]; then lib=arm64; fi
   if [[ "$cpu" == x86_64 ]]; then lib=x64; fi
-  dest="out/probes/sdl3-$cpu"
+  dest="build/probes/sdl3-$cpu"
   mkdir -p "$dest"
   zig cc -target "$cpu-windows-gnu" -O2 -I "${SDL3_SDK:?}/include" \
     tests/sdl3-renderer.c "$SDL3_SDK/lib/$lib/SDL3.lib" -o "$dest/Renderer.exe"
-  zig cc -target "$cpu-windows-gnu" -std=c11 -O2 -I "$SDL3_SDK/include" -I out/probes \
+  zig cc -target "$cpu-windows-gnu" -std=c11 -O2 -I "$SDL3_SDK/include" -I build/probes \
     tests/sdl3-gpu.c "$SDL3_SDK/lib/$lib/SDL3.lib" -luser32 -lgdi32 -o "$dest/Draw.exe"
   cp "$SDL3_SDK/lib/$lib/SDL3.dll" "$dest/"
 done

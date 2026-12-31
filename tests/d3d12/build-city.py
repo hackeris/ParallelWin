@@ -86,12 +86,12 @@ using std::max;
 
 
 def build():
-    libs = Path(os.environ.get("D3D12_LIBS") or ROOT / "out/d3d12").resolve()
+    libs = Path(os.environ.get("D3D12_LIBS") or ROOT / "build/ohos/d3d12").resolve()
     arches = ("aarch64", "x86_64")
     for arch in arches:
         for name in ("d3d12.dll", "dxgi.dll"):
             if not (libs / arch / name).is_file():
-                sys.exit(f"Missing {name} for {arch}, run scripts/build-d3d12.sh or set D3D12_LIBS")
+                sys.exit(f"Missing {name} for {arch}, run scripts/build_d3d12.sh or set D3D12_LIBS")
     dxc = os.environ.get("DXC") or shutil.which("dxc") or WORK.parent / "compiler/bin/dxc"
     if not runtime_shaders and not shutil.which(str(dxc)):
         sys.exit("Set DXC to the DirectX Shader Compiler executable")

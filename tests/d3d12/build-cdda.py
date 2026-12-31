@@ -34,7 +34,7 @@ def main():
     out = base / "x86_64"
     with zipfile.ZipFile(archive) as game:
         game.extractall(out)
-    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "out/d3d12")
+    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "build/ohos/d3d12")
     for dll in ("d3d12.dll", "dxgi.dll"):
         shutil.copyfile(libs / "x86_64" / dll, out / dll)
     zig = os.getenv("ZIG") or shutil.which("zig")

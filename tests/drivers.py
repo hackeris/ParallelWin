@@ -12,7 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 GUEST = ROOT / "tests/guest"
-PROBES = ROOT / "out/driver-tests"
+PROBES = ROOT / "build/driver-tests"
 ARCHES = ("aarch64", "x86_64", "x86")
 GL = ("opengl32", "gdi32", "user32")
 WIN = ("gdi32", "user32")

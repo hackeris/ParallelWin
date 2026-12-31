@@ -16,7 +16,7 @@ for cpu in aarch64 x86_64; do
     mkdir -p "$dir"
     "${zig[@]}" cc -target "$cpu-windows-gnu" -O2 -std=gnu11 -s -Wno-pragma-pack \
         "$here/stream-latency.c" -o "$dir/stream.exe" -luuid
-    cp "${D3D12_LIBS:-$root/out/d3d12}/$cpu/d3d12.dll" "$dir/"
+    cp "${D3D12_LIBS:-$root/build/ohos/d3d12}/$cpu/d3d12.dll" "$dir/"
     if [[ -n "${D3D12_BASE_LIBS:-}" ]]; then
         mkdir -p "$dir/base"
         cp "$dir/stream.exe" "$D3D12_BASE_LIBS/$cpu/d3d12.dll" "$dir/base/"

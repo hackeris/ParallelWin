@@ -29,7 +29,7 @@ BINARIES = {
 def main():
     url = f"https://github.com/The-Powder-Toy/The-Powder-Toy/releases/download/{VERSION}/"
     local = os.getenv("POWDER_BIN_DIR")
-    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "out/d3d12")
+    libs = Path(os.getenv("D3D12_LIBS") or ROOT / "build/ohos/d3d12")
     zig = os.getenv("ZIG") or shutil.which("zig")
     compiler = [zig] if zig else [sys.executable, "-m", "ziglang"]
     for cpu, (toolchain, digest) in BINARIES.items():

@@ -65,7 +65,7 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
         path = f"resources/rawfile/pocketnt-licenses/{notice}"
         if hap.read(path) != (project / notice).read_bytes():
             raise SystemExit(f"HAP contains an unexpected PocketNT license notice: {notice}")
-    guest = project / "out/guest"
+    guest = project / "build/guest"
     manifest = "parallelwin-vulkan.json"
     if hap.read(f"resources/rawfile/{manifest}") != (project / "driver/vulkan/pntvk.json").read_bytes():
         raise SystemExit("Unexpected Windows Vulkan ICD manifest")
@@ -102,7 +102,7 @@ with zipfile.ZipFile(sys.argv[1]) as hap:
             raise SystemExit(f"unexpected guest payload: {path}")
 
 for tool in ("pocketnt", "pntsetup"):
-    binary = project / "out/native" / tool
+    binary = project / "build/ohos/native" / tool
     verify_arm64(binary.read_bytes(), 2, tool)
     segments = subprocess.check_output([readelf, "-l", binary], text=True)
     if "INTERP" in segments:
@@ -114,7 +114,7 @@ for library, symbols in (
     ("libhondows_renderer.so", ("HondowsRendererProbe", "HondowsRendererRun", "HondowsRendererInfo")),
     ("libhondows_vulkan.so", ("HondowsVulkanRun",)),
 ):
-    exports = subprocess.check_output([readelf, "--dyn-syms", "--wide", project / "out/native" / library], text=True)
+    exports = subprocess.check_output([readelf, "--dyn-syms", "--wide", project / "build/ohos/native" / library], text=True)
     for symbol in symbols:
         if not any(line.endswith(" " + symbol) and "GLOBAL" in line and "UND" not in line for line in exports.splitlines()):
             raise SystemExit(f"{library}: missing native entry point {symbol}")
