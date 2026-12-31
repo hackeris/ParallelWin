@@ -1,0 +1,102 @@
+diff --git a/kernel/src/nt/security.cpp b/kernel/src/nt/security.cpp
+--- a/kernel/src/nt/security.cpp
++++ b/kernel/src/nt/security.cpp
+@@ -145,20 +145,27 @@ Descriptor system_descriptor(int place, bool directory) {
+     return d;
+ }
+ 
+-Descriptor descriptor_of(const std::string& path) {
+-    if (path.empty()) return default_descriptor();
++Descriptor descriptor_of(const std::string& path, int fd = -1) {
++    if (path.empty() && fd < 0) return default_descriptor();
+     char b[kMax];
+-    const ssize_t n = getxattr(path.c_str(), kSecurity, b, sizeof b);
++    const ssize_t n = fd >= 0 ? fgetxattr(fd, kSecurity, b, sizeof b)
++                              : getxattr(path.c_str(), kSecurity, b, sizeof b);
+     if (n >= 20) return read_descriptor(reinterpret_cast<u64>(b));
+     const int place = system_place(path);
++    if (!place) return default_descriptor();
+     struct stat sb;
+-    return place ? system_descriptor(place, stat(path.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) : default_descriptor();
++    const int result = fd >= 0 ? fstat(fd, &sb) : stat(path.c_str(), &sb);
++    return system_descriptor(place, result == 0 && S_ISDIR(sb.st_mode));
+ }
+ 
+-std::string path_of(u64 handle) {
+-    auto o = handles().get(handle);
+-    if (!o || o->type != ObjType::File) return {};
+-    const auto& name = static_cast<File*>(o.get())->host_path;
++int security_fd(const File& file) {
++    // Regular files and directories keep the same identity across a rename.
++    // An O_PATH handle for a link itself cannot be used with fgetxattr.
++    return file.dev == Device::Disk && !file.link ? file.fd : -1;
++}
++
++std::string path_of(const File& file) {
++    const auto& name = file.host_path;
+     struct stat sb{};
+     std::string data;
+     if (!name.empty() && lstat(name.c_str(), &sb) == 0 && hard_links().resolve(name, sb, data) > 0) return data;
+@@ -220,8 +227,8 @@ Account pipe_creator_account(u64 sd) {
+     return Account::User;
+ }
+ 
+-void set_file_security(const std::string& path, u64 sd, u32 what) {
+-    Descriptor d = descriptor_of(path), given = read_descriptor(sd);
++static void set_security(const std::string& path, int fd, u64 sd, u32 what) {
++    Descriptor d = descriptor_of(path, fd), given = read_descriptor(sd);
+     if ((what & kOwner) && !given.owner.empty()) d.owner = given.owner;
+     if ((what & kGroup) && !given.group.empty()) d.group = given.group;
+     if ((what & kDacl) && (given.control & kDaclPresent)) {
+@@ -231,8 +238,16 @@ void set_file_security(const std::string& path, u64 sd, u32 what) {
+         if (what & kUnprotectDacl) d.control &= ~kDaclProtected;
+     }
+     std::string all = write_descriptor(d, kOwner | kGroup | kDacl);
+-    if (all.size() > kMax || setxattr(path.c_str(), kSecurity, all.data(), all.size(), 0) != 0)
+-        PN_INFO("[file] the security descriptor of %s is not kept (%zu bytes)", path.c_str(), all.size());
++    if (all.size() <= kMax) {
++        const int result = fd >= 0 ? fsetxattr(fd, kSecurity, all.data(), all.size(), 0)
++                                   : setxattr(path.c_str(), kSecurity, all.data(), all.size(), 0);
++        if (!result) return;
++    }
++    PN_INFO("[file] the security descriptor of %s is not kept (%zu bytes)", path.c_str(), all.size());
++}
++
++void set_file_security(const std::string& path, u64 sd, u32 what) {
++    set_security(path, -1, sd, what);
+ }
+ 
+ // NtQuerySecurityObject(Handle, SecurityInformation, Descriptor, Length, LengthNeeded)
+@@ -240,8 +255,15 @@ NTSYS(NtQuerySecurityObject) {
+     if (!has_descriptor(c.arg(0))) return st::INVALID_HANDLE;
+     const auto object = handles().get(c.arg(0));
+     const auto* file = object && object->type == ObjType::File ? static_cast<File*>(object.get()) : nullptr;
+-    Descriptor d = file && file->dev == Device::Pipe && !file->pipe_dir
+-        ? default_descriptor(file->pipe_owner) : descriptor_of(path_of(c.arg(0)));
++    Descriptor d;
++    if (!file) {
++        d = default_descriptor();
++    } else if (file->dev == Device::Pipe && !file->pipe_dir) {
++        d = default_descriptor(file->pipe_owner);
++    } else {
++        const int fd = security_fd(*file);
++        d = fd >= 0 ? descriptor_of(file->host_path, fd) : descriptor_of(path_of(*file));
++    }
+     if (c.arg32(1) & kLabel) d.label = label_of(c.arg(0));
+     std::string sd = write_descriptor(d, c.arg32(1));
+     if (c.arg(4)) *gp<u32>(c.arg(4)) = static_cast<u32>(sd.size());
+@@ -254,7 +276,13 @@ NTSYS(NtQuerySecurityObject) {
+ NTSYS(NtSetSecurityObject) {
+     if (!has_descriptor(c.arg(0))) return st::INVALID_HANDLE;
+     if (!c.arg(2)) return st::ACCESS_VIOLATION;
+-    if (std::string path = path_of(c.arg(0)); !path.empty()) set_file_security(path, c.arg(2), c.arg32(1));
++    const auto object = handles().get(c.arg(0));
++    if (object && object->type == ObjType::File) {
++        const auto& file = static_cast<const File&>(*object);
++        const int fd = security_fd(file);
++        if (fd >= 0) set_security(file.host_path, fd, c.arg(2), c.arg32(1));
++        else if (std::string path = path_of(file); !path.empty()) set_file_security(path, c.arg(2), c.arg32(1));
++    }
+     return st::SUCCESS;
+ }
+ 
