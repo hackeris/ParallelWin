@@ -36,6 +36,8 @@ struct GdiObject {
     bool stock = false;
 };
 
+void restore_client(u32* pixels);
+
 // Pixels are 32-bit BGRX, top-down, whatever the bitmap's nominal format.
 struct Bitmap : GdiObject {
     Bitmap() : GdiObject(GDI_BITMAP) {}
@@ -43,11 +45,14 @@ struct Bitmap : GdiObject {
     u16 bpp = 32, planes = 1;
     std::vector<u32> pixels;
     u32* external = nullptr;  // pixels kept elsewhere: a window's surface
+    u32* const* direct = nullptr;  // only for the actual window backing, never a DIB
+    u64 deferred_window = 0;  // hidden window that has no backing pixels yet
     // A DIB section: its pixels are the program's memory. 32-bit ones are drawn on in place;
     // others through `pixels`, read (load) before and written back (store) after.
     u64 dib_bits = 0;
     u32 dib_stride = 0;  // bytes
     bool bottom_up = false, shadow = false;
+    bool from_dxgk = false;  // D3DKMTCreateDCFromMemory, no DIB header supplied
     std::vector<u32> colors;  // of an indexed DIB, as pixels
     u32 masks[3] = {0x7C00, 0x3E0, 0x1F};
     // What else GetObject says of it.
@@ -58,8 +63,13 @@ struct Bitmap : GdiObject {
     void load();
     void store(i32 top, i32 bottom);
     u64 selected_into = 0;  // HDC
-    u32* bits() { return external ? external : pixels.data(); }
-    u8* dib_row(i32 y) const { return gp<u8>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride); }  // from the top
+    void attach_window_pixels();
+    u32* bits() {
+        if (deferred_window) attach_window_pixels();
+        if (direct && *direct == external) restore_client(external);
+        return external ? external : pixels.data();
+    }
+    u8* dib_row(i32 y) const { return gp<u8>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride); }
     u32* row(i32 y) {
         if (dib_bits && !shadow) return reinterpret_cast<u32*>(dib_row(y));
         return bits() + size_t(y) * width;
@@ -81,12 +91,19 @@ struct Pen : GdiObject {
     u32 color = 0;
 };
 
+struct FontInstance;
+
 struct Font : GdiObject {
     Font() : GdiObject(GDI_FONT) {}
     // LOGFONTW
     i32 height = 0, width = 0, escapement = 0, orientation = 0, weight = 400;
     u8 italic = 0, underline = 0, strikeout = 0, charset = 1;
     std::u16string face;
+    // The same selected font is commonly used for both metrics and drawing.
+    std::shared_ptr<FontInstance> realized;
+    u64 realized_catalog = 0;
+    i32 realized_height = 0;
+    float realized_scale = 1;
 };
 
 struct Region : GdiObject {
@@ -108,6 +125,12 @@ struct Dc : GdiObject {
     bool bounds_on = false;
     i32 base_x = 0, base_y = 0;       // device origin on the surface
     i32 org_x = 0, org_y = 0;         // where the program's (0, 0) is: with its viewport and window origins
+    // Derived from DC_ATTR on access, including after RestoreDC or a client-side
+    // SetViewportExtEx. Keep fractional origins until a point reaches the device.
+    double page_x = 1, page_y = 1, offset_x = 0, offset_y = 0;
+    double xx = 1, xy = 0, yx = 0, yy = 1;
+    bool aligned() const { return xy == 0 && yx == 0; }
+    bool scaled() const { return xx != 1 || yy != 1; }
     // LAYOUT_*: with LAYOUT_RTL (1) x counts from the right edge of the window or bitmap, `wide` pixels from the left one.
     // Everything here stays as it is on the surface; what the program says goes through on_surface and pixel_x (draw.hpp).
     u32 dir = 0;
@@ -129,7 +152,7 @@ struct Dc : GdiObject {
     bool memory = false;
     u64 bitmap = 0;  // selected bitmap of a memory DC
     u64 font = 0;    // selected font
-    float world[6] = {1, 0, 0, 1, 0, 0};  // XFORM; its translation moves what is drawn, its scale sizes text
+    float world[6] = {1, 0, 0, 1, 0, 0};  // world-to-page XFORM
     struct Saved {
         std::vector<u8> attr;
         std::vector<Rect> region;

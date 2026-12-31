@@ -1,7 +1,9 @@
 // Cursors and icons: user objects any process of the session can draw. The bitmaps a program
 // hands over belong to it, so their pixels are copied into the session.
+#include <algorithm>
 #include <cstring>
 
+#include "../explorer_startup.hpp"
 #include "../log.hpp"
 #include "../syscall.hpp"
 #include "draw.hpp"
@@ -79,19 +81,32 @@ void take_bitmaps(Frame& f, u64 hmask, u64 hcolor) {
     f.cx = color ? color->width : mask->width;
     f.cy = color ? color->height : mask->height / 2;
     f.has_color = color != nullptr;
-    size_t n = size_t(f.cx) * f.cy;
-    f.color.assign(n, 0);
+    const size_t n = size_t(f.cx) * f.cy;
+    StartupSpan copy("gdi-icon-bitmap", startup_services_enabled() && startup_counting());
     f.mask.assign(n, 0);
-    for (i32 y = 0; y < f.cy; ++y)
-        for (i32 x = 0; x < f.cx; ++x) {
-            size_t i = size_t(y) * f.cx + x;
-            if (color) {
-                f.color[i] = color->row(y)[x];
-                if (color->bpp == 32 && f.color[i] >> 24) f.has_alpha = true;
-            }
-            if (mask && x < mask->width && y < mask->height) f.mask[i] = (mask->row(y)[x] & 0xFFFFFF) ? 1 : 0;
-            if (!color && y + f.cy < mask->height && (mask->row(y + f.cy)[x] & 0xFFFFFF)) f.mask[i] |= 2;
+    if (color && n) {
+        f.color.reserve(n);
+        for (i32 y = 0; y < f.cy; ++y) {
+            const u32* row = color->row(y);
+            f.color.insert(f.color.end(), row, row + f.cx);
+            if (color->bpp == 32 && !f.has_alpha)
+                f.has_alpha = std::any_of(row, row + f.cx, [](u32 pixel) { return pixel >> 24; });
         }
+    } else {
+        f.color.assign(n, 0);
+    }
+    if (mask && n) {
+        const i32 width = std::min(f.cx, mask->width);
+        for (i32 y = 0; y < std::min(f.cy, mask->height); ++y) {
+            const u32* row = mask->row(y);
+            u8* out = f.mask.data() + size_t(y) * f.cx;
+            for (i32 x = 0; x < width; ++x) out[x] = (row[x] & 0xFFFFFF) != 0;
+            if (!color && y + f.cy < mask->height) {
+                const u32* xor_row = mask->row(y + f.cy);
+                for (i32 x = 0; x < width; ++x) out[x] |= ((xor_row[x] & 0xFFFFFF) != 0) << 1;
+            }
+        }
+    }
 }
 
 }  // namespace

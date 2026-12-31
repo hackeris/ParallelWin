@@ -8,6 +8,7 @@ void set_desktop(HWND desktop);
 HWND desktop();     // null until shell32 has made it
 void set_edge(int edge);  // what to leave free at both sides, before start()
 UINT look_message();      // to its window later on; wParam: as many pixels. The theme may be another one too
+UINT shutdown_message();  // to its window to request normal Windows shutdown
 constexpr ULONG_PTR kStartProgram = 0x504E5453;  // to its window as WM_COPYDATA: the path of a program from the list
 
 // For the shell's other windows, on the same thread.

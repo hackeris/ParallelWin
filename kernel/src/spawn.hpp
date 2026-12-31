@@ -63,7 +63,7 @@ struct BootSpec {
 std::string encode_handle(const SpecHandle& h);
 bool decode_handle(const std::string& data, size_t& at, SpecHandle& h);
 // Data and descriptors over a Unix socket.
-bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fds);
+bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fds, int flags = 0);
 ssize_t recv_fds(int sock, void* data, size_t len, std::vector<int>& fds);
 std::string encode_spec(const BootSpec& s);
 bool decode_spec(const std::string& data, BootSpec& s);
@@ -71,6 +71,9 @@ bool decode_spec(const std::string& data, BootSpec& s);
 // Starts the zygote, which starts the session's processes: once, by the one that makes the session, before the
 // seccomp filter and before any thread.
 void zygote_start();
+#ifdef __OHOS__
+int spawn_program(const std::vector<std::string>& args, bool service);
+#endif
 // kernel_args are the options every child kernel gets (root, log, verbosity...).
 void spawn_init(const std::vector<std::string>& kernel_args);
 
@@ -79,8 +82,10 @@ void spawn_init(const std::vector<std::string>& kernel_args);
 int spawn_child(const std::vector<int>& fds);
 // Starts the process with the Vulkan driver, with these as its descriptors 0, 1 and 2.
 bool gpu_available();
-bool gpu_tried();  // the app, or the Mac's program, has made sure that it works before it started this
-int spawn_gpu(const std::vector<int>& fds);
+#ifdef __OHOS__
+bool set_gpu_launcher(int fd);
+#endif
+int spawn_gpu(const std::vector<int>& fds, bool opengl = false);
 // Runs pntgpu --info, which asks the Vulkan driver what the phone's GPU is and writes it to
 // descriptor 1 before ending. `fds` are its descriptors 0, 1 and 2.
 int spawn_gpu_info(const std::vector<int>& fds);
@@ -104,8 +109,10 @@ enum class RpcOp : u32 {
     GiveHandle,  // an object: puts it in its table
     ConsoleReference,  // its console, for a process that attaches to it
     ConsoleControl,    // (event): runs its console control handlers
-    MapView,           // a section, (base, offset, size, type, prot, zero_bits)
-    UnmapView,         // (address, keep the placeholder)
+    MapView, UnmapView,
+#ifdef __OHOS__
+    ReadMemory, WriteMemory,
+#endif
 };
 
 // Descriptor numbers in a child: 0-2 the terminal, then these, then the inherited ones.

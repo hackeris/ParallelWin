@@ -272,11 +272,12 @@ void clipboard_set_image(const std::string& line) {
     announce();
 }
 
-bool clipboard_text(std::u16string& s) {
+bool clipboard_text(std::u16string& s, u64 max_bytes) {
     ClipItem* i = source(13);
     u64 obj = i && i->global ? handle_object(i->handle, TYPE_CLIPDATA) : 0;
     if (!obj) return false;
     u64 n = *gp<u64>(obj + 8);
+    if (n > max_bytes) return false;
     if (i->format == 13) {
         s.assign(gp<char16_t>(obj + 16), n / 2);
     } else {
@@ -287,7 +288,30 @@ bool clipboard_text(std::u16string& s) {
     return true;
 }
 
+std::u16string clipboard_unescape(std::string_view text) {
+    std::string s;
+    s.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size()) {
+            if (text[++i] == 'n') s += "\r\n";
+            else s += text[i];
+        } else {
+            s += text[i];
+        }
+    }
+    return cp_to_utf16(65001, s);
+}
+
+#ifdef __OHOS__
+bool clipboard_busy() {
+    return clip().open_thread && find_queue(clip().open_thread);
+}
+#endif
+
 void clipboard_set_text(const std::u16string& s) {
+#ifdef __OHOS__
+    if (Window* owner = window(clip().owner)) send_notify(owner, 0x307 /*WM_DESTROYCLIPBOARD*/, 0, 0);
+#endif
     clear();
     clip().owner = 0;
     auto* i = shm_new<ClipItem>();

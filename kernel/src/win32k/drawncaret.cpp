@@ -102,6 +102,7 @@ struct DrawnCaret::State {
 
 DrawnCaret::DrawnCaret() : s_(new State) {}
 DrawnCaret::~DrawnCaret() { delete s_; }
+bool DrawnCaret::tracking() const { return s_->looking || s_->found; }
 
 void DrawnCaret::before(const u32* px, i32 w, i32 h, u64 view, const Rect& dirty) {
     State& s = *s_;

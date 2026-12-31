@@ -1,4 +1,3 @@
-#include "../syscall.hpp"
 #include "session.hpp"
 
 #include <errno.h>
@@ -22,7 +21,9 @@
 #include "../counter.hpp"
 #include "../log.hpp"
 #include "../oldlinux.hpp"
+#ifndef __OHOS__
 #include "../spawn.hpp"
+#endif
 #include "../vm.hpp"
 #include "host.hpp"
 
@@ -48,6 +49,7 @@ struct Root {
     Counter counter;
     u64 bins[kBins];  // free blocks by size class, linked through their first word
     u64 slots[SLOT_COUNT];
+    ShmEvent pipe_listeners;
 };
 
 struct Block {  // in front of every allocation
@@ -73,21 +75,6 @@ long futex(std::atomic<u32>* w, int op, u32 val, const timespec* ts = nullptr) {
 // host, forked after the first use of the lock, went by the id of the thread that forked it, and
 // the two were in each other's critical sections.
 u32 self_tid() { return static_cast<u32>(gettid()); }
-
-// A process that has ended keeps its id until its parent asks for its status: kill() finds it still.
-bool thread_dead(u32 tid) {
-    if (kill(static_cast<pid_t>(tid), 0) != 0) return errno == ESRCH;
-    char path[40], line[256];
-    std::snprintf(path, sizeof path, "/proc/%u/stat", tid);
-    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT;
-    ssize_t n = ::read(fd, line, sizeof line - 1);
-    ::close(fd);
-    if (n <= 0) return n < 0 && errno == ESRCH;
-    line[n] = 0;
-    const char* state = std::strrchr(line, ')');
-    return state && state[1] && (state[2] == 'Z' || state[2] == 'X');
-}
 
 // Size classes: 16-byte steps to 1 KB, then four steps per doubling.
 int bin_of(u64 size, u64& rounded) {
@@ -131,6 +118,17 @@ static const char* name_of(const ShmLock& l) {
     return &l == &root()->user ? "the user lock" : &l == &root()->heap ? "the memory's lock" : "a lock of the kernel's or the registry's";
 }
 
+// A slow, cancellable waiter (such as a window presenter) must be able
+// to recover the lock on the same terms as a blocking waiter. A hidden
+// /proc entry is not evidence of death on HarmonyOS.
+static bool take_from_dead(ShmLock& lock, u32 me, u32 word) {
+    const u32 owner = word & ~kWaiters;
+    if (!owner || host_process_alive(static_cast<pid_t>(owner))) return false;
+    if (!lock.word.compare_exchange_strong(word, me | kWaiters, std::memory_order_acquire)) return false;
+    logf("[session] took %s from dead thread %u (depth %u)", name_of(lock), owner, lock.depth);
+    return true;
+}
+
 // Waits until the lock is this thread's.
 static void take(ShmLock& l, u32 me) {
     u32 w = 0, waited = 0, holder = 0;
@@ -151,11 +149,7 @@ static void take(ShmLock& l, u32 me) {
         // done; that is still better than a desktop that never moves again.
         const u32 o = w & ~kWaiters;
         const bool user = &l == &root()->user;
-        if (thread_dead(o)) {
-            if (!l.word.compare_exchange_strong(w, me | kWaiters, std::memory_order_acquire)) continue;
-            logf("[session] took %s from dead thread %u (depth %u)", name_of(l), o, l.depth);
-            return;
-        }
+        if (take_from_dead(l, me, w)) return;
         // Only time without any change of hands counts: under load others get the lock first.
         if (o != holder) holder = o, waited = 0;
         if (++waited == 10) {
@@ -210,6 +204,31 @@ void user_lock_for(u32 service) {
     root()->service = service;
 }
 
+bool ShmLock::try_lock(bool recover) {
+    if (t_locks) return false;
+    const u32 me = self_tid();
+    ++g_lockers;
+    u32 vacant = 0;
+    if (too_late(me) || (!word.compare_exchange_strong(vacant, me, std::memory_order_acquire) &&
+                         !(recover && take_from_dead(*this, me, vacant)))) {
+        --g_lockers;
+        return false;
+    }
+    t_locks = depth = 1;
+    return true;
+}
+
+bool user_try_lock_for(u32 service, bool recover) {
+    ShmLock& lock = root()->user;
+    if (!lock.try_lock(recover)) return false;
+    if (const u32 last = g_leaving.load(); last && last != self_tid()) {
+        lock.unlock();
+        return false;
+    }
+    root()->service = service;
+    return true;
+}
+
 void user_unlock() { root()->user.unlock(); }
 
 bool user_lock_held() { return root()->user.mine(); }
@@ -258,6 +277,8 @@ void ShmEvent::wait(u32 seen, u64 ms) {
     timespec ts{static_cast<time_t>(ms / 1000), static_cast<long>(ms % 1000) * 1000000};
     futex(&seq, FUTEX_WAIT, seen, &ts);
 }
+
+ShmEvent& pipe_listeners() { return root()->pipe_listeners; }
 
 // ---- memory -------------------------------------------------------------------------------
 
@@ -331,7 +352,8 @@ bool shm_untouched(const void* at, u64 size) {
     const u64 p = reinterpret_cast<u64>(at) - g_session_base, end = p + size;
     // The whole pages. (mincore would miss those that are swapped out.)
     const u64 a = std::min(end, align_up(p, kPage)), e = std::max(a, align_down(end, kPage));
-    const i64 data = lseek(kSessionFd, static_cast<off_t>(a), SEEK_DATA);
+    constexpr int kSeekData = 3;  // Linux SEEK_DATA, also when absent from the SDK headers
+    const i64 data = lseek(kSessionFd, static_cast<off_t>(a), kSeekData);
     if (data < 0 ? errno != ENXIO : static_cast<u64>(data) < e) return false;  // ENXIO: none from there to the end of the file
     // The pages at both ends are shared, with the block's head for one: there it counts what they hold.
     const auto zeros = [](u64 from, u64 to) {
@@ -346,8 +368,10 @@ u64& session_slot(int i) { return root()->slots[i]; }
 
 bool session_has(Slot i) { return root()->slots[i] != 0; }
 
-bool process_alive(u32 pid) {
-    pid_t p = static_cast<pid_t>(pid / 8);
+// A zombie still has a host ID until it is reaped. Consult its state when
+// visible, but never interpret missing procfs access as an exit.
+bool host_process_alive(pid_t p) {
+    if (p <= 0) return false;
     if (kill(p, 0) != 0) return errno != ESRCH;
     char path[48], buf[256];
     snprintf(path, sizeof path, "/proc/%d/stat", p);
@@ -358,8 +382,10 @@ bool process_alive(u32 pid) {
     if (n <= 0) return true;
     buf[n] = 0;
     const char* e = strrchr(buf, ')');
-    return !e || (e[2] != 'Z' && e[2] != 'X');  // a zombie is gone
+    return !e || !e[1] || (e[2] != 'Z' && e[2] != 'X');  // a zombie is gone
 }
+
+bool process_alive(u32 pid) { return host_process_alive(static_cast<pid_t>(pid / 8)); }
 
 u64 now_ms() {
     timespec ts;
@@ -469,10 +495,9 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
     snprintf(at, sizeof at, "%llx", static_cast<unsigned long long>(g_session_base));
     setenv("POCKETNT_SESSION", at, 1);
     display_init(w, h);
-    // The Android UI must stay responsive while the whole Windows process
-    // group sleeps. Do this before the zygote or any of its helpers fork.
-    if (!socket.empty() && std::getenv("POCKETNT_PRIVATE_GROUP")) setpgid(0, 0);
+#ifndef __OHOS__
     zygote_start();
+#endif
 
     // The write end stays open in every process of the session; the host reads end of file
     // when the last is gone.

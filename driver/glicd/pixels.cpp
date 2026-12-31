@@ -275,6 +275,16 @@ void convert(Pixels a, const u_char* from, Pixels b, u_char* to, int n, GLenum b
     const bool as_it_is = base == GL_RGBA || base == b.format || base == GL_DEPTH_COMPONENT;
     if (a.format == b.format && a.type == b.type && as_it_is) return void(memcpy(to, from, size_t(n) * step));
     if (a.type == GL_UNSIGNED_BYTE && b.type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB)) {
+        // A common Windows readback asks for BGRA from the RGBA window.
+        // Swap the outer color bytes directly, also for unaligned rows.
+        if ((a.format == GL_RGBA && b.format == GL_BGRA) || (a.format == GL_BGRA && b.format == GL_RGBA)) {
+            const u_int alpha = base == GL_RGB ? 0xFF000000u : 0;
+            for (int i = 0; i < n; ++i, from += 4, to += 4) {
+                const u_int rgba = get<u_int>(from);
+                put(to, (rgba & 0xFF00FF00u) | ((rgba & 255) << 16) | ((rgba >> 16) & 255) | alpha);
+            }
+            return;
+        }
         const bool turned = a.format == GL_BGRA || a.format == GL_BGR;
         if (b.format == GL_RGBA && (turned || a.format == GL_RGBA || a.format == GL_RGB)) {
             const int r = turned ? 2 : 0, alpha = step == 4 && base == GL_RGBA ? 0 : 255;

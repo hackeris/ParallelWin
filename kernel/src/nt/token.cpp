@@ -5,10 +5,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstring>
 #include <mutex>
+#include <optional>
+#include <span>
 
 #include "../boot.hpp"
 #include "../log.hpp"
@@ -51,7 +54,8 @@ std::shared_ptr<Token> token_of(Call& c, u64 h, NTSTATUS& s) {
         case -5:                          // NtCurrentThreadToken
             if (!c.th || !c.th->token) s = st::NO_TOKEN;
             return c.th ? std::static_pointer_cast<Token>(c.th->token) : nullptr;
-        case -6: return effective_token();  // NtCurrentThreadEffectiveToken
+        case -6: return t_self && t_self->token ? std::static_pointer_cast<Token>(t_self->token)
+                                               : process_token();  // NtCurrentThreadEffectiveToken
     }
     return ref_as<Token>(h, ObjType::Token, s);
 }
@@ -64,11 +68,36 @@ struct Group {
     bool operator==(const Group&) const = default;
 };
 
+using Sid = std::array<u8, kSecurityMaxSidSize>;
+
+struct Identity {
+    Sid user{}, owner{}, primary_group{};
+    bool operator==(const Identity&) const = default;
+};
+
+static u32 sid_size(const Sid& sid) {
+    return sid[0] ? 8 + 4u * sid[1] : 0;
+}
+
+static u32 write_identity_sid(u64 at, const Sid& sid, Account account) {
+    const u32 size = sid_size(sid);
+    if (!size) return write_account_sid(at, account);
+    std::memcpy(gp<void>(at), sid.data(), size);
+    return size;
+}
+
 // What lsass put in a token it made. Records are shared by all processes, and are never changed
 // or freed: equal ones are the same record.
 struct Logon {
     u64 id;
+    Identity identity;
+    // The shared token word contains only the enabled bits. Keep the
+    // assigned set and its defaults here, including after the service
+    // manager removed privileges from a copy of this token.
+    u64 assigned, defaults;
     win32k::svector<Group> groups;
+    bool default_dacl_set;
+    win32k::svector<u8> default_dacl;
 };
 struct Logons {
     std::atomic<u64> user{0};  // the user's logon session, once lsass has made one
@@ -81,17 +110,45 @@ u64 users_logon() {
     u64 id = win32k::session_has(win32k::SLOT_LOGONS) ? logons().user.load() : 0;
     return id ? id : 0x2D3A1;
 }
-const Logon* logon_of(const Token& t) { return t.logon ? logons().all[t.logon] : nullptr; }
-u32 add_logon(u64 id, const std::vector<Group>& g) {
+const Logon* logon_of(const Token& t) {
+    const u32 index = t.logon;
+    return index ? logons().all[index] : nullptr;
+}
+
+const Identity& identity_of(const Token& token) {
+    static const Identity empty;
+    const auto* record = logon_of(token);
+    return record ? record->identity : empty;
+}
+using DefaultDacl = std::optional<std::span<const u8>>;
+
+DefaultDacl default_dacl_of(const Token& t) {
+    const auto* record = logon_of(t);
+    if (!record || !record->default_dacl_set) return std::nullopt;
+    return std::span<const u8>(record->default_dacl);
+}
+
+u32 add_logon(u64 id, const Identity& identity, const std::vector<Group>& g, u64 assigned, u64 defaults, DefaultDacl default_dacl) {
     ke::Guard lk;
     Logons& l = logons();
     u32 n = l.count;
-    for (u32 i = 1; i < n; ++i)
-        if (l.all[i]->id == id && std::equal(g.begin(), g.end(), l.all[i]->groups.begin(), l.all[i]->groups.end())) return i;
+    const auto acl = default_dacl.value_or(std::span<const u8>{});
+    for (u32 i = 1; i < n; ++i) {
+        const auto& record = *l.all[i];
+        if (record.id == id && record.identity == identity && record.assigned == assigned && record.defaults == defaults &&
+            record.default_dacl_set == default_dacl.has_value() &&
+            std::equal(g.begin(), g.end(), record.groups.begin(), record.groups.end()) &&
+            std::equal(acl.begin(), acl.end(), record.default_dacl.begin(), record.default_dacl.end())) return i;
+    }
     if (n == std::size(l.all)) return 0;
     auto* r = win32k::shm_new<Logon>();
     r->id = id;
+    r->identity = identity;
+    r->assigned = assigned;
+    r->defaults = defaults;
     r->groups.assign(g.begin(), g.end());
+    r->default_dacl_set = default_dacl.has_value();
+    if (!acl.empty()) r->default_dacl.assign(acl.begin(), acl.end());
     l.all[n] = r;
     l.count = n + 1;
     return n;
@@ -124,17 +181,38 @@ std::vector<Group> groups_of(const Token& t) {
 
 // The privileges a token has, enabled or not.
 u64 held(const Token& t) {
-    if (t.bare) return 1ull << 23;
+    u64 mask = kAllPrivileges;
     // SeShutdown, SeChangeNotify, SeUndock, SeIncreaseWorkingSet, SeTimeZone: what Windows leaves to users.
-    if (t.limited) return 1ull << 19 | 1ull << 23 | 1ull << 25 | 1ull << 33 | 1ull << 34;
-    return kAllPrivileges;
+    if (t.limited) mask = 1ull << 19 | 1ull << 23 | 1ull << 25 | 1ull << 33 | 1ull << 34;
+    if (t.bare) mask = 1ull << 23;
+    if (const auto* record = logon_of(t)) mask &= record->assigned;
+    return mask;
 }
 u32 privilege_attributes(const Token& t, u32 luid) {
-    return (t.enabled >> luid & 1 ? 2u : 0u) | (kDefaultEnabled >> luid & 1 ? 1u : 0u);
+    const auto* record = logon_of(t);
+    const u64 defaults = record ? record->defaults : kDefaultEnabled;
+    return (t.enabled >> luid & 1 ? 2u : 0u) | (defaults >> luid & 1 ? 1u : 0u);
 }
 u64 logon_id(const Token& t) {
     if (auto* l = logon_of(t)) return l->id;
     return logon_id(t.account);
+}
+
+// Do not mutate a record shared with unrelated tokens. Keep the original
+// group attributes, even when a filtered token exposes a deny-only group.
+bool remove_privileges(Token& token, u64 removed) {
+    removed &= held(token);
+    if (!removed) return true;
+    const auto* record = logon_of(token);
+    const auto groups = record ? std::vector<Group>(record->groups.begin(), record->groups.end())
+                               : account_groups(token.account);
+    const u64 assigned = (record ? record->assigned : kAllPrivileges) & ~removed;
+    const u64 defaults = (record ? record->defaults : kDefaultEnabled) & assigned;
+    const u32 index = add_logon(logon_id(token), identity_of(token), groups, assigned, defaults, default_dacl_of(token));
+    if (!index) return false;
+    token.logon = index;
+    token.enabled &= ~removed;
+    return true;
 }
 
 bool read_group(u64 sid, u32 attributes, Group& g) {
@@ -178,17 +256,57 @@ std::shared_ptr<Token> make_token(u64 state) {
     t->bare = state >> 7 & 1;
     t->trust = state >> 45 & 3;
     t->limited = state >> 47 & 1;
-    t->enabled = state >> 8 & held(*t);
     t->logon = static_cast<u32>(state >> kLogonShift);
+    t->enabled = state >> 8 & held(*t);
     t->id = next_luid();
     return t;
 }
 
+static u64 pack_token(const Token& t) {
+    return static_cast<u64>(t.account) | u64(t.impersonation) << 4 | u64(t.level & 3) << 5 | u64(t.bare) << 7 | t.enabled << 8 |
+           u64(t.trust & 3) << 45 | u64(t.limited) << 47 |
+           u64(t.logon) << kLogonShift | (t.session == 0 ? kSessionZero : 0);
+}
+
 u64 token_state(Object* o) {
     auto* t = static_cast<Token*>(o);
-    return static_cast<u64>(t->account) | u64(t->impersonation) << 4 | u64(t->level & 3) << 5 | u64(t->bare) << 7 | t->enabled << 8 |
-           u64(t->trust & 3) << 45 | u64(t->limited) << 47 |
-           u64(t->logon) << kLogonShift | (t->session == 0 ? kSessionZero : 0);
+    if (auto* shared = t->shared_state.load(std::memory_order_acquire))
+        return shared->load(std::memory_order_acquire);
+    if (t->client_token) return pack_token(*token_view(std::static_pointer_cast<Token>(o->shared_from_this())));
+    return pack_token(*t);
+}
+
+std::shared_ptr<Token> token_view(const std::shared_ptr<Token>& token) {
+    if (!token) return nullptr;
+    if (token->client_token) {
+        auto current = make_token(token_state(token->client_token.get()));
+        current->id = token->id;
+        current->impersonation = true;
+        current->level = token->level;
+        if (token->client_effective_only) {
+            current->enabled &= token->enabled.load();
+            if (!retain_effective_token_rights(*current)) {
+                current->account = Account::Anonymous;
+                current->enabled = 0;
+                current->logon = 0;
+                current->trust = 3;
+                current->bare = true;
+                current->limited = true;
+            }
+        }
+        return current;
+    }
+    const auto* shared = token->shared_state.load(std::memory_order_acquire);
+    if (!shared) return token;
+    auto view = make_token(shared->load(std::memory_order_acquire));
+    view->id = token->id;
+    return view;
+}
+
+// The kernel lock serializes changes to a token and its initial publication.
+static void update_token(const Token& token, const Token& view) {
+    if (auto* shared = token.shared_state.load(std::memory_order_acquire))
+        shared->store(pack_token(view), std::memory_order_release);
 }
 
 u64 system_token_state(u32 session) { return 1 | 2 << 5 | 0x1FFFFFFFFCull << 8 | (session == 0 ? kSessionZero : 0); }
@@ -205,9 +323,29 @@ void set_process_token(u64 state) {
     g_token = make_token(state & ~0x10ull);
 }
 
-std::shared_ptr<Token> effective_token() {
+std::shared_ptr<Token> thread_effective_token() {
     if (t_self && t_self->token) return std::static_pointer_cast<Token>(t_self->token);
     return process_token();
+}
+
+std::shared_ptr<Token> effective_token() {
+    return token_view(thread_effective_token());
+}
+
+bool retain_effective_token_rights(Token& token) {
+    const auto* record = logon_of(token);
+    auto groups = record ? std::vector<Group>(record->groups.begin(), record->groups.end()) : account_groups(token.account);
+    std::erase_if(groups, [](const Group& group) {
+        constexpr u32 kEnabledOrDenyOnlyOrIntegrity = 0x04 | 0x10 | 0x20;
+        return !(group.attributes & kEnabledOrDenyOnlyOrIntegrity);
+    });
+    const u64 enabled = held(token) & token.enabled;
+    const u64 defaults = (record ? record->defaults : kDefaultEnabled) & enabled;
+    const u32 index = add_logon(logon_id(token), identity_of(token), groups, enabled, defaults, default_dacl_of(token));
+    if (!index) return false;
+    token.logon = index;
+    token.enabled = enabled;
+    return true;
 }
 
 u32 write_sid(u64 at, u8 auth, std::initializer_list<u32> subs) {
@@ -230,11 +368,16 @@ u32 write_account_sid(u64 at, Account a) {
     }
 }
 
+u32 write_token_user_sid(u64 at, const Token& token) {
+    return write_identity_sid(at, identity_of(token).user, token.account);
+}
+
 // ---- opening ------------------------------------------------------------------------------
 
 static NTSTATUS open_process_token(u64 h, u32 access, u64 out) {
     std::shared_ptr<Token> t;
     if (auto p = remote_process(h)) {
+        ke::Guard guard;
         t = make_token(p->cell ? p->cell->token : system_token_state(p->session));
     } else {
         t = process_token();
@@ -280,9 +423,9 @@ NTSYS(NtImpersonateThread) { return st::SUCCESS; }
 // ---- questions ----------------------------------------------------------------------------
 
 // LUID_AND_ATTRIBUTES[]
-static void put_privileges(const Token& t, u64 at) {
+static void put_privileges(const Token& t, u64 mask, u64 at) {
     for (u32 luid = kFirstPrivilege; luid <= kLastPrivilege; ++luid) {
-        if (!(held(t) >> luid & 1)) continue;
+        if (!(mask >> luid & 1)) continue;
         gp<u32>(at)[0] = luid;
         gp<u32>(at)[1] = 0;
         gp<u32>(at)[2] = privilege_attributes(t, luid);
@@ -292,7 +435,7 @@ static void put_privileges(const Token& t, u64 at) {
 
 NTSYS(NtQueryInformationToken) {
     NTSTATUS s;
-    auto t = token_of(c, c.arg(0), s);
+    auto t = token_view(token_of(c, c.arg(0), s));
     if (!t) return s;
     u32 cls = c.arg32(1);
     u64 buf = c.arg(2);
@@ -326,8 +469,11 @@ NTSYS(NtQueryInformationToken) {
             [[fallthrough]];
         case 4:    // TokenOwner: PSID then the SID
         case 5: {  // TokenPrimaryGroup
-            u8 sid[32];
-            u32 n = write_account_sid(reinterpret_cast<u64>(sid), t->account), hdr = cls == 1 ? 16 : 8;
+            const auto& identity = identity_of(*t);
+            const auto& requested = cls == 1 ? identity.user : cls == 4 ? identity.owner : identity.primary_group;
+            const auto& which = sid_size(requested) ? requested : identity.user;
+            alignas(4) u8 sid[kSecurityMaxSidSize];
+            u32 n = write_identity_sid(reinterpret_cast<u64>(sid), which, t->account), hdr = cls == 1 ? 16 : 8;
             if (!need(hdr + n)) return st::BUFFER_TOO_SMALL;
             std::memset(gp<void>(buf), 0, hdr);
             *gp<u64>(buf) = buf + hdr;
@@ -342,13 +488,23 @@ NTSYS(NtQueryInformationToken) {
         }
         case 11: case 30: case 37: case 38: return groups({});   // restricted SIDs, capabilities, device groups
         case 3: {  // TokenPrivileges
-            const u32 n = static_cast<u32>(std::popcount(held(*t)));
+            const u64 mask = held(*t);
+            const u32 n = static_cast<u32>(std::popcount(mask));
             if (!need(4 + 12 * n)) return st::BUFFER_TOO_SMALL;
             *gp<u32>(buf) = n;
-            put_privileges(*t, buf + 4);
+            put_privileges(*t, mask, buf + 4);
             return st::SUCCESS;
         }
-        case 6: {  // TokenDefaultDacl: one entry, Everyone, everything
+        case 6: {  // TokenDefaultDacl
+            if (auto acl = default_dacl_of(*t)) {
+                const auto size = static_cast<u32>(acl->size());
+                if (!need(8 + size)) return st::BUFFER_TOO_SMALL;
+                if (!AddressSpace::get().writable(buf, 8 + size)) return st::ACCESS_VIOLATION;
+                *gp<u64>(buf) = size ? buf + 8 : 0;
+                if (size) std::memcpy(gp<void>(buf + 8), acl->data(), size);
+                return st::SUCCESS;
+            }
+            // Tokens created by the host before logon keep their existing default.
             if (!need(8 + 8 + 20)) return st::BUFFER_TOO_SMALL;
             u64 acl = buf + 8;
             *gp<u64>(buf) = acl;
@@ -391,7 +547,8 @@ NTSYS(NtQueryInformationToken) {
         case 12: return put32(t->session);  // TokenSessionId
         case 13: {  // TokenGroupsAndPrivileges
             auto g = shown_groups(*t);
-            u32 n = static_cast<u32>(g.size()), privileges = static_cast<u32>(std::popcount(held(*t))), sids = 16 * n;
+            const u64 mask = held(*t);
+            u32 n = static_cast<u32>(g.size()), privileges = static_cast<u32>(std::popcount(mask)), sids = 16 * n;
             for (auto& x : g) sids += 8 + 4u * x.count;
             if (!need(0x38 + sids + 12 * privileges)) return st::BUFFER_TOO_SMALL;
             std::memset(gp<void>(buf), 0, 0x38);
@@ -408,7 +565,7 @@ NTSYS(NtQueryInformationToken) {
             gp<u32>(buf)[8] = privileges;
             gp<u32>(buf)[9] = 12 * privileges;
             *gp<u64>(buf + 0x28) = at;
-            put_privileges(*t, at);
+            put_privileges(*t, mask, at);
             *gp<u64>(buf + 0x30) = logon_id(*t);
             return st::SUCCESS;
         }
@@ -443,20 +600,7 @@ NTSYS(NtQueryInformationToken) {
             *gp<u16>(buf) = 1;
             return st::SUCCESS;
         }
-        case 41: {  // TokenProcessTrustLevel: who may write trust labels. Services that ask for protection have one.
-            struct { u8 revision = 1, count = 2, authority[6] = {0, 0, 0, 0, 0, 19}; u32 type, level; } sid;
-            // PS_PROTECTION: the type in the low three bits, in the high four who has signed the program
-            static constexpr u16 kLevels[] = {0, 1024, 1536, 1536, 4096, 4096, 8192, 8192, 2048};
-            const u8 p = process().protection, signer = p >> 4;
-            const bool has = (p & 7) && signer < std::size(kLevels);
-            sid.type = (p & 7) == 1 ? 512 : 1024;
-            sid.level = has ? kLevels[signer] : 0;
-            if (!need(has ? 8 + sizeof sid : 8)) return st::BUFFER_TOO_SMALL;
-            *gp<u64>(buf) = has ? buf + 8 : 0;
-            if (has) std::memcpy(gp<void>(buf + 8), &sid, sizeof sid);
-            return st::SUCCESS;
-        }
-        case 31: {  // TokenAppContainerSid: none
+        case 31: case 41: {  // no AppContainer SID or process trust claim  // TokenAppContainerSid: none
             if (!need(8)) return st::BUFFER_TOO_SMALL;
             *gp<u64>(buf) = 0;
             return st::SUCCESS;
@@ -491,15 +635,13 @@ u32 key_rights(u32 mask) {
 // self: whom PRINCIPAL_SELF, S-1-5-10, stands for in this descriptor.
 u32 allowed_access(u64 sd, const Token& who, const u32* gm, u64 self) {
     auto mine = groups_of(who);
-    u8 user[28];
-    write_account_sid(reinterpret_cast<u64>(user), who.account);
+    alignas(4) u8 user[kSecurityMaxSidSize];
+    write_token_user_sid(reinterpret_cast<u64>(user), who);
     auto is_mine = [&](u64 sid, u32 counts = 4 /*SE_GROUP_ENABLED*/) {
         if (!sid) return false;
         static constexpr u8 principal_self[12] = {1, 1, 0, 0, 0, 0, 0, 5, 10};
         if (self && !std::memcmp(gp<void>(sid), principal_self, sizeof principal_self)) sid = self;
         if (user[1] == *gp<u8>(sid + 1) && std::memcmp(user, gp<void>(sid), 8 + 4 * user[1]) == 0) return true;
-        // S-1-5-80-...: one service. All of them run as SYSTEM, and a token does not say which it is for: it may do what any of them may.
-        if (counts == 4 && who.account == Account::System && *gp<u8>(sid + 1) == 6 && *gp<u8>(sid + 7) == 5 && *gp<u32>(sid + 8) == 80) return true;
         for (auto& g : mine)
             if (g.attributes & counts && g.authority == *gp<u8>(sid + 7) && g.count == *gp<u8>(sid + 1) &&
                 std::memcmp(g.subs, gp<void>(sid + 8), 4u * g.count) == 0)
@@ -539,7 +681,7 @@ static NTSTATUS access_check(Call& c, u64 sd, u64 token, u32 desired, u64 map, u
     std::shared_ptr<Token> who;
     if (token) {
         NTSTATUS s;
-        who = token_of(c, token, s);
+        who = token_view(token_of(c, token, s));
         if (!who) return s;
     } else {
         who = effective_token();
@@ -606,20 +748,74 @@ NTSYS(NtDeleteObjectAuditAlarm) { return st::SUCCESS; }
 NTSYS(NtPrivilegeObjectAuditAlarm) { return st::SUCCESS; }
 NTSYS(NtPrivilegedServiceAuditAlarm) { return st::SUCCESS; }
 
-// lsass makes the tokens of those who log on. The accounts known here are few: a SID that is not
-// one of them counts as the user. The groups and the logon id stay as lsass gives them.
-static NTSTATUS create_token(Call& c) {
+// Capture TOKEN_DEFAULT_DACL before storing the token in shared state.
+static NTSTATUS copy_default_dacl(u64 info, std::vector<u8>& acl) {
+    if (!info) return st::SUCCESS;
+    auto& memory = AddressSpace::get();
+    if (!memory.readable(info, sizeof(u64))) return st::ACCESS_VIOLATION;
+    const u64 at = *gp<u64>(info);
+    if (!at) return st::SUCCESS;
+    if (!memory.readable(at, 8)) return st::ACCESS_VIOLATION;
+    const u16 length = *gp<u16>(at + 2);
+    constexpr NTSTATUS invalid_acl = 0xC0000077;
+    if (length < 8) return invalid_acl;
+    if (!memory.readable(at, length)) return st::ACCESS_VIOLATION;
+    acl.assign(gp<u8>(at), gp<u8>(at) + length);
+    u16 stored_length, entries;
+    std::memcpy(&stored_length, acl.data() + 2, sizeof stored_length);
+    std::memcpy(&entries, acl.data() + 4, sizeof entries);
+    if (stored_length != length || acl[0] < 2 || acl[0] > 4) return invalid_acl;
+    size_t pos = 8;
+    for (u16 i = 0; i < entries; ++i) {
+        u16 size;
+        if (length - pos < 4) return invalid_acl;
+        std::memcpy(&size, acl.data() + pos + 2, sizeof size);
+        if (size < 4 || size % 4 || size > length - pos) return invalid_acl;
+        pos += size;
+    }
+    return st::SUCCESS;
+}
+
+// Each TOKEN_USER, TOKEN_OWNER and TOKEN_PRIMARY_GROUP starts with a SID pointer.
+static NTSTATUS capture_identity_sid(u64 info, Sid& sid) {
+    auto& memory = AddressSpace::get();
+    if (!info) return st::SUCCESS;
+    if (!memory.readable(info, sizeof(u64))) return st::ACCESS_VIOLATION;
+    const u64 value = *gp<u64>(info);
+    if (!value) return st::SUCCESS;
+    if (!memory.readable(value, 8)) return st::ACCESS_VIOLATION;
+    const u8 count = *gp<u8>(value + 1);
+    if (*gp<u8>(value) != 1 || count > 15) return st::INVALID_PARAMETER;
+    const u32 size = 8 + 4u * count;
+    if (!memory.readable(value, size)) return st::ACCESS_VIOLATION;
+    std::memcpy(sid.data(), gp<void>(value), size);
+    return st::SUCCESS;
+}
+
+// Keep the authenticated identity from LSASS separate from the coarse account class used by the session host.
+static NTSTATUS create_token(Call& c, int default_dacl_arg) {
+    constexpr u64 create_token_privilege = 1ull << 2;
+    const auto caller = effective_token();
+    if (!can_act_as(*caller) || caller->account != Account::System ||
+        !(held(*caller) & caller->enabled & create_token_privilege)) return st::PRIVILEGE_NOT_HELD;
     u64 user = c.arg(6), groups = c.arg(7), privileges = c.arg(8);
-    if (!user) return st::INVALID_PARAMETER;
-    u64 sid = *gp<u64>(user);
+    Identity identity;
+    if (NTSTATUS s = capture_identity_sid(user, identity.user); !nt_success(s)) return s;
+    if (!sid_size(identity.user)) return st::INVALID_PARAMETER;
+    if (NTSTATUS s = capture_identity_sid(c.arg(default_dacl_arg - 2), identity.owner); !nt_success(s)) return s;
+    if (NTSTATUS s = capture_identity_sid(c.arg(default_dacl_arg - 1), identity.primary_group); !nt_success(s)) return s;
+    std::vector<u8> acl;
+    if (NTSTATUS s = copy_default_dacl(c.arg(default_dacl_arg), acl); !nt_success(s)) return s;
     auto t = make_token(0);
     t->account = Account::User;
     u8 user_sid[32];
     u32 user_len = write_account_sid(reinterpret_cast<u64>(user_sid), Account::User);
-    if (u64 none = 0; sid && c.arg(4) && !std::memcmp(gp<void>(sid), user_sid, user_len))
+    if (u64 none = 0; c.arg(4) && sid_size(identity.user) == user_len && !std::memcmp(identity.user.data(), user_sid, user_len))
         logons().user.compare_exchange_strong(none, *gp<u64>(c.arg(4)));
-    if (sid && *gp<u8>(sid + 1) == 1 && *gp<u8>(sid + 7) == 5) {
-        u32 rid = *gp<u32>(sid + 8);
+    static constexpr u8 nt_authority[] = {1, 1, 0, 0, 0, 0, 0, 5};
+    if (!std::memcmp(identity.user.data(), nt_authority, sizeof nt_authority)) {
+        u32 rid = 0;
+        std::memcpy(&rid, identity.user.data() + 8, sizeof rid);
         if (rid == 18) t->account = Account::System;
         else if (rid == 19) t->account = Account::LocalService;
         else if (rid == 20) t->account = Account::NetworkService;
@@ -631,12 +827,22 @@ static NTSTATUS create_token(Call& c) {
             Group g;
             if (read_group(*gp<u64>(groups + 8 + 16 * i), *gp<u32>(groups + 16 + 16 * i), g)) list.push_back(g);
         }
-    t->logon = add_logon(c.arg(4) ? *gp<u64>(c.arg(4)) : 0, list);
-    if (privileges)
-        for (u32 i = 0; i < *gp<u32>(privileges); ++i) {
-            u32 luid = *gp<u32>(privileges + 4 + 12 * i);
-            if (luid < 64 && *gp<u32>(privileges + 12 + 12 * i) & 2) t->enabled |= 1ull << luid & kAllPrivileges;
-        }
+    // A disabled privilege may still be held. An absent privilege must
+    // not appear in TokenPrivileges or be enabled by a later adjustment.
+    u64 assigned = 0, defaults = 0, enabled = 0;
+    const u32 count = privileges ? *gp<u32>(privileges) : 0;
+    for (u32 i = 0; i < count; ++i) {
+        const u64 at = privileges + 4 + 12ull * i;
+        const u32 luid = *gp<u32>(at), attr = *gp<u32>(at + 8);
+        if (*gp<u32>(at + 4) || luid < kFirstPrivilege || luid > kLastPrivilege || (attr & 4)) continue;
+        const u64 bit = 1ull << luid;
+        assigned |= bit;
+        if (attr & 1) defaults |= bit;
+        if (attr & 2) enabled |= bit;
+    }
+    t->logon = add_logon(c.arg(4) ? *gp<u64>(c.arg(4)) : 0, identity, list, assigned, defaults, std::span<const u8>(acl));
+    if (!t->logon) return st::INSUFFICIENT_RESOURCES;
+    t->enabled = enabled;
     t->impersonation = c.arg32(3) == 2;
     t->level = 2;
     u32 access = c.arg32(1);
@@ -645,19 +851,21 @@ static NTSTATUS create_token(Call& c) {
 }
 // NtCreateToken(TokenHandle, DesiredAccess, ObjectAttributes, TokenType, AuthenticationId, ExpirationTime, User,
 //               Groups, Privileges, ...)
-NTSYS(NtCreateToken) { return create_token(c); }
-NTSYS(NtCreateTokenEx) { return create_token(c); }
+NTSYS(NtCreateToken) { return create_token(c, 11); }
+NTSYS(NtCreateTokenEx) { return create_token(c, 15); }
 
 // NtPrivilegeCheck(Token, PRIVILEGE_SET {Count, Control, [LUID, Attributes]}, Result)
 NTSYS(NtPrivilegeCheck) {
     NTSTATUS s;
-    auto t = token_of(c, c.arg(0), s);
+    auto t = token_view(token_of(c, c.arg(0), s));
     if (!t) return s;
     u64 set = c.arg(1);
     u32 n = *gp<u32>(set), have = 0;
+    const u64 enabled = t->enabled & held(*t);
     for (u32 i = 0; i < n; ++i)
-        if (u32 luid = *gp<u32>(set + 8 + 12 * i); luid < 64 && (t->enabled >> luid & 1)) {
-            *gp<u32>(set + 16 + 12 * i) |= 0x80000000;  // SE_PRIVILEGE_USED_FOR_ACCESS
+        if (u32 luid = *gp<u32>(set + 8 + 12ull * i);
+            !*gp<u32>(set + 12 + 12ull * i) && luid < 64 && (enabled >> luid & 1)) {
+            *gp<u32>(set + 16 + 12ull * i) |= 0x80000000;  // SE_PRIVILEGE_USED_FOR_ACCESS
             ++have;
         }
     *gp<u8>(c.arg(2)) = *gp<u32>(set + 4) & 1 ? have == n : have != 0;
@@ -666,140 +874,133 @@ NTSYS(NtPrivilegeCheck) {
 
 // ---- changes ------------------------------------------------------------------------------
 
+static std::shared_ptr<Token> token_for_change(u64 handle, u32 access, NTSTATUS& status) {
+    HandleEntry entry;
+    if (!handles().entry(handle, entry)) status = st::INVALID_HANDLE;
+    else if (entry.obj->type != ObjType::Token) status = st::OBJECT_TYPE_MISMATCH;
+    else if ((entry.access & access) != access || static_cast<Token&>(*entry.obj).client_token)
+        status = st::ACCESS_DENIED;
+    else return std::static_pointer_cast<Token>(entry.obj);
+    return nullptr;
+}
+
 // NtAdjustPrivilegesToken(Token, DisableAll, NewState, BufferLength, PreviousState, ReturnLength)
 NTSYS(NtAdjustPrivilegesToken) {
     NTSTATUS s;
-    auto t = token_of(c, c.arg(0), s);
-    if (!t) return s;
     u64 in = c.arg(2), prev = c.arg(4);
-    std::vector<std::pair<u32, u32>> was;
-    u64 now = t->enabled;
+    constexpr u32 kQuery = 0x8, kAdjustPrivileges = 0x20;
+    auto token = token_for_change(c.arg(0), kAdjustPrivileges | (prev ? kQuery : 0), s);
+    if (!token) return s;
+    ke::Guard guard;
+    auto t = token_view(token);
+    const u64 available = held(*t), before = t->enabled & available;
+    u64 now = before, removed = 0;
     bool all = true;
     if (c.flag(1)) {
         now = 0;
     } else if (in) {
         for (u32 i = 0; i < *gp<u32>(in); ++i) {
-            u32 luid = *gp<u32>(in + 4 + 12 * i), attr = *gp<u32>(in + 12 + 12 * i);
-            if (luid < kFirstPrivilege || luid > kLastPrivilege || !(held(*t) >> luid & 1)) {
+            const u64 at = in + 4 + 12ull * i;
+            const u32 luid = *gp<u32>(at), attr = *gp<u32>(at + 8);
+            if (*gp<u32>(at + 4) || luid < kFirstPrivilege || luid > kLastPrivilege ||
+                !((available & ~removed) >> luid & 1)) {
                 all = false;
                 continue;
             }
             u64 bit = 1ull << luid;
-            bool on = attr & 2;
-            if (((now & bit) != 0) != on) was.emplace_back(luid, now & bit ? 2 : 0);
-            now = on ? now | bit : now & ~bit;
+            if (attr & 4) {  // SE_PRIVILEGE_REMOVED takes precedence over ENABLED.
+                removed |= bit;
+                now &= ~bit;
+            } else {
+                now = attr & 2 ? now | bit : now & ~bit;
+            }
         }
     }
-    u32 need = 4 + 12 * std::max<u32>(1, static_cast<u32>(was.size()));
-    if (c.arg(5)) *gp<u32>(c.arg(5)) = need;
+    // Removed privileges cannot be restored from PreviousState. A short
+    // buffer must not commit even the irreversible part of the request.
+    const u64 changed = (before ^ now) & ~removed;
+    const u32 count = std::popcount(changed), need = 4 + 12 * count;
+    if (prev && c.arg(5)) *gp<u32>(c.arg(5)) = need;
+    if (prev && c.arg32(3) < need) return st::BUFFER_TOO_SMALL;
     if (prev) {
-        if (c.arg32(3) < need) return st::BUFFER_TOO_SMALL;
-        *gp<u32>(prev) = static_cast<u32>(was.size());
-        for (size_t i = 0; i < was.size(); ++i) {
-            *gp<u32>(prev + 4 + 12 * i) = was[i].first;
-            *gp<u32>(prev + 8 + 12 * i) = 0;
-            *gp<u32>(prev + 12 + 12 * i) = was[i].second;
-        }
+        *gp<u32>(prev) = count;
+        put_privileges(*t, changed, prev + 4);
     }
+    if (!remove_privileges(*t, removed)) return st::INSUFFICIENT_RESOURCES;
     t->enabled = now;
+    update_token(*token, *t);
+    if (token == process_token())
+        if (auto* cell = process().cell) cell->token = token_state(token.get());
     return all ? st::SUCCESS : st::NOT_ALL_ASSIGNED;
 }
 
 NTSYS(NtAdjustGroupsToken) { return st::SUCCESS; }
 
-// The package that this program belongs to: the folder below WindowsApps that it is in has the package's full name,
-// Name_Version_Processor_Resource_Publisher. Empty: none.
-static const std::u16string& package_name() {
-    static const std::u16string name = [] {
-        const std::u16string& path = process().image_path;
-        const size_t at = upcase(path).find(u"\\WINDOWSAPPS\\");
-        if (at == std::u16string::npos) return std::u16string();
-        const std::u16string rest = path.substr(at + 13);
-        const std::u16string full = rest.substr(0, rest.find(u'\\'));
-        return full != rest && std::count(full.begin(), full.end(), u'_') == 4 ? full : std::u16string();
-    }();
-    return name;
-}
-
-// (TokenHandle, Attributes, NumberOfAttributes, Buffer, Length, ReturnLength), the answer is a TOKEN_SECURITY_ATTRIBUTES_INFORMATION.
-// The only attributes are those of a packaged program: WIN://SYSAPPID with the package's full name, the program's name in it and
-// the name of the package's family, and WIN://PKG with what kind of package it is.
+// (TokenHandle, Attributes, NumberOfAttributes, Buffer, Length, ReturnLength): the token has no
+// security attributes, so the answer is an empty TOKEN_SECURITY_ATTRIBUTES_INFORMATION.
 NTSYS(NtQuerySecurityAttributesToken) {
-    struct Attribute {
-        std::u16string name;
-        std::vector<std::u16string> texts;
-        u64 number;
-    };
-    std::vector<Attribute> all, found;
-    if (const std::u16string& full = package_name(); !full.empty()) {
-        all.push_back({u"WIN://SYSAPPID", {full, u"App", full.substr(0, full.find(u'_')) + full.substr(full.rfind(u'_'))}, 0});
-        all.push_back({u"WIN://PKG", {}, 3ull << 32 | 5});  // from the Store; a packaged program with full trust
-    }
-    if (!c.arg32(2)) found = all;
-    for (u32 i = 0; i < c.arg32(2) && !all.empty(); ++i) {
-        const u64 at = c.arg(1) + 16 * i;
-        if (!AddressSpace::get().readable(at, 16)) return st::ACCESS_VIOLATION;
-        const u32 n = *gp<u16>(at);
-        const u64 text = *gp<u64>(at + 8);
-        if (n && !AddressSpace::get().readable(text, n)) return st::ACCESS_VIOLATION;
-        const std::u16string asked = upcase(std::u16string(gp<char16_t>(text), n / 2));
-        for (auto& a : all)
-            if (a.name == asked) found.push_back(a);
-    }
-    const u64 heads = 16, values = heads + 40 * found.size();  // {Version, Reserved, AttributeCount, Attribute pointer}
-    u64 texts = values, n = values;
-    for (auto& a : found) {
-        const u64 size = a.texts.empty() ? 8 : 16 * a.texts.size();
-        texts += size, n += size + a.name.size() * 2;
-        for (auto& t : a.texts) n += t.size() * 2;
-    }
-    if (c.arg(5)) *gp<u32>(c.arg(5)) = u32(n);
+    constexpr u32 n = 16;  // {Version, Reserved, AttributeCount, Attribute pointer}
+    if (c.arg(5)) *gp<u32>(c.arg(5)) = n;
     if (c.arg32(4) < n) return st::BUFFER_TOO_SMALL;
-    const u64 to = c.arg(3);
-    std::memset(gp<void>(to), 0, n);
-    *gp<u16>(to) = 1;
-    *gp<u32>(to + 4) = u32(found.size());
-    if (found.empty()) return st::SUCCESS;
-    *gp<u64>(to + 8) = to + heads;
-    u64 text = to + texts, value = to + values;
-    auto put = [&](u64 at, const std::u16string& v) {
-        *gp<u16>(at) = *gp<u16>(at + 2) = u16(v.size() * 2);
-        *gp<u64>(at + 8) = text;
-        std::memcpy(gp<void>(text), v.data(), v.size() * 2);
-        text += v.size() * 2;
-    };
-    for (size_t i = 0; i < found.size(); ++i) {
-        const u64 at = to + heads + 40 * i;
-        const auto& a = found[i];
-        put(at, a.name);
-        *gp<u16>(at + 16) = a.texts.empty() ? 2 : 3;  // numbers of 64 bits, strings
-        *gp<u32>(at + 24) = a.texts.empty() ? 1 : u32(a.texts.size());
-        *gp<u64>(at + 32) = value;
-        if (a.texts.empty()) *gp<u64>(value) = a.number, value += 8;
-        for (auto& t : a.texts) put(value, t), value += 16;
-    }
+    std::memset(gp<void>(c.arg(3)), 0, n);
+    *gp<u16>(c.arg(3)) = 1;
     return st::SUCCESS;
 }
 
 // (Token, Class, Information, Length)
 NTSYS(NtSetInformationToken) {
+    if (c.arg32(1) == 6) {  // TokenDefaultDacl
+        HandleEntry entry;
+        if (!handles().entry(c.arg(0), entry)) return st::INVALID_HANDLE;
+        if (entry.obj->type != ObjType::Token) return st::OBJECT_TYPE_MISMATCH;
+        if (!(entry.access & 0x80u)) return st::ACCESS_DENIED;  // TOKEN_ADJUST_DEFAULT
+        if (c.arg32(3) < sizeof(u64)) return st::INFO_LENGTH_MISMATCH;
+        if (!c.arg(2)) return st::ACCESS_VIOLATION;
+        std::vector<u8> acl;
+        if (NTSTATUS s = copy_default_dacl(c.arg(2), acl); !nt_success(s)) return s;
+        auto token = std::static_pointer_cast<Token>(entry.obj);
+        if (token->client_token) return st::ACCESS_DENIED;
+        ke::Guard guard;
+        auto t = token_view(token);
+        const auto* record = logon_of(*t);
+        auto groups = record ? std::vector<Group>(record->groups.begin(), record->groups.end())
+                             : account_groups(t->account);
+        const u64 assigned = record ? record->assigned : kAllPrivileges;
+        const u64 defaults = record ? record->defaults : kDefaultEnabled;
+        const u32 index = add_logon(logon_id(*t), identity_of(*t), groups, assigned, defaults, std::span<const u8>(acl));
+        if (!index) return st::INSUFFICIENT_RESOURCES;
+        t->logon = index;
+        update_token(*token, *t);
+        return st::SUCCESS;
+    }
     NTSTATUS s;
-    auto t = token_of(c, c.arg(0), s);
-    if (!t) return s;
-    if (c.arg32(1) == 12) {  // TokenSessionId: what is started with the token is in that session.
+    const u32 cls = c.arg32(1);
+    constexpr u32 kAdjustDefault = 0x80, kAdjustSession = 0x100;
+    auto token = cls == 12 || cls == 25
+        ? token_for_change(c.arg(0), cls == 12 ? kAdjustSession : kAdjustDefault, s)
+        : token_of(c, c.arg(0), s);
+    if (!token) return s;
+    ke::Guard guard;
+    auto t = token_view(token);
+    if (cls == 12) {  // TokenSessionId: what is started with the token is in that session.
         if (c.arg32(3) != sizeof(u32)) return st::INFO_LENGTH_MISMATCH;
         if (!AddressSpace::get().readable(c.arg(2), sizeof(u32))) return st::ACCESS_VIOLATION;
         const u32 to = *gp<u32>(c.arg(2));
         if (to == t->session) return st::SUCCESS;
-        if (effective_token()->account != Account::System) return st::PRIVILEGE_NOT_HELD;
+        const auto actor = effective_token();
+        if (!can_act_as(*actor) || actor->account != Account::System) return st::PRIVILEGE_NOT_HELD;
         if (to > 1) return st::INVALID_PARAMETER;
         t->session = to;  // lsass does so with the token of who logs on
+        update_token(*token, *t);
         return st::SUCCESS;
     }
-    if (c.arg32(1) == 25) {  // TokenIntegrityLevel
+    if (cls == 25) {  // TokenIntegrityLevel
         Group g;
         if (c.arg32(3) < 16 || !read_group(*gp<u64>(c.arg(2)), 0, g) || g.authority != 16 || g.count != 1) return st::INVALID_PARAMETER;
-        if (g.subs[0] < integrity(*t)) t->trust = g.subs[0] < 0x1000 ? 3 : g.subs[0] < 0x2000 ? 2 : g.subs[0] < 0x3000 ? 1 : t->trust;
+        if (g.subs[0] < integrity(*t)) {
+            t->trust = g.subs[0] < 0x1000 ? 3 : g.subs[0] < 0x2000 ? 2 : g.subs[0] < 0x3000 ? 1 : t->trust;
+            update_token(*token, *t);
+        }
     }
     return st::SUCCESS;
 }
@@ -829,7 +1030,17 @@ NTSYS(NtFilterToken) {
             Group g;
             if (read_group(*gp<u64>(off + 8 + 16 * i), 0, g) && is_admins(g)) n->limited = true;
         }
-    if (flags & 1) n->bare = true;  // DISABLE_MAX_PRIVILEGE
+    if (flags & 1) n->bare = true;  // DISABLE_MAX_PRIVILEGE ignores PrivilegesToDelete.
+    else if (const u64 list = c.arg(3)) {
+        u64 removed = 0;
+        const u32 count = *gp<u32>(list);
+        for (u32 i = 0; i < count; ++i) {
+            const u64 at = list + 4 + 12ull * i;
+            const u32 luid = *gp<u32>(at);
+            if (!*gp<u32>(at + 4) && luid >= kFirstPrivilege && luid <= kLastPrivilege) removed |= 1ull << luid;
+        }
+        if (!remove_privileges(*n, removed)) return st::INSUFFICIENT_RESOURCES;
+    }
     if (flags & 4) {                // LUA_TOKEN: what a program gets that did not ask for an administrator
         n->limited = true;
         if (!n->trust) n->trust = 1;
@@ -852,9 +1063,9 @@ NTSYS(NtCreateLowBoxToken) {
 
 NTSYS(NtCompareTokens) {
     NTSTATUS s;
-    auto a = token_of(c, c.arg(0), s);
+    auto a = token_view(token_of(c, c.arg(0), s));
     if (!a) return s;
-    auto b = token_of(c, c.arg(1), s);
+    auto b = token_view(token_of(c, c.arg(1), s));
     if (!b) return s;
     *gp<u8>(c.arg(2)) = a->account == b->account && a->logon == b->logon && a->limited == b->limited && a->bare == b->bare;
     return st::SUCCESS;

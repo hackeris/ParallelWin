@@ -37,6 +37,7 @@ const char* const kTypes[] = {"dll", "exe", "com", "drv", "nls", "ocx", "cpl",  
 // ... and whole files and directories. {lang} is the language of the edition.
 const char* const kParts[] = {
     "Windows/Cursors", "Windows/Fonts", "Windows/Globalization", "Windows/Registration", "Windows/Branding",
+    "Windows/IdentityCRL",  // the Microsoft Account Sign-in Assistant reads its configuration here
     "Windows/ShellComponents", "Windows/ShellExperiences", "Windows/SystemResources", "Windows/Web",
     "Windows/resources", "Windows/en-US", "Windows/{lang}", "Windows/explorer.exe", "Windows/notepad.exe",
     "Windows/regedit.exe", "Windows/WindowsShell.Manifest", "Windows/System32/en-US", "Windows/System32/{lang}",
@@ -53,8 +54,11 @@ const char* const kParts[] = {
     "Windows/System32/config/SYSTEM", "Windows/System32/config/SOFTWARE", "Windows/System32/config/DEFAULT",
     "Windows/System32/config/SAM", "Windows/System32/config/SECURITY",
     // Installers ask the Windows Update Agent whether Windows waits for a restart. It ends the program if these are missing.
-    "Windows/UUS/uusp.json", "Windows/UUS/{cpu}/UusBrain.dll", "Windows/UUS/{cpu}/wuapicore.dll", "Windows/UUS/{cpu}/wupscore.dll",
-    "Windows/UUS/{cpu}/wutrust.dll", "Windows/UUS/{cpu}/en-US/wuapicore.dll.mui", "Windows/UUS/{cpu}/{lang}/wuapicore.dll.mui",
+    "Windows/UUS/uusp.json", "Windows/UUS/arm64/UusBrain.dll", "Windows/UUS/arm64/wuapicore.dll", "Windows/UUS/arm64/wupscore.dll",
+    "Windows/UUS/arm64/wutrust.dll", "Windows/UUS/arm64/en-US/wuapicore.dll.mui", "Windows/UUS/arm64/{lang}/wuapicore.dll.mui",
+    // The service in System32 forwards to the matching UUS package, including during svchost startup.
+    "Windows/UUS/arm64/WaaSMedicSvcImpl.dll", "Windows/UUS/arm64/WaaSMedicCapsule.dll", "Windows/UUS/arm64/WaaSMedicAgent.exe",
+    "Windows/UUS/arm64/en-US/WaaSMedicSvcImpl.dll.mui", "Windows/UUS/arm64/{lang}/WaaSMedicSvcImpl.dll.mui",
     "ProgramData/Microsoft/Windows/Start Menu"};
 const char* const kEmpty[] = {
     "Users/user/AppData/Local/Temp", "Users/user/AppData/Roaming", "Users/user/Desktop", "Users/user/Documents",
@@ -190,8 +194,11 @@ Entry choose(const Node& image, const std::string& lang, const std::string& cpu,
         for (const char* what : {"NTUSER.DAT", "AppData/Roaming/Microsoft"})
             if (const Node* n = at(image, std::string("Users/Default/") + what)) root.path(std::string(user) + what).put(*n);
 
-    common_controls(root, image, lang, cpu, "Windows/System32");
-    choose_x86(root, image, lang);
+    common_controls(root, image, lang, "arm64", "Windows/System32");
+    // The full ARM64 installation image includes WOW64. Reduced images can
+    // still install an ARM64 system and add the matching x86 files later.
+    if (at(image, "Windows/SysWOW64/ntdll.dll") && at(image, "Windows/System32/xtajit.dll"))
+        choose_x86(root, image, lang);
     // WPF looks for the lists of fonts that make up its own here on every 64-bit Windows.
     if (const Node* wpf = at(image, "Windows/Microsoft.NET/FrameworkArm64/v4.0.30319/WPF"))
         for (auto& f : wpf->children)
@@ -282,6 +289,16 @@ int thread_count() {
 }
 
 const Wim::Edition& edition(const Wim& wim, const char* index) {
+    if (std::strcmp(index, "auto") == 0) {
+        const Wim::Edition* first = nullptr;
+        for (const auto& e : wim.editions()) {
+            if (e.architecture != 12) continue;
+            if (!first) first = &e;
+            if (e.id == "Professional") return e;
+        }
+        if (first) return *first;
+        fail("The image has no ARM64 edition.");
+    }
     for (auto& e : wim.editions())
         if (e.index == std::atoi(index)) {
             // The kernel runs the Windows of its own processor. On a computer of another kind this makes roots for both.
@@ -298,10 +315,24 @@ const Wim::Edition& edition(const Wim& wim, const char* index) {
 
 void unpack(const Entry& root, const Wim& wim, const std::string& out, bool resume = false);
 
-void install(const Wim& wim, const char* index, const std::string& out, bool edge) {
+int print_edition(FILE* file, const Wim::Edition& e) {
+    return std::fprintf(file, "%d\t%s\t%s\t%s\t%d\t%d\t%s\n", e.index, e.id.c_str(), e.name.c_str(),
+                        e.language.c_str(), e.architecture, e.build, e.kind.c_str());
+}
+
+void install(const Wim& wim, const char* index, const std::string& out, bool edge, bool record) {
     const Wim::Edition& e = edition(wim, index);
     const std::unique_ptr<Node> image = wim.tree(e.index);
     unpack(choose(*image, e.language.empty() ? "en-US" : e.language, e.architecture == 9 ? "amd64" : "arm64", edge), wim, out);
+    if (record) {
+        const auto path = out + "/.parallelwin-edition";
+        const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) fail("Cannot save the installed Windows edition.");
+        FILE* file = fdopen(fd, "w");
+        if (!file) { close(fd); fail("Cannot save the installed Windows edition."); }
+        const int written = print_edition(file, e);
+        if (std::fclose(file) != 0 || written < 0) fail("Cannot save the installed Windows edition.");
+    }
 }
 
 bool whole(const std::string& path, u64 size, const Sha1& hash) {
@@ -443,11 +474,14 @@ int run(int argc, char** argv) {
     if (!open_iso(fd, source)) source = std::make_unique<Source>(fd);
     const Wim wim(std::move(source));
     if (what == "list") {
-        for (auto& e : wim.editions())
-            std::printf("%d\t%s\t%s\t%s\t%d\t%d\t%s\n", e.index, e.id.c_str(), e.name.c_str(), e.language.c_str(),
-                        e.architecture, e.build, e.kind.c_str());
+        for (const auto& e : wim.editions()) print_edition(stdout, e);
     } else if (what == "install") {
-        install(wim, argv[3], argv[4], argc > 5 && std::strcmp(argv[5], "--edge") == 0);
+        bool edge = false, record = false;
+        for (int i = 5; i < argc; ++i) {
+            edge |= std::strcmp(argv[i], "--edge") == 0;
+            record |= std::strcmp(argv[i], "--record-edition") == 0;
+        }
+        install(wim, argv[3], argv[4], edge, record);
         std::printf("ok\n");
     } else if (what == "add") {
         add(wim, argv[3], argv[4], argv[5], argc > 6 ? argv[6] : "");
@@ -461,7 +495,7 @@ int run(int argc, char** argv) {
 }  // namespace
 }  // namespace setup
 
-int main(int argc, char** argv) {
+int pntsetup_main(int argc, char** argv) {
     try {
         return setup::run(argc, argv);
     } catch (const setup::Error& e) {

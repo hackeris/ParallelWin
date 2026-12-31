@@ -16,13 +16,16 @@
 #include <cstdio>
 #include <csignal>
 #include <cstring>
+#include <iterator>
 #include <thread>
 #include <unordered_map>
 
 #include "console.hpp"
 #include "file.hpp"
+#include "fs.hpp"
 #include "log.hpp"
 #include "nt/condrv.hpp"
+#include "nt/keywatch.hpp"
 #include "nt/alpc.hpp"
 #include "nt/token.hpp"
 #include "registry.hpp"
@@ -43,6 +46,13 @@ struct Slot {
     std::atomic<u32> readers;
     i32 host_pid;
     Cell* process;
+    // The process and thread lists are Windows objects. A HarmonyOS child
+    // may not see even its own siblings under /proc. Keep identity and
+    // lifetime here, separately from the less frequent usage samples.
+    svector<HostThread> threads;
+    HostUsage usage{};
+    u64 sampled = 0;
+    std::atomic<bool> refresh{false};
 };
 
 struct State {
@@ -52,6 +62,7 @@ struct State {
     smap<sstring, Cell*> names;
     smap<sstring, u32> directories;
     std::atomic<u64> boot{0};
+    u64 sequence = 0, started[2] = {};
 };
 
 State& state() { return shared_state<State>(SLOT_KE); }
@@ -107,6 +118,8 @@ void drop(Cell* c, u64 bits) {
     else s.cells = c->next;
     if (c->next) c->next->prev = c->prev;
     if (c->port) alpc_port_gone(c->port);
+    if (c->pipe_context) destroy_pipe_context(c->pipe_context);
+    if (c->startup) shm_delete(c->startup);
     if (c->block) shm_free(c->block);
     c->magic = 0;
     shm_delete(c);
@@ -198,11 +211,11 @@ void end_members(Job* job, u32 status, i32 but) {
 }
 
 void lock() { state().lock.lock(); }
+bool try_lock() { return state().lock.try_lock(); }
 void unlock() { state().lock.unlock(); }
 u64 my_slot_bit() { return g_slot < 0 ? 0 : 1ull << g_slot; }
 
-void wake_holders(u64 slots) {
-    slots &= ~my_slot_bit();
+static void notify_slots(u64 slots) {
     State& s = state();
     while (slots) {
         int i = __builtin_ctzll(slots);
@@ -211,6 +224,8 @@ void wake_holders(u64 slots) {
         futex(&s.slots[i].seq, FUTEX_WAKE, 0x7FFFFFFF);
     }
 }
+
+void wake_holders(u64 slots) { notify_slots(slots & ~my_slot_bit()); }
 
 void changed(Cell* c) { wake_holders(c->holders); }
 
@@ -275,6 +290,15 @@ bool share(const std::shared_ptr<Object>& o) {
             c = new_cell(o->type);
             c->owner = m->owner;
             c->recursion = m->recursion;
+            c->abandoned = m->abandoned;
+            break;
+        }
+        case ObjType::Token: {
+            auto& token = static_cast<Token&>(*o);
+            c = new_cell(o->type);
+            c->access_token = token_state(&token);
+            c->access_token_id = token.id;
+            token.shared_state.store(&c->access_token, std::memory_order_release);
             break;
         }
         case ObjType::Job: {
@@ -327,8 +351,8 @@ std::shared_ptr<Object> proxy(Cell* c) {
                 s->fd = fcntl(kSessionFd, F_DUPFD_CLOEXEC, 200);
                 s->fd_base = c->mem - g_session_base;
             } else {
-                int file = ::open(s->host_path.c_str(), O_RDWR | O_CLOEXEC);
-                s->use_file(file >= 0 ? file : ::open(s->host_path.c_str(), O_RDONLY | O_CLOEXEC));
+                int file = hard_links().open(s->host_path, O_RDWR | O_CLOEXEC);
+                s->use_file(file >= 0 ? file : hard_links().open(s->host_path, O_RDONLY | O_CLOEXEC));
                 if (s->image) read_image_info(s->fd, s->img);
             }
             o = s;
@@ -351,8 +375,16 @@ std::shared_ptr<Object> proxy(Cell* c) {
             o = p;
             break;
         }
+        case ObjType::Token: {
+            auto token = make_token(c->access_token.load(std::memory_order_acquire));
+            token->id = c->access_token_id;
+            token->shared_state.store(&c->access_token, std::memory_order_release);
+            o = std::move(token);
+            break;
+        }
         case ObjType::Port: o = alpc_port_object(c); break;
         case ObjType::Job: o = std::make_shared<Generic>(ObjType::Job); break;
+        case ObjType::PipeContext: o = std::make_shared<Generic>(ObjType::PipeContext); break;
         default: fatal("ke: no proxy for a %s", type_name(c->type));
     }
     adopt(c, o);
@@ -360,6 +392,16 @@ std::shared_ptr<Object> proxy(Cell* c) {
 }
 
 Cell* new_port_cell() { return new_cell(ObjType::Port); }
+
+Cell* new_pipe_context(PipeContext* context) {
+    Cell* cell = new_cell(ObjType::PipeContext);
+    cell->pipe_context = context;
+    return cell;
+}
+
+void unpin(Cell* cell) {
+    if (--cell->in_flight == 0) drop(cell, 0);
+}
 
 void permanent_event(const std::u16string& path) {
     Guard g;
@@ -388,8 +430,19 @@ void release(Cell* c) {
     drop(c, my_slot_bit());
 }
 
-void thread_ended(u64 tid) {
+void thread_started(u64 tid) {
+    HostThread thread{};
+    if (!host_thread(getpid(), tid, thread)) thread = {tid, 0, 0, system_time_100ns(), true};
     Guard g;
+    if (g_slot >= 0) state().slots[g_slot].threads.push_back(thread);
+}
+
+void thread_ended(u64 tid) {
+    // Finishing a notification takes wait_mutex and may need a shared event's Guard.
+    key_watch_thread_ended(tid);
+    Guard g;
+    if (g_slot < 0) return;
+    std::erase_if(state().slots[g_slot].threads, [tid](const HostThread& t) { return t.tid == tid; });
     u64 wake = 0;
     for (Cell* c = state().cells; c; c = c->next)
         if (c->type == ObjType::Mutant && c->owner == tid) {
@@ -398,7 +451,9 @@ void thread_ended(u64 tid) {
             c->abandoned = true;
             wake |= c->holders;
         }
-    if (wake) wake_holders(wake);
+    // No local signal_changed() accompanies thread exit. Include waiters
+    // in this process as well as processes sharing an inherited handle.
+    if (wake) notify_slots(wake);
 }
 
 // ---- names --------------------------------------------------------------------------------
@@ -462,13 +517,29 @@ void attach(u64 parent_pid) {
     if (g_slot < 0) fatal("too many processes in the session");
     Slot& me = s.slots[g_slot];
     me.host_pid = getpid();
+    me.usage = {};
+    me.usage.created = system_time_100ns();
+    me.sampled = 0;
+    me.refresh = false;
     Cell* c = new_cell(ObjType::Process);
     c->pid = static_cast<u64>(getpid()) * 8;
     c->host_pid = getpid();
     c->parent = parent_pid;
+    c->sequence = ++s.sequence;
     c->token = token_state(process_token().get());
     me.process = c;
     adopt(c, process_ref());
+}
+
+static bool has_thread(const Slot& s, u64 tid) {
+    return std::any_of(s.threads.begin(), s.threads.end(), [tid](const HostThread& t) { return t.tid == tid; });
+}
+
+static void mark_ended(Cell* process) {
+    if (process && process->startup && !process->startup->ended) {
+        process->startup->end_unbiased = unbiased_time_100ns();
+        process->startup->ended = interrupt_time_100ns();
+    }
 }
 
 void detach(u32 status) {
@@ -476,7 +547,8 @@ void detach(u32 status) {
     if (g_slot < 0) return;
     State& s = state();
     Slot& me = s.slots[g_slot];
-    u64 bit = my_slot_bit(), pid = static_cast<u64>(getpid()) * 8, wake = 0;
+    u64 bit = my_slot_bit(), wake = 0;
+    mark_ended(me.process);
     me.process->exit_status = status;
     keep_usage(me.process);
     leave_jobs(me.process);
@@ -484,8 +556,11 @@ void detach(u32 status) {
     // so nothing of this process may touch the state after this.
     for (Cell *c = s.cells, *next; c; c = next) {
         next = c->next;
+        // Releasing this object can unpin other cells. A cell still held
+        // by the exiting process remains valid until its own iteration.
+        while (next && !(next->holders & bit)) next = next->next;
         if (!(c->holders & bit)) continue;
-        if (c->type == ObjType::Mutant && c->owner && process_of_thread(c->owner) == pid) {
+        if (c->type == ObjType::Mutant && c->owner && has_thread(me, c->owner)) {
             c->owner = 0;
             c->recursion = 0;
             c->abandoned = true;
@@ -493,6 +568,7 @@ void detach(u32 status) {
         wake |= c->holders;
         drop(c, bit);
     }
+    me.threads.clear();
     me.process = nullptr;
     me.host_pid = 0;
     g_slot = -1;
@@ -526,14 +602,13 @@ void reap_dead() {
         if (s.host_pid != pid) continue;
         u64 bit = 1ull << i, wake = 0;
         if (s.process && s.process->exit_status == st::PENDING) s.process->exit_status = 0xC0000005;
-        if (s.process) {
-            if (!s.process->ended) s.process->ended = shown_time_100ns();
-            leave_jobs(s.process);
-        }
+        mark_ended(s.process);
+        if (s.process) leave_jobs(s.process);
         for (Cell *c = state().cells, *next; c; c = next) {
             next = c->next;
+            while (next && !(next->holders & bit)) next = next->next;
             if (!(c->holders & bit)) continue;
-            if (c->type == ObjType::Mutant && c->owner && kill(static_cast<pid_t>(c->owner / 8), 0) != 0) {
+            if (c->type == ObjType::Mutant && c->owner && has_thread(s, c->owner)) {
                 c->owner = 0;
                 c->recursion = 0;
                 c->abandoned = true;
@@ -541,6 +616,7 @@ void reap_dead() {
             wake |= c->holders;
             drop(c, bit);
         }
+        s.threads.clear();
         s.process = nullptr;
         s.host_pid = 0;
         wake_holders(wake & ~bit);
@@ -581,16 +657,46 @@ void adopt_process(u64 pid, const std::shared_ptr<Process>& p) {
 }
 
 u64 process_of_thread(u64 tid) {
-    char path[48], buf[1024];
-    std::snprintf(path, sizeof path, "/proc/%llu/status", (unsigned long long)(tid / 8));
-    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    ssize_t n = ::read(fd, buf, sizeof buf - 1);
-    ::close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    const char* t = std::strstr(buf, "Tgid:");
-    return t ? std::strtoull(t + 5, nullptr, 10) * 8 : 0;
+    Guard g;
+    for (const Slot& s : state().slots) {
+        if (s.host_pid && has_thread(s, tid)) return static_cast<u64>(s.host_pid) * 8;
+    }
+    return 0;
+}
+
+// Take the measurements outside the session lock. The Windows thread list
+// stays authoritative: IPC, renderer and other host workers have no TEB.
+static void sample_usage(Slot& s) {
+    HostProcess sample;
+    if (!host_process(getpid(), sample, true)) return;
+    std::sort(sample.threads.begin(), sample.threads.end(),
+              [](const HostThread& a, const HostThread& b) { return a.tid < b.tid; });
+    Guard g;
+    if (s.host_pid != getpid()) return;
+    s.usage = sample;
+    s.sampled = now_ms();
+    for (auto& t : s.threads) {
+        auto it = std::lower_bound(sample.threads.begin(), sample.threads.end(), t.tid,
+                                   [](const HostThread& th, u64 id) { return th.tid < id; });
+        if (it != sample.threads.end() && it->tid == t.tid && it->created == t.created) t = *it;
+    }
+}
+
+bool process_snapshot(int pid, HostProcess& out, bool threads) {
+    Guard g;
+    for (Slot& s : state().slots) {
+        if (!s.process || s.host_pid != pid) continue;
+        static_cast<HostUsage&>(out) = s.usage;
+        if (threads) out.threads.assign(s.threads.begin(), s.threads.end());
+        // Enumerating all processes must never wait on a suspended child.
+        // Coalesce requests and let its existing bridge refresh the counters.
+        if (now_ms() - s.sampled >= 200 && !s.refresh.exchange(true)) {
+            s.seq.fetch_add(1);
+            futex(&s.seq, FUTEX_WAKE, 1);
+        }
+        return true;
+    }
+    return false;
 }
 
 // ---- objects on the way -------------------------------------------------------------------
@@ -619,18 +725,17 @@ bool encode_object(const std::shared_ptr<Object>& o, SpecHandle& h, std::vector<
             h.nt_path = f->nt_path;
             if (f->dev == Device::Pipe) {
                 int channel;
-                h.host_path = pipe_encode(*f, channel);
+                if (!pipe_encode(*f, h.host_path, channel, h.size)) return false;
                 const bool ok = send_fd(channel >= 0 ? channel : f->fd);
+                if (!ok && h.size) {
+                    Guard guard;
+                    unpin(reinterpret_cast<Cell*>(h.size));
+                }
                 if (channel >= 0) ::close(channel);
                 return ok;
             }
             h.host_path = f->dev == Device::Afd ? afd_encode(*f) : f->dev == Device::ConDrv ? condrv_encode(*f) : f->host_path;
             return send_fd(f->fd);
-        }
-        case ObjType::Token: {
-            h.kind = 4;
-            h.size = token_state(o.get());
-            return true;
         }
         case ObjType::Key:
             h.kind = 5;
@@ -695,7 +800,10 @@ std::shared_ptr<Object> decode_object(const SpecHandle& h, std::vector<int>& fds
             f->options = h.options;
             if (f->dev == Device::Afd) afd_decode(*f, h.host_path), f->host_path.clear();
             if (f->dev == Device::ConDrv) f->con = h.con, condrv_decode(*f, h.host_path), f->host_path.clear();
-            if (f->dev == Device::Pipe) pipe_decode(*f, h.host_path), f->host_path.clear();
+            if (f->dev == Device::Pipe) {
+                if (!pipe_decode(*f, h.host_path, h.size)) return nullptr;
+                f->host_path.clear();
+            }
             return f;
         }
         case 1: {
@@ -724,7 +832,6 @@ std::shared_ptr<Object> decode_object(const SpecHandle& h, std::vector<int>& fds
             if (s->image) read_image_info(s->fd, s->img);
             return s;
         }
-        case 4: return make_token(h.size);
         case 5: return open_key_path(h.nt_path);
         case 6: {
             Guard g;
@@ -756,6 +863,9 @@ std::string pack(const Message& m) {
     u32 n = static_cast<u32>(m.objects.size());
     raw(&n, 4);
     for (auto& h : m.objects) s += encode_handle(h);
+#ifdef __OHOS__
+    s.append(m.bytes);
+#endif
     u32 len = static_cast<u32>(s.size() - 4);
     std::memcpy(s.data(), &len, 4);
     return s;
@@ -775,6 +885,9 @@ bool unpack(const std::string& s, Message& m) {
         if (!decode_handle(s, at, h)) return false;
         m.objects.push_back(std::move(h));
     }
+#ifdef __OHOS__
+    m.bytes.assign(s, at, s.size() - at);
+#endif
     return true;
 }
 
@@ -897,6 +1010,23 @@ void answer(Message& q, Message& a) {
             pthread_sigmask(SIG_SETMASK, &mine, nullptr);
             break;
         }
+#ifdef __OHOS__
+        case RpcOp::ReadMemory:
+        case RpcOp::WriteMemory: {
+            const bool write = q.op == RpcOp::WriteMemory;
+            const u64 size = q.a[1];
+            if (!size || size > kPage || q.bytes.size() != (write ? size : 0)) {
+                a.status = st::INVALID_PARAMETER;
+                break;
+            }
+            if (!write) a.bytes.resize(size);
+            a.a[0] = as.copy_guest(q.a[0], write ? q.bytes.data() : a.bytes.data(), size, write);
+            if (!write) a.bytes.resize(a.a[0]);
+            else if (a.a[0]) note_child_write(q.a[0], a.a[0]);
+            a.status = a.a[0] == size ? st::SUCCESS : st::PARTIAL_COPY;
+            break;
+        }
+#endif
         default: a.status = st::NOT_IMPLEMENTED; break;
     }
 }
@@ -919,7 +1049,15 @@ void listen_loop(int listener) {
         socklen_t n = sizeof who;
         Message q, a;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) == 0 && who.uid == getuid() && receive_message(fd, q)) {
-            answer(q, a);
+#ifdef __OHOS__
+            if (q.op == RpcOp::ReadMemory || q.op == RpcOp::WriteMemory) {
+                Guard g;
+                auto& slots = state().slots;
+                if (std::none_of(std::begin(slots), std::end(slots), [&](const Slot& s) { return s.host_pid == who.pid; }))
+                    a.status = st::ACCESS_DENIED;
+            }
+#endif
+            if (nt_success(a.status)) answer(q, a);
             send_message(fd, a);
         }
         close_all(q.fds);
@@ -928,8 +1066,9 @@ void listen_loop(int listener) {
     }
 }
 
-void bridge_loop(std::atomic<u32>* seq) {
+void bridge_loop(Slot* slot) {
     block_signals();
+    auto* seq = &slot->seq;
     for (;;) {
         u32 seen = seq->load();
         {
@@ -937,6 +1076,7 @@ void bridge_loop(std::atomic<u32>* seq) {
             alpc_announce();
             wake_shared();
         }
+        if (slot->refresh.exchange(false)) sample_usage(*slot);
         while (seq->load() == seen) futex(seq, FUTEX_WAIT, seen);
     }
 }
@@ -977,7 +1117,25 @@ void start() {
     if (s < 0 || ::bind(s, reinterpret_cast<sockaddr*>(&a), n) != 0 || ::listen(s, 16) != 0)
         fatal("ke: cannot listen for other processes: %s", strerror(errno));
     std::thread(listen_loop, s).detach();
-    std::thread(bridge_loop, &state().slots[g_slot].seq).detach();
+    Slot& slot = state().slots[g_slot];
+    sample_usage(slot);
+    {
+        // Snapshot the same creation time as ProcessTimes, before the slot
+        // can be recycled. Sessions 0 and 1 begin with their first process.
+        const u64 boot = boot_time();
+        const u64 awake = unbiased_time_100ns();
+        const u64 now = interrupt_time_100ns();
+        Guard g;
+        Cell& proc = *slot.process;
+        proc.created = slot.usage.created;
+        const u64 created = proc.created > boot ? proc.created - boot : 0;
+        const u64 suspended = now > awake ? now - awake : 0;
+        proc.unbiased = created > suspended ? created - suspended : 0;
+        auto& start = state().started[token_session(proc.token)];
+        if (!start) start = created;
+        proc.session_created = std::min(start, created);
+    }
+    std::thread(bridge_loop, &slot).detach();
 }
 
 }  // namespace pn::ke

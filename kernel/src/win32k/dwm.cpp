@@ -66,6 +66,7 @@ bool watched_pixel_changed() {
         if (!w->visible() || !w->surf || at.x < r.left || at.x >= r.right || at.y < r.top || at.y >= r.bottom) continue;
         i32 x = at.x - r.left, y = at.y - r.top;
         if (x >= w->surf_w || y >= w->surf_h) return false;
+        restore_client(w->surf);
         u32 now = w->surf[size_t(y) * w->surf_w + x];
         bool changed = now != last || of != w->hwnd;
         if (changed) logf("[watch] window %llx: %08x to %08x", static_cast<unsigned long long>(w->hwnd), last, now);

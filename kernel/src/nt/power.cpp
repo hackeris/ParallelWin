@@ -2,6 +2,7 @@
 // SetThreadExecutionState and PowerSetRequest, and the display is told whether the screen has to stay on. A thread's request
 // ends with the thread, a request object's with its last handle, and all of them with the process.
 #include "power.hpp"
+#include "wnf.hpp"
 
 #include <cstring>
 #include <iterator>
@@ -136,36 +137,53 @@ NTSYS(NtSetThreadExecutionState) {
     return st::SUCCESS;
 }
 
-// The power settings of which we know the value; Microsoft's "Power Setting GUIDs" says what the numbers mean.
+namespace {
+
+// PocketNT bee31c68 and its follow-up: Windows subscribes to a WNF state
+// for each setting. Read the host's saver, display and standby flags as well
+// as the original battery fields. Each setting has its own change stamp.
 struct PowerSetting {
     u32 guid[4];
-    u32 (*now)(u32 battery);
-};
-constexpr PowerSetting kSettings[] = {
-    {{0x5D3E9A59, 0x4B00E9D5, 0x34FFBDA6, 0x486551FF}, [](u32 b) { return u32((b & 0x300) == 0x100); }},  // the source: 0 the mains, 1 the battery
-    {{0xA7AD8041, 0x4CAEB45A, 0xCBEEA387, 0xE1A968B4}, [](u32 b) { return b & 0x100 ? b & 255 : 100; }},  // what is left in the battery
-    {{0xE00958C0, 0x4ACEC213, 0xCCFE77AC, 0xA5EE2EED}, [](u32) { return 0u; }},  // battery saver
-    {{0x6FE69556, 0x47A0704A, 0x8DC2248F, 0x47DA6F93}, [](u32) { return 1u; }},  // the display
-    {{0x02731015, 0x45264510, 0xA1E5E699, 0xEA1ABD7E}, [](u32) { return 1u; }},  // the monitor
-    {{0x2B84C20E, 0x4DDFAD23, 0xFF05DB93, 0xA5FC7EBD}, [](u32) { return 1u; }},  // the session's display
-    // Standby; it has no public name. On the battery BITS says BG_E_STANDBY_MODE while this is 1 or not known.
-    {{0xE1233993, 0x470FEAA4, 0x51A3E79D, 0x71FBB6C1}, [](u32) { return 0u; }},
+    u32 (*value)(u32 state);
 };
 
-// Who watches a setting (PowerSettingRegisterNotification) asks for the name of a WNF state, and waits for its first value.
-// Seen from the outside: the state holds a number, the value's length and the value, once for a computer on the mains and once for
-// one on the battery. The callback gets the value if the number is not 0 and not the last one it saw.
-static u64 setting_state(const u32* guid) {
-    u32 i = 0;
-    while (i < std::size(kSettings) && std::memcmp(kSettings[i].guid, guid, sizeof kSettings[i].guid)) ++i;
-    return wnf_name(i);  // the one after the last never holds anything
+constexpr PowerSetting kSettings[] = {
+    {{0x5D3E9A59, 0x4B00E9D5, 0x34FFBDA6, 0x486551FF}, [](u32 b) { return u32((b & 0x300) == 0x100); }},  // AC 0, battery 1
+    {{0xA7AD8041, 0x4CAEB45A, 0xCBEEA387, 0xE1A968B4}, [](u32 b) { return b & 0x100 ? b & 255 : 100u; }},  // percentage
+    {{0xE00958C0, 0x4ACEC213, 0xCCFE77AC, 0xA5EE2EED}, [](u32 b) { return (b >> 12) & 1; }},  // saver
+    {{0x6FE69556, 0x47A0704A, 0x8DC2248F, 0x47DA6F93}, [](u32 b) { return u32(!(b & 0x2000)); }},  // console display
+    {{0x02731015, 0x45264510, 0xA1E5E699, 0xEA1ABD7E}, [](u32 b) { return u32(!(b & 0x2000)); }},  // monitor
+    {{0x2B84C20E, 0x4DDFAD23, 0xFF05DB93, 0xA5FC7EBD}, [](u32 b) { return u32(!(b & 0x2000)); }},  // session display
+    {{0xE1233993, 0x470FEAA4, 0x51A3E79D, 0x71FBB6C1}, [](u32 b) { return (b >> 14) & 1; }},  // standby
+};
+
+void publish_setting(u32 index, u32 value, bool initial) {
+    // Both AC and DC slots carry the current reading. Windows only calls
+    // the subscriber when the first word is non-zero and has changed.
+    const u32 data[13] = {value + 1, sizeof value, value, value + 1, sizeof value, value};
+    // A late registration must not replace a newer host update or wake
+    // other subscribers. Seed the initial reading only at stamp zero.
+    const u32 zero = 0;
+    wnf_publish(wnf_fixed_name(index), reinterpret_cast<const u8*>(data), sizeof data, initial ? &zero : nullptr);
 }
 
-void power_changed() {
-    const u32 battery = display().battery;
-    for (const PowerSetting& s : kSettings) {
-        const u32 value = s.now(battery), state[13] = {value + 1, sizeof value, value, value + 1, sizeof value, value};
-        wnf_set(setting_state(s.guid), state, sizeof state);
+u64 setting_state(const void* guid) {
+    for (u32 i = 0; i < std::size(kSettings); ++i) {
+        if (std::memcmp(kSettings[i].guid, guid, sizeof kSettings[i].guid)) continue;
+        publish_setting(i, kSettings[i].value(display().battery.load()), true);
+        return wnf_fixed_name(i);
+    }
+    return wnf_fixed_name(std::size(kSettings));  // no readings for unmodelled devices
+}
+
+}  // namespace
+
+void power_changed(u32 state) {
+    const u32 before = display().battery.exchange(state);
+    if (before == state) return;
+    for (u32 i = 0; i < std::size(kSettings); ++i) {
+        const u32 value = kSettings[i].value(state);
+        if (value != kSettings[i].value(before)) publish_setting(i, value, false);
     }
 }
 
@@ -176,15 +194,30 @@ NTSYS(NtPowerInformation) {
     constexpr u32 PowerSettingNotificationName = 58, PlmPowerRequestCreate = 72;
     const u32 level = c.arg32(0), len = c.arg(3) ? c.arg32(4) : 0;
     PN_TRACE("    power level 0x%x, %u bytes in, %u out", level, c.arg32(2), len);
+    if (level == 58) {  // PowerSettingNotificationName
+        if (!c.arg(1) || c.arg32(2) < 16) return st::INVALID_PARAMETER;
+        if (len < 8) return st::BUFFER_TOO_SMALL;
+        put_word(c.arg(3), setting_state(gp<void>(c.arg(1))));
+        return st::SUCCESS;
+    }
     if (len) std::memset(gp<void>(c.arg(3)), 0, len);
+    if (level == 4) {  // SystemPowerCapabilities
+        if (len < 76) return st::BUFFER_TOO_SMALL;
+        // SYSTEM_POWER_CAPABILITIES.SystemBatteriesPresent. No guest sleep
+        // states or firmware capacity scales are advertised.
+        gp<u8>(c.arg(3))[30] = !!(display().battery.load() & 0x100);
+        return st::SUCCESS;
+    }
     if (level == 5) {  // SystemBatteryState
         if (len < 32) return st::BUFFER_TOO_SMALL;
         const u32 b = display().battery.load();
         if (b & 0x100) {
-            // Android gives us a percentage, not a charge rate or an estimate of time left.
+            // The host provides a percentage. Charge rate and remaining time are unknown.
             const u32 flags = ((b >> 9) & 1) | 0x100 | (((b >> 10) & 1) << 16) | (((b >> 11) & 1) << 24);
             const u32 state[8] = {flags, 0, 100, b & 255, 0x80000000u, 0xffffffffu, 0, 0};
             std::memcpy(gp<void>(c.arg(3)), state, sizeof state);
+        } else {
+            *gp<u8>(c.arg(3)) = 1;  // AcOnLine for a desktop without a battery
         }
         return st::SUCCESS;
     }
@@ -195,12 +228,6 @@ NTSYS(NtPowerInformation) {
     }
     if ((level == PowerRequestCreate || level == PlmPowerRequestCreate) && len >= 8)
         put_word(c.arg(3), handles().insert(std::make_shared<PowerRequest>(), 0x1F0003));
-    if (level == PowerSettingNotificationName && len >= 8 && c.arg(1) && c.arg32(2) >= 16) {
-        const u32* g = gp<u32>(c.arg(1));
-        PN_TRACE("    power setting %08x-%08x-%08x-%08x", g[0], g[1], g[2], g[3]);
-        power_changed();
-        put_word(c.arg(3), setting_state(g));
-    }
     if (level == ProcessorInformation || level == ProcessorInformationEx) {  // {number, MHz at most, now, allowed, deepest idle state, the one now} of each
         const auto cpus = cpu_times();
         for (u32 i = 0; i < cpus.size() && (i + 1) * 24 <= len; ++i) {

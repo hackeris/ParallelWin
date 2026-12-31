@@ -1,5 +1,8 @@
 // Drawing on bitmaps: clipping, raster operations, text.
 #pragma once
+#include <algorithm>
+#include <cmath>
+
 #include "font.hpp"
 #include "gdi.hpp"
 
@@ -58,16 +61,54 @@ inline u32 to_colorref(u32 px) { return ((px & 0xFF) << 16) | (px & 0xFF00) | ((
 
 struct Point { i32 x, y; };
 
-// The program's coordinates to the surface's; a rectangle also back. The same for both where x counts from the right.
-inline Rect on_surface(const Dc& d, const Rect& r) {
+// Logical distance to pixels. Keep the common case of a translated MM_TEXT
+// context on the integer path. Window origins are logical, viewport origins
+// are already in device pixels. RTL reflection happens after the page mapping.
+inline i32 mapped(double p) {
+    // GDI device coordinates have 28 significant bits.
+    return static_cast<i32>(std::lround(std::clamp(p, -134217728.0, 134217727.0)));
+}
+inline i32 unit_x(const Dc& d, i32 x) {
+    return d.xx == 1 ? x : mapped(x * d.xx + d.offset_x) - mapped(d.offset_x);
+}
+inline i32 unit_y(const Dc& d, i32 y) {
+    return d.yy == 1 ? y : mapped(y * d.yy + d.offset_y) - mapped(d.offset_y);
+}
+inline Rect place_pixels(const Dc& d, const Rect& r) {
     if (!d.mirrored()) return offset(r, d.org_x, d.org_y);
     return Rect{d.axis() - r.right, r.top + d.org_y, d.axis() - r.left, r.bottom + d.org_y};
 }
-inline Rect from_surface(const Dc& d, const Rect& r) {
-    if (!d.mirrored()) return offset(r, -d.org_x, -d.org_y);
-    return Rect{d.axis() - r.right, r.top - d.org_y, d.axis() - r.left, r.bottom - d.org_y};
+inline Rect on_surface(const Dc& d, Rect r) {
+    if (d.aligned() && d.scaled()) {
+        r = {unit_x(d, r.left), unit_y(d, r.top), unit_x(d, r.right), unit_y(d, r.bottom)};
+        if (d.xx < 0) std::swap(r.left, r.right);
+        if (d.yy < 0) std::swap(r.top, r.bottom);
+    }
+    return place_pixels(d, r);
 }
-inline i32 pixel_x(const Dc& d, i32 x) { return d.mirrored() ? d.axis() - 1 - x : d.org_x + x; }
+inline Rect from_surface(const Dc& d, Rect r) {
+    r = !d.mirrored() ? offset(r, -d.org_x, -d.org_y) :
+        Rect{d.axis() - r.right, r.top - d.org_y, d.axis() - r.left, r.bottom - d.org_y};
+    if (d.aligned() && d.scaled()) {
+        const double ox = mapped(d.offset_x) - d.offset_x, oy = mapped(d.offset_y) - d.offset_y;
+        r = {mapped((r.left + ox) / d.xx), mapped((r.top + oy) / d.yy),
+             mapped((r.right + ox) / d.xx), mapped((r.bottom + oy) / d.yy)};
+        if (d.xx < 0) std::swap(r.left, r.right);
+        if (d.yy < 0) std::swap(r.top, r.bottom);
+    }
+    return r;
+}
+inline i32 pixel_x(const Dc& d, i32 x) {
+    x = unit_x(d, x);
+    return d.mirrored() ? d.axis() - 1 - x : d.org_x + x;
+}
+inline i32 pixel_y(const Dc& d, i32 y) { return d.org_y + unit_y(d, y); }
+inline Point surface_point(const Dc& d, i32 x, i32 y) {
+    if (d.aligned()) return {pixel_x(d, x), pixel_y(d, y)};
+    const double px = x * d.xx + y * d.yx + d.offset_x;
+    return {d.base_x + mapped(d.mirrored() ? d.wide - 1 - px : px),
+            d.base_y + mapped(x * d.xy + y * d.yy + d.offset_y)};
+}
 // A closed polygon, or n of them, with so many points each; and an ellipse or rounded rectangle as one.
 Rects polygon_rects(const std::vector<Point>& v);
 Rects polygon_rects(const Point* p, const u32* counts, u32 n, bool winding);

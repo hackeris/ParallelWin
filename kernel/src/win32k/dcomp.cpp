@@ -40,13 +40,29 @@ namespace {
 enum : u32 {
     kAnimation = 2, kSurfaceRef = 41, kEffectGroup = 57, kRectangleClip = 126, kRotate = 135, kScale = 139,
     kSection = 156, kTranslate = 176, kVisual = 182,
-    // Of Windows.UI.Composition, 26H2 only: the number there and 2000.
+    // Windows.UI.Composition uses the 26H2 numbers plus 2000 here.
     kColourBrush = 2022, kTransform = 2030, kFormula = 2058, kTracker = 2088, kBinding = 2089, kNineGrid = 2111, kProperties = 2122,
     kSprite = 2164, kSurfaceBrush = 2167,
 };
 // 26H2 has other numbers for some of the types, and the same for properties and commands.
 u32 known_type(u32 t) {
-    if (g_config.build < 26300 || t == kAnimation || t == kSurfaceRef) return t;
+    // Earlier builds also send WinRT resources. Only normalize the IDs
+    // with a known layout. Ordinary DirectComposition keeps its own IDs.
+    if (g_config.build < 26300) {
+        switch (t) {
+        case 22: return kColourBrush;
+        case 30: return kTransform;
+        case 59: return kFormula;
+        case 89: return kTracker;
+        case 90: return kBinding;
+        case 112: return kNineGrid;
+        case 123: return kProperties;
+        case 164: return kSprite;
+        case 167: return kSurfaceBrush;
+        default: return t;
+        }
+    }
+    if (t == kAnimation || t == kSurfaceRef) return t;
     switch (t) {
     case 56: return kEffectGroup;
     case 125: return kRectangleClip;

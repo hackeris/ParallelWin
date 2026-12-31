@@ -1,16 +1,23 @@
 #include "vm.hpp"
 
+#include "explorer_startup.hpp"
+
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
 
 #include "file.hpp"
 #include "image.hpp"
+#include "image_template.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
 #include "oldlinux.hpp"
@@ -47,7 +54,7 @@ int host_prot(u32 p) {
     return PROT_NONE;
 }
 
-void AddressSpace::init() {
+std::vector<std::pair<u64, u64>> AddressSpace::init() {
     // Phones often give user space 39 bits (512 GB); desktops and boards give 47 or 48.
     // The stack is in the upper half of it, whether or not the last page is free.
     const u64 stack = reinterpret_cast<u64>(__builtin_frame_address(0));
@@ -60,33 +67,49 @@ void AddressSpace::init() {
             break;
         }
     }
-    reload_host_ranges();
+    std::vector<std::pair<u64, u64>> executable;
+    reload_host_ranges(&executable);
     PN_INFO("[vm] user address space limit 0x%llx", static_cast<unsigned long long>(limit_));
+    return executable;
 }
 
-void AddressSpace::reload_host_ranges() {
+void AddressSpace::reload_host_ranges(std::vector<std::pair<u64, u64>>* executable) {
     host_.clear();
+    search_hints_.fill({});
     FILE* f = std::fopen("/proc/self/maps", "re");
-    if (!f) return;
+    if (!f) {
+        if (executable) fatal("cannot read /proc/self/maps");
+        return;
+    }
     char line[512];
     while (std::fgets(line, sizeof(line), f)) {
-        unsigned long long a, b;
-        if (std::sscanf(line, "%llx-%llx", &a, &b) == 2) host_.emplace_back(a, b);
+        const char* end = line + std::strlen(line);
+        u64 start, stop;
+        const auto [dash, first] = std::from_chars(static_cast<const char*>(line), end, start, 16);
+        if (first != std::errc{} || dash == end || *dash != '-') continue;
+        const auto [after, second] = std::from_chars(dash + 1, end, stop, 16);
+        if (second != std::errc{} || stop <= start) continue;
+        host_.emplace_back(start, stop);
+        if (!executable) continue;
+        const char* permissions = after;
+        while (permissions < end && (*permissions == ' ' || *permissions == '\t')) ++permissions;
+        if (end - permissions >= 4 && permissions[2] == 'x')
+            executable->emplace_back(start, stop);
     }
     std::fclose(f);
+    std::sort(host_.begin(), host_.end());
 }
 
-bool AddressSpace::host_overlaps(u64 base, u64 size) const {
-    for (auto& [a, b] : host_) {
-        if (a < base + size && base < b) return true;
-    }
-    return false;
+auto AddressSpace::host_after(u64 base) const {
+    return std::upper_bound(host_.begin(), host_.end(), base,
+                            [](u64 address, const auto& range) { return address < range.second; });
 }
 
 // The host said no to a place that looked free: something came there since, or it is next to a stack.
 void AddressSpace::avoid(u64 base, u64 size) {
     reload_host_ranges();
-    if (!host_overlaps(base, size)) host_.emplace_back(base, base + size);
+    auto next = host_after(base);
+    if (next == host_.end() || next->first >= base + size) host_.emplace(next, base, base + size);
 }
 
 bool AddressSpace::range_free(u64 base, u64 size) const {
@@ -98,10 +121,20 @@ bool AddressSpace::range_free(u64 base, u64 size) const {
     return it == regions_.end() || it->first >= base + size;
 }
 
+void AddressSpace::release_search_hints(u64 base) {
+    for (auto& hint : search_hints_) {
+        if (hint.address && base < hint.address + hint.size) {
+            // Any newly viable candidate must extend into the released range.
+            const u64 first = base >= hint.size ? base - hint.size + 1 : 1;
+            hint.address = std::min(hint.address, align_up(first, kAllocationGranularity));
+        }
+    }
+}
+
 u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top_down) {
     if (align < kAllocationGranularity) align = kAllocationGranularity;
     lowest = std::max(align_up(lowest, align), kAllocationGranularity);
-    // Returns the end of whatever occupies [cand, cand+size), or 0 if it is free.
+    // Finds the start of an occupied range intersecting [cand, cand+size).
     auto conflict = [&](u64 cand, u64& lo) -> bool {
         auto it = regions_.upper_bound(cand);
         if (it != regions_.begin()) {
@@ -115,41 +148,36 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
             lo = it->first;
             return true;
         }
-        for (auto& [a, b] : host_) {
-            if (a < cand + size && cand < b) {
-                lo = a;
-                return true;
-            }
-        }
-        return false;
+        auto host = host_after(cand);
+        if (host == host_.end() || host->first >= cand + size) return false;
+        lo = host->first;
+        return true;
     };
     if (!top_down) {
-        // What is there for less than this has no room for this either.
-        const u64 whole = align_up(size, kAllocationGranularity);
-        u64 from = kAllocationGranularity;
-        for (auto& k : known_)
-            if (k.size && k.size <= whole) from = std::max(from, k.from);
-        const bool all = lowest <= from;  // whether the search says something about everything below
-        u64 cand = std::max(lowest, from);
+        u64 cand = lowest;
+        SearchHint* hint = nullptr;
+        if (lowest == kAllocationGranularity && align == kAllocationGranularity) {
+            hint = &search_hints_[size / kPage % search_hints_.size()];
+            if (hint->size == size) cand = std::max(cand, hint->address);
+        }
         for (int attempts = 0; attempts < 100000; ++attempts) {
             cand = align_up(cand, align);
-            if (cand + size > limit || cand + size < cand) return 0;
-            u64 lo;
-            if (!conflict(cand, lo)) {
-                if (all && align == kAllocationGranularity) {
-                    auto k = std::find_if(known_.begin(), known_.end(), [&](const Known& e) { return e.size == whole; });
-                    if (k == known_.end()) k = known_.begin() + static_cast<ptrdiff_t>(next_known_++ % known_.size());
-                    *k = {whole, cand};
-                }
+            const u64 end = cand + size;
+            if (end > limit || end < cand) return 0;
+            // In either ordered set of non-overlapping ranges, the last range
+            // starting before end is enough to reject or accept this candidate.
+            // Its end also tells us where to resume the bottom-up search.
+            u64 next = cand;
+            auto it = regions_.lower_bound(end);
+            if (it != regions_.begin()) next = std::max(next, std::prev(it)->second.end);
+            auto host = std::lower_bound(host_.begin(), host_.end(), end,
+                                         [](const auto& range, u64 address) { return range.first < address; });
+            if (host != host_.begin()) next = std::max(next, std::prev(host)->second);
+            if (next == cand) {
+                if (hint) *hint = {size, cand};
                 return cand;
             }
-            // Skip past the occupant.
-            u64 next = cand;
-            auto it = regions_.upper_bound(cand + size - 1);
-            if (it != regions_.begin() && std::prev(it)->second.end > cand) next = std::prev(it)->second.end;
-            for (auto& [a, b] : host_)
-                if (a < cand + size && cand < b) next = std::max(next, b);
-            cand = next > cand ? next : cand + align;
+            cand = next;
         }
         return 0;
     }
@@ -164,12 +192,6 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
         cand = next < cand ? next : cand - align;
     }
     return 0;
-}
-
-void AddressSpace::freed(u64 start) {
-    auto it = regions_.upper_bound(start);
-    const u64 hole = it == regions_.begin() ? 0 : std::prev(it)->second.end;
-    for (auto& k : known_) k.from = std::min(k.from, hole);
 }
 
 void AddressSpace::split_at(u64 addr) {
@@ -333,8 +355,8 @@ static u64 zero_bits_limit(u64 zero_bits, u64 limit) {
     return std::min<u64>(limit, l);
 }
 
-static void* host_reserve(u64 base, u64 size) {
-    return map_at(base, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
+static void* host_reserve(u64 base, u64 size, int protection) {
+    return map_at(base, size, protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
 }
 
 // The placeholder that is exactly there.
@@ -347,7 +369,6 @@ AddressSpace::Alloc* AddressSpace::placeholder_at(u64 base, u64 size) {
 void AddressSpace::to_placeholder(u64 start, u64 size) {
     mmap(reinterpret_cast<void*>(start), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     regions_.erase(regions_.lower_bound(start), regions_.lower_bound(start + size));
-    freed(start);
     regions_[start] = Region{start + size, start, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
     allocs_[start] = Alloc{size, MEM_PRIVATE, nullptr, 0, true};
 }
@@ -432,13 +453,19 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
         return invalid_param(5);
 
     if (type & MEM_RESERVE) {
+        const bool committed = type & MEM_COMMIT;
+        const int protection = committed ? host_prot(prot) : PROT_NONE;
+        // Reserve and commit ordinary writable or read-only pages in one
+        // host operation. Keep executable memory on its existing transition.
+        const bool executable = protection & PROT_EXEC;
+        const int initial = executable ? PROT_NONE : protection;
         u64 start, len;
         if (base) {
             start = align_down(base, kAllocationGranularity);
             len = align_up(base + size, kPage) - start;
             if (start + len > limit_) return st::INVALID_PARAMETER;
             if (!range_free(start, len)) return st::CONFLICTING_ADDRESSES;
-            if (host_reserve(start, len) == MAP_FAILED) return st::CONFLICTING_ADDRESSES;
+            if (host_reserve(start, len, initial) == MAP_FAILED) return st::CONFLICTING_ADDRESSES;
         } else {
             len = align_up(size, kPage);
             // Browsers keep room for a sandbox, half as much each time that there is not enough. With 39 bits the first that
@@ -456,18 +483,18 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
                 start = find_free(len, lowest, lim, where.alignment, type & MEM_TOP_DOWN);
                 if (!start && lowest == 1ull << 31) start = find_free(len, lowest = 1ull << 32, lim = limit_ - kAllocationGranularity, where.alignment, false);
                 if (!start) return st::NO_MEMORY;
-                if (host_reserve(start, len) != MAP_FAILED) break;
+                if (host_reserve(start, len, initial) != MAP_FAILED) break;
                 if (tries > 8) return st::NO_MEMORY;
                 avoid(start, len);
             }
         }
-        regions_[start] = Region{start + len, start, prot, MEM_RESERVE, 0, MEM_PRIVATE};
-        allocs_[start] = Alloc{len, MEM_PRIVATE, nullptr, 0, (type & MEM_RESERVE_PLACEHOLDER) != 0};
-        if (type & MEM_COMMIT) {
-            if (mprotect(reinterpret_cast<void*>(start), len, host_prot(prot)) != 0) return st::NO_MEMORY;
-            regions_[start].state = MEM_COMMIT;
-            regions_[start].prot = prot;
+        if (executable && mprotect(reinterpret_cast<void*>(start), len, protection) != 0) {
+            munmap(reinterpret_cast<void*>(start), len);
+            return st::NO_MEMORY;
         }
+        regions_[start] = Region{start + len, start, prot, committed ? MEM_COMMIT : MEM_RESERVE,
+                                 committed ? prot : 0, MEM_PRIVATE};
+        allocs_[start] = Alloc{len, MEM_PRIVATE, nullptr, 0, (type & MEM_RESERVE_PLACEHOLDER) != 0};
         base = start;
         size = len;
         return st::SUCCESS;
@@ -530,7 +557,7 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
         munmap(reinterpret_cast<void*>(ab), alloc.size);
         size = alloc.size;
         regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + alloc.size));
-        freed(ab);
+        release_search_hints(ab);
         ec_mark(ab, alloc.size, false);
         allocs_.erase(ab);
         return st::SUCCESS;
@@ -560,7 +587,11 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
 // Android does not let an app run pages of a file that were changed. They become memory of no file then, in one
 // step: other threads may be running there.
 static bool detach_from_file(u64 start, u64 end, int prot) {
+    char length[24]{};
     const u64 size = end - start;
+    const bool trace = startup_trace_enabled();
+    if (trace) std::snprintf(length, sizeof length, "%llu", static_cast<unsigned long long>(size));
+    StartupSpan copy("image-executable-copy", trace, length);
     // With a page before and after, or it may become one with a thread's stack, which must not be run either.
     void* room = mmap(nullptr, size + 2 * kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (room == MAP_FAILED) return false;
@@ -694,6 +725,13 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
         // relative to the code. .NET's gives that up for good when it fails once, which is to be early: that it fails first
         // in a dynamic method, late, makes .NET crash when the method is freed.
         u64 low = ec_view() && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
+#ifdef __OHOS__
+        // A 39-bit native child already has host mappings near the top.
+        // Keeping relocatable x64 DLLs in the upper quarter leaves room
+        // below for a contiguous 256 GiB reservation, e.g. snmalloc's
+        // sparse page map. Explicit bases and ZeroBits still take priority.
+        if (low && limit_ == (1ull << 39)) low = limit_ - limit_ / 4;
+#endif
         if (g_wow_up && !zero_bits) {  // as in allocate(); the DLLs of ARM64 code are above
             low = type == MEM_IMAGE ? 1ull << 32 : 1ull << 31;
             if (type != MEM_IMAGE) lim = 1ull << 32;
@@ -709,7 +747,7 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
     }
     len -= behind;
     regions_[start] = Region{start + len, start, prot, MEM_COMMIT, prot, type, shared && fd >= 0};
-    allocs_[start] = Alloc{len, type, std::move(section), offset, false, behind};
+    allocs_[start] = Alloc{len, type, std::move(section), offset, false, fd >= 0, behind};
     if (behind) regions_[start + len] = Region{start + len + behind, start + len, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
     if (committed && committed < len) {
         mprotect(reinterpret_cast<void*>(start + committed), len - committed, PROT_NONE);
@@ -746,11 +784,107 @@ NTSTATUS AddressSpace::extend_section(Section& section, u64& size) {
     return st::SUCCESS;
 }
 
+#ifdef __OHOS__
+bool AddressSpace::adopt_image_layout(u64 at, u64 size, std::shared_ptr<Section> section) {
+    std::lock_guard lk(mu_);
+    const u64 high = std::min(limit_ - kAllocationGranularity, kHighestUserAddress + 1);
+    if (!at || (at & (kAllocationGranularity - 1)) || !size || at >= high || size > high - at)
+        return false;
+    // Keep the usual preferred base when it is available in the guest.
+    if (range_free(section->img.image_base, size) || !range_free(at, size)) return false;
+
+    // The caller owns this anonymous mapping inherited from the fork server.
+    if (mprotect(gp<void>(at), size, PROT_READ | PROT_WRITE) != 0) return false;
+    regions_[at] = Region{at + size, at, PAGE_READWRITE, MEM_COMMIT, PAGE_READWRITE, MEM_IMAGE};
+    allocs_[at] = Alloc{size, MEM_IMAGE, std::move(section)};
+    return true;
+}
+
+NTSTATUS AddressSpace::replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code) {
+    std::lock_guard lk(mu_);
+    auto view = allocs_.upper_bound(at);
+    if (view == allocs_.begin()) return st::CONFLICTING_ADDRESSES;
+    --view;
+    const auto& alloc = view->second;
+    const u64 offset = at - view->first;
+    if (alloc.type != MEM_IMAGE || alloc.file_backed != cached_code || offset > alloc.size ||
+        len > alloc.size - offset || (!cached_code && (offset || alloc.behind || alloc.size != len)))
+        return st::CONFLICTING_ADDRESSES;
+
+    if (mprotect(source, len, PROT_READ | PROT_WRITE) != 0) return st::SUCCESS;
+    void* target = reinterpret_cast<void*>(at);
+    moved = mremap(source, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, target) == target;
+    if (moved) return st::SUCCESS;
+    if (startup_trace_enabled()) logf("[image-template] mremap failed: %d", errno);
+    // A failed MREMAP_FIXED can already have unmapped its destination.
+    return mmap(target, len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == target
+               ? st::SUCCESS : st::NO_MEMORY;
+}
+
+NTSTATUS AddressSpace::map_cached_image(u64& base, u64 size, int fd, std::shared_ptr<Section> section,
+                                       u64 behind, std::span<const ImagePart> code) {
+    std::lock_guard lk(mu_);
+    u64 at = base;
+    NTSTATUS status = map_view(at, size, MEM_IMAGE, PAGE_READONLY, fd, 0, false, std::move(section), 0, 0, behind);
+    if (!nt_success(status)) return status;
+
+    const u64 image_size = align_up(size, kPage);
+    const u64 layout_size = image_size + behind;
+    std::optional<void*> source;
+    const bool templates = image_templates_enabled();
+    const bool trace = startup_trace_enabled();
+    // Data stays backed by the relative layout file. Its relocated code can use
+    // a copy-on-write anonymous range inherited from the session's fork server.
+    for (const auto& part : code) {
+        const u64 bytes = part.end - part.offset;
+        char length[24]{};
+        if (trace) std::snprintf(length, sizeof length, "%llu", static_cast<unsigned long long>(bytes));
+        auto* start = gp<char>(at + part.offset);
+        const bool eligible = templates && part.end <= image_size && part.offset <= UINT32_MAX &&
+                              bytes >= kImageTemplateMinBytes && bytes <= kImageTemplateMaxBytes;
+        const ImageCopyRange range{0, static_cast<u32>(part.offset), static_cast<u32>(bytes), 1};
+        bool moved = false;
+        if (eligible) {
+            StartupSpan lookup("image-shared-code-lookup", trace);
+            status = use_image_template(fd, at + part.offset, range.length, {&range, 1}, moved, true);
+            if (!nt_success(status)) break;
+        }
+        if (moved) {
+            StartupSpan use("image-shared-code-inherited", trace, length);
+            if (!image_template_code_synchronized()) __builtin___clear_cache(start, start + bytes);
+        } else {
+            StartupSpan load("image-private-code", trace, length);
+            if (mmap(start, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                status = st::NO_MEMORY;
+                break;
+            }
+            if (!source) source = mmap(nullptr, layout_size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (*source != MAP_FAILED) {
+                std::memcpy(start, static_cast<const char*>(*source) + part.offset, bytes);
+            } else if (!read_image_bytes(fd, start, bytes, part.offset)) {
+                status = st::INVALID_IMAGE_FORMAT;
+                break;
+            }
+            __builtin___clear_cache(start, start + bytes);
+            if (eligible) offer_image_template(fd, range.length, {&range, 1});
+        }
+        if (mprotect(start, bytes, PROT_READ) != 0) {
+            status = st::INVALID_PAGE_PROTECTION;
+            break;
+        }
+    }
+    if (source && *source != MAP_FAILED) munmap(*source, layout_size);
+    if (nt_success(status)) base = at;
+    else unmap_view(at);
+    return status;
+}
+#endif
+
 void AddressSpace::drop_behind(u64 end, u64 size) {
     pieces_unmapped(end);
     munmap(reinterpret_cast<void*>(end), size);
     regions_.erase(regions_.lower_bound(end), regions_.lower_bound(end + size));
-    freed(end);
+    release_search_hints(end);
 }
 
 NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
@@ -766,7 +900,7 @@ NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
     if (leave_placeholder) return to_placeholder(ab, a->second.size), st::SUCCESS;
     munmap(reinterpret_cast<void*>(ab), a->second.size);
     regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + a->second.size));
-    freed(ab);
+    release_search_hints(ab);
     ec_mark(ab, a->second.size, false);
     allocs_.erase(a);
     return st::SUCCESS;
@@ -869,6 +1003,82 @@ bool AddressSpace::allowed_since(u64 addr, int access) {
     // Set once more, so that it cannot be stopped here for ever.
     return host & access && protect_page(page, host, clean_.count(page));
 }
+
+#ifdef __OHOS__
+const AddressSpace::Region* AddressSpace::accessible_region(u64 addr, size_t size, bool write) const {
+    auto it = regions_.upper_bound(addr);
+    if (it == regions_.begin()) return nullptr;
+    const auto& region = std::prev(it)->second;
+    if (addr >= region.end || region.end - addr < size ||
+        region.state != MEM_COMMIT || !access_ok(region.prot, write)) return nullptr;
+    return &region;
+}
+
+bool AddressSpace::try_read_private_word(u64 addr, u64& value) {
+    if (!addr || addr % alignof(u64)) return false;
+    std::unique_lock lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    const Region* region = accessible_region(addr, sizeof(value), false);
+    if (!region || region->type != MEM_PRIVATE) return false;
+    std::memcpy(&value, gp<const void>(addr), sizeof(value));
+    return true;
+}
+
+bool AddressSpace::try_read_guest(u64 addr, void* dest, size_t size) {
+    if (!size) return true;
+    std::unique_lock lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    const Region* region = accessible_region(addr, size, false);
+    if (!region) return false;
+    static const bool compat = std::getenv("POCKETNT_COMPAT_IMAGE_READS") != nullptr;
+    // The image section can refer to a file even when the view is backed by anonymous pages.
+    const bool anonymous_image = region->type == MEM_IMAGE && !compat && !allocs_.at(region->alloc_base).file_backed;
+    if (region->type == MEM_PRIVATE || anonymous_image) {
+        std::memcpy(dest, gp<const void>(addr), size);
+        return true;
+    }
+    // A backing file can be shortened by another process while we read it.
+    iovec local{dest, size}, remote{gp<void>(addr), size};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
+}
+
+bool AddressSpace::try_write_private(std::span<const PrivateWrite> writes) {
+    std::unique_lock lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    for (const auto& write : writes) {
+        if (!write.size) continue;
+        const Region* region = accessible_region(write.addr, write.size, true);
+        if (!region || region->type != MEM_PRIVATE) return false;
+    }
+    for (const auto& write : writes)
+        if (write.size) std::memcpy(gp<void>(write.addr), write.data, write.size);
+    return true;
+}
+
+bool AddressSpace::try_patch_private_code(u64 addr, u32 old_word, u32 new_word) {
+    if (addr % alignof(u32)) return false;
+    std::unique_lock lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    const Region* region = accessible_region(addr, sizeof(u32), true);
+    if (!region || region->type != MEM_PRIVATE || region->prot != PAGE_EXECUTE_READWRITE ||
+        clean_.contains(align_down(addr, kPage))) return false;
+    auto* instruction = gp<u32>(addr);
+    if (!__atomic_compare_exchange_n(instruction, &old_word, new_word, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return false;
+    auto* start = gp<char>(addr);
+    __builtin___clear_cache(start, start + sizeof(u32));
+    return true;
+}
+
+size_t AddressSpace::copy_guest(u64 addr, void* host, size_t size, bool write) {
+    if (!size || !(write ? writable(addr, size) : readable(addr, size))) return 0;
+    iovec storage{host, size};
+    iovec guest{reinterpret_cast<void*>(addr), size};
+    const ssize_t done = write ? process_vm_writev(getpid(), &storage, 1, &guest, 1, 0)
+                               : process_vm_readv(getpid(), &storage, 1, &guest, 1, 0);
+    return done > 0 ? static_cast<size_t>(done) : 0;
+}
+#endif
 
 bool AddressSpace::clear_guard(u64 addr) {
     std::lock_guard lk(mu_);

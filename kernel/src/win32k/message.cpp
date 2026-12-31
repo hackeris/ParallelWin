@@ -1,10 +1,12 @@
 // Messages: sending, thread queues, input and activation, timers, GetMessage.
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 
 #include "narrow.hpp"
 #include "../boot.hpp"
+#include "../explorer_startup.hpp"
 #include "../log.hpp"
 #include "../nls.hpp"
 #include "../syscall.hpp"
@@ -299,18 +301,22 @@ u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u
     } in{w ? w->pwnd : 0, msg, 0, wp, lp, proc, pfn};
     u64 cinfo = c.th->teb + ci::Teb;
     u64 saved_h = *gp<u64>(cinfo + ci::CallbackWnd), saved_p = *gp<u64>(cinfo + ci::CallbackWnd + 8), saved_c = *gp<u64>(cinfo + ci::CallbackWnd + 16);
-    *gp<u64>(cinfo + ci::CallbackWnd) = w ? w->hwnd : 0;
-    *gp<u64>(cinfo + ci::CallbackWnd + 8) = in.pwnd;
-    *gp<u64>(cinfo + ci::CallbackWnd + 16) = w ? w->f<u64>(wnd::actctx) : 0;
-    std::vector<u8> out;
-    NTSTATUS s = user_callback(c, CB_fnDWORD, &in, sizeof(in), &out);
+    *gp<u64>(cinfo + ci::CallbackWnd) = w->hwnd;
+    *gp<u64>(cinfo + ci::CallbackWnd + 8) = w->pwnd;
+    *gp<u64>(cinfo + ci::CallbackWnd + 16) = w->f<u64>(wnd::actctx);
+    u64 result;
+    const bool trace = startup_services_enabled() && startup_counting();
+    char detail[48]{};
+    if (trace) std::snprintf(detail, sizeof(detail), "message=0x%04x hwnd=0x%llx",
+                             msg, static_cast<unsigned long long>(w->hwnd));
+    StartupSpan callback("window-procedure", trace, detail);
+    NTSTATUS s = user_callback_word(c, CB_fnDWORD, &in, sizeof(in), result);
+    callback.finish(3000000);
     *gp<u64>(cinfo + ci::CallbackWnd) = saved_h;
     *gp<u64>(cinfo + ci::CallbackWnd + 8) = saved_p;
     *gp<u64>(cinfo + ci::CallbackWnd + 16) = saved_c;
     if (!nt_success(s)) PN_INFO("[win32k] message %x: callback failed (0x%x)", msg, s);
-    u64 r = 0;
-    if (out.size() >= 8) std::memcpy(&r, out.data(), 8);
-    return r;
+    return result;
 }
 
 bool receive_sent(Call& c, Queue& q) {
@@ -332,7 +338,13 @@ bool receive_sent(Call& c, Queue& q) {
         case Sent::Callback:
             if (w) {
                 any = true;
+                char detail[80]{};
+                if (s->startup_enqueue)
+                    std::snprintf(detail, sizeof detail, "enqueue=%llu message=0x%04x",
+                                  static_cast<unsigned long long>(s->startup_enqueue), s->msg);
+                StartupSpan dispatch("message-dispatch", s->startup_enqueue != 0, detail);
                 u64 r = call_proc(c, w, s->msg, s->wp, s->lp);
+                dispatch.finish();
                 s = q.handling[depth];  // ReplyMessage puts another one here
                 s->result = r;
             }
@@ -475,6 +487,13 @@ u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bo
     s->wp = wp;
     s->lp = foreign ? m.lp : lp;
     s->from = me;
+    const bool measure = startup_services_enabled() &&
+                         (startup_counting() || startup_program(process().image_path, process().command_line));
+    char detail[80]{};
+    if (measure)
+        std::snprintf(detail, sizeof detail, "message=0x%04x guest_tid=%u", msg, receiver);
+    StartupSpan delivery("message-send", measure, detail);
+    s->startup_enqueue = delivery.start_time();
     to->sent.push_back(s);
     to->notify(QS_SENDMESSAGE);
     u64 end = timeout_ms ? now_ms() + timeout_ms : ~0ull;
@@ -487,13 +506,22 @@ u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bo
             s->orphan = true;
             // The receiver may still read the data: leave it to it.
             m.shm = 0;
+            delivery.finish(1000000);
             return 0;
         }
         u32 seen = q.ev.seq.load();
         u32 depth = user_unlock_all();
+#ifdef __OHOS__
+        ExplorerMessageTimer receiver_wait(c, &ExplorerMessage::receiver_wait);
+#endif
         q.ev.wait(seen, std::min<u64>(end - t, 1000));
+#ifdef __OHOS__
+        receiver_wait.stop();
+        ExplorerMessageTimer lock_time(c, &ExplorerMessage::user_lock);
+#endif
         user_relock(depth);
     }
+    delivery.finish(1000000);
     u64 r = s->result;
     shm_delete(s);
     if (foreign) m.finish(r, false);
@@ -656,7 +684,8 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
         }
         return false;
     }
-    bool down = m.message == 0x201 || m.message == 0x204 || m.message == 0x207;
+    bool down = m.message == 0x201 || m.message == 0x204 || m.message == 0x207 || m.message == 0x20B;
+    const u32 extra = is_extra_button(m.message) ? static_cast<u32>(m.wParam) & 0xFFFF0000 : 0;
     u64 point = u64(u32(m.x) & 0xFFFF) | (u64(u32(m.y) & 0xFFFF) << 16);
     if (!captured && !enabled(w)) {
         // The owner of a modal dialog: a click brings the dialog up.
@@ -707,7 +736,7 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
             for (Window *k = w, *p; k->child() && (p = k->parent()) && p != desktop(); k = p) {
                 if (k->exstyle() & WS_EX_NOPARENTNOTIFY) continue;
                 Rect pc = p->client();
-                send_message(c, p, 0x210 /*WM_PARENTNOTIFY*/, m.message,
+                send_message(c, p, 0x210 /*WM_PARENTNOTIFY*/, m.message | extra,
                              u64(u32(client_x(p, m.x)) & 0xFFFF) | (u64(u32(m.y - pc.top) & 0xFFFF) << 16));
                 if (w->dead) return false;
             }
@@ -735,16 +764,17 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
         m.lParam = u64(u32(client_x(w, m.x)) & 0xFFFF) | (u64(u32(m.y - cl.top) & 0xFFFF) << 16);
     } else {
         m.message = msg - 0x200 + 0xA0;
-        m.wParam = hit;
+        m.wParam = extra ? (hit & 0xFFFF) | extra : hit;
         m.lParam = point;
     }
     if (down) {
         Input& in = input_state();
-        bool again = in.click_hwnd == m.hwnd && in.click_msg == msg && m.time - in.click_time <= 500 &&
+        const u32 click = msg | extra;
+        bool again = in.click_hwnd == m.hwnd && in.click_msg == click && m.time - in.click_time <= 500 &&
                      std::abs(m.x - in.click_x) <= dp(8) && std::abs(m.y - in.click_y) <= dp(8);  // a finger is less exact
         if (again && (hit != 1 || (w->cls->style & 8 /*CS_DBLCLKS*/))) m.message += 2;
         in.click_hwnd = again ? 0 : m.hwnd;
-        in.click_msg = msg;
+        in.click_msg = click;
         in.click_time = m.time;
         in.click_x = m.x;
         in.click_y = m.y;
@@ -794,8 +824,9 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
             } else {
                 struct { i32 x, y; u64 hwnd; u32 hit, pad; u64 extra; u32 data, pad2; } mh{};
                 mh.x = m.x, mh.y = m.y, mh.hwnd = m.hwnd;
-                mh.hit = m.message < 0x200 ? static_cast<u32>(m.wParam) : 1;
-                mh.data = m.message >= 0x20A ? static_cast<u32>(m.wParam) & 0xFFFF0000 : 0;
+                mh.hit = m.message < 0x200 ? static_cast<i16>(m.wParam) : 1;
+                mh.data = (m.message >= 0x20A || is_extra_button(m.message))
+                    ? static_cast<u32>(m.wParam) & 0xFFFF0000 : 0;
                 refused = call_hooks(c, WH_MOUSE, code, m.message, reinterpret_cast<u64>(&mh));
             }
             i = std::min(i, q.input.size());
@@ -814,6 +845,14 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
                 if (vk == 0x10) vk = ((m.lParam >> 16) & 0xFF) == 0x36 ? 0xA1 : 0xA0;
                 if ((vk == 0x11 || vk == 0x12) && (m.lParam & (1 << 24))) vk = vk == 0x11 ? 0xA3 : 0xA5;
                 set_key(q.keys, vk, !(m.message & 1));
+            } else if (mouse) {
+                const u32 msg = m.message >= 0x200 ? m.message : m.message + 0x160;
+                for (const auto& button : kPointerButtons) {
+                    if (msg < button.down_message || msg > button.down_message + 2 ||
+                        (button.extra && button.extra != (m.wParam & 0xFFFF0000))) continue;
+                    set_key(q.keys, button.key, msg != button.down_message + 1);
+                    break;
+                }
             }
             // A tap is let go before anyone looks: with the press the button is down all the same, or DirectUI drops the click.
             if (mouse) {
@@ -1103,6 +1142,7 @@ NTSYS(NtUserMsgWaitForMultipleObjectsEx) {
     // A message that another thread sends ends the wait, too, though it is answered here. The shell's thread that is told which
     // folders the desktop and Explorer show starts to watch them only then.
     u32 sent = 0;
+    const bool measure = startup_services_enabled() && startup_counting();
     for (;;) {
         u32 seen = q.ev.seq.load();
         if (receive_sent(c, q)) sent = QS_SENDMESSAGE;
@@ -1123,7 +1163,16 @@ NTSYS(NtUserMsgWaitForMultipleObjectsEx) {
         u64 wait = std::min<u64>(end - t, 1000);
         if (mask & QS_TIMER) wait = timer_wait(q, wait, (flags & 4) ? 0 : q.timers_seen);
         u32 depth = user_unlock_all();
-        if (wait) q.ev.wait(seen, wait);
+        if (wait && measure) {
+            char detail[96];
+            std::snprintf(detail, sizeof detail, "handles=%u timeout=%u sleep=%llu mask=%x flags=%x",
+                          n, ms, static_cast<unsigned long long>(wait), mask, flags);
+            StartupSpan sleep("message-queue-sleep", true, detail);
+            q.ev.wait(seen, wait);
+            sleep.finish(1000000);
+        } else if (wait) {
+            q.ev.wait(seen, wait);
+        }
         user_relock(depth);
     }
 }
@@ -1509,13 +1558,10 @@ u64 dispatch(Call& c, const Msg& m) {
     // but not in ours, while a menu is open or a window is moved.
     if (m.message == WM_TIMER && m.lParam && (w || !m.hwnd)) return call_client_proc(c, w, m.lParam, false, WM_TIMER, m.wParam, tick_count());
     if (!w) return 0;
-    u64 r = send_message(c, w, m.message, m.wParam, m.lParam);
-    if (m.message == WM_PAINT && !w->dead) {
-        // A window that does not paint must not be asked again and again.
-        w->set_update(Rect{});
-        w->erase = false;
-    }
-    return r;
+    // Dispatch does not validate a window. BeginPaint, ValidateRect and
+    // DefWindowProc own that decision. In particular a renderer can leave
+    // damage outstanding, or invalidate a new region inside WM_PAINT.
+    return send_message(c, w, m.message, m.wParam, m.lParam);
 }
 
 // NtUserDispatchMessage(MSG*) -> the window procedure's result. MSG {hwnd, message u32 @8,

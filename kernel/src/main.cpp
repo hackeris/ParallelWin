@@ -13,6 +13,7 @@
 
 #include "boot.hpp"
 #include "console.hpp"
+#include "explorer_startup.hpp"
 #include "fs.hpp"
 #include "linux.hpp"
 #include "log.hpp"
@@ -33,8 +34,7 @@ static void usage() {
                  "usage: pocketnt [options] PROGRAM [ARGS...]\n"
                  "  --root DIR     Windows root directory (contains Windows\\System32); drive C:\n"
                  "  --drive D=DIR[=LABEL]  another drive\n"
-                 "  --iso FILE     put this disc image into drive E:, where it stays\n"
-                 "  --usb-drive E=SOCKET   mount a physical USB optical drive via Android bridge\n"
+                 "  --iso FILE     mount this image as a persistent optical drive\n"
                  "  --cwd PATH     current directory (default C:\\Users\\user)\n"
                  "  --acp N        ANSI code page (default: detected)\n"
                  "  --log FILE     write the kernel log to FILE\n"
@@ -63,7 +63,12 @@ static bool host_file(const std::string& p) {
     return stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode);
 }
 
-int main(int argc, char** argv) {
+int pocketnt_main(int argc, char** argv, bool worker) {
+    if (sysconf(_SC_PAGESIZE) != kPage) fatal("PocketNT requires 4096-byte host pages");
+#ifdef __OHOS__
+    // Snapshot the pristine kernel before command-line parsing or any NT session state.
+    if (!worker) zygote_start();
+#endif
     signal(SIGPIPE, SIG_IGN);  // a write to a closed pipe fails with EPIPE (STATUS_PIPE_BROKEN)
     std::string root;
     int i = 1;
@@ -114,6 +119,8 @@ int main(int argc, char** argv) {
     } else if (i >= argc && session_socket.empty()) {
         usage();
     }
+    const char* program = startup_program(spec.image, spec.cmdline);
+    StartupSpan worker_init("worker-init", program, program ? program : "");
     if (child || as_system) {
         char prefix[24];
         std::snprintf(prefix, sizeof(prefix), "<%d> ", static_cast<int>(getpid()));
@@ -188,7 +195,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    StartupSpan detect_language("worker-language", program);
     const Language& language = installed_language();
+    detect_language.finish();
     g_config.lcid = language.lcid;
     g_config.acp = acp ? acp : language.acp;
     g_config.oemcp = acp ? acp : language.oemcp;
@@ -225,8 +234,11 @@ int main(int argc, char** argv) {
 
     // The system account, with the privileges a service starts with (all but a few).
     if (as_system) set_process_token(system_token_state());
-    AddressSpace::get().init();
+    StartupSpan host_setup("worker-host-setup", program);
+    auto host_executable = AddressSpace::get().init();
     win32k::session_register();
-    trap_init();  // before any Windows code is mapped
+    trap_init(std::move(host_executable));  // before any Windows code is mapped
+    host_setup.finish();
+    worker_init.finish();
     boot(spec);
 }

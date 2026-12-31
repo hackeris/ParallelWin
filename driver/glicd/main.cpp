@@ -1,10 +1,15 @@
 // What opengl32.dll asks of a driver: pixel formats, contexts, and the way to the window.
 #include "gl.hpp"
+#include "../common/gl_raster.hpp"
 
 #include <d3dcompiler.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+
+#include <list>
+
+#include "stage_store.hpp"
 
 namespace gl {
 
@@ -23,12 +28,73 @@ Context* current() { return static_cast<Context*>(TlsGetValue(slot)); }
 // ---- Direct3D ------------------------------------------------------------------------------
 
 Com<ID3DBlob> compile(const std::string& text, const char* entry, const char* kind, std::string* errors) {
-    Com<ID3DBlob> code, said;
-    if (FAILED(D3DCompile(text.data(), text.size(), nullptr, nullptr, nullptr, entry, kind, *kind == 'g' ? D3DCOMPILE_AVOID_FLOW_CONTROL : 0, 0, code.put(), said.put()))) {
-        *errors = said ? static_cast<const char*>(said->GetBufferPointer()) : "does not compile";
-        code.reset();
+    // Different programs can produce exactly the same HLSL stage. Calls
+    // are serialized by device initialization, then by Device::lock.
+    // Compare the final source, entry and target (which also selects flags).
+    struct Stage {
+        std::string text, entry, kind;
+        Com<ID3DBlob> code;
+        size_t size() const { return text.size() + code->GetBufferSize(); }
+    };
+    static std::list<Stage> recent;
+    static size_t bytes = 0;
+    for (auto i = recent.begin(); i != recent.end(); ++i) {
+        if (i->text != text || i->kind != kind || i->entry != entry) continue;
+        recent.splice(recent.begin(), recent, i);
+        return recent.front().code;
+    }
+    const UINT flags = *kind == 'g' ? D3DCOMPILE_AVOID_FLOW_CONTROL : 0;
+    const UINT flags2 = 0;
+    StageStore store(text, entry, kind, flags, flags2);
+    Com<ID3DBlob> code = store.load();
+    if (!code) {
+        Com<ID3DBlob> said;
+        if (FAILED(D3DCompile(text.data(), text.size(), nullptr, nullptr, nullptr, entry, kind, flags, flags2, code.put(), said.put()))) {
+            *errors = said ? static_cast<const char*>(said->GetBufferPointer()) : "does not compile";
+            return {};
+        }
+        store.save(code.get());
+    }
+    // Bound both the retained payload and the number of small entries.
+    constexpr size_t budget = 1u << 20;
+    if (text.size() <= budget && code->GetBufferSize() <= budget - text.size()) {
+        const size_t size = text.size() + code->GetBufferSize();
+        while (recent.size() >= 96 || bytes > budget - size) {
+            bytes -= recent.back().size();
+            recent.pop_back();
+        }
+        recent.push_front({text, entry, kind, code});
+        bytes += size;
     }
     return code;
+}
+
+// D3D11 may merge identical rasterizer objects or queue their application.
+// Use a dedicated unbound buffer to carry explicit changes in draw order,
+// including across WGL context switches. No constant slot or TLS is involved.
+static void WINAPI send_control(void* context, const pntgl::RasterControl* packet) {
+    auto& d = *static_cast<Device*>(context);
+    d.context->UpdateSubresource(d.raster_control.get(), 0, nullptr, packet, 0, 0);
+}
+
+static void register_control(Device& d) {
+#ifdef __x86_64__
+    HMODULE driver = GetModuleHandleW(L"pntd3d64.dll");
+#else
+    HMODULE driver = GetModuleHandleW(L"pntd3d.dll");
+#endif
+    if (!driver) return;
+    auto attach = reinterpret_cast<pntgl::RegisterControl>(GetProcAddress(driver, "PntGLRegisterRasterControl"));
+    if (!attach) return;
+    D3D11_BUFFER_DESC desc{sizeof(pntgl::RasterControl), D3D11_USAGE_DEFAULT};
+    if (SUCCEEDED(d.device->CreateBuffer(&desc, nullptr, d.raster_control.put())) && !attach(send_control, &d))
+        d.raster_control.reset();
+}
+
+void Device::provoking(bool last) {
+    const pntgl::RasterControl packet{UINT(last)};
+    send_control(this, &packet);
+    provoking_last = last;
 }
 
 static bool start(Device& d) {
@@ -36,7 +102,10 @@ static bool start(Device& d) {
     HRESULT r = E_FAIL;
     for (D3D_DRIVER_TYPE kind : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
         r = D3D11CreateDevice(nullptr, kind, nullptr, 0, want, 2, D3D11_SDK_VERSION, d.device.put(), nullptr, d.context.put());
-        if (SUCCEEDED(r)) break;
+        if (SUCCEEDED(r)) {
+            if (kind == D3D_DRIVER_TYPE_HARDWARE) register_control(d);
+            break;
+        }
     }
     if (FAILED(r)) return say("[pntgl] no Direct3D: %08lx", r), false;
     d.context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(d.context1.put()));
@@ -109,12 +178,12 @@ bool Surface::fit(Device& d) {
     RECT r{};
     GetClientRect(window, &r);
     const int w = r.right > 0 ? r.right : 1, h = r.bottom > 0 ? r.bottom : 1;
-    if (color && w == width && h == height) return true;
-    if (IsIconic(window) && color) return true;  // it comes back with the size it had
+    if (w == width && h == height) return true;
+    if (IsIconic(window) && width && height) return true;  // it comes back with the size it had
     d.context->OMSetRenderTargets(0, nullptr, nullptr);
     forget(d);
     target.reset(), view.reset(), depth_view.reset(), depth_seen.reset(), color.reset(), depth.reset();
-    width = w, height = h;
+    width = height = 0;  // leave it unfitted on failure so that the next attempt can retry
     D3D11_TEXTURE2D_DESC t{};
     t.Width = w, t.Height = h, t.MipLevels = t.ArraySize = 1, t.SampleDesc.Count = 1;
     t.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -132,18 +201,33 @@ bool Surface::fit(Device& d) {
             FAILED(d.device->CreateShaderResourceView(depth.get(), &v, depth_seen.put())))
             return false;
     }
-    if (chain) return SUCCEEDED(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0));
-    DXGI_SWAP_CHAIN_DESC c{};
-    c.BufferDesc.Width = w, c.BufferDesc.Height = h, c.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    c.SampleDesc.Count = 1, c.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, c.BufferCount = 1;
-    c.OutputWindow = window, c.Windowed = TRUE;
-    if (FAILED(d.factory->CreateSwapChain(d.device.get(), &c, chain.put()))) return false;
-    d.factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+    if (chain) {
+        if (FAILED(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)) &&
+            FAILED(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0)))
+            return false;
+    } else {
+        DXGI_SWAP_CHAIN_DESC c{};
+        c.BufferDesc.Width = w, c.BufferDesc.Height = h;
+        c.SampleDesc.Count = 1, c.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, c.BufferCount = 1;
+        c.OutputWindow = window, c.Windowed = TRUE;
+        // GL draws, blits and reads from the same RGBA8 texture as before.
+        // Only the final upside-down copy goes to the window's native BGRA layout.
+        constexpr UINT needed = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_RENDER_TARGET;
+        UINT supported = 0;
+        c.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (FAILED(d.device->CheckFormatSupport(c.BufferDesc.Format, &supported)) || (supported & needed) != needed ||
+            FAILED(d.factory->CreateSwapChain(d.device.get(), &c, chain.put()))) {
+            c.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            if (FAILED(d.factory->CreateSwapChain(d.device.get(), &c, chain.put()))) return false;
+        }
+        d.factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+    }
+    width = w, height = h;
     return true;
 }
 
 void Surface::present(Device& d) {
-    if (!chain || !view) return;
+    if (!width || !height || !chain || !view) return;
     Com<ID3D11Texture2D> back;
     Com<ID3D11RenderTargetView> to;
     if (FAILED(chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(back.put()))) ||

@@ -1,17 +1,27 @@
 #include "fs.hpp"
+#include "log.hpp"
+#include "file.hpp"
+#include "explorer_startup.hpp"
 #include "image.hpp"
 #include "log.hpp"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/inotify.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
-#include <mutex>
-#include <unordered_map>
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace pn {
@@ -27,12 +37,15 @@ const std::string& host_name() {
 static std::string g_root;
 static std::vector<Volume> g_volumes = {{u'C', 3, "", u"Windows", false, true}, {u'Z', 9, "", u"Android", false, true}};
 
+static std::unique_ptr<parallelwin::HardLinks> g_links;
+const parallelwin::HardLinks& hard_links() { return *g_links; }
+
 void fs_init(const std::string& root) {
     g_root = root;
     while (g_root.size() > 1 && g_root.back() == '/') g_root.pop_back();
     g_volumes[0].host = g_root;
-    g_volumes.back().label = widen(host_name());
-    if (!read_case_table(g_root + "/Windows/System32/l_intl.nls")) PN_INFO("[fs] no l_intl.nls: only a to z are the same in any case");
+    g_links = std::make_unique<parallelwin::HardLinks>(g_root);
+    if (g_links->recover() != 0) logf("[fs] hard link recovery failed: %d", errno);
     if (access("/", R_OK) != 0) g_volumes.back().listed = false;  // an app may not look there
 }
 
@@ -98,10 +111,109 @@ static std::string fold_name(std::string_view s) {
     return out;
 }
 
+constexpr u32 fold_ascii(u32 c) { return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c; }
+
+struct DirectoryNameHash {
+    size_t operator()(const std::string& name) const {
+        constexpr size_t basis = 14695981039346656037ull, prime = 1099511628211ull;
+        size_t hash = basis;
+        for (unsigned char c : name) {
+            if (c >= 0x80) {
+                hash = basis;
+                for (char16_t unit : widen(name)) hash = (hash ^ fold_ascii(unit)) * prime;
+                return hash;
+            }
+            hash = (hash ^ fold_ascii(c)) * prime;
+        }
+        return hash;
+    }
+};
+
+struct DirectoryNameEqual {
+    bool operator()(const std::string& a, const std::string& b) const {
+        if (a == b) return true;
+        const auto ascii = [](unsigned char c) { return c < 0x80; };
+        if (std::all_of(a.begin(), a.end(), ascii) && std::all_of(b.begin(), b.end(), ascii))
+            return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                              [](unsigned char x, unsigned char y) { return fold_ascii(x) == fold_ascii(y); });
+        return fold(widen(a)) == fold(widen(b));
+    }
+};
+
 // inotify hears nothing of what others do behind FUSE, as in the phone's shared storage.
 static bool on_disk(const char* path) {
     struct statfs fs;
     return statfs(path, &fs) == 0 && fs.f_type != 0x65735546 /*FUSE*/;
+}
+
+#if defined(__OHOS__) && defined(SYS_getdents64)
+static std::optional<bool> read_directory_batch(int fd, const std::function<void(const char*)>& visit) {
+    // The host libc uses 2 KiB per getdents64 call. System32 has thousands of entries.
+    constexpr size_t kBatchBytes = 64 << 10;
+    constexpr size_t kRecordLengthOffset = 16, kNameOffset = 19;  // Linux dirent64 ABI
+    const auto buffer = std::unique_ptr<char[]>(new char[kBatchBytes]);
+    bool read_any = false;
+    for (;;) {
+        ssize_t count;
+        do count = syscall(SYS_getdents64, fd, buffer.get(), kBatchBytes);
+        while (count < 0 && errno == EINTR);
+        if (count == 0) return true;
+        if (count < 0) return read_any ? std::optional<bool>(false) : std::nullopt;
+        read_any = true;
+        for (const char* at = buffer.get(), *end = at + count; at < end;) {
+            const auto remaining = static_cast<size_t>(end - at);
+            u16 length;
+            if (remaining > kNameOffset) {
+                std::memcpy(&length, at + kRecordLengthOffset, sizeof length);
+                if (length > kNameOffset && length <= remaining &&
+                    std::memchr(at + kNameOffset, '\0', length - kNameOffset)) {
+                    visit(at + kNameOffset);
+                    at += length;
+                    continue;
+                }
+            }
+            errno = EIO;
+            return false;
+        }
+    }
+}
+#endif
+
+bool read_directory_names(const char* path, const std::function<void(const char*)>& visit) {
+    StartupSpan read_dir("directory-read", startup_services_enabled(), path);
+#if defined(__OHOS__) && defined(SYS_getdents64)
+    static const bool batch = std::getenv("POCKETNT_READDIR_COMPAT") == nullptr;
+    if (batch) {
+        if (const int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC); fd >= 0) {
+            const auto result = read_directory_batch(fd, visit);
+            const int error = errno;
+            close(fd);
+            if (result) {
+                read_dir.finish(500000);
+                errno = error;
+                return *result;
+            }
+        }
+    }
+#endif
+    DIR* d = opendir(path);
+    if (!d) {
+        const int error = errno;
+        read_dir.finish(500000);
+        errno = error;
+        return false;
+    }
+    int error;
+    for (;;) {
+        errno = 0;
+        const dirent* e = readdir(d);
+        if (!e) { error = errno; break; }
+        visit(e->d_name);
+    }
+    closedir(d);
+    read_dir.finish(500000);
+    errno = error;
+    return error == 0;
 }
 
 // The names in a directory, for as long as its modification time stands. Most lookups are for
@@ -116,20 +228,22 @@ struct Listing {
     bool settled = false;  // read long enough after the last change to have it all
     bool twins = false;    // there are names that differ in case only
     int watch = -1;
-    std::unordered_map<std::string, std::string> names;  // folded, and as they are
+    // Index the original spelling with case-insensitive lookup. Most names fit
+    // in a short string and need neither a UTF-16 copy nor a second allocation.
+    std::unordered_set<std::string, DirectoryNameHash, DirectoryNameEqual> names;
+    std::shared_ptr<const DirectoryNames> sorted;
 
     void add(const char* name) {
-        auto [it, fresh] = names.emplace(fold_name(name), name);
-        if (!fresh && it->second != name) twins = true;
+        auto [it, fresh] = names.emplace(name);
+        if (fresh) sorted.reset();
+        if (!fresh && *it != name) twins = true;
     }
-    bool read(const char* dir) {
+    bool read(const char* dir, size_t expected) {
+        sorted.reset();
         names.clear();
+        if (expected > names.bucket_count()) names.reserve(expected);
         twins = false;
-        DIR* d = opendir(dir);
-        if (!d) return false;
-        while (dirent* e = readdir(d)) add(e->d_name);
-        closedir(d);
-        return true;
+        return read_directory_names(dir, [&](const char* name) { add(name); });
     }
 };
 static std::mutex g_listings_mu;
@@ -144,6 +258,7 @@ static void unwatch(Listing& l) {
     g_watched.erase(l.watch);
     l.watch = -1;
     l.settled = false;
+    l.sorted.reset();
 }
 
 // Brings the listings of watched directories up to date. The host's kernel queues what happened as it happens.
@@ -168,24 +283,25 @@ static void hear_changes() {
             } else if (l.twins) {
                 unwatch(l);
             } else {
-                l.names.erase(fold_name(e->name));
+                if (l.names.erase(e->name)) l.sorted.reset();
             }
         }
     }
 }
 
-// Finds the entry of dir whose name matches comp case-insensitively.
-static bool find_entry(const std::string& dir, const struct stat& sb, const std::string& comp, std::string& out) {
-    const char* path = dir.empty() ? "/" : dir.c_str();
-    std::string want = fold_name(comp);
-    std::lock_guard lk(g_listings_mu);
+// g_listings_mu is held. Both lookup and enumeration use this validation.
+static Listing* directory_listing(const std::string& dir, const char* path, const struct stat& sb) {
     hear_changes();
     if (g_listings.size() > 512) {
         for (auto& [d, l] : g_listings) unwatch(l);
         g_listings.clear();
     }
     Listing& l = g_listings[dir];
-    if (l.watch >= 0 && (l.dev != sb.st_dev || l.ino != sb.st_ino)) unwatch(l);  // another directory by that name
+    if (l.dev != sb.st_dev || l.ino != sb.st_ino) {  // another directory by that name
+        unwatch(l);
+        l.settled = false;
+        l.sorted.reset();
+    }
     if (l.watch < 0 && (!l.settled || l.changed.tv_sec != sb.st_mtim.tv_sec || l.changed.tv_nsec != sb.st_mtim.tv_nsec)) {
         // The watch comes first: what happens while the directory is read is then heard after it.
         if (l.names.size() >= kLarge && on_disk(path)) {
@@ -195,7 +311,11 @@ static bool find_entry(const std::string& dir, const struct stat& sb, const std:
             if (l.watch >= 0) {
                 // One directory has one watch, also when two paths lead there.
                 std::string& whose = g_watched[l.watch];
-                if (auto other = g_listings.find(whose); !whose.empty() && whose != dir && other != g_listings.end()) other->second.watch = -1, other->second.settled = false;
+                if (auto other = g_listings.find(whose); !whose.empty() && whose != dir && other != g_listings.end()) {
+                    other->second.watch = -1;
+                    other->second.settled = false;
+                    other->second.sorted.reset();
+                }
                 whose = dir;
             }
         }
@@ -205,29 +325,56 @@ static bool find_entry(const std::string& dir, const struct stat& sb, const std:
         l.ino = sb.st_ino;
         l.changed = sb.st_mtim;
         l.settled = (now.tv_sec - sb.st_mtim.tv_sec) * 1000000000ll + now.tv_nsec - sb.st_mtim.tv_nsec > 50000000;
-        if (!l.read(path)) {
+        const auto expected = static_cast<size_t>(std::clamp<off_t>(sb.st_size / 48, 0, 8192));
+        if (!l.read(path, expected)) {
             unwatch(l);
-            return false;
+            return nullptr;
         }
     }
-    auto it = l.names.find(want);
-    if (it == l.names.end()) return false;
-    out = it->second;
+    return &l;
+}
+
+// Finds the entry of dir whose name matches comp case-insensitively.
+static bool find_entry(const std::string& dir, const struct stat& sb, const std::string& comp, std::string& out) {
+    const char* path = dir.empty() ? "/" : dir.c_str();
+    std::lock_guard lk(g_listings_mu);
+    const Listing* listing = directory_listing(dir, path, sb);
+    if (!listing) return false;
+    const auto it = listing->names.find(comp);
+    if (it == listing->names.end()) return false;
+    out = *it;
     return true;
 }
 
-bool entry_named(const std::string& dir, const std::string& name, std::vector<std::string>& found) {
+std::shared_ptr<const DirectoryNames> cached_directory_names(const std::string& path) {
     struct stat sb;
-    if (stat(dir.empty() ? "/" : dir.c_str(), &sb) != 0) return false;
-    std::string real;
-    const bool there = find_entry(dir, sb, name, real);
-    {
-        std::lock_guard lk(g_listings_mu);
-        const auto l = g_listings.find(dir);
-        if (l == g_listings.end() || l->second.twins || l->second.names.empty()) return false;
+    const Volume* vol = volume_of(path);
+    if (!vol || vol->letter != u'C' || vol->optical || !on_disk(path.c_str()) ||
+        stat(path.c_str(), &sb) != 0 || access(path.c_str(), R_OK | X_OK) != 0) return {};
+    std::lock_guard lk(g_listings_mu);
+    Listing* listing = directory_listing(path, path.c_str(), sb);
+    if (!listing || listing->twins || listing->names.size() < kLarge) return {};
+    if (listing->sorted) return listing->sorted;
+
+    struct Key {
+        const std::string* name;
+        std::u16string folded;
+        int rank;
+    };
+    std::vector<Key> keys;
+    keys.reserve(listing->names.size());
+    for (const auto& name : listing->names) {
+        const int rank = name == "." ? 0 : name == ".." ? 1 : 2;
+        keys.push_back({&name, upcase(widen(name)), rank});
     }
-    if (there) found.push_back(real);
-    return true;
+    std::sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
+        return a.rank != b.rank ? a.rank < b.rank : a.folded < b.folded;
+    });
+    auto names = std::make_shared<DirectoryNames>();
+    names->reserve(keys.size());
+    for (const auto& key : keys) names->push_back({*key.name, key.folded});
+    if (listing->settled || listing->watch >= 0) listing->sorted = names;
+    return names;
 }
 
 static bool device_name(const std::u16string& name, std::u16string& dev) {
@@ -241,8 +388,10 @@ static bool device_name(const std::u16string& name, std::u16string& dev) {
     return false;
 }
 
-NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct stat* info) {
+static NTSTATUS resolve_once(const std::u16string& nt_in, ResolvedPath& out, struct stat* info,
+                             std::string* requested_leaf, bool open_link, std::u16string& redirect_path) {
     out = {};
+    if (requested_leaf) requested_leaf->clear();
     std::u16string p = nt_in;
     for (auto& c : p)
         if (c == u'/') c = u'\\';
@@ -313,7 +462,8 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     const Volume* volume = nullptr;
     for (auto& v : g_volumes)
         if (v.letter == drive) volume = &v;
-    if (!volume) return st::OBJECT_PATH_NOT_FOUND;
+    // Do not expose the host root through a hidden Z: in app sessions.
+    if (!volume || (drive == u'Z' && !volume->listed)) return st::OBJECT_PATH_NOT_FOUND;
 
     // Split into components.
     std::vector<std::u16string> comps;
@@ -333,6 +483,9 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
         i = j;
     }
 
+    if (drive == u'C' && !comps.empty() && ieq(comps.front(), widen(std::string(parallelwin::HardLinks::directory))))
+        return st::ACCESS_DENIED;
+
     // Windows' sxs.dll installs assemblies with a service that is not here: who loads it gets ours (driver/sxs), which
     // passes the rest on to it, by the name pntsxs1.dll.
     const bool system = drive == u'C' && comps.size() == 3 && (ieq(comps[1], u"System32") || ieq(comps[1], u"SysWOW64"));
@@ -351,13 +504,18 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     struct stat local;
     struct stat& sb = info ? *info : local;
     out.parent_exists = true;
-    bool found = lstat(cur.c_str(), &sb) == 0;
+    // Walk every component on shared drives so a host link cannot leave the mapped directory.
+    bool check_components = false;
+#ifdef __OHOS__
+    check_components = volume->removable;
+#endif
+    bool found = !check_components && lstat(cur.c_str(), &sb) == 0;
     if (!found && !comps.empty()) {
         // Often only the leaf is missing or has different case. If the parent
         // matches, use its metadata for the directory listing straight away.
         std::string dir = cur.substr(0, cur.rfind('/'));
         struct stat parent;
-        bool have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
+        bool have_parent = !check_components && stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
         if (!have_parent) cur = volume->host;
         for (size_t k = have_parent ? comps.size() - 1 : 0; k < comps.size(); ++k) {
             std::string name = narrow(comps[k]);
@@ -365,11 +523,24 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
                 dir = cur == "/" ? "" : cur;
                 cur = dir + "/" + name;
                 found = lstat(cur.c_str(), &sb) == 0;
-                if (found) continue;
+                if (found) {
+                    if (check_components && !S_ISREG(sb.st_mode) && !S_ISDIR(sb.st_mode)) return st::ACCESS_DENIED;
+                    continue;
+                }
                 have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
             }
             std::string real;
             if (!have_parent || !find_entry(dir, parent, name, real)) {
+#ifdef __OHOS__
+                // A directory reparse point is empty on the host. Resolve the remaining
+                // components in its target, including a leaf that is being created.
+                Link parent_link;
+                if (have_parent && k && S_ISDIR(parent.st_mode) && guest_link(dir, parent, parent_link)) {
+                    redirect_path = std::move(parent_link.substitute);
+                    for (; k < comps.size(); ++k) redirect_path += u"\\" + comps[k];
+                    return st::REPARSE;
+                }
+#endif
                 out.host = std::move(cur);
                 out.parent_exists = k + 1 == comps.size();
                 // Not "not found": of a name with * cmd's copy looks for the files only after this answer.
@@ -379,13 +550,19 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
                 }
                 return out.parent_exists ? st::SUCCESS : st::OBJECT_PATH_NOT_FOUND;
             }
+            if (requested_leaf && k + 1 == comps.size() && name != real) *requested_leaf = dir + "/" + name;
             cur = dir + "/" + real;
             have_parent = false;
-            if (k + 1 == comps.size()) found = lstat(cur.c_str(), &sb) == 0;
+            if (check_components || k + 1 == comps.size()) found = lstat(cur.c_str(), &sb) == 0;
+            if (check_components && (!found || (!S_ISREG(sb.st_mode) && !S_ISDIR(sb.st_mode)))) return st::ACCESS_DENIED;
         }
     }
     Link link;
-    out.link = found && S_ISLNK(sb.st_mode) && read_link(cur, link);
+    out.link = found && disk_link(cur, sb, link);
+    if (!open_link && out.link && !link.substitute.empty()) {
+        redirect_path = std::move(link.substitute);
+        return st::REPARSE;
+    }
     out.exists = (found && !S_ISLNK(sb.st_mode)) || stat(cur.c_str(), &sb) == 0;
     auto redirect = [&](const std::string& ours) {
         struct stat replacement;
@@ -403,8 +580,9 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
         redirect(ours);
     }
     if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"System32")) {
-        if (ieq(comps[2], u"MMDevAPI.dll")) redirect(cur.substr(0, cur.rfind('/') + 1) + (ec_view() ? "pntaudio64.dll" : "pntaudio.dll"));
-        else if (ec_view() && starts_with_i(comps[2], u"pnt")) redirect(cur.substr(0, cur.rfind('.')) + "64.dll");  // if there is one
+        if (ieq(comps[2], u"MMDevAPI.dll")) redirect(cur.substr(0, cur.rfind('/') + 1) + (g_ec ? "pntaudio64.dll" : "pntaudio.dll"));
+        else if (g_ec && starts_with_i(comps[2], u"pnt") && upcase(comps[2]).ends_with(u".DLL"))
+            redirect(cur.substr(0, cur.rfind('.')) + "64.dll");  // if there is one
     }
     if (sxs && !windows_own) redirect(cur.substr(0, cur.rfind('/') + 1) + (ec_view() && ieq(comps[1], u"System32") ? "pntsxs64.dll" : "pntsxs.dll"));
     // The Windows Update Agent ends the program that asks it if its other files are missing, as in a root made before 0.2.6:
@@ -413,14 +591,28 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     if (drive == u'C' && comps.size() == 3 && ieq(comps[2], u"wuapi.dll") && (ieq(comps[1], u"System32") || ieq(comps[1], u"SysWOW64")) &&
         stat((volume->host + "/Windows/UUS/uusp.json").c_str(), &agent) != 0)
         out.exists = false;
+    if (out.exists && !out.link && S_ISREG(sb.st_mode) && !sb.st_size) {
+        const int resolved = hard_links().resolve(cur, sb, out.host);
+        if (resolved < 0) return errno_status(errno);
+        if (resolved > 0) {
+            out.entry = std::move(cur);
+            return st::SUCCESS;
+        }
+    }
     out.host = std::move(cur);
     return st::SUCCESS;
 }
 
-void make_folders(const std::u16string& nt) {
-    ResolvedPath at;
-    do resolve_nt_path(nt, at);  // to the first one that is missing
-    while (!at.exists && mkdir(at.host.c_str(), 0755) == 0);
+NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info,
+                         std::string* requested_leaf, bool open_link) {
+    std::u16string next;
+    NTSTATUS status = resolve_once(nt, out, info, requested_leaf, open_link, next);
+    for (unsigned hops = 0; status == st::REPARSE; ++hops) {
+        if (hops >= 63 || next.size() > 32767) return 0xC0000280;  // STATUS_REPARSE_POINT_NOT_RESOLVED
+        const std::u16string target = std::move(next);
+        status = resolve_once(target, out, info, requested_leaf, open_link, next);
+    }
+    return status;
 }
 
 bool read_link(const std::string& host, Link& out) {

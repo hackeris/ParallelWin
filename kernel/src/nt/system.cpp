@@ -83,17 +83,14 @@ static NTSTATUS process_list(u64 buf, u32 len, u32* ret, ProcessList kind) {
         e.host.threads.push_back({s.pid + 4, 0, 0, e.host.created, false});
         all.push_back(std::move(e));
     }
-    const size_t first = all.size();
-    std::vector<int> host;
     {
         ke::Guard g;
         for (ke::Cell* c : ke::processes()) {
             std::u16string path(c->nt_path.begin(), c->nt_path.end());
             all.push_back({path.substr(path.rfind(u'\\') + 1), c->pid, c->parent, {}, token_session(c->token)});
-            host.push_back(c->host_pid);
+            ke::process_snapshot(c->host_pid, all.back().host, true);
         }
     }
-    for (size_t i = 0; i < host.size(); ++i) host_process(host[i], all[i + first].host, true);
     std::erase_if(all, [](const Entry& e) { return e.pid && e.host.threads.empty(); });
 
     if (kind == ProcessList::Basic) {  // {next, id, parent, a number no other process had, name}
@@ -260,6 +257,8 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
             if (cls == 0x3E && g_wow) b.MaximumUserModeAddress = highest_x86_address(process().image);
             return put_fixed(buf, len, ret, b);
         }
+        case 0xFA:    // SystemProcessorFeaturesBitMapInformation
+            return put_fixed(buf, len, ret, processor_feature_bitmap());
         case 0x01:    // SystemProcessorInformation
         case 0x3F: {  // SystemEmulationProcessorInformation
             struct {
@@ -1067,12 +1066,13 @@ static std::atomic<u64> g_triggers{0};  // the provider whose events start servi
 NTSYS(NtTraceControl) {
     const u32 code = c.arg32(0) & 0x7FFFFFFF;  // the highest bit: for a 32-bit program
     switch (code) {
-        case 0x0F: {  // register a provider: its handle, and that it is not enabled, but for one
+        case 0x0F: {  // register a provider and enable the RPC endpoint subscription
             u64 out = c.arg(3);
             if (!out || c.arg32(4) < 0xA0) return st::BUFFER_TOO_SMALL;
-            const bool triggers = provider_of_triggers(out);
-            *gp<u64>(out + 0x18) = handles().insert(std::make_shared<Event>(true, false), 0x1F0003);
-            if (triggers) g_triggers = *gp<u64>(out + 0x18);
+            auto event = std::make_shared<Event>(true, false);
+            const u64 handle = handles().insert(event, 0x1F0003);
+            register_trigger_provider(out, handle, event);
+            *gp<u64>(out + 0x18) = handle;
             if (c.arg(5)) *gp<u32>(c.arg(5)) = 0xA0;
             return st::SUCCESS;
         }
@@ -1164,9 +1164,8 @@ NTSYS(NtTraceControl) {
     PN_INFO("[trace] control code %x not supported", c.arg32(0));
     return st::NOT_SUPPORTED;
 }
-// NtTraceEvent(Provider, Flags, Size, Fields). Nobody reads events, but for those that start services.
 NTSYS(NtTraceEvent) {
-    if (c.arg(0) && c.arg(0) == g_triggers) trigger_services(c.arg(3), c.arg32(2));
+    service_trigger_event(c.arg(0), c.arg(3), c.arg32(2));
     return st::SUCCESS;
 }
 // NtQueryLicenseValue(Name, Type, Data, DataSize, ResultSize): what this edition of Windows has, from

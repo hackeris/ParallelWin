@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <type_traits>
 
 namespace gl {
 
@@ -25,21 +26,26 @@ struct Source {
     Texture* t = nullptr;
     const TextureFormat* f = nullptr;
     int level = 0, layer = 0, w = 0, h = 0, samples = 1;
+    // Shader sampling always decodes sRGB. Framebuffer blits do so only
+    // with FRAMEBUFFER_SRGB enabled. Pixel and texture copies keep the bytes.
+    bool decode = false;
+    DXGI_FORMAT format() const { return decode || f->depth() ? f->view : f->target; }
     UINT sub() const { return t ? t->target == GL_TEXTURE_3D ? level : level + layer * t->levels : 0; }
     int depth_at() const { return t && t->target == GL_TEXTURE_3D ? layer : 0; }
 };
-Source of(Device& d, const Attachment& a) {
+Source of(Device& d, const Attachment& a, bool decode = false) {
     Source s;
     if (!a.t || !a.t->gpu || a.level >= a.t->levels) return s;
     s.t = a.t.get(), s.f = a.t->f, s.resource = a.t->gpu.get(), s.level = a.level, s.layer = std::max(a.layer, 0);
     s.w = a.t->width(a.level), s.h = a.t->target == GL_TEXTURE_1D_ARRAY ? 1 : a.t->height(a.level), s.samples = a.t->samples;
-    s.view = a.t->view(d, s.level, s.layer);
+    s.decode = decode;
+    s.view = a.t->view(d, s.level, s.layer, s.format());
     return s;
 }
-Source read_color(Context& c, Device& d) {
+Source read_color(Context& c, Device& d, bool decode = false) {
     if (c.read_from) {
         const Attachment* a = c.read_from->read == GL_NONE ? nullptr : at(*c.read_from, c.read_from->read);
-        return a ? of(d, *a) : Source();
+        return a ? of(d, *a, decode) : Source();
     }
     Source s;
     s.resource = c.surface->color.get(), s.view = c.surface->view.get(), s.f = &window_color(), s.w = c.surface->width, s.h = c.surface->height;
@@ -56,9 +62,9 @@ Source read_depth(Context& c, Device& d) {
 Com<ID3D11Texture2D> resolved(Device& d, Source& s, Com<ID3D11ShaderResourceView>& view) {
     Com<ID3D11Texture2D> one;
     if (s.f->depth()) return say("[pntgl] depths with several samples cannot be read yet"), one;
-    const D3D11_TEXTURE2D_DESC t{UINT(s.w), UINT(s.h), 1, 1, s.f->target, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    const D3D11_TEXTURE2D_DESC t{UINT(s.w), UINT(s.h), 1, 1, s.format(), {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
     if (FAILED(d.device->CreateTexture2D(&t, nullptr, one.put()))) return one;
-    d.context->ResolveSubresource(one.get(), 0, s.resource, s.sub(), s.f->target);
+    d.context->ResolveSubresource(one.get(), 0, s.resource, s.sub(), s.format());
     d.device->CreateShaderResourceView(one.get(), nullptr, view.put());
     s.resource = one.get(), s.view = view.get(), s.t = nullptr, s.samples = 1;
     return one;
@@ -138,6 +144,7 @@ bool blit(Device& d, Source from, const Goal& to, const int a[4], const int b[4]
     if (kept && same_size && inside && uncut && (whole || (!from.f->depth() && from.samples == 1)) && !(from.resource == to.resource && from.sub() == to.sub)) {
         ID3D11RenderTargetView* none = nullptr;
         d.context->OMSetRenderTargets(1, &none, nullptr);
+        forget(d);
         const D3D11_BOX part{UINT(a[0]), UINT(a[1]), UINT(from.depth_at()), UINT(a[2]), UINT(a[3]), UINT(from.depth_at()) + 1};
         d.context->CopySubresourceRegion(to.resource, to.sub, UINT(b[0]), UINT(b[1]), UINT(to.depth_at), from.resource, from.sub(), whole && !from.depth_at() ? nullptr : &part);
         return true;
@@ -145,7 +152,7 @@ bool blit(Device& d, Source from, const Goal& to, const int a[4], const int b[4]
     if (from.f->whole() || to.f->whole()) return say("[pntgl] whole numbers can only be copied as they are"), false;
     if (from.resource == to.resource || !from.view) {  // by way of another one
         if (from.f->depth()) return say("[pntgl] such a copy of depths is not there yet"), false;
-        const D3D11_TEXTURE2D_DESC t{UINT(from.w), UINT(from.h), 1, 1, from.f->target, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_TEXTURE2D_DESC t{UINT(from.w), UINT(from.h), 1, 1, from.format(), {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
         if (FAILED(d.device->CreateTexture2D(&t, nullptr, one.put()))) return false;
         const D3D11_BOX part{0, 0, UINT(from.depth_at()), UINT(from.w), UINT(from.h), UINT(from.depth_at()) + 1};
         d.context->CopySubresourceRegion(one.get(), 0, 0, 0, 0, from.resource, from.sub(), &part);
@@ -254,22 +261,72 @@ void APIENTRY ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, 
     if (!read_back(d, s.resource, s.sub(), s.depth_at(), s.f, x, y, w, h, s.w, s.h, {format, type}, p, row)) c->fail(GL_OUT_OF_MEMORY);
 }
 
-void clear_color(Context& c, Device& d, const Targets& t, int i, const float v[4]) {
-    const bool* m = c.color_mask[i];
-    if (!t.color[i] || !m[0] || !m[1] || !m[2] || !m[3]) return;  // not yet: some of the parts only
-    if (!c.enabled(GL_SCISSOR_TEST)) return d.context->ClearRenderTargetView(t.color[i], v);
-    const D3D11_RECT r{std::max(c.scissor[0], 0), std::max(c.scissor[1], 0), std::min(c.scissor[0] + c.scissor[2], t.w), std::min(c.scissor[1] + c.scissor[3], t.h)};
-    if (r.left >= r.right || r.top >= r.bottom) return;
-    if (r.left == 0 && r.top == 0 && r.right == t.w && r.bottom == t.h) d.context->ClearRenderTargetView(t.color[i], v);
-    else if (d.context1) d.context1->ClearView(t.color[i], v, &r, 1);
+// The OpenGL scissor coordinates already match our upside-down D3D surface.
+static D3D11_RECT clear_area(Context& c, const Targets& t) {
+    if (!c.enabled(GL_SCISSOR_TEST)) return {0, 0, t.w, t.h};
+    auto end = [](int start, int size, int bound) { return LONG(std::min<long long>(bound, static_cast<long long>(start) + size)); };
+    return {std::max(0, c.scissor[0]), std::max(0, c.scissor[1]),
+            end(c.scissor[0], c.scissor[2], t.w), end(c.scissor[1], c.scissor[3], t.h)};
 }
+
+template <typename T>
+void clear_color(Context& c, Device& d, const Targets& t, int i, const T* v) {
+    if (!t.color[i]) return;
+    const bool* m = c.color_mask[i];
+    const UINT8 channels = m[0] | m[1] << 1 | m[2] << 2 | m[3] << 3;
+    if (!channels) return;
+    const auto r = clear_area(c, t);
+    if (r.left >= r.right || r.top >= r.bottom) return;
+    const bool full = !r.left && !r.top && r.right == t.w && r.bottom == t.h;
+    if (channels == D3D11_COLOR_WRITE_ENABLE_ALL && (full || d.context1)) {
+        const float values[4] = {float(v[0]), float(v[1]), float(v[2]), float(v[3])};
+        // D3D11's clear methods take floats. An integer not representable
+        // as one needs the typed shader even when writing every channel.
+        bool exact = true;
+        if constexpr (std::is_integral_v<T>)
+            for (int j = 0; j < 4; ++j) exact &= double(values[j]) == double(v[j]);
+        if (exact) {
+            if (full) d.context->ClearRenderTargetView(t.color[i], values);
+            else d.context1->ClearView(t.color[i], values, &r, 1);
+            return;
+        }
+    }
+    constexpr GLenum type = std::is_same_v<T, GLint> ? GL_INT : std::is_same_v<T, GLuint> ? GL_UNSIGNED_INT : GL_FLOAT;
+    PartialClear partial{t.color[i], channels, type, v};
+    if (c.draw_to) partial.attachment = at(*c.draw_to, c.draw_to->draw[i]);
+    if (!draw_clear(c, d, r, partial)) c.fail(GL_OUT_OF_MEMORY);
+}
+
 void clear_depth(Context& c, Device& d, const Targets& t, GLbitfield what, float depth, int stencil) {
-    const UINT parts = (what & GL_DEPTH_BUFFER_BIT && c.depth_mask ? D3D11_CLEAR_DEPTH : 0) | (what & GL_STENCIL_BUFFER_BIT && c.stencil[0].write & 255 ? D3D11_CLEAR_STENCIL : 0);
-    if (parts && t.depth) d.context->ClearDepthStencilView(t.depth, parts, std::clamp(depth, 0.f, 1.f), UINT8(stencil));
+    if (!t.depth) return;
+    const bool write_z = (what & GL_DEPTH_BUFFER_BIT) && c.depth_mask;
+    const UINT8 write_stencil = (what & GL_STENCIL_BUFFER_BIT) ? UINT8(c.stencil[0].write) : 0;
+    if (!write_z && !write_stencil) return;
+    const auto r = clear_area(c, t);
+    if (r.left >= r.right || r.top >= r.bottom) return;
+    depth = std::clamp(depth, 0.f, 1.f);
+    if (!r.left && !r.top && r.right == t.w && r.bottom == t.h && (!write_stencil || write_stencil == 255)) {
+        const UINT parts = (write_z ? D3D11_CLEAR_DEPTH : 0) | (write_stencil ? D3D11_CLEAR_STENCIL : 0);
+        return d.context->ClearDepthStencilView(t.depth, parts, depth, UINT8(stencil));
+    }
+    PartialClear partial;
+    partial.depth = t.depth, partial.write_z = write_z, partial.z = depth;
+    partial.stencil = UINT8(stencil), partial.write_stencil = write_stencil;
+    if (c.draw_to) partial.attachment = c.draw_to->depth.t ? &c.draw_to->depth : &c.draw_to->stencil;
+    if (!draw_clear(c, d, r, partial)) c.fail(GL_OUT_OF_MEMORY);
+}
+GLenum framebuffer_status(Framebuffer* f);
+bool can_clear(Context& c) {
+    if (c.draw_to && framebuffer_status(c.draw_to.get()) != GL_FRAMEBUFFER_COMPLETE) {
+        c.fail(GL_INVALID_FRAMEBUFFER_OPERATION);
+        return false;
+    }
+    return !c.enabled(GL_RASTERIZER_DISCARD);
 }
 void APIENTRY Clear(GLbitfield what) {
     NEED(c);
     if (what & ~GLbitfield(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_ACCUM_BUFFER_BIT)) return c->fail(GL_INVALID_VALUE);
+    if (!can_clear(*c)) return;
     Device& d = *Device::get();
     Lock l(d);
     const Targets t = drawn_on(*c, d);
@@ -279,22 +336,25 @@ void APIENTRY Clear(GLbitfield what) {
 template <typename T>
 void clear_buffer(GLenum what, GLint i, const T* v) {
     NEED(c);
+    if (what != GL_COLOR && !(what == GL_DEPTH && std::is_same_v<T, GLfloat>) &&
+        !(what == GL_STENCIL && std::is_same_v<T, GLint>)) return c->fail(GL_INVALID_ENUM);
+    if (i < 0 || i >= (what == GL_COLOR ? 8 : 1)) return c->fail(GL_INVALID_VALUE);
+    if (!can_clear(*c)) return;
     Device& d = *Device::get();
     Lock l(d);
     const Targets t = drawn_on(*c, d);
-    if (what == GL_COLOR) {
-        if (i < 0 || i >= 8) return c->fail(GL_INVALID_VALUE);
-        const float f[4] = {float(v[0]), float(v[1]), float(v[2]), float(v[3])};
-        clear_color(*c, d, t, i, f);
-    } else if (what == GL_DEPTH) clear_depth(*c, d, t, GL_DEPTH_BUFFER_BIT, float(v[0]), 0);
-    else if (what == GL_STENCIL) clear_depth(*c, d, t, GL_STENCIL_BUFFER_BIT, 0, int(v[0]));
-    else c->fail(GL_INVALID_ENUM);
+    if (what == GL_COLOR) clear_color(*c, d, t, i, v);
+    else if (what == GL_DEPTH) clear_depth(*c, d, t, GL_DEPTH_BUFFER_BIT, float(v[0]), 0);
+    else clear_depth(*c, d, t, GL_STENCIL_BUFFER_BIT, 0, int(v[0]));
 }
 void APIENTRY ClearBufferfv(GLenum w, GLint i, const GLfloat* v) { clear_buffer(w, i, v); }
 void APIENTRY ClearBufferiv(GLenum w, GLint i, const GLint* v) { clear_buffer(w, i, v); }
 void APIENTRY ClearBufferuiv(GLenum w, GLint i, const GLuint* v) { clear_buffer(w, i, v); }
-void APIENTRY ClearBufferfi(GLenum, GLint, GLfloat z, GLint s) {
+void APIENTRY ClearBufferfi(GLenum what, GLint i, GLfloat z, GLint s) {
     NEED(c);
+    if (what != GL_DEPTH_STENCIL) return c->fail(GL_INVALID_ENUM);
+    if (i) return c->fail(GL_INVALID_VALUE);
+    if (!can_clear(*c)) return;
     Device& d = *Device::get();
     Lock l(d);
     clear_depth(*c, d, drawn_on(*c, d), GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, z, s);
@@ -311,7 +371,7 @@ void APIENTRY BlitFramebuffer(GLint ax, GLint ay, GLint aX, GLint aY, GLint bx, 
     const Targets t = drawn_on(*c, d);
     bool good = true;
     if (what & GL_COLOR_BUFFER_BIT) {
-        const Source s = read_color(*c, d);
+        const Source s = read_color(*c, d, c->enabled(GL_FRAMEBUFFER_SRGB));
         for (UINT i = 0; i < t.count; ++i) {
             if (!t.color[i]) continue;
             Goal g{c->surface->color.get(), 0, t.w, t.h, 0, &window_color(), 1, t.color[i], nullptr};
@@ -391,9 +451,7 @@ void APIENTRY FramebufferTexture(GLenum target, GLenum where, GLuint n, GLint le
     const bool many = n && t != c->share->textures.end() && t->second && (t->second->target == GL_TEXTURE_3D || t->second->layers() > 1);
     attach_texture(target, where, n, level, many ? -1 : 0);
 }
-GLenum APIENTRY CheckFramebufferStatus(GLenum target) {
-    NEED(c) 0;
-    Framebuffer* f = target == GL_READ_FRAMEBUFFER ? c->read_from.get() : c->draw_to.get();
+GLenum framebuffer_status(Framebuffer* f) {
     if (!f) return GL_FRAMEBUFFER_COMPLETE;
     bool some = false;
     int samples = 0;
@@ -409,6 +467,10 @@ GLenum APIENTRY CheckFramebufferStatus(GLenum target) {
     }
     if (f->depth.t && f->stencil.t && f->depth.t != f->stencil.t) return GL_FRAMEBUFFER_UNSUPPORTED;
     return some ? GL_FRAMEBUFFER_COMPLETE : GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+}
+GLenum APIENTRY CheckFramebufferStatus(GLenum target) {
+    NEED(c) 0;
+    return framebuffer_status(target == GL_READ_FRAMEBUFFER ? c->read_from.get() : c->draw_to.get());
 }
 void APIENTRY GetFramebufferAttachmentParameteriv(GLenum target, GLenum where, GLenum what, GLint* to) {
     NEED(c);

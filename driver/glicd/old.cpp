@@ -635,11 +635,13 @@ void APIENTRY PushAttrib(GLbitfield what) {
         back.push_back([c, v] { std::copy(v.begin(), v.end(), c->attribute); });
     }
     keep(GL_CURRENT_BIT, o.raster);
+    keep(GL_LIGHTING_BIT, c->provoking);
     if (what & GL_ENABLE_BIT) {
         keep(GL_ENABLE_BIT, c->on);
         for (OldUnit& u : o.units) keep(GL_ENABLE_BIT, u.on);
     }
-    ones(GL_COLOR_BUFFER_BIT, {GL_BLEND, GL_ALPHA_TEST, GL_DITHER, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP});
+    keep(GL_COLOR_BUFFER_BIT, c->on.blend);
+    ones(GL_COLOR_BUFFER_BIT, {GL_ALPHA_TEST, GL_DITHER, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP});
     ones(GL_DEPTH_BUFFER_BIT, {GL_DEPTH_TEST}), ones(GL_STENCIL_BUFFER_BIT, {GL_STENCIL_TEST}), ones(GL_SCISSOR_BIT, {GL_SCISSOR_TEST}), ones(GL_FOG_BIT, {GL_FOG});
     ones(GL_POLYGON_BIT, {GL_CULL_FACE, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_LINE, GL_POLYGON_OFFSET_POINT, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE});
     ones(GL_LIGHTING_BIT, {GL_LIGHTING, GL_COLOR_MATERIAL, GL_LIGHT0, GL_LIGHT1, GL_LIGHT2, GL_LIGHT3, GL_LIGHT4, GL_LIGHT5, GL_LIGHT6, GL_LIGHT7});

@@ -67,6 +67,8 @@ struct Thread : Object {
     u64 ended = 0;    // when, and
     HostThread used;  // what it had used by then
     std::atomic<bool> hidden{false};  // ThreadHideFromDebugger: once set, it stays
+    // Only threads that block on a synchronous pipe allocate a wake-up descriptor.
+    std::shared_ptr<struct PipeSignal> pipe_signal;  // guarded by wait_mutex()
     bool alerted = false;        // NtAlertThread
     u32 execution_state = 0;     // SetThreadExecutionState's flags that last
     bool id_alert = false;       // NtAlertThreadByThreadId
@@ -82,7 +84,7 @@ struct Thread : Object {
     std::atomic<ucontext_t*> in_call{nullptr};  // of the system call it is in
     ucontext_t* halted = nullptr;               // of where it is suspended
     std::unique_ptr<Context> set_context;       // to go on with instead
-    std::chrono::steady_clock::time_point rung{};  // since when it is asked to come out of x64 code (trap.cpp)
+    int rings = 0;                              // how often it was asked to come out of x64 code (trap.cpp)
     bool started = true;                        // false until a thread created here first runs
     Context first{};                            // what it starts with
     sigjmp_buf exit_jmp;
@@ -116,11 +118,16 @@ void about_to_write(u64 addr, u64 len);
 std::shared_ptr<Process> process_ref();
 extern constinit thread_local Thread* t_self;
 
+struct ExplorerMessage;
+
 // A Windows system call in progress.
 struct Call {
     ucontext_t* uc;
     Thread* th;
     bool replaced = false;  // handler loaded a new context; x0 must not be overwritten
+#ifdef __OHOS__
+    ExplorerMessage* explorer_message = nullptr;
+#endif
 
     u64& result() { return uc_result(uc); }
     u64 sp() const { return uc_sp(uc); }
@@ -146,15 +153,18 @@ void context_from_uc(const ucontext_t* uc, Context& c);
 void context_to_uc(const Context& c, ucontext_t* uc);
 
 // Installs signal handlers and the seccomp filter. Call before mapping any Windows code.
-void trap_init();
+void trap_init(std::vector<std::pair<u64, u64>> host_executable);
 void trap_report_init();  // SIGUSR2 makes a thread log where it is
 // Per-thread setup: alternate signal stack and host x18 area.
 void trap_thread_init(Thread* th);
 
-// Runs a Windows thread from ntdll!LdrInitializeThunk to its end. Does not return for the first one of the process.
-void run_initial_thread(Thread* th, const Context& ctx);
+// Starts a Windows thread at ntdll!LdrInitializeThunk; never returns.
+[[noreturn]] void run_initial_thread(Thread* th, const Context& ctx);
+constexpr u32 THREAD_CREATE_FLAGS_CREATE_SUSPENDED = 0x1;
+constexpr u32 THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH = 0x2;
+constexpr u32 THREAD_CREATE_FLAGS_SKIP_LOADER_INIT = 0x20;
 // Creates a host thread for a Windows thread.
-NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 stack_reserve, u64 stack_commit,
+NTSTATUS create_thread(u64 start, u64 param, u32 flags, u64 stack_reserve, u64 stack_commit,
                        std::shared_ptr<Thread>& out);
 // Ends the calling Windows thread. Called from a system call.
 [[noreturn]] void exit_current_thread(u32 status);
@@ -185,6 +195,7 @@ void raise_exception(ucontext_t* uc, const ExceptionRecord& rec);
 // of PEB->KernelCallbackTable with a copy of `in`, and this returns when that calls
 // NtCallbackReturn, with its output copied to `out`. Callbacks nest.
 NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8>* out = nullptr);
+NTSTATUS user_callback_word(Call& c, u32 api, const void* in, u32 len, u64& out);
 
 // Runs a guest function from a system call, on the caller's stack below its frame, and
 // returns its x0. Up to 8 arguments.
@@ -201,8 +212,7 @@ struct NtdllEntry {
 extern NtdllEntry g_ntdll;
 
 // Allocates a TEB and stack for a new thread.
-NTSTATUS setup_thread_memory(Thread* th, u64 stack_reserve, u64 stack_commit);
-void free_thread_memory(Thread* th);  // when it runs no more, or never did
+NTSTATUS setup_thread_memory(Thread* th, u64 stack_reserve, u64 stack_commit, u32 flags = 0);
 u64 next_client_id();
 
 // Live threads of this process, by thread id.

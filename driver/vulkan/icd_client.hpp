@@ -2,7 +2,10 @@
 // kernel's PNVK escape handler (kernel/src/win32k/vulkan.cpp) and the shared command ring.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <functional>
 #include <vector>
 
@@ -26,6 +29,12 @@ public:
 
     u32 protocol_version() const { return header_ ? header_->version : 0; }
     u32 api_version() const { return header_ ? header_->api_version : 0; }
+    bool has_device_ids() const {
+        return connected() && header_->version == kProtocolVersion && header_->has_device_ids;
+    }
+
+    bool write_descriptors(const DescriptorReq& req, const std::vector<u8>& data, const std::shared_ptr<std::atomic<bool>>& failed);
+    void flush_writes();
 
     // Synchronous control-socket query forwarded by the kernel to the pntvk daemon.
     bool query(Op op, const void* in, u32 in_size, void* out, u32 out_size, u32* bytes_written = nullptr);
@@ -33,7 +42,7 @@ public:
     // Typed Phase 1 discovery helpers matching driver/vulkan/main.cpp.
     bool get_instance_version(u32& out_version);
     bool enumerate_instance_extensions(std::vector<ExtensionPropertyPayload>& out_exts);
-    bool enumerate_physical_devices(std::vector<u64>& out_handles);
+    bool enumerate_physical_devices(std::vector<PhysicalDeviceInfo>& devices);
     bool get_physical_device_properties(u64 device, PhysicalDevicePropsPayload& out_props);
     bool get_physical_device_queue_families(u64 device, std::vector<QueueFamilyPropsPayload>& out_queues);
     bool get_physical_device_memory_properties(u64 device, MemoryPropertiesPayload& out_memory);
@@ -46,13 +55,13 @@ public:
     bool create_buffer(u64 device, u64 size, u32 usage, u32 sharing_mode, u64& out_handle);
     bool destroy_buffer(u64 device, u64 handle);
     bool get_buffer_memory_requirements(u64 device, u64 buffer, MemoryRequirementsPayload& out_req);
-    bool allocate_memory(u64 device, u64 size, u32 memory_type_index, u32 flags, u64& out_handle);
+    bool allocate_memory(const AllocateMemoryReq& req, AllocateMemoryReply& reply);
     bool free_memory(u64 device, u64 handle);
-    bool bind_buffer_memory(u64 device, u64 buffer, u64 memory, u64 offset);
-    bool create_image(const CreateImageReq& req, u64& out_handle);
+    bool bind_memory(Op op, const BindMemoryReq* req, u32 count, i32& result);
+    bool bind_memory(Op op, const BindMemoryReq& req);
+    bool create_image(const CreateImageReq& req, const ViewFormats& views, u64& out_handle);
     bool destroy_image(u64 device, u64 handle);
     bool get_image_memory_requirements(u64 device, u64 image, MemoryRequirementsPayload& out_req);
-    bool bind_image_memory(u64 device, u64 image, u64 memory, u64 offset);
     bool create_image_view(const CreateImageViewReq& req, u64& out_handle);
     bool destroy_image_view(u64 device, u64 handle);
     bool create_fence(u64 device, u32 flags, u64& out_handle);
@@ -69,33 +78,15 @@ public:
     bool queue_wait_idle(u64 device);
 
     // Offscreen render pass, framebuffer, pipeline, command buffer recording, and submit.
-    bool create_render_pass(const CreateRenderPassReq& req, u64& out_handle);
     bool destroy_render_pass(u64 device, u64 handle);
-    bool create_framebuffer(const CreateFramebufferReq& req, u64& out_handle);
     bool destroy_framebuffer(u64 device, u64 handle);
     bool create_pipeline_layout(u64 device, u64& out_handle);
-    bool create_pipeline_layout(const CreatePipelineLayoutReq& req, u64& out_handle);
     bool destroy_pipeline_layout(u64 device, u64 handle);
-    bool create_sampler(const CreateSamplerReq& req, u64& out_handle);
-    bool destroy_sampler(u64 device, u64 handle);
-    bool create_descriptor_set_layout(const CreateDescriptorSetLayoutReq& req, u64& out_handle);
-    bool destroy_descriptor_set_layout(u64 device, u64 handle);
-    bool create_descriptor_pool(const CreateDescriptorPoolReq& req, u64& out_handle);
-    bool destroy_descriptor_pool(u64 device, u64 handle);
-    bool reset_descriptor_pool(u64 device, u64 pool, u32 flags);
-    bool allocate_descriptor_set(u64 device, u64 pool, u64 set_layout, u64& out_handle);
-    bool free_descriptor_set(u64 device, u64 pool, u64 set);
-    bool update_descriptor_set(const UpdateDescriptorSetReq& req);
-    bool cmd_bind_descriptor_sets(const CmdBindDescriptorSetsReq& req);
-    bool cmd_copy_buffer_to_image(const CmdCopyBufferToImageReq& req);
-    bool cmd_image_memory_barrier(const CmdImageMemoryBarrierReq& req);
-    bool create_graphics_pipeline(const CreateGraphicsPipelineReq& req, u64& out_handle);
     bool destroy_pipeline(u64 device, u64 handle);
     bool allocate_command_buffer(u64 device, u64 pool, u32 level, u64& out_handle);
     bool free_command_buffer(u64 device, u64 handle);
     bool begin_command_buffer(u64 device, u64 cmd, u32 flags);
     bool end_command_buffer(u64 device, u64 cmd);
-    bool cmd_begin_render_pass(const CmdBeginRenderPassReq& req);
     bool cmd_end_render_pass(u64 device, u64 cmd);
     bool cmd_bind_pipeline(u64 device, u64 cmd, u64 pipeline, u32 bind_point);
     bool cmd_draw(const CmdDrawReq& req);
@@ -110,15 +101,6 @@ public:
     bool cmd_set_viewport(const CmdSetViewportReq& req);
     bool cmd_set_scissor(const CmdSetScissorReq& req);
 
-    // Win32 surface and swapchain lifecycle (offscreen-backed until window blit hook is wired).
-    bool create_win32_surface(u64 instance, u64 hwnd, u64& out_surface);
-    bool destroy_surface(u64 instance, u64 surface);
-    bool create_swapchain(const CreateSwapchainReq& req, u64& out_swapchain);
-    bool destroy_swapchain(u64 device, u64 swapchain);
-    bool get_swapchain_images(u64 device, u64 swapchain, std::vector<u64>& out_images);
-    bool acquire_next_image(const AcquireNextImageReq& req, u32& out_index);
-    bool queue_present(const QueuePresentReq& req);
-
     // Maps a page-aligned host-allocated memory FD (e.g. dma_buf / memfd) into guest memory.
     bool map_memory(u32 flags, u64 size, u32& out_id, u64& out_guest_addr);
 
@@ -131,6 +113,13 @@ public:
     const RingView& ring() const { return ring_; }
 
 private:
+    bool query_now(Op, const void*, u32, void*, u32, u32*);
+    void flush_writes_locked();
+    std::mutex writes_mu_;
+    std::atomic<bool> has_writes_{false};
+    std::shared_ptr<std::atomic<bool>> writes_failed_;
+    DescriptorReq pending_{};
+    std::vector<u8> writes_;
     EscapeFn escape_;
     Header* header_ = nullptr;
     RingView ring_{};

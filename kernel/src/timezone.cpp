@@ -1,6 +1,8 @@
 #include "timezone.hpp"
 
+#ifdef __ANDROID__
 #include <sys/system_properties.h>
+#endif
 
 #include <chrono>
 #include <cstdlib>
@@ -168,9 +170,13 @@ constexpr Places kPlaces[] = {
 std::string host_zone() {
     if (on_linux()) return linux_zone();
     if (const char* tz = std::getenv("TZ"); tz && *tz) return tz[0] == ':' ? tz + 1 : tz;
+#ifdef __ANDROID__
     char value[PROP_VALUE_MAX] = "";
     __system_property_get("persist.sys.timezone", value);
     return value;
+#else
+    return {};
+#endif
 }
 
 const char* zone_of(const std::string& place) {

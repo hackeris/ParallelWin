@@ -1,11 +1,8 @@
 // Font services: enumeration, metrics, character maps, table data, glyph bitmaps.
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <new>
 
 #include "../boot.hpp"
 #include "../fs.hpp"
@@ -96,7 +93,7 @@ NTSYS(NtGdiGetCharWidthW) {
     u64 chars = c.arg(3), out = c.arg(5);
     for (u32 i = 0; i < n; ++i) {
         u32 ch = chars ? gp<u16>(chars)[i] : first + i;
-        i32 w = flags & 8 ? f->glyph_by_id(static_cast<u16>(ch)).advance : f->advance(ch);
+        i32 w = flags & 8 ? f->advance_by_id(static_cast<u16>(ch)) : f->advance(ch);
         if (flags & 2) gp<i32>(out)[i] = w;
         else gp<float>(out)[i] = static_cast<float>(w);
     }
@@ -111,7 +108,8 @@ NTSYS(NtGdiGetCharABCWidthsW) {
     u64 chars = c.arg(3), out = c.arg(5);
     for (u32 i = 0; i < n; ++i) {
         u32 ch = chars ? gp<u16>(chars)[i] : first + i;
-        const Glyph& g = flags & 2 ? f->glyph_by_id(static_cast<u16>(ch)) : f->glyph(ch);
+        const u16 id = flags & 2 ? static_cast<u16>(ch) : f->glyph_id(ch);
+        const Glyph& g = f->glyph_by_id(id, false);
         // The bitmap has a pixel of margin on each side.
         i32 a = g.width ? g.left + 1 : 0, b = g.width ? std::max(1, g.width - 2) : g.advance;
         i32 v[3] = {a, b, g.advance - a - b};
@@ -130,9 +128,13 @@ NTSYS(NtGdiGetGlyphIndicesW) {
     u64 str = c.arg(1), out = c.arg(3);
     u32 n = c.arg32(2);
     if (!str || !out) return f->file->num_glyphs;
+    // GGI_MARK_NONEXISTING_GLYPHS asks about the selected face. A linked
+    // glyph can be drawn by GDI but has no index in this font's tables.
+    const bool mark = (c.arg32(4) & 1) != 0;
     for (u32 i = 0; i < n; ++i) {
-        u16 g = f->glyph_id(gp<char16_t>(str)[i], false);
-        gp<u16>(out)[i] = !g && (c.arg32(4) & 1) ? 0xFFFF : g;  // GGI_MARK_NONEXISTING_GLYPHS
+        const u16 ch = gp<char16_t>(str)[i];
+        const u16 g = mark ? f->file->glyph_index(ch) : f->glyph_id(ch, false);
+        gp<u16>(out)[i] = mark && (!g || g >= f->file->num_glyphs) ? 0xFFFF : g;
     }
     return n;
 }
@@ -214,27 +216,44 @@ NTSYS(NtGdiGetRealizationInfo) {
 
 // NtGdiGetFontFileInfo(instance, file index, FONT_FILE_INFO* {FILETIME, u64 size, WCHAR path[]}, size, *needed) -> error, 0 for none
 NTSYS(NtGdiGetFontFileInfo) {
-    auto& all = all_fonts();
-    u32 id = c.arg32(0) - 1;
+    const auto& all = all_fonts();
+    const u32 id = c.arg32(0) - 1;
     if (id >= all.size() || c.arg32(1)) return 87;  // ERROR_INVALID_PARAMETER
-    const std::u16string path = all[id]->path.starts_with(kFontInMemory) ? u"" : host_to_dos(all[id]->path);  // one in memory has no name
-    u64 need = 16 + path.size() * 2 + 2;
-    if (c.arg(4)) *gp<u64>(c.arg(4)) = need;
-    if (!c.arg(2) || c.arg(3) < need) return 122;  // ERROR_INSUFFICIENT_BUFFER
-    *gp<u64>(c.arg(2)) = all[id]->written;  // DirectWrite finds no file with another time
-    *gp<u64>(c.arg(2) + 8) = all[id]->size();
-    write_string(c.arg(2) + 16, static_cast<u32>(path.size() + 1), path);
+    const auto& file = *all[id];
+    // The client converts an NT name to a DOS name. Memory fonts have no file name.
+    std::u16string path = file.path.starts_with(kFontInMemory) ? u"" : host_to_dos(file.path);
+    if (!path.empty()) path.insert(0, u"\\??\\");
+    const u64 need = 16 + (path.size() + 1) * sizeof(char16_t);
+    auto& vm = AddressSpace::get();
+    if (u64 size = c.arg(4)) {
+        if (!vm.writable(size, programs_own(size) ? 4 : 8)) return 998;  // ERROR_NOACCESS
+        put_word(size, need);
+    }
+    const u64 out = c.arg(2);
+    if (!out || c.arg(3) < need) return 122;  // ERROR_INSUFFICIENT_BUFFER
+    if (!vm.writable(out, need)) return 998;
+    const u64 info[] = {file.written, file.size()};
+    std::memcpy(gp<void>(out), info, sizeof info);
+    std::memcpy(gp<void>(out + sizeof info), path.c_str(), need - sizeof info);
     return 0;
 }
 
 // NtGdiGetFontFileData(instance, file index, u64* offset, buffer, size) -> error, 0 for none
 NTSYS(NtGdiGetFontFileData) {
-    auto& all = all_fonts();
-    u32 id = c.arg32(0) - 1;
-    if (id >= all.size() || c.arg32(1)) return 87;  // ERROR_INVALID_PARAMETER
-    u64 off = *gp<u64>(c.arg(2)), n = c.arg(4);
-    if (off > all[id]->size() || n > all[id]->size() - off) return 87;  // ERROR_INVALID_PARAMETER
-    std::memcpy(gp<void>(c.arg(3)), all[id]->bytes() + off, n);
+    const auto& all = all_fonts();
+    const u32 id = c.arg32(0) - 1;
+    if (id >= all.size() || c.arg32(1)) return 87;
+    auto& vm = AddressSpace::get();
+    if (!vm.readable(c.arg(2), sizeof(u64))) return 998;
+    u64 offset;
+    std::memcpy(&offset, gp<void>(c.arg(2)), sizeof offset);
+    const u64 bytes = c.arg(4);
+    const auto& file = *all[id];
+    if (offset > file.size() || bytes > file.size() - offset) return 87;
+    if (bytes) {
+        if (!vm.writable(c.arg(3), bytes)) return 998;
+        std::memcpy(gp<void>(c.arg(3)), file.bytes() + offset, bytes);
+    }
     return 0;
 }
 
@@ -376,12 +395,12 @@ NTSYS(NtGdiGetGlyphOutline) {
     if (!d) return 0xFFFFFFFF;
     float kx, ky;
     world_scale(*d, kx, ky);
-    auto f = dc_font(*d, ky);  // in the device's units
+    auto f = dc_font(*d, ky * static_cast<float>(std::abs(d->page_y)));  // in the device's units
     if (!f) return 0xFFFFFFFF;
     u32 ch = c.arg32(1), fmt = c.arg32(2);
     const u16 glyph = fmt & 0x80 ? static_cast<u16>(ch) : f->glyph_id(ch);
-    const Glyph& g = f->glyph_by_id(glyph);
     fmt &= 0x7F;
+    const Glyph& g = f->glyph_by_id(glyph, fmt != 0 && fmt != 2 && fmt != 3);
     u32 w = static_cast<u32>(std::max(1, g.width)), h = static_cast<u32>(std::max(1, g.height));
     if (u64 gm = c.arg(3)) {
         *gp<u32>(gm) = w;
@@ -439,7 +458,7 @@ NTSYS(NtGdiEnumFonts) {
     std::vector<std::u16string> seen;
     bool ex = c.arg32(1) == 3;  // EnumFontFamiliesEx tells of every character set
     for (auto& f : all_fonts()) {
-        if (f->removed) continue;
+        if (f->removed || f->path.starts_with(kFontInMemory)) continue;
         std::u16string fam = upcase(f->family);
         if (want.empty()) {
             if (std::find(seen.begin(), seen.end(), fam) != seen.end()) continue;
@@ -549,19 +568,27 @@ NTSYS(NtGdiRemoveFontResourceW) {
     return any;
 }
 
-// (memory, bytes, design vector, its size, how many*) -> a handle: here the descriptor of a file in memory, which stays, as
-// the font's name in the lists.
+// AddFontMemResourceEx copies the bytes before returning. All faces of a
+// collection share that snapshot. An OHOS app can write its own memfd and
+// still be denied fstat on it, so do not turn these bytes into a file.
 NTSYS(NtGdiAddFontMemResourceEx) {
-    const u64 from = c.arg(0), size = c.arg32(1);
-    if (!size || !AddressSpace::get().readable(from, size)) return 0;
-    const int fd = static_cast<int>(syscall(SYS_memfd_create, "font", MFD_CLOEXEC));
-    if (fd < 0) return 0;
-    int n = pwrite(fd, gp<void>(from), size, 0) == static_cast<ssize_t>(size) ? add_fonts(std::string(kFontInMemory) + std::to_string(fd)) : 0;
-    if (c.arg(4)) *gp<u32>(c.arg(4)) = static_cast<u32>(n);
-    if (!n) return ::close(fd), 0;
-    return static_cast<u64>(fd) + 0x10000;
+    const u64 from = c.arg(0), count = c.arg(4);
+    const u32 size = c.arg32(1);
+    auto& vm = AddressSpace::get();
+    if (!size || !vm.readable(from, size) || !vm.writable(count, sizeof(u32))) return 0;
+    std::shared_ptr<u8[]> copy(new (std::nothrow) u8[size]);
+    if (!copy) return 0;
+    std::memcpy(copy.get(), gp<void>(from), size);
+    static std::atomic<u32> next{0x10000};
+    const u32 handle = next.fetch_add(1, std::memory_order_relaxed);
+    const int faces = add_fonts(std::string(kFontInMemory) + std::to_string(handle), std::move(copy), size);
+    *gp<u32>(count) = static_cast<u32>(faces);
+    return faces ? handle : 0;
 }
-NTSYS(NtGdiRemoveFontMemResourceEx) { return remove_fonts(std::string(kFontInMemory) + std::to_string(static_cast<i64>(c.arg(0)) - 0x10000)); }
+NTSYS(NtGdiRemoveFontMemResourceEx) {
+    return remove_fonts(std::string(kFontInMemory) + std::to_string(c.arg(0)));
+}
+
 
 // What GetFontResourceInfoW asks: (names, characters, files, bytes there are, bytes there would be*, buffer, what).
 NTSYS(NtGdiGetFontResourceInfoInternalW) {

@@ -392,6 +392,11 @@ UINT look_message() {
     return message;
 }
 
+UINT shutdown_message() {
+    static const UINT message = RegisterWindowMessageW(L"PntShutdown");
+    return message;
+}
+
 void bring(HWND w) {
     if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
     SetForegroundWindow(GetLastActivePopup(w));
@@ -565,6 +570,10 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         refresh();
         changed();
+        return 0;
+    }
+    if (const UINT shutdown = shutdown_message(); shutdown && msg == shutdown) {
+        if (HANDLE thread = ui::end_session(false)) CloseHandle(thread);
         return 0;
     }
     if (msg == look_message()) {

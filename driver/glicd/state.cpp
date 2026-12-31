@@ -9,15 +9,21 @@
 namespace gl {
 namespace {
 
-void APIENTRY Enable(GLenum what) { NEED(c); if (!sets_unit(*c, what, 1)) c->on[what] = true; if (what == GL_BLEND) for (bool& b : c->no_blend) b = false; }
-void APIENTRY Disable(GLenum what) { NEED(c); if (!sets_unit(*c, what, 0)) c->on[what] = false; }
+void toggle(GLenum what, bool on) {
+    NEED(c);
+    if (what == GL_BLEND) c->on.blend.fill(on);
+    else if (!sets_unit(*c, what, on)) c->on[what] = on;
+}
+void APIENTRY Enable(GLenum what) { toggle(what, true); }
+void APIENTRY Disable(GLenum what) { toggle(what, false); }
 GLboolean APIENTRY IsEnabled(GLenum what) { NEED(c) 0; return sets_unit(*c, what, -1) || c->enabled(what); }
 GLenum APIENTRY GetError() { NEED(c) GL_INVALID_OPERATION; return std::exchange(c->error, GLenum(GL_NO_ERROR)); }
 
 void APIENTRY ClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a) {
     NEED(c);
     const float v[] = {r, g, b, a};
-    for (int i = 0; i < 4; ++i) c->clear_color[i] = std::clamp(v[i], 0.f, 1.f);
+    // Normalized attachments clamp on write. Floating-point ones keep HDR values.
+    for (int i = 0; i < 4; ++i) c->clear_color[i] = v[i];
 }
 void APIENTRY ClearDepth(GLclampd v) { NEED(c); c->clear_depth = float(std::clamp(v, 0., 1.)); }
 void APIENTRY ClearStencil(GLint v) { NEED(c); c->clear_stencil = u_char(v); }
@@ -35,13 +41,16 @@ void each(GLenum what, GLuint i, bool on) {
     NEED(c);
     if (what != GL_BLEND) return c->fail(GL_INVALID_ENUM);
     if (i >= 8) return c->fail(GL_INVALID_VALUE);
-    if (!c->enabled(GL_BLEND)) for (bool& b : c->no_blend) b = true;
-    c->on[GL_BLEND] = true, c->no_blend[i] = !on;
-    c->on[GL_BLEND] = std::count(c->no_blend, c->no_blend + 8, false) != 0;
+    c->on.blend[i] = on;
 }
 void APIENTRY Enablei(GLenum what, GLuint i) { each(what, i, true); }
 void APIENTRY Disablei(GLenum what, GLuint i) { each(what, i, false); }
-GLboolean APIENTRY IsEnabledi(GLenum what, GLuint i) { NEED(c) 0; return what == GL_BLEND ? i < 8 && c->enabled(GL_BLEND) && !c->no_blend[i] : IsEnabled(what); }
+GLboolean APIENTRY IsEnabledi(GLenum what, GLuint i) {
+    NEED(c) 0;
+    if (what != GL_BLEND) return IsEnabled(what);
+    if (i >= c->on.blend.size()) return c->fail(GL_INVALID_VALUE), 0;
+    return c->on.blend[i];
+}
 void APIENTRY DepthMask(GLboolean v) { NEED(c); c->depth_mask = v; }
 
 void place(int* to, GLint x, GLint y, GLsizei w, GLsizei h) {
@@ -54,12 +63,45 @@ void APIENTRY Scissor(GLint x, GLint y, GLsizei w, GLsizei h) { NEED(c); place(c
 
 void APIENTRY Flush() {
     NEED(c);
+    if (c->old.building) return c->fail(GL_INVALID_OPERATION);
     Device& d = *Device::get();
     Lock l(d);
     if (!formats[c->format - 1].twice) c->surface->present(d);  // with one buffer this is when it shows
     d.context->Flush();
 }
-void APIENTRY Finish() { Flush(); }
+void APIENTRY Finish() {
+    NEED(c);
+    if (c->old.building) return c->fail(GL_INVALID_OPERATION);
+    Device& d = *Device::get();
+    {
+        Lock l(d);
+        if (!formats[c->format - 1].twice) c->surface->present(d);
+        // Flush submits work asynchronously. Use one private event per GL
+        // context so another thread can keep issuing work while we wait.
+        if (!c->finished) {
+            const D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT, 0};
+            if (FAILED(d.device->CreateQuery(&desc, c->finished.put()))) {
+                d.context->Flush();
+                return c->fail(GL_OUT_OF_MEMORY);
+            }
+        }
+        d.context->End(c->finished.get());
+        d.context->Flush();
+    }
+    for (unsigned polls = 0;; ++polls) {
+        {
+            Lock l(d);
+            const HRESULT hr = d.context->GetData(c->finished.get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (hr == S_OK) return;
+            if (hr != S_FALSE) {
+                c->finished.reset();
+                return c->fail(hr == E_OUTOFMEMORY ? GL_OUT_OF_MEMORY : GL_CONTEXT_LOST);
+            }
+        }
+        if (polls < 32) SwitchToThread();
+        else Sleep(1);
+    }
+}
 
 const char* const extensions[] = {
     "GL_ARB_multitexture", "GL_ARB_texture_env_add", "GL_ARB_texture_env_combine", "GL_EXT_texture_env_combine", "GL_ARB_texture_env_dot3", "GL_ARB_texture_cube_map",
@@ -68,6 +110,7 @@ const char* const extensions[] = {
     "GL_ARB_texture_float", "GL_ARB_texture_rg", "GL_ARB_texture_storage", "GL_ARB_texture_rectangle", "GL_ARB_texture_buffer_object", "GL_ARB_depth_texture", "GL_ARB_depth_buffer_float",
     "GL_EXT_texture_compression_s3tc", "GL_ARB_texture_compression_rgtc", "GL_ARB_texture_compression_bptc", "GL_EXT_texture_filter_anisotropic", "GL_EXT_texture_sRGB", "GL_EXT_texture_array",
     "GL_ARB_framebuffer_sRGB", "GL_ARB_half_float_vertex", "GL_ARB_half_float_pixel", "GL_ARB_pixel_buffer_object", "GL_ARB_map_buffer_range", "GL_ARB_copy_buffer", "GL_ARB_uniform_buffer_object",
+    "GL_ARB_base_instance", "GL_ARB_draw_indirect", "GL_ARB_multi_draw_indirect",
     "GL_ARB_draw_buffers", "GL_ARB_draw_instanced", "GL_ARB_instanced_arrays", "GL_ARB_draw_elements_base_vertex", "GL_ARB_sampler_objects", "GL_ARB_sync", "GL_ARB_occlusion_query", "GL_ARB_occlusion_query2",
     "GL_ARB_timer_query", "GL_ARB_blend_func_extended", "GL_ARB_texture_swizzle", "GL_EXT_texture_swizzle", "GL_ARB_texture_multisample", "GL_ARB_point_sprite", "GL_ARB_seamless_cube_map", "GL_ARB_explicit_attrib_location", "GL_ARB_vertex_type_2_10_10_10_rev", "GL_ARB_depth_clamp", "GL_EXT_texture_mirror_clamp"};
 constexpr int extension_count = sizeof extensions / sizeof *extensions;
@@ -124,6 +167,8 @@ int value(Context& c, GLenum what, double* v) {
     case GL_POINT_FADE_THRESHOLD_SIZE: return *v = 1, 1;
     case GL_POINT_SPRITE_COORD_ORIGIN: return *v = GL_UPPER_LEFT, 1;
     case GL_PRIMITIVE_RESTART_INDEX: return *v = c.restart, 1;
+    case GL_PROVOKING_VERTEX: return *v = c.provoking, 1;
+    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return *v = 0, 1;
     case GL_NUM_EXTENSIONS: return *v = extension_count, 1;
     case GL_CURRENT_PROGRAM: return *v = c.program_name, 1;
     case GL_VERTEX_ARRAY_BINDING: return *v = c.array_name, 1;
@@ -146,6 +191,7 @@ int value(Context& c, GLenum what, double* v) {
     case GL_DRAW_FRAMEBUFFER_BINDING: return *v = c.draw_name, 1;
     case GL_READ_FRAMEBUFFER_BINDING: return *v = c.read_name, 1;
     case GL_RENDERBUFFER_BINDING: return *v = c.renderbuffer_name, 1;
+    case GL_DRAW_INDIRECT_BUFFER_BINDING: return *v = name_of(c, c.bound[GL_DRAW_INDIRECT_BUFFER]), 1;
     case GL_ARRAY_BUFFER_BINDING: return *v = name_of(c, c.bound[GL_ARRAY_BUFFER]), 1;
     case GL_ELEMENT_ARRAY_BUFFER_BINDING: return *v = name_of(c, c.array->elements), 1;
     case GL_UNIFORM_BUFFER_BINDING: return *v = name_of(c, c.bound[GL_UNIFORM_BUFFER]), 1;
@@ -203,7 +249,7 @@ int value(Context& c, GLenum what, double* v) {
         {GL_TEXTURE_BINDING_2D_ARRAY, 5}, {GL_TEXTURE_BINDING_RECTANGLE, 6}, {GL_TEXTURE_BINDING_BUFFER, 7}, {GL_TEXTURE_BINDING_2D_MULTISAMPLE, 8}, {GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY, 9}};
     for (auto& t : textures) if (t.what == what) return *v = c.units[c.unit].name[t.slot], 1;
     if (const int n = old_value(c, what, v)) return n;
-    if (auto i = c.on.find(what); i != c.on.end()) return *v = i->second, 1;
+    if (const auto* flag = c.on.find(what)) return *v = *flag, 1;
     say("[pntgl] glGet: %04x is not known", what);
     return c.fail(GL_INVALID_ENUM), 0;
 }
@@ -262,7 +308,10 @@ const GLubyte* APIENTRY GetStringi(GLenum what, GLuint i) {
 void APIENTRY GetInteger64v(GLenum what, GLint64* to) { get(what, to); }
 void APIENTRY GetIntegeri_v(GLenum what, GLuint i, GLint* to) {
     NEED(c);
-    if (what == GL_UNIFORM_BUFFER_BINDING && i < 36) *to = GLint(name_of(*c, c->uniform_ranges[i].buffer));
+    if (what == GL_BLEND) {
+        if (i >= c->on.blend.size()) return c->fail(GL_INVALID_VALUE);
+        *to = c->on.blend[i];
+    } else if (what == GL_UNIFORM_BUFFER_BINDING && i < 36) *to = GLint(name_of(*c, c->uniform_ranges[i].buffer));
     else if (what == GL_UNIFORM_BUFFER_START && i < 36) *to = GLint(c->uniform_ranges[i].offset);
     else if (what == GL_UNIFORM_BUFFER_SIZE && i < 36) *to = GLint(c->uniform_ranges[i].size);
     else if (what == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING && i < 4) *to = GLint(name_of(*c, c->feedback_ranges[i].buffer));
@@ -278,8 +327,19 @@ void APIENTRY GetMultisamplefv(GLenum, GLuint i, GLfloat* to) {  // Direct3D's p
     if (i >= 4) return c->fail(GL_INVALID_VALUE);
     to[0] = at[i][0], to[1] = at[i][1];
 }
-void APIENTRY GetBooleani_v(GLenum what, GLuint i, GLboolean* to) { NEED(c); if (what == GL_COLOR_WRITEMASK && i < 8) for (int k = 0; k < 4; ++k) to[k] = c->color_mask[i][k]; else c->fail(GL_INVALID_ENUM); }
-void APIENTRY ProvokingVertex(GLenum) {}
+void APIENTRY GetBooleani_v(GLenum what, GLuint i, GLboolean* to) {
+    NEED(c);
+    if (what != GL_BLEND && what != GL_COLOR_WRITEMASK) return c->fail(GL_INVALID_ENUM);
+    if (i >= c->on.blend.size()) return c->fail(GL_INVALID_VALUE);
+    if (what == GL_BLEND) *to = c->on.blend[i];
+    else for (int k = 0; k < 4; ++k) to[k] = c->color_mask[i][k];
+}
+void APIENTRY ProvokingVertex(GLenum mode) {
+    NEED(c);
+    if (c->old.building) return c->fail(GL_INVALID_OPERATION);
+    if (mode != GL_FIRST_VERTEX_CONVENTION && mode != GL_LAST_VERTEX_CONVENTION) return c->fail(GL_INVALID_ENUM);
+    c->provoking = mode;
+}
 void APIENTRY ClampColor(GLenum, GLenum) {}
 void APIENTRY SampleCoverage(GLfloat, GLboolean) {}
 void APIENTRY PointParameteri(GLenum, GLint) {}

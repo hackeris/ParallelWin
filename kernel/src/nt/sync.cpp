@@ -147,6 +147,9 @@ static NTSTATUS create_named(Call& c, u64 handle_out, u32 access, u64 attrs, Obj
     if (path.empty()) {
         if (open_only) return st::OBJECT_PATH_SYNTAX_BAD;
         obj = make();
+        // The owner may exit while another thread waits on an unnamed
+        // mutex too. Track it in the same lifetime list as a named one.
+        if (type == ObjType::Mutant) ke::share(obj);
     } else {
         std::lock_guard lk(wait_mutex());
         ke::Guard g;
@@ -282,6 +285,33 @@ NTSYS(NtOpenMutant) {
                                 [] { return std::shared_ptr<Mutant>(); }, true);
 }
 
+NTSYS(NtQueryMutant) {
+    struct Basic {
+        i32 count;
+        u8 owned, abandoned;
+        u16 pad;
+    };
+    const u32 kind = c.arg32(1);
+    if (kind > 1) return st::INVALID_INFO_CLASS;
+    const u32 size = kind == 0 ? sizeof(Basic) : sizeof(ClientId);
+    if (c.arg32(3) < size) return st::INFO_LENGTH_MISMATCH;
+    auto& as = AddressSpace::get();
+    if (!as.writable(c.arg(2), size) || (c.arg(4) && !as.writable(c.arg(4), sizeof(u32))))
+        return st::ACCESS_VIOLATION;
+    NTSTATUS s;
+    auto m = ref_as<Mutant>(c.arg(0), ObjType::Mutant, s);
+    if (!m) return s;
+    std::lock_guard lk(wait_mutex());
+    ke::Guard g;
+    const u64 owner = m->owner_now();
+    if (kind == 0)
+        *gp<Basic>(c.arg(2)) = {1 - static_cast<i32>(m->depth()), owner == c.th->tid, m->was_abandoned(), 0};
+    else
+        *gp<ClientId>(c.arg(2)) = {owner ? ke::process_of_thread(owner) : 0, owner};
+    if (c.arg(4)) *gp<u32>(c.arg(4)) = size;
+    return st::SUCCESS;
+}
+
 NTSYS(NtReleaseMutant) {
     NTSTATUS s;
     auto m = ref_as<Mutant>(c.arg(0), ObjType::Mutant, s);
@@ -392,8 +422,34 @@ static NTSTATUS wait_objects(Call& c, const std::vector<std::shared_ptr<Object>>
             me->alerted = false;
             return st::ALERTED;
         }
-        NTSTATUS result;
-        if (take_signaled(objs, all, me, result)) return result;
+        bool shared = false;
+        for (auto& o : objs) shared |= o->cell != nullptr;
+        std::optional<ke::Guard> g;
+        if (shared) g.emplace();  // looking and taking are one step for every process
+        auto ready = [&](Object* o) { return !o->waitable() || o->signaled(me); };
+        // Read abandonment and acquire under the same locks. WaitAll must
+        // leave every object alone until the whole set is ready.
+        auto take = [&](Object* o) {
+            const bool abandoned = o->type == ObjType::Mutant && static_cast<Mutant*>(o)->was_abandoned();
+            o->consume(me);
+            return abandoned ? st::ABANDONED : st::SUCCESS;
+        };
+        if (all) {
+            bool ok = true;
+            for (auto& o : objs) ok = ok && ready(o.get());
+            if (ok) {
+                NTSTATUS status = st::SUCCESS;
+                for (auto& o : objs) status |= take(o.get());
+                return status;
+            }
+        } else {
+            for (size_t i = 0; i < objs.size(); ++i) {
+                if (ready(objs[i].get())) {
+                    return take(objs[i].get()) + static_cast<NTSTATUS>(i);
+                }
+            }
+        }
+        g.reset();
         if (timed) {
             if (Clock::now() >= deadline) return st::TIMEOUT;
             waiter.wait(lk, &deadline);

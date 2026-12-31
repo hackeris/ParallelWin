@@ -36,13 +36,18 @@ enum Op : u32 {
     OpAtomicCompareExchange = 230, OpAtomicIAdd = 234, OpAtomicISub = 235, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238,
     OpAtomicUMax = 239, OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248,
     OpPhi = 245, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
-    OpDemoteToHelperInvocation = 5380,
+    OpColorAttachmentReadEXT = 4160, OpDemoteToHelperInvocation = 5380,
 };
-enum Storage : u32 { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7, StorageBuffer = 12 };
+enum Storage : u32 {
+    UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7,
+    PushConstant = 9, StorageBuffer = 12, TileImageEXT = 4172
+};
+constexpr u32 kInputAttachment = 40, kDimSubpassData = 6;
+constexpr u32 kTileImageColorReadAccessEXT = 4166, kDimTileImageDataEXT = 4173;
 enum Decoration : u32 {
     Block = 2, ArrayStride = 6, BuiltIn = 11, NoPerspective = 13, Flat = 14, Patch = 15, Centroid = 16, Sample = 17, NonWritable = 24,
     NonReadable = 25, Stream = 29, Location = 30, Component = 31, Index = 32, Binding = 33, DescriptorSet = 34, Offset = 35, XfbBuffer = 36,
-    XfbStride = 37, Coherent = 23, NoContraction = 42,
+    XfbStride = 37, Coherent = 23, NoContraction = 42, InputAttachmentIndex = 43,
 };
 enum BuiltInValue : u32 {
     BPosition = 0, BPointSize = 1, BClipDistance = 3, BCullDistance = 4, BPrimitiveId = 7, BInvocationId = 8, BLayer = 9, BViewportIndex = 10,
@@ -52,7 +57,8 @@ enum BuiltInValue : u32 {
 };
 enum Glsl : u32 {
     Trunc = 3, RoundEven = 2, FAbs = 4, Floor = 8, Ceil = 9, Fract = 10, Sin = 13, Cos = 14, Exp2 = 29, Log2 = 30, Sqrt = 31,
-    InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41, SMax = 42, Fma = 50, PackHalf2x16 = 58, UnpackHalf2x16 = 62, FindILsb = 73,
+    InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41, SMax = 42, Fma = 50, PackSnorm4x8 = 54, PackUnorm4x8 = 55,
+    PackHalf2x16 = 58, UnpackHalf2x16 = 62, UnpackSnorm4x8 = 63, UnpackUnorm4x8 = 64, FindILsb = 73,
     FindSMsb = 74, FindUMsb = 75, InterpolateAtCentroid = 76, InterpolateAtSample = 77, InterpolateAtOffset = 78, NMin = 79, NMax = 80,
     NClamp = 81,
 };
@@ -90,10 +96,10 @@ public:
     u32 splat(u32 scalar, u32 t, u32 n) { return n == 1 ? scalar : constant(t, std::vector<u32>(n, scalar)); }
     u32 null(u32 t) { return unique(OpConstantNull, t, {}); }
     // A struct or array type of its own, for decorations that must not be shared.
-    u32 own_type(Op op, const std::vector<u32>& a) {
+    u32 own_type(Op op, std::initializer_list<u32> a) {
         u32 r = id();
         std::vector<u32> w{r};
-        w.insert(w.end(), a.begin(), a.end());
+        w.insert(w.end(), a);
         put(types_, op, w);
         return r;
     }

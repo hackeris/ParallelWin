@@ -2,14 +2,15 @@
 
 #include <algorithm>
 #include <array>
-#include <optional>
 
 #include "spirv.hpp"
 
 namespace dxbc {
 namespace {
 
-bool g_check_buffers = false, g_kill = false, g_work = false, g_no_clip = false, g_no_cull = false, g_no_geometry = false, g_one_viewport = false;
+bool g_pack_cube_reference = false;
+bool g_block_distances = false;
+bool g_check_buffers = false, g_kill = false, g_work = false, g_no_clip = false, g_no_cull = false;
 u32 g_view_bits = 27;
 
 using namespace spv;
@@ -50,8 +51,6 @@ enum Name : u32 {
     N_QUAD_U0, N_QUAD_V0, N_QUAD_U1, N_QUAD_V1, N_QUAD_IN_U, N_QUAD_IN_V, N_TRI_U, N_TRI_V, N_TRI_W, N_TRI_IN, N_LINE_DETAIL, N_LINE_DENSITY,
 };
 
-inline bool is_distance(u32 name) { return name == N_CLIP || name == N_CULL; }  // the next stage may read these as well
-
 enum T : u8 { F, I, U };  // how an instruction reads or writes its registers
 
 struct Index {
@@ -79,16 +78,11 @@ struct Failure {
 
 class Translator {
 public:
-    // With a module of someone else's, this shader is a part of what is made there: see merge().
-    Translator(const u32* code, u32 words, const Key& key, u32 set, Info& info, Module* in = nullptr)
-        : m_(in ? *in : own_), inner_(in), code_(code), end_(words), key_(key), set_(set), info_(info) {}
+    Translator(const u32* code, u32 words, const Key& key, u32 set, Info& info) : code_(code), end_(words), key_(key), set_(set), info_(info) {}
 
     std::vector<u32> run() {
-        body();
-        return entry();
-    }
-    void body() {
         stage_ = Stage(code_[0] >> 16);
+        if (!key_.gs_xfb_block) declare_stream_out();
         info_ = {};
         info_.stage = stage_;
         end_ = std::min(end_, code_[1]);
@@ -97,12 +91,13 @@ public:
         at_ = 2;
         while (at_ < end_) instruction();
         close_function();
+        return entry();
     }
 
+    std::string error;
+
 private:
-    Module own_;
-    Module& m_;
-    const bool inner_;
+    Module m_;
     const u32* code_;
     u32 end_, at_ = 0;
     const Key& key_;
@@ -119,7 +114,9 @@ private:
         u32 parts = 1;  // of a typed buffer
         u32 counter = 0;
     };
-    std::map<u32, u32> cbs_, samplers_;
+    std::map<u32, Resource> shadow_cubes_;
+    std::map<u32, u32> cbs_, samplers_, white_;
+    u32 constant_limits_ = 0;
     std::map<u32, Resource> srvs_, uavs_, groups_;
     std::map<u32, u32> uav_use_;  // 1 read, 2 atomic, 4 its counter
     u32 icb_ = 0;
@@ -135,7 +132,7 @@ private:
         u32 mode = 0;         // interpolation
         struct System { u32 name, mask; };
         std::vector<System> system;
-        bool plain = false;   // it goes from stage to stage, too: for its other components, or as a distance
+        bool plain = false;   // it has other components too, that go from stage to stage
     };
     std::map<u32, Reg> in_, out_, pc_;  // pc: patch constants
     u32 in_array_ = 0, out_array_ = 0;
@@ -186,7 +183,6 @@ private:
     }
 
     void prescan() {
-        if (inner_ && stage_ == Stage::Geometry) index_in_ = true;  // its inputs are in an array of ours
         for (u32 at = 2; at < end_; at += length(at)) {
             u32 op = opcode(code_[at]);
             if (op == CALL || op == CALLC || op == LABEL) calls_ = true;
@@ -364,7 +360,25 @@ private:
         Storage storage = Private;
         T t = F;
         u32 value = 0;    // or this scalar, in every component
+        u32 in_range = 0; // zero the result of a read outside the visible window
     };
+
+    // Only the bounded shader variant needs a limits table. Its contents
+    // may change on each draw without creating a variant per window size.
+    u32 constant_limit(u32 i) {
+        if (!constant_limits_) {
+            const u32 a = m_.own_type(OpTypeArray, {m_.uint(4), m_.cu(4)});
+            m_.decorate(a, ArrayStride, {16});
+            const u32 block = m_.own_type(OpTypeStruct, {a});
+            m_.decorate(block, Block);
+            m_.decorate_member(block, 0, Offset, {0});
+            constant_limits_ = m_.global(Uniform, block);
+            slot(Kind::ConstantLimits, Buffer, 0, kConstantLimits, constant_limits_);
+        }
+        const u32 p = m_.op(OpAccessChain, m_.pointer(Uniform, m_.uint()),
+                            {constant_limits_, m_.cu(0), m_.cu(i / 4), m_.cu(i % 4)});
+        return m_.op(OpLoad, m_.uint(), {p});
+    }
 
     u32 patch_vertex(const Index& x) { return index(x); }
 
@@ -385,14 +399,23 @@ private:
         case CONSTANT_BUFFER: {
             auto it = cbs_.find(o.idx[0].imm);
             if (it == cbs_.end()) fail("a constant buffer that was not declared");
-            chain(it->second, Uniform, {m_.cu(0), index(o.idx[1])});
+            u32 at = index(o.idx[1]);
+            if (key_.limit_constants) {
+                const u32 i = o.idx[0].imm;
+                u32 n = constant_limit(i);
+                if (o.idx[1].relative) n = m_.glsl(UMin, m_.uint(), {n, m_.cu(info_.constants[i])});
+                p.in_range = m_.op(OpULessThan, m_.bool_(), {at, n});
+                // Never issue a speculative read into a neighbouring allocation.
+                at = m_.op(OpSelect, m_.uint(), {p.in_range, at, m_.cu(0)});
+            }
+            chain(it->second, Uniform, {m_.cu(0), at});
             return p;
         }
         case IMMEDIATE_CONSTANT_BUFFER: chain(icb_, Private, {index(o.idx[0])}); return p;
         case INPUT:
         case INPUT_CONTROL_POINT: {
             if (o.dims == 2) {  // [vertex][register]
-                if (o.idx[1].relative || inner_) {
+                if (o.idx[1].relative) {
                     if (!in_array_) fail("indexed inputs");
                     chain(in_array_, Private, {index(o.idx[0]), index(o.idx[1])});
                     return p;
@@ -425,7 +448,11 @@ private:
                 return p;
             }
             Reg& r = output(o.idx[0].imm);
-            if (stage_ == Stage::Hull) chain(r.link, Output, {invocation()});
+            if (stage_ == Stage::Hull && g_block_distances) {
+                if (!r.var) r.var = m_.global(Private, m_.f32(4), m_.null(m_.f32(4)));
+                p.pointer = r.var;
+                p.storage = Private;
+            } else if (stage_ == Stage::Hull) chain(r.link, Output, {invocation()});
             else p.pointer = r.var, p.storage = r.storage;
             return p;
         }
@@ -483,6 +510,11 @@ private:
                 }
             }
             v = as(v, have, t, n);
+            if (p.in_range) {
+                u32 valid = p.in_range;
+                if (n != 1) valid = m_.op(OpCompositeConstruct, m_.bool_(n), std::vector<u32>(n, valid));
+                v = m_.op(OpSelect, type(t, n), {valid, v, m_.null(type(t, n))});
+            }
         }
         if (o.abs) v = m_.glsl(FAbs, type(F, n), {t == F ? v : as(v, t, F, n)}), v = as(v, F, t, n);
         if (o.neg) v = t == F ? m_.op(OpFNegate, type(F, n), {v}) : m_.op(OpSNegate, type(t, n), {v});
@@ -539,11 +571,27 @@ private:
         }
         return v;
     }
+    u32 blend_push_ = 0, subpass_image_ = 0;
+    u32 blend_argument(u32 i) {
+        if (!blend_push_) {
+            const u32 block = m_.own_type(OpTypeStruct, {m_.f32(4), m_.uint(), m_.uint(), m_.uint()});
+            m_.decorate(block, Block);
+            m_.decorate_member(block, 0, Offset, {0});
+            m_.decorate_member(block, 1, Offset, {16});
+            m_.decorate_member(block, 2, Offset, {20});
+            m_.decorate_member(block, 3, Offset, {24});
+            blend_push_ = m_.global(PushConstant, block);
+        }
+        const u32 type = i ? m_.uint() : m_.f32(4);
+        const u32 address = m_.op(OpAccessChain, m_.pointer(PushConstant, type), {blend_push_, m_.cu(i)});
+        return m_.op(OpLoad, type, {address});
+    }
+
     u32 builtin_uint(u32 b) {
-        if (inner_ && b == BPrimitiveId) return get(primitive_);
-        if (inner_ && b == BInvocationId) return get(copy_);
+        if (b == BPrimitiveId && stage_ == Stage::Pixel && key_.tile_blend.subpass)
+            return blend_argument(1);  // pre-split primitive number, per instance
         u32 v = builtin(b, Input, m_.sint(), true);
-        if (b == BPrimitiveId && stage_ == Stage::Pixel) m_.cap(g_no_geometry ? 3 : 2);  // Geometry, or Tessellation: either will do
+        if (b == BPrimitiveId && stage_ == Stage::Pixel) m_.cap(2);  // Geometry
         return m_.op(OpBitcast, m_.uint(), {m_.op(OpLoad, m_.sint(), {v})});
     }
     u32 invocation() { return builtin_uint(BInvocationId); }
@@ -559,7 +607,7 @@ private:
         if (r.var || r.link) return r;
         T t = stage_ == Stage::Vertex && i < 32 ? T(key_.in[i] == 1 ? U : key_.in[i] == 2 ? I : F) : F;
         r.link_type = t;
-        if (inner_) {
+        if ((key_.zero_inputs & (1u << (i & 31))) || key_.stepped.contains(i)) {
             r.var = m_.global(Private, m_.f32(4));
             return r;
         }
@@ -571,7 +619,7 @@ private:
             info_.inputs |= 1u << (i & 31);
             if (stage_ == Stage::Pixel) interpolation(r.link, r.mode);
         }
-        if (r.system.empty() && t == F && !index_in_) {
+        if (r.system.empty() && t == F && !index_in_ && !(key_.opaque_inputs & (1u << (i & 31)))) {
             r.var = r.link;
             r.storage = Input;
         } else if (!arrayed_input()) {
@@ -596,17 +644,10 @@ private:
         r.link_type = t;
         for (auto& s : r.system)
             if (s.name == N_CLIP) info_.clip[i & 31] |= s.mask;
-            else if (s.name == N_LAYER || s.name == N_VIEWPORT) info_.layers = true;
-        if (inner_) {
-            r.var = m_.global(Private, m_.f32(4), m_.null(m_.f32(4)));
-            if (!draws_) return r;
-            r.link = m_.global(Output, m_.f32(4));
-            m_.decorate(r.link, Location, {i});
-            info_.outputs |= 1u << (i & 31);
-            return r;
-        }
-        bool linked = r.system.empty() || r.plain || key_.link_all || stage_ == Stage::Hull;
-        if (linked) {
+        bool linked = r.system.empty() || r.plain || (g_no_clip && info_.clip[i & 31]) || key_.link_all || stage_ == Stage::Hull;
+        const bool tile_output = stage_ == Stage::Pixel && i < 2 &&
+                                 (key_.tile_blend.enabled() || key_.second_rgb || key_.second_alpha);
+        if (linked && !(tile_output && i == 1)) {
             u32 ty = type(t, 4);
             if (stage_ == Stage::Hull) ty = m_.array(ty, std::max(out_points_, 1u));
             r.link = m_.global(Output, ty);
@@ -620,7 +661,8 @@ private:
             info_.outputs |= 1u << (i & 31);
         }
         if (stage_ == Stage::Hull) return r;
-        bool direct = r.system.empty() && t == F && !index_out_ && key_.so.empty();
+        const bool packed = stage_ == Stage::Pixel && i < 8 && ((key_.snorm8 | key_.alpha_in_red) & (1u << i));
+        bool direct = !packed && !tile_output && r.system.empty() && t == F && !index_out_ && key_.so.empty();
         if (direct) {
             r.var = r.link;
             r.storage = Output;
@@ -651,6 +693,156 @@ private:
         return m_.op(OpLoad, m_.f32(), {q});
     }
 
+    // An indirect argument buffer can be written by an earlier dispatch.
+    // Load it with the same queue visibility as the DrawIndirect command.
+    // BaseVertex (or firstVertex) is always the word before firstInstance.
+    u32 arguments_ = 0, first_instance_ = 0;
+    std::map<u32, u32> instance_buffers_;
+    u32 read_word(u32 buffer, u32 index) {
+        const auto at = m_.op(OpAccessChain, m_.pointer(StorageBuffer, m_.uint()), {buffer, m_.cu(0), index});
+        return m_.op(OpLoad, m_.uint(), {at});
+    }
+    u32 draw_parameter(bool vertex) {
+        if (!arguments_) {
+            arguments_ = m_.global(StorageBuffer, words_block(true));
+            slot(Kind::Arguments, Buffer, 0, kArguments, arguments_);
+        }
+        if (vertex) return read_word(arguments_, m_.cu(key_.first_instance - 1));
+        if (!first_instance_) first_instance_ = read_word(arguments_, m_.cu(key_.first_instance));
+        return first_instance_;
+    }
+
+    // Fetch attributes that exceed the host's divisor, location or
+    // binding limits. VertexIndex already includes the signed BaseVertex.
+    // For a nonunit divisor add the base *after* dividing the relative ID.
+    // Use aligned storage-buffer words even for byte and half-word inputs.
+    u32 stepped_attribute(u32 reg, const SteppedInput& e) {
+        if (!e.bytes) return m_.null(m_.f32(4));
+        auto& buffer = instance_buffers_[e.slot];
+        if (!buffer) {
+            buffer = m_.global(StorageBuffer, words_block(true));
+            slot(Kind::Instance, Buffer, e.slot, kInstances, buffer);
+        }
+        const auto u = m_.uint(), f = m_.f32();
+        const bool direct = e.per_vertex || e.step == 1;
+        if (!direct && !first_instance_) {
+            if (key_.first_instance) draw_parameter(false);
+            else {
+                m_.cap(4427);  // DrawParameters
+                const auto base = m_.op(OpLoad, m_.sint(), {builtin(BBaseInstance, Input, m_.sint())});
+                first_instance_ = m_.op(OpBitcast, u, {base});
+                // A dual-source list may be issued one primitive at a time.
+                // Subtract its per-issue offset to keep the original base.
+                if (key_.list_offsets)
+                    first_instance_ = m_.op(OpISub, u, {first_instance_, m_.op(OpBitcast, u, {blend_argument(3)})});
+            }
+        }
+        const u32 first = first_instance_;
+        u32 index = first;
+        if (direct) {
+            const u32 id = builtin(e.per_vertex ? BVertexIndex : BInstanceIndex, Input, m_.sint());
+            index = m_.op(OpBitcast, u, {m_.op(OpLoad, m_.sint(), {id})});
+        } else if (e.step) {
+            const auto instance = m_.op(OpBitcast, u, {m_.op(OpLoad, m_.sint(), {builtin(BInstanceIndex, Input, m_.sint())})});
+            const auto relative = m_.op(OpISub, u, {instance, first});
+            index = m_.op(OpIAdd, u, {first, m_.op(OpUDiv, u, {relative, m_.cu(e.step)})});
+        }
+        const auto words = m_.op(OpArrayLength, u, {buffer, 0});
+        u32 address = m_.cu(e.offset), valid = 0;
+        if (e.stride) {
+            const auto bytes = m_.op(OpShiftLeftLogical, u, {words, m_.cu(2)});
+            const auto room = m_.op(OpISub, u, {bytes, m_.cu(e.offset + e.bytes + e.padding)});
+            const auto last = m_.op(OpUDiv, u, {room, m_.cu(e.stride)});
+            valid = m_.op(OpULessThanEqual, m_.bool_(), {index, last});
+            if (!direct && e.step) valid = m_.op(OpLogicalAnd, m_.bool_(), {valid, m_.op(OpUGreaterThanEqual, m_.bool_(), {index, first})});
+            const auto safe = m_.op(OpSelect, u, {valid, index, m_.cu(0)});
+            address = m_.op(OpIAdd, u, {address, m_.op(OpIMul, u, {safe, m_.cu(e.stride)})});
+        }
+        const auto start = m_.op(OpShiftRightLogical, u, {address, m_.cu(2)});
+        u32 data[4]{};
+        for (u32 i = 0; i * 4 < e.bytes; ++i) {
+            const auto at = i ? m_.op(OpIAdd, u, {start, m_.cu(i)}) : start;
+            auto value = read_word(buffer, at);
+            if ((e.offset | e.stride) & 3) {
+                const auto shift = m_.op(OpIMul, u, {m_.op(OpBitwiseAnd, u, {address, m_.cu(3)}), m_.cu(8)});
+                value = m_.op(OpShiftRightLogical, u, {value, shift});
+                if (e.bytes > 1 && (e.bytes > 2 || ((e.stride | e.offset) & 1))) {
+                    const auto next = m_.op(OpIAdd, u, {at, m_.cu(1)});
+                    const auto has_next = m_.op(OpULessThan, m_.bool_(), {next, words});
+                    const auto hi = read_word(buffer, m_.op(OpSelect, u, {has_next, next, at}));
+                    const auto right = m_.op(OpISub, u, {m_.cu(32), shift});
+                    const auto high = m_.op(OpShiftLeftLogical, u, {hi, m_.op(OpBitwiseAnd, u, {right, m_.cu(31)})});
+                    const auto moved = m_.op(OpINotEqual, m_.bool_(), {shift, m_.cu(0)});
+                    value = m_.op(OpBitwiseOr, u, {value, m_.op(OpSelect, u, {moved, high, m_.cu(0)})});
+                }
+            }
+            data[i] = value;
+        }
+        const auto format = e.format;
+        const bool packed = format >= 23 && format <= 26;
+        const bool half = format == 10 || format == 34 || format == 54;
+        const bool snorm = format == 13 || format == 31 || format == 37 || format == 51 || format == 58 || format == 63;
+        const bool bgra = format == 87 || format == 88 || format == 90 || format == 92;
+        const bool xrgb = format == 88 || format == 92;
+        const u32 width = (format >= 27 && format <= 32) || (format >= 48 && format <= 52) || (format >= 60 && format <= 64) || bgra ? 8 :
+                          (format >= 9 && format <= 14) || (format >= 33 && format <= 38) || (format >= 53 && format <= 59) ? 16 : 32;
+        const bool integer = key_.in[reg] != 0;
+        const bool sign = key_.in[reg] == 2 || snorm;
+        const u32 channels = packed ? (format == 26 ? 3 : 4) : e.bytes * 8 / width;
+        u32 values[] = {m_.cf(0), m_.cf(0), m_.cf(0), integer ? float_bits(1) : m_.cf(1)};
+        for (u32 i = 0; i < channels; ++i) {
+            if (xrgb && i == 3) continue;
+            const u32 at = packed ? i * (format == 26 ? 11 : 10) : i * width;
+            const u32 bits = !packed ? width : format == 26 ? (i == 2 ? 10 : 11) : (i == 3 ? 2 : 10);
+            u32 v = data[at / 32];
+            if (bits == 32) v = m_.op(OpBitcast, f, {v});
+            else {
+                if (sign) v = m_.op(OpBitcast, m_.sint(), {v});
+                v = m_.op(sign ? OpBitFieldSExtract : OpBitFieldUExtract, sign ? m_.sint() : u,
+                          {v, m_.cu(at % 32), m_.cu(bits)});
+                if (integer) v = m_.op(OpBitcast, f, {v});
+                else if (half || format == 26) {
+                    // R11G11B10_FLOAT has the half exponent and no sign bit.
+                    if (!half) v = m_.op(OpShiftLeftLogical, u, {v, m_.cu(15 - bits)});
+                    v = part(m_.glsl(UnpackHalf2x16, m_.f32(2), {v}), 0, F);
+                } else {
+                    const auto scale = m_.cf(1.f / float((1u << (bits - u32(sign))) - 1u));
+                    v = m_.op(OpFMul, f, {m_.op(sign ? OpConvertSToF : OpConvertUToF, f, {v}), scale});
+                    if (sign) v = m_.glsl(NMax, f, {v, m_.cf(-1.f)});
+                }
+            }
+            values[bgra && i < 3 ? 2 - i : i] = v;
+        }
+        const auto vec = m_.f32(4);
+        const auto result = m_.op(OpCompositeConstruct, vec, {values[0], values[1], values[2], values[3]});
+        return valid ? m_.op(OpSelect, vec, {m_.op(OpCompositeConstruct, m_.bool_(4), {valid, valid, valid, valid}), result, m_.null(vec)}) : result;
+    }
+
+    // The Maleoon tessellator bisects a four-corner quad along the
+    // other diagonal. Rotate the domain by a quarter turn to preserve
+    // winding, including when a GS consumes the two triangles. A patch
+    // with additional vertices must keep its original coordinates.
+    u32 unit_quad_coordinates(u32 coord) {
+        u32 unit = 0;
+        const u32 f = m_.f32(), one = m_.cf(1);
+        for (auto side : {BTessLevelOuter, BTessLevelInner}) {
+            const u32 n = side == BTessLevelOuter ? 4 : 2;
+            const u32 type = m_.array(f, n);
+            const u32 levels = builtin(side, Input, type);
+            m_.decorate(levels, Patch);
+            const u32 values = m_.op(OpLoad, type, {levels});
+            for (u32 i = 0; i < n; ++i) {
+                const u32 level = m_.op(OpCompositeExtract, f, {values, i});
+                const u32 single = m_.op(OpFOrdGreaterThanEqual, m_.bool_(), {one, level});
+                unit = unit ? m_.op(OpLogicalAnd, m_.bool_(), {unit, single}) : single;
+            }
+        }
+        const u32 u = part(coord, 0, F), v = part(coord, 1, F);
+        const u32 x = m_.op(OpSelect, f, {unit, v, u});
+        const u32 y = m_.op(OpSelect, f, {unit, m_.op(OpFSub, f, {one, u}), v});
+        return m_.op(OpCompositeConstruct, m_.f32(3), {x, y, part(coord, 2, F)});
+    }
+
     void load_inputs() {
         if (arrayed_input()) {
             if (in_array_)
@@ -664,8 +856,17 @@ private:
         }
         for (auto& [i, r] : in_) {
             if (arrayed_input()) break;
+            if (key_.zero_inputs & (1u << (i & 31))) m_.put(OpStore, {r.var, m_.null(m_.f32(4))});
+            else if (!key_.stepped.empty()) {
+                const auto e = key_.stepped.find(i);
+                if (e != key_.stepped.end()) m_.put(OpStore, {r.var, stepped_attribute(i, e->second)});
+            }
             if (r.link && r.var != r.link) {
                 u32 v = m_.op(OpLoad, type(T(r.link_type), 4), {r.link});
+                // Vulkan fetches BGRX as BGRA. The X byte need not be
+                // initialized and must not leak into the vertex alpha.
+                if (key_.opaque_inputs & (1u << (i & 31)))
+                    v = m_.op(OpCompositeInsert, m_.f32(4), {m_.cf(1), v, 3});
                 m_.put(OpStore, {r.var, as(v, T(r.link_type), F, 4)});
             }
             for (auto& s : r.system) {
@@ -681,15 +882,17 @@ private:
                 }
                 case N_VERTEX_ID:
                 case N_INSTANCE_ID: {
-                    if (inner_) {
-                        one(get(s.name == N_VERTEX_ID ? number_ : instances_));
-                        break;
-                    }
                     bool vertex = s.name == N_VERTEX_ID;
-                    m_.cap(4427);  // DrawParameters
+                    if (!key_.first_instance) m_.cap(4427);  // DrawParameters
                     u32 a = m_.op(OpLoad, m_.sint(), {builtin(vertex ? BVertexIndex : BInstanceIndex, Input, m_.sint())});
-                    u32 b = m_.op(OpLoad, m_.sint(), {builtin(vertex ? BBaseVertex : BBaseInstance, Input, m_.sint())});
-                    one(m_.op(OpISub, m_.sint(), {a, b}));
+                    u32 b = key_.first_instance ? m_.op(OpBitcast, m_.sint(), {draw_parameter(vertex)})
+                                                : m_.op(OpLoad, m_.sint(), {builtin(vertex ? BBaseVertex : BBaseInstance, Input, m_.sint())});
+                    u32 id = m_.op(OpISub, m_.sint(), {a, b});
+                    if (key_.list_offsets) {
+                        const u32 offset = m_.op(OpBitcast, m_.sint(), {blend_argument(vertex ? 2 : 3)});
+                        id = m_.op(OpIAdd, m_.sint(), {id, offset});
+                    }
+                    one(id);
                     break;
                 }
                 case N_PRIMITIVE_ID: one(builtin_uint(BPrimitiveId)); break;
@@ -698,10 +901,17 @@ private:
                     one(builtin_uint(BSampleId));
                     break;
                 case N_LAYER:
-                    m_.cap(g_no_geometry ? 69 : 2);
+                    m_.cap(2);
                     one(builtin_uint(BLayer));
                     break;
                 case N_VIEWPORT:
+                    // A flat register already contains the index. With no
+                    // producer Direct3D always selects viewport zero.
+                    if (key_.viewport_input == 2) continue;
+                    if (key_.viewport_input == 1) {
+                        one(m_.cu(0));
+                        break;
+                    }
                     m_.cap(57);  // MultiViewport
                     one(builtin_uint(BViewportIndex));
                     break;
@@ -711,7 +921,7 @@ private:
                     break;
                 }
                 case N_CLIP:
-                case N_CULL: continue;  // they came with the register
+                case N_CULL: continue;  // the rasterizer has used them
                 default: fail("system value " + std::to_string(s.name) + " as an input");
                 }
                 u32 k = 0;
@@ -734,38 +944,241 @@ private:
         for (auto& [t, var] : special_) {
             u32 b = t == INPUT_THREAD_ID ? BGlobalInvocationId : t == INPUT_THREAD_GROUP_ID ? BWorkgroupId : t == INPUT_THREAD_ID_IN_GROUP ? BLocalInvocationId : BTessCoord;
             u32 v;
-            if (b == BTessCoord) v = m_.op(OpLoad, m_.f32(3), {builtin(b, Input, m_.f32(3))});
+            if (b == BTessCoord) {
+                v = m_.op(OpLoad, m_.f32(3), {builtin(b, Input, m_.f32(3))});
+                if (key_.rotate_unit_quad && tess_domain_ == 3) v = unit_quad_coordinates(v);
+            }
             else v = m_.op(OpBitcast, m_.f32(3), {m_.op(OpLoad, m_.uint(3), {builtin(b, Input, m_.uint(3))})});
             m_.put(OpStore, {var, m_.op(OpCompositeConstruct, m_.f32(4), {v, m_.cf(0)})});
         }
     }
 
-    // A vertex with distances has them in one block with its position, like GLSL's gl_PerVertex. As variables of their own Adreno's driver
-    // (730, 512.615) takes no notice of them, and nothing is clipped or culled.
-    u32 per_vertex_ = 0;
-    void declare_per_vertex(u32 clip, u32 cull) {
-        std::vector<u32> types{m_.f32(4)}, names{BPosition};
-        if (clip) m_.cap(32), types.push_back(m_.array(m_.f32(), clip)), names.push_back(BClipDistance);
-        if (cull) m_.cap(33), types.push_back(m_.array(m_.f32(), cull)), names.push_back(BCullDistance);
-        const u32 block = m_.own_type(OpTypeStruct, types);
-        m_.decorate(block, Block);
-        for (u32 i = 0; i < names.size(); ++i) m_.decorate_member(block, i, BuiltIn, {names[i]});
-        per_vertex_ = m_.global(Output, block);
-    }
-    u32 position() {
-        return per_vertex_ ? m_.op(OpAccessChain, m_.pointer(Output, m_.f32(4)), {per_vertex_, m_.cu(0)}) : builtin(BPosition, Output, m_.f32(4));
+    // Copies the output registers to where Vulkan looks for them: at the end, or for each vertex emitted.
+    std::vector<u32> clip_, cull_;  // variables' sizes are known once all is declared
+    u32 weighted_source(u32 source) {
+        const u32 vec = m_.f32(4), zero = m_.null(vec), one = m_.splat(m_.cf(1), vec, 4);
+        const auto it = out_.find(1);
+        u32 second = it == out_.end() ? zero : m_.op(OpLoad, vec, {it->second.var});
+        if (key_.second_unorm) {
+            source = m_.glsl(NClamp, vec, {source, zero, one});
+            second = m_.glsl(NClamp, vec, {second, zero, one});
+        }
+        const auto factor = [&](u32 f) {
+            if (!f) return one;
+            u32 weight = f < 16 ? source : second;
+            if (f < 16 || f >= 18) weight = m_.op(OpVectorShuffle, vec, {weight, weight, 3, 3, 3, 3});
+            return (f == 6 || f == 17 || f == 19) ? m_.op(OpFSub, vec, {one, weight}) : weight;
+        };
+        u32 scale = m_.op(OpVectorShuffle, vec, {factor(key_.second_rgb), factor(key_.second_alpha), 0, 1, 2, 7});
+        return m_.op(OpFMul, vec, {source, scale});
     }
 
-    // Copies the output registers to where Vulkan looks for them: at the end, or for each vertex emitted.
+    u32 blend_with_tile(u32 source) {
+        const u32 vec = m_.f32(4);
+        const u32 zero = m_.null(vec);
+        const u32 one = m_.splat(m_.cf(1), vec, 4);
+        u32 dest;
+        if (key_.tile_blend.subpass) {
+            m_.cap(kInputAttachment);
+            const u32 image = m_.type(OpTypeImage, {m_.f32(), kDimSubpassData, 0, 0, 0, 2, 0});
+            if (!subpass_image_) {
+                subpass_image_ = m_.global(UniformConstant, image);
+                m_.decorate(subpass_image_, InputAttachmentIndex, {0});
+                slot(Kind::InputAttachment, Tex2D, 0, kAttachment, subpass_image_);
+            }
+            const u32 tile = m_.op(OpLoad, image, {subpass_image_});
+            dest = m_.op(OpImageRead, vec, {tile, m_.null(m_.sint(2))});
+        } else {
+            m_.cap(kTileImageColorReadAccessEXT);
+            m_.ext("SPV_EXT_shader_tile_image");
+            const u32 image = m_.type(OpTypeImage, {m_.f32(), kDimTileImageDataEXT, 0, 0, 0, 2, 0});
+            const u32 tile = m_.global(TileImageEXT, image);
+            m_.decorate(tile, Location, {0});
+            dest = m_.op(OpColorAttachmentReadEXT, vec, {m_.op(OpLoad, image, {tile})});
+        }
+        const auto second_output = out_.find(1);
+        const u32 weight = second_output == out_.end() ? zero : m_.op(OpLoad, vec, {second_output->second.var});
+
+        const bool signed_target = key_.snorm8 & 1;
+        if (signed_target)
+            dest = m_.glsl(UnpackSnorm4x8, vec, {m_.glsl(PackUnorm4x8, m_.uint(), {dest})});
+        const u32 low = signed_target ? m_.splat(m_.cf(-1.f), vec, 4) : zero;
+        const auto clamp = [&](u32 v) { return m_.glsl(NClamp, vec, {v, low, one}); };
+        source = clamp(source);
+        const u32 second = clamp(weight);
+        u32 blend_constant = 0;
+        const auto constant = [&] {
+            if (!blend_constant) blend_constant = clamp(blend_argument(0));
+            return blend_constant;
+        };
+        const auto alpha = [&](u32 v) { return m_.op(OpVectorShuffle, vec, {v, v, 3, 3, 3, 3}); };
+        const auto inverse = [&](u32 v) { return m_.op(OpFSub, vec, {one, v}); };
+        const auto factor = [&](u32 f) -> u32 {
+            switch (f) {
+            case 1: return zero;
+            case 2: return one;
+            case 3: return source;
+            case 4: return inverse(source);
+            case 5: return alpha(source);
+            case 6: return inverse(alpha(source));
+            case 7: return alpha(dest);
+            case 8: return inverse(alpha(dest));
+            case 9: return dest;
+            case 10: return inverse(dest);
+            case 11: {
+                u32 rgb = m_.glsl(NMin, vec, {alpha(source), inverse(alpha(dest))});
+                return m_.op(OpVectorShuffle, vec, {rgb, one, 0, 1, 2, 7});
+            }
+            case 14: return constant();
+            case 15: return inverse(constant());
+            case 16: return second;
+            case 17: return inverse(second);
+            case 18: return alpha(second);
+            case 19: return inverse(alpha(second));
+            default: return one;
+            }
+        };
+        const auto apply = [&](u32 sf, u32 df, u32 op) {
+            if (op == 4 || op == 5) return m_.glsl(op == 4 ? NMin : NMax, vec, {source, dest});
+            const u32 s = m_.op(OpFMul, vec, {source, factor(sf)});
+            const u32 d = m_.op(OpFMul, vec, {dest, factor(df)});
+            if (op == 2) return m_.op(OpFSub, vec, {s, d});
+            if (op == 3) return m_.op(OpFSub, vec, {d, s});
+            return m_.op(OpFAdd, vec, {s, d});
+        };
+        const auto& blend = key_.tile_blend;
+        const u32 rgb = apply(blend.src, blend.dst, blend.op);
+        const u32 a = apply(blend.src_alpha, blend.dst_alpha, blend.op_alpha);
+        return m_.op(OpVectorShuffle, vec, {rgb, a, 0, 1, 2, 7});
+    }
+
+    // On Maleoon, clip and cull distances must be members of the
+    // per-vertex interface. Keep each built-in's array length. Distances
+    // emulated in the fragment shader stay in their original locations.
+    u32 vertex_output_ = 0, vertex_type_ = 0;
+    // A standalone PointSize may alias Position on the 916.
+    bool block_point() const { return g_block_distances && key_.gs_point_size && gs_out_ == 1; }
+    void vertex_block(u32 clip, u32 cull) {
+        if (vertex_output_) return;
+        const auto pos = m_.f32(4);
+        if (block_point()) {
+            const auto point = m_.f32();
+            if (clip && cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, point, clip, cull});
+            else if (clip || cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, point, clip ? clip : cull});
+            else vertex_type_ = m_.own_type(OpTypeStruct, {pos, point});
+            m_.decorate_member(vertex_type_, 1, BuiltIn, {BPointSize});
+        } else if (clip && cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, clip, cull});
+        else if (clip || cull) vertex_type_ = m_.own_type(OpTypeStruct, {pos, clip ? clip : cull});
+        else vertex_type_ = m_.own_type(OpTypeStruct, {pos});
+        m_.decorate(vertex_type_, Block);
+        m_.decorate_member(vertex_type_, 0, BuiltIn, {BPosition});
+        u32 member = block_point() ? 2 : 1;
+        if (clip) m_.decorate_member(vertex_type_, member++, BuiltIn, {BClipDistance});
+        if (cull) m_.decorate_member(vertex_type_, member, BuiltIn, {BCullDistance});
+        vertex_output_ = m_.global(Output, vertex_type_);
+    }
+    u32 position_var() {
+        if (key_.gs_xfb_block && !vertex_output_) vertex_block(0, 0);
+        return vertex_output_ ? vertex_output_ : builtin(BPosition, Output, m_.f32(4));
+    }
+    u32 position_target() {
+        const u32 v = position_var();
+        if (!vertex_type_) return v;
+        return m_.op(OpAccessChain, m_.pointer(Output, m_.f32(4)), {v, m_.cu(0)});
+    }
+    void xfb_offset(u32 v, u32 at) {
+        // XfbBuffer and XfbStride apply to the block. Offset selects
+        // the captured member, never the whole block and member together.
+        if (v == vertex_output_) m_.decorate_member(vertex_type_, 0, Offset, {at});
+        else m_.decorate(v, Offset, {at});
+    }
+    u32 viewport_table_ = 0, viewport_reg_ = 0, viewport_component_ = 0;
+
+    // Transform vertices into one physical viewport. The logical clipping
+    // rectangle must still be applied in the original homogeneous space.
+    // In particular, a triangle overhanging one view must not draw into
+    // its neighbour. Keep the original registers for stream output.
+    u32 viewport_position(u32 pos, u32 clip_n) {
+        const u32 vec = m_.f32(4), f = m_.f32();
+        if (!viewport_table_) {
+            const u32 a = m_.own_type(OpTypeArray, {vec, m_.cu(3 * 16)});
+            m_.decorate(a, ArrayStride, {16});
+            const u32 block = m_.own_type(OpTypeStruct, {a});
+            m_.decorate(block, Block);
+            m_.decorate_member(block, 0, Offset, {0});
+            viewport_table_ = m_.global(Uniform, block);
+            slot(Kind::Viewports, Buffer, 0, kViewports, viewport_table_);
+        }
+        u32 reg = out_.at(viewport_reg_).var;
+        if (out_array_) reg = m_.op(OpAccessChain, m_.pointer(Private, vec), {out_array_, m_.cu(viewport_reg_)});
+        const u32 index = m_.op(OpBitcast, m_.uint(), {get_component(reg, Private, viewport_component_)});
+        const u32 in_range = m_.op(OpULessThan, m_.bool_(), {index, m_.cu(16)});
+        const u32 safe = m_.op(OpSelect, m_.uint(), {in_range, index, m_.cu(0)});
+        const u32 base = m_.op(OpIMul, m_.uint(), {safe, m_.cu(3)});
+        const auto row = [&](u32 i) {
+            const u32 at = i ? m_.op(OpIAdd, m_.uint(), {base, m_.cu(i)}) : base;
+            const u32 p = m_.op(OpAccessChain, m_.pointer(Uniform, vec), {viewport_table_, m_.cu(0), at});
+            return m_.op(OpLoad, vec, {p});
+        };
+        const u32 scale = row(0), bias = row(1), rect = row(2);
+        const u32 x = part(pos, 0, F), y = part(pos, 1, F), z = part(pos, 2, F), w = part(pos, 3, F);
+        const u32 edge = m_.op(OpVectorTimesScalar, vec, {rect, w});
+        const u32 type = m_.array(f, clip_n);
+        const u32 array = vertex_output_
+            ? m_.op(OpAccessChain, m_.pointer(Output, type), {vertex_output_, m_.cu(1 + u32(block_point()))})
+            : builtin(BClipDistance, Output, type);
+        m_.cap(32); // ClipDistance
+        u32 first = clip_n - (key_.viewport_depth_clip ? 6u : 4u);
+        const auto clip = [&](u32 distance) {
+            const u32 p = m_.op(OpAccessChain, m_.pointer(Output, f), {array, m_.cu(first++)});
+            m_.put(OpStore, {p, distance});
+        };
+        clip(m_.op(OpFSub, f, {x, part(edge, 0, F)}));
+        clip(m_.op(OpFSub, f, {part(edge, 1, F), x}));
+        clip(m_.op(OpFSub, f, {y, part(edge, 2, F)}));
+        clip(m_.op(OpFSub, f, {part(edge, 3, F), y}));
+        if (key_.viewport_depth_clip) {
+            clip(z);
+            clip(m_.op(OpFSub, f, {w, z}));
+        }
+        const u32 scaled = m_.op(OpFMul, vec, {pos, scale});
+        return m_.op(OpFAdd, vec, {scaled, m_.op(OpVectorTimesScalar, vec, {bias, w})});
+    }
+
+    u32 declaration_stream_ = 0;
+    bool declared_so_ = false;
     void store_outputs() {
         if (stage_ == Stage::Hull) return;
-        for (auto& [i, r] : out_) output(i);  // a geometry shader may emit a vertex before it has written to all of them
-        u32 distances[2] = {}, at[2] = {};  // how many there are that clip and that cull, and how many of them are stored
-        for (auto& [i, r] : out_)
-            for (auto& s : r.system)
-                if (is_distance(s.name) && !(s.name == N_CLIP ? g_no_clip : g_no_cull)) distances[s.name == N_CULL] += count(s.mask);
-        if (!per_vertex_ && (distances[0] || distances[1])) declare_per_vertex(distances[0], distances[1]);
-        for (auto& [i, r] : out_) {
+        u32 clip_n = 0, cull_n = 0, clip = 0, cull = 0;
+        for (const auto& [i, r] : out_)
+            for (const auto& s : r.system) {
+                if (s.name == N_CLIP) clip_n += count(s.mask);
+                if (s.name == N_CULL) cull_n += count(s.mask);
+            }
+        if (info_.remaps_viewport) {
+            clip_n += key_.viewport_depth_clip ? 6u : 4u;
+            if (clip_n + cull_n > key_.viewport_planes) fail("viewport remap exceeds the clip distance limit");
+        }
+        if (!key_.feedback_only && g_block_distances && !vertex_output_ && ((!g_no_clip && clip_n) || (!g_no_cull && cull_n))) {
+            vertex_block(!g_no_clip && clip_n ? m_.array(m_.f32(), clip_n) : 0,
+                         !g_no_cull && cull_n ? m_.array(m_.f32(), cull_n) : 0);
+        }
+        if (key_.gs_xfb_block && !declared_so_) {
+            // The DXBC output declarations identify the register carrying
+            // Position. They are complete by the first emit.
+            declare_stream_out();
+            declared_so_ = true;
+        }
+        if (key_.gs_point_size && gs_out_ == 1) {
+            m_.cap(24);  // GeometryPointSize
+            if (block_point() && !vertex_output_) vertex_block(0, 0);
+            const u32 point = block_point() ? m_.op(OpAccessChain, m_.pointer(Output, m_.f32()), {vertex_output_, m_.cu(1)})
+                                            : builtin(BPointSize, Output, m_.f32());
+            m_.put(OpStore, {point, m_.cf(1.f)});
+        }
+        for (auto& register_entry : out_) {
+            const auto i = register_entry.first;
+            auto& r = register_entry.second;
             u32 value = 0;
             auto whole = [&] {
                 if (value) return value;
@@ -778,21 +1191,36 @@ private:
                 (void)st;
                 return value = m_.op(OpLoad, m_.f32(4), {from});
             };
-            if (r.link && (r.link != r.var || out_array_)) m_.put(OpStore, {r.link, as(whole(), F, T(r.link_type), 4)});
+            if (key_.single_coverage && !i && r.link && !info_.writes_coverage) {
+                // Some GPUs ignore alpha-to-coverage when multisampling is
+                // off. Quantize the original alpha before blending and
+                // packing, including on targets which do not store alpha.
+                if (!mask_) mask_ = builtin(BSampleMask, Output, m_.array(m_.sint(), 1));
+                u32 keep = m_.op(OpFOrdGreaterThanEqual, m_.bool_(), {part(whole(), 3, F), m_.cf(0.5f)});
+                u32 bits = m_.op(OpSelect, m_.sint(), {keep, m_.ci(1), m_.ci(0)});
+                u32 at = m_.op(OpAccessChain, m_.pointer(Output, m_.sint()), {mask_, m_.cu(0)});
+                m_.put(OpStore, {at, bits});
+            }
+            if (r.link && (r.link != r.var || out_array_)) {
+                u32 value = i == 0 && key_.tile_blend.enabled() ? blend_with_tile(whole()) : whole();
+                if (i == 0 && (key_.second_rgb || key_.second_alpha)) value = weighted_source(value);
+                if (stage_ == Stage::Pixel && i < 8 && (key_.alpha_in_red & (1u << i)))
+                    value = m_.op(OpCompositeInsert, m_.f32(4), {part(value, 3, F), value, 0});
+                if (stage_ == Stage::Pixel && i < 8 && (key_.snorm8 & (1u << i)))
+                    value = m_.glsl(UnpackUnorm4x8, m_.f32(4), {m_.glsl(PackSnorm4x8, m_.uint(), {value})});
+                m_.put(OpStore, {r.link, as(value, F, T(r.link_type), 4)});
+            }
             for (auto& s : r.system) {
                 switch (s.name) {
-                case N_POSITION: m_.put(OpStore, {position(), whole()}); break;
+                case N_POSITION:
+                    m_.put(OpStore, {position_target(), info_.remaps_viewport ? viewport_position(whole(), clip_n) : whole()});
+                    break;
                 case N_LAYER:
                 case N_VIEWPORT: {
-                    if (s.name == N_VIEWPORT && g_one_viewport) break;
-                    if (stage_ != Stage::Geometry || inner_) {
-                        if (g_spirv >= 0x00010500) {
-                            m_.cap(s.name == N_LAYER ? 69 : 70);  // ShaderLayer, ShaderViewportIndex
-                        } else {
-                            if (!layers_) m_.ext("SPV_EXT_shader_viewport_index_layer");
-                            layers_ = true;
-                            m_.cap(5254);
-                        }
+                    if (s.name == N_VIEWPORT && (key_.viewport_planes || key_.link_all)) break;
+                    if (stage_ != Stage::Geometry) {
+                        m_.ext("SPV_EXT_shader_viewport_index_layer");
+                        m_.cap(5254);
                     } else {
                         m_.cap(s.name == N_LAYER ? 2 : 57);
                     }
@@ -802,15 +1230,19 @@ private:
                 }
                 case N_CLIP:
                 case N_CULL: {
-                    const bool cull = s.name == N_CULL;
-                    if (!distances[cull]) break;
-                    const u32 member = cull && distances[0] ? 2 : 1;
+                    bool is_clip = s.name == N_CLIP;
+                    if (key_.feedback_only || (is_clip ? g_no_clip : g_no_cull)) break;
+                    m_.cap(is_clip ? 32 : 33);
+                    const auto type = m_.array(m_.f32(), is_clip ? clip_n : cull_n);
+                    const u32 member = (is_clip || g_no_clip || !clip_n ? 1 : 2) + u32(block_point());
+                    u32 var = vertex_output_ ? m_.op(OpAccessChain, m_.pointer(Output, type), {vertex_output_, m_.cu(member)})
+                                         : builtin(is_clip ? BClipDistance : BCullDistance, Output, type);
+                    u32& at = is_clip ? clip : cull;
                     for (u32 c = 0; c < 4; ++c)
-                        if (s.mask >> c & 1) m_.put(OpStore, {m_.op(OpAccessChain, m_.pointer(Output, m_.f32()), {per_vertex_, m_.cu(member), m_.cu(at[cull]++)}), part(whole(), c, F)});
+                        if (s.mask >> c & 1) m_.put(OpStore, {m_.op(OpAccessChain, m_.pointer(Output, m_.f32()), {var, m_.cu(at++)}), part(whole(), c, F)});
                     break;
                 }
                 case N_PRIMITIVE_ID:
-                    if (inner_) break;  // the pixel shader takes it from the register
                     m_.put(OpStore, {builtin(BPrimitiveId, Output, m_.sint()), m_.op(OpBitcast, m_.sint(), {part(whole(), u32(__builtin_ctz(s.mask)), F)})});
                     break;
                 default: break;  // tessellation factors have their own place
@@ -828,21 +1260,80 @@ private:
     void declare_stream_out() {
         if (key_.so.empty()) return;
         m_.cap(53);  // TransformFeedback
-        if (stage_ != Stage::Geometry || true) m_.mode(11);  // Xfb
-        u32 at = 16;
+        m_.mode(11);  // Xfb
+        // The 916 driver can overwrite Position if a component output
+        // is declared after the per-vertex Xfb block. Declare the block
+        // last, retaining every application-specified offset and stride.
+        const StreamOut* position = nullptr;
+        u32 used = 0;
+        // The application can itself use high locations. For extra
+        // geometry outputs, reserve every link declared in the DXBC,
+        // including ones first written after an earlier EmitVertex.
+        u32 at = key_.gs_xfb_block ? 1 : 16;
         for (auto& s : key_.so) {
             if (s.reg == 0xFF) continue;
-            u32 v = m_.global(Output, m_.f32(s.count));
-            m_.decorate(v, Location, {at++});
+            u32 v = 0;
+            // Capture each complete stream-0 register in place once.
+            // Repeated and partial declarations need independent offsets.
+            if (key_.gs_xfb_block && !s.stream && !s.first && s.count == 4 &&
+                s.reg < 32 && !(used & (1u << s.reg)) && out_.contains(s.reg)) {
+                auto& r = output(s.reg);
+                if (r.system.empty()) v = r.link;
+                else if (r.system.size() == 1 && r.system[0].name == N_POSITION) {
+                    position = &s;
+                    used |= 1u << s.reg;
+                    continue;
+                }
+                if (v) used |= 1u << s.reg;
+            }
+            if (!v) {
+                v = m_.global(Output, m_.f32(s.count));
+                if (key_.gs_xfb_block) {
+                    while (out_.contains(at)) {
+                        const auto& reg = out_.at(at);
+                        if (!reg.link && !reg.plain && !reg.system.empty() && !key_.link_all && !g_no_clip) break;
+                        ++at;
+                    }
+                }
+                m_.decorate(v, Location, {at++});
+                so_.push_back({v, s});
+            }
             m_.decorate(v, XfbBuffer, {s.slot});
             m_.decorate(v, XfbStride, {key_.so_stride[s.slot]});
-            m_.decorate(v, Offset, {s.offset});
+            xfb_offset(v, s.offset);
             if (s.stream) m_.decorate(v, Stream, {s.stream});
-            so_.push_back({v, s});
+        }
+        if (position) {
+            const auto v = position_var();
+            m_.decorate(v, XfbBuffer, {position->slot});
+            m_.decorate(v, XfbStride, {key_.so_stride[position->slot]});
+            xfb_offset(v, position->offset);
         }
     }
 
     // ---- the entry point ----
+
+    // Instrument only a variant used during a statistics query. Count
+    // executions before the application can discard a fragment. Helpers
+    // have no side effects on the storage buffer. The host may not support
+    // 64-bit shader integers, so carry into the second word on overflow.
+    void count_pixel() {
+        const u32 buffer = m_.global(StorageBuffer, words_block(false));
+        slot(Kind::Statistics, Buffer, 0, kStatistics, buffer);
+        auto increment = [&](u32 word) {
+            const auto at = m_.op(OpAccessChain, m_.pointer(StorageBuffer, m_.uint()), {buffer, m_.cu(0), m_.cu(word)});
+            return m_.op(OpAtomicIAdd, m_.uint(), {at, m_.cu(1), m_.cu(0), m_.cu(1)});
+        };
+        const auto low = increment(0);
+        const auto carry = m_.op(OpIEqual, m_.bool_(), {low, m_.cu(~0u)});
+        const auto high = m_.id(), done = m_.id();
+        m_.put(OpSelectionMerge, {done, 0});
+        m_.put(OpBranchConditional, {carry, high, done});
+        m_.label(high);
+        increment(1);
+        m_.put(OpBranch, {done});
+        m_.label(done);
+    }
 
     std::vector<u32> entry() {
         static constexpr u32 kModels[] = {4, 0, 3, 1, 2, 5};  // Fragment, Vertex, Geometry, TessellationControl, TessellationEvaluation, GLCompute
@@ -863,6 +1354,7 @@ private:
         u32 fn = m_.id(), v = m_.void_();
         m_.put(OpFunction, {v, fn, 0, m_.type(OpTypeFunction, {v})});
         m_.label(m_.id());
+        if (key_.count_pixels) count_pixel();
         load_inputs();
         if (stage_ == Stage::Hull) {
             hull_entry();
@@ -874,6 +1366,23 @@ private:
         m_.put(OpReturn, {});
         m_.put(OpFunctionEnd, {});
         modes();
+        if (stage_ == Stage::Geometry) {
+            info_.gs_instances = gs_instances_;
+            info_.max_vertices = gs_max_;
+            info_.output_arity = gs_out_ == 1 ? 1 : gs_out_ == 3 ? 2 : 3;
+        } else if (stage_ == Stage::Hull) {
+            info_.output_arity = tess_out_ == 1 ? 1 : tess_out_ == 2 ? 2 : 3;
+        }
+        if (key_.capture_position) {
+            // Capture the actual pre-clip output on GPUs without vertex
+            // storage writes. No new shader output location is consumed.
+            const auto position = position_var();
+            m_.cap(53);  // TransformFeedback
+            m_.mode(11);  // Xfb
+            m_.decorate(position, XfbBuffer, {0});
+            m_.decorate(position, XfbStride, {16});
+            xfb_offset(position, 0);
+        }
         return m_.finish(kModels[int(stage_)], fn);
     }
 
@@ -902,6 +1411,17 @@ private:
                 control = true;
                 m_.op(OpFunctionCall, v, {p.fn});
             }
+        if (control && g_block_distances) {
+            // Commit each HS output as a full control-point vector. A
+            // component store into the varying array can lose the point
+            // index on Maleoon and broadcast one value across the patch.
+            const u32 me = invocation();
+            for (auto& [i, r] : out_) {
+                if (!r.var) continue;
+                const u32 dst = m_.op(OpAccessChain, m_.pointer(Output, m_.f32(4)), {r.link, me});
+                m_.put(OpStore, {dst, m_.op(OpLoad, m_.f32(4), {r.var})});
+            }
+        }
         if (!control)  // the control points go through as they are, and the bytecode does not say which registers they have
             for (u32 i = 0; i < 32; ++i) {
                 if (!(key_.pass >> i & 1)) continue;
@@ -980,161 +1500,17 @@ private:
         }
         // Partitioning, winding and output primitive belong to the hull shader in Direct3D; Vulkan takes them from either stage.
         if (stage_ == Stage::Hull) {
-            m_.mode(tess_part_ == 3 ? 2 : tess_part_ == 4 ? 3 : 1);
+            // D3D encodes fractional odd before even. SPIR-V enumerates
+            // SpacingFractionalEven (2) before SpacingFractionalOdd (3).
+            const bool odd = tess_part_ == 3, even = tess_part_ == 4;
+            m_.mode(even ? 2 : odd ? 3 : 1);
             m_.mode(tess_out_ == 3 ? 4 : 5);  // clockwise triangles: with y down it is the same winding
             if (tess_out_ == 1) m_.mode(10);
+            // Fractional-even spacing never has a one-segment edge.
+            info_.unit_quad_possible = tess_domain_ == 3 && !even && tess_out_ >= 3;
             info_.control_points = out_points_;
         }
     }
-
-    // ---- two shaders in one ----
-    // For a GPU without geometry shaders. The vertex shader and the geometry shader become functions of one vertex shader. It is drawn with
-    // as many vertices as the geometry shader can put out, for each primitive; each of them runs the vertex shader for all vertices of the
-    // primitive, which it fetches itself, then the geometry shader, and keeps the one that it is: a corner of the n-th triangle, line or point.
-    // As a compute shader the same writes down all that comes out, for stream output on a GPU without transform feedback.
-
-    bool draws_ = false, layers_ = false;  // draws_: the outputs go to the rasterizer
-    u32 number_ = 0, instances_ = 0;       // private: the number of the vertex and the instance, as the shader sees them
-    u32 primitive_ = 0, copy_ = 0;         // of the primitive, and of the geometry shader's instance
-    u32 slot_ = 0;                         // which vertex of the primitive it is
-    u32 want_ = 0, corner_ = 0, first_ = 0, done_ = 0;  // the primitive and the corner looked for, the first primitive of this strip
-    u32 strip_[4] = {}, cut_[4] = {};      // vertices in the strip; whether a new one begins
-    u32 record_ = 0, total_ = 0, records_ = 0;
-    std::map<u32, u32> emitters_, cutters_;
-    const std::vector<StreamOut>* writes_ = nullptr;
-
-    u32 get(u32 var) { return m_.op(OpLoad, m_.uint(), {var}); }
-    void set(u32 var, u32 v) { m_.put(OpStore, {var, v}); }
-    u32 own() { return m_.global(Private, m_.uint(), m_.cu(0)); }
-    u32 u(Op o, u32 a, u32 b) { return m_.op(o, m_.uint(), {a, b}); }
-    u32 is_true(Op o, u32 a, u32 b) { return m_.op(o, m_.bool_(), {a, b}); }
-    u32 both(u32 a, u32 b) { return is_true(OpLogicalAnd, a, b); }
-    u32 choose(u32 c, u32 a, u32 b) { return m_.op(OpSelect, m_.uint(), {c, a, b}); }
-    template <typename Then>
-    void when(u32 c, Then then) {
-        u32 yes = m_.id(), no = m_.id();
-        m_.put(OpSelectionMerge, {no, 0});
-        m_.put(OpBranchConditional, {c, yes, no});
-        m_.label(yes);
-        then();
-        m_.put(OpBranch, {no});
-        m_.label(no);
-    }
-    void function(u32 fn) {
-        m_.put(OpFunction, {m_.void_(), fn, 0, m_.type(OpTypeFunction, {m_.void_()})});
-        m_.label(m_.id());
-    }
-    void end() {
-        m_.put(OpReturn, {});
-        m_.put(OpFunctionEnd, {});
-    }
-    u32 emitter(u32 stream) {
-        u32& f = emitters_[stream & 3];
-        return f ? f : f = m_.id();
-    }
-    u32 cutter(u32 stream) {
-        u32& f = cutters_[stream & 3];
-        return f ? f : f = m_.id();
-    }
-    u32 block(u32 set, u32 binding, bool read_only) {
-        u32 v = m_.global(StorageBuffer, words_block(read_only));
-        m_.decorate(v, DescriptorSet, {set});
-        m_.decorate(v, Binding, {binding});
-        return v;
-    }
-    u32 word_at(u32 block, u32 i) { return m_.op(OpAccessChain, m_.pointer(StorageBuffer, m_.uint()), {block, m_.cu(0), i}); }
-    u32 word(u32 block, u32 i) { return m_.op(OpLoad, m_.uint(), {word_at(block, i)}); }
-    // The word with this byte. Past the end there is nought.
-    u32 word_with(u32 block, u32 at, u32 end) {
-        u32 in = is_true(OpULessThan, at, end);
-        return choose(in, word(block, choose(in, u(OpShiftRightLogical, at, m_.cu(2)), m_.cu(0))), m_.cu(0));
-    }
-
-    // One attribute at this byte, as the four components of a register.
-    u32 attribute(const Attribute& a, u32 block, u32 at, u32 end) {
-        std::vector<u32> c;
-        u32 packed = a.shape != Attribute::Even ? word_with(block, at, end) : 0;
-        for (u32 i = 0; i < a.count; ++i) {
-            u32 bits = a.bits, w, from;
-            if (a.shape == Attribute::Even) {
-                u32 p = u(OpIAdd, at, m_.cu(i * bits / 8));
-                w = word_with(block, p, end);
-                from = u(OpShiftLeftLogical, u(OpBitwiseAnd, p, m_.cu(3)), m_.cu(3));
-            } else {
-                static constexpr u8 kBits[2][4] = {{10, 10, 10, 2}, {11, 11, 10, 0}}, kFrom[2][4] = {{0, 10, 20, 30}, {0, 11, 22, 0}};
-                bool floats = a.shape == Attribute::Floats11;
-                bits = kBits[floats][i], from = m_.cu(kFrom[floats][i]), w = packed;
-            }
-            bool sign = a.type == Attribute::Snorm || a.type == Attribute::Sint;
-            u32 v = w;
-            if (bits < 32) v = sign ? m_.op(OpBitcast, m_.uint(), {m_.op(OpBitFieldSExtract, m_.sint(), {m_.op(OpBitcast, m_.sint(), {w}), from, m_.cu(bits)})})
-                                    : m_.op(OpBitFieldUExtract, m_.uint(), {w, from, m_.cu(bits)});
-            switch (a.type) {
-            case Attribute::Float:
-                if (bits < 16) v = u(OpShiftLeftLogical, v, m_.cu(bits == 11 ? 4 : 5));  // without a sign, and less of the rest
-                v = bits == 32 ? m_.op(OpBitcast, m_.f32(), {v}) : part(m_.glsl(UnpackHalf2x16, m_.f32(2), {v}), 0, F);
-                break;
-            case Attribute::Unorm: v = m_.op(OpFDiv, m_.f32(), {m_.op(OpConvertUToF, m_.f32(), {v}), m_.cf(float((1ull << bits) - 1))}); break;
-            case Attribute::Snorm: {
-                u32 f = m_.op(OpConvertSToF, m_.f32(), {m_.op(OpBitcast, m_.sint(), {v})});
-                v = m_.glsl(NMax, m_.f32(), {m_.op(OpFDiv, m_.f32(), {f, m_.cf(float((1ull << (bits - 1)) - 1))}), m_.cf(-1)});
-                break;
-            }
-            default: v = m_.op(OpBitcast, m_.f32(), {v});
-            }
-            c.push_back(v);
-        }
-        bool number = a.type == Attribute::Uint || a.type == Attribute::Sint;
-        while (c.size() < 4) c.push_back(c.size() < 3 ? m_.cf(0) : number ? m_.op(OpBitcast, m_.f32(), {m_.cu(1)}) : m_.cf(1));
-        if (a.swapped) std::swap(c[0], c[2]);
-        return m_.op(OpCompositeConstruct, m_.f32(4), c);
-    }
-
-    // The number in the draw of vertex j of a primitive, by Direct3D's topologies.
-    u32 vertex_of(u32 topology, u32 p, u32 j, u32 primitives) {
-        auto times = [&](u32 n, u32 more) { return u(OpIAdd, u(OpIMul, p, m_.cu(n)), m_.cu(more)); };
-        switch (topology) {
-        case 2: return times(2, j);
-        case 4: return times(3, j);
-        case 10: return times(4, j);
-        case 12: return times(6, j);
-        case 1: case 3: case 11: return times(1, j);
-        }
-        u32 odd = u(OpBitwiseAnd, p, m_.cu(1));
-        if (topology == 5) return j == 0 ? p : j == 1 ? u(OpIAdd, times(1, 1), odd) : u(OpISub, times(1, 2), odd);
-        // A strip with neighbours: the corners are the even ones, and turn for every other triangle.
-        u32 is_odd = is_true(OpINotEqual, odd, m_.cu(0));
-        u32 before = choose(is_true(OpIEqual, p, m_.cu(0)), m_.cu(1), u(OpISub, times(2, 0), m_.cu(2)));
-        u32 after = choose(is_true(OpIEqual, times(1, 1), primitives), times(2, 5), times(2, 6)), beside = times(2, 3);
-        switch (j) {
-        case 0: return times(2, 0);
-        case 1: return choose(is_odd, beside, before);
-        case 2: return choose(is_odd, times(2, 4), times(2, 2));
-        case 3: return after;
-        case 4: return choose(is_odd, times(2, 2), times(2, 4));
-        default: return choose(is_odd, before, beside);
-        }
-    }
-
-    // Writes the registers down, for stream output. `from` gives a register.
-    template <typename From>
-    void write_down(u32 stream, u32 most, u32 stride, From from) {
-        u32 n = get(total_);
-        when(is_true(OpULessThan, n, m_.cu(most)), [&] {
-            u32 at = u(OpIAdd, get(record_), u(OpIAdd, u(OpIMul, n, m_.cu(stride)), m_.cu(1))), k = 1;
-            m_.put(OpStore, {word_at(records_, at), u(OpBitwiseOr, get(cut_[stream]), m_.cu(stream << 1))});
-            set(cut_[stream], m_.cu(0));
-            for (auto& s : *writes_) {
-                if (s.reg == 0xFF) continue;
-                u32 v = from(s.reg);
-                for (u32 c = 0; c < s.count; ++c, ++k)
-                    m_.put(OpStore, {word_at(records_, u(OpIAdd, at, m_.cu(k))), v ? m_.op(OpBitcast, m_.uint(), {part(v, s.first + c, F)}) : m_.cu(0)});
-            }
-            set(total_, u(OpIAdd, n, m_.cu(1)));
-        });
-    }
-
-    static std::vector<u32> merged(Module& m, Translator& v, Translator* g, const Merge& k, Merged& out);
 
     // ---- declarations ----
 
@@ -1188,6 +1564,8 @@ private:
             Operand o = operand();
             u32 i = o.idx[0].imm, n = o.idx[1].imm;
             if (!n) n = 4096;
+            if (i >= std::size(info_.constants)) fail("constant buffer register out of range");
+            info_.constants[i] = n;
             u32 a = m_.own_type(OpTypeArray, {m_.f32(4), m_.cu(n)});
             m_.decorate(a, ArrayStride, {16});
             u32 s = m_.own_type(OpTypeStruct, {a});
@@ -1291,7 +1669,11 @@ private:
         case DCL_INPUT_PS_SIV: declare_input(op, token); break;
         case DCL_OUTPUT:
         case DCL_OUTPUT_SGV:
-        case DCL_OUTPUT_SIV: declare_output(op); break;
+        case DCL_OUTPUT_SIV:
+            // Streams can alias output register numbers. Only declarations
+            // from the stream being emitted describe the Vulkan interface.
+            if (key_.gs_stream == 0xff || key_.gs_stream == declaration_stream_) declare_output(op);
+            break;
         case DCL_GS_INPUT: {
             u32 p = token >> 11 & 0x3F;
             gs_in_ = p;
@@ -1315,8 +1697,8 @@ private:
         case DCL_HS_FORK_INSTANCES:
         case DCL_HS_JOIN_INSTANCES: phase_instances_ = code_[at_]; break;
         case DCL_INDEX_RANGE:
-        case DCL_HS_MAX_TESSFACTOR:
-        case DCL_STREAM: break;
+        case DCL_HS_MAX_TESSFACTOR: break;
+        case DCL_STREAM: declaration_stream_ = operand().idx[0].imm; break;
         case DCL_FUNCTION_BODY:
         case DCL_FUNCTION_TABLE:
         case DCL_INTERFACE: fail("shader interfaces");
@@ -1335,13 +1717,14 @@ private:
             u32 i = o.dims == 2 ? o.idx[1].imm : o.idx[0].imm;
             if (i >= 32) fail("an input register over 31");
             Reg& r = in_[i];
-            if (op == DCL_INPUT_PS || op == DCL_INPUT_PS_SIV || op == DCL_INPUT_PS_SGV) r.mode = token >> 11 & 0xF;
-            if (stage_ == Stage::Pixel && key_.linked_id && op != DCL_INPUT_PS && (code_[at_] & 0xFFFF) == N_PRIMITIVE_ID) {
-                r.plain = true, r.mode = 1;
-            } else if (op != DCL_INPUT && op != DCL_INPUT_PS) {
+            if (op == DCL_INPUT_PS || (!r.plain && (op == DCL_INPUT_PS_SIV || op == DCL_INPUT_PS_SGV))) r.mode = token >> 11 & 0xF;
+            if (op != DCL_INPUT && op != DCL_INPUT_PS) {
                 u32 name = code_[at_] & 0xFFFF;
                 if (!arrayed_input()) r.system.push_back({name, o.mask});
-                r.plain |= is_distance(name);
+                if (stage_ == Stage::Pixel && name == N_VIEWPORT && key_.viewport_input == 2) {
+                    r.plain = true;
+                    r.mode = 1; // constant interpolation
+                }
                 if (stage_ == Stage::Vertex && name != N_VERTEX_ID && name != N_INSTANCE_ID) r.system.pop_back();
             } else if (stage_ == Stage::Pixel) r.plain = true;
             if (index_in_ && !arrayed_input() && !in_array_) in_array_ = m_.global(Private, m_.array(m_.f32(4), 32));
@@ -1366,8 +1749,16 @@ private:
             if (i >= 32) fail("an output register over 31");
             bool pc = stage_ == Stage::Hull && phase_ != HS_CONTROL_POINT_PHASE;
             Reg& r = (pc ? pc_ : out_)[i];
-            if (op != DCL_OUTPUT) r.system.push_back({code_[at_] & 0xFFFF, o.mask}), r.plain |= is_distance(code_[at_] & 0xFFFF);
-            else if (stage_ != Stage::Pixel) r.plain = true;
+            if (op != DCL_OUTPUT) {
+                const u32 name = code_[at_] & 0xFFFF;
+                r.system.push_back({name, o.mask});
+                if (name == N_VIEWPORT && key_.viewport_planes && !key_.feedback_only) {
+                    info_.remaps_viewport = true;
+                    viewport_reg_ = i;
+                    viewport_component_ = u32(__builtin_ctz(o.mask));
+                    r.plain = true;
+                }
+            } else if (stage_ != Stage::Pixel) r.plain = true;
             if (!pc && index_out_ && !out_array_ && stage_ != Stage::Hull) out_array_ = m_.global(Private, m_.array(m_.f32(4), 32));
             break;
         }
@@ -1378,7 +1769,10 @@ private:
             info_.writes_depth = true;
             if (o.type != OUTPUT_DEPTH) m_.mode(o.type == OUTPUT_DEPTH_GREATER_EQUAL ? 14 : 15);
             break;
-        case OUTPUT_COVERAGE_MASK: mask_ = builtin(BSampleMask, Output, m_.array(m_.sint(), 1)); break;
+        case OUTPUT_COVERAGE_MASK:
+            info_.writes_coverage = true;
+            mask_ = builtin(BSampleMask, Output, m_.array(m_.sint(), 1));
+            break;
         }
     }
 
@@ -1605,27 +1999,17 @@ private:
             label(no);
             return true;
         }
-        case EMIT:
-        case CUT:
-        case EMITTHENCUT:
-            if (inner_) {
-                if (op != CUT) m_.op(OpFunctionCall, m_.void_(), {emitter(0)});
-                if (op != EMIT) m_.op(OpFunctionCall, m_.void_(), {cutter(0)});
-                return true;
-            }
-            if (op != CUT) store_outputs(), m_.put(OpEmitVertex, {});
-            if (op != EMIT) m_.put(OpEndPrimitive, {});
-            return true;
+        case EMIT: store_outputs(); m_.put(OpEmitVertex, {}); return true;
+        case CUT: m_.put(OpEndPrimitive, {}); return true;
+        case EMITTHENCUT: store_outputs(); m_.put(OpEmitVertex, {}); m_.put(OpEndPrimitive, {}); return true;
         case EMIT_STREAM:
         case CUT_STREAM:
         case EMITTHENCUT_STREAM: {
             u32 s = operand().idx[0].imm;
-            if (inner_) {
-                if (op != CUT_STREAM) m_.op(OpFunctionCall, m_.void_(), {emitter(s)});
-                if (op != EMIT_STREAM) m_.op(OpFunctionCall, m_.void_(), {cutter(s)});
-                return true;
+            if (key_.gs_stream != 0xff) {
+                if (s != key_.gs_stream) return true;
+                s = 0;
             }
-            if (s && key_.so.empty()) return true;  // nobody takes it
             if (op != CUT_STREAM) store_outputs();
             if (s) m_.cap(54);  // GeometryStreams
             if (op != CUT_STREAM) s ? m_.put(OpEmitStreamVertex, {m_.cu(s)}) : m_.put(OpEmitVertex, {});
@@ -1699,6 +2083,306 @@ private:
         return m_.op(OpPhi, t, values);
     }
 
+    u32 white_image(Resource& r, u32 i) {
+        const u32 sampler = m_.type(OpTypeSampler, {});
+        if (!white_.count(i)) {
+            // Extra samplers are allocated only for referenced custom slots.
+            if (samplers_.size() + white_.size() >= key_.sampler_limit) return 0;
+            white_[i] = m_.global(UniformConstant, sampler);
+            slot(Kind::Sampler, Unknown, i, kBorder, white_[i]);
+        }
+        return m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}),
+                     {image(r), m_.op(OpLoad, sampler, {white_[i]})});
+    }
+
+    // D3D comparison functions take the shader's reference as their left operand.
+    u32 depth_test(u32 func, u32 ref, u32 depth, int n = 1) {
+        const auto t = m_.bool_(n);
+        switch (func) {
+        case 2: return m_.op(OpFOrdLessThan, t, {ref, depth});
+        case 3: return m_.op(OpFOrdEqual, t, {ref, depth});
+        case 4: return m_.op(OpFOrdGreaterThanEqual, t, {depth, ref});
+        case 5: return m_.op(OpFOrdGreaterThan, t, {ref, depth});
+        case 6: return m_.op(OpFUnordNotEqual, t, {ref, depth});
+        case 7: return m_.op(OpFOrdGreaterThanEqual, t, {ref, depth});
+        default: fail("invalid comparison function");
+        }
+    }
+
+    // Return a safe texel coordinate and separately track border taps. A
+    // half-texel reflection maps -1 to 0, -2 to 1, and so on.
+    u32 address(u32 at, u32 size, u32 mode, u32& outside) {
+        const u32 t = m_.sint(), b = m_.bool_();
+        const u32 negative = m_.op(OpSLessThan, b, {at, m_.ci(0)});
+        const u32 last = m_.op(OpISub, t, {size, m_.ci(1)});
+        if (mode == 4) {
+            u32 beyond = m_.op(OpLogicalOr, b, {negative, m_.op(OpSGreaterThan, b, {at, last})});
+            outside = outside ? m_.op(OpLogicalOr, b, {outside, beyond}) : beyond;
+        }
+        if (mode == 3 || mode == 4)
+            return m_.glsl(SMin, t, {last, m_.glsl(SMax, t, {at, m_.ci(0)})});
+        const u32 folded = m_.op(OpSelect, t, {negative, m_.op(OpNot, t, {at}), at});
+        if (mode == 5) return m_.glsl(SMin, t, {last, folded});
+        const u32 period = mode == 2 ? m_.op(OpIAdd, t, {size, size}) : size;
+        auto as_u = [&](u32 x) { return m_.op(OpBitcast, m_.uint(), {x}); };
+        const u32 k = m_.op(OpBitcast, t, {m_.op(OpUMod, m_.uint(), {as_u(folded), as_u(period)})});
+        const u32 flip = mode == 2 ? m_.op(OpSGreaterThanEqual, b, {k, size}) : negative;
+        return m_.op(OpSelect, t, {flip, m_.op(OpISub, t, {m_.op(OpISub, t, {period, m_.ci(1)}), k}), k});
+    }
+
+    // OpImage*Dref* on a color format without the comparison feature is
+    // invalid. Fetch the red component and compare each tap before filtering.
+    // The image stays in its original layout and no extra descriptor is used.
+    u32 color_comparison(Op op, Resource& r, const ColorComparison& s, const std::vector<u32>& a) {
+        const bool gather = op == OpImageDrefGather, implicit = op == OpImageSampleDrefImplicitLod;
+        const int axes = int(spatial(r.dim)), components = int(coords(r.dim));
+        if (s.func == 1 || s.func == 8) return fs(s.func == 8 ? 1.f : 0.f, gather ? 4 : 1);
+        m_.cap(50);  // ImageQuery
+        const u32 f = m_.f32(), t = m_.sint(), img = image(r);
+        const u32 zero = m_.cf(0), one = m_.cf(1);
+        const u32 ref = s.unorm ? m_.glsl(NClamp, f, {a[2], zero, one}) : a[2];
+        const bool min_linear = s.filter & 0x10, mag_linear = s.filter & 4, mip_linear = s.filter & 1;
+        auto mix = [&](u32 x, u32 y, u32 frac) {
+            return m_.op(OpFAdd, f, {x, m_.op(OpFMul, f, {frac, m_.op(OpFSub, f, {y, x})})});
+        };
+        u32 lod = zero, use_min = 0, levels = 0;
+        if (implicit && (!s.single_level || min_linear != mag_linear)) {
+            u32 uv = a[1];
+            if (axes != components)
+                uv = axes == 1 ? part(uv, 0, F) : m_.op(OpVectorShuffle, m_.f32(2), {uv, uv, 0, 1});
+            const u32 query = m_.op(OpImageQueryLod, m_.f32(2), {a[0], uv});
+            lod = part(query, 0, F);
+            if (min_linear != mag_linear) use_min = m_.op(OpFOrdGreaterThan, m_.bool_(), {part(query, 1, F), zero});
+        } else if (!gather) lod = m_.cf(s.min_lod);
+        if (!gather && !s.single_level) {
+            levels = m_.op(OpImageQueryLevels, t, {img});
+            const u32 last = m_.op(OpConvertSToF, f, {m_.op(OpISub, t, {levels, m_.ci(1)})});
+            if (!mip_linear && !implicit) lod = m_.glsl(RoundEven, f, {lod});
+            lod = m_.glsl(NClamp, f, {lod, zero, last});
+        }
+        auto at_level = [&](u32 mip, bool linear) {
+            const u32 extent = m_.op(OpImageQuerySizeLod, m_.sint(components), {img, mip});
+            u32 size[2]{}, origin[2]{}, weight[2]{}, layer = 0;
+            for (int i = 0; i < axes; ++i) {
+                size[i] = components == 1 ? extent : part(extent, i, I);
+                u32 x = components == 1 ? a[1] : part(a[1], i, F);
+                x = m_.op(OpFMul, f, {x, m_.op(OpConvertSToF, f, {size[i]})});
+                if (linear) x = m_.op(OpFSub, f, {x, m_.cf(.5f)});
+                weight[i] = m_.glsl(Fract, f, {x});
+                origin[i] = m_.op(OpConvertFToS, t, {m_.glsl(Floor, f, {x})});
+                if (a.size() > 3 && (a[3] & (8 | 16))) {
+                    const u32 offset = axes == 1 ? a.back() : part(a.back(), i, I);
+                    origin[i] = m_.op(OpIAdd, t, {origin[i], offset});
+                }
+            }
+            if (components != axes) {
+                const u32 z = m_.glsl(RoundEven, f, {part(a[1], axes, F)});
+                layer = m_.op(OpConvertFToS, t, {z});
+                u32 unused = 0;
+                layer = address(layer, part(extent, axes, I), 3, unused);
+            }
+            auto tap = [&](int x, int y) {
+                u32 outside = 0;
+                std::vector<u32> xy;
+                for (int i = 0; i < axes; ++i) {
+                    u32 at = origin[i];
+                    if (i ? y : x) at = m_.op(OpIAdd, t, {at, m_.ci(1)});
+                    xy.push_back(address(at, size[i], s.address[i], outside));
+                }
+                if (layer) xy.push_back(layer);
+                u32 depth = part(m_.op(OpImageFetch, m_.f32(4), {img, vec(xy, I), 2, mip}), 0, F);
+                if (outside) depth = m_.op(OpSelect, f, {outside, float_bits(s.border), depth});
+                return m_.op(OpSelect, f, {depth_test(s.func, ref, depth), one, zero});
+            };
+            const u32 p00 = tap(0, 0);
+            if (!linear) return p00;
+            const u32 p10 = tap(1, 0);
+            if (axes == 1) return mix(p00, p10, weight[0]);
+            const u32 p01 = tap(0, 1), p11 = tap(1, 1);
+            if (gather) return vec({p01, p11, p10, p00}, F);
+            return mix(mix(p00, p10, weight[0]), mix(p01, p11, weight[0]), weight[1]);
+        };
+        auto filtered = [&](u32 mip) {
+            if (gather) return at_level(mip, true);
+            if (!use_min) return at_level(mip, s.min_lod > 0 || implicit ? min_linear : mag_linear);
+            const u32 mn = at_level(mip, min_linear), mg = at_level(mip, mag_linear);
+            return m_.op(OpSelect, f, {use_min, mn, mg});
+        };
+        if (gather || s.single_level) return filtered(m_.ci(0));
+        const u32 mip = m_.op(OpConvertFToS, t, {lod});
+        const u32 first = filtered(mip);
+        if (!mip_linear) return first;
+        const u32 next = m_.glsl(SMin, t, {m_.op(OpIAdd, t, {mip, m_.ci(1)}), m_.op(OpISub, t, {levels, m_.ci(1)})});
+        return mix(first, filtered(next), m_.glsl(Fract, f, {lod}));
+    }
+
+    // The bounded fallback for more cubes than we can bind individually.
+    // Convert the major axis to the D3D face number and normalized (s,t).
+    // Like other 2D arrays this filters within a face, not across its seam.
+    u32 cube_face(u32 at, u32 layer) {
+        const auto f = m_.f32(), b = m_.bool_(), zero = m_.cf(0);
+        auto ge = [&](u32 x, u32 y) { return m_.op(OpFOrdGreaterThanEqual, b, {x, y}); };
+        auto pick = [&](u32 c, u32 x, u32 y) { return m_.op(OpSelect, f, {c, x, y}); };
+        auto neg = [&](u32 x) { return m_.op(OpFNegate, f, {x}); };
+        const auto x = part(at, 0, F), y = part(at, 1, F), z = part(at, 2, F);
+        const auto ax = m_.glsl(FAbs, f, {x}), ay = m_.glsl(FAbs, f, {y}), az = m_.glsl(FAbs, f, {z});
+        const auto major = m_.glsl(NMax, f, {az, m_.glsl(NMax, f, {ax, ay})});
+        const auto face_z = ge(az, major), face_y = ge(ay, ax);
+        const auto axis = pick(face_z, z, pick(face_y, y, x));
+        const auto pos = ge(axis, zero);
+        const auto face = pick(face_z, m_.cf(4), pick(face_y, m_.cf(2), zero));
+        const auto slice = m_.op(OpFAdd, f, {m_.op(OpFMul, f, {layer, m_.cf(6)}),
+                                              m_.op(OpFAdd, f, {face, pick(pos, zero, m_.cf(1))})});
+        const auto s = pick(face_z, pick(pos, x, neg(x)), pick(face_y, x, pick(pos, neg(z), z)));
+        const auto t = pick(face_z, neg(y), pick(face_y, pick(pos, z, neg(z)), neg(y)));
+        auto uv = [&](u32 v) {
+            return m_.op(OpFAdd, f, {m_.cf(.5f), m_.op(OpFMul, f, {m_.cf(.5f), m_.op(OpFDiv, f, {v, major})})});
+        };
+        return vec({uv(s), uv(t), slice}, F);
+    }
+
+    u32 compare_cube_array(Op op, u32 index, const Operand& smp, std::vector<u32>& a) {
+        if (std::find(info_.cube_slots.begin(), info_.cube_slots.end(), index) == info_.cube_slots.end())
+            info_.cube_slots.push_back(index);
+        const bool gather = op == OpImageDrefGather;
+        const u32 result = m_.f32(gather ? 4 : 1);
+        auto plan = key_.shadow_cubes.find(index);
+        if (plan == key_.shadow_cubes.end()) return m_.null(result);  // first translation or unbound
+        const bool faces = plan->second == kCubeFaces;
+        auto& r = shadow_cubes_[index];
+        if (!r.var) {
+            r.dim = faces ? Tex2DArray : Cube;
+            r.parts = faces ? 1 : plan->second;
+            r.image = image_type(r.dim, F, false, 0);
+            r.var = m_.global(UniformConstant, r.parts > 1 ? m_.array(r.image, r.parts) : r.image);
+            slot(Kind::Texture, r.dim, index, kShadowCubes, r.var, r.parts);
+        }
+        const auto sampler = m_.op(OpLoad, m_.type(OpTypeSampler, {}), {samplers_[smp.idx[0].imm]});
+        auto sample = [&](u32 cube) {
+            a[0] = m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}), {image(r, cube), sampler});
+            return m_.op(op, result, a);
+        };
+        // A cube-array coordinate's W is the layer. A regular cube leaves
+        // W available for the reference required by the Maleoon compiler.
+        const auto layer = m_.glsl(RoundEven, m_.f32(), {part(a[1], 3, F)});
+        if (faces) {
+            m_.cap(50);
+            const u32 size = m_.op(OpImageQuerySizeLod, m_.sint(3), {image(r), m_.ci(0)});
+            const u32 limit = m_.op(OpFSub, m_.f32(), {m_.op(OpFDiv, m_.f32(),
+                {m_.op(OpConvertSToF, m_.f32(), {part(size, 2, I)}), m_.cf(6)}), m_.cf(1)});
+            a[1] = cube_face(a[1], m_.glsl(NClamp, m_.f32(), {layer, m_.cf(0), limit}));
+            return sample(0);
+        }
+        a[1] = gather ? m_.op(OpVectorShuffle, m_.f32(3), {a[1], a[1], 0, 1, 2})
+                      : m_.op(OpCompositeInsert, m_.f32(4), {a[2], a[1], 3});
+        if (r.parts == 1) return sample(0);
+        const u32 clamped = m_.glsl(NClamp, m_.f32(), {layer, m_.cf(0), m_.cf(float(r.parts - 1))});
+        const u32 which = m_.op(OpConvertFToU, m_.uint(), {clamped});
+        if (op == OpImageSampleDrefExplicitLod) {
+            // Level-zero sampling is independent of derivatives. Use a
+            // switch so each lane samples only the requested shadow map.
+            const auto merge = m_.id();
+            std::vector<u32> cases{which, m_.id()}, values;
+            for (u32 i = 1; i < r.parts; ++i) cases.push_back(i), cases.push_back(m_.id());
+            m_.put(OpSelectionMerge, {merge, 0});
+            m_.put(OpSwitch, cases);
+            for (u32 i = 0; i < r.parts; ++i) {
+                const auto here = cases[i * 2 + 1];
+                m_.label(here);
+                values.push_back(sample(i)), values.push_back(here);
+                m_.put(OpBranch, {merge});
+            }
+            m_.label(merge);
+            return m_.op(OpPhi, result, values);
+        }
+        // Implicit derivatives have to be taken in uniform control flow.
+        u32 value = sample(0);
+        for (u32 i = 1; i < r.parts; ++i) {
+            u32 use = m_.op(OpIEqual, m_.bool_(), {which, m_.cu(i)});
+            if (gather) use = m_.op(OpCompositeConstruct, m_.bool_(4), {use, use, use, use});
+            value = m_.op(OpSelect, result, {use, sample(i), value});
+        }
+        return value;
+    }
+
+    u32 sample_depth(Op op, Resource& r, const Operand& res, const Operand& smp, std::vector<u32>& args) {
+        const auto slot = res.idx[0].imm, sampler = smp.idx[0].imm;
+        if (slot < 128 && sampler < 16 && (r.dim == Tex1D || r.dim == Tex1DArray || r.dim == Tex2D || r.dim == Tex2DArray)) {
+            const u32 pair = (slot << 4) | sampler;
+            if (std::find(info_.comparisons.begin(), info_.comparisons.end(), pair) == info_.comparisons.end())
+                info_.comparisons.push_back(pair);
+            if (auto i = key_.color_comparisons.find(pair); i != key_.color_comparisons.end())
+                return color_comparison(op, r, i->second, args);
+        }
+        if (g_pack_cube_reference && r.dim == CubeArray)
+            return compare_cube_array(op, slot, smp, args);
+        // Maleoon 916 also reads Dref from the unused W coordinate of a
+        // cube sample. Keep the explicit SPIR-V operand. For cube arrays
+        // W is the layer, and gather uses a different sampling instruction.
+        if (g_pack_cube_reference && r.dim == Cube && op != OpImageDrefGather)
+            args[1] = m_.op(OpCompositeConstruct, m_.f32(4), {args[1], args[2]});
+        const int n = op == OpImageDrefGather ? 4 : 1;
+        const u32 t = m_.f32(n), base = m_.op(op, t, args);
+        const auto i = smp.idx[0].imm;
+        const auto it = key_.borders.find(i);
+        if (it == key_.borders.end() || !it->second.compare || r.dim == Cube || r.dim == CubeArray) return base;
+        const u32 white = white_image(r, i);
+        if (!white) return base;
+        const u32 func = it->second.compare, ref = args[2];
+        const u32 pass = depth_test(func, ref, float_bits(it->second.bits[0]));
+        if (func != 3 && func != 6) {
+            // The comparison is monotone in depth. For any border in [0,1],
+            // either the zero or the one border gives exactly the required
+            // result before PCF. Leave filtering, gradients and LOD to Vulkan.
+            args[0] = white;
+            const u32 other = m_.op(op, t, args);
+            const bool increasing = func == 2 || func == 4;
+            const u32 mask = n == 1 ? pass : m_.op(OpCompositeConstruct, m_.bool_(n), {pass, pass, pass, pass});
+            return m_.op(OpSelect, t, {mask, increasing ? other : base, increasing ? base : other});
+        }
+
+        // Equality and inequality need the border weight. At reference
+        // one (equal) or zero (not equal), white passes and black fails.
+        args[2] = m_.cf(func == 3 ? 1.f : 0.f);
+        const u32 black_result = m_.op(op, t, args);
+        args[0] = white;
+        const u32 weight = m_.op(OpFSub, t, {m_.op(op, t, args), black_result});
+        const u32 black_pass = depth_test(func, ref, m_.cf(0));
+        const u32 delta = m_.op(OpFSub, m_.f32(), {m_.op(OpSelect, m_.f32(), {pass, m_.cf(1), m_.cf(0)}),
+                                                  m_.op(OpSelect, m_.f32(), {black_pass, m_.cf(1), m_.cf(0)})});
+        return m_.op(OpFAdd, t, {base, m_.op(n == 1 ? OpFMul : OpVectorTimesScalar, t, {weight, delta})});
+    }
+
+    // With ordinary filtering, a white-border sample minus a transparent-black
+    // one is the border weight. Both reads use the original gradients, offsets,
+    // mip selection and address modes, even at the corner of an array layer.
+    u32 sample_color(Op op, Resource& r, const Operand& smp, std::vector<u32>& args) {
+        const u32 t = type(r.t, 4);
+        const u32 base = m_.op(op, t, args);
+        if (key_.borders.empty() || r.t != F || r.dim == Cube || r.dim == CubeArray) return base;
+        const u32 i = smp.idx[0].imm;
+        const auto border = key_.borders.find(i);
+        if (border == key_.borders.end()) return base;
+        const u32 white = white_image(r, i);
+        if (!white) return base;
+        args[0] = white;
+        const u32 weight = m_.op(OpFSub, t, {m_.op(op, t, args), base});
+        const auto& c = border->second.bits;
+        const u32 color = op == OpImageGather ? m_.splat(float_bits(c[smp.swizzle[0]]), t, 4) :
+            m_.constant(t, {float_bits(c[0]), float_bits(c[1]), float_bits(c[2]), float_bits(c[3])});
+        return m_.op(OpFAdd, t, {base, m_.op(OpFMul, t, {weight, color})});
+    }
+
+    u32 sampling_position(const Operand& at, Dim dim) {
+        const u32 size = coords(dim), axes = spatial(dim);
+        const u32 v = src(at, low(size), F);
+        if (axes == size) return v;
+        // Floating array indices use nearest-even rounding in Direct3D.
+        // On Maleoon a half-integer passed directly can pick the next slice.
+        const u32 layer = m_.glsl(RoundEven, m_.f32(), {part(v, axes, F)});
+        return m_.op(OpCompositeInsert, m_.f32(size), {layer, v, axes});
+    }
+
     bool texture(u32 op, u32 token, const int* off) {
         bool offsets = off[0] || off[1] || off[2];
         auto offset_constant = [&](Dim d) {
@@ -1712,7 +2396,7 @@ private:
             Operand to = operand(), at = operand(), res = operand(), smp = operand();
             Resource& r = resource(res);
             u32 si = m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}), {image(r), m_.op(OpLoad, m_.type(OpTypeSampler, {}), {samplers_[smp.idx[0].imm]})});
-            u32 xy = src(at, low(coords(r.dim)), F), t4 = type(r.t, 4);
+            u32 xy = sampling_position(at, r.dim);
             std::vector<u32> a{si, xy}, more;
             u32 bits = 0;
             bool lod = false;
@@ -1730,11 +2414,11 @@ private:
             if (offsets && r.dim != Cube && r.dim != CubeArray) bits |= 8, more.push_back(offset_constant(r.dim));
             if (bits) a.push_back(bits), a.insert(a.end(), more.begin(), more.end());
             if (op == SAMPLE_C || op == SAMPLE_C_LZ) {
-                u32 v = m_.op(lod ? OpImageSampleDrefExplicitLod : OpImageSampleDrefImplicitLod, m_.f32(), a);
+                u32 v = sample_depth(lod ? OpImageSampleDrefExplicitLod : OpImageSampleDrefImplicitLod, r, res, smp, a);
                 int n = count(to.mask);
                 store(to, n == 1 ? v : m_.op(OpCompositeConstruct, m_.f32(n), std::vector<u32>(n, v)), F);
             } else {
-                store4(to, res, m_.op(lod ? OpImageSampleExplicitLod : OpImageSampleImplicitLod, t4, a), r.t);
+                store4(to, res, sample_color(lod ? OpImageSampleExplicitLod : OpImageSampleImplicitLod, r, smp, a), r.t);
             }
             return true;
         }
@@ -1746,7 +2430,7 @@ private:
             Resource& r = resource(res);
             bool compare = op == GATHER4_C || op == GATHER4_PO_C;
             u32 si = m_.op(OpSampledImage, m_.type(OpTypeSampledImage, {r.image}), {image(r), m_.op(OpLoad, m_.type(OpTypeSampler, {}), {samplers_[smp.idx[0].imm]})});
-            std::vector<u32> a{si, src(at, low(coords(r.dim)), F)};
+            std::vector<u32> a{si, sampling_position(at, r.dim)};
             a.push_back(compare ? scalar(operand(), F) : m_.cu(smp.swizzle[0]));
             if (programmed) {
                 m_.cap(25);  // ImageGatherExtended
@@ -1756,7 +2440,8 @@ private:
                 a.push_back(8);
                 a.push_back(offset_constant(r.dim));
             }
-            store4(to, res, m_.op(compare ? OpImageDrefGather : OpImageGather, type(r.t, 4), a), r.t);
+            store4(to, res, compare ? sample_depth(OpImageDrefGather, r, res, smp, a) :
+                                      sample_color(OpImageGather, r, smp, a), r.t);
             return true;
         }
         case LD: case LD_MS: {
@@ -1842,11 +2527,7 @@ private:
         }
         case SAMPLE_INFO: {
             Operand to = operand(), res = operand();
-            u32 n = m_.ci(1);
-            if (res.type == RESOURCE) {
-                m_.cap(50);
-                n = m_.op(OpImageQuerySamples, m_.sint(), {image(resource(res))});
-            }
+            u32 n = sample_count(res);
             bool integer = token >> 11 & 3;
             u32 v = integer ? m_.op(OpBitcast, m_.f32(), {n}) : m_.op(OpConvertSToF, m_.f32(), {n});
             store4(to, res, vec({v, m_.cf(0), m_.cf(0), m_.cf(0)}, F), F);
@@ -1854,7 +2535,7 @@ private:
         }
         case SAMPLE_POS: {
             Operand to = operand(), res = operand(), which = operand();
-            store4(to, res, sample_position(res.type == RESOURCE ? m_.op(OpImageQuerySamples, m_.sint(), {image(resource(res))}) : m_.ci(1), scalar(which, U)), F);
+            store4(to, res, sample_position(sample_count(res), scalar(which, U)), F);
             return true;
         }
         case LOD: {
@@ -1870,6 +2551,17 @@ private:
         return false;
     }
 
+    // SAMPLE_INFO and SAMPLE_POS can query a resource or the rasterizer.
+    // The latter has no image operand and follows the current render pass.
+    u32 sample_count(const Operand& res) {
+        if (res.type == RESOURCE) {
+            m_.cap(50);
+            return m_.op(OpImageQuerySamples, m_.sint(), {image(resource(res))});
+        }
+        info_.reads_raster_samples = true;
+        return m_.ci(key_.raster_samples);
+    }
+
     // The standard sample pattern, from a table of 1, 2, 4 and 8 samples.
     u32 pattern_ = 0;
     u32 sample_position(u32 samples, u32 which) {
@@ -1882,8 +2574,13 @@ private:
             u32 t = m_.array(m_.f32(4), 16);
             pattern_ = m_.global(Private, t, m_.constant(t, rows));
         }
-        u32 at = m_.op(OpIAdd, m_.uint(), {m_.op(OpISub, m_.uint(), {m_.op(OpBitcast, m_.uint(), {samples}), m_.cu(1)}), which});
-        return m_.op(OpLoad, m_.f32(4), {m_.op(OpAccessChain, m_.pointer(Private, m_.f32(4)), {pattern_, m_.op(OpBitwiseAnd, m_.uint(), {at, m_.cu(15)})})});
+        const u32 n = m_.op(OpBitcast, m_.uint(), {samples});
+        const u32 at = m_.op(OpIAdd, m_.uint(), {m_.op(OpISub, m_.uint(), {n, m_.cu(1)}), which});
+        // D3D returns zero outside this pattern, not a point of the next one.
+        const u32 valid = m_.op(OpLogicalAnd, m_.bool_(), {m_.op(OpULessThan, m_.bool_(), {which, n}),
+                                                               m_.op(OpULessThan, m_.bool_(), {n, m_.cu(9)})});
+        const u32 index = m_.op(OpSelect, m_.uint(), {valid, at, m_.cu(0)});
+        return m_.op(OpLoad, m_.f32(4), {m_.op(OpAccessChain, m_.pointer(Private, m_.f32(4)), {pattern_, index})});
     }
 
     // ---- buffers ----
@@ -2262,220 +2959,35 @@ private:
         (void)token;
         fail("instruction " + std::to_string(op));
     }
-
-public:
-    void prepare() { declare_stream_out(); }
-    static std::vector<u32> merge(Module& m, Translator& v, Translator* g, const Merge& k, Merged& out) { return merged(m, v, g, k, out); }
 };
-
-std::vector<u32> Translator::merged(Module& m, Translator& v, Translator* g, const Merge& k, Merged& out) {
-    constexpr u32 kSet = 3;
-    static constexpr u8 kVertices[] = {0, 1, 2, 2, 3, 3, 0, 0, 0, 0, 4, 4, 6, 6};
-    const u32 in = k.topology < std::size(kVertices) ? kVertices[k.topology] : 0;
-    if (!in) v.fail("a merged shader for this topology");
-    m.cap(1);
-    v.body();
-    if (v.bodies_.empty()) v.begin(), v.close_function();
-    if (g) {
-        g->draws_ = !k.records;
-        g->primitive_ = g->own(), g->copy_ = g->own();
-        for (u32& x : g->strip_) x = g->own();
-        for (u32& x : g->cut_) x = m.global(Private, m.uint(), m.cu(1));
-        g->body();
-        if (g->bodies_.empty()) g->begin(), g->close_function();
-        if (g->vertices_ != in) v.fail("a geometry shader for other primitives");
-        if (!g->in_array_) g->make_input_array();
-        for (auto& [i, r] : g->out_) g->output(i);
-    }
-    Translator& last = g ? *g : v;
-    const u32 kind = g ? g->gs_out_ : 0, corners = g ? (kind == 1 ? 1 : kind == 3 ? 2 : 3) : in == 1 ? 1 : in == 2 || in == 4 ? 2 : 3;
-    const u32 vertices = g ? std::max(g->gs_max_, 1u) : corners, copies = g ? g->gs_instances_ : 1;
-    const u32 most = vertices >= corners ? vertices - corners + 1 : 1;
-    out.vertices_in = in, out.corners = corners, out.copies = copies, out.vertices = most * corners * copies;
-    out.words = 1;
-    for (auto& s : k.so)
-        if (s.reg != 0xFF) out.words += s.count;
-    out.record = 1 + vertices * out.words;
-
-    const u32 params = v.block(kSet, 0, true), indices = k.index_bits ? v.block(kSet, 1, true) : 0;
-    auto param = [&](u32 i) { return v.word(params, m.cu(i)); };
-    if (k.records) {
-        last.records_ = v.block(kSet, 2, false);
-        last.record_ = v.own(), last.total_ = v.own();
-        last.writes_ = &k.so;
-        if (!g) for (u32& x : v.cut_) x = v.own();
-    }
-    std::map<u32, u32> buffers;
-    for (auto& a : k.attributes)
-        if (u32& b = buffers[a.binding]; !b) b = v.block(kSet, 3 + a.binding, true);
-    const u32 array = g ? g->in_array_ : m.global(Private, m.array(m.array(m.f32(4), 32), in));
-    v.number_ = v.own(), v.instances_ = v.own(), v.slot_ = v.own();
-    for (auto& [i, r] : v.in_) v.input(i);
-    for (auto& [i, r] : v.out_) v.output(i);
-
-    // One vertex, from memory into the array.
-    const u32 vertex = m.id();
-    v.function(vertex);
-    for (auto& [i, r] : v.in_) {
-        const Attribute* a = nullptr;
-        for (auto& x : k.attributes)
-            if (x.reg == i && !a) a = &x;
-        u32 value = m.null(m.f32(4));
-        if (a) {
-            u32 at = 8 + 3 * a->binding, n;
-            if (a->per_instance) n = v.u(OpIAdd, param(2), a->step ? v.u(OpUDiv, v.get(v.instances_), m.cu(a->step)) : m.cu(0));
-            else n = v.u(OpIAdd, v.get(v.number_), param(1));
-            u32 byte = v.u(OpIAdd, v.u(OpIAdd, v.u(OpIMul, n, param(at)), param(at + 1)), m.cu(a->offset));
-            value = v.attribute(*a, buffers[a->binding], byte, param(at + 2));
-        }
-        m.put(OpStore, {r.var, value});
-    }
-    v.load_inputs();
-    for (u32 b : v.bodies_) m.op(OpFunctionCall, m.void_(), {b});
-    const u32 slot = v.get(v.slot_);
-    for (auto& [i, r] : v.out_) {
-        u32 from = v.out_array_ ? m.op(OpAccessChain, m.pointer(Private, m.f32(4)), {v.out_array_, m.cu(i)}) : r.var;
-        m.put(OpStore, {m.op(OpAccessChain, m.pointer(Private, m.f32(4)), {array, slot, m.cu(i)}), m.op(OpLoad, m.f32(4), {from})});
-    }
-    v.end();
-
-    if (g && !k.records) g->want_ = g->own(), g->corner_ = g->own(), g->first_ = g->own(), g->done_ = g->own();
-    if (g) {
-        auto registers = [&](u32 i) -> u32 {
-            auto r = g->out_.find(i);
-            if (r == g->out_.end()) return 0;
-            return m.op(OpLoad, m.f32(4), {g->out_array_ ? m.op(OpAccessChain, m.pointer(Private, m.f32(4)), {g->out_array_, m.cu(i)}) : r->second.var});
-        };
-        for (auto [stream, fn] : g->emitters_) {
-            g->function(fn);
-            if (k.records) {
-                g->write_down(stream, vertices, out.words, registers);
-            } else if (!stream) {
-                u32 s = g->get(g->strip_[0]), first = g->get(g->first_), want = g->get(g->want_), c = g->get(g->corner_), last = m.cu(corners - 1);
-                if (corners == 3) {  // the two others change places in every other triangle of a strip
-                    u32 odd = g->is_true(OpINotEqual, g->u(OpBitwiseAnd, g->u(OpISub, want, first), m.cu(1)), m.cu(0));
-                    c = g->choose(g->both(odd, g->is_true(OpINotEqual, c, m.cu(0))), g->u(OpISub, m.cu(3), c), c);
-                }
-                u32 now = g->u(OpIAdd, first, s);
-                u32 it = g->both(g->is_true(OpUGreaterThanEqual, s, c), g->is_true(OpIEqual, now, g->u(OpIAdd, want, c)));
-                g->when(it, [&] { g->store_outputs(); });
-                u32 whole = g->both(g->is_true(OpUGreaterThanEqual, s, last), g->is_true(OpIEqual, now, g->u(OpIAdd, want, last)));
-                g->set(g->done_, g->choose(whole, m.cu(1), g->get(g->done_)));
-                g->set(g->strip_[0], g->u(OpIAdd, s, m.cu(1)));
-            }
-            g->end();
-        }
-        for (auto [stream, fn] : g->cutters_) {
-            g->function(fn);
-            if (k.records) {
-                g->set(g->cut_[stream], m.cu(1));
-            } else if (!stream) {
-                u32 s = g->get(g->strip_[0]), n = m.cu(corners - 1);
-                u32 made = g->choose(g->is_true(OpUGreaterThan, s, n), g->u(OpISub, s, n), m.cu(0));
-                g->set(g->first_, g->u(OpIAdd, g->get(g->first_), made));
-                g->set(g->strip_[0], m.cu(0));
-            }
-            g->end();
-        }
-    }
-
-    const u32 fn = m.id();
-    v.function(fn);
-    u32 primitive, copy = m.cu(0), instance;
-    auto body = [&] {
-        v.set(v.instances_, instance);
-        if (g) g->set(g->primitive_, primitive), g->set(g->copy_, copy);
-        std::vector<u32> numbers;
-        u32 whole = 0;
-        for (u32 j = 0; j < in; ++j) {
-            u32 n = v.vertex_of(k.topology, primitive, j, param(3));
-            if (k.index_bits) {
-                u32 at = v.u(OpIAdd, v.u(OpIMul, v.u(OpIAdd, n, param(0)), m.cu(k.index_bits / 8)), param(6));
-                n = v.word_with(indices, at, param(7));
-                if (k.index_bits == 16) n = m.op(OpBitFieldUExtract, m.uint(), {n, v.u(OpShiftLeftLogical, v.u(OpBitwiseAnd, at, m.cu(2)), m.cu(3)), m.cu(16)});
-                u32 goes_on = v.is_true(OpINotEqual, n, m.cu(k.index_bits == 16 ? 0xFFFF : ~0u));
-                whole = whole ? v.both(whole, goes_on) : goes_on;
-            }
-            numbers.push_back(n);
-        }
-        auto run = [&] {
-            for (u32 j = 0; j < in; ++j) {
-                v.set(v.number_, numbers[j]);
-                v.set(v.slot_, m.cu(j));
-                m.op(OpFunctionCall, m.void_(), {vertex});
-            }
-            if (g) {
-                for (u32 b : g->bodies_) m.op(OpFunctionCall, m.void_(), {b});
-                return;
-            }
-            for (u32 c = 0; c < corners; ++c) {
-                u32 j = in == 4 ? c + 1 : in == 6 ? 2 * c : c;
-                v.write_down(0, vertices, out.words, [&](u32 i) -> u32 {
-                    if (!v.out_.count(i)) return 0;
-                    return m.op(OpLoad, m.f32(4), {m.op(OpAccessChain, m.pointer(Private, m.f32(4)), {array, m.cu(j), m.cu(i)})});
-                });
-            }
-        };
-        // Where a strip begins anew there is no primitive. What comes behind it is taken to begin with an even one: where it does not, its
-        // triangles turn the other way, and a strip with neighbours is another one; and those left out are counted in the primitives' numbers.
-        // To know better, each would have to look back.
-        if (whole) v.when(whole, run);
-        else run();
-    };
-    if (k.records) {
-        u32 id = v.part(m.op(OpLoad, m.uint(3), {v.builtin(BGlobalInvocationId, Input, m.uint(3))}), 0, U);
-        v.when(v.is_true(OpULessThan, id, param(4)), [&] {
-            u32 all = v.u(OpIAdd, id, param(5)), each = v.u(OpIMul, param(3), m.cu(copies));
-            instance = v.u(OpUDiv, all, each);
-            u32 rest = v.u(OpUMod, all, each);
-            primitive = v.u(OpUDiv, rest, m.cu(copies)), copy = v.u(OpUMod, rest, m.cu(copies));
-            u32 record = v.u(OpIMul, id, m.cu(out.record));
-            v.set(last.record_, record);
-            body();
-            m.put(OpStore, {v.word_at(last.records_, record), v.get(last.total_)});
-        });
-        m.mode(17, {64, 1, 1});
-    } else {
-        u32 id = m.op(OpBitcast, m.uint(), {m.op(OpLoad, m.sint(), {v.builtin(BVertexIndex, Input, m.sint())})});
-        instance = m.op(OpBitcast, m.uint(), {m.op(OpLoad, m.sint(), {v.builtin(BInstanceIndex, Input, m.sint())})});
-        u32 each = m.cu(out.vertices), one = m.cu(most * corners), rest = v.u(OpUMod, id, each), mine = v.u(OpUMod, rest, one);
-        primitive = v.u(OpUDiv, id, each), copy = v.u(OpUDiv, rest, one);
-        g->set(g->want_, v.u(OpUDiv, mine, m.cu(corners)));
-        g->set(g->corner_, v.u(OpUMod, mine, m.cu(corners)));
-        body();
-        // Nothing came out for this one: its primitive is a point outside of the picture.
-        v.when(v.is_true(OpIEqual, g->get(g->done_), m.cu(0)), [&] {
-            m.put(OpStore, {g->position(), m.constant(m.f32(4), {m.cf(2), m.cf(2), m.cf(2), m.cf(1)})});
-        });
-    }
-    v.end();
-    return m.finish(k.records ? 5 : 0, fn);
-}
 
 }  // namespace
 
-bool merge(const Part& vertex, const Part* geometry, const Merge& k, std::vector<u32>& out, Merged& is, std::string& error) {
-    Module m;
-    Translator v(vertex.code, vertex.words, *vertex.key, vertex.set, *vertex.info, &m);
-    std::optional<Translator> g;
-    if (geometry) g.emplace(geometry->code, geometry->words, *geometry->key, geometry->set, *geometry->info, &m);
-    try {
-        out = Translator::merge(m, v, g ? &*g : nullptr, k, is);
-    } catch (const Failure& f) {
-        error = f.why;
-        return false;
-    }
-    return true;
-}
-
 void write_older() { g_spirv = 0x00010400; }
 void check_buffers() { g_check_buffers = true; }
+void pack_cube_reference() { g_pack_cube_reference = true; }
+void block_distances() { g_block_distances = true; }
+
+bool writes_distances(const u32* code, u32 words) {
+    if (!g_block_distances || words < 2) return false;
+    const auto end = std::min(words, code[1]);
+    for (u32 at = 2; at < end;) {
+        const u32 op = code[at] & 0x7ff;
+        if (op == CUSTOMDATA && end - at < 2) return false;
+        const u32 n = op == CUSTOMDATA ? code[at + 1] : (code[at] >> 24) & 0x7f;
+        if (!n || n > end - at) return false;
+        if (op == DCL_OUTPUT_SIV || op == DCL_OUTPUT_SGV) {
+            const u32 name = code[at + n - 1] & 0xffff;
+            if (name == N_CLIP || name == N_CULL) return true;
+        }
+        at += n;
+    }
+    return false;
+}
 void texels_in_view(u32 log2) { g_view_bits = log2; }
 void kill_pixels() { g_kill = true; }
 void clip_in_pixels(bool clip, bool cull) { g_no_clip = clip, g_no_cull = cull; }
 void work_on_inputs() { g_work = true; }
-void no_geometry() { g_no_geometry = true; }
-void one_viewport() { g_one_viewport = true; }
 
 bool translate(const u32* code, u32 words, const Key& key, u32 set, std::vector<u32>& out, Info& info, std::string& error) {
     if (words < 2) {
@@ -2484,7 +2996,6 @@ bool translate(const u32* code, u32 words, const Key& key, u32 set, std::vector<
     }
     Translator t(code, words, key, set, info);
     try {
-        t.prepare();
         out = t.run();
     } catch (const Failure& f) {
         error = f.why;

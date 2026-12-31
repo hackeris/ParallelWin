@@ -1051,6 +1051,31 @@ void afd_closed(File& f) {
     if (n.started) wake_net();
 }
 
+template <typename Matches>
+static bool cancel_requests(Matches matches) {
+    std::vector<std::shared_ptr<Request>> found;
+    {
+        std::lock_guard lk(net().mu);
+        auto& all = net().requests;
+        for (auto it = all.begin(); it != all.end();) {
+            auto& r = *it;
+            if (matches(*r)) {
+                found.push_back(r);
+                it = all.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto& r : found) {
+            NTSTATUS s = S_CANCELLED;
+            u64 info = 0;
+            r->attempt(s, info, S_CANCELLED);
+            finish(*r, S_CANCELLED, info);
+        }
+    }
+    return !found.empty();
+}
+
 void afd_close(const std::shared_ptr<File>& f, bool moved) {
     Endpoint& ep = *f->sock;
     Net& n = net();
@@ -1074,27 +1099,16 @@ void afd_close(const std::shared_ptr<File>& f, bool moved) {
 }
 
 bool afd_cancel(const std::shared_ptr<File>& f, u64 iosb, Thread* thread) {
-    std::vector<std::shared_ptr<Request>> found;
-    {
-        std::lock_guard lk(net().mu);
-        auto& all = net().requests;
-        for (auto it = all.begin(); it != all.end();) {
-            auto& r = *it;
-            if (!r->file.owner_before(f) && !f.owner_before(r->file) && (!iosb || r->iosb.at == iosb) && (!thread || r->thread.lock().get() == thread)) {
-                found.push_back(r);
-                it = all.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto& r : found) {
-            NTSTATUS s = S_CANCELLED;
-            u64 info = 0;
-            r->attempt(s, info, S_CANCELLED);
-            finish(*r, S_CANCELLED, info);
-        }
-    }
-    return !found.empty();
+    return cancel_requests([&](const Request& r) {
+        return !r.file.owner_before(f) && !f.owner_before(r.file) && (!iosb || r.iosb.at == iosb) &&
+               (!thread || r.thread.lock().get() == thread);
+    });
+}
+
+bool afd_cancel_sync(Thread& thread, u64 iosb) {
+    return cancel_requests([&](const Request& r) {
+        return r.sync_wait && (!iosb || r.iosb.at == iosb) && r.thread.lock().get() == &thread;
+    });
 }
 
 NTSTATUS afd_read_write(Call& c, const std::shared_ptr<File>& f, bool write) {

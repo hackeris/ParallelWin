@@ -31,6 +31,12 @@ public:
     // Room for a command of `size` bytes, to be filled in before push().
     void* reserve(u32 size);
     void push();
+    void draw_ready() {
+        // Decode a sizeable backlog in parallel with the guest, keeping the
+        // Vulkan submission and its synchronization at the original flush.
+        if (header_->sleeping && head_ - __atomic_load_n(&header_->tail, __ATOMIC_ACQUIRE) >= 8192)
+            wake();
+    }
     template <typename T>
     T* command(gpu::Op op, u32 extra = 0) {
         u32 size = (sizeof(T) + extra + 7) & ~7u;
@@ -41,21 +47,13 @@ public:
     }
 
     u32 serial() const { return serial_; }  // of the submission that is being put together
-    u32 flush(bool wake_now = true);        // returns the number of the submission it has ended
+    u32 flush();                            // returns the number of the submission it has ended
     bool done(u32 serial) const { return int(header_->completed - serial) >= 0; }
     bool wait(u32 serial);                  // flushes if it has to
     bool known(u32 allocation) {  // to the kernel: Escape::Known
         u32 b = 0;
         u64 p = 0;
         return escape(gpu::Escape::Known, allocation, b, p) && b;
-    }
-    // Waits, for at most that many microseconds, until the kernel has read all frames that were presented: Escape::Shown. Returns for
-    // how many microseconds the last one has been in its window: 0 if it came there only now, or has not yet.
-    u32 shown(u32 limit = ~0u) {
-        u32 b = 0;
-        u64 p = 0;
-        escape(gpu::Escape::Shown, limit, b, p);
-        return b;
     }
     bool lost() const { return header_->lost; }
 
@@ -68,22 +66,24 @@ public:
     u32 context = 0;  // whose commands these are
 
 private:
+    struct Range { u32 arena, offset, size; };
+
     bool connect();
     bool escape(u32 op, u32 a, u32& b, u64& p);
     void wake();
     u32 add_arena(gpu::ArenaKind kind, u64 size);
+    Range grow_pool(gpu::ArenaKind kind, u32 bytes, u32& next_size);
     void reclaim();
 
     gpu::Header* header_ = nullptr;
     u8* ring_ = nullptr;
     u32 head_ = 0, pending_ = 0, serial_ = 1;
-    bool wait_wakes_ = false;
     std::vector<u8*> bases_{nullptr};
 
-    struct Range { u32 arena, offset, size; };
     struct Pool {
         std::vector<Slice> free[16];  // of 256 bytes, 512, ... up to 4 MB
         Range bump{};
+        u32 next_small_arena = 0, next_large_arena = 0;
         std::vector<Range> big;       // free parts of the arenas for larger ones
     } pools_[2];
     struct Used { Slice slice; u32 serial; };

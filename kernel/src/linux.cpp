@@ -1,12 +1,15 @@
 #include "linux.hpp"
 
+#ifndef __OHOS__
 #include <android/api-level.h>
+#endif
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -397,8 +400,12 @@ bool in_hosts(const std::string& name, u32 type, std::vector<std::string>& addre
 }  // namespace
 
 bool on_linux() {
+#ifdef __OHOS__
+    return false;
+#else
     static const bool yes = android_get_device_api_level() <= 0;
     return yes;
+#endif
 }
 
 void linux_check(const std::string& root) {

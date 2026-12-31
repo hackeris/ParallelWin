@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <optional>
 
 namespace glsl {
@@ -40,6 +41,8 @@ struct Expression {
     std::optional<long long> known;  // a constant whole number
     bool block = false;              // the name of a block, whose members have names of their own
     vector<string> parts;            // of an array constructor
+    struct Component { string vector, index; int width; };
+    std::shared_ptr<Component> component;  // a dynamically indexed vector l-value
 };
 
 bool built_in_type(const string& n, Type* t) {
@@ -144,18 +147,29 @@ public:
         } catch (Oops& e) {
             out_.error = "ERROR: 0:" + to_string(tok().line) + ": " + e.what + "\n";
         }
-        out_.body = std::move(text_);
+        // A member type is declared before its containing type. Follow
+        // dependencies once in reverse order, including nested structures.
+        for (auto i = out_.structs.rbegin(); i != out_.structs.rend(); ++i)
+            if (i->used)
+                for (const auto& m : i->members)
+                    if (m.type.base == Base::Struct) out_.structs[m.type.of].used = true;
+        if (conversions_.empty()) out_.body = std::move(text_);
+        else {
+            for (const auto& entry : conversions_) out_.body += entry.second;
+            out_.body += text_;
+        }
         return std::move(out_);
     }
 
 private:
     struct Symbol { Type type; string name; std::optional<long long> known; bool block = false; };
-    struct Function { Type result; vector<Type> args; vector<bool> writes; };
+    struct Function { Type result; vector<Type> args; vector<bool> writes; string target; };
 
     Shader out_;
     vector<Token> t_;
     size_t at_ = 0;
     string text_;
+    std::map<string, string> conversions_;
     vector<std::map<string, Symbol>> scopes_;
     std::map<string, vector<Function>> functions_;
     std::map<string, int> structs_;
@@ -342,7 +356,7 @@ private:
         }
         t->dims.insert(t->dims.begin(), d.begin(), d.end());  // what is after the name is outside of what is after the type
     }
-    Type type() {
+    Type type(bool member = false) {
         Type t;
         if (is("struct")) t = structure();
         else {
@@ -354,14 +368,18 @@ private:
             }
         }
         sizes(&t);
+        // Standalone type declarations do not require an HLSL declaration.
+        // Uniform and interface blocks are roots, as are variables, function
+        // signatures and constructors. Plain structure members are edges.
+        if (!member && t.base == Base::Struct && !is(";")) out_.structs[t.of].used = true;
         return t;
     }
-    vector<Member> members(bool row_major) {
+    vector<Member> members(bool row_major, bool structure_member = false) {
         vector<Member> all;
         want("{");
         while (!take("}")) {
             const Qualifiers q = qualifiers();
-            const Type t = type();
+            const Type t = type(structure_member);
             do {
                 Member m;
                 m.name = name(), m.type = t, m.row_major = q.row_major || row_major;
@@ -386,7 +404,8 @@ private:
         want("struct");
         Struct s;
         s.name = tok().kind == Token::Name ? name() : "unnamed" + to_string(out_.structs.size());
-        s.members = members(false);
+        s.used = false;
+        s.members = members(false, true);
         bool plain_data = true;
         for (auto& m : s.members) plain_data &= m.type.base != Base::Sampler;
         if (!plain_data) throw Oops{"'" + s.name + "' : samplers in structures are not supported"};
@@ -415,12 +434,34 @@ private:
         }
         return e;
     }
+    // SM5 cannot address a vector component dynamically on the left. An
+    // inout helper evaluates the vector, index and operand just once, and
+    // preserves the result of assignments and pre/post increments.
+    Expression update(const Expression& e, const string& op, const Expression* rhs = nullptr, bool post = false) {
+        const auto& x = *e.component;
+        const string vec = hlsl(number(e.t.base, x.width));
+        const string kind = rhs ? hlsl(rhs->t) : post ? "post" : "pre";
+        const string name = "update_" + vec + "_" + kind + "_" + to_string(int(op.front()));
+        auto& fn = conversions_[name];
+        if (fn.empty()) {
+            fn = hlsl(e.t) + " " + name + "(inout " + vec + " v, int i" + (rhs ? ", " + kind + " a" : "") + ") {\n";
+            for (int j = 0; j < x.width; ++j) {
+                const string member = string("v.") + "xyzw"[j];
+                const string change = rhs ? member + " " + op + " a" : post ? member + op : op + member;
+                if (j + 1 < x.width) fn += "if (i == " + to_string(j) + ") ";
+                fn += "return (" + change + ");\n";
+            }
+            fn += "}\n";
+        }
+        return made(name + "(" + x.vector + ", " + x.index + (rhs ? ", " + rhs->s : "") + ")", e.t);
+    }
     Expression assignment() {
         Expression l = conditional();
         static const char* const signs[] = {"=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="};
         for (const char* s : signs)
             if (take(s)) {
                 Expression r = assignment();
+                if (l.component) return update(l, s, &r);
                 if (string(s) == "=") return made("(" + l.s + " = " + r.s + ")", l.t);
                 const Expression v = binary(upto(s, strlen(s) - 1), l, r);
                 return made("(" + l.s + " = " + v.s + ")", l.t);
@@ -500,6 +541,7 @@ private:
         for (const char* s : {"++", "--"})
             if (take(s)) {
                 const Expression e = unary();
+                if (e.component) return update(e, s);
                 return made("(" + string(s) + e.s + ")", e.t);
             }
         for (const char* s : {"-", "+", "!", "~"})
@@ -524,7 +566,10 @@ private:
                 else if (t.cols > 1) t.cols = 1;
                 else if (t.rows > 1) t.rows = 1;
                 else throw Oops{"'[' : this has no elements"};
-                e = made(e.s + "[" + i.s + "]", t);
+                Expression access = made(e.s + "[" + i.s + "]", t);
+                if (e.t.vector() && !i.known)
+                    access.component = std::make_shared<Expression::Component>(Expression::Component{std::move(e.s), i.s, e.t.rows});
+                e = std::move(access);
             } else if (take(".")) {
                 const string m = name();
                 if (m == "length" && is("(")) {
@@ -556,7 +601,8 @@ private:
                     e = made(e.s + "." + to, number(e.t.base, int(m.size())));
                 } else throw Oops{"'" + m + "' : illegal field"};
             } else if (is("++") || is("--")) {
-                e = made("(" + e.s + t_[at_++].s + ")", e.t);
+                const string op = t_[at_++].s;
+                e = e.component ? update(e, op, nullptr, true) : made("(" + e.s + op + ")", e.t);
             } else return e;
         }
     }
@@ -653,7 +699,26 @@ private:
                         for (int r = 0; r < t.rows; ++r) s += string(s.empty() ? "" : ", ") + (r == c ? "1" : "0");
                     return made("(" + hlsl(t) + "(" + s + ") * " + x.s + ")", t);
                 }
-                if (x.t.matrix()) return made("resize" + to_string(t.cols) + "x" + to_string(t.rows) + "(" + x.s + ")", t);
+                if (x.t.matrix()) {
+                    // GLSL columns are HLSL rows. A narrowing cast keeps the
+                    // shared rectangle. Fill any new cells from the identity.
+                    if (x.t == t) return x;
+                    if (x.t.cols >= t.cols && x.t.rows >= t.rows) return made(cast(x, t), t);
+                    // Use an exact signature and evaluate the source just once.
+                    const string name = "resize_" + hlsl(x.t) + "_to_" + hlsl(t);
+                    auto& fn = conversions_[name];
+                    if (fn.empty()) {
+                        fn = hlsl(t) + " " + name + "(" + hlsl(x.t) + " m) { return " + hlsl(t) + "(";
+                        for (int c = 0; c < t.cols; ++c)
+                            for (int r = 0; r < t.rows; ++r) {
+                                if (c || r) fn += ", ";
+                                if (c < x.t.cols && r < x.t.rows) fn += "m[" + to_string(c) + "][" + to_string(r) + "]";
+                                else fn += c == r ? "1" : "0";
+                            }
+                        fn += "); }\n";
+                    }
+                    return made(name + "(" + x.s + ")", t);
+                }
             } else {
                 if (x.t == t) return x;
                 if (x.t.scalar()) {
@@ -723,6 +788,19 @@ private:
             else ref = a[next++].s;
         } else if (a[1].t.rows > n) p += "." + upto("xyzw", n);
         if (k == "2DRect") p = "(" + p + " / float2(size2D(" + t + ")))";
+        if (texel(s) != Base::Float && (k == "2D" || k == "2DRect" || k == "2DArray")) {
+            // SM5 Sample* cannot read integer formats. Use exact texel loads
+            // after applying the point sampler in the shader, never via float.
+            out_.point_sampling = true;
+            const string level = lod ? a[next++].s : "0";
+            const string dx = grad ? a[next++].s : "0";
+            const string dy = grad ? a[next++].s : "0";
+            const string delta = offset ? a[next++].s : "0";
+            const bool implicit = fragment && !lod && !grad && k != "2DRect";
+            const string bias = implicit && next < a.size() ? a[next].s : "0";
+            return seen("point_read(" + t + ", " + with(t, "w") + ", " + p + ", " + delta + ", " +
+                        (implicit ? "2" : grad ? "1" : "0") + ", " + level + ", " + bias + ", " + dx + ", " + dy + ")");
+        }
         string more;
         const char* how = nullptr;
         if (lod) more = ", " + a[next++].s, how = "SampleLevel";
@@ -757,7 +835,7 @@ private:
                 if (a[k].t != best->args[k] && !best->writes[k] && best->args[k].number()) v = cast(a[k], best->args[k]);
                 s += (s.empty() ? "" : ", ") + v;
             }
-            return made(f + "_(" + s + ")", best->result);
+            return made(best->target + "(" + s + ")", best->result);
         }
         if (!a.empty() && a[0].t.base == Base::Sampler) return sample(f, a);
         if (f == "ftransform") {
@@ -1012,8 +1090,15 @@ private:
         }
         want(")");
         auto& all = functions_[n];
-        if (std::none_of(all.begin(), all.end(), [&](auto& o) { return o.args == f.args; })) all.push_back(f);
-        const string head = hlsl(result) + " " + n + "_(" + s + ")";
+        // The parser already selects a GLSL signature. Do not let HLSL pick
+        // a different overload for literals or shift expressions. Prototypes
+        // and definitions of the same signature must share a target.
+        const auto found = std::find_if(all.begin(), all.end(), [&](const auto& o) { return o.args == f.args; });
+        if (found == all.end()) {
+            f.target = n + "_" + (all.empty() ? "" : to_string(all.size()));
+            all.push_back(f);
+        } else f.target = found->target;
+        const string head = hlsl(result) + " " + f.target + "(" + s + ")";
         if (take(";")) put(head + ";\n");
         else {
             returns_ = result;
@@ -1212,6 +1297,7 @@ float4x4 gl_inverse(float4x4 m) {
 }
 #define SIZES(T) \
 int size1D(Texture1D<T> t, int l) { uint w, n; t.GetDimensions(l, w, n); return w; } \
+int2 size1DArray(Texture1DArray<T> t, int l) { uint w, d, n; t.GetDimensions(l, w, d, n); return int2(w, d); } \
 int2 size2D(Texture2D<T> t, int l) { uint w, h, n; t.GetDimensions(l, w, h, n); return int2(w, h); } \
 int2 size2D(Texture2D<T> t) { return size2D(t, 0); } \
 int2 sizeCube(TextureCube<T> t, int l) { uint w, h, n; t.GetDimensions(l, w, h, n); return int2(w, h); } \
@@ -1219,7 +1305,15 @@ int3 size3D(Texture3D<T> t, int l) { uint w, h, d, n; t.GetDimensions(l, w, h, d
 int3 size2DArray(Texture2DArray<T> t, int l) { uint w, h, d, n; t.GetDimensions(l, w, h, d, n); return int3(w, h, d); } \
 int sizeBuffer(Buffer<T> t) { uint w; t.GetDimensions(w); return w; }
 SIZES(float4) SIZES(int4) SIZES(uint4)
-cbuffer Driver : register(b13) { int first_vertex; float drawn_size; float2 window_size; float4 clip_on[2]; uint4 swizzles[16]; };
+#ifdef POINT_SAMPLING
+struct PointSampler { uint modes; float bias, lo, hi; uint4 border; };
+#endif
+cbuffer Driver : register(b13) {
+    int first_vertex; float drawn_size; float2 window_size; float4 clip_on[2]; uint4 swizzles[16];
+#ifdef POINT_SAMPLING
+    PointSampler points[16];
+#endif
+};
 #ifdef SWIZZLED
 #define PICKS(T, U) U pick_part(T v, uint s) { return s < 4 ? v[s] : (U)(s - 4); } T pick_parts(T v, uint4 s) { return T(pick_part(v, s.x), pick_part(v, s.y), pick_part(v, s.z), pick_part(v, s.w)); }
 PICKS(float4, float) PICKS(int4, int) PICKS(uint4, uint)
@@ -1227,6 +1321,59 @@ PICKS(float4, float) PICKS(int4, int) PICKS(uint4, uint)
 #else
 #define SWIZZLE(n, v) v
 #endif
+)";
+
+const char kPointReads[] = R"(
+// D3D11_TEXTURE_ADDRESS_MODE. Fold around the boundary between texels
+// -1 and 0 so that both negative repeat and mirrored repeat are exact.
+int point_coord(int i, uint size, uint mode, inout bool outside) {
+    if (mode == 3 || mode == 4) {
+        outside = outside || (mode == 4 && (uint)i >= size);
+        return clamp(i, 0, (int)size - 1);
+    }
+    uint a = i < 0 ? (uint)~i : (uint)i;
+    if (mode == 5) return min(a, size - 1);
+    uint period = mode == 2 ? 2 * size : size;
+    a %= period;
+    return (mode == 2 ? a >= size : i < 0) ? period - 1 - a : a;
+}
+int3 point_texel(int slot, float2 p, int2 shift, int mode, float lod, float bias, float2 dx, float2 dy,
+                 uint2 base, uint levels, out bool outside) {
+    PointSampler s = points[slot];
+    int l = 0;
+    if (s.hi > 0 && levels > 1) {
+#ifdef POINT_DERIVATIVES
+        if (mode == 2) { dx = ddx(p); dy = ddy(p); }
+#else
+        if (mode == 2) mode = 0;
+#endif
+        if (mode != 0) {
+            dx *= base; dy *= base;
+            lod = 0.5 * log2(max(dot(dx, dx), dot(dy, dy)));
+        }
+        float lambda = clamp(lod + clamp(s.bias + bias, -15.0, 15.0), s.lo, s.hi);
+        l = (int)clamp(ceil(lambda - 0.5), 0.0, (float)levels - 1.0);
+    }
+    uint2 size = max(1u, base >> l);
+    int2 q = (int2)floor(p * size) + shift;
+    outside = false;
+    q.x = point_coord(q.x, size.x, s.modes & 15, outside);
+    q.y = point_coord(q.y, size.y, s.modes >> 4, outside);
+    return int3(q, l);
+}
+#define POINT_READ(T) \
+T point_read(Texture2D<T> t, int i, float2 p, int2 o, int m, float l, float b, float2 dx, float2 dy) { \
+    uint w, h, n; t.GetDimensions(0, w, h, n); bool outside; \
+    int3 at = point_texel(i, p, o, m, l, b, dx, dy, uint2(w,h), n, outside); \
+    return outside ? (T)points[i].border : t.Load(at); \
+} \
+T point_read(Texture2DArray<T> t, int i, float3 p, int2 o, int m, float l, float b, float2 dx, float2 dy) { \
+    uint w, h, d, n; t.GetDimensions(0, w, h, d, n); bool outside; \
+    int3 at = point_texel(i, p.xy, o, m, l, b, dx, dy, uint2(w,h), n, outside); \
+    int layer = (int)clamp(floor(p.z + 0.5), 0.0, (float)d - 1.0); \
+    return outside ? (T)points[i].border : t.Load(int4(at.xy, layer, at.z)); \
+}
+POINT_READ(int4) POINT_READ(uint4)
 )";
 
 struct Old { const char* name; int rows, cols, dim; };
@@ -1356,9 +1503,18 @@ Linked link(const Shader& v, const Shader* g, const Shader& f, const Wishes& wis
     if (blocks.size() > 12) return fail("ERROR: more than 12 uniform blocks");
 
     auto beginning = [&](const Shader& s) {
-        string t = string(no_gradients ? "#define NO_GRADIENTS\n" : "") + kHelpers;
-        if (s.body.find("resize") != string::npos) t += resizes();
+        string t = no_gradients ? "#define NO_GRADIENTS\n" : "";
+        if (s.point_sampling) {
+            l.point_sampling = true;
+            t += "#define POINT_SAMPLING\n";
+            if (s.stage == Stage::Fragment && !no_gradients) t += "#define POINT_DERIVATIVES\n";
+        }
+        t += kHelpers;
+        if (s.point_sampling) t += kPointReads;
         for (const Struct& x : s.structs) {
+            // Shared GLSL headers can declare unused types whose members
+            // exceed SM5 array limits. Never shrink a live type or its layout.
+            if (!x.used) continue;
             t += "struct " + x.name + "_ {\n" + fields(s.structs, x.members, x.size) + "};\n";
             string a, b;
             for (const Member& m : x.members) {
@@ -1384,7 +1540,11 @@ Linked link(const Shader& v, const Shader* g, const Shader& f, const Wishes& wis
             t += "};\n";
         }
         for (const Variable& x : s.samplers) {
-            const string n = to_string(samplers[x.name]);
+            const int first = samplers[x.name];
+            const int count = x.type.dims.empty() ? 1 : x.type.dims[0];
+            for (int i = 0; i < count && unsigned(first + i) < 16; ++i)
+                l.sampler_slots[int(s.stage)] |= 1u << (first + i);
+            const string n = to_string(first);
             t += texture_type(x.type) + " " + x.name + "_" + brackets(x.type) + " : register(t" + n + ");\n";
             t += (shadow(x.type) ? "SamplerComparisonState " : "SamplerState ") + x.name + "_s" + brackets(x.type) + " : register(s" + n + ");\n";
             string each = n;
@@ -1410,6 +1570,7 @@ Linked link(const Shader& v, const Shader* g, const Shader& f, const Wishes& wis
             if (!o) continue;  // it reads as zero
             if (o->type.base != i.type.base || o->type.rows != i.type.rows || o->type.cols != i.type.cols || o->type.dims != i.type.dims) wrong = i.name;
             const bool flat = i.flat || o->flat || i.type.base != Base::Float;
+            if (&b == &f && flat) l.flat.push_back(semantic('V', all.size()));
             const string n = "b" + to_string(all.size());
             all.push_back({string(flat ? "nointerpolation " : i.noperspective ? "noperspective " : i.centroid ? "centroid " : "") + plain(b.structs, i.type) + " " + n + brackets(i.type) + " : " + semantic('V', all.size()),
                            Parser::key(o->name), i.before.empty() ? Parser::key(i.name) : i.before + "[@]" + i.after});
@@ -1426,6 +1587,7 @@ Linked link(const Shader& v, const Shader* g, const Shader& f, const Wishes& wis
         into = between;
     }
     const bool coordinate = uses(f, "gl_PointCoord"), numbered = uses(f, "gl_PrimitiveID"), cut = uses(last, "gl_ClipDistance");
+    l.vertex_id = uses(v, "gl_VertexID");
     l.sized = uses(v, "gl_PointSize");
     // The end of the last stage before the pictures; the fragment shader only knows the first part.
     string more, write;
@@ -1491,12 +1653,27 @@ Linked link(const Shader& v, const Shader* g, const Shader& f, const Wishes& wis
         one.cols = 1, one.dims.clear();
         for (int k = 0; k < n; ++k) {
             const string a = "a" + to_string(i.location + k);
+            const bool can_unpack = n == 1 && i.location < 16 && one.base == Base::Float && one.rows == 4;
+            const string packed = "#ifdef PNT_SNORM_" + to_string(i.location + k) + "\n";
+            if (can_unpack) {
+                l.snorm_inputs |= 1u << i.location;
+                t += packed + "    uint " + a + " : ATTR" + to_string(i.location) + ";\n#else\n";
+            }
             t += "    " + plain(v.structs, one) + " " + a + " : ATTR" + to_string(i.location + k) + ";\n";
+            if (can_unpack) t += "#endif\n";
             const string to = Parser::key(i.name);
             string where;
             if (!i.type.dims.empty()) where = "[" + to_string(k / i.type.cols) + "]" + (i.type.cols > 1 ? "[" + to_string(k % i.type.cols) + "]" : "");
             else if (i.type.cols > 1) where = "[" + to_string(k) + "]";
+            if (can_unpack) {
+                // GL_INT_2_10_10_10_REV. Keep the original bits in the VBO
+                // and sign-extend each field before SNORM conversion.
+                load += packed + "    { int4 raw = asint(i." + a + ");\n"
+                    "      int4 value = (raw << int4(22,12,2,0)) >> int4(22,22,22,30);\n"
+                    "      " + to + where + " = max(-1.0, float4(value) / float4(511,511,511,1)); }\n#else\n";
+            }
             load += "    " + to + where + " = i." + a + ";\n";
+            if (can_unpack) load += "#endif\n";
         }
         l.attributes.push_back(i);
     }

@@ -1,22 +1,30 @@
 #include "spawn.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <thread>
 
 #include "console.hpp"
+#include "image_template.hpp"
 #include "log.hpp"
 #include "oldlinux.hpp"
 #include "vm.hpp"
 #include "win32k/session.hpp"
+
+#ifdef __OHOS__
+#include "renderer_command.hpp"
+int pocketnt_main(int argc, char** argv, bool worker);
+#endif
 
 namespace pn {
 
@@ -185,7 +193,7 @@ bool decode_spec(const std::string& data, BootSpec& s) {
 
 constexpr int kMaxFds = 160;  // fewer than win32k::kSessionFd
 
-bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fds) {
+bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fds, int flags) {
     msghdr m{};
     iovec io{const_cast<void*>(data), len};
     m.msg_iov = &io;
@@ -201,7 +209,7 @@ bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fd
         std::memcpy(CMSG_DATA(c), fds.data(), sizeof(int) * fds.size());
     }
     ssize_t n;
-    do n = sendmsg(sock, &m, MSG_NOSIGNAL);
+    do n = sendmsg(sock, &m, MSG_NOSIGNAL | flags);
     while (n < 0 && errno == EINTR);
     return n == static_cast<ssize_t>(len);
 }
@@ -239,12 +247,18 @@ namespace {
 std::vector<std::string> g_child_args;  // argv for a child kernel
 std::string g_self;                    // this kernel's executable
 int g_ctl = -1;                        // in a child: the control socket to the parent
+#ifdef __OHOS__
+bool g_gpu_launcher = false;
+#endif
 
 [[noreturn]] void exec_child(std::vector<int>& fds, const std::vector<std::string>& args) {
     // Move the descriptors to 0..n-1, above everything first so none is overwritten early.
     int n = static_cast<int>(fds.size());
+#ifndef __OHOS__
     for (int& fd : fds) fd = fcntl(fd, F_DUPFD_CLOEXEC, 300);
-    for (int k = 0; k < n; ++k) dup2(fds[k], k);  // dup2 clears close-on-exec
+#endif
+    for (int k = 0; k < n; ++k)
+        if (dup2(fds[k], k) < 0) _exit(127);
     close_from(n, win32k::kSessionFd, win32k::kSessionFdEnd);
     for (int sig : {SIGINT, SIGQUIT, SIGCHLD, SIGPIPE, SIGTTOU, SIGTTIN}) signal(sig, SIG_DFL);
     sigset_t none;
@@ -253,12 +267,17 @@ int g_ctl = -1;                        // in a child: the control socket to the 
     std::vector<char*> argv;
     for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
+#ifdef __OHOS__
+    _exit(pocketnt_main(static_cast<int>(args.size()), argv.data(), true));
+#else
     execv(g_self.c_str(), argv.data());
     _exit(127);
+#endif
 }
 
 // The program that has the phone's Vulkan driver (driver/gpu). It is next to the kernel: under its
 // own name, or the one files need to be unpacked from an app.
+#ifndef __OHOS__
 std::string gpu_program() {
     std::string dir = g_self.substr(0, g_self.rfind('/') + 1);
     for (const char* name : {"pntgpu", "libpntgpu.so"})
@@ -309,13 +328,50 @@ std::string vulkan_program() {
 [[noreturn]] void exec_vulkan(std::vector<int>& fds) {
     exec_daemon(fds, vulkan_program(), "pntvk");
 }
+#endif
 
 // What comes with a request, before the child's own descriptors.
 struct Request {
-    enum : u32 { Child, Gpu, Vulkan, GpuInfo } what = Child;
+    enum : u32 { Child, Gpu, Vulkan, GpuInfo, Program, ImageTemplate } what = Child;
     u32 alive = 0;   // the session's liveness descriptor comes too
     int32_t sid = 0;  // the session (of the host) the one who asks is in
+#ifdef __OHOS__
+    u32 theme = 0;
+    u64 session_base = 0;
+#endif
 };
+
+#ifdef __OHOS__
+static bool receive_image_template(const char* data, size_t size, int fd) {
+    if (size < sizeof(u32) || (size - sizeof(u32)) % sizeof(ImageCopyRange)) return false;
+    const size_t count = (size - sizeof(u32)) / sizeof(ImageCopyRange);
+    if (!count || count > kImageTemplateMaxRanges) return false;
+    u32 bytes;
+    std::array<ImageCopyRange, kImageTemplateMaxRanges> ranges;
+    std::memcpy(&bytes, data, sizeof bytes);
+    std::memcpy(ranges.data(), data + sizeof bytes, count * sizeof(ImageCopyRange));
+    return queue_image_template(fd, bytes, {ranges.data(), count});
+}
+
+// In a cold worker, restore only the descriptors belonging to the NT session.
+constexpr int kSharedFds[] = {win32k::kSessionFd, win32k::kFrameFd, win32k::kSoundFd, win32k::kTimeFd};
+constexpr size_t kRequestFds = 2 + std::size(kSharedFds);
+
+static void restore_session_fds(const Request& request, const std::vector<int>& descriptors) {
+    for (size_t i = 0; i < std::size(kSharedFds); ++i)
+        if (dup2(descriptors[2 + i], kSharedFds[i]) < 0) _exit(127);
+    if (dup2(descriptors[1], win32k::kZygoteFd) < 0) _exit(127);
+    if (request.alive) {
+        if (dup2(descriptors[kRequestFds], win32k::kLivenessFd) < 0) _exit(127);
+    } else {
+        ::close(win32k::kLivenessFd);
+    }
+    char at[24];
+    snprintf(at, sizeof(at), "%llx", static_cast<unsigned long long>(request.session_base));
+    setenv("POCKETNT_SESSION", at, 1);
+    if (request.theme) setenv("POCKETNT_THEME_LOADER", "1", 1);
+}
+#endif
 
 // One for the whole session: phones let an app have few processes. It ends when nobody is left who could ask.
 [[noreturn]] void zygote_main(int sock) {
@@ -324,22 +380,74 @@ struct Request {
     for (int sig : {SIGINT, SIGQUIT, SIGHUP, SIGTSTP}) signal(sig, SIG_IGN);  // for the Windows processes
     signal(SIGCHLD, SIG_IGN);  // children are reaped automatically
     for (;;) {
+#ifdef __OHOS__
+        if (image_templates_pending()) {
+            pollfd incoming{sock, POLLIN, 0};
+            if (poll(&incoming, 1, 0) == 0) {
+                load_image_template_chunk();
+                continue;
+            }
+        }
+#endif
         std::string buf(64 << 10, '\0');
         std::vector<int> fds;
         ssize_t n = recv_fds(sock, buf.data(), buf.size(), fds);
-        if (n <= 0) _exit(0);
+        if (n == 0) _exit(0);
+        if (n < 0) {
+            for (int fd : fds) ::close(fd);
+            _exit(1);
+        }
         Request r;
-        if (static_cast<size_t>(n) < sizeof r || fds.size() < 2u) {
+        if (static_cast<size_t>(n) < sizeof r) {
             for (int fd : fds) ::close(fd);
             continue;
         }
         std::memcpy(&r, buf.data(), sizeof r);
+#ifdef __OHOS__
+        if (r.what == Request::ImageTemplate) {
+            if (fds.size() != 1 || !receive_image_template(buf.data() + sizeof r, n - sizeof r, fds.front()))
+                for (int fd : fds) ::close(fd);
+            continue;
+        }
+#endif
+        if (fds.size() < 2u) {
+            for (int fd : fds) ::close(fd);
+            continue;
+        }
+#ifdef __OHOS__
+        const size_t first = kRequestFds + bool(r.alive);
+        if (fds.size() < first + 3 || fds.size() > kMaxFds || buf[n - 1] != '\0' ||
+            (r.what != Request::Child && r.what != Request::Program)) {
+            int32_t failure = -1;
+            send(fds[0], &failure, sizeof failure, MSG_NOSIGNAL);
+            for (int fd : fds) ::close(fd);
+            continue;
+        }
+        // The host's libc atfork hooks can close low-numbered descriptors. Rehome
+        // the SCM_RIGHTS copies before fork, then install guest numbers in the child.
+        bool copied = true;
+        for (size_t i = 1; i < fds.size(); ++i) {
+            int copy = fcntl(fds[i], F_DUPFD_CLOEXEC, 300);
+            if (copy < 0) { copied = false; break; }
+            ::close(fds[i]);
+            fds[i] = copy;
+        }
+        pid_t parent = getpid();
+        pid_t pid = copied ? fork() : -1;
+#else
         pid_t pid = fork();
+#endif
         if (pid == 0) {
             ::close(sock);
             signal(SIGHUP, SIG_DFL);
             signal(SIGTSTP, SIG_DFL);
             if (r.sid != sid) setsid();  // a service's: not the terminal's
+#ifdef __OHOS__
+            if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent) _exit(127);
+            discard_pending_image_templates();
+            restore_session_fds(r, fds);
+            std::vector<int> own(fds.begin() + first, fds.end());
+#else
             std::vector<int> own(fds.begin() + 2 + (r.alive ? 1 : 0), fds.end());
             if (r.what == Request::Gpu) exec_gpu(own);
             if (r.what == Request::GpuInfo) exec_gpu_info(own);
@@ -349,6 +457,7 @@ struct Request {
             for (int& fd : own) fd = fcntl(fd, F_DUPFD_CLOEXEC, 300);
             dup2(ask, win32k::kZygoteFd);
             if (r.alive) dup2(alive, win32k::kLivenessFd);
+#endif
             std::vector<std::string> args;
             for (size_t at = sizeof r; at < static_cast<size_t>(n);) {
                 args.emplace_back(buf.c_str() + at);
@@ -388,6 +497,17 @@ bool write_full(int fd, const void* p, size_t n) {
 
 }  // namespace
 
+#ifdef __OHOS__
+void offer_image_template(int fd, u32 bytes, std::span<const ImageCopyRange> ranges) {
+    Request request{};
+    request.what = Request::ImageTemplate;
+    std::string packet(reinterpret_cast<const char*>(&request), sizeof request);
+    packet.append(reinterpret_cast<const char*>(&bytes), sizeof bytes);
+    packet.append(reinterpret_cast<const char*>(ranges.data()), ranges.size_bytes());
+    send_fds(win32k::kZygoteFd, packet.data(), packet.size(), {fd}, MSG_DONTWAIT);
+}
+#endif
+
 static void find_self() {
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
@@ -395,13 +515,34 @@ static void find_self() {
 }
 
 void zygote_start() {
+#ifdef __OHOS__
+    const pid_t owner = getpid();
+#else
     find_self();
+#endif
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+#ifdef __OHOS__
+        fatal("zygote socketpair: %s", strerror(errno));
+#else
+        return;
+#endif
+    }
+#ifdef __OHOS__
+    const int channel = fcntl(sv[1], F_DUPFD_CLOEXEC, 200);
+    if (channel < 0) fatal("zygote descriptor: %s", strerror(errno));
+    ::close(sv[1]);
+    sv[1] = channel;
+#endif
     int size = 256 << 10;
     setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
     pid_t pid = fork();
     if (pid == 0) {
+#ifdef __OHOS__
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != owner) _exit(127);
+        ::close(sv[0]);
+        zygote_main(sv[1]);
+#else
         // The request socket; and what the session's processes share, but for what tells that one is alive.
         dup2(sv[1], 3);
         ::close(win32k::kLivenessFd);
@@ -410,9 +551,14 @@ void zygote_start() {
         for (int k = 0; k < 3; ++k) dup2(null, k);
         ::close(null);
         zygote_main(3);
+#endif
     }
     ::close(sv[1]);
+#ifdef __OHOS__
+    if (pid < 0 || dup2(sv[0], win32k::kZygoteFd) < 0) fatal("zygote startup: %s", strerror(errno));
+#else
     if (pid > 0) dup2(sv[0], win32k::kZygoteFd);
+#endif
     ::close(sv[0]);
 }
 
@@ -424,23 +570,45 @@ void spawn_init(const std::vector<std::string>& kernel_args) {
 }
 
 bool gpu_available() {
-    static const bool yes = !gpu_program().empty() || std::getenv("POCKETNT_GPU_HOST");  // on the Mac around this Linux
+#ifdef __OHOS__
+    return g_gpu_launcher && fcntl(win32k::kGpuLauncherFd, F_GETFD) >= 0;
+#else
+    static const bool yes = !gpu_program().empty();
     return yes;
+#endif
 }
 
-bool gpu_tried() { return std::getenv("POCKETNT_GPU_HOST") || gpu_program().ends_with("/libpntgpu.so"); }
+#ifdef __OHOS__
+bool set_gpu_launcher(int fd) {
+    g_gpu_launcher = fd >= 0 && dup2(fd, win32k::kGpuLauncherFd) >= 0;
+    return g_gpu_launcher;
+}
+#endif
 
-static int request(decltype(Request::what) what, const std::vector<int>& fds) {
+static int request(decltype(Request::what) what, const std::vector<int>& fds,
+                   const std::vector<std::string>& args, bool service = false) {
+#ifdef __OHOS__
+    if (fds.size() + kRequestFds + 1 > kMaxFds || what == Request::Gpu) return -1;
+#else
     if (fds.size() + 3 > kMaxFds) return -1;
+#endif
     Request r;
     r.what = what;
-    r.alive = fcntl(win32k::kLivenessFd, F_GETFD) >= 0;
+    r.alive = !service && fcntl(win32k::kLivenessFd, F_GETFD) >= 0;
+#ifdef __OHOS__
+    r.theme = std::getenv("POCKETNT_THEME_LOADER") != nullptr;
+    r.session_base = win32k::g_session_base;
+#endif
     r.sid = getsid(0);
     std::string data(reinterpret_cast<char*>(&r), sizeof r);
-    for (auto& a : g_child_args) data.append(a.c_str(), a.size() + 1);
+    for (const auto& a : args) data.append(a.c_str(), a.size() + 1);
+    if (data.size() > (64u << 10)) return -1;
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
     std::vector<int> all{sv[1], win32k::kZygoteFd};
+#ifdef __OHOS__
+    all.insert(all.end(), std::begin(kSharedFds), std::end(kSharedFds));
+#endif
     if (r.alive) all.push_back(win32k::kLivenessFd);
     all.insert(all.end(), fds.begin(), fds.end());
     const bool sent = send_fds(win32k::kZygoteFd, data.data(), data.size(), all);
@@ -454,11 +622,66 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
     ::close(sv[0]);
     return n == sizeof(pid) ? pid : -1;
 }
-int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds); }
-int spawn_gpu(const std::vector<int>& fds) { return request(Request::Gpu, fds); }
-int spawn_gpu_info(const std::vector<int>& fds) { return request(Request::GpuInfo, fds); }
-bool vulkan_available() { return !vulkan_program().empty(); }
-int spawn_vulkan(const std::vector<int>& fds) { return request(Request::Vulkan, fds); }
+int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds, g_child_args); }
+#ifdef __OHOS__
+static int launch_graphics(const std::vector<int>& fds, RendererCommand command) {
+    if (!gpu_available() || fds.size() != 3) return -1;
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+    const bool sent = send_fds(win32k::kGpuLauncherFd, &command, sizeof(command), {pair[1], fds[0], fds[1], fds[2]});
+    ::close(pair[1]);
+    int32_t pid = -1;
+    pollfd reply{pair[0], POLLIN, 0};
+    if (sent && poll(&reply, 1, 12000) > 0 && (reply.revents & POLLIN)) {
+        if (recv(pair[0], &pid, sizeof(pid), 0) != sizeof(pid)) pid = -1;
+    }
+    ::close(pair[0]);
+    return pid;
+}
+#endif
+
+int spawn_gpu(const std::vector<int>& fds, bool opengl) {
+#ifdef __OHOS__
+    return launch_graphics(fds, opengl ? RendererCommand::OpenGL : RendererCommand::Direct3D);
+#else
+    if (opengl) return -1;
+    return request(Request::Gpu, fds, g_child_args);
+#endif
+}
+
+#ifdef __OHOS__
+int spawn_program(const std::vector<std::string>& args, bool service) {
+    const int input = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (input < 0) return -1;
+    const int pid = request(Request::Program, {input, log_fd(), log_fd()}, args, service);
+    ::close(input);
+    return pid;
+}
+#endif
+
+bool vulkan_available() {
+#ifdef __OHOS__
+    return gpu_available();
+#else
+    return !vulkan_program().empty();
+#endif
+}
+
+int spawn_vulkan(const std::vector<int>& fds) {
+#ifdef __OHOS__
+    return launch_graphics(fds, RendererCommand::Vulkan);
+#else
+    return request(Request::Vulkan, fds, g_child_args);
+#endif
+}
+
+int spawn_gpu_info(const std::vector<int>& fds) {
+#ifdef __OHOS__
+    return launch_graphics(fds, RendererCommand::DeviceInfo);
+#else
+    return request(Request::GpuInfo, fds, g_child_args);
+#endif
+}
 
 // ---- in a child ----
 

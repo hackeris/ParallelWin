@@ -3,6 +3,7 @@
 #include <map>
 #include <memory>
 
+#include "../../../driver/common/desktop_damage.hpp"
 #include "gdi.hpp"
 #include "internal.hpp"
 #include "session.hpp"
@@ -10,6 +11,7 @@
 namespace pn::win32k {
 
 struct Painter;
+struct Point;
 
 // ---- atoms (atom.cpp) ---------------------------------------------------------------------
 
@@ -70,6 +72,9 @@ void painted(Window* w);      // it or a part of it may be whole again
 // What a new surface is filled with: white to the eye, and no colour that programs use.
 constexpr u32 kUndrawn = 0x00FFFEFF;
 
+// A failed WM_ERASEBKGND makes the next BeginPaint report fErase without sending the message again.
+enum class EraseState : u8 { None, Pending, Dispatching, Deferred };
+
 struct Window {
     u64 hwnd = 0, pwnd = 0;
     WndClass* cls = nullptr;
@@ -77,8 +82,9 @@ struct Window {
     sstring text;
     u64 text_buf = 0;  // the window text in the desktop heap, for user32
     Rect update;               // what is to be painted (screen coordinates); see set_update
-    bool erase = false, ncpaint = false;
-    bool cleared = false;  // its ground was cleared ahead of its WM_PAINT; see erase_now
+    EraseState erase = EraseState::None;
+    bool ncpaint = false;
+    u8 pointer_notifications = 0;  // 1 device changes, 2 in/out of range. Lifetime follows the HWND.
     bool internal_paint = false;  // a program wants WM_PAINT though nothing is to be painted (RDW_INTERNALPAINT)
     bool destroying = false, dead = false;
     bool telling = false;  // WM_DESTROY is with its procedure, which may destroy the window itself
@@ -141,7 +147,7 @@ struct Window {
     // user32 answers GetUpdateRect itself when the window has no update region.
     void set_update(const Rect& r) {
         update = r;
-        cleared = cleared && !r.empty();
+        if (r.empty()) erase = EraseState::None;
         f<u64>(wnd::hrgnUpdate) = r.empty() ? 0 : 1 /*HRGN_FULL*/;
         if (paint_by && r.empty()) painted(this);
     }
@@ -219,6 +225,7 @@ void each_descendant(Window* w, F&& f) {
     }
 }
 Window* window_from_point(i32 x, i32 y, bool all = false);
+Point window_surface_size(const Window* top);
 void ensure_surface(Window* top);
 void set_window_text(Window* w, const std::u16string& s);
 
@@ -251,6 +258,7 @@ struct Sent {
     u64 callback = 0, data = 0;
     Rect at;  // Place: where to; msg has the flags, wp the window before it. Show has its command in msg
     u64 text = 0;  // what lp points to, where nobody waits: it goes with the message
+    u64 startup_enqueue = 0;  // realtime timestamp of a traced synchronous send
     u32 from = 0;  // sender's thread
     bool done = false, orphan = false, replied = false;
 };
@@ -390,6 +398,7 @@ std::vector<Rect> visible_region(Window* w, bool whole, bool clip_children, bool
 // A DC for a window: client area, or the whole window.
 u64 window_dc(Window* w, bool whole, const Rect* clip = nullptr, u32 dcx = 0);
 void release_dc(u64 hdc);
+void default_paint(Call& c, Window* w);  // DefWindowProc handles WM_PAINT as a BeginPaint/EndPaint pair.
 // A DC, its surface and clipping brought up to date with its window.
 std::shared_ptr<Dc> dc_get(u64 hdc);
 
@@ -516,6 +525,19 @@ bool raw_key(u8 vk, u32 scan, bool down);
 void raw_pad(int i, u32 seq);  // a game controller has another state (nt/pad.cpp)
 void raw_pad_came(int i, bool there);
 void raw_gone(u32 tid);
+
+struct PointerButton {
+    u32 bit, down_message;
+    u8 key;
+    u32 extra;  // XBUTTON number in the high word
+};
+inline constexpr PointerButton kPointerButtons[] = {
+    {1, 0x201, 1, 0}, {2, 0x204, 2, 0}, {4, 0x207, 4, 0},
+    {8, 0x20B, 5, 0x10000}, {16, 0x20B, 6, 0x20000},
+};
+constexpr bool is_extra_button(u32 message) {
+    return (message >= 0x20B && message <= 0x20D) || (message >= 0xAB && message <= 0xAD);
+}
 // One line of input from outside (host.cpp): see the format there.
 void input_line(const std::string& line);
 void check_leave(i32 x, i32 y, Window* now);  // the pointer is on `now`: tells the window it was on, if that asked
@@ -583,15 +605,38 @@ struct DisplayRequest {
     std::atomic<u64> until{0};
 };
 
+// The client rectangle below is opaque, unobstructed and already in the
+// shared desktop. Keep one copy there while consecutive complete Presents
+// replace it. Every process can restore the ordinary window backing from
+// kFrameFd before using it. All fields belong to the USER lock.
+struct DirectClient {
+    u64 hwnd = 0, click = 0;
+    u32* window_pixels = nullptr;
+    Rect screen, local;
+    i32 desktop_stride = 0, window_stride = 0;
+    bool allowed = false, pending = false;
+    void forget(u32* pixels) {
+        if (window_pixels == pixels) window_pixels = nullptr;
+    }
+};
+
+bool put_client(Dc& dst, Window& w, const Rect& at, Bitmap& src, const Rect& from, bool rgba);
+
 struct Display {
+    DirectClient direct;
     i32 w = 0, h = 0;  // the screen
     std::atomic<u32> dpi{96};  // shared by the desktop and all its views
     u32 mode_pid = 0;  // the program that wanted a screen of another size, which w and h are then
     u32 mode_bits = 32;         // what it hears of the colors: they stay as they are
     i32 own_w = 0, own_h = 0;   // the size without it
     Rect dirty;
-    u64 not_before = 0;  // in now_ms(): a window has a new size, has scrolled or paints, and is not whole until it has
-    u64 scroll_by = 0;   // the same for all that scrolled or paint since the last picture: that comes then at the latest
+    // Protected together by UserGuard. Empty parts always mean the whole dirty rectangle.
+    pnt_desktop::FrameDamage parts;
+    void redraw_screen(i32 width, i32 height) {
+        dirty = Rect{0, 0, width, height};
+        parts.count = 0;
+    }
+    u64 not_before = 0;  // in now_ms(): a window has a new size, and is about to paint itself for it
     ShmEvent ev;
     u64 background = 0, background_size = 0;  // the desktop's own pixels
     u32 views = 0;   // how many windows are in views of their own
@@ -601,19 +646,19 @@ struct Display {
     std::atomic<u32> reading{0};  // a program looks at the screen's pixels
     std::atomic<u32> event_log{0};  // the event log service: 1 when a program wants it, 2 when it was started
     std::atomic<u32> workstation{0};  // the same for the one that knows the names of the computer and its workgroup
-    std::atomic<u32> translations{0};  // the same for the one that keeps translated code
-    std::atomic<u32> scheduler{0};    // the same for the Task Scheduler; 3 when that is done
-    std::atomic<u32> sign_in{0};      // the same for the User Manager
-    std::atomic<u32> triggered{0};    // `service` is to start
-    char16_t service[128];
-    std::atomic<u32> user_manager{0};  // 1 when that service starts, 2 while it is told who is logged on, then 0
+    std::atomic<bool> user_manager_pending{false};  // a service instance needs the interactive logon
+    std::atomic<bool> triggers_pending{false};
+    svector<sstring> service_requests;  // protected by UserGuard
+    u64 scroll_by = 0;   // the same for all that scrolled or paint since the last picture: that comes then at the latest
+    std::atomic<u32> networks{0};  // counts up when the phone has another network; a futex (nt/nsi.cpp)
     std::atomic<u32> services{0};  // Windows' services: 1 when a program wants them, 2 lsass runs, 3 all started
     std::atomic<u32> accounts{0};  // nt/accounts.cpp: kAccounts...
     std::atomic<u32> logged_on{0};  // 1 when the service that knows the sessions has been told of the user
     std::atomic<u32> theme{0};     // the visual style: 1 wanted, 2 being loaded, 3 done
     std::atomic<u32> ending{0};    // the session: 1 shut down, 2 restart
-    std::atomic<u32> networks{0};  // counts up when the phone has another network; a futex (nt/nsi.cpp)
-    std::atomic<u32> battery{0};  // percentage, then present, online, charging, discharging in bits 8..11
+    // B: percentage in bits 0..7, then present, online, charging, discharging,
+    // power saver, screen off and standby in bits 8..14.
+    std::atomic<u32> battery{0};
     DisplayRequest requests[32];
     std::atomic<u32> said{0};      // `message` is for the display
     char message[4096];
@@ -622,6 +667,8 @@ Display& display();
 // Draws the caret; r: the part of the frame being composed.
 void draw_caret(u32* pixels, i32 width, i32 height, const Rect& r);
 bool caret_position(Rect& r, Rect* in = nullptr);  // in: the window that has it
+bool has_text_caret(u64 hwnd);
+u64 text_focus(bool& password);  // focused text control, if any
 // The caret of a program that draws its own (drawncaret.cpp), found in what a picture's changes look like.
 class DrawnCaret {
 public:
@@ -630,6 +677,7 @@ public:
     DrawnCaret(const DrawnCaret&) = delete;
     // Around composing the dirty part of the desktop (view 0) or of a view. after(): whether it has news.
     void before(const u32* px, i32 w, i32 h, u64 view, const Rect& dirty);
+    bool tracking() const;
     bool after(const u32* px, i32 stride);
     bool position(const u32* px, i32 stride, i32 height, Rect& at, Rect& in);
 private:
@@ -639,8 +687,13 @@ private:
 u32 clipboard_sequence();
 std::string clipboard_image();
 void clipboard_set_image(const std::string& line);
-bool clipboard_text(std::u16string& s);  // for the outside
+bool clipboard_text(std::u16string& s, u64 max_bytes = ~u64{0});  // for the outside
 void clipboard_set_text(const std::u16string& s);
+std::u16string clipboard_unescape(std::string_view text);
+#ifdef __OHOS__
+bool clipboard_busy();
+bool paste_clipboard_text(const std::u16string& text);
+#endif
 void clipboard_gone(u32 pid);
 void cursors_gone(u32 pid);
 void menus_gone(u32 pid);

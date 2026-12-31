@@ -1,3 +1,5 @@
+#include <sys/time.h>
+
 #include "nsi.hpp"
 
 #include "alpc.hpp"

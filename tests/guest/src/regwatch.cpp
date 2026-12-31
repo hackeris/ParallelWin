@@ -9,7 +9,7 @@ static HKEY open(const char* below) {
     char p[200];
     snprintf(p, sizeof p, "%s%s", kPath, below);
     HKEY k = nullptr;
-    RegCreateKeyExA(HKEY_CURRENT_USER, p, 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &k, nullptr);
+    RegCreateKeyExA(HKEY_CURRENT_USER, p, 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &k, nullptr);
     return k;
 }
 static void put(const char* below, const char* name, DWORD v) {
@@ -30,7 +30,11 @@ int main(int argc, char** argv) {
         put("\\a", "child", 1);
         return 0;
     }
-    HKEY top = open(""), a = open("\\a");
+    HKEY top = nullptr;
+    DWORD disposition = 0;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, kPath, 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr,
+                        &top, &disposition) || disposition != REG_CREATED_NEW_KEY) return 2;
+    HKEY a = open("\\a");
     HANDLE e = CreateEventA(nullptr, TRUE, FALSE, nullptr);
     auto ask = [&](HKEY k, BOOL tree, DWORD filter) {
         const LSTATUS s = RegNotifyChangeKeyValue(k, tree, filter | REG_NOTIFY_THREAD_AGNOSTIC, e, TRUE);
@@ -50,14 +54,16 @@ int main(int argc, char** argv) {
     ask(a, FALSE, REG_NOTIFY_CHANGE_LAST_SET);
     printf("and that only once: %s\n", heard(e, 100));
 
-    char me[MAX_PATH + 4];
-    GetModuleFileNameA(nullptr, me, MAX_PATH);
-    strcat(me, " x");
+    char me[MAX_PATH]{}, cmd[MAX_PATH + 8];
+    if (!GetModuleFileNameA(nullptr, me, MAX_PATH) || me[MAX_PATH - 1] != 0) return 3;
+    snprintf(cmd, sizeof cmd, "\"%s\" x", me);
     STARTUPINFOA si = {sizeof si};
     PROCESS_INFORMATION pi = {};
-    CreateProcessA(nullptr, me, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+    CreateProcessA(me, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
     printf("another process: %s\n", heard(e, 10000));
     WaitForSingleObject(pi.hProcess, 10000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
 
     HKEY names = open("");
     ask(names, FALSE, REG_NOTIFY_CHANGE_NAME);
@@ -86,6 +92,8 @@ int main(int argc, char** argv) {
     const LSTATUS s = RegNotifyChangeKeyValue(again, FALSE, REG_NOTIFY_CHANGE_LAST_SET, nullptr, FALSE);
     printf("without an event: %ld, %s\n", s, GetTickCount() - from >= 200 ? "waited" : "did not wait");
     WaitForSingleObject(t, 5000);
+    CloseHandle(t);
+    CloseHandle(e);
     RegCloseKey(again);
     RegCloseKey(a);
     RegCloseKey(names);

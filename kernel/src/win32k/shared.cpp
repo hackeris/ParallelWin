@@ -5,6 +5,7 @@
 #include "../log.hpp"
 #include "../nls.hpp"
 #include "../syscall.hpp"
+#include "../vm.hpp"
 #include "gdi.hpp"
 #include "keyboard.hpp"
 #include "window.hpp"
@@ -187,6 +188,42 @@ NTSYS(NtUserGetHDevName) {
     return 1;
 }
 
+#ifdef __OHOS__
+// Normal clients copy SHAREDINFO from USERCONNECT. During early initialization
+// a fully protected process can instead ask the server to publish that same
+// data directly in USER32. Only the native 64-bit descriptor is supported.
+static NTSTATUS publish_shared_info(u8 (&table)[si::Size]) {
+    if ((process().protection & 7) != 2) return st::SUCCESS;
+    auto& vm = AddressSpace::get();
+    const u64 slot = process().peb + kUserSharedInfoSlot;
+    if (!vm.writable(slot, sizeof(u64))) return st::ACCESS_VIOLATION;
+    u64 tag = __atomic_load_n(gp<u64>(slot), __ATOMIC_ACQUIRE);
+    if (!(tag & kUserSharedInfoTag)) return st::SUCCESS;
+
+    struct Request { u32 size, reserved; u64 address; } request{};
+    if (vm.copy_guest(tag & ~kUserSharedInfoTag, &request, sizeof request, false) != sizeof request)
+        return st::ACCESS_VIOLATION;
+    if (request.size != sizeof table) return st::INFO_LENGTH_MISMATCH;
+
+    // Do not use a guest-supplied pointer as an arbitrary write destination.
+    const u64 dest = request.address;
+    MemInfo region{};
+    const auto section = vm.section_at(dest);
+    if (!section || !section->image || !upcase(section->nt_path).ends_with(u"\\SYSTEM32\\USER32.DLL") ||
+        !vm.query(dest, region) || region.Type != MEM_IMAGE || region.State != MEM_COMMIT ||
+        (region.Protect != PAGE_READWRITE && region.Protect != PAGE_WRITECOPY) ||
+        region.RegionSize < sizeof table || dest - region.BaseAddress > region.RegionSize - sizeof table ||
+        pe_export(region.AllocationBase, "gSharedInfo") != dest)
+        return st::INVALID_ADDRESS;
+    if (vm.copy_guest(dest, table, sizeof table, true) != sizeof table) return st::ACCESS_VIOLATION;
+
+    // Acknowledge the completed copy without overwriting a newer callback table.
+    if (!__atomic_compare_exchange_n(gp<u64>(slot), &tag, u64{0}, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return st::UNSUCCESSFUL;
+    return st::SUCCESS;
+}
+#endif
+
 NTSTATUS user_connect(u64 info, u32 size) {
     // A process can connect to the user server before its first GUI thread is attached.
     {
@@ -200,17 +237,24 @@ NTSTATUS user_connect(u64 info, u32 size) {
         PN_INFO("[win32k] user connect: %u bytes of connection information is too little", size);
         return st::INFO_LENGTH_MISMATCH;
     }
+    if (!AddressSpace::get().writable(info, size)) return st::ACCESS_VIOLATION;
     Shared& s = shared();
     std::memset(gp<void>(info), 0, size);
     *gp<u32>(info + 0) = 0x00050000;
     *gp<u32>(info + 4) = 0x00050000;
-    u64 sh = info + 8;
+    alignas(u64) u8 table[si::Size]{};
+    const u64 sh = reinterpret_cast<u64>(table);
     *gp<u64>(sh + si::psi) = s.server_info;
     *gp<u64>(sh + si::aheList) = s.handles;
     *gp<u32>(sh + si::HeEntrySize) = he::Size;
     *gp<u64>(sh + si::pDispInfo) = s.disp_info;
     *gp<u64>(sh + si::ulSharedDelta) = 0;
     fill_default_message_maps(sh);
+    std::memcpy(gp<void>(info + 8), table, sizeof table);
+#ifdef __OHOS__
+    const NTSTATUS status = publish_shared_info(table);
+    if (!nt_success(status)) return status;
+#endif
     user32_loaded();
     PN_INFO("[win32k] process connected to the user server");
     return st::SUCCESS;

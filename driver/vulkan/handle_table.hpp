@@ -65,6 +65,15 @@ public:
         return slots_.size() > 1 ? (slots_.size() - 1) - free_list_.size() : 0;
     }
 
+    // A command pool reset affects its buffers without invalidating their
+    // handles. The callback must not reenter this table.
+    template <typename Fn>
+    void for_each(Fn fn) {
+        std::lock_guard lk(mu_);
+        for (auto& slot : slots_)
+            if (slot.obj) fn(*slot.obj);
+    }
+
     // Atomically removes and returns all live objects matching `pred` so callers
     // can destroy underlying driver handles outside the table lock.
     template <typename Pred>

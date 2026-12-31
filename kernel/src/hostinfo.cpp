@@ -98,7 +98,7 @@ u64 created_at(u64 start_ticks) {
 
 }  // namespace
 
-// Where Android does not say how busy the processors are: what this app's processes used, which are all that it sees.
+// Where host CPU totals are unavailable, count the Windows session's usage.
 // Counted on, so that it does not go back when one ends.
 static CpuTimes used_here() {
     static std::mutex mu;
@@ -106,18 +106,18 @@ static CpuTimes used_here() {
     static CpuTimes sum;
     std::lock_guard lk(mu);
     std::map<int, std::pair<u64, u64>> now;
-    if (DIR* d = opendir("/proc")) {
-        while (dirent* e = readdir(d)) {
+    {
+        ke::Guard guard;
+        for (const auto* process : ke::processes()) {
             HostProcess h;
-            const int pid = atoi(e->d_name);
-            if (!pid || !host_process(pid, h, false, HP_STAT)) continue;
+            const int pid = process->host_pid;
+            if (!ke::process_snapshot(pid, h, false)) continue;
             auto was = before.find(pid);
             const bool same = was != before.end() && h.user >= was->second.first && h.kernel >= was->second.second;
             sum.user += h.user - (same ? was->second.first : 0);
             sum.kernel += h.kernel - (same ? was->second.second : 0);
             now[pid] = {h.user, h.kernel};
         }
-        closedir(d);
     }
     before = std::move(now);
     return sum;
@@ -348,6 +348,7 @@ std::vector<CpuTimes> cpu_times() {
 }
 
 bool host_process(int pid, HostProcess& out, bool with_threads, u32 fields) {
+    if (pid != getpid()) return ke::process_snapshot(pid, out, with_threads && (fields & HP_THREADS));
     char state;
     char path[64], buf[4096];
     bool any = false;
@@ -415,6 +416,17 @@ HostUsage host_usage(int host_pid, u32 fields) {
 }
 
 bool host_thread(int host_pid, u64 win_tid, HostThread& out) {
+    if (host_pid != getpid()) {
+        HostProcess p;
+        if (ke::process_snapshot(host_pid, p, true)) {
+            for (const auto& t : p.threads) {
+                if (t.tid != win_tid) continue;
+                out = t;
+                return true;
+            }
+        }
+        return false;
+    }
     char path[64], buf[1024], state;
     const int tid = static_cast<int>(win_tid / 8);
     if (!tid) return false;

@@ -1,5 +1,4 @@
-// WASAPI: the devices, and the clients that play and record on them. There are two devices, the
-// phone's speaker (or whatever Android plays on) and its microphone.
+// WASAPI playback uses one render endpoint, routed by HarmonyOS.
 #include <initguid.h>
 
 #include "com.hpp"
@@ -707,9 +706,9 @@ struct Properties final : Object<IPropertyStore> {
             return S_OK;
         };
         auto is = [&](const PROPERTYKEY& k) { return IsEqualGUID(k.fmtid, key.fmtid) && k.pid == key.pid; };
-        if (is(PKEY_Device_FriendlyName)) return text(recording ? L"Microphone (Android)" : L"Speakers (Android)");
+        if (is(PKEY_Device_FriendlyName)) return text(L"Speakers (HarmonyOS)");
         if (is(PKEY_Device_DeviceDesc)) return text(recording ? L"Microphone" : L"Speakers");
-        if (is(PKEY_DeviceInterface_FriendlyName)) return text(L"Android");
+        if (is(PKEY_DeviceInterface_FriendlyName)) return text(L"HarmonyOS");
         if (is(PKEY_AudioEndpoint_FormFactor)) return number(recording ? Microphone : Speakers);
         if (is(PKEY_AudioEndpoint_PhysicalSpeakers)) return number(SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
         if (is(PKEY_AudioEndpoint_GUID)) return text((recording ? kMicrophoneId : kSpeakerId) + 17);
@@ -775,10 +774,7 @@ struct Enumerator final : Object<IMMDeviceEnumerator> {
         *out = nullptr;
         if (flow > eAll || !states || states & ~DEVICE_STATEMASK_ALL) return E_INVALIDARG;
         auto* c = new Collection;
-        if (states & DEVICE_STATE_ACTIVE) {
-            if (flow != eCapture) c->devices.push_back(false);
-            if (flow != eRender) c->devices.push_back(true);
-        }
+        if ((states & DEVICE_STATE_ACTIVE) && flow != eCapture) c->devices.push_back(false);
         *out = c;
         return S_OK;
     }
@@ -786,18 +782,18 @@ struct Enumerator final : Object<IMMDeviceEnumerator> {
         if (!out) return E_POINTER;
         *out = nullptr;
         if ((flow != eRender && flow != eCapture) || role > eCommunications) return E_INVALIDARG;
-        *out = new Device(flow == eCapture);
+        if (flow == eCapture) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        *out = new Device(false);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDevice(LPCWSTR id, IMMDevice** out) override {
         if (!id || !out) return E_POINTER;
         *out = nullptr;
-        bool microphone = !lstrcmpiW(id, kMicrophoneId);
-        if (!microphone && lstrcmpiW(id, kSpeakerId)) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-        *out = new Device(microphone);
+        if (lstrcmpiW(id, kSpeakerId)) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        *out = new Device(false);
         return S_OK;
     }
-    // The devices never change; what Android plays on is Android's business.
+    // Routing to the physical speakers or headphones belongs to HarmonyOS.
     HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(IMMNotificationClient* c) override { return c ? S_OK : E_POINTER; }
     HRESULT STDMETHODCALLTYPE UnregisterEndpointNotificationCallback(IMMNotificationClient* c) override { return c ? S_OK : E_POINTER; }
 };
@@ -853,9 +849,13 @@ extern "C" HRESULT WINAPI PntActivateAudioInterfaceAsync(LPCWSTR path, REFIID id
     // The path names a device, or says which kind: the class of the interfaces that record or play.
     bool recording = !lstrcmpiW(path, kMicrophoneId) || !lstrcmpiW(path, L"{2EEF81BE-33FA-4800-9670-1CD474972C3F}");
     auto* a = new Activation;
-    auto* device = new Device(recording);
-    a->result = device->Activate(id, CLSCTX_INPROC_SERVER, params, reinterpret_cast<void**>(&a->object));
-    device->Release();
+    if (recording) {
+        a->result = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    } else {
+        auto* device = new Device(false);
+        a->result = device->Activate(id, CLSCTX_INPROC_SERVER, params, reinterpret_cast<void**>(&a->object));
+        device->Release();
+    }
     a->handler = handler;
     handler->AddRef();
     a->AddRef();

@@ -27,7 +27,7 @@ struct ImageInfo {
     u16 os_major = 0, os_minor = 0;
     u64 stack_reserve = 0, stack_commit = 0;
     u32 loader_flags = 0;
-    u32 checksum = 0;
+    u32 checksum = 0, timestamp = 0;
     u32 file_size = 0;
     bool contains_code = false;
     u32 reloc_rva = 0, reloc_size = 0;
@@ -99,7 +99,7 @@ struct Section : Object {
     std::u16string nt_path;  // for images: \??\C:\... of the file
     void use_file(int file);  // takes it for its own; `image` is set already
 };
-int reopen_file(int fd);  // an open file of its own for fd's file: what it is marked with ends with it
+int reopen_file(int fd, bool append = false);  // An independent append open may fail.
 
 // ---- x64 programs ---------------------------------------------------------------------------
 // Windows brings their translator, xtajit64.dll; docs/architecture.md says what the kernel does for it. In the process of such
@@ -114,6 +114,9 @@ extern bool g_ec;                                // this is one
 extern constinit thread_local bool t_arm64_view;           // this thread maps a DLL as ARM64 programs see it, all the same
 inline bool ec_view() { return g_ec && !t_arm64_view; }
 bool x64_allowed();                              // the translator is there
+#ifdef __OHOS__
+std::vector<std::pair<u64, u64>> ec_code_ranges(u64 base);
+#endif
 void ec_mark(u64 at, u64 size, bool native);     // in the map of what is ARM64 code
 void ec_mark_image(u64 base);
 bool ec_native(u64 at);
@@ -127,6 +130,7 @@ extern bool g_wow_up;  // and is set up: what has no wish for its address goes a
 bool x86_allowed();
 constexpr u32 kWowTeb = 0x2000, kWowPeb = 0x1000;  // where the 32-bit ones are from the others
 extern u64 g_translator, g_translator_end;  // where xtajit64 is
+bool read_image_bytes(int fd, void* dest, size_t size, u64 offset);
 NTSTATUS read_image_info(int fd, ImageInfo& out);
 // Processes share the images of installed programs, by copies next to the root. tidy: throw away the outdated ones.
 void images_init(const std::string& root, bool tidy);

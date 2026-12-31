@@ -6,6 +6,7 @@
 #pragma once
 #include <array>
 #include <map>
+#include <span>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -43,7 +44,8 @@ class AddressSpace {
 public:
     static AddressSpace& get();
 
-    void init();
+    // Reserve guest addresses around the host mappings and return the host executable ranges.
+    std::vector<std::pair<u64, u64>> init();
     u64 limit() const { return limit_; }                  // first address user mode cannot use
     // What programs are told: Windows' own number. Phones often have 39 bits of address space, which some
     // programs take for a mistake; that nothing can be had above limit() looks like memory in use.
@@ -65,6 +67,15 @@ public:
     NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
                       std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
     NTSTATUS extend_section(Section& section, u64& size);
+#ifdef __OHOS__
+    bool adopt_image_layout(u64 at, u64 size, std::shared_ptr<Section> section);
+    NTSTATUS replace_image_layout(u64 at, u64 len, void* source, bool& moved, bool cached_code);
+    struct ImagePart { u64 offset, end; };
+    // A cached layout can supply file-backed data. Its code is copied into
+    // private pages before publishing the view to the guest.
+    NTSTATUS map_cached_image(u64& base, u64 size, int fd, std::shared_ptr<Section> section,
+                              u64 behind, std::span<const ImagePart> code);
+#endif
     NTSTATUS unmap_view(u64 base, bool leave_placeholder = false);
     std::shared_ptr<Section> section_at(u64 addr);
     std::vector<std::shared_ptr<Section>> sections();  // of all views
@@ -80,6 +91,16 @@ public:
     bool clean(u64 addr);
     // The kernel is about to write there itself. The pages that were clean and no longer are.
     std::vector<u64> open_clean(u64 addr, u64 len);
+#ifdef __OHOS__
+    // Read a poll deadline without waiting for the address space lock.
+    bool try_read_private_word(u64 addr, u64& value);
+    bool try_read_guest(u64 addr, void* dest, size_t size);
+    struct PrivateWrite { u64 addr; const void* data; size_t size; };
+    bool try_write_private(std::span<const PrivateWrite> writes);
+    bool try_patch_private_code(u64 addr, u32 old_word, u32 new_word);
+    // Copy between host storage and this process's committed guest pages.
+    size_t copy_guest(u64 addr, void* host, size_t size, bool write);
+#endif
 
     // For a thread that was stopped at an access (PROT_READ, PROT_WRITE or PROT_EXEC): another one may have allowed it since. Then
     // it is only to be done again.
@@ -109,6 +130,7 @@ private:
         u64 offset = 0;  // of the view in the section's file
         // Address space held for something to be put there. Programs cut placeholders up and join them again.
         bool placeholder = false;
+        bool file_backed = false;
         u64 behind = 0;  // what map_view was told
     };
 
@@ -120,7 +142,6 @@ private:
 
     u64 find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top_down);
     bool range_free(u64 base, u64 size) const;
-    void freed(u64 start);  // after something in regions_ went
     void split_at(u64 addr);
     bool make_private(u64 start, u64 end);
     void apply(u64 start, u64 end, u32 state, u32 prot);
@@ -130,23 +151,22 @@ private:
     Region* region_at(u64 addr, u64 alloc_base);
     u64 discard_range(u64 start, u64 end);
     bool undo_reset_range(u64 start, u64 end);
-    void reload_host_ranges();
+    void reload_host_ranges(std::vector<std::pair<u64, u64>>* executable = nullptr);
     void avoid(u64 base, u64 size);
-    bool host_overlaps(u64 base, u64 size) const;
+    void release_search_hints(u64 base);
+    auto host_after(u64 base) const;
+    const Region* accessible_region(u64 addr, size_t size, bool write) const;
 
     std::recursive_mutex mu_;
     u64 limit_ = 1ull << 39;
     std::map<u64, Region> regions_;  // key: start
     std::map<u64, Alloc> allocs_;    // key: allocation base
-    std::vector<std::pair<u64, u64>> host_;  // host mappings, refreshed on conflicts
-    // Where to begin to look for so much room: there is none below. A program can have many thousands of regions.
-    struct Known {
-        u64 size = 0, from = 0;
-    };
-    std::array<Known, 16> known_;
+    std::vector<std::pair<u64, u64>> host_;  // non-overlapping host mappings, ordered by address
+    // A lower bound on the first usable address for each recently requested size.
+    struct SearchHint { u64 size = 0, address = 0; };
+    std::array<SearchHint, 64> search_hints_{};
     std::set<u64> clean_;  // addresses of pages
     std::atomic<size_t> cleans_{0};
-    size_t next_known_ = 0;
 };
 
 // A fiber's stack is committed as it is used: there are guard pages below what is, and when the running thread comes to them, Windows

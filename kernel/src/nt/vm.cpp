@@ -1,6 +1,7 @@
 // Virtual memory services.
 #include <sys/mman.h>
 #include <sys/uio.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include "../image.hpp"
@@ -54,6 +55,9 @@ NTSYS(NtAllocateVirtualMemory) {
     PN_TRACE("    memory %llx, %llx bytes", (unsigned long long)b, (unsigned long long)s);
     if (nt_success(r)) {
         if (c.arg32(4) & MEM_RESERVE) room_for_detours(b, s);
+        // The translator can add PAGE_TARGETS_INVALID to an executable
+        // commit. Match the base protection and recheck the committed region.
+        if ((c.arg32(4) & MEM_COMMIT) && (c.arg32(5) & 0xFF) == PAGE_EXECUTE_READWRITE) room_for_translated_code(b);
         *base = b;
         *size = s;
     }
@@ -87,6 +91,7 @@ NTSYS(NtAllocateVirtualMemoryEx) {
     if (nt_success(r)) {
         if (ec) ec_mark(b, s, true);
         if (c.arg32(3) & MEM_RESERVE) room_for_detours(b, s);
+        if ((c.arg32(3) & MEM_COMMIT) && (c.arg32(4) & 0xFF) == PAGE_EXECUTE_READWRITE) room_for_translated_code(b);
         *base = b;
         *size = s;
     }
@@ -148,6 +153,7 @@ NTSYS(NtProtectVirtualMemory) {
         *base = b;
         *size = s;
         *old = o;
+        if ((c.arg32(3) & 0xFF) == PAGE_EXECUTE_READWRITE) room_for_translated_code(b);
     }
     return r;
 }
@@ -328,8 +334,40 @@ NTSYS(NtResetWriteWatch) { return st::SUCCESS; }
 NTSYS(NtLockVirtualMemory) { return st::SUCCESS; }
 NTSYS(NtUnlockVirtualMemory) { return st::SUCCESS; }
 
-// Another process's memory: a child's, through the host.
+// Another guest's address space. HarmonyOS gives the target responsibility for
+// copying its own pages, since guest parent and child are host siblings.
 static NTSTATUS remote_copy(Process& p, u64 remote, u64 local, u64 n, u64 done_out, bool write) {
+#ifdef __OHOS__
+    u64* done = done_out ? out_ptr<u64>(done_out) : nullptr;
+    if (done_out && !done) return st::ACCESS_VIOLATION;
+    if (done) *done = 0;
+    if (n && (local + n < local || remote + n < remote)) return st::INVALID_PARAMETER;
+    auto& space = AddressSpace::get();
+    u64 copied = 0;
+    NTSTATUS result = st::SUCCESS;
+    while (copied < n) {
+        const u64 from = local + copied, to = remote + copied;
+        const u64 size = std::min({n - copied, kPage - from % kPage, kPage - to % kPage});
+        ke::Message q, a;
+        q.op = write ? RpcOp::WriteMemory : RpcOp::ReadMemory;
+        q.a[0] = to;
+        q.a[1] = size;
+        if (write) {
+            q.bytes.resize(size);
+            q.bytes.resize(space.copy_guest(from, q.bytes.data(), size, false));
+            if (q.bytes.empty()) { result = st::PARTIAL_COPY; break; }
+            q.a[1] = q.bytes.size();
+        }
+        if (!ke::call(p.host_pid, q, a)) { result = st::PROCESS_IS_TERMINATING; break; }
+        if (a.a[0] > q.a[1] || (!write && a.bytes.size() != a.a[0])) { result = st::UNSUCCESSFUL; break; }
+        const u64 step = write ? a.a[0] : space.copy_guest(from, a.bytes.data(), a.bytes.size(), true);
+        copied += step;
+        if (!nt_success(a.status)) { result = a.status; break; }
+        if (step != size) { result = st::PARTIAL_COPY; break; }
+    }
+    if (done) *done = copied;
+    return copied && copied < n ? st::PARTIAL_COPY : result;
+#else
     iovec l{gp<void>(local), n}, r{reinterpret_cast<void*>(remote), n};
     ssize_t k = write ? process_vm_writev(p.host_pid, &l, 1, &r, 1, 0) : process_vm_readv(p.host_pid, &l, 1, &r, 1, 0);
     if (done_out) *gp<u64>(done_out) = k > 0 ? static_cast<u64>(k) : 0;
@@ -338,10 +376,18 @@ static NTSTATUS remote_copy(Process& p, u64 remote, u64 local, u64 n, u64 done_o
         return st::ACCESS_DENIED;
     }
     return static_cast<u64>(k) == n ? st::SUCCESS : st::PARTIAL_COPY;
+#endif
 }
 
 NTSYS(NtReadVirtualMemory) {
-    if (auto rp = remote_process(c.arg(0))) return remote_copy(*rp, c.arg(1), c.arg(2), c.arg(3), c.arg(4), false);
+    if (auto rp = remote_process(c.arg(0))) {
+#ifdef __OHOS__
+        HandleEntry e;
+        constexpr u32 read_memory = 0x10;  // PROCESS_VM_READ
+        if (!handles().entry(c.arg(0), e) || e.obj.get() != rp.get() || !(e.access & read_memory)) return st::ACCESS_DENIED;
+#endif
+        return remote_copy(*rp, c.arg(1), c.arg(2), c.arg(3), c.arg(4), false);
+    }
     if (!is_self(c.arg(0))) return st::NOT_SUPPORTED;
     u64 n = c.arg(3);
     if (!AddressSpace::get().readable(c.arg(1), n)) return st::PARTIAL_COPY;
@@ -352,6 +398,11 @@ NTSYS(NtReadVirtualMemory) {
 
 NTSYS(NtWriteVirtualMemory) {
     if (auto rp = remote_process(c.arg(0))) {
+#ifdef __OHOS__
+        HandleEntry e;
+        constexpr u32 write_memory = 0x20;  // PROCESS_VM_WRITE
+        if (!handles().entry(c.arg(0), e) || e.obj.get() != rp.get() || !(e.access & write_memory)) return st::ACCESS_DENIED;
+#endif
         // Who starts a program tells it here (PEB.pShimData) how to be compatible with an older Windows. It finds nothing
         // out about the program without a service that does not run, and the program would be told that this is Windows 8.
         if (c.arg(1) == rp->peb + 0x2D8 && c.arg(3) == 8) return c.arg(4) ? *gp<u64>(c.arg(4)) = 8 : 0, st::SUCCESS;

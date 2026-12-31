@@ -1,124 +1,178 @@
-// Services that start when somebody looks for them. A service can have triggers in the registry, and one kind says: start when a program
-// looks for this interface of remote procedure calls. RPC's endpoint mapper, which is asked for it, has a list of such interfaces. If
-// the one that is asked for is on it and nobody has it yet, the mapper writes an event with its name, and who asked waits until the
-// interface is there. On Windows the service manager reads the event. Here no events go through trace sessions, so the kernel takes this
-// one, and has the service started.
-//
-// The mapper reads its list for every question. A service that is disabled is not on it: who asks then hears at once that nobody has
-// the interface, and does not wait for a minute.
-//
-// Only the services that fix_service (registry.cpp) leaves their triggers start this way, and what installers add.
+// Based on PocketNT a4116e092899abe8189bde36d00d2f7e12ea940a.
+// The endpoint mapper consults a volatile list of RPC interfaces and writes an
+// ETW event before waiting for the service to register. Our trace sessions don't
+// transport events. Route only the mapper's subscription to the session host.
 #include "triggers.hpp"
 
-#include <cstring>
+#include <array>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <vector>
 
 #include "../log.hpp"
+#include "../object.hpp"
 #include "../registry.hpp"
+#include "../vm.hpp"
 #include "../win32k/session.hpp"
 
 namespace pn {
-
 namespace {
 
-// Microsoft-Windows-EndpointTriggerProvider. Its one event has two texts: the kind of trigger, and what it is for.
-constexpr Guid kProvider = {0x92AAB24D, 0x4A60D9A9, 0x1F20949F, 0x883E3EED};
-constexpr const char16_t* kInterface = u"bc90d167-9470-4139-a9ba-be0bbbf5b74d";  // RPC_INTERFACE_EVENT_GUID
+// Microsoft-Windows-EndpointTriggerProvider and RPC_INTERFACE_EVENT_GUID, in memory order.
+constexpr std::array<u32, 4> kProvider = {0x92aab24d, 0x4a60d9a9, 0x1f20949f, 0x883e3eed};
+constexpr std::array<u32, 4> kRpc = {0xbc90d167, 0x41399470, 0x0bbebaa9, 0x4db7f5bb};
+constexpr auto kType = u"bc90d167-9470-4139-a9ba-be0bbbf5b74d";
+const std::u16string kNetwork = u"\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\NetworkServiceTriggers";
+const std::u16string kBase = kNetwork + u"\\Triggers";
+const std::u16string kDirectory = kBase + u"\\" + kType;
+const auto kDirectoryUpper = upcase(kDirectory);
+
+std::atomic<u64> subscription{0};
+std::mutex provider_lock;
+std::weak_ptr<Object> provider;
+
+// Only the mapper owns this index. RegistryLock serializes reads, edits and replay.
+using Index = std::map<std::u16string, std::vector<std::u16string>>;
+std::shared_ptr<RegNode> services, directory;
+Index active;
+bool dirty = true;
 
 u32 number(RegNode& n, const std::u16string& name) {
-    const RegValue* v = reg_value(n, name);
+    const auto* v = reg_value(n, name);
     u32 x = 0;
-    if (v && v->data.size() >= 4) std::memcpy(&x, v->data.data(), 4);
+    if (v && v->type == reg::REG_DWORD && v->data.size() == sizeof x) std::memcpy(&x, v->data.data(), sizeof x);
     return x;
 }
 
-std::u16string until_zero(const u8* p, size_t bytes) {
-    std::u16string s(bytes / 2, 0);
-    std::memcpy(s.data(), p, s.size() * 2);
-    return s.substr(0, s.find(u'\0'));
+bool interface_name(const std::u16string& text) {
+    if (text.size() != 36) return false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char16_t c = text[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != u'-') return false;
+        } else if (!(c >= u'0' && c <= u'9') && !(c >= u'A' && c <= u'F') && !(c >= u'a' && c <= u'f')) return false;
+    }
+    return true;
 }
 
-bool disabled(RegNode& service) { return number(service, u"Start") == 4; }
+// Trigger data and ETW strings may include the trailing UTF-16 zero.
+std::u16string identifier(const void* data, size_t bytes) {
+    if (bytes != 72 && bytes != 74) return {};
+    char16_t text[37]{};
+    std::memcpy(text, data, bytes);
+    return text[36] ? std::u16string() : upcase(std::u16string(text, 36));
+}
 
-// Calls f(interface) for all that this service starts for.
-template <class F>
-void each_interface(RegNode& service, F f) {
-    constexpr u32 kEndpoint = 6, kStart = 1, kText = 2;  // SERVICE_TRIGGER_...
-    Guid interface;
-    parse_guid("{" + narrow(kInterface) + "}", interface);
-    RegNode* triggers = reg_child(service, u"TriggerInfo");
-    if (!triggers) return;
-    reg_load(*triggers);
-    for (auto& t : reg_kids(*triggers)) {
-        const RegValue *kind = reg_value(*t, u"Guid"), *data = reg_value(*t, u"Data0");
-        if (number(*t, u"Type") != kEndpoint || number(*t, u"Action") != kStart || number(*t, u"DataType0") != kText) continue;
-        if (!kind || kind->data.size() != sizeof interface || std::memcmp(kind->data.data(), interface.data(), sizeof interface) || !data) continue;
-        f(until_zero(data->data.data(), data->data.size()));
+void collect(RegNode& service, Index& next) {
+    if (number(service, u"Start") == 4 || !(number(service, u"Type") & 0x30)) return;
+    RegNode* info = reg_child(service, u"TriggerInfo");
+    if (!info) return;
+    reg_load(*info);
+    for (const auto& t : reg_kids(*info)) {
+        // SERVICE_TRIGGER_TYPE_NETWORK_ENDPOINT, SERVICE_TRIGGER_ACTION_SERVICE_START.
+        if (number(*t, u"Type") != 6 || number(*t, u"Action") != 1 || number(*t, u"DataType0") != 2) continue;
+        const auto* kind = reg_value(*t, u"Guid");
+        const auto* data = reg_value(*t, u"Data0");
+        if (!kind || !data || kind->data.size() != sizeof kRpc || std::memcmp(kind->data.data(), kRpc.data(), sizeof kRpc)) continue;
+        const auto id = identifier(data->data.data(), data->data.size());
+        if (!interface_name(id)) continue;
+        auto& names = next[id];
+        if (names.empty() || names.back() != service.name) names.push_back(service.name);
     }
 }
 
-// Calls f(service, interface) for all services that start this way.
-template <class F>
-void each_trigger(F f) {
-    std::shared_ptr<RegNode> services;
-    if (!nt_success(reg_open(u"\\Registry\\Machine\\System\\CurrentControlSet\\Services", false, services))) return;
-    for (auto& s : reg_kids(*services))
-        if (!disabled(*s)) each_interface(*s, [&](const std::u16string& interface) { f(s->name, interface); });
-}
-
-// The mapper's list. On Windows the service manager keeps it.
-void list(const std::u16string& interface, bool wanted) {
-    if (interface.empty() || interface.find(u'\\') != std::u16string::npos) return;
-    std::u16string path = u"\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion";
+bool refresh() {
+    if (!dirty && directory && !directory->deleted) return true;
+    if (!services && !nt_success(reg_open(u"\\Registry\\Machine\\System\\CurrentControlSet\\Services", false, services))) return false;
+    Index next;
+    reg_load(*services);
+    for (const auto& service : reg_kids(*services)) collect(*service, next);
+    // SystemEventsBroker clears the list when it starts, even if other services
+    // are already waiting. Rebuild the volatile entries on the next mapper lookup.
+    bool made;
     std::shared_ptr<RegNode> key;
-    for (const std::u16string& part : {std::u16string(u"NetworkServiceTriggers"), std::u16string(u"Triggers"), std::u16string(kInterface), interface}) {
-        bool created;
-        path += u"\\" + part;
-        if (!nt_success(wanted ? reg_create(path, reg::OPTION_VOLATILE, u"", key, created) : reg_open(path, false, key))) return;
-    }
-    if (!wanted) reg_delete(*key);
+    if (!nt_success(reg_create(kNetwork, reg::OPTION_VOLATILE, u"", key, made)) ||
+        !nt_success(reg_create(kBase, reg::OPTION_VOLATILE, u"", key, made)) ||
+        !nt_success(reg_create(kDirectory, reg::OPTION_VOLATILE, u"", directory, made))) return false;
+    for (const auto& [id, names] : active)
+        if (!next.count(id) && nt_success(reg_open(kDirectory + u"\\" + id, false, key)) && key->is_volatile) reg_delete(*key);
+    for (const auto& [id, names] : next)
+        if (!nt_success(reg_create(kDirectory + u"\\" + id, reg::OPTION_VOLATILE, u"", key, made))) return false;
+    active.swap(next);
+    dirty = false;
+    return true;
 }
 
 }  // namespace
 
-bool provider_of_triggers(u64 registration) {
-    if (std::memcmp(gp<u8>(registration), kProvider.data(), sizeof kProvider)) return false;
-    // TRACE_ENABLE_INFO: enabled, for all levels and keywords, and with ENABLE_KEYWORD_0 for an event that has none.
-    u32* info = gp<u32>(registration + 0x70);
-    info[0] = 1, info[1] = 0xFF, info[2] = 0x40, info[3] = 0;
-    info[4] = info[5] = ~0u, info[6] = info[7] = 0;
-    RegistryLock lk;
-    each_trigger([](const std::u16string&, const std::u16string& interface) { list(interface, true); });
-    return true;
+void register_trigger_provider(u64 data, u64 handle, const std::shared_ptr<Object>& event) {
+    if (!handle || std::memcmp(gp<u8>(data), kProvider.data(), sizeof kProvider)) return;
+    {
+        std::lock_guard lock(provider_lock);
+        provider = event;
+        subscription = handle;
+    }
+    // TRACE_ENABLE_INFO, all levels and keywords, including unkeyworded events.
+    const u32 enable[] = {1, 0xff, 0x40, 0, ~0u, ~0u, 0, 0};
+    std::memcpy(gp<void>(data + 0x70), enable, sizeof enable);
+    RegistryLock lock;
+    refresh();
 }
 
-void service_set(RegNode& service, const std::u16string& name) {
-    if (upcase(name) != u"START") return;
-    RegistryLock lk;
-    each_interface(service, [&](const std::u16string& interface) { list(interface, !disabled(service)); });
+void trigger_key_changed(const RegNode& key) {
+    if (dirty || !services) return;
+    // Start, service removal, and changes to TriggerInfo and its numbered children.
+    const RegNode* n = &key;
+    for (int i = 0; n && i < 3; ++i, n = n->parent) {
+        if (n->parent == services.get()) {
+            dirty = true;
+            return;
+        }
+    }
+    if (&key == directory.get() || key.parent == directory.get()) dirty = true;
 }
 
-void trigger_services(u64 fields, u32 size) {
-    if (!fields || size < 0x60) return;
-    // {..., +0x28: EVENT_DESCRIPTOR, ..., +0x54: how many, +0x58: EVENT_DATA_DESCRIPTORs of {address, bytes, kind}}
+void prepare_trigger_lookup(const std::u16string& path) {
+    if (!subscription || path.size() != kDirectory.size() + 37 || path[kDirectory.size()] != u'\\') return;
+    if (upcase(path.substr(0, kDirectory.size())) != kDirectoryUpper) return;
+    RegistryLock lock;
+    refresh();
+}
+
+void service_trigger_event(u64 handle, u64 fields, u32 size) {
+    if (!handle || handle != subscription) return;
+    {
+        std::lock_guard lock(provider_lock);
+        auto owner = provider.lock();
+        if (!owner || owner != handles().get(handle)) return;  // a closed handle can be reused
+    }
+    // NtTraceEvent fields contain an array of EVENT_DATA_DESCRIPTORs at +0x58.
+    auto& memory = AddressSpace::get();
+    if (!fields || size < 0x60 || !memory.readable(fields, 0x60)) return;
     const u32 count = *gp<u32>(fields + 0x54);
     const u64 all = *gp<u64>(fields + 0x58);
+    if (!all || count < 2 || count > 128 || !memory.readable(all, count * 16)) return;
     std::u16string text[2];
     u32 n = 0;
-    for (u32 i = 0; all && i < count && n < 2; ++i) {
+    for (u32 i = 0; i < count && n < 2; ++i) {
         const u64 at = all + 16 * i;
-        if (*gp<u8>(at + 12) || !*gp<u32>(at + 8)) continue;  // about the provider, not of the event
-        text[n++] = until_zero(gp<u8>(*gp<u64>(at)), *gp<u32>(at + 8));
+        const u32 len = *gp<u32>(at + 8);
+        if (*gp<u8>(at + 12) || !len) continue;  // skip metadata
+        const u64 p = *gp<u64>(at);
+        if (!p || len > 74 || !memory.readable(p, len)) return;
+        text[n++] = identifier(gp<void>(p), len);
     }
-    if (n < 2 || upcase(text[0]) != upcase(kInterface)) return;
-    std::vector<std::u16string> found;
+    if (n != 2 || text[0] != upcase(kType)) return;
+    std::vector<std::u16string> wanted;
     {
-        RegistryLock lk;
-        each_trigger([&](const std::u16string& service, const std::u16string& interface) {
-            if (upcase(interface) == upcase(text[1])) found.push_back(service);
-        });
+        RegistryLock lock;
+        if (!refresh()) return;
+        auto it = active.find(text[1]);
+        if (it != active.end()) wanted = it->second;
     }
-    for (const std::u16string& service : found) {
-        PN_INFO("[services] somebody looks for %s of %s", narrow(text[1]).c_str(), narrow(service).c_str());
+    for (const auto& service : wanted) {
+        PN_INFO("[services] RPC trigger for %s", narrow(service).c_str());
         win32k::want_service(service);
     }
 }

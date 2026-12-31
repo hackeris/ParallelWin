@@ -1,5 +1,4 @@
-// The wave driver of winmm (waveOut, waveIn, PlaySound): wodMessage and widMessage, on the same
-// streams as WASAPI. Drivers32 in the registry names it.
+// WinMM waveOut and PlaySound use the WASAPI playback rings.
 #include "stream.hpp"
 
 #include <mmsystem.h>
@@ -252,7 +251,7 @@ extern "C" DWORD WINAPI PntWodMessage(UINT, UINT message, DWORD_PTR user, DWORD_
         case WODM_GETDEVCAPS: {
             WAVEOUTCAPSW c{};
             c.wMid = MM_MICROSOFT, c.wPid = MM_MSFT_WDMAUDIO_WAVEOUT, c.vDriverVersion = 0x0A00;
-            lstrcpyW(c.szPname, L"Speakers (Android)");
+            lstrcpyW(c.szPname, L"Speakers (HarmonyOS)");
             c.dwFormats = kFormats, c.wChannels = 2;
             c.dwSupport = WAVECAPS_VOLUME | WAVECAPS_LRVOLUME | WAVECAPS_SAMPLEACCURATE;
             memcpy(reinterpret_cast<void*>(p1), &c, std::min<size_t>(p2, sizeof c));
@@ -280,29 +279,13 @@ extern "C" DWORD WINAPI PntWodMessage(UINT, UINT message, DWORD_PTR user, DWORD_
     return MMSYSERR_NOTSUPPORTED;  // preparing a header too: winmm then does it itself
 }
 
-extern "C" DWORD WINAPI PntWidMessage(UINT, UINT message, DWORD_PTR user, DWORD_PTR p1, DWORD_PTR p2) {
-    auto* w = reinterpret_cast<Wave*>(user);
+// WinMM still looks up widMessage when no capture device is installed.
+extern "C" DWORD WINAPI PntWidMessage(UINT, UINT message, DWORD_PTR, DWORD_PTR, DWORD_PTR) {
     switch (message) {
         case DRVM_INIT: case DRVM_EXIT: case DRVM_ENABLE: case DRVM_DISABLE: case DRVM_INIT_EX: return MMSYSERR_NOERROR;
-        case WIDM_GETNUMDEVS: return 1;
-        case WIDM_GETDEVCAPS: {
-            WAVEINCAPSW c{};
-            c.wMid = MM_MICROSOFT, c.wPid = MM_MSFT_WDMAUDIO_WAVEIN, c.vDriverVersion = 0x0A00;
-            lstrcpyW(c.szPname, L"Microphone (Android)");
-            c.dwFormats = kFormats, c.wChannels = 2;
-            memcpy(reinterpret_cast<void*>(p1), &c, std::min<size_t>(p2, sizeof c));
-            return MMSYSERR_NOERROR;
-        }
-        case WIDM_OPEN: return open(true, user, reinterpret_cast<const WAVEOPENDESC*>(p1), static_cast<DWORD>(p2));
-        case WIDM_CLOSE: return close(w);
-        case WIDM_ADDBUFFER: return w->add(reinterpret_cast<WAVEHDR*>(p1));
-        case WIDM_START: return w->pause(false), MMSYSERR_NOERROR;
-        case WIDM_STOP: return w->stop(), MMSYSERR_NOERROR;
-        case WIDM_RESET: return w->reset(), MMSYSERR_NOERROR;
-        case WIDM_GETPOS: return w->position(reinterpret_cast<MMTIME*>(p1));
-        case DRV_QUERYFUNCTIONINSTANCEID: case DRV_QUERYFUNCTIONINSTANCEIDSIZE: return endpoint(true, message, p1, p2);
+        case WIDM_GETNUMDEVS: return 0;
+        default: return MMSYSERR_BADDEVICEID;
     }
-    return MMSYSERR_NOTSUPPORTED;
 }
 
 extern "C" LRESULT WINAPI PntDriverProc(DWORD_PTR, HDRVR, UINT message, LPARAM, LPARAM) {

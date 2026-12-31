@@ -1,5 +1,6 @@
 #include "nls.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -8,6 +9,7 @@
 
 #include "fs.hpp"
 #include "log.hpp"
+#include "win32k/session.hpp"
 
 namespace pn {
 
@@ -182,11 +184,25 @@ const Language& installed_language() {
         {u"zh-CN", 0x804, 936, 936, u"Microsoft YaHei UI"},
         {u"zh-TW", 0x404, 950, 950, u"Microsoft JhengHei UI", "msjh.ttc"}, {u"en-US", 0x409, 1252, 437}};
     static const Language* const found = [] {
-        for (auto& l : kLanguages) {
-            ResolvedPath rp;
-            const std::u16string file = std::u16string(u"C:\\Windows\\System32\\") + l.name + u"\\user32.dll.mui";
-            if (nt_success(resolve_nt_path(file, rp)) && rp.exists) return &l;
+        // All workers in the desktop use the same installed Windows and code pages.
+        // Discover the language once for that session and publish only its numeric ID.
+        auto& locale = win32k::shared_state<std::atomic<u32>>(win32k::SLOT_LANGUAGE);
+        u32 chosen = locale.load(std::memory_order_relaxed);
+        if (!chosen) {
+            chosen = std::end(kLanguages)[-1].lcid;
+            for (const auto& language : kLanguages) {
+                ResolvedPath rp;
+                const std::u16string file = std::u16string(u"C:\\Windows\\System32\\") + language.name + u"\\user32.dll.mui";
+                if (nt_success(resolve_nt_path(file, rp)) && rp.exists) {
+                    chosen = language.lcid;
+                    break;
+                }
+            }
+            u32 unset = 0;
+            if (!locale.compare_exchange_strong(unset, chosen, std::memory_order_relaxed)) chosen = unset;
         }
+        for (const auto& language : kLanguages)
+            if (language.lcid == chosen) return &language;
         return &std::end(kLanguages)[-1];
     }();
     return *found;

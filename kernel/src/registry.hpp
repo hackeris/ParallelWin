@@ -9,7 +9,9 @@
 //   \REGISTRY\USER\<user SID>    Users\user\NTUSER.DAT
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "nt.hpp"
@@ -43,6 +45,7 @@ struct RegNode {
     std::vector<std::pair<u64, u64>> later;  // from, to: records of the journal that reg_load applies
     std::u16string link;  // symbolic link target (a full registry path), if this key is a link
     std::string security;  // the descriptor that a program gave it (nt/security.cpp)
+    std::string control_hive_file;  // session-only hive mounted for the Office profile test
 };
 
 namespace reg {
@@ -58,6 +61,10 @@ std::recursive_mutex& registry_mutex();
 class RegistryLock {
 public:
     RegistryLock();
+#ifdef __OHOS__
+    explicit RegistryLock(std::try_to_lock_t);
+    explicit operator bool() const { return lk_.owns_lock(); }
+#endif
 private:
     std::unique_lock<std::recursive_mutex> lk_;
 };
@@ -88,17 +95,20 @@ NTSTATUS reg_create(const std::u16string& path, u32 options, const std::u16strin
 NTSTATUS reg_delete(RegNode& n);
 // The root of the hive that a program keeps in this file, which is made if there is none.
 NTSTATUS reg_app_hive(const std::string& file, std::shared_ptr<RegNode>& out);
-// Whether a key is the root of the person's own registry, which is there from the start.
+// Profile and classes hives mounted at boot stay present for the whole session.
 bool reg_is_users(const RegNode& n);
+NTSTATUS reg_mount_control_hive(const std::u16string& path, const std::string& file, bool create, std::shared_ptr<RegNode>& out);
+NTSTATUS reg_unmount_control_hive(RegNode& n);
 NTSTATUS reg_rename(RegNode& n, const std::u16string& name);
+void reg_devices_changed(const std::vector<struct ListedDevice>& before);
+// The journal overrides the hive descriptor. An empty view means the
+// key has no backing descriptor; nullopt means the hive record is invalid.
+std::optional<std::string_view> reg_key_security(const RegNode& n);
 NTSTATUS reg_set_security(RegNode& n, const std::string& descriptor);
 
 const RegValue* reg_value(RegNode& n, const std::u16string& name);
 NTSTATUS reg_set_value(RegNode& n, const std::u16string& name, u32 type, const u8* data, size_t size);
 NTSTATUS reg_delete_value(RegNode& n, const std::u16string& name);
-
-// Other devices than before (nt/devices.cpp): their keys change, where they were read already.
-void reg_devices_changed(const std::vector<struct ListedDevice>& before);
 
 // A key that somebody wants to hear about (nt/keywatch.cpp).
 struct RegWatch {
@@ -113,8 +123,13 @@ void reg_wait_change(u64 end);  // until the journal ends somewhere else
 
 // Key objects (nt/registry.cpp) by path, to pass one to another process.
 struct Object;
+void key_handle_closed(Object* key);
 std::u16string key_path(Object* key);
 std::shared_ptr<RegNode> key_node(Object* key);
 std::shared_ptr<Object> open_key_path(const std::u16string& path);
+
+#ifdef __OHOS__
+bool try_query_registry(const u64* args, bool value, u64& result);
+#endif
 
 }  // namespace pn

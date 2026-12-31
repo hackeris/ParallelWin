@@ -10,6 +10,8 @@
 // Windows code that composes the screen, takes input from outside and cleans up after
 // processes that died. The host lives as long as any process of the session does.
 #pragma once
+#include <sys/types.h>
+
 #include <atomic>
 #include <deque>
 #include <map>
@@ -26,7 +28,11 @@ namespace pn::win32k {
 void session_init(int screen_w, int screen_h, const std::string& socket, const std::vector<std::string>& kernel_args);
 // Descriptors of the session that a child kernel keeps (fixed numbers).
 constexpr int kSessionFd = 180, kLivenessFd = 181, kFrameFd = 182, kSoundFd = 183, kZygoteFd = 184, kTimeFd = 185,
+#ifdef __OHOS__
+              kGpuLauncherFd = 186, kSessionFdEnd = 187;
+#else
               kSessionFdEnd = 186;
+#endif
 // After AddressSpace::init: records the mapping, so Windows code sees it as memory.
 void session_register();
 
@@ -86,6 +92,7 @@ struct ShmLock {
     std::atomic<u32> word{0};
     u32 depth = 0;
     void lock();
+    bool try_lock(bool recover = false);
     void unlock();
     bool mine() const;
 };
@@ -94,6 +101,8 @@ struct ShmLock {
 
 void user_lock();
 void user_lock_for(u32 service);  // for a system service, which the log names if it holds others up
+// Only a slow retry may check for an owner that died holding USER.
+bool user_try_lock_for(u32 service, bool recover = false);
 void user_unlock();
 bool user_lock_held();  // by this thread
 // For callbacks and waits: gives the lock up entirely, and takes it back as deep as it was.
@@ -121,6 +130,7 @@ struct ShmEvent {
     // Until notified after `seen` was read, or the timeout.
     void wait(u32 seen, u64 timeout_ms);
 };
+ShmEvent& pipe_listeners();  // a named pipe in this session started listening
 
 // ---- the session's root -------------------------------------------------------------------
 
@@ -129,8 +139,8 @@ enum Slot {
     SLOT_SHARED, SLOT_USER_ATOMS, SLOT_GLOBAL_ATOMS, SLOT_CLASSES, SLOT_WINDOWS, SLOT_QUEUES, SLOT_MENUS,
     SLOT_CURSORS, SLOT_INPUT, SLOT_CARET, SLOT_ACCELS, SLOT_SCROLL, SLOT_CLIPBOARD, SLOT_DISPLAY, SLOT_HOOKS, SLOT_MSGMAPS,
     SLOT_SOCKETS, SLOT_KE, SLOT_ALPC, SLOT_REGISTRY, SLOT_LOGONS, SLOT_SESSION_DIBS, SLOT_API_HOOK, SLOT_PROC_HANDLES,
-    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_PIPE_WRITES, SLOT_DEVICES, SLOT_PADS, SLOT_GPU_STATS,
-    SLOT_KEYBOARD, SLOT_COUNT,
+    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_PIPE_WRITES, SLOT_PADS, SLOT_LANGUAGE,
+    SLOT_DEVICES, SLOT_GPU_STATS, SLOT_KEYBOARD, SLOT_COUNT,
 };
 u64& session_slot(int i);
 template <typename T>
@@ -145,6 +155,7 @@ T& shared_state(Slot i) {
 
 bool session_has(Slot i);  // whether the slot's state exists yet
 bool process_alive(u32 pid);  // a Windows process id of the session
+bool host_process_alive(pid_t pid);
 u64 now_ms();
 u64 session_id();   // random, the same in all its processes
 
@@ -152,14 +163,9 @@ u64 session_id();   // random, the same in all its processes
 // starts), which the host starts when a program first wants one. False: this process is one of them.
 bool want_services();
 void want_event_log();  // after want_services
+void user_manager_started();
 void want_workstation();
-void want_translations();
-bool has_translations();
-bool want_scheduler();  // whether it runs by now
-void want_service(const std::u16string& name);  // one that has a trigger (nt/triggers.cpp)
-void user_manager_starts();
-bool user_manager_ready();  // it does not start just now
-bool want_user_manager();   // whether it runs by now
+void want_service(const std::u16string& name);
 // Waits until the desktop's visual style is loaded, which the host has UXInit.dll do when a program
 // first looks for it. Without a theme in the image it does nothing.
 void want_theme();

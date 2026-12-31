@@ -46,6 +46,7 @@ struct Request {
     u64 port_key = 0, apc = 0, context = 0, buffer = 0;
     LateStatus iosb;
     u32 length = 0;
+    bool synchronous = false;
     bool extended = false;
     bool done = false;
 };
@@ -249,7 +250,8 @@ NTSTATUS notify_change(Call& c, bool extended) {
     r->apc = c.arg(2);
     r->context = c.arg(3);
     r->iosb.at = c.arg(4);
-    if (!f->synchronous()) r->iosb.pend();
+    r->synchronous = f->synchronous();
+    if (!r->synchronous) r->iosb.pend();
     r->buffer = c.arg(5);
     r->length = c.arg(5) ? c.arg32(6) : 0;
     r->extended = extended;
@@ -277,7 +279,7 @@ NTSTATUS notify_change(Call& c, bool extended) {
         w->requests.push_back(r);
         wake_notify();
     }
-    if (!f->synchronous()) return S_PENDING;
+    if (!r->synchronous) return S_PENDING;
     std::unique_lock lk(wait_mutex());
     Waiter waiter;
     while (!r->done) waiter.wait(lk, nullptr);
@@ -285,6 +287,24 @@ NTSTATUS notify_change(Call& c, bool extended) {
 }
 
 }  // namespace
+
+// A thread can be blocked on only one directory request. Leave its
+// outstanding overlapped requests on the same or other directories alone.
+bool notify_cancel_sync(Thread& thread, u64 iosb) {
+    std::lock_guard lk(notify_mutex());
+    for (auto& weak : state().watches) {
+        auto watch = weak.lock();
+        if (!watch) continue;
+        for (auto it = watch->requests.begin(); it != watch->requests.end(); ++it) {
+            auto r = *it;
+            if (!r->synchronous || (iosb && r->iosb.at != iosb) || r->thread.lock().get() != &thread) continue;
+            watch->requests.erase(it);
+            finish(*r, S_CANCELLED, 0);
+            return true;
+        }
+    }
+    return false;
+}
 
 // Ends the requests of a handle: all of them, those of one status block, or those of one thread.
 bool notify_cancel(File& f, u64 iosb, Thread* th, bool closing) {

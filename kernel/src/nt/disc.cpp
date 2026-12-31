@@ -192,7 +192,13 @@ void disc_init(const std::string& root) {
     while (g_dir.size() > 1 && g_dir.back() == '/') g_dir.pop_back();
     g_dir += ".disc";
     g_files = g_dir + "/files";
-    for (char letter = 'E'; letter < 'Y' && !add_drive(std::string(1, letter) + "=" + g_files, true); ++letter) {}
+#ifdef __OHOS__
+    // E: is reserved for the HarmonyOS shared folder.
+    constexpr char first = 'F';
+#else
+    constexpr char first = 'E';
+#endif
+    for (char letter = first; letter < 'Y' && !add_drive(std::string(1, letter) + "=" + g_files, true); ++letter) {}
 }
 
 std::optional<Disc> disc_info() {

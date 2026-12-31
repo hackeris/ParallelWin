@@ -3,6 +3,9 @@
 #include "nt/nsi.hpp"
 #include "fs.hpp"
 #include "registry.hpp"
+#include "spawn.hpp"
+
+#include "explorer_startup.hpp"
 
 #include "roots.hpp"
 
@@ -24,6 +27,7 @@
 #include <filesystem>
 #include <map>
 #include <set>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 
@@ -33,6 +37,8 @@
 #include "hostinfo.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
+#include "nt/triggers.hpp"
+#include "nt/token.hpp"
 #include "../../shell/texts.hpp"
 #include "win32k/gpu.hpp"
 #include "win32k/session.hpp"
@@ -78,11 +84,12 @@ public:
     u32 root() const { return root_; }
 
     // The cell's data (after the size field) and its usable length, or nullptr when out of range.
-    const u8* cell(u32 off, u32* len = nullptr) const {
+    const u8* cell(u32 off, u32* len = nullptr, bool allocated = false) const {
         u64 at = 0x1000ull + off;
         if (off == 0xFFFFFFFF || at + 4 > size_) return nullptr;
         int32_t sz = static_cast<int32_t>(u32at(at));
-        u32 n = static_cast<u32>(sz < 0 ? -sz : sz);
+        if (allocated && sz >= 0) return nullptr;
+        u32 n = static_cast<u32>(sz < 0 ? -static_cast<i64>(sz) : sz);
         if (n < 4 || at + n > size_) return nullptr;
         if (len) *len = n - 4;
         return base_ + at + 4;
@@ -103,7 +110,7 @@ private:
     u32 minor_ = 0;
 };
 
-static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, bool open_link, RegNode*& out, int depth = 0);
+static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, bool open_link, RegNode*& out, int depth = 0, RegNode** missing_parent = nullptr);
 
 namespace {
 
@@ -130,7 +137,7 @@ std::u16string cell_name(const u8* p, u32 len, bool compressed) {
 // Key node ("nk") fields.
 namespace nk {
 constexpr u32 Flags = 0x02, LastWrite = 0x04, SubKeyCount = 0x14, SubKeyList = 0x1C, ValueCount = 0x24,
-              ValueList = 0x28, ClassName = 0x30, NameLength = 0x48, ClassLength = 0x4A, Name = 0x4C;
+              ValueList = 0x28, Security = 0x2C, ClassName = 0x30, NameLength = 0x48, ClassLength = 0x4A, Name = 0x4C;
 constexpr u16 CompName = 0x20, SymLink = 0x10;
 }  // namespace nk
 
@@ -307,16 +314,14 @@ std::shared_ptr<RegNode> mount_hive(RegNode& parent, const std::u16string& name,
 
 std::vector<std::u16string> split(const std::u16string& path) {
     std::vector<std::u16string> parts;
-    std::u16string cur;
-    for (char16_t ch : path) {
-        if (ch == u'\\') {
-            if (!cur.empty()) parts.push_back(cur);
-            cur.clear();
-        } else {
-            cur += ch;
-        }
+    parts.reserve(1 + std::count(path.begin(), path.end(), u'\\'));
+    size_t begin = 0;
+    for (size_t end = 0; end < path.size(); ++end) {
+        if (path[end] != u'\\') continue;
+        if (end != begin) parts.emplace_back(path, begin, end - begin);
+        begin = end + 1;
     }
-    if (!cur.empty()) parts.push_back(cur);
+    if (begin < path.size()) parts.emplace_back(path, begin, path.size() - begin);
     return parts;
 }
 
@@ -333,10 +338,14 @@ enum JournalOp : u32 { kCreateKey = 1, kDeleteKey = 2, kSetValue = 3, kDeleteVal
 // changes from the journal: before anything is read, records others have added are applied.
 // Changes under volatile keys are there too, marked, and count only in the session they are from.
 constexpr u32 kVolatile = 0x100;
+// Keep the existing record envelope. These records are volatile and never replayed on a later boot.
+constexpr u32 kControlHiveRecord = 0x50574856;
 
 struct SharedRegistry {
     win32k::ShmLock lock;      // held while adding a record
     std::atomic<u64> end{0};   // of the journal
+    win32k::ShmEvent change;
+    std::atomic<bool> waiting{false};
     u64 session_start = ~0ull; // records before it are from earlier sessions
     u8 edge_webview_checked = 0;
     u8 edge_webview_present = 0;
@@ -360,7 +369,8 @@ std::vector<Later> g_later;
 
 // Whether `path` is the key or below it.
 bool within(std::u16string_view path, std::u16string_view key) {
-    return path.size() >= key.size() && same_name(path.substr(0, key.size()), key) && (path.size() == key.size() || path[key.size()] == u'\\');
+    return path.size() >= key.size() && (path.size() == key.size() || path[key.size()] == u'\\') &&
+           same_name(path.substr(0, key.size()), key);
 }
 
 // The hives of programs are below it, each by the mark in its file.
@@ -372,7 +382,95 @@ bool is_app_hive(const RegNode& n) {
 
 void replay();
 
+std::vector<std::shared_ptr<RegNode>> g_closed_control_hives;
+
+RegNode* control_hive_root(RegNode* node) {
+    while (node && node->control_hive_file.empty()) node = node->parent;
+    return node;
+}
+
+bool control_hive_access(RegNode* node) {
+    if (g_replaying) return true;
+    const auto* root = control_hive_root(node);
+    if (!root) return true;
+    const auto token = effective_token();
+    constexpr u64 restore = 1ull << 18;  // SeRestorePrivilege
+    if (can_act_as(*token) && (token->account == Account::System || (token->enabled & restore))) return true;
+    alignas(4) u8 raw[kSecurityMaxSidSize]{};
+    write_token_user_sid(reinterpret_cast<u64>(raw), *token);
+    u64 authority = 0;
+    for (unsigned i = 2; i < 8; ++i) authority = (authority << 8) | raw[i];
+    std::string sid = "S-1-" + std::to_string(authority);
+    for (unsigned i = 0; i < raw[1]; ++i) {
+        u32 id = 0;
+        std::memcpy(&id, raw + 8 + i * sizeof id, sizeof id);
+        sid += "-" + std::to_string(id);
+    }
+    const auto name = widen(sid);
+    return same_name(root->name, name) || same_name(root->name, name + u"_Classes");
+}
+
+bool is_control_hive(const std::u16string& path, const std::string& file) {
+    const auto parts = split(upcase(path));
+    if (parts.size() != 3 || parts[0] != u"REGISTRY" || parts[1] != u"USER" ||
+        !parts[2].starts_with(u"S-1-5-21-")) return false;
+    const auto* volume = volume_of(file);
+    if (!volume || volume->letter != u'C' || file.size() <= volume->host.size()) return false;
+    const auto relative = upcase(widen(file.substr(volume->host.size())));
+    if (!relative.starts_with(u"/USERS/PWTEST-")) return false;
+    const bool classes = parts[2].ends_with(u"_CLASSES");
+    return relative.ends_with(classes ? u"/USRCLASS.DAT" : u"/NTUSER.DAT");
+}
+
+NTSTATUS attach_control_hive(const std::u16string& path, const std::string& file,
+                             std::shared_ptr<RegNode>& out, bool& created) {
+    if (!is_control_hive(path, file)) return st::ACCESS_DENIED;
+    const auto parts = split(path);
+    auto* parent = reg_child(*g_root, u"USER");
+    if (!parent) return 0xC000003A;  // STATUS_OBJECT_PATH_NOT_FOUND
+    const size_t index = find_kid(*parent, parts.back());
+    if (index < parent->kids.size() && same_name(kid_name(*parent, parent->kids[index]), parts.back())) {
+        out = reg_kid(*parent, index);
+        return out->control_hive_file == file ? st::SUCCESS : st::OBJECT_NAME_COLLISION;
+    }
+    auto hive = Hive::open(file);
+    if (!hive) return 0xC000014C;  // STATUS_REGISTRY_CORRUPT
+    u32 root_size = 0;
+    const auto* cell = hive->cell(hive->root(), &root_size, true);
+    if (!cell || root_size < nk::Name || std::memcmp(cell, "nk", 2)) return 0xC000014C;
+    out = std::make_shared<RegNode>();
+    out->name = parts.back();
+    out->hive = hive.get();
+    out->nk = hive->root();
+    out->is_volatile = true;
+    out->control_hive_file = file;
+    g_hives.push_back(std::move(hive));
+    insert_kid(*parent, out);
+    created = true;
+    return st::SUCCESS;
+}
+
+void mark_closed_control_hive(RegNode& n) {
+    n.deleted = true;
+    for (const auto& child : n.made) mark_closed_control_hive(*child);
+}
+
+bool detach_control_hive(RegNode& n) {
+    if (n.control_hive_file.empty() || n.deleted) return false;
+    auto& parent = *n.parent;
+    const size_t index = find_kid(parent, n.name);
+    if (index >= parent.kids.size() || !same_name(kid_name(parent, parent.kids[index]), n.name)) return false;
+    auto root = reg_kid(parent, index);
+    if (root.get() != &n) return false;
+    mark_closed_control_hive(n);
+    // Open registry objects may still refer to a closed subtree in the diagnostic session.
+    g_closed_control_hives.push_back(std::move(root));
+    erase_kid(parent, index);
+    return true;
+}
+
 void journal(u32 op, const RegNode& n, const std::u16string& name, u32 type, const u8* data, size_t size) {
+    trigger_key_changed(n);
     if (g_replaying || g_journal < 0) return;
     if (!persistent(n)) op |= kVolatile;
     // The host's roots (load_roots): each process that looks at them has made them itself, and crypt32 writes all of them again.
@@ -403,7 +501,8 @@ void journal(u32 op, const RegNode& n, const std::u16string& name, u32 type, con
     g_seen = static_cast<u64>(lseek(g_journal, 0, SEEK_END));
     sh.end = g_seen;
     sh.lock.unlock();
-    syscall(SYS_futex, &sh.end, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+    // One wake is enough for a whole burst of journal writes.
+    if (sh.waiting.load() && sh.waiting.exchange(false)) sh.change.notify_all();
 }
 
 // Applies the records at `from` up to `to`, both places in the journal. Returns where the last whole one ends.
@@ -434,9 +533,14 @@ u64 apply_records(u64 from, u64 to, size_t& applied) {
         at += n;
         return true;
     };
+    // Installers write many consecutive values to the same key. This cursor
+    // belongs to one locked replay only. Never carry it across a structural
+    // change, a deferred group or a nested replay.
+    std::u16string path, name, previous_path;
+    std::shared_ptr<RegNode> previous;
     for (;;) {
         u32 op, type, size;
-        std::u16string path, name;
+        auto last = std::move(previous);
         if (!get32(op) || !get32(type) || !getstr(path) || !getstr(name) || !get32(size) || at + size > end) break;
         const u8* data = buf + at;
         const u64 record = from + done;
@@ -459,18 +563,29 @@ u64 apply_records(u64 from, u64 to, size_t& applied) {
         bool created;
         switch (op) {
             case kCreateKey:
+                if (type == kControlHiveRecord && is_volatile) {
+                    created = false;
+                    attach_control_hive(path, narrow(name), n, created);
+                    break;
+                }
                 reg_create(path, is_volatile ? reg::OPTION_VOLATILE : 0, name, n, created);
                 // Only the program whose hive it is looks into it.
                 if (created && n && is_app_hive(*n)) g_later.push_back({path, n});
+                else if (created && n && n->link.empty()) previous = n;
                 break;
             case kDeleteKey:
-                if (nt_success(reg_open(path, true, n))) reg_delete(*n);
+                if (nt_success(reg_open(path, true, n))) {
+                    if (type == kControlHiveRecord && is_volatile) detach_control_hive(*n);
+                    else reg_delete(*n);
+                }
                 break;
             case kSetValue:
-                if (nt_success(reg_open(path, true, n))) reg_set_value(*n, name, type, data, size);
-                break;
             case kDeleteValue:
-                if (nt_success(reg_open(path, true, n))) reg_delete_value(*n, name);
+                if (last && previous_path == path && !last->deleted && last->link.empty()) n = std::move(last);
+                else if (!nt_success(reg_open(path, true, n))) break;
+                if (op == kSetValue) reg_set_value(*n, name, type, data, size);
+                else reg_delete_value(*n, name);
+                if (n->link.empty() && !n->deleted) previous = n;
                 break;
             case kRenameKey:
                 if (nt_success(reg_open(path, true, n))) reg_rename(*n, name);
@@ -487,6 +602,7 @@ u64 apply_records(u64 from, u64 to, size_t& applied) {
                 }
                 break;
         }
+        if (previous) previous_path.swap(path);
         ++applied;
     }
     g_replaying = before;
@@ -514,8 +630,8 @@ void apply_later(RegNode& n) {
 }
 
 // The size of the record at `at`, or 0 if there is none.
-size_t record_size(const std::vector<u8>& in, size_t at) {
-    auto num = [&](size_t i) { return u64{rd<u32>(in.data(), static_cast<u32>(i))}; };
+size_t record_size(std::span<const u8> in, size_t at) {
+    auto num = [&](size_t i) { return u64{rd<u32>(in.data() + i, 0)}; };
     if (at + 20 > in.size()) return 0;
     const u64 op = num(at) & ~u64{kVolatile};
     if (op < kCreateKey || op > kSecurity) return 0;
@@ -997,8 +1113,14 @@ void build_hardware(RegNode& machine) {
 u64 reg_journal_end() { return shared().end; }
 
 void reg_wait_change(u64 end) {
-    // The lower half of `end` is what the kernel compares.
-    while (shared().end == end) syscall(SYS_futex, &shared().end, FUTEX_WAIT, static_cast<u32>(end), nullptr, nullptr, 0);
+    auto& sh = shared();
+    while (sh.end == end) {
+        const u32 seen = sh.change.seq.load();
+        sh.waiting = true;
+        // Recheck after publishing the waiter. A writer racing the sleep also
+        // changes the sequence the host compares before actually sleeping.
+        if (sh.end == end) sh.change.wait(seen, 60000);
+    }
 }
 
 u64 reg_find_changes(u64 from, const std::vector<RegWatch*>& watches) {
@@ -1006,15 +1128,27 @@ u64 reg_find_changes(u64 from, const std::vector<RegWatch*>& watches) {
     const u64 to = shared().end;
     if (from >= to || g_journal < 0) return to;
     if (std::all_of(watches.begin(), watches.end(), [](const RegWatch* w) { return w->changed; })) return to;
-    std::vector<u8> in(to - from);
-    for (size_t have = 0; have < in.size();) {
-        const ssize_t n = pread(g_journal, &in[have], in.size() - have, static_cast<off_t>(from + have));
-        if (n <= 0) return to;
-        have += static_cast<size_t>(n);
+    // Only the operation and key name matter. A process that re-arms a watch
+    // after an install can have many megabytes of value data to skip.
+    u8 small[4096];
+    const u64 page = from & ~u64{0xFFFF};
+    void* map = MAP_FAILED;
+    std::span<const u8> in;
+    if (to - from <= sizeof small) {
+        ssize_t got;
+        do {
+            got = pread(g_journal, small, to - from, static_cast<off_t>(from));
+        } while (got < 0 && errno == EINTR);
+        if (got == static_cast<ssize_t>(to - from)) in = {small, to - from};
     }
+    if (in.empty()) {
+        map = mmap(nullptr, to - page, PROT_READ, MAP_PRIVATE, g_journal, static_cast<off_t>(page));
+        if (map != MAP_FAILED) in = {static_cast<const u8*>(map) + (from - page), to - from};
+    }
+    size_t at = 0;
     std::u16string path;
-    for (size_t at = 0, size; (size = record_size(in, at)); at += size) {
-        const u32 op = rd<u32>(in.data(), static_cast<u32>(at)) & ~kVolatile, length = rd<u32>(in.data(), static_cast<u32>(at + 8));
+    for (size_t size; (size = record_size(in, at)); at += size) {
+        const u32 op = rd<u32>(in.data() + at, 0) & ~kVolatile, length = rd<u32>(in.data() + at, 8);
         if (op > kRenameKey && op != kSecurity) continue;
         path.resize(length / 2);
         std::memcpy(path.data(), &in[at + 12], length);
@@ -1029,6 +1163,11 @@ u64 reg_find_changes(u64 from, const std::vector<RegWatch*>& watches) {
             else w->changed = (w->filter & kNames) && (w->tree || parent == w->path.size());
         }
     }
+    if (map != MAP_FAILED) munmap(map, to - page);
+    // A truncated or unreadable journal cannot tell which keys changed.
+    // Request re-enumeration instead of silently losing the notification.
+    if (at != to - from)
+        for (RegWatch* w : watches) w->changed = true;
     return to;
 }
 
@@ -1045,9 +1184,17 @@ RegistryLock::RegistryLock() : lk_(registry_mutex()) {
     sh.lock.unlock();
 }
 
+#ifdef __OHOS__
+RegistryLock::RegistryLock(std::try_to_lock_t) : lk_(registry_mutex(), std::try_to_lock) {
+    // When the journal is ahead, the ordinary service applies it first.
+    if (lk_.owns_lock() && g_journal >= 0 &&
+        (!win32k::session_has(win32k::SLOT_REGISTRY) || g_replaying || shared().end != g_seen)) lk_.unlock();
+}
+#endif
+
 // Which of Windows' services run. The rest of those that would start with the system need
 // drivers and other services that do not exist here; a program can still start them by name.
-// All use the system account: one Android user is behind every account anyway.
+// Most use the system account. Keep the original identity of standalone services listed below.
 // The local session manager waits for a sign of life from the session's csrss, which is this kernel, so
 // it never says that it has started, though it answers. It may not keep the others: it starts after them.
 static void set_dword(RegNode& n, const char16_t* name, u32 value) {
@@ -1134,12 +1281,10 @@ static const std::unordered_set<std::u16string>& automatic_services() {
 }
 
 static const std::unordered_set<std::u16string>& disabled_services() {
-    // services.exe starts the first one by itself, whatever the registry says about when. It looks
-    // after network adapters. The search index needs packaged apps.
-    // Delivery Optimization and Windows Update Medic cannot run here and stall delayed-autostart services.
-    // The Diagnostic Policy Service reads events as they happen, which trace sessions here do not have, and stops as soon as it has started.
-    // Who asks COM for what is in it, as Task Manager does, waits three times 7.5 seconds for it, but hears at once that it is disabled.
-    static const std::unordered_set<std::u16string> disabled = {u"NETSETUPSVC", u"WSEARCH", u"DOSVC", u"WAASMEDICSVC", u"DPS"};
+    // services.exe starts the first ones by itself, whatever the registry says about when. They look
+    // after packaged apps, devices and network adapters. The search index needs the first one.
+    static const std::unordered_set<std::u16string> disabled = {u"DEVICEINSTALL", u"NETSETUPSVC",
+                                                                u"WSEARCH"};
     return disabled;
 }
 
@@ -1170,17 +1315,9 @@ static void fix_service(RegNode& n) {
             set_dword(n, u"Type", 0x20);  // SERVICE_WIN32_SHARE_PROCESS
             break;                        // the values moved
         }
-    if (upcase(n.name) == u"LSM") {
-        set_dword(n, u"DelayedAutostart", 1);
-        std::erase_if(n.values, [](auto& v) { return upcase(v.name) == u"GROUP"; });  // one in a group cannot be delayed
-    }
-    // It has what it keeps made by a program in an AppContainer, and there is none of those without the firewall.
-    if (upcase(n.name) == u"XTACACHE" && std::none_of(n.values.begin(), n.values.end(), [](auto& v) { return upcase(v.name) == u"DEPENDONSERVICE"; })) {
-        const std::u16string_view firewall(u"mpssvc\0", 8);
-        auto* p = reinterpret_cast<const u8*>(firewall.data());
-        std::erase_if(n.values, [](auto& v) { return upcase(v.name) == u"GROUP"; });  // its group comes before the firewall's
-        n.values.push_back({u"DependOnService", reg::REG_MULTI_SZ, std::vector<u8>(p, p + firewall.size() * 2)});
-    }
+    // Keep the session manager in the image's COM Infrastructure group.
+    // Delaying it makes clients of TermSrvReadyEvent wait for unrelated
+    // auto-start services and their network timeouts.
     RegValue *start = nullptr, *account = nullptr;
     u32 type = 0;
     for (auto& v : n.values) {
@@ -1196,24 +1333,42 @@ static void fix_service(RegNode& n) {
         // These end without the resource policies and the events that others give out, which always run on Windows or start when
         // somebody looks for their interface. Here they run only when they are needed.
         const std::u16string who = upcase(n.name);
-        const std::u16string_view more = who == u"BITS"       ? std::u16string_view(u"BrokerInfrastructure\0UserManager\0", 33)
+        // BITS asks User Manager which interactive user owns a job.
+        constexpr char16_t bits[] = u"BrokerInfrastructure\0UserManager";
+        const std::u16string_view more = who == u"BITS"       ? std::u16string_view(bits, std::size(bits))
                                          : who == u"SCHEDULE" ? std::u16string_view(u"BrokerInfrastructure\0SystemEventsBroker\0TimeBrokerSvc\0", 54)
                                                               : std::u16string_view();
         auto* p = reinterpret_cast<const u8*>(more.data());
         v.data.insert(v.data.begin(), p, p + more.size() * 2);
     }
-    // Without its triggers a service no longer starts because of a device, a network, a policy... Those of the one that
-    // adds packages of drivers stay: it ends when it had nothing to do for some minutes, and starts again by them (nt/triggers.cpp).
-    if (upcase(n.name) != u"DEVICEINSTALL") erase_kids_named(n, u"TRIGGERINFO");
+    // The RPC mapper can launch these services on demand. Keep the trigger
+    // records from the image, including the interface IDs for its Windows build.
+    if (!same_name(n.name, u"Schedule") && !same_name(n.name, u"sppsvc") &&
+        !same_name(n.name, u"wlidsvc") && !same_name(n.name, u"UserManager"))
+        erase_kids_named(n, u"TRIGGERINFO");
     u32 value;
     std::memcpy(&value, start->data.data(), 4);
     value = clamped_service_start(n, value);
     std::memcpy(start->data.data(), &value, 4);
-    if (account && (type & 0x30)) {
+    if (account && (type & 0x30) && !same_name(n.name, u"sppsvc")) {
         const std::u16string system = u"LocalSystem";
         auto* p = reinterpret_cast<const u8*>(system.c_str());
         account->data.assign(p, p + system.size() * 2 + 2);
     }
+    // Keep the shared hosts on a per-service basis. With the direct desktop
+    // launch UserManager can time out waiting for the Windows logon sequence.
+    // Leave its split policy to Windows so an exit need not take Winmgmt,
+    // ProfSvc and Appinfo down with it. Respect explicit settings in the image.
+    if ((type & 0x30) != 0x20 || same_name(n.name, u"UserManager")) return;
+    bool hosted = false;
+    for (const auto& v : n.values) {
+        if (same_name(v.name, u"SvcHostSplitDisable")) return;
+        if (v.data.empty() || !same_name(v.name, u"ImagePath") || (v.type != reg::REG_SZ && v.type != reg::REG_EXPAND_SZ)) continue;
+        std::u16string path(v.data.size() / 2, 0);
+        std::memcpy(path.data(), v.data.data(), path.size() * 2);
+        hosted = upcase(path).find(u"SVCHOST.EXE -K ") != std::u16string::npos;
+    }
+    if (hosted) set_dword(n, u"SvcHostSplitDisable", 1);
 }
 
 // What programs scroll with: Windows' own hears from the window manager where it is, ours (driver/ui) does without.
@@ -1285,6 +1440,23 @@ static void load_hive(RegNode& n);
 void reg_load(RegNode& n) {
     if (!n.loaded) load_hive(n);
     if (!n.later.empty()) apply_later(n);
+}
+
+std::optional<std::string_view> reg_key_security(const RegNode& n) {
+    if (!n.security.empty() || !n.hive) return std::string_view(n.security);
+    u32 length;
+    const u8* key = n.hive->cell(n.nk, &length, true);
+    if (!key || length < nk::Name || key[0] != 'n' || key[1] != 'k') return std::nullopt;
+    const u32 offset = rd<u32>(key, nk::Security);
+    if (offset == 0xFFFFFFFF) return std::string_view{};
+    if (offset % 8) return std::nullopt;
+    const u8* cell = n.hive->cell(offset, &length, true);
+    constexpr u32 kSize = 0x10, kDescriptor = 0x14;
+    if (!cell || length < kDescriptor || cell[0] != 's' || cell[1] != 'k') return std::nullopt;
+    const u32 bytes = rd<u32>(cell, kSize);
+    if (bytes < 20 || bytes > length - kDescriptor || !(rd<u16>(cell + kDescriptor, 2) & 0x8000))
+        return std::nullopt;  // a hive stores a self-relative SECURITY_DESCRIPTOR
+    return std::string_view(reinterpret_cast<const char*>(cell + kDescriptor), bytes);
 }
 
 // The time and the class of the key whose cell is at p.
@@ -1375,8 +1547,6 @@ static void load_hive(RegNode& n) {
     add_devices(n);
     if (n.parent && upcase(n.name) == u"CONTROL" && upcase(n.parent->name).compare(0, 10, u"CONTROLSET") == 0) {
         set_dword(n, u"AutostartDelay", 1);  // seconds, for services with DelayedAutostart
-        // With this much memory each service would get a process of its own. No phone has 64 GB.
-        set_dword(n, u"SvcHostSplitThresholdInKB", 64u << 20);
     }
     if (n.parent && upcase(n.name) == u"SVCHOST" && upcase(n.parent->name) == u"CURRENTVERSION") fix_groups(n);
     // GPU Performance Counters' string table normally lives in dxgmms2.sys, which PocketNT does not unpack;
@@ -1484,13 +1654,18 @@ static bool shared_with_wow(const std::vector<std::u16string>& parts, size_t at,
 
 // Walks parts[0..count) from the root. Links are followed except, when open_link, at the end.
 static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, bool open_link, RegNode*& out,
-                     int depth) {
+                     int depth, RegNode** missing_parent) {
     if (depth > 16) return 0xC0000034;
     if (parts.empty() || upcase(parts[0]) != u"REGISTRY") return 0xC0000033;  // OBJECT_NAME_INVALID
     RegNode* cur = g_root.get();
     for (size_t i = 1; i < count; ++i) {
         RegNode* next = reg_child(*cur, parts[i]);
-        if (!next) return 0xC0000034;
+        if (!next) {
+            // A missing leaf is the common case for NtCreateKey. Its parent
+            // has already been resolved with all intermediate links followed.
+            if (missing_parent && i + 1 == count) *missing_parent = cur;
+            return 0xC0000034;
+        }
         reg_load(*next);
         bool last = i + 1 == count;
         if (!next->link.empty() && !(last && open_link)) {
@@ -1785,6 +1960,7 @@ NTSTATUS reg_open(const std::u16string& path, bool open_link, std::shared_ptr<Re
     RegNode* n;
     NTSTATUS s = walk(parts, parts.size(), open_link, n);
     if (!nt_success(s)) return s;
+    if (!control_hive_access(n)) return st::ACCESS_DENIED;
     out = shared_of(n);
     return out ? st::SUCCESS : 0xC0000034;
 }
@@ -1797,15 +1973,19 @@ NTSTATUS reg_create(const std::u16string& path, u32 options, const std::u16strin
     auto parts = split(path);
     if (parts.size() < 2) return 0xC0000033;
     RegNode* n;
-    NTSTATUS s = walk(parts, parts.size(), options & reg::OPTION_OPEN_LINK, n);
+    RegNode* parent = nullptr;
+    NTSTATUS s = walk(parts, parts.size(), options & reg::OPTION_OPEN_LINK, n, 0, &parent);
     if (nt_success(s)) {
+        if (!control_hive_access(n)) return st::ACCESS_DENIED;
         out = shared_of(n);
         return st::SUCCESS;
     }
-    RegNode* parent;
-    s = walk(parts, parts.size() - 1, false, parent);
-    if (!nt_success(s)) return s;
+    if (!parent) {
+        s = walk(parts, parts.size() - 1, false, parent);
+        if (!nt_success(s)) return s;
+    }
     if (parent->deleted) return reg::KEY_DELETED;
+    if (!control_hive_access(parent)) return st::ACCESS_DENIED;
     bool vol = (options & reg::OPTION_VOLATILE) || parent->is_volatile;
     auto node = make_node(parts.back(), vol);
     node->cls = cls;
@@ -1822,6 +2002,7 @@ NTSTATUS reg_delete(RegNode& n) {
     RegistryLock lk;
     reg_load(n);
     if (n.deleted) return reg::KEY_DELETED;
+    if (!n.control_hive_file.empty()) return st::CANNOT_DELETE;
     if (!n.parent) return st::ACCESS_DENIED;
     for (u32 k : n.kids)
         if (!(k & 1) || !n.made[k >> 1]->deleted) return st::CANNOT_DELETE;
@@ -1834,6 +2015,7 @@ NTSTATUS reg_delete(RegNode& n) {
 NTSTATUS reg_rename(RegNode& n, const std::u16string& name) {
     RegistryLock lk;
     if (n.deleted) return reg::KEY_DELETED;
+    if (!n.control_hive_file.empty()) return st::ACCESS_DENIED;
     if (!n.parent) return st::ACCESS_DENIED;
     if (reg_child(*n.parent, name)) return 0xC0000035;  // OBJECT_NAME_COLLISION
     // What waits below it has the old path.
@@ -2103,10 +2285,46 @@ NTSTATUS reg_app_hive(const std::string& file, std::shared_ptr<RegNode>& out) {
 bool reg_is_users(const RegNode& n) {
     if (!n.parent || !n.parent->parent || n.parent->parent->parent || upcase(n.parent->name) != u"USER") return false;
     const std::u16string name = upcase(n.name), own = upcase(g_user_sid);
-    return name == own || name == own + u"_CLASSES";
+    return name == own || name == own + u"_CLASSES" ||
+           name == u"S-1-5-19" || name == u"S-1-5-19_CLASSES" ||
+           name == u"S-1-5-20" || name == u"S-1-5-20_CLASSES";
+}
+
+NTSTATUS reg_mount_control_hive(const std::u16string& path, const std::string& file, bool create,
+                               std::shared_ptr<RegNode>& out) {
+    RegistryLock lk;
+    if (!is_control_hive(path, file)) return st::ACCESS_DENIED;
+    if (create) {
+        // RegLoadKey initializes a missing hive. For the control, only the newly created classes hive
+        // can start empty; the user's NTUSER.DAT must come from User Profile Service.
+        if (!upcase(path).ends_with(u"_CLASSES")) return st::OBJECT_NAME_NOT_FOUND;
+        const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0 && errno != EEXIST) return st::ACCESS_DENIED;
+        if (fd >= 0) {
+            const auto hive = empty_hive();
+            const bool written = pwrite(fd, hive.data(), hive.size(), 0) == static_cast<ssize_t>(hive.size());
+            ::close(fd);
+            if (!written) {
+                ::unlink(file.c_str());
+                return 0xC000007F;  // STATUS_DISK_FULL
+            }
+        }
+    }
+    bool created = false;
+    const auto status = attach_control_hive(path, file, out, created);
+    if (nt_success(status) && created) journal(kCreateKey, *out, widen(file), kControlHiveRecord, nullptr, 0);
+    return status;
+}
+
+NTSTATUS reg_unmount_control_hive(RegNode& n) {
+    RegistryLock lk;
+    if (n.control_hive_file.empty() || n.deleted) return st::ACCESS_DENIED;
+    journal(kDeleteKey, n, u"", kControlHiveRecord, nullptr, 0);
+    return detach_control_hive(n) ? st::SUCCESS : reg::KEY_DELETED;
 }
 
 void registry_init(const std::string& root, const std::u16string& user_sid) {
+    StartupSpan registry("registry-init", startup_trace_enabled());
     g_user_sid = user_sid;
     std::lock_guard lk(registry_mutex());
     g_root = make_node(u"REGISTRY", false);
@@ -2114,6 +2332,7 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     RegNode& user = ensure(*g_root, u"USER", false);
     ensure(*g_root, u"A", false);  // hives that programs keep to themselves (reg_app_hive)
     const std::string cfg = root + "/Windows/System32/config/";
+    SharedRegistry& sh = shared();
 
     auto system = mount_hive(machine, u"SYSTEM", cfg + "SYSTEM");
     mount_hive(machine, u"SOFTWARE", cfg + "SOFTWARE");
@@ -2134,27 +2353,35 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     insert_kid(*system, ccs);
 
     mount_hive(user, u".DEFAULT", cfg + "DEFAULT");
-    // Services that Windows runs as LocalService or NetworkService have the account of the system here (fix_service).
-    for (const char16_t* account : {u"S-1-5-18", u"S-1-5-19", u"S-1-5-20"}) {
-        auto k = make_node(account, true);
-        k->link = u"\\REGISTRY\\USER\\.DEFAULT";
-        insert_kid(user, k);
+    // Only LocalSystem shares .DEFAULT. The two service identities must
+    // not see each other's writes, even when bootstrapped from the same hive.
+    auto system_profile = make_node(u"S-1-5-18", true);
+    system_profile->link = u"\\REGISTRY\\USER\\.DEFAULT";
+    insert_kid(user, system_profile);
+
+    // Each profile has a separate journal namespace and classes root.
+    // The input hive is read-only. No existing .DEFAULT entries are migrated:
+    // the old shared paths did not record which principal made a write.
+    auto mount_profile = [&](const std::u16string& sid, const std::string& file) {
+        auto profile = mount_hive(user, sid, file);
+        auto classes = make_node(sid + u"_Classes", false);
+        RegNode& software = ensure(*profile, u"Software", false);
+        if (RegNode* c = reg_child(software, u"Classes")) {
+            classes->hive = c->hive;
+            classes->nk = c->nk;
+            classes->loaded = !c->hive;
+            drop_key(software, u"Classes");
+        }
+        insert_kid(user, classes);
+        auto link = make_node(u"Classes", true);
+        link->link = u"\\REGISTRY\\USER\\" + classes->name;
+        insert_kid(software, link);
+    };
+    for (const auto& [sid, account] : {std::pair{u"S-1-5-19", "LocalService"}, std::pair{u"S-1-5-20", "NetworkService"}}) {
+        const auto file = root + "/Windows/ServiceProfiles/" + account + "/NTUSER.DAT";
+        mount_profile(sid, ::access(file.c_str(), F_OK) == 0 ? file : root + "/Users/Default/NTUSER.DAT");
     }
-    // What the user has of HKEY_CLASSES_ROOT is a tree of its own, and Software\Classes a link to it. Windows reads the one and
-    // programs write to the other.
-    auto person = mount_hive(user, user_sid, root + "/Users/user/NTUSER.DAT");
-    auto mine = make_node(user_sid + u"_Classes", false);
-    RegNode& their = ensure(*person, u"Software", false);
-    if (RegNode* c = reg_child(their, u"Classes")) {
-        mine->hive = c->hive;
-        mine->nk = c->nk;
-        mine->loaded = !c->hive;
-        drop_key(their, u"Classes");
-    }
-    insert_kid(user, mine);
-    auto to_mine = make_node(u"Classes", true);
-    to_mine->link = u"\\REGISTRY\\USER\\" + mine->name;
-    insert_kid(their, to_mine);
+    mount_profile(user_sid, root + "/Users/user/NTUSER.DAT");
 
     // The user's profile, as the profile service would have registered it. The known folders are
     // found through it.
@@ -2184,23 +2411,23 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     ensure(*installer, u"Folders", false);
     ensure(ensure(ensure(*installer, u"UserData", false), u"S-1-5-18", false), u"Patches", false);
 
-    // Keep 32-bit WOW6432Node\...\CurrentVersion aligned with the 64-bit OS version/edition values
-    // (offline ESD enablement packages update the 64-bit key while leaving the 32-bit view stale
-    // or missing InstallationType).
-    {
-        RegNode* cv64 = &ensure(machine, u"SOFTWARE", false);
-        for (const char16_t* k : {u"Microsoft", u"Windows NT", u"CurrentVersion"}) cv64 = &ensure(*cv64, k, false);
-        RegNode* cv32 = &ensure(ensure(machine, u"SOFTWARE", false), u"WOW6432Node", false);
-        for (const char16_t* k : {u"Microsoft", u"Windows NT", u"CurrentVersion"}) cv32 = &ensure(*cv32, k, false);
-        for (const char16_t* name : {u"CurrentBuild", u"CurrentBuildNumber", u"CurrentMajorVersionNumber",
-                                     u"CurrentMinorVersionNumber", u"DisplayVersion", u"EditionID",
-                                     u"InstallationType", u"LCUVer", u"ProductName", u"ReleaseId", u"UBR"}) {
-            if (const RegValue* v = reg_value(*cv64, name)) {
-                std::erase_if(cv32->values, [&](auto& cur) { return same_name(cur.name, name); });
-                cv32->values.push_back(*v);
-            }
+
+#ifdef __OHOS__
+    // The loader enumerates ICD manifests in both registry views. Install the
+    // default before journal replay, so user changes still take precedence.
+    if (vulkan_available()) {
+        for (bool narrow : {false, true}) {
+            if (access((root + (narrow ? "/Windows/SysWOW64/parallelwin-vulkan.json" :
+                                         "/Windows/System32/parallelwin-vulkan.json")).c_str(), R_OK) != 0) continue;
+            RegNode* key = &ensure(machine, u"SOFTWARE", false);
+            if (narrow) key = &ensure(*key, u"WOW6432Node", false);
+            for (const char16_t* k : {u"Khronos", u"Vulkan", u"Drivers"}) key = &ensure(*key, k, false);
+            const auto* path = narrow ? u"C:\\Windows\\SysWOW64\\parallelwin-vulkan.json" :
+                                        u"C:\\Windows\\System32\\parallelwin-vulkan.json";
+            if (!reg_value(*key, path)) set_dword(*key, path, 0);
         }
     }
+#endif
 
     // Sound: our own driver (driver/audio) instead of the one that needs a sound card's.
     for (const bool narrow : {false, true}) {  // the second for 32-bit programs
@@ -2214,19 +2441,162 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
         });
     }
     // Windows would send who reads the drivers' names in system.ini to the registry.
-    SharedRegistry& sh = shared();
-    const bool first_hint = sh.session_start == ~0ull;
-    if (first_hint) {
-        const std::string ini = root + "/Windows/system.ini";
-        if (access(ini.c_str(), F_OK) != 0) {
-            if (FILE* f = fopen(ini.c_str(), "we")) {
-                fputs("[drivers]\r\nwave=pntaudio.dll\r\ntimer=timer.drv\r\n", f);
-                for (const char* section : {"mci", "mci32"})
-                    fprintf(f, "\r\n[%s]\r\nAVIVideo=mciavi32.dll\r\nMPEGVideo=mciqtz32.dll\r\nSequencer=mciseq.dll\r\nWaveAudio=mciwave.dll\r\n", section);
-                fclose(f);
-            }
+    const std::string ini = root + "/Windows/system.ini";
+    if (access(ini.c_str(), F_OK) != 0) {
+        if (FILE* f = fopen(ini.c_str(), "we")) {
+            fputs("[drivers]\r\nwave=pntaudio.dll\r\ntimer=timer.drv\r\n", f);
+            for (const char* section : {"mci", "mci32"})
+                fprintf(f, "\r\n[%s]\r\nAVIVideo=mciavi32.dll\r\nMPEGVideo=mciqtz32.dll\r\nSequencer=mciseq.dll\r\nWaveAudio=mciwave.dll\r\n", section);
+            fclose(f);
         }
     }
+
+    // What the Notepad app of the Store would have registered: "Text Document" in the menu New, and the
+    // name of the type.
+    RegNode* classes = &machine;
+    for (const char16_t* k : {u"SOFTWARE", u"Classes"}) classes = &ensure(*classes, k, false);
+    RegNode& fresh = ensure(ensure(*classes, u".txt", false), u"ShellNew", false);
+    set_sz(fresh, u"ItemName", u"@%SystemRoot%\\system32\\notepad.exe,-470", reg::REG_EXPAND_SZ);
+    set_sz(fresh, u"NullFile", u"");
+    RegNode& text = ensure(*classes, u"txtfilelegacy", false);
+    set_sz(text, u"", u"Text Document");
+    set_sz(text, u"FriendlyTypeName", u"@%SystemRoot%\\system32\\notepad.exe,-469", reg::REG_EXPAND_SZ);
+    set_sz(ensure(text, u"DefaultIcon", false), u"", u"%SystemRoot%\\system32\\imageres.dll,-102", reg::REG_EXPAND_SZ);
+    set_sz(ensure(ensure(ensure(text, u"shell", false), u"open", false), u"command", false), u"", u"%SystemRoot%\\system32\\notepad.exe \"%1\"",
+           reg::REG_EXPAND_SZ);
+
+    // Many packages for x64 and ARM64 have parts for 32-bit programs. Without Windows' 32-bit part
+    // our shell finds a way around them (shell/packages.cpp).
+    if (RegNode* package = reg_child(*classes, u"Msi.Package"))
+        set_sz(ensure(ensure(ensure(*package, u"shell", false), u"Open", false), u"command", false), u"",
+               u"\"%SystemRoot%\\System32\\pntshell.exe\" msi \"%1\" %*", reg::REG_EXPAND_SZ);
+
+    // Every file can go to Android's programs, from its menu. What no program here opens goes there right away.
+    auto text_of = [](Text t) { return text_in(g_config.lcid, t); };
+    auto to_android = [&](RegNode& type, const char16_t* key, const char16_t* verb, const char16_t* title) -> RegNode& {
+        RegNode& shell = ensure(type, u"shell", false);
+        RegNode& v = ensure(shell, key, false);
+        if (title) set_sz(v, u"MUIVerb", title);
+        set_sz(ensure(v, u"command", false), u"",
+               std::u16string(u"\"C:\\Windows\\System32\\pntshell.exe\" android ") + verb + u" \"%1\"");
+        return shell;
+    };
+    RegNode& all = ensure(*classes, u"*", false);
+    to_android(all, u"PocketNT.Open", u"open", text_of(Text::OpenAndroid));
+    to_android(all, u"PocketNT.Share", u"share", text_of(Text::ShareAndroid));
+    const std::u16string ours = u"\"C:\\Windows\\System32\\pntshell.exe\" ";
+    auto command = [&](RegNode& verb, const char16_t* does) {
+        RegNode& c = ensure(verb, u"command", false);
+        drop_value(c, u"DelegateExecute");
+        set_sz(c, u"", ours + does + u" \"%1\"");
+    };
+    // The account is an administrator, and so is all that it starts. Some programs refuse to run as one.
+    RegNode& less = ensure(ensure(ensure(*classes, u"exefile", false), u"shell", false), u"PocketNT.User", false);
+    set_sz(less, u"MUIVerb", text_of(Text::NoAdmin));
+    command(less, u"user");
+    // "Pin to Start": Windows' own is for its Start menu, which does not run here.
+    for (const char16_t* type : {u"exefile", u"lnkfile", u"Folder"}) {
+        RegNode& t = ensure(*classes, type, false);
+        drop_key(ensure(ensure(t, u"shellex", false), u"ContextMenuHandlers", false), u"PintoStartScreen");
+        RegNode& pin = ensure(ensure(t, u"shell", false), u"PocketNT.Pin", false);
+        set_sz(pin, u"MUIVerb", u"@%SystemRoot%\\system32\\shell32.dll,-51606", reg::REG_EXPAND_SZ);
+        command(pin, u"pin");
+    }
+    // What no program of the image opens, our shell finds one for (shell/files.cpp), or Android has it.
+    RegNode& unknown = ensure(ensure(*classes, u"Unknown", false), u"shell", false);
+    RegNode& open = ensure(unknown, u"PocketNT.File", false);
+    set_sz(open, u"MUIVerb", text_of(Text::Open));
+    command(open, u"open");
+    set_sz(unknown, u"", u"PocketNT.File");
+    command(ensure(unknown, u"Open", false), u"open");
+    // Links, too: Windows asks which program is to open them when more than one has registered for them since the last choice.
+    // Those that ask for "open" by name need it there, too: it has "openas" alone.
+    for (const char16_t* verb : {u"openas", u"open"}) command(ensure(ensure(ensure(*classes, u"AllProtocols", false), u"shell", false), verb, false), u"open");
+    // "Open with": Windows' own is made of XAML, and ends at once.
+    RegNode& every = ensure(all, u"shell", false);
+    for (RegNode* shell : {&unknown, &every}) {
+        RegNode& with = ensure(*shell, u"openas", false);
+        set_sz(with, u"", u"@%SystemRoot%\\system32\\shell32.dll,-5376", reg::REG_EXPAND_SZ);
+        set_sz(with, u"MultiSelectModel", u"Single");
+        command(with, u"with");
+    }
+    drop_key(ensure(ensure(all, u"shellex", false), u"ContextMenuHandlers", false), u"Open With");
+    // These have a type with a program that is not in the image, such as Media Player, or with none at all: then the
+    // first verb there is would run, which is to print a picture.
+    StartupSpan associations("registry-associations", startup_services_enabled());
+    RegNode& kinds = ensure(*classes, u"SystemFileAssociations", false);
+    const bool viewer = program_there(u"\"%ProgramFiles%\\Windows Photo Viewer\\PhotoViewer.dll\"");
+    std::set<std::u16string> gone;
+    for (const char16_t* ext : {u".jpg", u".jpeg", u".jpe", u".jfif", u".png", u".gif", u".bmp", u".dib", u".ico", u".tif", u".tiff", u".wdp", u".jxr",
+                                u".svg", u".heic", u".avif", u".webp", u".mp4", u".m4v", u".mp4v", u".mov", u".mkv", u".avi", u".wmv", u".asf", u".mpg",
+                                u".mpeg", u".mpe", u".m2v", u".mod", u".vob", u".ts", u".tts", u".m2t", u".m2ts", u".mts", u".3gp", u".3gpp", u".3g2",
+                                u".webm", u".mp3", u".mp2", u".m4a", u".aac", u".adt", u".adts", u".flac", u".wav", u".wma", u".aif", u".aiff", u".aifc",
+                                u".au", u".snd", u".mid", u".midi", u".rmi", u".mka", u".ogg", u".oga", u".opus", u".m3u", u".m3u8", u".wpl", u".zpl",
+                                u".htm", u".html", u".xhtml", u".xht", u".shtml", u".mht", u".mhtml", u".pdf", u".rtf", u".xml", u".ini", u".inf", u".log"}) {
+        RegNode* e = reg_child(*classes, ext);
+        const std::u16string id = e ? sz_of(*e, u"") : u"";
+        RegNode* type = id.empty() ? nullptr : reg_child(*classes, id);
+        if (!type) continue;
+        RegNode& shell = ensure(*type, u"shell", false);
+        RegNode& verb = ensure(shell, u"open", false);
+        RegNode& how = ensure(verb, u"command", false);
+        const std::u16string now = sz_of(how, u"");
+        const bool photo = upcase(now).find(u"PHOTOVIEWER.DLL") != std::u16string::npos;  // by way of rundll32
+        if (reg_value(how, u"DelegateExecute") ? now.empty() : photo ? viewer : program_there(now)) continue;
+        // The type of a program that is not there, such as Media Player: as long as it is known, Windows asks which one to use.
+        if (!now.empty()) {
+            RegNode& mine = ensure(*classes, std::u16string(u"PocketNT") + ext, false);
+            for (const char16_t* v : {u"", u"FriendlyTypeName"}) set_sz(mine, v, sz_of(*type, v), reg::REG_EXPAND_SZ);
+            if (RegNode* icon = reg_child(*type, u"DefaultIcon")) set_sz(ensure(mine, u"DefaultIcon", false), u"", sz_of(*icon, u""), reg::REG_EXPAND_SZ);
+            command(ensure(ensure(mine, u"shell", false), u"open", false), u"open");
+            set_sz(*e, u"", mine.name);
+            drop_key(*e, u"OpenWithProgIds");
+            if (upcase(id).starts_with(u"WMP11.")) gone.insert(id);
+            continue;
+        }
+    }
+    // "Set as desktop background" asks Explorer's desktop, which does not run here.
+    for (const char16_t* ext : {u".jpg", u".jpeg", u".jpe", u".jfif", u".png", u".gif", u".bmp", u".dib", u".tif", u".tiff", u".wdp"})
+        if (RegNode* kind = reg_child(kinds, ext))
+            if (RegNode* shell = reg_child(*kind, u"shell"))
+                if (RegNode* verb = reg_child(*shell, u"setdesktopwallpaper")) command(*verb, u"background");
+    // Printing pictures is Photo Viewer's, too.
+    if (!viewer) drop_key(ensure(ensure(kinds, u"image", false), u"shell", false), u"print");
+    associations.finish();
+    // The Settings app needs the app platform. Its links open what the Control Panel has for them, or the menu of PocketNT.
+    RegNode& settings = ensure(*classes, u"ms-settings", false);
+    set_sz(settings, u"URL Protocol", u"");
+    RegNode& link = ensure(ensure(settings, u"shell", false), u"open", false);
+    reg_load(link);
+    link.values.clear();
+    command(link, u"settings");
+    for (const char16_t* v : {u"Display", u"Personalize"}) {
+        RegNode& item = ensure(ensure(ensure(*classes, u"DesktopBackground", false), u"Shell", false), v, false);
+        RegNode& c = ensure(item, u"command", false);
+        drop_value(item, u"SettingsUri");
+        drop_value(c, u"DelegateExecute");
+        set_sz(c, u"", ours + u"settings " + (v[0] == u'D' ? u"ms-settings:display" : u"ms-settings:personalization"));
+    }
+    to_android(ensure(*classes, u"mailto", false), u"open", u"open", nullptr);
+    set_sz(ensure(*classes, u"mailto", false), u"URL Protocol", u"");
+    // Edge's own setup, which does this, has not run. With it, "msedge" starts it from Win+R and from scripts.
+    const std::u16string edge_at = u"C:\\Program Files (x86)\\Microsoft\\Edge\\Application";
+    const auto apps = split(u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths");
+    if (RegNode* paths = nullptr; nt_success(walk(apps, apps.size(), false, paths)) && !reg_child(*paths, u"msedge.exe") && program_there(u"\"" + edge_at + u"\\msedge.exe\"")) {
+        RegNode& n = ensure(*paths, u"msedge.exe", false);
+        set_sz(n, u"", edge_at + u"\\msedge.exe");
+        set_sz(n, u"Path", edge_at);
+    }
+    // The web's pages go to Edge, to another browser that is there, or to Android's. The image has nothing for them.
+    for (const char16_t* scheme : {u"http", u"https"}) {
+        set_sz(ensure(*classes, scheme, false), u"URL Protocol", u"");
+        RegNode& verb = ensure(ensure(ensure(*classes, scheme, false), u"shell", false), u"open", false);
+        const std::u16string now = sz_of(ensure(verb, u"command", false), u"");
+        if (now.empty() || !program_there(now)) command(verb, u"open");
+    }
+    // A program that opens one does not come to these: for as long as nobody chose a browser, Windows takes the type of
+    // all protocols, where its own "Open with" is, made of XAML.
+    command(ensure(ensure(ensure(*classes, u"AllProtocols", false), u"shell", false), u"openas", false), u"open");
 
     // The image's own name is the one of the machine it was made on.
     for (const char16_t* k : {u"ComputerName", u"ActiveComputerName"}) {
@@ -2363,7 +2733,9 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
         return;
     }
     if (first) sh.session_start = sh.end = static_cast<u64>(lseek(g_journal, 0, SEEK_END));
+    StartupSpan journal_time("registry-journal", startup_trace_enabled());
     replay();
+    journal_time.finish();
     sh.lock.unlock();
     if (first) {
         leave_temporary_profile(root);

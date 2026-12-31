@@ -130,6 +130,13 @@ void set_priority_class(int pid, u8 cls) {
     for (int tid : host_thread_ids(pid)) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), cls == 1 ? kNiceIdle : cls == 5 ? kNiceBelow : 0);
 }
 
+// The extended form of ProcessBasicInformation includes the same type
+// and guest architecture as ProcessProtectionInformation and ProcessWow64Information.
+static u32 process_basic_flags(u8 protection, bool wow64) {
+    const u8 type = protection & 7;
+    return (type == 1 || type == 2 ? 1u : 0u) | (wow64 ? 2u : 0u);
+}
+
 static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32* ret) {
     std::unique_lock lk(wait_mutex());
     u32 status = p.status();
@@ -149,7 +156,7 @@ static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32*
                     u64 Size;
                     decltype(pbi) BasicInfo;
                     u32 Flags, pad;
-                } ext{0x40, pbi, 0, 0};
+                } ext{0x40, pbi, process_basic_flags(p.cell ? p.cell->protection : 0, runs_x86(p.image)), 0};
                 return put_fixed(buf, len, ret, ext);
             }
             return put_fixed(buf, len, ret, pbi);
@@ -177,9 +184,6 @@ static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32*
         case 0x21: return put_fixed<u32>(buf, len, ret, 2);  // ProcessIoPriority: normal
         case 0x22: return put_fixed<u32>(buf, len, ret, 0x0A);  // ProcessExecuteFlags: NX enabled, permanent
         case 0x27: return put_fixed<u32>(buf, len, ret, 5);  // ProcessPagePriority: normal
-        case 0x31: return put_fixed<u64>(buf, len, ret, 0);  // ProcessConsoleHostProcess
-        case 0x4B: return put_fixed<u32>(buf, len, ret, 0);  // ProcessSubsystemInformation: SubsystemInformationTypeWin32
-        case 0x5C: return put_fixed<u32>(buf, len, ret, 0);  // ProcessUptimeInformation-ish (matches self)
         case 0x3D: return put_fixed<u8>(buf, len, ret, p.cell ? p.cell->protection : 0);
         case 0x34: {
             if (len < 8) return st::INFO_LENGTH_MISMATCH;
@@ -245,7 +249,131 @@ static NTSTATUS query_runs_file(Call& c) {
     return st::SUCCESS;
 }
 
+// PROCESSINFOCLASS values are shared by the ARM64 and WoW64 entry points.
+constexpr u32 ProcessWindowInformation = 50;
+constexpr u32 ProcessTelemetryIdInformation = 64;
+constexpr u32 ProcessUptimeInformation = 88;
+constexpr u32 ProcessSequenceNumber = 92;
+
+// ProcessTelemetryIdInformation, followed by a SID and NUL-terminated UTF-16
+// strings. Offsets are relative to the header. The guest has no package
+// identity for these desktop processes, so the two package offsets stay zero.
+struct ProcessTelemetry {
+    u32 size, pid;
+    u64 key, created, interrupt, unbiased, sequence, session_created;
+    u32 session, boot, checksum, stamp;
+    u32 sid, path, package, app, command;
+};
+static_assert(sizeof(ProcessTelemetry) == 96);
+
+// PROCESS_WINDOW_INFORMATION has an inline, counted title (not a pointer
+// or a mutable HWND caption). The first WCHAR sits at byte six.
+static NTSTATUS query_startup_window(const ke::ProcessStartup& startup, u64 buf, u32 len, u32* ret) {
+    const u32 bytes = static_cast<u32>(std::min<size_t>(startup.title.size(), 0x7FFF) * sizeof(char16_t));
+    if (ret) *ret = 6 + bytes;
+    if (len < 6 + bytes) return st::INFO_LENGTH_MISMATCH;
+    *gp<u32>(buf) = startup.flags;
+    *gp<u16>(buf + 4) = static_cast<u16>(bytes);
+    if (bytes) std::memcpy(gp<void>(buf + 6), startup.title.data(), bytes);
+    return st::SUCCESS;
+}
+
+static NTSTATUS query_uptime(const ke::Cell& data, u64 buf, u32 len, u32* ret) {
+    struct {
+        u64 interrupt, unbiased, end, elapsed, running, suspended;
+        u32 flags, reserved;
+    } info{};
+    static_assert(sizeof(info) == 56);
+    const auto& startup = *data.startup;
+    info.unbiased = unbiased_time_100ns();
+    info.interrupt = interrupt_time_100ns();
+    info.end = startup.ended;
+    const u64 boot = ke::boot_time();
+    const u64 created = data.created > boot ? data.created - boot : 0;
+    const u64 end = info.end ? info.end : info.interrupt;
+    const u64 awake = info.end ? startup.end_unbiased : info.unbiased;
+    info.elapsed = end - std::min(end, created);
+    const u64 active = std::min(info.elapsed, awake - std::min(awake, data.unbiased));
+    // Before the initial resume the whole process waits. A later suspension
+    // of an individual thread is not a suspension of the whole process.
+    const u64 waiting = startup.wait_started ? awake - std::min(awake, startup.wait_started) : 0;
+    info.suspended = std::min(active, startup.waited + waiting);
+    info.running = active - info.suspended;
+    if (info.end) info.flags = 1u << 9;  // Terminated. No hang or ghost monitor.
+    return put_fixed(buf, len, ret, info);
+}
+
+static NTSTATUS query_process_identity(Call& c) {
+    auto p = process_ref();
+    if (const u64 h = c.arg(0); h != kCurrentProcess) {
+        NTSTATUS s;
+        p = ref_as<Process>(h, ObjType::Process, s);
+        if (!p) return s;
+        HandleEntry e;
+        if (!handles().entry(h, e) || e.obj != p) return st::INVALID_HANDLE;
+        static constexpr u32 mapping[] = {0x20410, 0x20BEA, 0x121000, 0x1FFFFF};
+        // PROCESS_QUERY_INFORMATION or PROCESS_QUERY_LIMITED_INFORMATION
+        if (!(e.access & 0x02000000) && !(generic_rights(e.access, mapping) & 0x1400)) return st::ACCESS_DENIED;
+    }
+    if (!p->cell) return st::NOT_SUPPORTED;
+    const u64 buf = c.arg(2);
+    const u32 len = c.arg32(3);
+    auto& vm = AddressSpace::get();
+    if ((len && !vm.writable(buf, len)) || (c.arg(4) && !vm.writable(c.arg(4), 4))) return st::ACCESS_VIOLATION;
+    auto* ret = out_ptr<u32>(c.arg(4));
+    if (c.arg32(1) == ProcessSequenceNumber) return put_fixed(buf, len, ret, p->cell->sequence);
+
+    const auto& data = *p->cell;
+    if (c.arg32(1) == ProcessWindowInformation || c.arg32(1) == ProcessUptimeInformation) {
+        ke::Guard guard;
+        if (!data.startup) return st::NOT_SUPPORTED;
+        if (c.arg32(1) == ProcessWindowInformation) return query_startup_window(*data.startup, buf, len, ret);
+        return query_uptime(data, buf, len, ret);
+    }
+    const u64 boot = ke::boot_time();
+    ProcessTelemetry info{};
+    info.size = sizeof(info);
+    info.pid = static_cast<u32>(p->pid);
+    // A new desktop session is a new guest boot, independent of host uptime.
+    info.boot = static_cast<u32>(win32k::session_id());
+    info.sequence = data.sequence;
+    info.key = (u64(info.boot) << 48) | info.sequence;
+    info.created = data.created;
+    info.interrupt = data.created > boot ? data.created - boot : 0;
+    info.unbiased = data.unbiased;
+    info.session_created = data.session_created;
+    info.session = p->session;
+    info.checksum = p->image.CheckSum;
+    info.stamp = data.timestamp;
+
+    const auto path = device_path(p->image_path);
+    const auto& command = p->command_line;
+    const auto token = p.get() == &process() ? process_token() : make_token(data.token);
+    alignas(4) u8 sid[kSecurityMaxSidSize]{};
+    const u32 bytes = write_token_user_sid(reinterpret_cast<u64>(sid), *token);
+    info.sid = sizeof(info);
+    info.path = info.sid + bytes;
+    info.command = info.path + static_cast<u32>((path.size() + 1) * 2);
+    const u32 need = info.command + static_cast<u32>((command.size() + 1) * 2);
+    if (len < need) {
+        if (ret) *ret = need;
+        return st::INFO_LENGTH_MISMATCH;
+    }
+    std::memcpy(gp<void>(buf), &info, sizeof info);
+    std::memcpy(gp<void>(buf + info.sid), sid, bytes);
+    std::memcpy(gp<void>(buf + info.path), path.c_str(), info.command - info.path);
+    std::memcpy(gp<void>(buf + info.command), command.c_str(), need - info.command);
+    if (ret) *ret = need;
+    return st::SUCCESS;
+}
+
 NTSYS(NtQueryInformationProcess) {
+    switch (c.arg32(1)) {
+        case ProcessWindowInformation:
+        case ProcessTelemetryIdInformation:
+        case ProcessUptimeInformation:
+        case ProcessSequenceNumber: return query_process_identity(c);
+    }
     if (const u32 cls = c.arg32(1); cls == 7 || cls == 0x1E || cls == 0x1F) return query_debugger(c, cls);
     if (c.arg32(1) == 0x2C) return query_runs_file(c);
     if (auto rp = remote_process(c.arg(0))) return query_remote_process(*rp, c.arg32(1), c.arg(2), c.arg32(3), out_ptr<u32>(c.arg(4)));
@@ -270,7 +398,7 @@ NTSYS(NtQueryInformationProcess) {
                     u64 Size;
                     decltype(pbi) BasicInfo;
                     u32 Flags, pad;
-                } ext{0x40, pbi, 0, 0};
+                } ext{0x40, pbi, process_basic_flags(p.protection, g_wow), 0};
                 return put_fixed(buf, len, ret, ext);
             }
             return put_fixed(buf, len, ret, pbi);
@@ -357,9 +485,7 @@ NTSYS(NtQueryInformationProcess) {
             *gp<u16>(buf) = 0;
             return st::SUCCESS;
         case 0x31: return put_fixed<u64>(buf, len, ret, 0);         // ProcessConsoleHostProcess
-        case 0x2D: return put_fixed<u32>(buf, len, ret, 0);         // ProcessCookie-like flags (ProcessTlsInformation etc.)
-        case 0x58: return put_fixed<u32>(buf, len, ret, 0);         // ProcessEnableReadWriteVmLogging
-        case 0x5C: return put_fixed<u32>(buf, len, ret, 0);         // ProcessUptimeInformation-ish
+        case 0x2D: return put_fixed<u32>(buf, len, ret, 0);         // ProcessAffinityUpdateMode
         case 0x4B: return put_fixed<u32>(buf, len, ret, 0);         // ProcessSubsystemInformation: SubsystemInformationTypeWin32
     }
     PN_INFO("[process] NtQueryInformationProcess class 0x%x not supported", cls);
@@ -406,24 +532,33 @@ static NTSTATUS replace_tls(u64 buf, u32 len) {
     return st::SUCCESS;
 }
 
-// ProcessThreadStackAllocation {ReserveSize, ZeroBits, StackBase}, in its longer form behind {PreferredNode, Reserved[3]}: room for a
-// stack, which the caller makes usable itself. StackBase is what it gets.
-static NTSTATUS reserve_stack(u64 buf, u32 len) {
-    if (len != 0x18 && len != 0x28) return st::INFO_LENGTH_MISMATCH;
-    const u64 info = buf + len - 0x18;
-    u64 base = 0, size = *gp<u64>(info);
-    AddressSpace::Placement where;
-    where.zero_bits = *gp<u64>(info + 8);
-    if (g_wow) where.highest = highest_x86_address(process().image);  // wow64.dll cuts what it hands on to 32 bits
-    const NTSTATUS s = AddressSpace::get().allocate(base, size, MEM_RESERVE, PAGE_READWRITE, where);
-    PN_TRACE("    stack %llx, %llx bytes", static_cast<unsigned long long>(base), static_cast<unsigned long long>(size));
-    if (nt_success(s)) *gp<u64>(info + 16) = base;
-    return s;
+// ProcessThreadStackAllocation. RtlCreateUserStack first reserves a distinct
+// range, then commits the top and guard pages with NtAllocateVirtualMemory.
+static NTSTATUS reserve_user_stack(u64 target, u64 info, u32 size) {
+    if (!is_self_process(target)) return remote_process(target) ? st::NOT_SUPPORTED : st::INVALID_HANDLE;
+    // PROCESS_STACK_ALLOCATION_INFORMATION[_EX]. The extended form has a
+    // 16-byte NUMA prefix. This guest exposes a single memory node.
+    const bool narrow = g_wow && (size == 12 || size == 28);
+    const u32 word = narrow ? 4 : 8;
+    if (size != 3 * word && size != 16 + 3 * word) return st::INFO_LENGTH_MISMATCH;
+    auto& as = AddressSpace::get();
+    if (!as.readable(info, size)) return st::ACCESS_VIOLATION;
+    const u64 data = info + size - 3 * word, result = data + 2 * word;
+    if (!as.writable(result, word)) return st::ACCESS_VIOLATION;
+    u64 reserve = 0, base = 0;
+    VmPlacement where;
+    std::memcpy(&reserve, gp<void>(data), word);
+    std::memcpy(&where.zero_bits, gp<void>(data + word), word);
+    if (!reserve || reserve > as.limit()) return st::INVALID_PARAMETER;
+    if (g_wow) where.highest = highest_x86_address(process().image);
+    NTSTATUS status = as.allocate(base, reserve, MEM_RESERVE, PAGE_READWRITE, where);
+    if (nt_success(status)) std::memcpy(gp<void>(result), &base, word);
+    return status;
 }
 
 NTSYS(NtSetInformationProcess) {
+    if (c.arg32(1) == 0x29) return reserve_user_stack(c.arg(0), c.arg(2), c.arg32(3));
     if (c.arg32(1) == 0x23 && is_self_process(c.arg(0))) return replace_tls(c.arg(2), c.arg32(3));
-    if (c.arg32(1) == 0x29 && is_self_process(c.arg(0))) return reserve_stack(c.arg(2), c.arg32(3));
     // ProcessPriorityClass {Foreground u8, PriorityClass u8} and ProcessPriorityClassEx {valid u16: 2 the class,
     // PriorityClass u8, Foreground u8}
     if (const bool ex = c.arg32(1) == 0x6C; (ex && c.arg32(3) >= 4) || (c.arg32(1) == 0x12 && c.arg32(3) >= 2)) {
@@ -523,13 +658,41 @@ NTSYS(NtQueryInformationThread) {
         case 0x12: return put_fixed<u32>(buf, len, ret, 0);  // ThreadBreakOnTermination
         case 0x16: return put_fixed<u32>(buf, len, ret, 2);  // ThreadIoPriority: normal
         case 0x18: return put_fixed<u32>(buf, len, ret, 5);  // ThreadPagePriority: normal
-        case 0x1A: {  // ThreadTebInformation {to, offset:32, bytes:32}: a piece of the thread's TEB, or of the 32-bit one behind it
+        case 0x1A:    // ThreadTebInformation
+        case 0x3A: {  // ThreadTebInformationAtomic
+            // THREAD_TEB_INFORMATION {destination, offset:32, bytes:32}. The
+            // WOW64 TEB follows the native one in the same allocation.
             if (len != 16) return st::INFO_LENGTH_MISMATCH;
+            const bool atomic = cls == 0x3A;
+            if (atomic && c.arg(0) != kCurrentThread) {
+                constexpr u32 context_rights = 0x8 | 0x10;  // THREAD_GET_CONTEXT | THREAD_SET_CONTEXT
+                HandleEntry entry;
+                if (!handles().entry(c.arg(0), entry) || entry.obj != th) return st::INVALID_HANDLE;
+                if ((entry.access & context_rights) != context_rights) return st::ACCESS_DENIED;
+            }
+            if (th->remote) return st::INVALID_PARAMETER;
+            if (!th->teb) return st::THREAD_IS_TERMINATING;
             const u64 to = *gp<u64>(buf), at = *gp<u32>(buf + 8), n = *gp<u32>(buf + 12);
-            if (th->remote || at + n > (g_wow ? 0x3000 : 0x2000)) return st::INVALID_PARAMETER;
-            std::lock_guard lk(wait_mutex());
-            if (!AddressSpace::get().writable(to, n) || !AddressSpace::get().readable(th->teb + at, n)) return st::ACCESS_VIOLATION;
-            std::memcpy(gp<void>(to), gp<void>(th->teb + at), n);
+            if (at + n > (g_wow ? 0x3000 : 0x2000)) return st::INVALID_PARAMETER;
+            if (atomic && (!n || n > 8 || (n & (n - 1)) || (at & (n - 1)))) return st::INVALID_PARAMETER;
+            const u64 from = th->teb + at;
+            if (!AddressSpace::get().writable(to, n) || !AddressSpace::get().readable(from, n)) return st::ACCESS_VIOLATION;
+            if (atomic) {
+                // Load a single aligned value while the target is running.
+                // The caller's result buffer need not share that alignment.
+                const auto copy = [to](const auto* source) {
+                    const auto value = __atomic_load_n(source, __ATOMIC_RELAXED);
+                    std::memcpy(gp<void>(to), &value, sizeof(value));
+                };
+                switch (n) {
+                    case 1: copy(gp<u8>(from)); break;
+                    case 2: copy(gp<u16>(from)); break;
+                    case 4: copy(gp<u32>(from)); break;
+                    case 8: copy(gp<u64>(from)); break;
+                }
+            } else {
+                std::memmove(gp<void>(to), gp<void>(from), n);
+            }
             if (ret) *ret = 16;
             return st::SUCCESS;
         }
@@ -638,32 +801,44 @@ NTSYS(NtSetInformationThread) {
 
 // ---- contexts and exceptions ----------------------------------------------------------------
 
-static void load_context(Call& c, u64 from) {
-    read_context(c.uc, from);
+static void load_context(Call& c, const Context& ctx) {
+    context_to_uc(ctx, c.uc);
+    // x18 is the TEB and belongs to the kernel: no context a thread loads can change it.
+    if (c.th) c.uc->uc_mcontext.regs[18] = c.th->teb;
     c.replaced = true;
 }
 
 NTSYS(NtContinue) {
-    const bool test_alert = c.arg(1) & 1;
-    load_context(c, c.arg(0));
-    if (test_alert) deliver_apc(c.uc, uc_result(c.uc));
+    Context ctx;
+    std::memcpy(&ctx, gp<void>(c.arg(0)), sizeof(ctx));
+    bool test_alert = c.arg(1) & 1;
+    load_context(c, ctx);
+    if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.X[0]));
     return st::SUCCESS;
 }
 
 NTSYS(NtContinueEx) {
-    const u64 arg = c.arg(1);
+    Context ctx;
+    std::memcpy(&ctx, gp<void>(c.arg(0)), sizeof(ctx));
+    u64 arg = c.arg(1);
     // A small value is a BOOLEAN TestAlert; otherwise a KCONTINUE_ARGUMENT {Type, Flags}.
-    const bool test_alert = arg < 0x10000 ? (arg & 1) : (*gp<u32>(arg + 4) & 1);
-    load_context(c, c.arg(0));
-    if (test_alert) deliver_apc(c.uc, uc_result(c.uc));
+    bool test_alert = arg < 0x10000 ? (arg & 1) : (*gp<u32>(arg + 4) & 1);
+    load_context(c, ctx);
+    if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.X[0]));
     return st::SUCCESS;
 }
 
 NTSYS(NtRaiseException) {
     ExceptionRecord rec;
     std::memcpy(&rec, gp<void>(c.arg(0)), sizeof(rec));
-    const u64 ctx = c.arg(1);
+    Context ctx;
+    std::memcpy(&ctx, gp<void>(c.arg(1)), sizeof(ctx));
     bool first_chance = c.flag(2);
+    // Prism can re-raise a translated fault with the application PC, SP
+    // and registers but no selection mask. Dispatch from that context:
+    // ntdll skips application handlers on the emulator's private stack.
+    if (first_chance && g_ec && !ctx.ContextFlags && ctx.Pc && ctx.Sp && !ec_native(ctx.Pc))
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT_X64;
     if (g_ec && rec.ExceptionCode == 0x40000038) rec.ExceptionCode = 0x80000003;  // STATUS_EMULATION_BREAKPOINT
     if (!first_chance) {
         const u64 pc = static_cast<u64>(rec.ExceptionAddress);
@@ -709,7 +884,10 @@ NTSYS(NtGetContextThread) {
         std::memcpy(out, &cur, sizeof(cur));
         return st::SUCCESS;
     }
-    write_context(c.uc, c.arg(1), flags, st::SUCCESS);  // what the caller sees after the call returns
+    context_from_uc(c.uc, cur);
+    cur.X[0] = st::SUCCESS;  // what the caller sees after the call returns
+    cur.ContextFlags = flags;
+    std::memcpy(out, &cur, sizeof(cur));
     return st::SUCCESS;
 }
 
@@ -718,12 +896,10 @@ NTSYS(NtSetContextThread) {
     auto th = thread_of(c, c.arg(0), s);
     if (!th) return s;
     if (th->remote) return st::NOT_SUPPORTED;
-    if (th.get() != c.th) {
-        Context ctx;
-        std::memcpy(&ctx, gp<void>(c.arg(1)), sizeof(ctx));
-        return set_thread_context(*th, ctx);
-    }
-    load_context(c, c.arg(1));
+    Context ctx;
+    std::memcpy(&ctx, gp<void>(c.arg(1)), sizeof(ctx));
+    if (th.get() != c.th) return set_thread_context(*th, ctx);
+    load_context(c, ctx);
     return st::SUCCESS;
 }
 
@@ -801,15 +977,13 @@ NTSYS(NtTerminateThread) {
 
 // ---- thread creation and APCs ---------------------------------------------------------------
 
-constexpr u32 THREAD_CREATE_FLAGS_CREATE_SUSPENDED = 0x1;
-
 NTSYS(NtCreateThreadEx) {
     if (!is_self_process(c.arg(3))) return st::NOT_SUPPORTED;
     u64 start = c.arg(4), param = c.arg(5);
     u32 flags = c.arg32(6);
     u64 reserve = c.arg(9);
     std::shared_ptr<Thread> th;
-    NTSTATUS s = create_thread(start, param, flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED, reserve, c.arg(8), th);
+    NTSTATUS s = create_thread(start, param, flags, reserve, c.arg(8), th);
     if (!nt_success(s)) return s;
     put_word(c.arg(0), handles().insert(th, c.arg32(1) ? c.arg32(1) : 0x1FFFFF, handle_attributes(c.arg(2))));
     // PS_ATTRIBUTE_LIST: report the client id and TEB when asked.

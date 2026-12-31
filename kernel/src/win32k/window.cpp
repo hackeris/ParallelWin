@@ -1,8 +1,10 @@
 // Window objects: creation, the window tree, position, visibility, destruction.
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
 #include "../boot.hpp"
+#include "../explorer_startup.hpp"
 #include "../image.hpp"
 #include "../log.hpp"
 #include "../nls.hpp"
@@ -218,7 +220,10 @@ void bury(Window* w) {
     handle_free(h);
     scroll_forget(h);
     w->cls->windows--;
-    if (w->surf) shm_free(reinterpret_cast<u64>(w->surf));
+    if (w->surf) {
+        display().direct.forget(w->surf);
+        shm_free(reinterpret_cast<u64>(w->surf));
+    }
     w->surf = nullptr;
     if (w->over) shm_free(reinterpret_cast<u64>(w->over));
     w->over = nullptr;
@@ -442,13 +447,23 @@ MinMaxInfo min_max_info(Call& c, Window* w) {
 
 // ---- surfaces and z-order -----------------------------------------------------------------
 
+Point window_surface_size(const Window* top) {
+    return {std::clamp(top->rect().width(), 1, 8192), std::clamp(top->rect().height(), 1, 8192)};
+}
+
 void ensure_surface(Window* t) {
-    i32 cx = std::max(t->rect().width(), 1), cy = std::max(t->rect().height(), 1);
-    cx = std::min(cx, 8192);
-    cy = std::min(cy, 8192);
+    const auto [cx, cy] = window_surface_size(t);
     if (t->surf && t->surf_w == cx && t->surf_h == cy) return;
+    if (t->surf) restore_client(t->surf);
+    const bool trace = startup_counting();
+    char detail[96]{};
+    if (trace) std::snprintf(detail, sizeof(detail), "hwnd=0x%llx %dx%d->%dx%d %s",
+                             static_cast<unsigned long long>(t->hwnd), t->surf_w, t->surf_h, cx, cy,
+                             t->visible() ? "visible" : "hidden");
+    StartupSpan reserve("gdi-window-surface-alloc", trace, detail);
     auto* n = gp<u32>(shm_alloc(u64(cx) * u64(cy) * 4));
-    // New memory is zeros already, and takes no room until somebody reads or writes it: nor does an old picture without anything on it.
+    reserve.finish(2000000);
+    StartupSpan initialize("gdi-window-surface-fill", trace, detail);
     const u32 undrawn = t->no_bitmap() || t->layer() ? 0 : t->blank_until == 1 ? 0x00FFFFFF : kUndrawn;
     const bool drawn = t->surf && (undrawn || !shm_untouched(t->surf, u64(t->surf_w) * t->surf_h * 4));
     for (i32 y = 0; y < cy; ++y) {
@@ -457,6 +472,7 @@ void ensure_surface(Window* t) {
         if (keep) std::memcpy(row, t->surf + size_t(y) * t->surf_w, size_t(keep) * 4);
         if (undrawn) std::fill(row + keep, row + cx, undrawn);
     }
+    initialize.finish(2000000);
     if (t->surf) shm_free(reinterpret_cast<u64>(t->surf));
     t->surf = n;
     t->surf_w = cx;
@@ -568,12 +584,22 @@ NTSYS(NtUserCreateWindowEx) {
     register_system_classes(c);
     // The versioned name, from the activation context, is the one that counts.
     WndClass* k = find_class(vname.atom || !vname.text.empty() ? vname : cname, hinst);
+#ifdef __OHOS__
+    // Use the system edit control when a redirected comctl32 Edit class has not registered yet.
+    if (!k && upcase(cname.text) == u"EDIT" && upcase(vname.text).ends_with(u"!EDIT")) {
+        WndClass* fallback = find_class(cname, hinst);
+        if (fallback && fallback->system) k = fallback;
+    }
+#endif
     if (!k) {
         PN_INFO("[win32k] CreateWindowEx: no class '%s' '%s' (atom %x)", narrow(cname.text).c_str(),
                 narrow(vname.text).c_str(), cname.atom);
         set_last_error(c, 1407);  // ERROR_CANNOT_FIND_WND_CLASS: user32 then loads the class's DLL
         return 0;
     }
+    const bool explorer_window = startup_explorer(process().image_path) && str(k->name) == u"CabinetWClass";
+    if (explorer_window && startup_services_enabled()) startup_usage_checkpoint("window-create");
+    StartupSpan creation("create-window", explorer_window);
     Window* parent = nullptr;
     Window* owner = nullptr;
     if (hparent == static_cast<u64>(-3)) {  // HWND_MESSAGE: a message-only window
@@ -716,18 +742,22 @@ NTSYS(NtUserCreateWindowEx) {
         convert(cs.lpszClass, c.arg(1), cname.text, names[1]);
     }
     u64 h = w->hwnd;
+    StartupSpan non_client("non-client-callback", explorer_window);
     if (!send_struct(c, w, 0x81 /*WM_NCCREATE*/, 0, cs)) {
         PN_INFO("[win32k] CreateWindowEx: WM_NCCREATE failed for '%s'", narrow(str(k->name)).c_str());
         if (window(h)) destroy_window(c, w);
         return 0;
     }
+    non_client.finish();
     if (!window(h)) return 0;
     calc_client(c, w);
+    StartupSpan create_callback("create-callback", explorer_window);
     if (static_cast<i64>(send_struct(c, w, 0x01 /*WM_CREATE*/, 0, cs)) == -1) {
         if (window(h)) destroy_window(c, w);
         return 0;
     }
     if (!window(h)) return 0;
+    create_callback.finish();
     // WM_SIZE and WM_MOVE report the client area; a top-level window hears when it is shown.
     if (!w->child()) {
         w->tell_size = true;
@@ -753,6 +783,7 @@ NTSYS(NtUserCreateWindowEx) {
     PN_TRACE("[win32k] window %llx '%s' class '%s' at %d,%d %dx%d", (unsigned long long)h,
              narrow(w->title()).c_str(), narrow(str(k->name)).c_str(), w->rect().left, w->rect().top, w->rect().width(),
              w->rect().height());
+    creation.finish();
     return h;
 }
 
@@ -1040,6 +1071,8 @@ bool set_window_pos(Call& c, Window* w, u64 hafter, i32 x, i32 y, i32 cx, i32 cy
         x = mm.max_pos[0], y = mm.max_pos[1], cx = mm.max_size[0], cy = mm.max_size[1];
         flags &= ~3u;
     }
+    const bool cabinet = startup_counting() && w->cls && str(w->cls->name) == u"CabinetWClass";
+    StartupSpan position("position-window", cabinet);
     u64 h = w->hwnd;
     Rect before = w->rect();
     Rect before_client = w->client();
@@ -1087,6 +1120,13 @@ bool set_window_pos(Call& c, Window* w, u64 hafter, i32 x, i32 y, i32 cx, i32 cy
     bool shown = w->visible();
     if (flags & 0x40 /*SWP_SHOWWINDOW*/) w->style() |= WS_VISIBLE;
     if (flags & 0x80 /*SWP_HIDEWINDOW*/) w->style() &= ~WS_VISIBLE;
+    if (!shown && w->visible() && startup_explorer(process().image_path) &&
+        w->cls && str(w->cls->name) == u"CabinetWClass") {
+        if (startup_services_enabled()) startup_usage_checkpoint("window-visible");
+        StartupSpan visible("window-visible", true);
+        visible.finish();
+        startup_count_report(syscall_name);
+    }
     if (shown != w->visible()) shell_event(shown ? kShellDestroyed : kShellCreated, w);
     Rect nr = from_parent(w, Rect{x, y, x + cx, y + cy});
     bool moved = nr.left != before.left || nr.top != before.top;
@@ -1395,6 +1435,34 @@ bool unwrap_proc(u64& proc, bool& ansi) {
 // NtUserGetCPD(hwnd, flags, proc) -> handle: flags 1 the procedure is Unicode, 2 it is ANSI
 NTSYS(NtUserGetCPD) { return call_proc_handle(c, c.arg(2), (c.arg32(1) & 2) != 0); }
 
+// The WORD variant also accepts unaligned offsets. Preserve the other
+// bytes of application data, including those of GWLP_USERDATA.
+NTSYS(NtUserSetWindowWord) {
+    Window* w = window(c.arg(0));
+    if (!w) {
+        set_last_error(c, 1400);  // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    }
+    const i32 index = static_cast<i32>(c.arg32(1));
+    const u16 value = static_cast<u16>(c.arg32(2));
+    if (index == -21) {
+        u64& data = w->f<u64>(wnd::dwUserData);
+        const u16 old = static_cast<u16>(data);
+        data = (data & ~0xFFFFull) | value;
+        return old;
+    }
+    const u64 extra = w->f<u64>(wnd::pExtraBytes);
+    if (!extra || index < 0 || static_cast<u64>(index) + sizeof(value) > static_cast<u64>(w->cls->cbwnd)) {
+        set_last_error(c, 1413);  // ERROR_INVALID_INDEX
+        return 0;
+    }
+    void* dest = gp<void>(extra + static_cast<u32>(index));
+    u16 old;
+    std::memcpy(&old, dest, sizeof old);
+    std::memcpy(dest, &value, sizeof value);
+    return old;
+}
+
 // NtUserSetWindowLongPtr / NtUserSetWindowLong(hwnd, index, value, bAnsi) -> old value
 
 // SetParent -> the old parent, or 0. A window that came to lie in itself would have no end for whoever walks the tree,
@@ -1518,8 +1586,24 @@ NTSYS(NtUserSetWindowLong) {
 NTSYS(NtUserSetParent) {
     Window* w = window(c.arg(0));
     if (!w) return 0;
-    Window* p = !c.arg(1) ? desktop() : c.arg32(1) == 0xFFFFFFFD ? message_root() : window(c.arg(1));
-    return p ? set_parent(c, w, p) : 0;
+    Window* p = !c.arg(1) || c.arg32(1) == 0xFFFFFFFD ? desktop() : window(c.arg(1));
+    if (!p) return 0;
+    Window* old = w->parent();
+    if (c.arg32(1) == 0xFFFFFFFD) p = message_root();
+    if (really_visible(w)) uncover(w, w->rect());
+    Rect r = to_parent(w, w->rect());
+    unlink(w);
+    link(w, p, nullptr);
+    if (w->surf) {
+        display().direct.forget(w->surf);
+        shm_free(reinterpret_cast<u64>(w->surf));
+        w->surf = nullptr;
+    }
+    Rect nr = from_parent(w, r);
+    offset_window(w, nr.left - w->rect().left, nr.top - w->rect().top);
+    if (w->over || w->overlays) w->top()->overlays = true;
+    if (really_visible(w)) expose(w);
+    return old ? old->hwnd : 0;
 }
 
 // NtUserDefSetText(hwnd, LARGE_STRING*)

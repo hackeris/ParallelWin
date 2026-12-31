@@ -133,6 +133,10 @@ NTSTATUS wnf_publish(u64 name, const u8* data, u32 size, const u32* stamp) {
     return st::SUCCESS;
 }
 
+// Fixed names shared with the Windows power APIs, including 32-bit callers.
+// Allocated WNF names use the full 64 bits and live in a separate range.
+u64 wnf_fixed_name(u32 number) { return static_cast<u32>((1 | number << 11) ^ kNameKey); }
+
 u64 wnf_new_name(u32 lifetime, u32 scope) {
     Shared& sh = shared();
     ke::Guard g;

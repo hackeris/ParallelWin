@@ -47,7 +47,7 @@ void display_init(int w, int h) {
     display().h = h;
     display().dpi = g_config.dpi;
     paint_background(w, h);
-    display().dirty = Rect{0, 0, w, h};
+    display().redraw_screen(w, h);
 }
 
 void resize_screen(i32 w, i32 h, u32 dpi) {
@@ -60,7 +60,10 @@ void resize_screen(i32 w, i32 h, u32 dpi) {
     const Rect old{0, 0, d.w, d.h};
     d.w = w;
     d.h = h;
-    if (resized) paint_background(w, h);
+#ifdef __OHOS__
+    PN_INFO("[display] Windows desktop %d x %d at %u DPI", w, h, d.dpi.load());
+#endif
+    paint_background(w, h);
     d.dirty = Rect{0, 0, w, h};
     if (!session_has(SLOT_SHARED) || !session_has(SLOT_WINDOWS) || !session_has(SLOT_QUEUES)) return;
     // What the taskbar takes stays as wide.

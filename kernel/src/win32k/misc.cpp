@@ -10,6 +10,7 @@
 #include "../nt/devices.hpp"
 #include "../log.hpp"
 #include "../syscall.hpp"
+#include "../vm.hpp"
 #include "draw.hpp"
 #include "window.hpp"
 #include "../boot.hpp"
@@ -314,9 +315,10 @@ NTSYS(NtGdiRectVisible) {
 NTSYS(NtGdiGetNearestColor) { return c.arg32(1) & 0xFFFFFF; }
 
 
-// NtGdiGetCharWidthInfo(hdc, CHWIDTHINFO*)
+// CHWIDTHINFO is three LONGs (lMinA, lMinC, lMinD), including under WOW64.
+// USER32's Edit control keeps the result on the stack in ECSetFont.
 NTSYS(NtGdiGetCharWidthInfo) {
-    if (c.arg(1)) std::memset(gp<void>(c.arg(1)), 0, 16);
+    if (c.arg(1)) std::memset(gp<void>(c.arg(1)), 0, 3 * sizeof(i32));
     return 1;
 }
 
@@ -643,6 +645,7 @@ NTSYS(NtUserUpdateLayeredWindow) {
     if (w->dead) return 0;
     if (auto src = c.arg(4) ? dc_get(c.arg(4)) : nullptr; src && src->surface) {
         ensure_surface(w);
+        restore_client(w->surf);
         const i32 fx = c.arg(5) ? gp<i32>(c.arg(5))[0] : 0, fy = c.arg(5) ? gp<i32>(c.arg(5))[1] : 0;
         const Rect part = on_surface(*src, Rect{fx, fy, fx + cx, fy + cy});
         const i32 sx = part.left, sy = part.top;
@@ -958,6 +961,42 @@ NTSYS(NtUserGetActiveProcessesDpis) {  // (count of what follows, *u32): one
     return 0;
 }
 NTSYS(NtUserThreadMessageQueueAttached) { return 0; }
+
+// The desktop sees a keyboard and a mouse. The host translates gestures into
+// mouse moves, clicks and wheels before they reach Windows. Neither that mouse
+// nor its touchpad emulation is a HID digitizer in POINTER_DEVICE_INFO.
+static u64 desktop_property(Call& c, u32 value) {
+    if (!c.arg(0) || !AddressSpace::get().writable(c.arg(0), sizeof(u32))) {
+        set_last_error(c, c.arg(0) ? 998 : 87);  // ERROR_NOACCESS / ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    *gp<u32>(c.arg(0)) = value;
+    return 1;
+}
+
+NTSYS(NtUserGetPointerDevices) {
+    // Both the count query and a caller-provided array enumerate an empty set.
+    return desktop_property(c, 0);
+}
+
+NTSYS(NtUserRegisterPointerDeviceNotifications) {
+    Window* w = window(c.arg(0));
+    if (!w) {
+        set_last_error(c, 1400);  // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    }
+    if (w->pid != current_pid()) {
+        set_last_error(c, 5);  // ERROR_ACCESS_DENIED
+        return 0;
+    }
+    // The session has no digitizer hotplug source yet. Registration must
+    // survive repeated calls and disappear when the window is destroyed.
+    w->pointer_notifications = c.arg32(1) ? 3 : 1;
+    return 1;
+}
+
+// The window can be resized by the host, but Windows has no rotation sensor.
+NTSYS(NtUserGetAutoRotationState) { return desktop_property(c, 0x10 /*AR_NOSENSOR*/); }
 
 NTSYS(NtUserRegisterTouchHitTestingWindow) { return 1; }
 NTSYS(NtUserModifyWindowTouchCapability) { return 1; }        // RegisterTouchWindow: a finger is a mouse here

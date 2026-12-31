@@ -25,13 +25,13 @@ struct FontSignature {
     u32 csb[2];
 };
 
-// The path of a font that a program has in memory: this and a descriptor.
-constexpr std::string_view kFontInMemory = "/proc/self/fd/";
+// Process-private registrations have an identity, but no file name.
+constexpr std::string_view kFontInMemory = ":memory:";
 
 class FontFile {
 public:
-    static std::shared_ptr<FontFile> open(const std::string& host_path, u32 face_index);
-    ~FontFile();
+    static std::shared_ptr<FontFile> open(const std::string& host_path, u32 face_index,
+                                          std::shared_ptr<const u8[]> memory = {}, size_t size = 0);
 
     u16 glyph_index(u32 cp) const;
     u16 units_per_em = 2048;
@@ -61,7 +61,7 @@ public:
     // Runs of characters the font has: {first, count}.
     std::vector<std::pair<u32, u32>> coverage() const;
 
-    const u8* bytes() const { return base_; }
+    const u8* bytes() const { return base_.get(); }
     size_t size() const { return size_; }
     u8 b(u32 o) const { return o < size_ ? base_[o] : 0; }
     u16 u16_(u32 o) const { return static_cast<u16>((b(o) << 8) | b(o + 1)); }
@@ -69,7 +69,7 @@ public:
     u32 u32_(u32 o) const { return (u32(u16_(o)) << 16) | u16_(o + 2); }
 
 private:
-    const u8* base_ = nullptr;
+    std::shared_ptr<const u8[]> base_;
     size_t size_ = 0;
     u32 cmap_ = 0, cmap_format_ = 0, glyf_ = 0, loca_ = 0, hmtx_ = 0;
     u16 num_hmetrics_ = 0;
@@ -109,9 +109,11 @@ struct FontInstance {
     // has look for another one themselves.
     u16 glyph_id(u32 codepoint, bool any = true) const;
     bool is_linked(u16 id) const { return id >= kLinkedGlyph && id >= file->num_glyphs && linked_glyph(id).file; }
-    const Glyph& glyph_by_id(u16 id);
+    // Metrics queries can populate the glyph bounds without creating an alpha bitmap.
+    const Glyph& glyph_by_id(u16 id, bool bitmap = true);
     const Glyph& glyph(u32 codepoint) { return glyph_by_id(glyph_id(codepoint)); }
-    i32 advance(u32 codepoint) { return glyph(codepoint).advance; }
+    i32 advance_by_id(u16 id) const;
+    i32 advance(u32 codepoint) const { return advance_by_id(glyph_id(codepoint)); }
 };
 
 // The instance for a LOGFONT (height as LOGFONT.lfHeight: negative = em height, positive =
@@ -125,7 +127,8 @@ std::shared_ptr<FontInstance> turned_font(const std::shared_ptr<FontInstance>& f
 // Every face in C:\\Windows\\Fonts, and after them those the program added for itself. Its order stays, as programs know a face
 // by its place.
 const std::vector<std::shared_ptr<FontFile>>& all_fonts();
-int add_fonts(const std::string& host_path);  // how many faces the file has
+u64 font_catalog_generation();
+int add_fonts(const std::string& host_path, std::shared_ptr<const u8[]> memory = {}, size_t size = 0);  // how many faces the file has
 bool remove_fonts(const std::string& host_path);
 // The character sets (LOGFONT.lfCharSet) a font covers.
 std::vector<u8> font_charsets(const FontFile& f);

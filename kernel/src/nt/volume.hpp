@@ -17,7 +17,8 @@ const Volume* whole_volume(const File& f);
 // Both: INVALID_DEVICE_REQUEST for what they do not know. They complete the request themselves if it succeeds.
 NTSTATUS volume_ioctl(Call& c, const std::shared_ptr<File>& f, const Volume& v);
 NTSTATUS volume_fsctl(Call& c, const std::shared_ptr<File>& f, const Volume& v);
-// FSCTL_READ_FILE_USN_DATA, of any file.
+// FSCTL_READ_FILE_USN_DATA and FSCTL_WRITE_USN_CLOSE_RECORD, of a file or directory.
+NTSTATUS close_usn(Call& c, const std::shared_ptr<File>& f);
 NTSTATUS file_usn(Call& c, const std::shared_ptr<File>& f);
 
 // Of the disk that Windows is on: 16 digits, the same as long as it is installed.

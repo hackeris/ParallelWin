@@ -20,25 +20,29 @@
 
 namespace pn::win32k {
 
-FontFile::~FontFile() {
-    if (base_) munmap(const_cast<u8*>(base_), size_);
-}
-
-std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_index) {
-    // One in memory by its descriptor: Android lets no app open such a file once more.
-    int fd = host_path.starts_with(kFontInMemory) ? fcntl(std::atoi(host_path.c_str() + kFontInMemory.size()), F_DUPFD_CLOEXEC, 0)
-                                                  : ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return nullptr;
-    struct stat stt{};
-    fstat(fd, &stt);
-    void* p = mmap(nullptr, stt.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (p == MAP_FAILED) return nullptr;
+std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_index,
+                                         std::shared_ptr<const u8[]> memory, size_t size) {
     auto f = std::make_shared<FontFile>();
-    f->base_ = static_cast<const u8*>(p);
-    f->size_ = stt.st_size;
+    if (memory) {
+        f->base_ = std::move(memory);
+        f->size_ = size;
+    } else {
+        int fd = hard_links().open(host_path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return nullptr;
+        struct stat stt{};
+        if (fstat(fd, &stt) != 0 || stt.st_size <= 0) {
+            ::close(fd);
+            return nullptr;
+        }
+        const size_t length = static_cast<size_t>(stt.st_size);
+        void* p = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) return nullptr;
+        f->base_.reset(static_cast<u8*>(p), [length](u8* data) { munmap(data, length); });
+        f->size_ = length;
+        f->written = nt_time(stt.st_mtim);
+    }
     f->path = host_path;
-    f->written = nt_time(stt.st_mtim);
     f->index = face_index;
     u32 dir = 0;
     if (f->u32_(0) == 0x74746366) {  // 'ttcf'
@@ -139,10 +143,12 @@ void FontFile::read_names(u32 name) {
 }
 
 bool FontFile::table(u32 tag, u32& offset, u32& length) const {
-    // The whole file: with 0, or with 'ttcf' if it is a collection (GetFontData's documentation), which DirectWrite asks for first.
+    // With a collection, table 0 starts at the selected face's sfnt
+    // directory. Only the 'ttcf' tag exposes the collection header.
     if (!tag || (tag == 0x74746366 && u32_(0) == tag)) {
-        offset = 0;
-        length = static_cast<u32>(size_);
+        offset = tag ? 0 : directory;
+        if (offset > size_) return false;
+        length = static_cast<u32>(size_ - offset);
         return true;
     }
     for (u16 i = 0, n = u16_(directory + 4); i < n; ++i) {
@@ -347,17 +353,25 @@ void add_quad(std::vector<Edge>& e, float x0, float y0, float cx, float cy, floa
 // exact coverage across.
 void rasterize(const std::vector<Edge>& edges, i32 w, i32 h, std::vector<u8>& out) {
     constexpr int kSub = 4;
-    std::vector<float> acc(size_t(w) * h + 2, 0.0f);
+    std::vector<const Edge*> ordered;
+    ordered.reserve(edges.size());
+    for (const auto& edge : edges) ordered.push_back(&edge);
+    std::sort(ordered.begin(), ordered.end(), [](const Edge* a, const Edge* b) { return a->y0 < b->y0; });
+    auto next = ordered.begin();
+    std::vector<const Edge*> active;
     std::vector<std::pair<float, int>> xs;
+    std::vector<float> row(w);
+    out.resize(size_t(w) * h);
     for (i32 y = 0; y < h; ++y) {
-        float* row = acc.data() + size_t(y) * w;
+        std::fill(row.begin(), row.end(), 0.0f);
         for (int s = 0; s < kSub; ++s) {
             float sy = y + (s + 0.5f) / kSub;
+            while (next != ordered.end() && (*next)->y0 <= sy) active.push_back(*next++);
+            std::erase_if(active, [sy](const Edge* edge) { return edge->y1 <= sy; });
             xs.clear();
-            for (const Edge& e : edges) {
-                if (sy < e.y0 || sy >= e.y1) continue;
-                float x = e.x0 + (sy - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0);
-                xs.emplace_back(x, e.dir);
+            for (const Edge* e : active) {
+                float x = e->x0 + (sy - e->y0) * (e->x1 - e->x0) / (e->y1 - e->y0);
+                xs.emplace_back(x, e->dir);
             }
             if (xs.size() < 2) continue;
             std::sort(xs.begin(), xs.end());
@@ -379,14 +393,18 @@ void rasterize(const std::vector<Edge>& edges, i32 w, i32 h, std::vector<u8>& ou
                 if (iz < w) row[iz] += (z - iz) * k;
             }
         }
+        auto* pixels = out.data() + size_t(y) * w;
+        for (i32 x = 0; x < w; ++x) pixels[x] = static_cast<u8>(std::min(1.0f, row[x]) * 255.0f + 0.5f);
     }
-    out.resize(size_t(w) * h);
-    for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<u8>(std::min(1.0f, acc[i]) * 255.0f + 0.5f);
 }
 
-Glyph render(const FontFile& f, u16 g, float scale, bool bold, bool italic, const float* turn) {
+i32 glyph_advance(const FontFile& f, u16 g, float scale, bool bold) {
+    return static_cast<i32>(std::lround(f.advance_units(g) * scale)) + (bold ? 1 : 0);
+}
+
+Glyph render(const FontFile& f, u16 g, float scale, bool bold, bool italic, const float* turn, bool bitmap) {
     Glyph gl;
-    gl.advance = static_cast<i32>(std::lround(f.advance_units(g) * scale)) + (bold ? 1 : 0);
+    gl.advance = glyph_advance(f, g, scale, bold);
     std::vector<std::vector<FontFile::Point>> contours;
     f.outline(g, contours);
     if (contours.empty()) return gl;
@@ -407,6 +425,7 @@ Glyph render(const FontFile& f, u16 g, float scale, bool bold, bool italic, cons
     gl.width = right - left;
     gl.height = top - bottom;
     if (gl.width <= 0 || gl.height <= 0 || gl.width > 1024 || gl.height > 1024) return Glyph{0, 0, 0, 0, gl.advance, {}};
+    if (!bitmap) return gl;
     // To bitmap space: x right from `left`, y down from `top`.
     auto tx = [&](float x) { return x * scale - left; };
     auto ty = [&](float y) { return top - y * scale; };
@@ -489,6 +508,7 @@ FaceFile face_file(const std::u16string& name_in, i32 weight) {
 }
 
 std::mutex g_mu;
+std::atomic<u64> g_catalog_generation{1};
 std::map<std::string, std::shared_ptr<FontFile>> g_files;
 std::map<std::string, std::shared_ptr<FontInstance>> g_instances;
 
@@ -572,13 +592,20 @@ u16 FontInstance::glyph_id(u32 cp, bool any) const {
     return known[key] = id;
 }
 
-const Glyph& FontInstance::glyph_by_id(u16 id) {
-    auto it = cache.find(id);
-    if (it != cache.end()) return it->second;
+i32 FontInstance::advance_by_id(u16 id) const {
     const LinkedGlyph other = is_linked(id) ? linked_glyph(id) : LinkedGlyph{nullptr, 0};
-    Glyph gl = other.file ? render(*other.file, other.glyph, static_cast<float>(em) / other.file->units_per_em, bold_synth, italic, turn)
-                      : render(*file, id, scale, bold_synth, italic && !file->italic, turn);
-    return cache.emplace(id, std::move(gl)).first->second;
+    return other.file ? glyph_advance(*other.file, other.glyph, static_cast<float>(em) / other.file->units_per_em, bold_synth)
+                      : glyph_advance(*file, id, scale, bold_synth);
+}
+
+const Glyph& FontInstance::glyph_by_id(u16 id, bool bitmap) {
+    auto it = cache.find(id);
+    if (it != cache.end() && (!bitmap || !it->second.width || !it->second.alpha.empty()))
+        return it->second;
+    const LinkedGlyph other = is_linked(id) ? linked_glyph(id) : LinkedGlyph{nullptr, 0};
+    Glyph gl = other.file ? render(*other.file, other.glyph, static_cast<float>(em) / other.file->units_per_em, bold_synth, italic, turn, bitmap)
+                      : render(*file, id, scale, bold_synth, italic && !file->italic, turn, bitmap);
+    return cache.insert_or_assign(id, std::move(gl)).first->second;
 }
 
 constexpr size_t kOwnFonts = 1024;  // that a program may add: the list has room for them, and never moves
@@ -618,19 +645,27 @@ static std::vector<std::shared_ptr<FontFile>>& font_list() {
 }
 const std::vector<std::shared_ptr<FontFile>>& all_fonts() { return font_list(); }
 
-int add_fonts(const std::string& host_path) {
+u64 font_catalog_generation() {
+    return g_catalog_generation.load(std::memory_order_relaxed);
+}
+
+int add_fonts(const std::string& host_path, std::shared_ptr<const u8[]> memory, size_t size) {
     static std::mutex mu;
     std::lock_guard lk(mu);
     auto& list = font_list();
     int n = 0;
     for (auto& f : list)
         if (f->path == host_path) f->removed = false, ++n;
-    if (n) return n;
-    auto first = FontFile::open(host_path, 0);
+    if (n) {
+        g_catalog_generation.fetch_add(1, std::memory_order_relaxed);
+        return n;
+    }
+    auto first = FontFile::open(host_path, 0, memory, size);
     if (!first || !first->num_glyphs || first->families.empty()) return 0;
     const u32 count = first->u32_(0) == 0x74746366 ? std::min(first->u32_(8), 16u) : 1;
     for (u32 i = 0; i < count && list.size() < list.capacity(); ++i)
-        if (auto f = i ? FontFile::open(host_path, i) : first) list.push_back(f), ++n;
+        if (auto f = i ? FontFile::open(host_path, i, memory, size) : first) list.push_back(f), ++n;
+    if (n) g_catalog_generation.fetch_add(1, std::memory_order_relaxed);
     return n;
 }
 
@@ -638,6 +673,7 @@ bool remove_fonts(const std::string& host_path) {
     bool any = false;
     for (auto& f : font_list())
         if (f->path == host_path && !f->removed.exchange(true)) any = true;
+    if (any) g_catalog_generation.fetch_add(1, std::memory_order_relaxed);
     return any;
 }
 

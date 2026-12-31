@@ -13,6 +13,7 @@
 #include "glsl.hpp"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -46,13 +47,27 @@ struct Device {
     CRITICAL_SECTION lock;
     Com<ID3D11Device> device;
     Com<ID3D11DeviceContext> context;
+    Com<ID3D11Buffer> raster_control;
+    bool provoking_last = false;
+    void provoking(bool last);
     Com<ID3D11DeviceContext1> context1;  // null: before 11.1
     Com<IDXGIFactory> factory;
+    // b1..b12, one per power-of-two size from 16 B to 64 KiB. Even if every
+    // size is used, the mirrors and the D3D buffers each total under 1.5 MiB.
+    struct UniformBlock {
+        Com<ID3D11Buffer> gpu;
+        std::vector<u_char> bytes;
+        size_t used = 0, offset = 0;
+        uint64_t revision = 0;
+    } blocks[12][13];
+    uint64_t next_revision = 1;  // assigned under the device lock. Zero requires comparison.
     std::string name;                    // of the GPU
     const void* last = nullptr;          // the context whose state is set
     Com<ID3D11VertexShader> over_all;    // a triangle over everything
     Com<ID3D11PixelShader> turned;       // the picture upside down
     Com<ID3D11PixelShader> part, part_of_depth, part_of_many;  // from another place of another picture
+    Com<ID3D11PixelShader> clear_shader[3];  // masked color clears, on first use
+    Com<ID3D11Buffer> clear_value;
     static Device* get();                // null: there is no Direct3D
 };
 
@@ -91,7 +106,11 @@ struct Buffer {
     GLbitfield mapped = 0;                // how; 0: not
     size_t map_at = 0, map_size = 0;
     Com<ID3D11Buffer> gpu;
+    // A shared GL object can also be used as a vertex or index source.
+    // Its pending upload range can be cleared before the next UBO use.
+    uint64_t revision = 0;
     void touch(size_t from, size_t to) {
+        revision = 0;
         if (dirty_from == dirty_to) dirty_from = from, dirty_to = to;
         else dirty_from = std::min(dirty_from, from), dirty_to = std::max(dirty_to, to);
     }
@@ -120,12 +139,18 @@ struct Program {
     std::vector<int> units;               // of each register for pictures
     std::vector<int> block_binding;
     bool dirty = true;
-    struct Shaders { Com<ID3D11VertexShader> vertex; Com<ID3D11GeometryShader> geometry, capture; Com<ID3D11PixelShader> fragment; Com<ID3DBlob> last; } shaders[2];  // the second ones turn textures' parts
+    struct Shaders { Com<ID3D11VertexShader> vertex; Com<ID3D11GeometryShader> geometry, capture; Com<ID3D11PixelShader> fragment; Com<ID3DBlob> last; bool flat = false; } shaders[2];  // the second ones turn textures' parts
     Com<ID3D11GeometryShader> wide[2];    // for points and lines
     bool no_gradients = false;
     Com<ID3D11Buffer> constants;
     Com<ID3DBlob> code;                   // of the vertex shader, for the layouts
-    std::map<std::string, Com<ID3D11InputLayout>> layouts;
+    std::map<std::string, Com<ID3D11InputLayout>, std::less<>> layouts;
+    struct PackedInput {
+        UINT mask = 0;
+        Com<ID3D11VertexShader> shader;
+        Com<ID3DBlob> code;
+    };
+    std::map<UINT, PackedInput> packed;
     std::vector<std::pair<int, int>> old;  // leaves with OpenGL's own values, and which
     u_int old_seen = 0;
     const void* old_from = nullptr;
@@ -167,6 +192,7 @@ constexpr GLenum kStraight[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA};
 struct Sampling {
     GLenum min = GL_NEAREST_MIPMAP_LINEAR, mag = GL_LINEAR, wrap[3] = {GL_REPEAT, GL_REPEAT, GL_REPEAT}, compare_mode = GL_NONE, compare = GL_LEQUAL;
     float min_lod = -1000, max_lod = 1000, bias = 0, anisotropy = 1, border[4] = {};
+    UINT integer_border[4] = {};
 };
 struct Texture {                     // or a renderbuffer
     GLenum target = 0;
@@ -192,7 +218,7 @@ struct Texture {                     // or a renderbuffer
     int all_levels() const;
     bool make(Device& d, const TextureFormat* f, int w, int h, int depth, int levels, int samples = 1);
     ID3D11ShaderResourceView* view(Device& d);                                  // for shaders
-    ID3D11ShaderResourceView* view(Device& d, int level, int layer);            // of one picture, as 2D
+    ID3D11ShaderResourceView* view(Device& d, int level, int layer, DXGI_FORMAT format);  // of one picture, as 2D
     ID3D11RenderTargetView* draw_on(Device& d, int level, int layer, bool srgb);  // layer -1: all
     ID3D11DepthStencilView* depth_of(Device& d, int level, int layer);
 };
@@ -200,6 +226,7 @@ constexpr int kTargets = 11;
 int target_slot(GLenum target);      // -1: none
 GLenum target_of(const std::string& sampler);
 struct Unit { std::shared_ptr<Texture> t[kTargets]; std::shared_ptr<Sampling> sampler; GLuint name[kTargets] = {}, sampler_name = 0; };
+D3D11_TEXTURE_ADDRESS_MODE address_mode(GLenum mode);
 ID3D11SamplerState* sampler(Device& d, const Sampling& s, bool compares, bool rectangle);
 void release_textures(Context& c, const std::shared_ptr<Texture>& t);
 
@@ -215,7 +242,13 @@ bool copy_to_texture(Context& c, Device& d, Texture& t, int level, int layer, in
 // The pictures of a level or framebuffer, in the program's layout.
 bool read_back(Device& d, ID3D11Resource* from, UINT sub, int depth_at, const TextureFormat* f, int x, int y, int w, int h, int size_x, int size_y, Pixels as, u_char* to, size_t row);
 
-struct Query { GLenum target = 0; Com<ID3D11Query> first, last, clock; bool active = false, done = false; ULONGLONG value = 0; };
+struct Query {
+    GLenum target = 0;
+    Com<ID3D11Query> first, last, clock;
+    std::vector<Com<ID3D11Query>> earlier;  // parts before internal clear draws
+    bool active = false, done = false;
+    ULONGLONG value = 0;
+};
 
 // ---- OpenGL before shaders ----------------------------------------------------------------------
 
@@ -296,6 +329,7 @@ struct Draw {
     int first = 0, count = 0, base = 0, instances = 1;
     const void* at = nullptr;         // indices
     GLenum type = 0;                  // of the indices; 0: none
+    GLuint base_instance = 0;
 };
 void draw(const Draw& w);
 void old_uniforms(Context& c, Program& p);                 // what a program asks for by OpenGL's own names
@@ -332,12 +366,58 @@ ID3D11GeometryShader* widening(Device& d, Program& p, Widen what);
 ID3D11GeometryShader* capturing(Device& d, Program& p, bool swizzled);
 bool begin_capture(Context& c, Device& d);                                // before a draw; the lock is held
 
+// Core enable queries have defined defaults even before any glEnable.
+// Keep the capabilities read by draw calls in the context itself. Legacy
+// and extension switches continue to use the sparse table.
+struct Enables {
+    std::array<bool, 8> blend{}, clip{};
+    bool cull = false, depth_clamp = false, depth = false, dither = true, srgb = false;
+    bool multisample = true, offset = false, restart = false, fixed_restart = false;
+    bool point_size = false, discard = false, alpha_to_coverage = false;
+    bool sample_mask = false, scissor = false, stencil = false;
+    std::map<GLenum, bool> other;
+
+    template<class Self>
+    static auto direct(Self& s, GLenum what) -> decltype(s.blend.data()) {
+        if (what - GL_CLIP_DISTANCE0 < s.clip.size()) return &s.clip[what - GL_CLIP_DISTANCE0];
+        switch (what) {
+        case GL_BLEND: return s.blend.data();  // unindexed queries read draw buffer zero
+        case GL_CULL_FACE: return &s.cull;
+        case GL_DEPTH_CLAMP: return &s.depth_clamp;
+        case GL_DEPTH_TEST: return &s.depth;
+        case GL_DITHER: return &s.dither;
+        case GL_FRAMEBUFFER_SRGB: return &s.srgb;
+        case GL_MULTISAMPLE: return &s.multisample;
+        case GL_POLYGON_OFFSET_FILL: return &s.offset;
+        case GL_PRIMITIVE_RESTART: return &s.restart;
+        case GL_PRIMITIVE_RESTART_FIXED_INDEX: return &s.fixed_restart;
+        case GL_PROGRAM_POINT_SIZE: return &s.point_size;
+        case GL_RASTERIZER_DISCARD: return &s.discard;
+        case GL_SAMPLE_ALPHA_TO_COVERAGE: return &s.alpha_to_coverage;
+        case GL_SAMPLE_MASK: return &s.sample_mask;
+        case GL_SCISSOR_TEST: return &s.scissor;
+        case GL_STENCIL_TEST: return &s.stencil;
+        default: return nullptr;
+        }
+    }
+    bool& operator[](GLenum what) {
+        if (auto* flag = direct(*this, what)) return *flag;
+        return other[what];
+    }
+    const bool* find(GLenum what) const {
+        if (const auto* flag = direct(*this, what)) return flag;
+        auto i = other.find(what);
+        return i == other.end() ? nullptr : &i->second;
+    }
+};
+
 struct Context {
     int format = 0;
     int major = 1, minor = 1;
     bool core = false;
     HDC dc = nullptr;
     std::shared_ptr<Surface> surface;
+    Com<ID3D11Query> finished;
     GLenum error = GL_NO_ERROR;
 
     float clear_color[4] = {}, clear_depth = 1;
@@ -345,7 +425,7 @@ struct Context {
     bool color_mask[8][4], depth_mask = true;
     int viewport[4] = {}, scissor[4] = {};
     bool placed = false;  // viewport and scissor have their first size
-    std::map<GLenum, bool> on;
+    Enables on;
     struct Store { int alignment = 4, row = 0, height = 0, skip_pixels = 0, skip_rows = 0, skip_images = 0; } pack, unpack;
     // The first pixel in the program's memory or the bound buffer; row and image: bytes to the next. Null: nothing there, or not enough.
     u_char* pixels(const Store& s, GLenum buffer, const void* at, int w, int h, int d, int bytes, size_t* row, size_t* image);
@@ -362,7 +442,6 @@ struct Context {
     Feedback feedback;
     GLbitfield sample_mask = ~0u;
     float point_size = 1, line_width = 1;
-    bool no_blend[8] = {};                                        // glDisablei
 
     Unit units[32];
     int unit = 0;
@@ -385,10 +464,11 @@ struct Context {
     GLenum cull = GL_BACK, front = GL_CCW, polygon = GL_FILL;
     float offset_factor = 0, offset_units = 0;
     GLuint restart = ~0u;
+    GLenum provoking = GL_LAST_VERTEX_CONVENTION;
 
-    Context() { on[GL_DITHER] = on[GL_MULTISAMPLE] = true; std::fill_n(&color_mask[0][0], 32, true); for (auto& v : attribute) v = {{0, 0, 0, 1}}; attribute[2] = {{0, 0, 1, 1}}, attribute[3] = {{1, 1, 1, 1}}; }
+    Context() { std::fill_n(&color_mask[0][0], 32, true); for (auto& v : attribute) v = {{0, 0, 0, 1}}; attribute[2] = {{0, 0, 1, 1}}, attribute[3] = {{1, 1, 1, 1}}; }
     void fail(GLenum e) { if (error == GL_NO_ERROR) error = e; }
-    bool enabled(GLenum what) const { auto i = on.find(what); return i != on.end() && i->second; }
+    bool enabled(GLenum what) const { const bool* flag = on.find(what); return flag && *flag; }
 };
 Context* current();
 
@@ -398,6 +478,19 @@ PROC find(const char* name);  // a function that is there: "glClear"
 
 Com<ID3DBlob> compile(const std::string& text, const char* entry, const char* kind, std::string* errors);
 void forget(Device& d);       // other things have been set in Direct3D's context
+struct PartialClear {
+    ID3D11RenderTargetView* color = nullptr;
+    UINT8 channels = 0;
+    GLenum type = GL_FLOAT;
+    const void* value = nullptr;
+    ID3D11DepthStencilView* depth = nullptr;
+    bool write_z = false;
+    float z = 0;
+    UINT8 stencil = 0, write_stencil = 0;
+    const Attachment* attachment = nullptr;
+};
+bool draw_clear(Context& c, Device& d, const D3D11_RECT& area, const PartialClear& clear);
+
 // A function whose call goes into a display list while one is made.
 template <auto F> struct Listed;
 template <typename... A, void(APIENTRY* F)(A...)>

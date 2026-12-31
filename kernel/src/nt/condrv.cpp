@@ -685,7 +685,7 @@ NTSTATUS run_control_handlers(u32 event) {
     u64 routine = base ? pe_export(base, "CtrlRoutine") : 0;
     if (!routine) return st::UNSUCCESSFUL;
     std::shared_ptr<Thread> th;
-    return create_thread(routine, event, false, 0, 0, th);
+    return create_thread(routine, event, 0, 0, 0, th);
 }
 
 bool console_control(u64 pid, u32 event) {

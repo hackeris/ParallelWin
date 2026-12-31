@@ -37,7 +37,13 @@ void damage(const Rect& r0) {
     Display& s = display();
     bool first = s.dirty.empty();
     s.dirty = unite(s.dirty, r);
-    if (first) s.ev.notify_all();
+    if (first) {
+        s.parts.rects[0] = {r.left, r.top, r.right, r.bottom};
+        s.parts.count = 1;
+        s.ev.notify_all();
+    } else if (s.parts.count && !s.parts.add({r.left, r.top, r.right, r.bottom})) {
+        s.parts.count = 0;  // over budget: keep accumulating the bounds until publication
+    }
 }
 
 Rect shadow_bounds(Rect r) {
@@ -56,7 +62,7 @@ void invalidate(Window* w, const Rect* r, bool erase, bool children) {
     Rect cl = intersect(area, w->client());
     if (!cl.empty()) {
         w->set_update(unite(w->update, cl));
-        w->erase = w->erase || erase;
+        if (erase) w->erase = EraseState::Pending;
     }
     // Any part outside the client area is frame.
     if (!r || area.left < w->client().left || area.top < w->client().top || area.right > w->client().right ||
@@ -77,15 +83,24 @@ void repaint_children(Window* w, const Rect& area) {
         if (k->visible() && !intersect(area, k->rect()).empty()) invalidate(k, &area, true, true);
 }
 
-// w draws over the siblings below it that do not clip it. One of them whose ground was cleared ahead of its WM_PAINT, which is
-// still to come, clears it again then.
-void erase_siblings(Window* w, const Rect& area) {
-    if (!w->child() || area.empty() || (w->exstyle() & WS_EX_TRANSPARENT)) return;
-    for (Window* p = w->parent(); p; p = p->parent())
-        if (p->exstyle() & WS_EX_COMPOSITED) return;  // the other way round there
-    for (Window* k = w->next(); k; k = k->next())
-        if (k->visible() && k->cleared && !(k->style() & WS_CLIPSIBLINGS) && !intersect(area, k->update).empty()) k->erase = true;
+// Redrawing a caption or frame must not force a repaint of the application
+// content. Coalesce both requests into the pending WM_NCPAINT.
+static u64 redraw_nonclient(Call& c) {
+    Window* w = window(c.arg(0));
+    if (!w || !w->tid) {
+        set_last_error(c, 1400);
+        return 0;
+    }
+    if (!w->ncpaint && really_visible(w)) {
+        w->ncpaint = true;
+        Queue& q = queue_of(w->tid);
+        q.paint_pending = true;
+        q.notify(0x20 /*QS_PAINT*/);
+    }
+    return 1;
 }
+NTSYS(NtUserRedrawTitle) { return redraw_nonclient(c); }
+NTSYS(NtUserRedrawFrame) { return redraw_nonclient(c); }
 
 void paint_frame(Call& c, Window* w) {
     w->ncpaint = false;
@@ -127,19 +142,37 @@ void update_now(Call& c, Window* w) {
         if (!k->dead) update_now(c, k);
 }
 
+// Keep the update region available to the window procedure, but consume this erase request
+// before calling it. A nested query can inspect the region without recursively erasing it.
+// Validation or fresh invalidation from the callback supersedes the original request.
+static bool erase_update(Call& c, Window* w, const Rect& u) {
+    const bool pending = w->erase == EraseState::Pending && !u.empty();
+    // WM_NCPAINT precedes WM_ERASEBKGND and can itself call GetUpdateRect.
+    // Reserve both messages before entering either callback.
+    if (pending) w->erase = EraseState::Dispatching;
+    const bool frame = w->ncpaint;
+    if (frame) {
+        paint_frame(c, w);
+        if (w->dead) return true;
+    }
+    if (!pending) return frame;
+    u64 hdc = window_dc(w, false, &u);
+    u64 done = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0);
+    release_dc(hdc);
+    if (!w->dead && w->erase == EraseState::Dispatching)
+        w->erase = done ? EraseState::None : EraseState::Deferred;
+    return true;
+}
+
 // Erases what is to be painted now and leaves the painting for WM_PAINT. Windows does so when a
 // window is shown, moved or sized; dialogs that take WM_PAINT themselves rely on it.
 void erase_now(Call& c, Window* w) {
     if (!w || w->dead || !w->visible()) return;
-    if (w->erase && w->tid == w32(c).tid && really_visible(w)) {
+    if ((w->ncpaint || w->erase == EraseState::Pending) && w->tid == w32(c).tid && really_visible(w)) {
         Rect u = intersect(w->update, w->client());
-        if (!u.empty()) {
-            repaint_children(w, u);
-            u64 hdc = window_dc(w, false, &u);
-            if (send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0)) w->erase = false, w->cleared = true;
-            release_dc(hdc);
-            if (w->dead) return;
-        }
+        if (w->erase == EraseState::Pending) repaint_children(w, u);
+        erase_update(c, w, u);
+        if (w->dead) return;
     }
     std::vector<Window*> kids;
     for (Window* k = w->first_child(); k; k = k->next()) kids.push_back(k);
@@ -371,7 +404,6 @@ NTSYS(NtUserValidateRect) {
             i.bottom == w->update.bottom)
             w->set_update(Rect{});
     }
-    if (w->update.empty()) w->erase = false;
     return 1;
 }
 
@@ -397,7 +429,6 @@ NTSYS(NtUserRedrawWindow) {
     }
     if (fl & RDW_VALIDATE) {
         w->set_update(Rect{});
-        w->erase = false;
         if (fl & RDW_NOFRAME) w->ncpaint = false;
     }
     if (fl & RDW_NOINTERNALPAINT) w->internal_paint = false;
@@ -423,7 +454,6 @@ NTSYS(NtUserValidateRgn) {
     Window* w = window(c.arg(0));
     if (!w) return 0;
     w->set_update(Rect{});
-    w->erase = false;
     return 1;
 }
 
@@ -433,11 +463,8 @@ NTSYS(NtUserGetUpdateRect) {
     if (!w) return 0;
     Rect u = intersect(w->update, w->client());
     if (u64 p = c.arg(1)) *gp<Rect>(p) = u.empty() ? Rect{} : to_client(w, u);
-    if (c.arg32(2) && w->erase && !u.empty()) {
-        u64 hdc = window_dc(w, false, &u);
-        if (send_message(c, w, 0x14, hdc, 0)) w->erase = false;
-        release_dc(hdc);
-    }
+    // The rectangle is a snapshot, but the return value reflects validation during the callback.
+    if (c.arg32(2) && erase_update(c, w, u)) return !w->dead && !intersect(w->update, w->client()).empty();
     return !u.empty();
 }
 
@@ -450,7 +477,8 @@ NTSYS(NtUserGetUpdateRgn) {
         rg->rects.clear();
         if (!u.empty()) rg->rects.push_back(to_client(w, u));
         region_changed(*rg);
-    }
+    } else return 0;
+    if (c.arg32(2)) erase_update(c, w, u);
     return u.empty() ? 1 /*NULLREGION*/ : 2 /*SIMPLEREGION*/;
 }
 
@@ -469,15 +497,29 @@ static Rects scroll_bits(Window* w, i32 dx, i32 dy, const Rect& area, const Rect
     ensure_surface(t);
     i32 ox = t->rect().left, oy = t->rect().top;
     if (!ok.empty() && !t->own_picture) {
-        const Rect all{ox, oy, ox + t->surf_w, oy + t->surf_h}, b = intersect(intersect(bounds(ok), all), offset(all, dx, dy));
-        // In place: first the rows, and in a row the parts, that nothing is still to be read from.
-        std::sort(ok.begin(), ok.end(), [&](const Rect& p, const Rect& q) { return dx > 0 ? p.left > q.left : p.left < q.left; });
-        for (i32 i = 0; i < b.height(); ++i) {
-            const i32 y = dy > 0 ? b.bottom - 1 - i : b.top + i;
-            u32* row = t->surf + ptrdiff_t(y - oy) * t->surf_w - ox;
-            for (const Rect& r0 : ok)
-                if (const Rect r = intersect(r0, b); y >= r.top && y < r.bottom)
-                    std::memmove(row + r.left, row - ptrdiff_t(dy) * t->surf_w + r.left - dx, size_t(r.width()) * 4);
+        restore_client(t->surf);
+        Rect b = intersect(bounds(ok), offset(Rect{0, 0, t->surf_w, t->surf_h}, ox, oy));
+        std::vector<u32> copy(size_t(b.width()) * b.height());
+        // Read the source before changing any destination. Clip once, keeping
+        // the zero-filled pixels wherever the source falls outside the surface.
+        const i64 sx = i64(b.left) - dx - ox;
+        const i64 sy = i64(b.top) - dy - oy;
+        const i64 left = std::max<i64>(0, sx);
+        const i64 right = std::min<i64>(t->surf_w, sx + b.width());
+        const i64 top = std::max<i64>(0, sy);
+        const i64 bottom = std::min<i64>(t->surf_h, sy + b.height());
+        if (left < right) {
+            for (i64 y = top; y < bottom; ++y) {
+                auto* row = copy.data() + size_t(y - sy) * b.width() + (left - sx);
+                const auto* source = t->surf + size_t(y) * t->surf_w + left;
+                std::memcpy(row, source, size_t(right - left) * sizeof(u32));
+            }
+        }
+        for (const Rect& r0 : ok) {
+            Rect r = intersect(r0, b);
+            for (i32 y = r.top; y < r.bottom; ++y)
+                std::memcpy(t->surf + size_t(y - oy) * t->surf_w + (r.left - ox),
+                            copy.data() + size_t(y - b.top) * b.width() + (r.left - b.left), size_t(r.width()) * 4);
         }
         damage(b);
     }

@@ -23,6 +23,7 @@
 #include <thread>
 
 #include "../boot.hpp"
+#include "../explorer_startup.hpp"
 #include "../image.hpp"
 #include "../log.hpp"
 #include "../vm.hpp"
@@ -38,6 +39,10 @@ namespace ke {
 
 struct AlpcMessage;
 
+// Local ports support impersonation on this machine. A client's QoS may
+// further limit a server to identification or prohibit impersonation.
+constexpr u8 kLocalImpersonation = 2;
+
 struct Port {
     enum Kind : u32 { Connection, Server, Client } kind = Connection;
     u32 refs = 1;
@@ -50,11 +55,13 @@ struct Port {
     u32 server_session = 0;  // owner of the connection port, independent of impersonation
     u64 max_message = 0;
     sdeque<AlpcMessage*> queue;
-    u32 arrivals = 0;  // that went into the queue
+    u32 arrivals = 0;  // monotonic notifications, even if the request is withdrawn later
+    u32 received = 0;  // messages actually removed by a reader
     u32 answers = 0;   // that a thread was waiting for
     u32 taken[2] = {};  // of a client port: how many were taken from a queue, [0] of those to here, [1] of those from here
     u64 pid = 0, tid = 0;  // who connected
     u64 token = 0;         // and as whom
+    u8 impersonation_level = kLocalImpersonation;
     bool dynamic = false;  // no: as whom each message is sent
     i32 accepted = 0;      // of a client port: 1 yes, -1 refused
     enum StandIn : u8 { None, Csrss, Terminal, Logon } stand_in = None;  // who the kernel is here
@@ -66,12 +73,14 @@ namespace {
 
 using ke::AlpcMessage;
 using ke::Port;
+using ke::kLocalImpersonation;
 using Clock = std::chrono::steady_clock;
 
 namespace st2 {
 constexpr NTSTATUS PORT_CONNECTION_REFUSED = 0xC0000041, PORT_DISCONNECTED = 0xC0000037, PORT_CLOSED = 0xC0000700,
                    LPC_REPLY_MISMATCH = 0xC000022F, MESSAGE_NOT_FOUND = 0xC0000109, CONNECTION_INVALID = 0xC000023A,
-                   PORT_MESSAGE_TOO_LONG = 0xC000002F, REQUEST_CANCELED = 0xC0000703;
+                   PORT_MESSAGE_TOO_LONG = 0xC000002F, REQUEST_CANCELED = 0xC0000703,
+                   BAD_IMPERSONATION_LEVEL = 0xC00000A5;
 }
 
 // PORT_MESSAGE
@@ -128,6 +137,7 @@ struct AlpcMessage {
     u64 context[2] = {};     // each side's own MessageContext
     u64 pid = 0, tid = 0;
     u64 token = 0;  // the client's
+    u8 impersonation_level = kLocalImpersonation;
     u64 view = 0, view_size = 0;
     struct Attached {        // an object that goes along
         svector<u8> handle;  // encode_handle()
@@ -217,6 +227,7 @@ AlpcMessage* new_message(Port* client, bool to_server) {
     m->id = a.next_id;
     m->client = client;
     m->token = client->token;
+    m->impersonation_level = client->impersonation_level;
     client->refs++;
     m->to_server = to_server;
     a.messages[m->id] = m;
@@ -337,9 +348,38 @@ void give_back(AlpcMessage* m) {
     deliver(m);
 }
 
+void refuse_connections(Port* p) {
+    // A listener can disconnect after receiving a connection request but
+    // before accepting it. The request then lives only in messages.
+    // An accept already installing its handle has set peer and will
+    // deliver its own reply once the handle is visible.
+    for (auto it = alpc().messages.begin(); it != alpc().messages.end();) {
+        AlpcMessage* m = (it++)->second;
+        if (m->client->connection != p || (m->type & 0xFFF) != LPC_CONNECTION_REQUEST || m->client->peer) continue;
+        m->client->accepted = -1;
+        m->client->disconnected = true;
+        wake(m->client);
+        if (m->waited[0]) {
+            m->failed = true;
+            std::erase(p->queue, m);
+        } else {
+            destroy(m);
+        }
+    }
+}
+
 // Ends a connection: what waits for the other side fails.
 void disconnect(Port* p) {
-    if (p->kind == Port::Connection || p->disconnected) return;
+    if (p->disconnected) return;
+    if (p->kind == Port::Connection) {
+        // An I/O completion may outlive the request it announced. After
+        // listener shutdown a receiver draining the port must not wait
+        // for the next request when its queue is already empty.
+        p->disconnected = true;
+        refuse_connections(p);
+        wake(p);
+        return;
+    }
     Port* client = p->kind == Port::Client ? p : p->peer;
     p->disconnected = true;
     if (p->peer) p->peer->disconnected = true;
@@ -349,7 +389,12 @@ void disconnect(Port* p) {
         if (m->client == client) of.push_back(m);
     for (AlpcMessage* m : of) {
         if (m->waited[0] || m->waited[1]) {
-            if (!m->arrived) m->failed = true;
+            if (!m->arrived) {
+                // The sender will collect the failure. Remove an unread
+                // request before the listener samples its shutdown count.
+                m->failed = true;
+                if (Port* q = queue_port(m)) std::erase(q->queue, m);
+            }
         } else if (m->type == LPC_REQUEST && m->to_server == (p->kind == Port::Server)) {
             give_back(m);
         } else if (Port* q = queue_port(m); !q || std::find(q->queue.begin(), q->queue.end(), m) == q->queue.end()) {
@@ -443,16 +488,31 @@ struct Attached {  // as AlpcMessage::Attached, outside shared memory
     u32 type = 0;
 };
 
-// Security contexts: as whom a client sends, taken when it makes one. Messages name them.
+// A client supplies a security context when sending an authenticated call.
+// It identifies the sender and limits what the receiver can do as that sender.
+struct SecurityContext {
+    u64 token = 0;
+    u8 impersonation_level = kLocalImpersonation;
+};
 std::mutex g_contexts_mutex;
-std::map<u64, u64> g_contexts;  // handle -> token_state()
+std::map<u64, SecurityContext> g_contexts;
 
-u64 new_security_context() {
+NTSTATUS new_security_context(u64 qos, u64& handle) {
+    SecurityContext context;
+    if (qos) {
+        // SECURITY_QUALITY_OF_SERVICE has the same layout for native and WOW64 callers.
+        if (!AddressSpace::get().readable(qos, 12)) return st::ACCESS_VIOLATION;
+        const u32 length = *gp<u32>(qos), level = *gp<u32>(qos + 4);
+        if (length != 12 || level > 3) return st::INVALID_PARAMETER;
+        context.impersonation_level = std::min<u32>(level, kLocalImpersonation);
+    }
+    context.token = token_state(effective_token().get());
+
     static u64 next = 0x10;
-    u64 token = token_state(effective_token().get());
     std::lock_guard lk(g_contexts_mutex);
-    g_contexts[next] = token;
-    return next++;
+    handle = next++;
+    g_contexts.emplace(handle, context);
+    return st::SUCCESS;
 }
 
 struct Outgoing {  // gathered before the lock is taken
@@ -460,8 +520,8 @@ struct Outgoing {  // gathered before the lock is taken
     u64 view = 0, view_size = 0;
     u64 context = 0;
     bool has_context = false;
-    u64 token = 0;
-    bool has_token = false;
+    SecurityContext security;
+    bool has_security = false;
     std::vector<Attached> attached;
 };
 
@@ -507,14 +567,19 @@ NTSTATUS gather(u64 msg, u64 attrs, Outgoing& o, bool brief) {
     u32 valid = *gp<u32>(attrs + 4);
     if (valid & ATTR_SECURITY)
         if (Attribute a = attribute(attrs, ATTR_SECURITY)) {  // {Flags, QoS, ContextHandle}
-            if (a.word(0) & 0x20000) a.wide(0x10, new_security_context());
+            if (a.word(0) & 0x20000) {
+                u64 handle;
+                const NTSTATUS status = new_security_context(a.wide(8), handle);
+                if (!nt_success(status)) return status;
+                a.wide(0x10, handle);
+            }
             std::lock_guard lk(g_contexts_mutex);
             if (auto it = g_contexts.find(a.wide(0x10)); it != g_contexts.end()) {
-                o.token = it->second;
-                o.has_token = true;
+                o.security = it->second;
+                o.has_security = true;
             }
             PN_TRACE("    security context %llx flags %x token %llx", static_cast<unsigned long long>(a.wide(0x10)),
-                     a.word(0), static_cast<unsigned long long>(o.token));
+                     a.word(0), static_cast<unsigned long long>(o.security.token));
         }
     if (valid & ATTR_VIEW)
         if (Attribute a = attribute(attrs, ATTR_VIEW)) {
@@ -559,8 +624,15 @@ void put(AlpcMessage* m, const Outgoing& o, bool from_server) {
     }
     m->pid = process().pid;
     m->tid = t_self ? t_self->tid : 0;
-    if (!from_server && o.has_token) m->token = o.token;
-    else if (!from_server && m->client->dynamic) m->token = token_state(effective_token().get());
+    if (!from_server) {
+        m->impersonation_level = m->client->impersonation_level;
+        if (o.has_security) {
+            m->token = o.security.token;
+            m->impersonation_level = std::min(m->impersonation_level, o.security.impersonation_level);
+        } else {
+            m->token = m->client->dynamic ? token_state(effective_token().get()) : m->client->token;
+        }
+    }
 }
 
 // The handles that came to ports with PORT_INDIRECT_HANDLES. The program asks for them by message, and
@@ -731,6 +803,7 @@ NTSTATUS send_message(Port* p, u32 flags, u64 send, u64 attrs, u32& wait_id) {
     Guard g;
     if (p->disconnected) return st2::PORT_DISCONNECTED;
     u32 id = message_id(send, short_message(flags));
+    if (!id && p->kind == Port::Client && p->connection && p->connection->disconnected) return st2::PORT_DISCONNECTED;
     AlpcMessage* m = nullptr;
     if (id) {
         auto it = alpc().messages.find(id);
@@ -781,7 +854,7 @@ std::shared_ptr<Object> connect_monitor(bool power) {
     std::lock_guard lk(wait_mutex());
     Guard g;
     Cell* cell = ke::find_name(u"\\SeLsaCommandPort");
-    if (cell && cell->port) {
+    if (cell && cell->port && !cell->port->disconnected) {
         Port* p = shm_new<Port>();
         p->kind = Port::Client;
         p->connection = cell->port;
@@ -829,7 +902,7 @@ void stand_in_connect(u64 pid, Port::StandIn as) {
         if (p && p->accepted > 0) return;
         if (p && !p->accepted) continue;
         Cell* cell = ke::find_name(as == Port::Csrss ? u"\\SmSsWinStationApiPort" : u"\\RPC Control\\LSMApi");
-        if (!cell || !cell->port || cell->port->kind != Port::Connection) continue;
+        if (!cell || !cell->port || cell->port->kind != Port::Connection || cell->port->disconnected) continue;
         p = shm_new<Port>();
         p->kind = Port::Client;
         p->stand_in = as;
@@ -962,7 +1035,6 @@ NTSTATUS connect(Call& c, u64 out, const std::u16string& name, u64 port_attrs, u
     std::u16string upper = upcase(name);
     // Windows' own translator looks here for what it translated of a program before. The program does not wait for it: it is there for the
     // next one.
-    if (upper == u"\\{BEC19D6F-D7B2-41A8-860C-8787BB964F2D}") win32k::want_translations();
     if (upper == u"\\SERMCOMMANDPORT" || upper == u"\\POWERPORT") {
         put_word(out, handles().insert(connect_monitor(upper == u"\\POWERPORT"), 0x1F0001));
         return st::SUCCESS;
@@ -996,7 +1068,13 @@ NTSTATUS connect(Call& c, u64 out, const std::u16string& name, u64 port_attrs, u
     std::shared_ptr<Object> obj;
     Port* p;
     u32 id;
-    wait_for_service(name);
+    {
+        const bool trace_ready = startup_services_enabled() && startup_program(process().image_path, process().command_line);
+        const std::string endpoint = trace_ready ? narrow(name) : std::string{};
+        StartupSpan readiness("alpc-service-ready", trace_ready, endpoint);
+        wait_for_service(name);
+        readiness.finish(500000);
+    }
     {
         std::lock_guard lk(wait_mutex());
         Guard g;
@@ -1005,6 +1083,7 @@ NTSTATUS connect(Call& c, u64 out, const std::u16string& name, u64 port_attrs, u
             PN_INFO("[port] %s not found", narrow(name).c_str());
             return st::OBJECT_NAME_NOT_FOUND;
         }
+        if (cell->port->disconnected) return st2::PORT_CONNECTION_REFUSED;
         p = shm_new<Port>();
         p->kind = Port::Client;
         p->connection = cell->port;
@@ -1014,6 +1093,8 @@ NTSTATUS connect(Call& c, u64 out, const std::u16string& name, u64 port_attrs, u
         p->token = token_state(effective_token().get());
         if (port_attrs) {
             p->flags = *gp<u32>(port_attrs);
+            if (*gp<u32>(port_attrs + 4) == 12)  // SecurityQos.Length
+                p->impersonation_level = std::min<u32>(*gp<u32>(port_attrs + 8), kLocalImpersonation);
             p->dynamic = *gp<u8>(port_attrs + 0xC);  // SecurityQos.ContextTrackingMode
             p->max_message = *gp<u64>(port_attrs + 0x10);
             PN_TRACE("    port flags %x, level %u, tracking %u, effective only %u", p->flags, *gp<u32>(port_attrs + 8),
@@ -1072,29 +1153,6 @@ void alpc_reads_events() { g_reads_events = true; }
 void alpc_event_log() {
     alpc_reads_events();
     wait_for_service(u"\\RPC Control\\eventlog");
-}
-
-// On Windows it always runs. Here it starts with the first program that has its client's DLL, which finds it through RPC's endpoint mapper
-// and would only hear that there is none.
-void alpc_task_scheduler() {
-    if (upcase(process().image_path).ends_with(u"\\SVCHOST.EXE")) return;  // it may be the one that is to start
-    if (!win32k::want_services()) return;
-    for (int i = 0; i < 1000 && !win32k::want_scheduler(); ++i) ::usleep(15000);
-}
-
-// The User Manager knows of nobody until winlogon tells it who has logged on, and who asks it for the user hears that there is no such
-// logon session. It starts with the first program that has its client's DLL: then "pntshell.exe present" makes winlogon's call, and who
-// comes to ask waits for that.
-void alpc_user_manager(bool starts) {
-    const std::u16string who = upcase(process().image_path);
-    if (starts) {
-        if (who.ends_with(u"\\SVCHOST.EXE")) win32k::user_manager_starts();
-        return;
-    }
-    if (who.ends_with(u"\\PNTSHELL.EXE")) return;  // it may be the one that tells
-    if (win32k::want_services())  // not a service, which may be the one that is to start
-        for (int i = 0; i < 1000 && !win32k::want_user_manager(); ++i) ::usleep(15000);
-    for (int i = 0; i < 500 && !win32k::user_manager_ready(); ++i) ::usleep(10000);
 }
 
 bool PortObject::signaled(Thread*) const {
@@ -1217,7 +1275,8 @@ NTSYS(NtAlpcAcceptConnectPort) {
     u32 id = message_id(msg, short_message(c.arg32(2)));
     auto request = [&]() -> AlpcMessage* {
         auto it = alpc().messages.find(id);
-        return it == alpc().messages.end() || (it->second->type & 0xFFF) != LPC_CONNECTION_REQUEST ? nullptr : it->second;
+        if (it == alpc().messages.end() || it->second->failed || (it->second->type & 0xFFF) != LPC_CONNECTION_REQUEST) return nullptr;
+        return it->second;
     };
     std::shared_ptr<Object> obj;
     {
@@ -1305,6 +1364,15 @@ NTSYS(NtAlpcSendWaitReceivePort) {
     u64 room = len_ptr ? *gp<u64>(len_ptr) : 0xFFFF;
     Incoming in;
     NTSTATUS result = st::SUCCESS;
+    const bool trace_reply = wait_id && startup_services_enabled() &&
+        startup_program(process().image_path, process().command_line);
+    std::string endpoint;
+    if (trace_reply) {
+        Guard g;
+        const Port* server = p->connection ? p->connection : p;
+        if (server->cell) endpoint = narrow(str(server->cell->name));
+    }
+    StartupSpan reply("alpc-reply", trace_reply, endpoint);
     s = wait_until(c, c.arg(7), flags & ALPC_MSGFLG_WAIT_ALERTABLE, [&] {
         AlpcMessage* m = nullptr;
         if (wait_id) {
@@ -1336,6 +1404,7 @@ NTSYS(NtAlpcSendWaitReceivePort) {
             m->waited[side] = false;
         } else {
             p->queue.pop_front();
+            ++p->received;
             // The threads of a program work on messages at the same time. By this number the one that learns that the other side is
             // gone knows how many others it has to wait for, before it frees what it has of the connection. A client counts the
             // answers that threads waited for, too, as NtAlpcQueryInformation does. A server does not count the request to
@@ -1346,6 +1415,8 @@ NTSYS(NtAlpcSendWaitReceivePort) {
         take(m, in);
         return true;
     });
+    reply.finish(500000);
+    if (trace_reply && !startup_explorer(process().image_path)) startup_usage_checkpoint("com-reply");
     if (s != st::SUCCESS) {
         if (wait_id && s != st::USER_APC) {  // gave up: the answer will be dropped
             std::lock_guard lk(wait_mutex());
@@ -1448,11 +1519,14 @@ NTSYS(NtAlpcQueryInformation) {
     switch (cls) {
         case 0: {  // AlpcBasicInformation {Flags, SequenceNo, PortContext}
             if (len < 0x10 || !po) return st::INFO_LENGTH_MISMATCH;
+            Guard g;
             const Port* p = po->port;
             *gp<u32>(info) = p ? p->flags : 0;
-            // How many messages came, the answers to synchronous requests too. rpcrt4 and umpdc free what they have for a
-            // port once they have seen as many.
-            *gp<u32>(info + 4) = p ? p->arrivals + p->answers : po->announced;
+            // RPC waits for this many messages at shutdown. A cancelled
+            // request can leave an I/O notification behind, but it will
+            // never be received. Keep notification numbering independent.
+            const u32 sequence = p ? p->received + static_cast<u32>(p->queue.size()) + p->answers : po->announced;
+            *gp<u32>(info + 4) = sequence;
             *gp<u64>(info + 8) = p ? p->context : 0;
             if (ret) *ret = 0x10;
             return st::SUCCESS;
@@ -1491,8 +1565,8 @@ NTSYS(NtAlpcQueryInformationMessage) {
     }
     switch (cls) {
         case 0: {  // AlpcMessageSidInformation: the sender's
-            u8 sid[32];
-            u32 n = write_account_sid(reinterpret_cast<u64>(sid), make_token(token)->account);
+            alignas(4) u8 sid[kSecurityMaxSidSize];
+            u32 n = write_token_user_sid(reinterpret_cast<u64>(sid), *make_token(token));
             if (ret) *ret = n;
             if (len < n) return st::BUFFER_TOO_SMALL;
             std::memcpy(gp<void>(info), sid, n);
@@ -1527,17 +1601,26 @@ static NTSTATUS impersonate(Call& c) {
     NTSTATUS s;
     auto po = port_of(c.arg(0), s);
     if (!po || !po->port) return s;
-    u64 token = 0;
+    u64 token;
+    u8 level;
     {
         Guard g;
         auto it = c.arg(1) ? alpc().messages.find(message_id(c.arg(1))) : alpc().messages.end();
-        if (it != alpc().messages.end()) token = it->second->token;
-        else if (po->port->peer) token = po->port->peer->token;
-        else return st::INVALID_PARAMETER;
+        if (it != alpc().messages.end()) {
+            token = it->second->token;
+            level = it->second->impersonation_level;
+        } else if (auto* peer = po->port->peer) {
+            token = peer->token;
+            level = peer->impersonation_level;
+        } else {
+            return st::INVALID_PARAMETER;
+        }
     }
     auto t = make_token(token);
+    if (t->impersonation) level = std::min(level, t->level);
+    if (level == 0) return st2::BAD_IMPERSONATION_LEVEL;
     t->impersonation = true;
-    t->level = 2;
+    t->level = level;
     impersonate_as(*c.th, t);
     return st::SUCCESS;
 }
@@ -1565,7 +1648,11 @@ NTSYS(NtAlpcOpenSenderThread) {
 
 // NtAlpcCreateSecurityContext(PortHandle, Flags, ALPC_SECURITY_ATTR {Flags, QoS, ContextHandle})
 NTSYS(NtAlpcCreateSecurityContext) {
-    Attribute{c.arg(2), false, programs_own(c.arg(2))}.wide(0x10, new_security_context());
+    Attribute attrs{c.arg(2), false, programs_own(c.arg(2))};
+    u64 handle;
+    const NTSTATUS status = new_security_context(attrs.wide(8), handle);
+    if (!nt_success(status)) return status;
+    attrs.wide(0x10, handle);
     return st::SUCCESS;
 }
 NTSYS(NtAlpcDeleteSecurityContext) {  // (PortHandle, Flags, ContextHandle)
@@ -1639,7 +1726,7 @@ void alpc_nsi_service() {
         HandleEntry e;
         if (!handles().entry(h, e) || e.obj->type != ObjType::Port) continue;
         Port* p = static_cast<PortObject*>(e.obj.get())->port;
-        if (p && p->kind == Port::Connection && p->cell) found = p;
+        if (p && p->kind == Port::Connection && p->cell && !p->disconnected) found = p;
     }
     if (!found) return;
     std::lock_guard lk(wait_mutex());
@@ -1703,7 +1790,7 @@ bool alpc_nsi_notify(const std::vector<u8>& ndr) {
         std::lock_guard lk(wait_mutex());
         Guard g;
         Port* to = alpc().nsi;
-        if (!to || !to->cell) return false;
+        if (!to || !to->cell || to->disconnected) return false;
         p = shm_new<Port>();
         p->kind = Port::Client;
         p->connection = to;

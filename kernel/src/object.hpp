@@ -15,7 +15,7 @@ namespace pn {
 
 enum class ObjType : u8 {
     File, Directory, SymbolicLink, Event, Mutant, Semaphore, Timer, Section, Key, Process, Thread,
-    Token, IoCompletion, KeyedEvent, WorkerFactory, Job, Port, WaitCompletionPacket, Graphics, Driver, Other
+    Token, IoCompletion, KeyedEvent, WorkerFactory, Job, Port, WaitCompletionPacket, Graphics, Driver, Other, PipeContext
 };
 const char* type_name(ObjType t);
 
@@ -117,6 +117,7 @@ struct Mutant : Object {
     bool abandoned = false;
     u64 owner_now() const;
     u32 depth() const;
+    bool was_abandoned() const;
     bool drop(u64 tid, i32* before);  // false if the thread does not have it
     bool waitable() const override { return true; }
     bool signaled(Thread* t) const override;
@@ -143,6 +144,18 @@ public:
     std::vector<std::pair<u64, HandleEntry>> snapshot();
     std::shared_ptr<Object> get(u64 handle);
     bool entry(u64 handle, HandleEntry& out);
+#ifdef __OHOS__
+    bool try_poll_event(u64 handle, NTSTATUS& result);  // wait_mutex() must be held
+    template <typename Visit>
+    bool try_with_object(u64 handle, Visit visit) {
+        handle &= ~3ull;
+        if (!handle || handle > 0xFFFFFFFFull) return false;
+        std::unique_lock lk(mu_, std::try_to_lock);
+        if (!lk.owns_lock()) return false;
+        const u64 idx = handle / 4 - 1;
+        return idx < entries_.size() && entries_[idx].obj && visit(*entries_[idx].obj);
+    }
+#endif
     NTSTATUS close(u64 handle);
     bool holds(const Object* obj);
 

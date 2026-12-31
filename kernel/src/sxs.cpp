@@ -121,7 +121,8 @@ std::vector<std::string> attributes(const std::string& xml, const std::string& n
 }
 
 struct Private {
-    std::u16string dll, directory;  // the latter ends with a backslash
+    std::u16string dll, directory;
+    u32 flags = 0;
 };
 
 // What manifests register for COM.
@@ -213,8 +214,11 @@ void read_manifest(const std::string& xml, const std::u16string& directory, Asse
         } else if (name == "file") {
             const std::u16string dll = widen(value("name"));
             if (dll.empty()) continue;
-            // With loadFrom it is not beside the program. Installers name Windows' own DLLs that way, which are found without this.
-            if (value("loadFrom").empty()) out.dlls.push_back({dll, directory});
+            // Keep environment references for the guest loader. It expands them
+            // using the process environment before applying WOW64 redirection.
+            const auto from = widen(value("loadFrom"));
+            constexpr u32 path_expand = 4;  // ACTIVATION_CONTEXT_DATA_DLL_REDIRECTION_PATH_EXPAND
+            out.dlls.push_back({dll, from.empty() ? directory : from, from.find(u'%') != from.npos ? path_expand : 0});
             file = alone ? std::u16string() : dll;
         } else if (name == "comClass" && !file.empty()) {
             ComClass k{};
@@ -329,8 +333,11 @@ void add_shared_dlls(std::vector<Private>& out, u64 base) {
         }
     }
     closedir(dir);
-    for (auto& [dll, where] : newest)
-        if (std::none_of(out.begin(), out.end(), [&](const Private& p) { return hash_x65599(p.dll) == hash_x65599(dll); })) out.push_back({dll, where.directory});
+    for (const auto& [dll, where] : newest) {
+        const u32 hash = hash_x65599(dll);
+        if (std::none_of(out.begin(), out.end(), [hash](const Private& p) { return hash_x65599(p.dll) == hash; }))
+            out.push_back({dll, where.directory});
+    }
     PN_TRACE("    %zu DLLs in shared assemblies", newest.size());
 }
 
@@ -435,7 +442,7 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
         u32 bytes = static_cast<u32>(dlls[i].directory.size() * 2);
         u32 d = o.reserve(0x14), segment = o.reserve(8);
         o.put(segment, {bytes, path - redirect});
-        o.put(d, {0x14, 0 /*the whole path but the name*/, bytes, 1, segment - redirect});
+        o.put(d, {0x14, dlls[i].flags, bytes, 1, segment - redirect});
         o.put(where + i * 0x18, {hash_x65599(dlls[i].dll), key - redirect, static_cast<u32>(dlls[i].dll.size() * 2), d - redirect, 0x14, 1});
     }
     o.put(redirect, {0x64487353, 0x2C, 1, 1, 3, count, where - redirect, 1, 0, 0, 0});

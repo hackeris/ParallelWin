@@ -30,6 +30,7 @@ using win32k::sstring;
 constexpr int kMaxProcesses = 64;
 
 struct Port;  // nt/alpc.cpp
+struct PipeContext;  // nt/pipe.cpp
 struct Cell;
 
 // A job object (nt/job.cpp). Its processes and who tells its port may outlive the object.
@@ -51,6 +52,15 @@ struct Job {
     u32 active_limit() const { return *reinterpret_cast<const u32*>(limits + 40); }
 };
 
+// Only processes need this variable-sized record. It lives with the process
+// handle, so a query never has to follow a pointer into a foreign PEB.
+struct ProcessStartup {
+    sstring title;
+    u32 flags = 0;
+    u64 wait_started = 0, waited = 0;
+    u64 ended = 0, end_unbiased = 0;
+};
+
 struct Cell {
     u32 magic = 0x4C4C4543;
     ObjType type{};
@@ -69,7 +79,8 @@ struct Cell {
     sstring nt_path;
     std::basic_string<char, std::char_traits<char>, win32k::ShmAlloc<char>> host_path;
     // processes
-    u32 exit_status = st::PENDING;
+    u32 exit_status = st::PENDING, timestamp = 0;
+    u64 sequence = 0, created = 0, unbiased = 0, session_created = 0;
     u64 pid = 0, parent = 0, peb = 0, params = 0, main_tid = 0;
     i32 host_pid = 0;
     u64 token = 0;  // token_state() of what it runs with
@@ -80,18 +91,25 @@ struct Cell {
     HostThread main_used;
     SectionImageInformation info{};
     sstring command_line;
+    ProcessStartup* startup = nullptr;
     Cell* wnf_event = nullptr;  // set when a state it subscribed to changed (nt/wnf.cpp)
+    // token objects. Process cells use token above for their startup snapshot.
+    std::atomic<u64> access_token{0};
+    u64 access_token_id = 0;
     // ports
     Port* port = nullptr;
+    PipeContext* pipe_context = nullptr;
     // jobs, and processes that are in one
     Job* job = nullptr;
 };
 
 // The lock. Take wait_mutex() first if both are needed. Recursive.
 void lock();
+bool try_lock();
 void unlock();
 struct Guard {
     explicit Guard(bool on = true) : on(on) { if (on) lock(); }
+    explicit Guard(std::try_to_lock_t) : on(try_lock()) {}
     ~Guard() { if (on) unlock(); }
     Guard(const Guard&) = delete;
     bool on;
@@ -127,6 +145,10 @@ Cell* new_port_cell();  // Guard held; the proxy comes next
 std::vector<std::shared_ptr<Object>> local_ports();
 // A last reference in this process went (~Object).
 void release(Cell* c);
+Cell* new_pipe_context(PipeContext* context);  // Guard held
+void destroy_pipe_context(PipeContext* context);  // Guard held
+// Pins held by queued data or a descriptor transfer. Guard held.
+void unpin(Cell* c);
 // After a change of state: wakes the other processes that hold the cell. Guard held.
 void changed(Cell* c);
 void wake_holders(u64 slots);
@@ -137,7 +159,8 @@ void mail_self();
 u32 mail_seen();
 void wait_mail(u32 seen, const std::chrono::steady_clock::time_point* deadline);  // no lock held
 u64 my_slot_bit();
-// Mutants a thread that ended still had.
+// Track Windows threads and release their abandoned mutants on exit.
+void thread_started(u64 tid);
 void thread_ended(u64 tid);
 
 // Named objects, for all processes. Guard held.
@@ -171,6 +194,8 @@ inline constexpr StandIn stand_ins[] = {{4, 0, 0, u"System"},      {0x20, 4, 0, 
 void adopt_process(u64 pid, const std::shared_ptr<Process>& p);
 std::vector<Cell*> processes();  // Guard held
 u64 process_of_thread(u64 tid);
+// A snapshot of a member of this session. Only the owning process reads its /proc files.
+bool process_snapshot(int host_pid, HostProcess& out, bool threads);
 
 // ---- objects on the way between processes ----
 
@@ -186,6 +211,9 @@ struct Message {
     u64 a[6] = {};
     std::vector<SpecHandle> objects;
     std::vector<int> fds;
+#ifdef __OHOS__
+    std::string bytes;
+#endif
 };
 // One call to another process's kernel. False if it is gone.
 bool call(i32 host_pid, Message& in, Message& out);

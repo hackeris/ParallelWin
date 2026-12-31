@@ -80,6 +80,7 @@ void APIENTRY BufferData(GLenum target, GLsizeiptr size, const void* data, GLenu
     if (data) memcpy(b->data.data(), data, size);
     b->usage = usage, b->mapped = 0;
     b->dirty_from = 0, b->dirty_to = size;
+    b->revision = 0;
 }
 void APIENTRY BufferSubData(GLenum target, GLintptr at, GLsizeiptr size, const void* data) {
     NEED(c);
@@ -111,6 +112,7 @@ void* APIENTRY MapBufferRange(GLenum target, GLintptr at, GLsizeiptr size, GLbit
     if (b->mapped) return c->fail(GL_INVALID_OPERATION), nullptr;
     if (at < 0 || size <= 0 || size_t(at + size) > b->data.size()) return c->fail(GL_INVALID_VALUE), nullptr;
     b->mapped = how, b->map_at = at, b->map_size = size;
+    if (how & GL_MAP_WRITE_BIT) b->revision = 0;
     return b->data.data() + at;
 }
 void* APIENTRY MapBuffer(GLenum target, GLenum how) {

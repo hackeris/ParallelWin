@@ -226,7 +226,7 @@ void* async_main(void*) {
             for (auto& [f, n] : spawn) {
                 for (u32 k = 0; k < n; ++k) {
                     std::shared_ptr<Thread> th;
-                    NTSTATUS s = create_thread(f->start, f->param, false, f->stack_reserve, f->stack_commit, th);
+                    NTSTATUS s = create_thread(f->start, f->param, 0, f->stack_reserve, f->stack_commit, th);
                     if (!nt_success(s)) {
                         std::lock_guard g(wait_mutex());
                         f->total--;

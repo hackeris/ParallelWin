@@ -1,8 +1,10 @@
 // Shaders, programs and their uniforms.
 #include "gl.hpp"
 
+#include <initguid.h>
 #include <d3dcompiler.h>
 #include <string.h>
+#include <type_traits>
 
 namespace gl {
 namespace {
@@ -156,7 +158,7 @@ bool link(Program& p, const glsl::Shader* v, const glsl::Shader* g, const glsl::
     Lock l(d);
     for (auto& s : p.shaders) s = {};
     for (auto& w : p.wide) w.reset();
-    p.code.reset(), p.layouts.clear(), p.log.clear();
+    p.code.reset(), p.layouts.clear(), p.packed.clear(), p.log.clear();
     if (!shaders_of(d, p, false)) return say("[pntgl] a program: %s", p.log.c_str()), false;
     p.constants.reset();
     if (p.l.uniform_bytes) {
@@ -170,7 +172,24 @@ bool link(Program& p, const glsl::Shader* v, const glsl::Shader* g, const glsl::
 // Values of a uniform in the buffer, as OpenGL has them in memory.
 template <typename T>
 void put(Program& p, const glsl::Leaf& f, int element, int count, const T* from, bool turned) {
-    for (int e = 0; e < count && element + e < f.count; ++e)
+    count = std::min(count, f.count - element);
+    if (count <= 0) return;
+    // Most vector, mat4 and tightly packed array writes already have
+    // the shader's byte layout. Keep bool conversion, padding and transpose
+    // on the component path. Compare bits, including zero signs and NaNs.
+    if constexpr (sizeof(T) == 4) {
+        constexpr Base base = std::is_same_v<T, GLfloat> ? Base::Float : std::is_same_v<T, GLint> ? Base::Int : Base::Uint;
+        const int bytes = f.type.size() * 4;
+        if (!turned && f.type.base == base && (f.type.cols == 1 || f.type.rows == 4) && (count == 1 || f.stride == bytes)) {
+            u_char* to = p.uniforms.data() + f.offset + element * f.stride;
+            const size_t n = size_t(count) * bytes;
+            if (!p.dirty && !memcmp(to, from, n)) return;
+            memcpy(to, from, n);
+            p.dirty = true;
+            return;
+        }
+    }
+    for (int e = 0; e < count; ++e)
         for (int col = 0; col < f.type.cols; ++col)
             for (int row = 0; row < f.type.rows; ++row) {
                 const T v = turned ? from[row * f.type.cols + col] : from[col * f.type.rows + row];
@@ -361,9 +380,11 @@ GLint APIENTRY GetUniformLocation(GLuint n, const GLchar* name) {
 }
 
 template <typename T>
-void set(Program* p, GLint at, GLsizei count, int size, const T* v, bool matrix = false, bool turned = false) {
+void set(GLint at, GLsizei count, int size, const T* v, bool matrix = false, bool turned = false) {
     NEED(c);
+    if (count < 0) return c->fail(GL_INVALID_VALUE);
     if (at == -1) return;
+    Program* p = c->program.get();
     if (!p || at < 0 || size_t(at) >= p->locations.size()) return c->fail(GL_INVALID_OPERATION);
     const auto& l = p->locations[at];
     if (l.sampler >= 0) {
@@ -375,21 +396,20 @@ void set(Program* p, GLint at, GLsizei count, int size, const T* v, bool matrix 
     if (f.type.size() != size || (f.type.cols > 1) != matrix) return c->fail(GL_INVALID_OPERATION);
     put(*p, f, l.element, count, v, turned);
 }
-Program* used() { Context* c = current(); return c ? c->program.get() : nullptr; }
 
 #define UNIFORMS(T, s)                                                                                                            \
-    void APIENTRY Uniform1##s(GLint l, T a) { set(used(), l, 1, 1, &a); }                                                         \
-    void APIENTRY Uniform2##s(GLint l, T a, T b) { const T v[] = {a, b}; set(used(), l, 1, 2, v); }                               \
-    void APIENTRY Uniform3##s(GLint l, T a, T b, T c) { const T v[] = {a, b, c}; set(used(), l, 1, 3, v); }                       \
-    void APIENTRY Uniform4##s(GLint l, T a, T b, T c, T d) { const T v[] = {a, b, c, d}; set(used(), l, 1, 4, v); }               \
-    void APIENTRY Uniform1##s##v(GLint l, GLsizei n, const T* v) { set(used(), l, n, 1, v); }                                     \
-    void APIENTRY Uniform2##s##v(GLint l, GLsizei n, const T* v) { set(used(), l, n, 2, v); }                                     \
-    void APIENTRY Uniform3##s##v(GLint l, GLsizei n, const T* v) { set(used(), l, n, 3, v); }                                     \
-    void APIENTRY Uniform4##s##v(GLint l, GLsizei n, const T* v) { set(used(), l, n, 4, v); }
+    void APIENTRY Uniform1##s(GLint l, T a) { set(l, 1, 1, &a); }                                                                 \
+    void APIENTRY Uniform2##s(GLint l, T a, T b) { const T v[] = {a, b}; set(l, 1, 2, v); }                                       \
+    void APIENTRY Uniform3##s(GLint l, T a, T b, T c) { const T v[] = {a, b, c}; set(l, 1, 3, v); }                               \
+    void APIENTRY Uniform4##s(GLint l, T a, T b, T c, T d) { const T v[] = {a, b, c, d}; set(l, 1, 4, v); }                       \
+    void APIENTRY Uniform1##s##v(GLint l, GLsizei n, const T* v) { set(l, n, 1, v); }                                             \
+    void APIENTRY Uniform2##s##v(GLint l, GLsizei n, const T* v) { set(l, n, 2, v); }                                             \
+    void APIENTRY Uniform3##s##v(GLint l, GLsizei n, const T* v) { set(l, n, 3, v); }                                             \
+    void APIENTRY Uniform4##s##v(GLint l, GLsizei n, const T* v) { set(l, n, 4, v); }
 UNIFORMS(GLfloat, f)
 UNIFORMS(GLint, i)
 UNIFORMS(GLuint, ui)
-#define MATRIX(name, size) void APIENTRY UniformMatrix##name##fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { set(used(), l, n, size, v, true, t); }
+#define MATRIX(name, size) void APIENTRY UniformMatrix##name##fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { set(l, n, size, v, true, t); }
 MATRIX(2, 4) MATRIX(3, 9) MATRIX(4, 16) MATRIX(2x3, 6) MATRIX(3x2, 6) MATRIX(2x4, 8) MATRIX(4x2, 8) MATRIX(3x4, 12) MATRIX(4x3, 12)
 
 template <typename T>
@@ -527,6 +547,24 @@ void APIENTRY GetTransformFeedbackVarying(GLuint n, GLuint i, GLsizei room, GLsi
 
 // ---- Direct3D's shaders of a program -----------------------------------------------------------
 
+// The compiler may remove a flat input entirely, especially in generated
+// shaders with many variants. Check the linked pixel shader once, never in
+// the draw loop. If reflection fails, preserve the declared convention.
+static bool uses_flat(ID3DBlob& shader, const std::vector<std::string>& flat) {
+    if (flat.empty()) return false;
+    Com<ID3D11ShaderReflection> r;
+    D3D11_SHADER_DESC desc{};
+    if (FAILED(D3DReflect(shader.GetBufferPointer(), shader.GetBufferSize(), IID_ID3D11ShaderReflection,
+                          reinterpret_cast<void**>(r.put()))) || FAILED(r->GetDesc(&desc))) return true;
+    for (UINT i = 0; i < desc.InputParameters; ++i) {
+        D3D11_SIGNATURE_PARAMETER_DESC input{};
+        if (FAILED(r->GetInputParameterDesc(i, &input))) return true;
+        if (input.ReadWriteMask)
+            for (const auto& name : flat) if (!_stricmp(name.c_str(), input.SemanticName)) return true;
+    }
+    return false;
+}
+
 Program::Shaders* shaders_of(Device& d, Program& p, bool swizzled) {
     Program::Shaders& s = p.shaders[swizzled];
     if (s.fragment) return &s;
@@ -542,6 +580,7 @@ Program::Shaders* shaders_of(Device& d, Program& p, bool swizzled) {
                 (g && FAILED(d.device->CreateGeometryShader(g->GetBufferPointer(), g->GetBufferSize(), nullptr, s.geometry.put()))) ||
                 FAILED(d.device->CreatePixelShader(f->GetBufferPointer(), f->GetBufferSize(), nullptr, s.fragment.put())))
                 return s = {}, p.log = "ERROR: Direct3D does not take the shaders\n", nullptr;
+            s.flat = uses_flat(*f.get(), p.l.flat);
             s.last = g ? g : v;
             if (!p.code) p.code = v;
             return &s;

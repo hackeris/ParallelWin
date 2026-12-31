@@ -191,22 +191,32 @@ std::shared_ptr<FontInstance> dc_font(Dc& d, float scale) {
     auto f = gdi_get_as<Font>(d.font ? d.font : stock_object(13), GDI_FONT);
     if (!f) f = gdi_get_as<Font>(stock_object(13), GDI_FONT);
     if (!f) return nullptr;
-    std::u16string face = f->face;
-    i32 h = f->height;
-    if (face == u"System" || face == u"MS Shell Dlg" || face.empty()) {
-        if (face == u"System") h = dp(-12);
-        face = installed_language().ui_font;
+    const bool system = f->face == u"System";
+    const i32 height = system ? dp(-12) : f->height;
+    const u64 catalog = font_catalog_generation();
+    if (f->realized && f->realized_catalog == catalog && f->realized_height == height && f->realized_scale == scale)
+        return f->realized;
+
+    const std::u16string face = system || f->face == u"MS Shell Dlg" || f->face.empty()
+                                    ? installed_language().ui_font : f->face;
+    auto instance = font_instance(face, height, f->weight, f->italic, f->underline, f->strikeout, f->charset);
+    if (instance && scale != 1) {
+        const i32 scaled = static_cast<i32>(std::lround((height ? height : -instance->em) * scale));
+        instance = font_instance(face, scaled ? scaled : -1, f->weight, f->italic, f->underline, f->strikeout, f->charset);
     }
-    auto i = font_instance(face, h, f->weight, f->italic, f->underline, f->strikeout, f->charset);
-    if (!i || scale == 1) return i;
-    h = static_cast<i32>(std::lround((h ? h : -i->em) * scale));
-    return font_instance(face, h ? h : -1, f->weight, f->italic, f->underline, f->strikeout, f->charset);
+    if (instance) {
+        f->realized = instance;
+        f->realized_catalog = catalog;
+        f->realized_height = height;
+        f->realized_scale = scale;
+    }
+    return instance;
 }
 
 i32 text_width(FontInstance& f, const char16_t* s, size_t n, bool glyphs) {
     i32 w = 0;
     if (glyphs) {
-        for (size_t i = 0; i < n; ++i) w += f.glyph_by_id(s[i]).advance;
+        for (size_t i = 0; i < n; ++i) w += f.advance_by_id(s[i]);
         return w;
     }
     for (size_t i = 0; i < n; ++i) {
@@ -277,6 +287,7 @@ Painter::Painter(Window* w, bool whole) {
     d.surface->width = t->surf_w;
     d.surface->height = t->surf_h;
     d.surface->external = t->surf;
+    d.surface->direct = &display().direct.window_pixels;
     d.hwnd = w->hwnd;
     d.top_x = t->rect().left;
     d.top_y = t->rect().top;
@@ -424,6 +435,19 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
     const Rect to = on_surface(dst, Rect{x, y, x + cx, y + cy});
     const Rect part = src ? on_surface(*src, Rect{xs, ys, xs + cxs, ys + cys}) : Rect{};
     if (src && dst.mirrored() != src->mirrored() && !(dst.dir & 8 /*LAYOUT_BITMAPORIENTATIONPRESERVED*/)) mx = !mx;
+    // Rectangles above are device coordinates. Scale relative offsets during
+    // sampling in that same space, with an independent map on each DC.
+    if (dst.scaled() || (src && src->scaled())) {
+        if (to.empty() || (src && part.empty())) return;
+        cx = to.width();
+        cy = to.height();
+        if (src) {
+            cxs = part.width();
+            cys = part.height();
+            mx ^= (src->xx < 0) != (dst.xx < 0);
+            my ^= (src->yy < 0) != (dst.yy < 0);
+        }
+    }
     Bitmap* sb = src ? src->surface.get() : nullptr;
     // Monochrome sources map 0 to the destination's text colour and 1 to its background.
     u32 fg = to_pixel(plain_color(*gp<u32>(dst.user + dca::crForeground)));
@@ -432,8 +456,8 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
     if (sb && sb == screen().get() && &db != sb) sb = shown_screen();
     bool mono = sb && sb->bpp == 1 && db.bpp != 1;
     bool to_mono = sb && sb->bpp != 1 && db.bpp == 1;  // the source's background becomes 1, the rest 0
-    u32 src_bg = to_mono && src->user ? to_pixel(plain_color(*gp<u32>(src->user + dca::crBackground))) : 0;
-    if (sb && code == 0xCC && !mono && !to_mono && !op && !mx && !my && *gp<u8>(dst.user + dca::jStretchBltMode) == 4 &&
+    u32 src_bg = to_mono && src->user ? to_pixel(*gp<u32>(src->user + dca::crBackground) & 0xFFFFFF) : 0;
+    if (sb && !dst.scaled() && code == 0xCC && !mono && !to_mono && !op && !mx && !my && *gp<u8>(dst.user + dca::jStretchBltMode) == 4 &&
         cxs >= cx && cys >= cy && (cxs > cx || cys > cy)) {
         if (part.left >= 0 && part.top >= 0 && part.right <= sb->width && part.bottom <= sb->height) {
             Dc small;
@@ -443,19 +467,20 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
             return blit(dst, x, y, cx, cy, &small, 0, 0, cx, cy, rop);
         }
     }
-    // A copy within one bitmap may overlap: read from a copy of the source.
+    // A scale can put most of a source rectangle outside the bitmap.
+    // Snapshot only actual pixels, and only if the two areas can overlap.
     std::vector<u32> copy;
-    i32 sx0 = part.left, sy0 = part.top;
-    if (sb && sb->row(0) == db.row(0)) {
-        copy.assign(size_t(cxs) * cys, 0);
-        const i32 lo = std::max(0, -sx0), hi = std::min(cxs, sb->width - sx0);
-        if (lo < hi) {
-            const size_t bytes = size_t(hi - lo) * 4;
-            for (i32 j = 0; j < cys; ++j)
-                if (sy0 + j >= 0 && sy0 + j < sb->height)
-                    std::memcpy(copy.data() + size_t(j) * cxs + lo, sb->row(sy0 + j) + sx0 + lo, bytes);
-        }
+    const i32 sx0 = part.left, sy0 = part.top;
+    Rect saved{};
+    if (sb && sb->row(0) == db.row(0) && !intersect(part, to).empty()) {
+        saved = intersect(part, {0, 0, sb->width, sb->height});
+        if (saved.empty()) return;
+        copy.resize(size_t(saved.width()) * saved.height());
+        for (i32 j = saved.top; j < saved.bottom; ++j)
+            std::memcpy(copy.data() + size_t(j - saved.top) * saved.width(),
+                        sb->row(j) + saved.left, size_t(saved.width()) * sizeof(u32));
     }
+    const i32 start_x = sx0 - saved.left;
     Rect done;
     for (const Rect& k : dst.clips) {
         Rect r = intersect(to, k);
@@ -468,11 +493,12 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
                 i32 j = cys == cy ? py - to.top : static_cast<i32>(i64(py - to.top) * cys / cy);
                 if (my) j = cys - 1 - j;
                 if (sy0 + j < 0 || sy0 + j >= sb->height) continue;
-                from = copy.empty() ? sb->row(sy0 + j) + sx0 : copy.data() + size_t(j) * cxs;
+                from = copy.empty() ? sb->row(sy0 + j)
+                                    : copy.data() + size_t(sy0 + j - saved.top) * saved.width();
             }
             if (sb && !mono && !to_mono && cxs == cx && !mx && sx0 + (r.left - to.left) >= 0 &&
                 sx0 + (r.right - to.left) <= sb->width) {
-                const u32* srow = from + (r.left - to.left);
+                const u32* srow = from + (start_x + (r.left - to.left));
                 if (!op) {
                     blit_rop_row(row + r.left, srow, r.width(), pat, code);
                     continue;
@@ -488,7 +514,7 @@ void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cx
                     i32 i = cxs == cx ? px - to.left : static_cast<i32>(i64(px - to.left) * cxs / cx);
                     if (mx) i = cxs - 1 - i;
                     if (sx0 + i < 0 || sx0 + i >= sb->width) continue;
-                    s = from[i];
+                    s = from[start_x + i];
                     if (mono) s = (s & 0xFFFFFF) ? bg : fg;
                     if (to_mono) s = (s & 0xFFFFFF) == src_bg ? 0xFFFFFF : 0;
                 }
@@ -518,6 +544,8 @@ void put_frame(Dc& dst, const Rect& to, Bitmap& frame, const Rect& from, bool rg
     bool same = to.width() == from.width();
     Window* shown = window(dst.hwnd);
     u32 opaque = shown && shown->top()->glass ? 0xFF000000 : 0;
+    if (shown && same && !opaque && to.height() == from.height() && frame.dib_bits &&
+        !frame.shadow && !frame.bottom_up && put_client(dst, *shown, at, frame, from, rgba)) return;
     std::vector<i32> column;  // the source column of each destination column
     if (!same) {
         column.resize(at.width());
@@ -602,7 +630,9 @@ NTSYS(NtGdiExtTextOutW) {
     u64 pdx = c.arg(7);
     float kx, ky;
     world_scale(*d, kx, ky);
-    auto f = dc_font(*d, ky);
+    kx *= static_cast<float>(d->page_x);
+    ky *= static_cast<float>(d->page_y);
+    auto f = dc_font(*d, std::fabs(ky));
     if (!f) return 0;
     auto to_x = [&](i32 v) { return static_cast<i32>(std::lround(v * kx)); };
     auto to_y = [&](i32 v) { return static_cast<i32>(std::lround(v * ky)); };
@@ -650,7 +680,9 @@ NTSYS(NtGdiExtTextOutW) {
     if (prc) {
         Rect r = *gp<Rect>(prc);
         r = {to_x(r.left), to_y(r.top), to_x(r.right), to_y(r.bottom)};
-        Rect dr = on_surface(*d, r);
+        if (kx < 0) std::swap(r.left, r.right);
+        if (ky < 0) std::swap(r.top, r.bottom);
+        Rect dr = place_pixels(*d, r);
         if (flags & 2) fill(*d, dr, bg);  // ETO_OPAQUE
         if (flags & 4) {                   // ETO_CLIPPED
             d->clips = intersect_with(d->clips, dr);
@@ -664,7 +696,7 @@ NTSYS(NtGdiExtTextOutW) {
         draw_turned(*d, *f, float(d->org_x) + px, float(d->org_y) + py, left - x, top - y, width, s, n, fg, opaque ? &bg : nullptr,
                     dx.empty() ? nullptr : dx.data(), glyphs, dy.empty() ? nullptr : dy.data());
     } else if (n) {
-        const Rect box = on_surface(*d, Rect{left, top, left + width, top + h});  // from the right or not, text reads as ever
+        const Rect box = place_pixels(*d, Rect{left, top, left + width, top + h});  // from the right or not, text reads as ever
         if (*gp<u32>(d->user + dca::lBkMode) == 2 && !(flags & 2))
             fill(*d, box, bg);
         draw_text(*d, *f, box.left, d->org_y + baseline, s, n, fg, dx.empty() ? nullptr : dx.data(),
@@ -709,7 +741,7 @@ NTSYS(NtGdiGetTextExtentExW) {
     i32 w = 0, fit = 0;
     i32 extra = static_cast<i32>(*gp<u32>(d->user + dca::lTextExtra));
     for (u32 i = 0; i < n; ++i) {
-        w += (c.arg32(7) & 1 ? f->glyph_by_id(s[i]).advance : f->advance(s[i])) + extra;
+        w += (c.arg32(7) & 1 ? f->advance_by_id(s[i]) : f->advance(s[i])) + extra;
         if (pdx) gp<i32>(pdx)[i] = w;
         if (w <= max) fit = static_cast<i32>(i + 1);
     }
@@ -919,7 +951,7 @@ NTSYS(NtGdiGradientFill) {
                         double q = (double(x - a.x) * (e.y - a.y) - double(e.x - a.x) * (y - a.y)) / area;
                         double s = (double(b.x - a.x) * (y - a.y) - double(x - a.x) * (b.y - a.y)) / area;
                         auto ch = [&](u16 i, u16 j, u16 k) { return u32(std::clamp(i + (j - i) * q + (k - i) * s, 0.0, 65535.0)) >> 8; };
-                        fill(*d, Rect{pixel_x(*d, x), y + d->org_y, pixel_x(*d, x) + 1, y + d->org_y + 1},
+                        fill(*d, on_surface(*d, Rect{x, y, x + 1, y + 1}),
                              ch(a.r, b.r, e.r) << 16 | ch(a.g, b.g, e.g) << 8 | ch(a.b, b.b, e.b));
                     }
             continue;
@@ -966,7 +998,10 @@ NTSYS(NtGdiLineTo) {
     i32 x0 = *gp<i32>(d->user + dca::ptlCurrent), y0 = *gp<i32>(d->user + dca::ptlCurrent + 4);
     bool null = false;
     u32 px = pen_pixel(*d, null);
-    if (!null) draw_line(*d, pixel_x(*d, x0), d->org_y + y0, pixel_x(*d, x), d->org_y + y, px);
+    if (!null) {
+        const Point start = surface_point(*d, x0, y0), end = surface_point(*d, x, y);
+        draw_line(*d, start.x, start.y, end.x, end.y, px);
+    }
     *gp<i32>(d->user + dca::ptlCurrent) = x;
     *gp<i32>(d->user + dca::ptlCurrent + 4) = y;
     return 1;
@@ -985,7 +1020,7 @@ NTSYS(NtGdiPolyPolyDraw) {
     for (u32 k = 0; k < nc; ++k) {
         u32 n = gp<u32>(counts)[k];
         std::vector<Point> v;
-        for (u32 i = 0; i < n; ++i) v.push_back({pixel_x(*d, gp<i32>(p)[2 * i]), gp<i32>(p)[2 * i + 1] + d->org_y});
+        for (u32 i = 0; i < n; ++i) v.push_back(surface_point(*d, gp<i32>(p)[2 * i], gp<i32>(p)[2 * i + 1]));
         if (type == 3) v = flatten_bezier(v);
         if (type == 1) fill_polygon(*d, v, *gp<u64>(d->user + dca::hbrush));
         if (!null) stroke(*d, v, type == 1, px, pen_width(*d));
@@ -1002,7 +1037,7 @@ NTSYS(NtGdiPolyPolyDraw) {
 NTSYS(NtGdiGetPixel) {
     auto d = dc_of(c.arg(0));
     if (!d || !d->surface) return 0xFFFFFFFF;
-    i32 x = pixel_x(*d, static_cast<i32>(c.arg32(1))), y = d->org_y + static_cast<i32>(c.arg32(2));
+    auto [x, y] = surface_point(*d, static_cast<i32>(c.arg32(1)), static_cast<i32>(c.arg32(2)));
     if (clipped_out(*d, x, y)) return 0xFFFFFFFF;
     Bitmap* from = d->surface == screen() ? shown_screen() : d->surface.get();
     return to_colorref(from->row(y)[x]);
@@ -1011,7 +1046,7 @@ NTSYS(NtGdiGetPixel) {
 NTSYS(NtGdiSetPixel) {
     auto d = dc_of(c.arg(0));
     if (!d) return 0xFFFFFFFF;
-    i32 x = pixel_x(*d, static_cast<i32>(c.arg32(1))), y = d->org_y + static_cast<i32>(c.arg32(2));
+    auto [x, y] = surface_point(*d, static_cast<i32>(c.arg32(1)), static_cast<i32>(c.arg32(2)));
     fill(*d, Rect{x, y, x + 1, y + 1}, to_pixel(c.arg32(3) & 0xFFFFFF));
     return c.arg32(3) & 0xFFFFFF;
 }
@@ -1061,15 +1096,11 @@ NTSYS(NtGdiExtGetObjectW) {
             auto put = [&](int at, u32 v) { std::memcpy(dib + at, &v, 4); };
             put(0x20, 40);
             put(0x24, static_cast<u32>(b->width));
-            put(0x28, static_cast<u32>(b->height));  // positive from the top down, too
+            // KMT storage is top-down. Its synthetic BI_RGB header
+            // reports the bitmap height and no compressed payload size.
+            put(0x28, static_cast<u32>(b->from_dxgk || b->bottom_up ? b->height : -b->height));
             put(0x2c, 1 | (u32(b->bpp) << 16));
-            put(0x30, b->compression);
-            put(0x34, b->dib_stride * static_cast<u32>(b->height));
-            std::memcpy(dib + 0x38, b->per_meter, sizeof b->per_meter);
-            if (b->bpp <= 8) put(0x40, 1u << b->bpp);  // all of them, however many the program gave
-            if (b->compression) std::memcpy(dib + 0x48, b->masks, sizeof b->masks);  // without: zeros
-            std::memcpy(dib + 0x58, &b->section, 8);
-            put(0x60, b->section_offset);
+            if (!b->from_dxgk) put(0x34, b->dib_stride * static_cast<u32>(b->height));
             std::memcpy(gp<void>(buf), dib, 0x68);
             return 0x68;
         }

@@ -156,16 +156,17 @@ void do_later() {
 }
 
 // A context of the older model has no queue. What it was given has to be done first.
-void give(const std::shared_ptr<Object>& ctx, Work w) {
+NTSTATUS give(const std::shared_ptr<Object>& ctx, Work w) {
     PN_TRACE("    context %p: work of kind %d (value %llu) behind %zu", static_cast<void*>(ctx.get()), w.kind,
              w.values.empty() ? 0ull : static_cast<unsigned long long>(w.values[0]), ctx->work.size());
     if (!ctx->queued) {
         std::unique_lock lk(g_mu);
-        g_work_done.wait_for(lk, std::chrono::milliseconds(500), [&] { return ctx->pending == 0; });
+        g_work_done.wait_for(lk, std::chrono::milliseconds(500), [&] { return ctx->stopped() || !ctx->pending; });
     }
     std::vector<std::shared_ptr<pn::Event>> set;
     {
         std::lock_guard lk(g_mu);
+        if (ctx->stopped()) return kDeviceRemoved;
         if (ctx->queued) {
             ctx->work.push_back(std::move(w));
         } else {
@@ -175,7 +176,7 @@ void give(const std::shared_ptr<Object>& ctx, Work w) {
                 std::call_once(once, [] { std::thread(do_later).detach(); });
                 g_later.push_back({serial, std::move(w)});
                 g_more_later.notify_one();
-                return;
+                return st::SUCCESS;
             }
             do_now(w, set);
         }
@@ -183,6 +184,7 @@ void give(const std::shared_ptr<Object>& ctx, Work w) {
         set.insert(set.end(), more.begin(), more.end());
     }
     set_all(set);
+    return st::SUCCESS;
 }
 
 }  // namespace
@@ -205,9 +207,12 @@ using namespace dxgk;
 // D3DKMT_CREATECONTEXTVIRTUAL {hDevice, node, engine, flags, data*@0x10, size, hint, hContext@0x20 out}
 NTSYS(NtGdiDdDDICreateContextVirtual) {
     u64 p = c.arg(0);
-    if (!p || !find(*gp<u32>(p), Object::Device)) return st::INVALID_PARAMETER;
+    auto device = p ? find(*gp<u32>(p), Object::Device) : nullptr;
+    if (!device) return st::INVALID_PARAMETER;
+    if (device->stopped()) return kDeviceRemoved;
     auto o = std::make_shared<Object>();
     o->type = Object::Context;
+    o->device_error = device->device_error;
     o->queued = true;
     *gp<u32>(p + 0x20) = add(o);
     std::lock_guard lk(g_mu);
@@ -218,7 +223,9 @@ NTSYS(NtGdiDdDDICreateContextVirtual) {
 // D3DKMT_CREATEPAGINGQUEUE {hDevice, priority, hPagingQueue@8 out, hSyncObject@0xC out, fence value*@0x10 out, adapter}
 NTSYS(NtGdiDdDDICreatePagingQueue) {
     u64 p = c.arg(0);
-    if (!p || !find(*gp<u32>(p), Object::Device)) return st::INVALID_PARAMETER;
+    auto device = p ? find(*gp<u32>(p), Object::Device) : nullptr;
+    if (!device) return st::INVALID_PARAMETER;
+    if (device->stopped()) return kDeviceRemoved;
     auto q = std::make_shared<Object>(), f = std::make_shared<Object>();
     q->type = Object::PagingQueue;
     f->type = Object::Fence; f->monitored = true;
@@ -249,6 +256,7 @@ NTSYS(NtGdiDdDDISubmitCommand) {
     u64 data = *gp<u64>(p + 0x120);
     auto ctx = n ? find(*gp<u32>(p + 0x1C), Object::Context) : nullptr;
     if (!ctx) return st::INVALID_PARAMETER;
+    if (ctx->stopped()) return kDeviceRemoved;
     if (n > 1) PN_INFO("[dxgk] commands for %u contexts are not known", n);
     // WARP's own part of the data: {"SYNC", size, ..., value@0x18, address@0x20}. It starts on the commands
     // when the value is there.
@@ -260,8 +268,7 @@ NTSYS(NtGdiDdDDISubmitCommand) {
             break;
         }
     if (!w.start) PN_INFO("[dxgk] commands without a value to start them");
-    give(ctx, std::move(w));
-    return st::SUCCESS;
+    return give(ctx, std::move(w));
 }
 
 // ---- fences -------------------------------------------------------------------------------
@@ -317,10 +324,10 @@ static NTSTATUS from_gpu(u64 p, Work::Kind kind) {
     if (!ctx) return st::INVALID_PARAMETER;
     Work w{kind, {}, {}, nullptr};
     // The GPU does the work of all contexts in the order it came, so that what one waits for is done.
+    if (ctx->stopped()) return kDeviceRemoved;
     if (!ctx->queued && kind == Work::Wait) return st::SUCCESS;
     if (!read_fences(gp<u32>(p)[1], *gp<u64>(p + 8), *gp<u64>(p + 0x10), w)) return st::INVALID_PARAMETER;
-    give(ctx, std::move(w));
-    return st::SUCCESS;
+    return give(ctx, std::move(w));
 }
 NTSYS(NtGdiDdDDIWaitForSynchronizationObjectFromGpu) { return from_gpu(c.arg(0), Work::Wait); }
 NTSYS(NtGdiDdDDISignalSynchronizationObjectFromGpu) { return from_gpu(c.arg(0), Work::Signal); }
@@ -344,7 +351,8 @@ NTSYS(NtGdiDdDDISignalSynchronizationObjectFromGpu2) {
         auto ctx = find(gp<u32>(*gp<u64>(p + 0x18))[i], Object::Context);
         if (!ctx) return st::INVALID_PARAMETER;
         if (n > 1) PN_INFO("[dxgk] a signal by %u contexts is not known", n);
-        give(ctx, w);
+        const NTSTATUS status = give(ctx, w);
+        if (!nt_success(status)) return status;
     }
     return st::SUCCESS;
 }

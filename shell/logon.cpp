@@ -82,19 +82,28 @@ int log_user_on() {
 }
 
 int present_user() {
-    // The service takes the user to be in the session of who tells it.
-    DWORD session = 1;
-    HANDLE me, user;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_SESSIONID, &me) ||
-        !SetTokenInformation(me, TokenSessionId, &session, sizeof(session)))
-        return 1;
-    auto find = [](const wchar_t *dll, const char *name) { return reinterpret_cast<void *>(GetProcAddress(LoadLibraryW(dll), name)); };
+    // Report the existing interactive logon to the guest User Manager. Like
+    // winlogon this short-lived helper runs in the active console session.
+    DWORD session = WTSGetActiveConsoleSessionId();
+    if (session == 0xFFFFFFFF || !session) return 1;
+    HANDLE me = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_SESSIONID, &me)) return 1;
+    DWORD from = 0, used = 0;
+    const BOOL configured = GetTokenInformation(me, TokenSessionId, &from, sizeof(from), &used) && from == 0 &&
+                            SetTokenInformation(me, TokenSessionId, &session, sizeof(session));
+    CloseHandle(me);
+    if (!configured) return 1;
+    auto find = [](const wchar_t *dll, const char *name) {
+        HMODULE m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return m ? reinterpret_cast<void *>(GetProcAddress(m, name)) : nullptr;
+    };
     auto query = reinterpret_cast<BOOL(WINAPI *)(ULONG, HANDLE *)>(find(L"wtsapi32.dll", "WTSQueryUserToken"));
     auto inform = reinterpret_cast<HRESULT(WINAPI *)(HANDLE)>(find(L"usermgrcli.dll", "UMgrInformUserLogon"));
     if (!query || !inform) return 1;
     HRESULT result = E_FAIL;
-    for (int i = 0; i < 250 && FAILED(result); i++) {  // it has only begun to start
-        if (i) Sleep(20);
+    for (int i = 0; i < 250 && FAILED(result); ++i) {
+        if (i) Sleep(20);  // The service can still be registering its local interface.
+        HANDLE user = nullptr;
         if (!query(session, &user)) {
             result = HRESULT_FROM_WIN32(GetLastError());
             continue;

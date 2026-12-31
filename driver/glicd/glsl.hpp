@@ -29,7 +29,7 @@ struct Type {
 };
 
 struct Member { std::string name; Type type; bool row_major = false; int offset = 0; };
-struct Struct { std::string name; std::vector<Member> members; int size = 0; };
+struct Struct { std::string name; std::vector<Member> members; int size = 0; bool used = true; };
 
 struct Variable {
     std::string name;          // as in GLSL
@@ -45,6 +45,7 @@ struct Block { std::string name, instance; std::vector<Member> members; int size
 struct Shader {
     Stage stage = Stage::Vertex;
     int version = 110;
+    bool point_sampling = false;
     std::string error;                    // empty: all well
     std::vector<Struct> structs;
     std::vector<Variable> in, out, uniforms, samplers;
@@ -67,16 +68,21 @@ struct Linked {
     std::string error;
     std::string vertex, geometry, fragment;  // HLSL, entry "main"; no geometry: empty
     std::string points, lines;            // geometry shaders that make points and lines wider
+    bool point_sampling = false;          // integer sampling needs address, LOD and border state
+    std::vector<std::string> flat;  // fragment input semantics
+    bool vertex_id = false;               // only these draws need first_vertex updates
     bool sized = false;                   // the vertex shader says how large its points are
     bool second = false;                  // two colors for blending
     int corners = 0;                      // that the geometry shader takes
     std::vector<Captured> captured;
     std::vector<Variable> outputs;        // of the fragment shader, with their place
+    unsigned snorm_inputs = 0;            // vec4 attributes that can instead accept signed 10:10:10:2 bits
     std::vector<Variable> attributes;     // with their location; the semantic is ATTR<location>
     std::vector<Place> uniforms;
     std::vector<Leaf> leaves;             // of the uniforms, then of the blocks (block: their place in `blocks`)
     int uniform_bytes = 0;
     std::vector<Variable> samplers;       // location: the first register
+    unsigned sampler_slots[3] = {};       // texture and sampler registers declared in each Stage
     std::vector<Block> blocks;            // binding: the register, from 1
 };
 struct Wishes {                           // what the program has asked for before linking

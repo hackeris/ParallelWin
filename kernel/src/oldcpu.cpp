@@ -513,7 +513,7 @@ void patch_atomic_site(u64 pc, u32 raw) {
         // LDAPR -> LDAR in-place on first trap: exact 1-word replacement, no stub needed.
         const u32 ldar = (raw & 0xC00003FF) | 0x08DFFC00;
         std::lock_guard lk(g_dyn_lock);
-        if (__atomic_load_n(gp<u32>(pc), __ATOMIC_ACQUIRE) == raw) change_code(pc, ldar);
+        if (__atomic_load_n(gp<u32>(pc), __ATOMIC_ACQUIRE) == raw) change_code(pc, raw, ldar);
         return;
     }
     Piece p;
@@ -540,7 +540,7 @@ void patch_atomic_site(u64 pc, u32 raw) {
     }
     const i64 way = i64(slot) - i64(pc);
     if (way <= -kDynReach || way >= kDynReach) return;
-    change_code(pc, 0x14000000 | (u32(way / 4) & 0x3FFFFFF));
+    change_code(pc, raw, 0x14000000 | (u32(way / 4) & 0x3FFFFFF));
 }
 
 std::vector<u32> replace_atomics(u8* image, u32 size, const std::vector<std::pair<u32, u32>>& functions,

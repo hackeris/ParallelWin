@@ -23,7 +23,7 @@ struct KmtEscape {  // D3DKMT_ESCAPE
     UINT size, context;
 };
 LONG(WINAPI* g_escape)(const KmtEscape*);
-constexpr u32 kArena = 64u << 20, kLargest = 4u << 20;
+constexpr u32 kFirstArena = 4u << 20, kMaxArena = 64u << 20, kLargest = 4u << 20;
 }  // namespace
 
 bool Client::escape(u32 op, u32 a, u32& b, u64& p) {
@@ -40,10 +40,17 @@ bool Client::connect() {
     u32 b = 0;
     u64 p = 0;
     if (!g_escape || !escape(gpu::Escape::Connect, 0, b, p)) return false;
+    // DXGI unloads a UMD after the last device is released. The kernel
+    // keeps this process's renderer, ring, object namespace and completed
+    // serial alive. A newly loaded Client would start again at serial one
+    // and consume readbacks before the GPU has written them. Keep the same
+    // client and arena allocator when the application reopens the adapter.
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(&g_escape), &self)) return false;
     header_ = reinterpret_cast<gpu::Header*>(p);
     ring_ = reinterpret_cast<u8*>(p) + gpu::kHeader;
     head_ = header_->head;
-    wait_wakes_ = (b & 1) != 0;
     return true;
 }
 
@@ -94,24 +101,20 @@ void Client::push() {
     __atomic_store_n(&header_->head, head_, __ATOMIC_RELEASE);
 }
 
-u32 Client::flush(bool wake_now) {
+u32 Client::flush() {
     auto* c = command<gpu::FlushCmd>(gpu::Op::Flush);
     c->serial = serial_;
     push();
     __atomic_store_n(&header_->submitted, serial_, __ATOMIC_RELEASE);
-    if (wake_now) wake();
+    wake();
     return serial_++;
 }
 
 bool Client::wait(u32 serial) {
-    const bool flushed = int(serial - serial_) >= 0;
-    if (flushed) flush(!wait_wakes_);
-    if (flushed) __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&header_->sleeping, __ATOMIC_RELAXED)) {
-        for (int i = 0; i < 500; ++i) {
-            if (done(serial)) return true;
-            YieldProcessor();
-        }
+    if (int(serial - serial_) >= 0) flush();
+    for (int i = 0; i < 500; ++i) {
+        if (done(serial)) return true;
+        YieldProcessor();
     }
     while (!done(serial)) {
         if (header_->lost) return false;
@@ -132,6 +135,17 @@ u32 Client::add_arena(gpu::ArenaKind kind, u64 size) {
     if (bases_.size() <= b) bases_.resize(b + 1);
     bases_[b] = reinterpret_cast<u8*>(p);
     return b;
+}
+
+Client::Range Client::grow_pool(gpu::ArenaKind kind, u32 bytes, u32& next_size) {
+    const u32 target = next_size ? next_size : kFirstArena;
+    const u64 required = u64(bytes) + gpu::kArenaTail;
+    const u64 size = required > target ? required : target;
+    const u32 arena = add_arena(kind, size);
+    if (!arena) return {};
+    // A large individual resource gets a suitably sized arena without raising the pool's target.
+    if (size <= kMaxArena) next_size = target < kMaxArena ? target * 2 : kMaxArena;
+    return {arena, 0, static_cast<u32>(size - gpu::kArenaTail)};
 }
 
 void Client::reclaim() {
@@ -180,14 +194,14 @@ Slice Client::take(u32 size, gpu::ArenaKind kind) {
                 p.free[__builtin_ctz(part) - 8].push_back({p.bump.arena, p.bump.offset, part, u8(kind)});
                 p.bump.offset += part, p.bump.size -= part;
             }
-            u32 a = add_arena(kind, kArena);
-            if (!a) return {};
-            p.bump = {a, 0, kArena - gpu::kArenaTail};
+            p.bump = grow_pool(kind, size, p.next_small_arena);
+            if (!p.bump.arena) return {};
         }
         Slice s{p.bump.arena, p.bump.offset, size, u8(kind)};
         p.bump.offset += size, p.bump.size -= size;
         return s;
     }
+    if (size > UINT32_MAX - 0xFFFF) return {};
     size = (size + 0xFFFF) & ~0xFFFFu;
     for (int pass = 0; pass < 3; ++pass) {
         for (size_t i = 0; i < p.big.size(); ++i) {
@@ -202,10 +216,9 @@ Slice Client::take(u32 size, gpu::ArenaKind kind) {
             reclaim();
             if (used_bytes_ > 256u << 20) wait(used_[used_at_].serial), reclaim();
         } else if (pass == 1) {
-            u32 room = size > kArena - gpu::kArenaTail ? size : kArena - gpu::kArenaTail;
-            u32 a = add_arena(kind, u64(room) + gpu::kArenaTail);
-            if (!a) return {};
-            p.big.push_back({a, 0, room});
+            const auto room = grow_pool(kind, size, p.next_large_arena);
+            if (!room.arena) return {};
+            p.big.push_back(room);
         }
     }
     return {};

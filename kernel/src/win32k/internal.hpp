@@ -15,6 +15,11 @@
 
 namespace pn::win32k {
 
+// PEB.UserSharedInfoPtr and KernelCallbackTable occupy the same slot.
+// A tagged request is not a callable table.
+constexpr u64 kUserSharedInfoSlot = 0x58;
+constexpr u64 kUserSharedInfoTag = 1;
+
 // SHAREDINFO, as user32 keeps it (gSharedInfo, 0x240 bytes on ARM64).
 namespace si {
 constexpr u64 psi = 0x00;            // SERVERINFO*
@@ -46,6 +51,8 @@ constexpr u64 argbSystem = 0x11d8;    // COLORREF[31]: GetSysColor
 constexpr u64 ahbrSystem = 0x1258;    // HBRUSH[31]: GetSysColorBrush
 constexpr u64 hbrGray = 0x1350;       // the brush WM_CTLCOLORSCROLLBAR gets by default
 constexpr u64 dwLastInput = 0x1368;   // u32: GetLastInputInfo, which asks nobody
+constexpr u64 wheelScrollLines = 0x137c;  // u32
+constexpr u64 wheelScrollChars = 0x1380;  // u32
 constexpr u64 dwKeyCache = 0x1b48;    // u32: a thread's copies of the keys count while theirs is the same
 constexpr u64 dwAsyncKeyCache = 0x1b4c;  // u32: the same for GetAsyncKeyState
 constexpr u64 cCaptures = 0x1b50;     // u32: GetCapture asks only if there are any

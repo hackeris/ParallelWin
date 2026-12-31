@@ -71,12 +71,7 @@ i32 sys_metric(int i, u32 dpi) {
     case 62: return h + s(16);
     case 63: return 3;
     case 71: case 72: return s(15);
-    case 74:  // SM_MIDEASTENABLED: editors use this to enable bidirectional controls
-        for (u32 k = 0; k < layout_count(); ++k) {
-            const u16 language = layout_at(k).lang & 0x3FF;
-            if (language == 0x0D || language == 0x01) return 1;  // Hebrew or Arabic
-        }
-        return 0;
+    case 91: return 1;  // SM_MOUSEHORIZONTALWHEELPRESENT
     case 92: return s(4);
     default: return 0;
     }
@@ -105,9 +100,7 @@ void fill_screen_metrics(u64 psi) {
 
 static u32 step_dpi(u32 k) { return k ? 96 + 24 * (k - 1) : system_dpi(); }
 
-namespace {
-
-void logfont(u64 p, i32 height, i32 weight, const char16_t* face) {
+static void logfont(u64 p, i32 height, i32 weight, const char16_t* face) {
     std::memset(gp<void>(p), 0, 0x5c);
     *gp<i32>(p) = height;
     *gp<i32>(p + 0x10) = weight;
@@ -116,7 +109,7 @@ void logfont(u64 p, i32 height, i32 weight, const char16_t* face) {
     for (int i = 0; face[i] && i < 31; ++i) gp<char16_t>(p + 0x1c)[i] = face[i];
 }
 
-}  // namespace
+static u32 desktop_number(const char16_t* name, u32 without);
 
 void fill_server_metrics(u64 psi) {
     for (int i = 0; i < 0x60; ++i) *gp<i32>(psi + srv::aiSysMet + 4u * i) = sys_metric(i);
@@ -125,6 +118,8 @@ void fill_server_metrics(u64 psi) {
         for (auto& m : kDpiMetric)
             *gp<i32>(psi + srv::aiSysMetDpi + u64(k) * srv::dpiMetrics * 4 + 4u * m[1]) = sys_metric(m[0], step_dpi(k));
     for (int i = 0; i < 31; ++i) *gp<u32>(psi + srv::argbSystem + 4u * i) = kColors[i];
+    *gp<u32>(psi + srv::wheelScrollLines) = desktop_number(u"WheelScrollLines", 3);
+    *gp<u32>(psi + srv::wheelScrollChars) = desktop_number(u"WheelScrollChars", 3);
     *gp<u16>(psi + srv::dpiSystem) = static_cast<u16>(system_dpi());
     *gp<u16>(psi + srv::dpiSystem2) = static_cast<u16>(system_dpi());
     *gp<u16>(psi + srv::bitsPixel) = 32;
@@ -215,6 +210,7 @@ static u64 parameters(Call& c, u32 dpi) {
         Rect r = pv ? intersect(*gp<Rect>(pv), all) : all;
         if (r.empty()) return 0;
         work_area() = r;
+        *gp<u32>(server_info() + (action == 0x69 ? srv::wheelScrollLines : srv::wheelScrollChars)) = ui;
         if (c.arg32(3) & 2)  // SPIF_SENDCHANGE
             for (Window* w = desktop()->first_child(); w; w = w->next()) {
                 if (w->server_proc) continue;
@@ -263,6 +259,7 @@ static u64 parameters(Call& c, u32 dpi) {
         for (char d : std::to_string(static_cast<i32>(ui))) text += static_cast<char16_t>(d);  // -1: a page
         text.push_back(0);
         reg_set_value(*key, action == 0x69 ? u"WheelScrollLines" : u"WheelScrollChars", reg::REG_SZ, reinterpret_cast<const u8*>(text.data()), text.size() * 2);
+        *gp<u32>(server_info() + (action == 0x69 ? srv::wheelScrollLines : srv::wheelScrollChars)) = ui;
         if (c.arg32(3) & 2)  // SPIF_SENDCHANGE
             for (Window* w = desktop()->first_child(); w; w = w->next())
                 if (!w->server_proc) send_notify(w, 0x1A /*WM_SETTINGCHANGE*/, action, 0);

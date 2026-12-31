@@ -97,7 +97,7 @@ int take_stream(bool recording) {
         t.running = 0;
         t.recording = recording;
         t.written = t.read = 0;
-        t.restart = 0;
+        ++t.restart;
         for (int c = 0; c < 2; ++c) t.gain[c] = std::bit_cast<u32>(1.0f), t.peak[c] = 0;
         return static_cast<int>(i);
     }
@@ -125,6 +125,9 @@ NTSTATUS sound_ioctl(File& f, u32 code, u64 in, u32 in_len, u64 out, u32 out_len
     }
     if (code == sound::kOpen) {
         if (open->stream >= 0) return st::INVALID_PARAMETER;
+#ifdef __OHOS__
+        if (r.value != 0) return st::NOT_SUPPORTED;  // playback only
+#endif
         open->stream = take_stream(r.value == 1);
         return open->stream < 0 ? st::NO_MEMORY : st::SUCCESS;
     }
@@ -143,6 +146,7 @@ NTSTATUS sound_ioctl(File& f, u32 code, u64 in, u32 in_len, u64 out, u32 out_len
             return st::SUCCESS;
         case sound::kReset:
             if (s.running) return st::INVALID_PARAMETER;
+            ++s.restart;
             s.written = s.read = 0;
             return st::SUCCESS;
         case sound::kWrite: {
@@ -155,6 +159,7 @@ NTSTATUS sound_ioctl(File& f, u32 code, u64 in, u32 in_len, u64 out, u32 out_len
             return st::SUCCESS;
         }
         case sound::kRead: {
+            if (!s.recording) return st::INVALID_PARAMETER;
             u64 at = s.read;
             u32 n = static_cast<u32>(std::min<u64>(out_len / sizeof(Frame), s.written - at));
             copy(ring, at, gp<Frame>(out), n, false);

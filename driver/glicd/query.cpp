@@ -91,12 +91,24 @@ bool answer(Query& q, bool wait) {
     } else if (q.target == GL_PRIMITIVES_GENERATED) {
         D3D11_QUERY_DATA_PIPELINE_STATISTICS s{};
         if (!ask(q.first.get(), &s, sizeof s)) return false;
+        for (const auto& part : q.earlier) {
+            D3D11_QUERY_DATA_PIPELINE_STATISTICS before{};
+            if (!ask(part.get(), &before, sizeof before)) return false;
+            s.GSPrimitives += before.GSPrimitives;
+            s.IAPrimitives += before.IAPrimitives;
+        }
         q.value = s.GSPrimitives ? s.GSPrimitives : s.IAPrimitives;
     } else {
         UINT64 n = 0;
         if (!ask(q.first.get(), &n, sizeof n)) return false;
+        for (const auto& part : q.earlier) {
+            UINT64 before = 0;
+            if (!ask(part.get(), &before, sizeof before)) return false;
+            n += before;
+        }
         q.value = q.target == GL_SAMPLES_PASSED ? n : n != 0;
     }
+    q.earlier.clear();
     return q.done = true;
 }
 template <typename T>

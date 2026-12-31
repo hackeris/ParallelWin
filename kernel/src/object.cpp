@@ -5,8 +5,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <optional>
 
 #include "ke.hpp"
+#include "registry.hpp"
 #include "thread.hpp"
 
 namespace pn {
@@ -14,7 +16,7 @@ namespace pn {
 const char* type_name(ObjType t) {
     static const char* names[] = {"File", "Directory", "SymbolicLink", "Event", "Mutant", "Semaphore", "Timer",
                                   "Section", "Key", "Process", "Thread", "Token", "IoCompletion", "KeyedEvent",
-                                  "TpWorkerFactory", "Job", "ALPC Port", "WaitCompletionPacket", "DxgkSharedResource", "Driver", "Other"};
+                                  "TpWorkerFactory", "Job", "ALPC Port", "WaitCompletionPacket", "DxgkSharedResource", "Driver", "Other", "Pipe Context"};
     return names[static_cast<int>(t)];
 }
 
@@ -224,6 +226,7 @@ bool Semaphore::add(int32_t n, int32_t* before) {
 
 u64 Mutant::owner_now() const { return cell ? cell->owner : owner; }
 u32 Mutant::depth() const { return cell ? cell->recursion : recursion; }
+bool Mutant::was_abandoned() const { return cell ? cell->abandoned : abandoned; }
 
 bool Mutant::signaled(Thread* t) const {
     u64 o = owner_now();
@@ -233,9 +236,11 @@ bool Mutant::signaled(Thread* t) const {
 void Mutant::consume(Thread* t) {
     u64 tid = t ? t->tid : 0;
     if (cell) {
+        cell->abandoned = false;
         cell->owner = tid;
         cell->recursion++;
     } else {
+        abandoned = false;
         owner = tid;
         ++recursion;
     }
@@ -325,6 +330,24 @@ bool HandleTable::entry(u64 handle, HandleEntry& out) {
     return true;
 }
 
+#ifdef __OHOS__
+bool HandleTable::try_poll_event(u64 handle, NTSTATUS& result) {
+    return try_with_object(handle, [&](Object& object) {
+        if (object.type != ObjType::Event) return false;
+        auto& event = static_cast<Event&>(object);
+        std::optional<ke::Guard> shared;
+        if (event.cell) {
+            shared.emplace(std::try_to_lock);
+            if (!shared->on) return false;
+        }
+        const bool signaled = event.get();
+        if (signaled) event.consume(nullptr);
+        result = signaled ? st::SUCCESS : st::TIMEOUT;
+        return true;
+    });
+}
+#endif
+
 bool HandleTable::holds(const Object* obj) {
     std::lock_guard lk(mu_);
     return std::any_of(entries_.begin(), entries_.end(), [&](auto& e) { return e.obj.get() == obj; });
@@ -342,6 +365,7 @@ NTSTATUS HandleTable::close(u64 handle) {
         entries_[idx] = {};
         free_.push_back(static_cast<u32>(idx));
     }
+    if (dropped->type == ObjType::Key) key_handle_closed(dropped.get());
     return st::SUCCESS;
 }
 

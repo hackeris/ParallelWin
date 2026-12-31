@@ -15,7 +15,6 @@
 #include "hostinfo.hpp"
 #include "log.hpp"
 #include "spawn.hpp"
-#include "win32k/gpu.hpp"
 #include "win32k/session.hpp"
 
 namespace pn {
@@ -31,8 +30,6 @@ struct Known {
 // The first process of a session that wants to know asks the driver, in a process of its own; the others read it here.
 bool ask(::gpu::DeviceInfo& info) {
     if (!gpu_available()) return false;
-    if (std::getenv("POCKETNT_GPU_HOST"))
-        return win32k::gpu_remote_info(info) && info.magic == ::gpu::DeviceInfo::kMagic && info.version == ::gpu::DeviceInfo::kVersion && info.valid;
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return false;
     int null = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -50,7 +47,7 @@ bool ask(::gpu::DeviceInfo& info) {
         return false;
     }
     pollfd p{sv[0], POLLIN, 0};
-    const int ready = poll(&p, 1, 20000);
+    const int ready = poll(&p, 1, 5000);
     ssize_t got = -1;
     if (ready > 0) {
         do got = recv(sv[0], &info, sizeof info, 0);
@@ -114,11 +111,6 @@ HostGpuInfo probe() {
 const HostGpuInfo& host_gpu_info() {
     static const HostGpuInfo info = probe();
     return info;
-}
-
-bool gpu_usable() {
-    static const bool yes = gpu_available() && (gpu_tried() || host_gpu_info().valid);
-    return yes;
 }
 
 std::u16string host_gpu_name() {

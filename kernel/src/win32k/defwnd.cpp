@@ -20,9 +20,9 @@ namespace {
 
 constexpr u32 kServerMsgs[] = {
     0x0002, 0x0006, 0x000b, 0x000c, 0x000f, 0x0010, 0x0011, 0x0013, 0x0014, 0x0018, 0x0020, 0x0021,
-    0x0024, 0x0046, 0x0050, 0x0051, 0x007f, 0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0088, 0x00a1, 0x00a2,
-    0x00a3, 0x00a5, 0x0100, 0x0104, 0x0105, 0x0106, 0x0112, 0x001f, 0x007b, 0x0205, 0x020a, 0x020e, 0x0313,
-    0x0317,
+    0x0024, 0x0046, 0x007f, 0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0088, 0x00a1, 0x00a2,
+    0x00a3, 0x00a5, 0x00ac, 0x0100, 0x0104, 0x0105, 0x0106, 0x0112, 0x001f, 0x007b, 0x0205, 0x020a, 0x020c,
+    0x020e, 0x0313, 0x0317, 0x0319,
 };
 
 i32 lo16(u64 v) { return static_cast<i16>(v & 0xFFFF); }
@@ -251,6 +251,17 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
     case 0xa5:  // WM_NCRBUTTONUP
         send_message(c, w, 0x7b, w->hwnd, lp);
         return 0;
+    case 0xac: case 0x20c: {  // WM_NCXBUTTONUP, WM_XBUTTONUP
+        const u32 button = static_cast<u32>(wp >> 16) & 0xFFFF;
+        if (button == 1 || button == 2) {
+            // APPCOMMAND_BROWSER_BACKWARD/FORWARD with FAPPCOMMAND_MOUSE.
+            const u64 keys = msg == 0x20c ? wp & 0xFFFF : mouse_keys();
+            send_message(c, w, 0x319 /*WM_APPCOMMAND*/, w->hwnd, (u64(0x8000 | button) << 16) | keys);
+            return 1;
+        }
+        return 0;
+    }
+    case 0x319:   // WM_APPCOMMAND
     case 0x20a: case 0x20e:  // WM_MOUSEWHEEL, WM_MOUSEHWHEEL
         return forward(c, w, msg, wp, lp);
     case 0x1f:  // WM_CANCELMODE
@@ -278,10 +289,7 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
         return 1;
     }
     case 0x0f:  // WM_PAINT: erase and validate
-        erase_now(c, w);
-        w->set_update(Rect{});
-        w->erase = false;
-        if (w->ncpaint) paint_frame(c, w);
+        default_paint(c, w);
         return 0;
     case 0x10:  // WM_CLOSE
         destroy_window(c, w);

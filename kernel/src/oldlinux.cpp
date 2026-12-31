@@ -1,6 +1,8 @@
 #include "oldlinux.hpp"
 
+#ifdef __ANDROID__
 #include <android/api-level.h>
+#endif
 #include <dirent.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -45,7 +47,12 @@ void close_from(int lowest, int keep, int keep_end) {
 }
 
 long copy_range(int from, long long* in, int to, long long* out, u64 size) {
+#ifdef __ANDROID__
     static const bool known = !pretend_old_linux() && android_get_device_api_level() >= 34;
+#else
+    // Use the caller's read/write fallback on OHOS.
+    static const bool known = false;
+#endif
     if (!known) {
         errno = ENOSYS;
         return -1;

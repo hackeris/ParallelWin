@@ -22,6 +22,7 @@ bool IcdClient::connect() {
 }
 
 void IcdClient::disconnect() {
+    flush_writes();
     if (escape_) {
         Escape e{};
         e.magic = Escape::kMagic;
@@ -32,7 +33,60 @@ void IcdClient::disconnect() {
     ring_ = {};
 }
 
+// vkUpdateDescriptorSets consumes the caller's pointers immediately. Only
+// serialized writes remain here. Copies, frees, layout destruction,
+// command recording and submission all drain them first.
+void IcdClient::flush_writes_locked() {
+    if (writes_.empty()) return;
+    std::memcpy(writes_.data(), &pending_, sizeof(pending_));
+    DescriptorReply reply{};
+    u32 n = 0;
+    if (!query_now(Op::Descriptors, writes_.data(), u32(writes_.size()), &reply, sizeof(reply), &n) ||
+        n != sizeof(reply) || reply.result != 0) writes_failed_->store(true);
+    writes_.clear();
+    writes_failed_ = nullptr;
+    has_writes_.store(false, std::memory_order_release);
+}
+
+void IcdClient::flush_writes() {
+    if (!has_writes_.load(std::memory_order_acquire)) return;
+    std::lock_guard guard(writes_mu_);
+    flush_writes_locked();
+}
+
+bool IcdClient::write_descriptors(const DescriptorReq& req, const std::vector<u8>& data,
+                                  const std::shared_ptr<std::atomic<bool>>& failed) {
+    if (!connected() || !req.device || req.op != DescriptorOp::Update || !req.count || req.extra ||
+        data.size() <= sizeof(req) || data.size() > kMaxQueryBytes) return false;
+    std::lock_guard guard(writes_mu_);
+    if (!writes_.empty() && (pending_.device != req.device ||
+        data.size() - sizeof(req) > kMaxQueryBytes - writes_.size())) flush_writes_locked();
+    if (failed->load()) return false;
+    if (writes_.empty()) {
+        pending_ = req;
+        writes_failed_ = failed;
+        writes_.resize(sizeof(req));
+    } else {
+        pending_.count += req.count;
+    }
+    writes_.insert(writes_.end(), data.begin() + sizeof(req), data.end());
+    has_writes_.store(true, std::memory_order_release);
+    return true;
+}
+
 bool IcdClient::query(Op op, const void* in, u32 in_size, void* out, u32 out_size, u32* bytes_written) {
+    if (has_writes_.load(std::memory_order_acquire)) {
+        // Allocating new sets cannot read, invalidate or reuse an existing
+        // set. Keep accumulating its writes even across a refill.
+        DescriptorReq descriptor{};
+        if (op == Op::Descriptors && in && in_size >= sizeof(descriptor))
+            std::memcpy(&descriptor, in, sizeof(descriptor));
+        if (descriptor.op != DescriptorOp::Allocate) flush_writes();
+    }
+    return query_now(op, in, in_size, out, out_size, bytes_written);
+}
+
+bool IcdClient::query_now(Op op, const void* in, u32 in_size, void* out, u32 out_size, u32* bytes_written) {
     if (!connected() || !escape_) return false;
     if (in_size > kMaxQueryBytes || out_size > kMaxQueryBytes) return false;
     QueryBuffer qb{};
@@ -70,14 +124,17 @@ bool IcdClient::enumerate_instance_extensions(std::vector<ExtensionPropertyPaylo
     return true;
 }
 
-bool IcdClient::enumerate_physical_devices(std::vector<u64>& out_handles) {
-    out_handles.clear();
-    std::vector<u64> buf(16);
+bool IcdClient::enumerate_physical_devices(std::vector<PhysicalDeviceInfo>& devices) {
+    devices.clear();
+    if (!connected() || header_->version != kProtocolVersion) return false;
+    const u32 count = header_->max_physical_devices;
+    if (count > kMaxQueryBytes / sizeof(PhysicalDeviceInfo)) return false;
+    std::vector<PhysicalDeviceInfo> buf(count);
+    const u32 bytes = count * sizeof(PhysicalDeviceInfo);
     u32 written = 0;
-    if (!query(Op::EnumeratePhysicalDevices, nullptr, 0, buf.data(), static_cast<u32>(buf.size() * sizeof(u64)), &written))
+    if (!query(Op::EnumeratePhysicalDevices, nullptr, 0, buf.data(), bytes, &written) || written != bytes)
         return false;
-    buf.resize(written / sizeof(u64));
-    out_handles = std::move(buf);
+    devices = std::move(buf);
     return true;
 }
 
@@ -157,13 +214,11 @@ bool IcdClient::get_buffer_memory_requirements(u64 device, u64 buffer, MemoryReq
            written == sizeof(out_req);
 }
 
-bool IcdClient::allocate_memory(u64 device, u64 size, u32 memory_type_index, u32 flags, u64& out_handle) {
-    out_handle = 0;
-    if (!device || !size || size > kMaxMemoryMapBytes) return false;
-    AllocateMemoryReq req{device, size, memory_type_index, flags};
+bool IcdClient::allocate_memory(const AllocateMemoryReq& req, AllocateMemoryReply& reply) {
     u32 written = 0;
-    return query(Op::AllocateMemory, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
-           written == sizeof(out_handle) && out_handle != 0;
+    reply = {};
+    return query(Op::AllocateMemory, &req, sizeof(req), &reply, sizeof(reply), &written) &&
+           written == sizeof(reply) && (reply.result != 0 || reply.memory != 0);
 }
 
 bool IcdClient::free_memory(u64 device, u64 handle) {
@@ -172,17 +227,24 @@ bool IcdClient::free_memory(u64 device, u64 handle) {
     return query(Op::FreeMemory, &req, sizeof(req), nullptr, 0, nullptr);
 }
 
-bool IcdClient::bind_buffer_memory(u64 device, u64 buffer, u64 memory, u64 offset) {
-    if (!device || !buffer || !memory) return false;
-    BindBufferMemoryReq req{device, buffer, memory, offset};
-    return query(Op::BindBufferMemory, &req, sizeof(req), nullptr, 0, nullptr);
+bool IcdClient::bind_memory(Op op, const BindMemoryReq* req, u32 count, i32& result) {
+    if (!req || !count || count > kMaxBindings) return false;
+    u32 written = 0;
+    return query(op, req, count * sizeof(*req), &result, sizeof(result), &written) && written == sizeof(result);
 }
 
-bool IcdClient::create_image(const CreateImageReq& req, u64& out_handle) {
+bool IcdClient::bind_memory(Op op, const BindMemoryReq& req) {
+    i32 result{};
+    return bind_memory(op, &req, 1, result) && !result;
+}
+
+bool IcdClient::create_image(const CreateImageReq& req, const ViewFormats& views, u64& out_handle) {
     out_handle = 0;
     if (!req.device || !req.width || !req.height || !req.depth || !req.mip_levels || !req.array_layers) return false;
     u32 written = 0;
-    return query(Op::CreateImage, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
+    const ImageWithFormatsReq packet{req, views};
+    const u32 size = views.any() ? sizeof(packet) : sizeof(req);
+    return query(Op::CreateImage, &packet, size, &out_handle, sizeof(out_handle), &written) &&
            written == sizeof(out_handle) && out_handle != 0;
 }
 
@@ -199,12 +261,6 @@ bool IcdClient::get_image_memory_requirements(u64 device, u64 image, MemoryRequi
     u32 written = 0;
     return query(Op::GetImageMemoryRequirements, &req, sizeof(req), &out_req, sizeof(out_req), &written) &&
            written == sizeof(out_req);
-}
-
-bool IcdClient::bind_image_memory(u64 device, u64 image, u64 memory, u64 offset) {
-    if (!device || !image || !memory) return false;
-    BindImageMemoryReq req{device, image, memory, offset};
-    return query(Op::BindImageMemory, &req, sizeof(req), nullptr, 0, nullptr);
 }
 
 bool IcdClient::create_image_view(const CreateImageViewReq& req, u64& out_handle) {
@@ -305,26 +361,10 @@ bool IcdClient::queue_wait_idle(u64 device) {
     return query(Op::QueueWaitIdle, &device, sizeof(device), nullptr, 0, nullptr);
 }
 
-bool IcdClient::create_render_pass(const CreateRenderPassReq& req, u64& out_handle) {
-    out_handle = 0;
-    if (!req.device) return false;
-    u32 written = 0;
-    return query(Op::CreateRenderPass, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
-           written == sizeof(out_handle) && out_handle != 0;
-}
-
 bool IcdClient::destroy_render_pass(u64 device, u64 handle) {
     if (!device || !handle) return false;
     DestroyResourceReq req{device, handle};
     return query(Op::DestroyRenderPass, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::create_framebuffer(const CreateFramebufferReq& req, u64& out_handle) {
-    out_handle = 0;
-    if (!req.device || !req.render_pass || !req.color_view || !req.width || !req.height || !req.layers) return false;
-    u32 written = 0;
-    return query(Op::CreateFramebuffer, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
-           written == sizeof(out_handle) && out_handle != 0;
 }
 
 bool IcdClient::destroy_framebuffer(u64 device, u64 handle) {
@@ -337,7 +377,8 @@ bool IcdClient::create_pipeline_layout(u64 device, u64& out_handle) {
     out_handle = 0;
     if (!device) return false;
     u32 written = 0;
-    return query(Op::CreatePipelineLayout, &device, sizeof(device), &out_handle, sizeof(out_handle), &written) &&
+    const PipelineLayoutReq req{device, 0, 0};
+    return query(Op::CreatePipelineLayout, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
            written == sizeof(out_handle) && out_handle != 0;
 }
 
@@ -345,14 +386,6 @@ bool IcdClient::destroy_pipeline_layout(u64 device, u64 handle) {
     if (!device || !handle) return false;
     DestroyResourceReq req{device, handle};
     return query(Op::DestroyPipelineLayout, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::create_graphics_pipeline(const CreateGraphicsPipelineReq& req, u64& out_handle) {
-    out_handle = 0;
-    if (!req.device || !req.render_pass || !req.layout || !req.vert_shader || !req.frag_shader) return false;
-    u32 written = 0;
-    return query(Op::CreateGraphicsPipeline, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
-           written == sizeof(out_handle) && out_handle != 0;
 }
 
 bool IcdClient::destroy_pipeline(u64 device, u64 handle) {
@@ -388,11 +421,6 @@ bool IcdClient::end_command_buffer(u64 device, u64 cmd) {
     return query(Op::EndCommandBuffer, &req, sizeof(req), nullptr, 0, nullptr);
 }
 
-bool IcdClient::cmd_begin_render_pass(const CmdBeginRenderPassReq& req) {
-    if (!req.device || !req.cmd || !req.render_pass || !req.framebuffer) return false;
-    return query(Op::CmdBeginRenderPass, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
 bool IcdClient::cmd_end_render_pass(u64 device, u64 cmd) {
     if (!device || !cmd) return false;
     DestroyResourceReq req{device, cmd};
@@ -416,7 +444,7 @@ bool IcdClient::cmd_draw_indexed(const CmdDrawIndexedReq& req) {
 }
 
 bool IcdClient::queue_submit(const SubmitCmdReq& req) {
-    if (!req.device || !req.cmd) return false;
+    if (!req.device || (!req.cmd && !req.wait_semaphore && !req.signal_semaphore && !req.fence)) return false;
     return query(Op::QueueSubmit, &req, sizeof(req), nullptr, 0, nullptr);
 }
 
@@ -482,154 +510,6 @@ bool IcdClient::cmd_set_viewport(const CmdSetViewportReq& req) {
 bool IcdClient::cmd_set_scissor(const CmdSetScissorReq& req) {
     if (!req.device || !req.cmd) return false;
     return query(Op::CmdSetScissor, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::create_win32_surface(u64 instance, u64 hwnd, u64& out_surface) {
-    out_surface = 0;
-    if (!instance || !hwnd) return false;
-    CreateWin32SurfaceReq req{instance, hwnd};
-    u32 got = 0;
-    return query(Op::CreateWin32Surface, &req, sizeof(req), &out_surface, sizeof(out_surface), &got) &&
-           got == sizeof(out_surface) && out_surface != 0;
-}
-
-bool IcdClient::destroy_surface(u64 instance, u64 surface) {
-    if (!instance || !surface) return false;
-    DestroyResourceReq req{instance, surface};
-    return query(Op::DestroySurface, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::create_swapchain(const CreateSwapchainReq& req, u64& out_swapchain) {
-    out_swapchain = 0;
-    if (!req.device || !req.surface || !req.width || !req.height || !req.image_count ||
-        req.image_count > kMaxSwapchainImages)
-        return false;
-    u32 got = 0;
-    return query(Op::CreateSwapchain, &req, sizeof(req), &out_swapchain, sizeof(out_swapchain), &got) &&
-           got == sizeof(out_swapchain) && out_swapchain != 0;
-}
-
-bool IcdClient::destroy_swapchain(u64 device, u64 swapchain) {
-    if (!device || !swapchain) return false;
-    DestroyResourceReq req{device, swapchain};
-    return query(Op::DestroySwapchain, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::get_swapchain_images(u64 device, u64 swapchain, std::vector<u64>& out_images) {
-    out_images.clear();
-    if (!device || !swapchain) return false;
-    GetSwapchainImagesReq req{device, swapchain};
-    u64 buf[kMaxSwapchainImages]{};
-    u32 got = 0;
-    if (!query(Op::GetSwapchainImages, &req, sizeof(req), buf, sizeof(buf), &got)) return false;
-    if ((got % sizeof(u64)) != 0) return false;
-    const size_t n = got / sizeof(u64);
-    out_images.assign(buf, buf + n);
-    return true;
-}
-
-bool IcdClient::acquire_next_image(const AcquireNextImageReq& req, u32& out_index) {
-    out_index = 0;
-    if (!req.device || !req.swapchain) return false;
-    u32 got = 0;
-    return query(Op::AcquireNextImage, &req, sizeof(req), &out_index, sizeof(out_index), &got) &&
-           got == sizeof(out_index);
-}
-
-bool IcdClient::queue_present(const QueuePresentReq& req) {
-    if (!req.device || !req.swapchain) return false;
-    return query(Op::QueuePresent, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::create_pipeline_layout(const CreatePipelineLayoutReq& req, u64& out_handle) {
-    out_handle = 0;
-    if (!req.device || req.set_layout_count > kMaxPipelineDescriptorSetLayouts) return false;
-    u32 got = 0;
-    return query(Op::CreatePipelineLayout, &req, sizeof(req), &out_handle, sizeof(out_handle), &got) &&
-           got == sizeof(out_handle) && out_handle != 0;
-}
-
-bool IcdClient::create_sampler(const CreateSamplerReq& req, u64& out_handle) {
-    out_handle = 0;
-    if (!req.device) return false;
-    u32 got = 0;
-    return query(Op::CreateSampler, &req, sizeof(req), &out_handle, sizeof(out_handle), &got) &&
-           got == sizeof(out_handle) && out_handle != 0;
-}
-
-bool IcdClient::destroy_sampler(u64 device, u64 handle) {
-    if (!device || !handle) return false;
-    DestroyResourceReq req{device, handle};
-    return query(Op::DestroySampler, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::create_descriptor_set_layout(const CreateDescriptorSetLayoutReq& req, u64& out_handle) {
-    out_handle = 0;
-    if (!req.device || req.binding_count > kMaxDescriptorSetBindings) return false;
-    u32 got = 0;
-    return query(Op::CreateDescriptorSetLayout, &req, sizeof(req), &out_handle, sizeof(out_handle), &got) &&
-           got == sizeof(out_handle) && out_handle != 0;
-}
-
-bool IcdClient::destroy_descriptor_set_layout(u64 device, u64 handle) {
-    if (!device || !handle) return false;
-    DestroyResourceReq req{device, handle};
-    return query(Op::DestroyDescriptorSetLayout, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::create_descriptor_pool(const CreateDescriptorPoolReq& req, u64& out_handle) {
-    out_handle = 0;
-    if (!req.device || req.pool_size_count > kMaxDescriptorPoolSizes) return false;
-    u32 got = 0;
-    return query(Op::CreateDescriptorPool, &req, sizeof(req), &out_handle, sizeof(out_handle), &got) &&
-           got == sizeof(out_handle) && out_handle != 0;
-}
-
-bool IcdClient::destroy_descriptor_pool(u64 device, u64 handle) {
-    if (!device || !handle) return false;
-    DestroyResourceReq req{device, handle};
-    return query(Op::DestroyDescriptorPool, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::reset_descriptor_pool(u64 device, u64 pool, u32 flags) {
-    if (!device || !pool) return false;
-    ResetDescriptorPoolReq req{device, pool, flags, 0};
-    return query(Op::ResetDescriptorPool, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::allocate_descriptor_set(u64 device, u64 pool, u64 set_layout, u64& out_handle) {
-    out_handle = 0;
-    if (!device || !pool || !set_layout) return false;
-    AllocateDescriptorSetReq req{device, pool, set_layout};
-    u32 got = 0;
-    return query(Op::AllocateDescriptorSet, &req, sizeof(req), &out_handle, sizeof(out_handle), &got) &&
-           got == sizeof(out_handle) && out_handle != 0;
-}
-
-bool IcdClient::free_descriptor_set(u64 device, u64 pool, u64 set) {
-    if (!device || !pool || !set) return false;
-    FreeDescriptorSetReq req{device, pool, set};
-    return query(Op::FreeDescriptorSet, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::update_descriptor_set(const UpdateDescriptorSetReq& req) {
-    if (!req.device || !req.dst_set) return false;
-    return query(Op::UpdateDescriptorSet, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::cmd_bind_descriptor_sets(const CmdBindDescriptorSetsReq& req) {
-    if (!req.device || !req.cmd || !req.pipeline_layout || req.set_count > kMaxBoundDescriptorSets) return false;
-    return query(Op::CmdBindDescriptorSets, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::cmd_copy_buffer_to_image(const CmdCopyBufferToImageReq& req) {
-    if (!req.device || !req.cmd || !req.src_buffer || !req.dst_image) return false;
-    return query(Op::CmdCopyBufferToImage, &req, sizeof(req), nullptr, 0, nullptr);
-}
-
-bool IcdClient::cmd_image_memory_barrier(const CmdImageMemoryBarrierReq& req) {
-    if (!req.device || !req.cmd || !req.image) return false;
-    return query(Op::CmdImageMemoryBarrier, &req, sizeof(req), nullptr, 0, nullptr);
 }
 
 bool IcdClient::map_memory(u32 flags, u64 size, u32& out_id, u64& out_guest_addr) {

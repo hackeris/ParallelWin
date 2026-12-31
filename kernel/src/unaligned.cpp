@@ -1,12 +1,9 @@
-#ifdef __aarch64__
 #include "unaligned.hpp"
 
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include <atomic>
-#include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -23,13 +20,14 @@ namespace pn {
 namespace {
 
 constexpr u32 kDetour = 16, kPoolBytes = 256 << 10, kPools = 32;
-constexpr u32 kOften = 8;               // so many times at one place, and it is worth a detour
-constexpr u64 kCache = u64(128) << 20;  // what the translator reserves for its code, in one piece
+constexpr u32 kOften = 32;              // so many times at one place, and it is worth a detour
+constexpr u64 kCache = u64(128) << 20;  // one known size of the translator cache and the reach of B
 constexpr i64 kReach = i64(kCache) - 0x100;  // of a jump, less a little
 
 struct Pool {
     std::atomic<u64> start{0};
     std::atomic<u32> used{0};  // bytes
+    u32 capacity = 0;  // immutable once start is published
 };
 Pool g_pools[kPools];
 std::mutex g_lock;
@@ -60,79 +58,22 @@ u32 word_at(u64 at) { return __atomic_load_n(gp<u32>(at), __ATOMIC_ACQUIRE); }
 u32 jump(u64 from, u64 to) { return 0x14000000 | (u32(i64(to - from) / 4) & 0x3FFFFFF); }
 u64 target(u64 at, u32 w) { return at + u64(i64(i32(w << 6) >> 6) * 4); }
 
-// Replace one instruction word safely, handling kernels that disallow /proc/self/mem writes
-// and Android's restriction against executing modified file-backed pages.
-static bool remap_patched_page(u64 at, u32 w) {
-    const u64 page = align_down(at, kPage);
-    void* room = mmap(nullptr, 3 * kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (room == MAP_FAILED) return false;
-    u8* p = static_cast<u8*>(room) + kPage;
-    bool ok = false;
-    if (mprotect(p, kPage, PROT_READ | PROT_WRITE) == 0) {
-        std::memcpy(p, gp<void>(page), kPage);
-        std::memcpy(p + (at - page), &w, 4);
-        __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + kPage));
-        if (mprotect(p, kPage, PROT_READ | PROT_EXEC) == 0 &&
-            mremap(p, kPage, kPage, MREMAP_MAYMOVE | MREMAP_FIXED, gp<void>(page)) != MAP_FAILED) {
-            ok = true;
-        }
-    }
-    if (ok) {
-        munmap(room, kPage);
-        munmap(p + kPage, kPage);
-        __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
-    } else {
-        munmap(room, 3 * kPage);
-    }
-    return ok;
-}
-
-static int win_prot_to_host(u32 prot) {
-    switch (prot & 0xFF) {
-    case PAGE_EXECUTE: return PROT_EXEC;
-    case PAGE_EXECUTE_READ: return PROT_READ | PROT_EXEC;
-    case PAGE_EXECUTE_READWRITE:
-    case PAGE_EXECUTE_WRITECOPY: return PROT_READ | PROT_WRITE | PROT_EXEC;
-    case PAGE_READONLY: return PROT_READ;
-    case PAGE_READWRITE:
-    case PAGE_WRITECOPY: return PROT_READ | PROT_WRITE;
-    default: return PROT_READ | PROT_EXEC;
-    }
-}
-
-void put_word(u64 at, u32 w) {
-    MemInfo m{};
-    const bool known = AddressSpace::get().query(at, m);
-    if (known && m.Type == MEM_IMAGE) {
-        remap_patched_page(at, w);
-        return;
-    }
+void put_word(u64 at, [[maybe_unused]] u32 expected, u32 w) {
+#ifdef __OHOS__
+    // The guest address space owns the writable translator code pages.
+    AddressSpace::get().try_patch_private_code(at, expected, w);
+#else
     static const int fd = ::open("/proc/self/mem", O_RDWR | O_CLOEXEC);
-    if (fd >= 0 && pwrite(fd, &w, 4, static_cast<off_t>(at)) == 4) {
-        __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
-        return;
-    }
-    const u64 page = align_down(at, kPage);
-    const int orig = known ? win_prot_to_host(m.Protect) : (PROT_READ | PROT_EXEC);
-    if (orig & PROT_WRITE) {
-        __atomic_store_n(gp<u32>(at), w, __ATOMIC_RELEASE);
-        __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
-        return;
-    }
-    if (mprotect(gp<void>(page), kPage, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-        __atomic_store_n(gp<u32>(at), w, __ATOMIC_RELEASE);
-        __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
-        mprotect(gp<void>(page), kPage, orig);
-        return;
-    }
-    remap_patched_page(at, w);
+    if (fd < 0 || pwrite(fd, &w, 4, static_cast<off_t>(at)) != 4) return;
+    __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
+#endif
 }
 
 bool in_pool(u64 at) {
     for (Pool& p : g_pools) {
         const u64 start = p.start.load();
         if (!start) return false;
-        if (at >= start && at < start + kPoolBytes) return true;
+        if (at >= start && at < start + p.capacity) return true;
     }
     return false;
 }
@@ -142,13 +83,22 @@ u64 new_pool(Pool& p, u64 lowest, u64 highest) {
     near.lowest = lowest;
     near.highest = highest;
     u64 start = 0, size = kPoolBytes;
-    if (!nt_success(AddressSpace::get().allocate(start, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE, near))) return 0;
+    auto allocate = [&] {
+        return nt_success(AddressSpace::get().allocate(start, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE, near));
+    };
+    if (!allocate()) {
+        // A fragmented address space may have only one allocation granule left in reach.
+        start = 0;
+        size = kAllocationGranularity;
+        if (!allocate()) return 0;
+    }
+    p.capacity = u32(size);
     p.start.store(start);
     return start;
 }
 
 // Room for one more that pc can jump to, or 0.
-u64 room_near(u64 pc) {
+u64 room_near(u64 pc, bool take = true) {
     static std::unordered_map<u64, u32> none;  // where nothing was free, by 16 MB: the search is slow, and seldom has another result later
     for (Pool& p : g_pools) {
         u64 start = p.start.load();
@@ -159,20 +109,14 @@ u64 room_near(u64 pc) {
         }
         const u32 used = p.used.load();  // under g_lock
         const i64 way = i64(start + used - pc);
-        if (used >= kPoolBytes || way <= -kReach || way >= kReach) continue;
-        p.used.store(used + kDetour);
+        if (used >= p.capacity || way <= -kReach || way >= kReach) continue;
+        if (take) p.used.store(used + kDetour);
         return start + used;
     }
     return 0;
 }
 
 }  // namespace
-
-// Of a file that is a program's, and not the translator's.
-static bool programs(u64 pc) {
-    auto s = AddressSpace::get().section_at(pc);
-    return s && !s->translated;
-}
 
 bool run_unaligned_exclusive(ucontext_t* uc) {
     auto& m = uc->uc_mcontext;
@@ -182,7 +126,7 @@ bool run_unaligned_exclusive(ucontext_t* uc) {
     const u32 n = w >> 5 & 31, t = w & 31, bytes = 1u << (w >> 30);
     const u64 at = n == 31 ? u64(m.sp) : u64(m.regs[n]);
     auto& as = AddressSpace::get();
-    if (!(at & (bytes - 1)) || !as.readable(at, bytes) || programs(pc)) return false;
+    if (!(at & (bytes - 1)) || !as.readable(at, bytes) || as.section_at(pc)) return false;
     u64 store = 0;
     u32 found = 0;
     for (u64 p = pc + 4; p < pc + 4 * kLoopReach && as.readable(p, 4); p += 4) {
@@ -197,7 +141,7 @@ bool run_unaligned_exclusive(ucontext_t* uc) {
         }
         if (is_exclusive_store(found) && (found >> 5 & 31) == n && found >> 30 == w >> 30) {
             g_stores[p] = found;
-            put_word(p, kStoreStop);
+            if (s != kStoreStop) put_word(p, s, kStoreStop);
             store = p;
             break;
         }
@@ -227,7 +171,7 @@ bool run_stopped_store(ucontext_t* uc) {
         w = it->second;
         const u32 now = word_at(pc);
         if (now != w && now != kStoreStop) return false;  // other code has come here since
-        if (now != w) put_word(pc, w);
+        if (now != w) put_word(pc, now, w);
     }
     const u32 s = w >> 16 & 31, n = w >> 5 & 31, t = w & 31, bytes = 1u << (w >> 30);
     const u64 at = n == 31 ? u64(m.sp) : u64(m.regs[n]);
@@ -241,25 +185,33 @@ bool run_stopped_store(ucontext_t* uc) {
 }
 
 void room_for_detours(u64 base, u64 size) {
-    // Translators reserve a contiguous JIT code cache whose size varies across Windows releases.
-    if ((g_ec || g_wow) && size >= (u64(32) << 20) && size <= kCache) room_behind(base, size);
-}
-
-void room_behind(u64 base, u64 size) {
+    if (size != kCache || !(g_ec || g_wow)) return;
     std::lock_guard lk(g_lock);
     for (Pool& p : g_pools) {
-        const u64 s = p.start.load();
-        if (!s) break;
-        const i64 lo = i64(s) - i64(base), hi = i64(s) - i64(base + size);
-        if (lo > -kReach && lo < kReach && hi > -kReach && hi < kReach) return;
-    }
-    for (Pool& p : g_pools) {
         if (p.start.load()) continue;
-        u64 start = new_pool(p, base + size, base + size + (4u << 20) - 1);
-        if (!start && base > (4u << 20) + 0x10000) start = new_pool(p, base - (4u << 20), base - 1);
+        const u64 start = new_pool(p, base + size, base + size + (1 << 20) - 1);
         if (g_verbose >= 1) logf("[trap] room for detours at %llx, behind %llx", (unsigned long long)start, (unsigned long long)base);
         return;
     }
+}
+
+void room_for_translated_code(u64 pc) {
+    if (!(g_ec || g_wow)) return;
+    // A cache can be smaller than kCache. By the time the first hot
+    // unaligned access occurs, an application's heaps may occupy the
+    // entire branch range. Reuse a nearby pool without taking a slot.
+    for (Pool& p : g_pools) {
+        const u64 start = p.start.load();
+        if (!start) break;
+        const u32 used = p.used.load();
+        const i64 way = i64(start + used - pc);
+        if (used < p.capacity && way > -kReach && way < kReach) return;
+    }
+    MemInfo info{};
+    if (!AddressSpace::get().query(pc, info) || info.Type != MEM_PRIVATE || info.AllocationProtect != PAGE_NOACCESS ||
+        info.State != MEM_COMMIT || info.Protect != PAGE_EXECUTE_READWRITE) return;
+    std::lock_guard lk(g_lock);
+    room_near(pc, false);
 }
 
 void unaligned_again(u64 pc) {
@@ -269,7 +221,7 @@ void unaligned_again(u64 pc) {
     auto& n = seen[(pc >> 2) * 0x9E3779B97F4A7C15ull >> 52];
     if (n.fetch_add(1, std::memory_order_relaxed) + 1u < kOften) return;
     n.store(0, std::memory_order_relaxed);
-    if (programs(pc)) return;
+    if (AddressSpace::get().section_at(pc)) return;  // of a file: not the translator's
     std::lock_guard lk(g_lock);
     w = word_at(pc);
     const bool load = is_load(w);
@@ -287,12 +239,12 @@ void unaligned_again(u64 pc) {
         code[3] = w;
         __builtin___clear_cache(gp<char>(at), gp<char>(at + kDetour));
     }
-    put_word(pc, jump(pc, at));
+    put_word(pc, w, jump(pc, at));
 }
 
-void change_code(u64 at, u32 w) {
+void change_code(u64 at, u32 expected, u32 instruction) {
     std::lock_guard lk(g_lock);
-    put_word(at, w);
+    put_word(at, expected, instruction);
 }
 
 bool has_detour(u64 pc) {
@@ -308,8 +260,8 @@ void leave_detour(ucontext_t* uc, bool fault) {
     const bool done = pc >= at + (is_load(w) ? 4 : 8);
     if (done) std::atomic_thread_fence(std::memory_order_seq_cst);  // the barrier may still be ahead
     pc = done ? site + 4 : site;
-    if (fault && !done && word_at(site) == jump(site, at)) put_word(site, w);
+    const u32 branch = jump(site, at);
+    if (fault && !done && word_at(site) == branch) put_word(site, branch, w);
 }
 
 }  // namespace pn
-#endif

@@ -1,5 +1,6 @@
 #pragma once
 // What the D3DKMT handles of this process name: shared by dxgk.cpp and dxgk_work.cpp.
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -12,6 +13,10 @@
 namespace pn::win32k::dxgk {
 
 struct Object;
+constexpr NTSTATUS kDeviceRemoved = 0xC00002B6;  // STATUS_DEVICE_REMOVED
+
+u64 next_vertical_blank();  // CLOCK_MONOTONIC, in nanoseconds
+void wait_for_vertical_blank();
 
 // What a context of the later driver model has to do, in order.
 struct Work {
@@ -25,6 +30,10 @@ struct Work {
 
 struct Object {
     enum Type { Device, Context, Resource, Allocation, Fence, PagingQueue, KeyedMutex } type;
+    // Only a device and its contexts share execution state. In particular
+    // a shared allocation or fence need not belong to a single device.
+    std::shared_ptr<std::atomic<u32>> device_error;
+    bool stopped() const { return device_error && device_error->load(std::memory_order_acquire); }
     // An allocation. d3d10warp.dll describes what it wants to the driver in this form.
     struct {
         u32 kind, width, height, depth, format, pitch, size, mips;
@@ -41,7 +50,10 @@ struct Object {
     std::vector<u8> runtime, driver;             // the private data of Direct3D and of the driver; an allocation has the driver's
     // Of a keyed mutex, with Direct3D's data in runtime.
     u64 key = 0, fence = 0;
-    bool held = false;
+    // Open handles refer to one shared mutex. Ownership follows the handle
+    // used to acquire it, not the calling thread.
+    u32 held_by = 0;
+    bool abandoned = false;
     ~Object();
 };
 
@@ -49,6 +61,8 @@ extern std::mutex g_mu;
 extern std::condition_variable g_work_done;  // or a fence went on
 u32 add(std::shared_ptr<Object> o);
 std::shared_ptr<Object> find(u32 h, Object::Type type);
+// With g_mu held. A waiter can outlive its handle.
+std::shared_ptr<Object> find_locked(u32 h, Object::Type type);
 bool drop(u32 h);
 // A number for the whole of the program, as the older kind of sharing has it: it names an object without keeping it.
 u32 add_global(const std::shared_ptr<Object>& o);

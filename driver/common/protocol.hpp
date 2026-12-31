@@ -20,6 +20,17 @@ constexpr u32 kHeader = 4096;
 constexpr u32 kGpuAdapter = 0x40000080;  // the kernel's handle of the adapter
 constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
 constexpr u32 kArenaTail = 65536;        // the end of an arena stays free: constants are bound 64 KB at a time
+constexpr u32 kPerFormatSamples = 1;
+constexpr u32 kLocalUavBuffers = 1;        // Header::buffer_caps
+constexpr u32 kGlRasterControl = 2;        // GlProvokingVertex is available per pipeline
+constexpr u32 kLocalBuffer = 1u << 31;    // BufferCmd::bind: at is initial data only, or absent to clear
+constexpr u32 kDxgiFormats = 192;
+constexpr u8 kSampleCounts = 2 | 4 | 8;
+
+struct MultisampleCaps {
+    u8 target;              // Supported sample counts for render and depth targets
+    u8 load;                // Supported sample counts for shader reads
+};
 
 struct Header {
     volatile u32 head;       // bytes written, ever
@@ -31,21 +42,22 @@ struct Header {
     volatile u32 ready;
     volatile u32 submitted;  // the last submission that was given to the GPU
     u32 max_samples;         // bits: 2, 4, 8
-    u32 level_11_1;          // the GPU has what feature level 11.1 asks for
     u64 timestamp_frequency;
-    u8 formats[192];         // Features of each DXGI format
-    volatile u32 answers, answer;  // Remote: how many arenas were asked for and answered, and the number of the last one or 0
+    u8 formats[kDxgiFormats]; // Features of each DXGI format
+    u32 sample_caps_version;
+    MultisampleCaps samples[kDxgiFormats];
+    u32 buffer_caps;        // appended in the header page; older renderers leave this zero
 };
-enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, NoBuffers = 64, Filtered = 128 };
+static_assert(sizeof(Header) <= kHeader);
+enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, Decoded = 64, Filtered = 128 };
 
 // D3DKMTEscape on the GPU adapter: driver-private data for the kernel.
 struct Escape {
     static constexpr u32 kMagic = 0x47544E50;  // "PNTG"
-    enum : u32 { Connect = 1, AddArena, Wake, Wait, Known, Shown };
+    enum : u32 { Connect = 1, AddArena, Wake, Wait, Known };
     u32 magic, op;
     u32 a, b;   // AddArena: kind, and out its number. Wait: the submission, milliseconds. Known: a shared allocation, and out
-                // whether a device or a handle still holds it. Shown: waits up to a microseconds (~0: as long as it takes) until the
-                // kernel has read every frame presented, and out for how many microseconds the last one has been in its window
+                // whether a device or a handle still holds it
     u64 p;      // Connect: out the ring's address. AddArena: size, and out its address
 };
 
@@ -53,15 +65,6 @@ struct Escape {
 struct ArenaRequest {
     u32 kind, pad;
     u64 size;
-};
-// Where the Vulkan process is outside of the virtual machine that Windows is in (macos/): the shared memory is in files that
-// both have mapped, and this goes through a stream. Info is answered with the DeviceInfo. Otherwise what comes back are single
-// bytes, each of which only says that something in the header has changed.
-struct Remote {
-    enum : u32 { Ring, Wake, Arena, Info };
-    u32 what, kind;
-    u64 size;
-    char file[48];
 };
 enum ArenaKind : u32 {
     Upload,    // write-combined: fast to write, slow to read
@@ -80,7 +83,8 @@ enum class Op : u32 {
     VertexBuffers, IndexBuffer, Topology, Layout, Shader, Constants, Textures, Samplers, Targets, ComputeUavs, Viewports, Scissors, Blend,
     DepthState, Raster, StreamTargets,
     ClearTarget, ClearDepth, ClearUav, ClearRects, Draw, DrawIndexed, DrawIndirect, Dispatch, DispatchIndirect, DrawAuto, BeginQuery, EndQuery, Predicate,
-    CreateQuery, DestroyQuery, CopyCount,
+    CreateQuery, DestroyQuery, CopyCount, RotateImages,
+    GlProvokingVertex,  // ObjectCmd::id 0 = first (default for Direct3D), 1 = last
 };
 
 struct Command {
@@ -93,6 +97,7 @@ struct FlushCmd : Command { u32 serial, pad; };
 struct ContextCmd : Command { u32 id, end; };
 struct ObjectCmd : Command { u32 id, value; };
 struct PresentCmd : Command { u32 image, layer; Place to; u32 pitch, width, height, pad; };
+struct RotateImagesCmd : Command { u32 count, pad, images[16]; };  // DXGI_MAX_SWAP_CHAIN_BUFFERS
 struct ImageCmd : Command {
     u32 id, format, dimension;  // 1 to 3
     u32 width, height, depth, mips, layers, samples, bind, misc, pad;
@@ -113,10 +118,10 @@ struct StreamEntry { u8 stream, reg, first, count, slot, pad[3]; u32 offset; };
 struct LayoutElement { u32 slot, offset, format, per_instance, step, reg; };
 struct LayoutCmd : Command { u32 id, count; /* elements */ };
 struct BlendTarget { u32 enable, src, dst, op, src_alpha, dst_alpha, op_alpha, mask; };
-struct BlendCmd : Command { u32 id, coverage, logic /* 0, or the operation and 1 */, pad; BlendTarget target[8]; };
+struct BlendCmd : Command { u32 id, coverage; BlendTarget target[8]; };
 struct StencilFace { u32 fail, depth_fail, pass, func; };
 struct DepthCmd : Command { u32 id, enable, write, func, stencil, read_mask, write_mask, pad; StencilFace front, back; };
-struct RasterCmd : Command { u32 id, fill, cull, ccw; int32_t bias; float clamp, slope; u32 depth_clip, scissor, multisample, line_aa, forced /* samples */; };
+struct RasterCmd : Command { u32 id, fill, cull, ccw; int32_t bias; float clamp, slope; u32 depth_clip, scissor, multisample, line_aa, pad; };
 struct SamplerCmd : Command { u32 id, filter, address[3]; float lod_bias; u32 anisotropy, func; float border[4], min_lod, max_lod; };
 struct TransferCmd : Command {
     u32 image, mip, layer;
@@ -129,7 +134,8 @@ struct CopyImageCmd : Command { u32 to, to_mip, to_layer, x, y, z, from, from_mi
 struct VertexBuffer { u32 buffer, stride, offset; };
 struct VertexBuffersCmd : Command { u32 start, count; /* VertexBuffer, padded */ };
 struct IndexBufferCmd : Command { u32 buffer, format, offset, pad; };
-struct BindCmd : Command { u32 stage, start, count, parts; /* numbers, padded; with parts, for each the first byte of a constant buffer */ };
+// Resource IDs, then (parts >= 1) first bytes, then (parts == 2) counts of 16-byte constants.
+struct BindCmd : Command { u32 stage, start, count, parts; };
 struct TargetsCmd : Command { u32 target[8], depth, uav_start, uav_count, pad; u32 uav[64], counts[64]; };
 struct UavsCmd : Command { u32 start, count; u32 uav[64], counts[64]; };
 struct ViewportsCmd : Command { u32 count, pad; float v[16][6]; };
@@ -144,7 +150,9 @@ struct DispatchCmd : Command { u32 x, y, z, pad; };
 struct QueryCmd : Command { u32 id, type; Place result; };  // CreateQuery and EndQuery say where the result goes
 struct CopyCountCmd : Command { u32 to, offset; Place counter; };
 
-enum class QueryType : u32 { Occlusion, OcclusionAny, Timestamp, Statistics, StreamOut };
+enum class QueryType : u32 {
+    Occlusion, OcclusionAny, Timestamp, Statistics, StreamOut, StreamOut1, StreamOut2, StreamOut3, AnyStream
+};
 
 // A query's result in its arena.
 struct QueryResult {

@@ -20,8 +20,8 @@ struct HostThread {
     u64 cpu = 0;  // both together; exact for this process' own
 };
 struct HostUsage {
-    u64 user = 0, kernel = 0, created = 0;  // 100 ns, in steps of 10 ms; created: a system time
-    u64 cpu = 0;                            // both together, exact
+    u64 user = 0, kernel = 0, created = 0;  // 100 ns; created: a system time
+    u64 cpu = 0;  // exact combined CPU time, when the host supplies it
     u64 virtual_size = 0, working_set = 0, private_size = 0;
     u64 read_ops = 0, write_ops = 0, read_bytes = 0, write_bytes = 0;
     u32 faults = 0, handles = 0;

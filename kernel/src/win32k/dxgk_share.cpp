@@ -147,11 +147,15 @@ NTSTATUS open_mutex(const std::shared_ptr<Object>& o, u64 to, u64 data, u32 size
 
 // {hKeyedMutex, key@8, timeout*@0x10, fence value@0x18 out, runtime data*@0x20, size@0x28}
 NTSTATUS acquire(u64 p, bool later) {
-    auto o = p ? find(*gp<u32>(p), Object::KeyedMutex) : nullptr;
-    if (!o) return st::INVALID_PARAMETER;
-    u64 key = *gp<u64>(p + 8);
+    if (!p) return st::INVALID_PARAMETER;
+    const u32 handle = *gp<u32>(p);
+    const u64 key = *gp<u64>(p + 8);
     std::unique_lock lk(g_mu);
-    auto free = [&] { return !o->held && o->key == key; };
+    auto o = find_locked(handle, Object::KeyedMutex);
+    if (!o) return st::INVALID_PARAMETER;
+    auto free = [&] {
+        return o->abandoned || (!o->held_by && o->key == key) || find_locked(handle, Object::KeyedMutex) != o;
+    };
     if (u64 t = *gp<u64>(p + 0x10)) {
         i64 at = *gp<i64>(t);  // in 100 ns, negative from now on
         timespec now;
@@ -161,7 +165,9 @@ NTSTATUS acquire(u64 p, bool later) {
     } else {
         g_work_done.wait(lk, free);
     }
-    o->held = true;
+    if (find_locked(handle, Object::KeyedMutex) != o) return st::INVALID_PARAMETER;
+    if (o->abandoned) return st::ABANDONED;
+    o->held_by = handle;
     *gp<u64>(p + 0x18) = o->fence;
     if (later && *gp<u64>(p + 0x20)) {
         u32 size = *gp<u32>(p + 0x28);
@@ -172,12 +178,13 @@ NTSTATUS acquire(u64 p, bool later) {
 
 // {hKeyedMutex, key@8, fence value@0x10, runtime data*@0x18, size@0x20}
 NTSTATUS release(u64 p, bool later) {
-    auto o = p ? find(*gp<u32>(p), Object::KeyedMutex) : nullptr;
-    if (!o) return st::INVALID_PARAMETER;
+    if (!p) return st::INVALID_PARAMETER;
+    const u32 handle = *gp<u32>(p);
     {
         std::lock_guard lk(g_mu);
-        if (!o->held) return st::INVALID_PARAMETER;
-        o->held = false;
+        auto o = find_locked(handle, Object::KeyedMutex);
+        if (!o || o->held_by != handle) return st::INVALID_PARAMETER;
+        o->held_by = 0;
         o->key = *gp<u64>(p + 8);
         o->fence = *gp<u64>(p + 0x10);
         if (u64 data = later ? *gp<u64>(p + 0x18) : 0) o->runtime.assign(gp<u8>(data), gp<u8>(data) + *gp<u32>(p + 0x20));

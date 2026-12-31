@@ -1,6 +1,7 @@
 // Process creation: everything the Windows kernel prepares before the first instruction of
 // ntdll!LdrInitializeThunk runs.
 #include "boot.hpp"
+#include "explorer_startup.hpp"
 #include "console.hpp"
 #include "cpu.hpp"
 #include "cpu_x64.hpp"
@@ -54,6 +55,10 @@ constexpr u32 TickCountMultiplier = 0x004, InterruptTime = 0x008, SystemTime = 0
               QpcBypassEnabled = 0x3C6, QpcShift = 0x3C7;
 }
 
+static std::array<u64, 2> g_processor_features{};
+
+std::array<u64, 2> processor_feature_bitmap() { return g_processor_features; }
+
 static u8* g_kusd_rw = nullptr;  // the kernel's writable alias of the shared page
 
 constexpr u32 kTickCountMultiplier = 0x0FA00000;
@@ -67,6 +72,7 @@ static u64 now_100ns(clockid_t clk) {
 
 u64 system_time_100ns() { return now_100ns(CLOCK_REALTIME) + kEpochDelta; }
 u64 interrupt_time_100ns() { return now_100ns(CLOCK_BOOTTIME); }
+u64 unbiased_time_100ns() { return now_100ns(CLOCK_MONOTONIC); }
 
 static void put_ksystem_time(u8* at, u64 v) {
     // Readers retry until High1Time == High2Time.
@@ -167,7 +173,13 @@ static void setup_kusd() {
 #else
     // PF_* feature flags: those of every ARM64 processor, and those Linux says this one has. JavaScript engines
     // write FJCVTZS where flag 44 is set, and a processor before ARMv8.3 ends the program there.
-    auto feature = [&](int f, bool on) { k[kusd::ProcessorFeatures + f] = on ? 1 : 0; };
+    // KUSER_SHARED_DATA reserves 64 bytes for flags. Newer features live
+    // in the two-word bitmap, not in the adjacent Reserved1 and Reserved3.
+    g_processor_features = {};
+    auto feature = [&](unsigned f, bool on) {
+        if (f < 64) k[kusd::ProcessorFeatures + f] = on;
+        if (on && f < 128) g_processor_features[f / 64] |= 1ull << (f % 64);
+    };
     for (int f : {2, 12, 18, 19, 23, 24, 25, 26, 27, 29}) feature(f, true);
     const unsigned long has = processor_features();
     const unsigned long has2 = getauxval(AT_HWCAP2);
@@ -184,7 +196,9 @@ static void setup_kusd() {
     feature(66, has2 & HWCAP2_I8MM);
     feature(67, (has & (HWCAP_FPHP | HWCAP_ASIMDHP)) == (HWCAP_FPHP | HWCAP_ASIMDHP));
     feature(68, has2 & HWCAP2_BF16);
+#ifdef HWCAP2_EBF16
     feature(69, has2 & HWCAP2_EBF16);
+#endif
 #endif
     *reinterpret_cast<u32*>(k + kusd::SuiteMask) = 0x110;  // single user terminal server
     // DbgMultiSessionSku. Without it the User Manager service waits for something that never comes, and after 300 s it ends itself.
@@ -411,7 +425,7 @@ static void wow_process(u64 p, u64 pp) {
         *gp<u64>(block + 0x18 + 8 * i) = kShared[i] ? pe_export(g_ntdll32, kShared[i]) : g_ntdll32;
 }
 
-NTSTATUS setup_thread_memory(Thread* th, u64 reserve, u64 commit) {
+NTSTATUS setup_thread_memory(Thread* th, u64 reserve, u64 commit, u32 flags) {
     auto& as = AddressSpace::get();
     u64 t = 0, ts = g_wow ? 0x4000 : 0x2000;
     VmPlacement low;
@@ -461,6 +475,13 @@ NTSTATUS setup_thread_memory(Thread* th, u64 reserve, u64 commit) {
     *gp<u64>(t + teb::DeallocationStack) = sb;
     *gp<u32>(t + teb::ClientDpiContext) = win32k::thread_dpi_context();
     if (g_wow && !wow_thread(th, reserve32)) return st::NO_MEMORY;
+    // ntdll reads these before the start routine runs. Running the regular
+    // loader on a translator worker can initialize a second emulator stack.
+    constexpr u16 skip_attach = 1u << 3, skip_loader = 1u << 14;
+    const u16 same = ((flags & THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH) ? skip_attach : 0) |
+                     ((flags & THREAD_CREATE_FLAGS_SKIP_LOADER_INIT) ? skip_loader : 0);
+    *gp<u16>(t + teb::SameTebFlags) |= same;
+    if (g_wow) *gp<u16>(t + kWowTeb + 0xfca) |= same; // TEB32.SameTebFlags
     if (g_ec) {  // CHPEV2_CPUAREA_INFO, the x64 context, the doorbell, and the translator's own stack
         const u64 area = alloc_guest(0x43000), stack = area + 0x3000;
         *gp<u64>(area + 8) = stack + 0x40000;
@@ -589,7 +610,7 @@ namespace upp {
 constexpr u32 MaximumLength = 0x0, Length = 0x4, Flags = 0x8, ConsoleHandle = 0x10,
               StandardInput = 0x20, StandardOutput = 0x28, StandardError = 0x30, CurrentDirectory = 0x38,
               CurrentDirectoryHandle = 0x48, DllPath = 0x50, ImagePathName = 0x60, CommandLine = 0x70,
-              Environment = 0x80, StartingX = 0x88, ShowWindowFlags = 0xA8, WindowTitle = 0xB0, DesktopInfo = 0xC0,
+              Environment = 0x80, StartingX = 0x88, WindowFlags = 0xA4, ShowWindowFlags = 0xA8, WindowTitle = 0xB0, DesktopInfo = 0xC0,
               ShellInfo = 0xD0, RuntimeData = 0xE0, EnvironmentSize = 0x3F0, Size = 0x448;
 }
 
@@ -649,6 +670,9 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
 [[noreturn]] void boot(const BootSpec& spec) {
     const bool time_startup = g_verbose >= 1 && log_details();
     const auto startup_began = time_startup ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool trace_startup = startup_explorer(spec.image);
+    const char* program = startup_program(spec.image, spec.cmdline);
+    StartupSpan preparation("child-prepare", program != nullptr, program ? program : "");
     auto& as = AddressSpace::get();
     auto& proc = process();
     proc.pid = static_cast<u64>(getpid()) * 8;
@@ -698,27 +722,42 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     g_ntdll.KiUserEmulationDispatcher = pe_export(nb, "KiUserEmulationDispatcher");
     g_ntdll.LdrSystemDllInitBlock = pe_export(nb, "LdrSystemDllInitBlock");
     if (!g_ntdll.LdrInitializeThunk || !g_ntdll.RtlUserThreadStart) fatal("ntdll.dll lacks its entry points");
-    bind_syscalls(nb, "ntdll.dll");
+    bind_syscalls(nb, "ntdll.dll", spec.child);
     if (g_wow) {
         auto other = open_image_section(u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll", s);
         if (!other || !nt_success(s = map_image(other, g_ntdll32))) fatal("cannot map the 32-bit ntdll.dll (0x%x)", s);
         g_start32 = pe_export(g_ntdll32, "RtlUserThreadStart");
         PN_INFO("[wow] a 32-bit program, its ntdll at %llx", (unsigned long long)g_ntdll32);
     }
-    // The folders of the user's profile. Programs expect the shell to have made them.
+    // The shell normally prepares these directories at logon. Resolve names as
+    // Windows does so an existing profile with different casing stays intact.
     if (!spec.child) {
+        const auto prepare = [](const std::u16string& path) {
+            // resolve_nt_path returns the first missing component. A guest
+            // redirection must never create profile folders on a shared drive.
+            for (;;) {
+                ResolvedPath at;
+                const auto status = resolve_nt_path(path, at);
+                if (at.exists || (status != st::OBJECT_PATH_NOT_FOUND && !nt_success(status))) return;
+                const auto* volume = volume_of(at.host);
+                if (!volume || volume->letter != u'C' || mkdir(at.host.c_str(), 0755) != 0) return;
+            }
+        };
         for (const char* d : {"Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Favorites", "Links",
                               "Saved Games", "Searches", "Contacts", "AppData/Local/Temp", "AppData/LocalLow",
-                              "AppData/Roaming/Microsoft/Windows/Recent", "AppData/Roaming/Microsoft/Windows/SendTo",
-                              "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup", "AppData/Local/Microsoft/Windows/INetCache"})
-            make_folders(u"\\??\\C:\\Users\\user\\" + widen(d));
-        // Where Windows keeps packages of drivers. Installers that bring one give up when it cannot be registered.
-        make_folders(u"\\??\\C:\\Windows\\System32\\DriverStore");
-        // Folders that every Windows has. Not every program expects that one can be missing: Citrix Workspace asks for the
-        // common files again and again until it gets them.
-        for (const char* d : {"Program Files/Common Files", "Users/Public/Documents", "Users/Public/Downloads", "Users/Public/Music",
-                              "Users/Public/Pictures", "Users/Public/Videos"})
-            make_folders(u"\\??\\C:\\" + widen(d));
+                              "AppData/Roaming/Microsoft/Windows/Templates", "AppData/Roaming/Microsoft/Windows/Recent",
+                              "AppData/Roaming/Microsoft/Windows/SendTo", "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+                              "AppData/Local/Microsoft/Windows/INetCache"})
+            prepare(u"\\??\\C:\\Users\\user\\" + widen(d));
+        for (const char* d : {"Program Files/Common Files", "Users/Public/Desktop", "Users/Public/Documents",
+                              "Users/Public/Downloads", "Users/Public/Music", "Users/Public/Pictures", "Users/Public/Videos",
+                              "ProgramData/Microsoft/Windows/Start Menu/Programs/Startup", "ProgramData/Microsoft/Windows/Templates"})
+            prepare(u"\\??\\C:\\" + widen(d));
+        // Service profiles are listed by the image but their AppData
+        // directories normally appear during the first service logon.
+        for (const char* path : {"ServiceProfiles/LocalService", "ServiceProfiles/NetworkService", "System32/config/systemprofile"})
+            for (const char* appdata : {"Local/Temp", "Roaming"})
+                prepare(u"\\??\\C:\\Windows\\" + widen(path) + u"\\AppData\\" + widen(appdata));
     }
     registry_init(fs_root(), u"S-1-5-21-1385281523-3014575127-2380912836-1000");
     if (const u32 build = installed_build()) {
@@ -909,7 +948,8 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     put_ustr(pp + upp::DllPath, pool, spec.dll_path);
     put_ustr(pp + upp::ImagePathName, pool, image_dos);
     put_ustr(pp + upp::CommandLine, pool, cmdline);
-    put_ustr(pp + upp::WindowTitle, pool, spec.title.empty() ? image_dos : spec.title);
+    const auto& window_title = spec.title.empty() ? image_dos : spec.title;
+    put_ustr(pp + upp::WindowTitle, pool, window_title);
     put_ustr(pp + upp::DesktopInfo, pool, spec.desktop.empty() ? u"WinSta0\\Default" : spec.desktop);
     put_ustr(pp + upp::ShellInfo, pool, spec.shell_info);
     {  // RuntimeData is bytes: the C runtime's table of inherited descriptors
@@ -952,9 +992,16 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     register_thread(th);
 
     Context ctx{};
+    ctx.ContextFlags = CONTEXT_FULL;
+    ctx.Pc = g_ntdll.RtlUserThreadStart;
     debug_image_mapped(narrow(exe->nt_path), eb);
     debug_image_mapped("ntdll.dll", nb);
-    cpu_first_context(ctx, *th);
+    ctx.X[0] = eb + exe->img.entry_rva;
+    ctx.X[1] = th->param;
+    ctx.X[18] = th->teb;
+    ctx.Sp = th->stack_base;
+    preparation.finish();
+    if (trace_startup) startup_count_begin();
     PN_INFO("[boot] %s at %llx, ntdll at %llx, PEB %llx, TEB %llx", narrow(image_dos).c_str(), (unsigned long long)eb,
             (unsigned long long)nb, (unsigned long long)p, (unsigned long long)th->teb);
     // A child tells its parent where things are, then waits for NtResumeThread.
@@ -962,16 +1009,37 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     proc.params = pp;
     proc.command_line = cmdline;
     proc.image = image_information(exe->img);
+    {
+        ke::Guard g;
+        proc.cell->timestamp = exe->img.timestamp;
+        auto* startup = win32k::shm_new<ke::ProcessStartup>();
+        startup->title = win32k::sstr(window_title);
+        startup->flags = *gp<u32>(pp + upp::WindowFlags);
+        proc.cell->startup = startup;
+    }
     proc.image.TransferAddress = eb + exe->img.entry_rva;
     g_wow_up = g_wow;
     ensure_namespace();
     ke::start();
     if (spec.child) {
+        {
+            ke::Guard g;
+            proc.cell->startup->wait_started = unbiased_time_100ns();
+        }
         child_report_ready(p, pp, th->tid);
+        StartupSpan resume("child-wait-resume", program != nullptr, program ? program : "");
         child_wait_resume();
+        {
+            ke::Guard g;
+            auto& startup = *proc.cell->startup;
+            startup.waited = unbiased_time_100ns() - startup.wait_started;
+            startup.wait_started = 0;
+        }
+#ifdef __OHOS__
+        finish_child_syscalls();
+#endif
     }
     console_watch();
-    trap_thread_init(th.get());
     run_initial_thread(th.get(), ctx);
 }
 

@@ -342,11 +342,22 @@ static void CALLBACK space_icons(HWND progman, UINT, UINT_PTR timer, DWORD) {
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR line, int) {
+    if (!wcscmp(line, L"shutdown")) {
+        const HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr);
+        const UINT message = taskbar::shutdown_message();
+        return bar && message && PostMessageW(bar, message, 0, 0) ? 0 : 1;
+    }
     if (!wcscmp(line, L"logon")) return log_user_on();
     if (!wcscmp(line, L"present")) return present_user();
     if (!wcscmp(line, L"native")) return native::run(true);
     if (!wcscmp(line, L"programs")) return programs::list_for_android();
-    if (!wcscmp(line, L"end") || !wcscmp(line, L"restart")) return WaitForSingleObject(ui::end_session(*line == L'r'), INFINITE) == WAIT_OBJECT_0 ? 0 : 1;
+    if (!wcscmp(line, L"end") || !wcscmp(line, L"restart")) {
+        HANDLE thread = ui::end_session(*line == L'r');
+        if (!thread) return 1;
+        const DWORD result = WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        return result == WAIT_OBJECT_0 ? 0 : 1;
+    }
     int count = 0;
     wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &count);
     if (args && count == 4 && !wcscmp(args[1], L"android")) return ui::to_android(args[2], args[3]) ? 0 : 1;  // open|share PATH

@@ -1,9 +1,11 @@
 // Device contexts: window DCs, memory DCs, DC_ATTR, BeginPaint.
+#include "../explorer_startup.hpp"
 #include <cmath>
 #include <cstring>
 
 #include "../log.hpp"
 #include "../syscall.hpp"
+#include "../vm.hpp"
 #include "draw.hpp"
 #include "window.hpp"
 
@@ -34,34 +36,104 @@ u64 new_dc_attr() {
 
 }  // namespace
 
-// How far the viewport and window origins move the program's coordinates. With a layout from the right gdi32 keeps the viewport's x negated.
-static Point origin(const Dc& d) {
+// Keep the physical display metrics and fixed map modes in agreement.
+// This virtual monitor has no EDID. Use its active resolution and Windows
+// DPI so portrait and landscape use the same physical scale.
+static i32 display_mm(i32 pixels) {
+    return std::max<i32>(1, mapped(pixels * 25.4 / std::max<u32>(1, system_dpi())));
+}
+static i32 display_mm_x() { return display_mm(screen()->width); }
+static i32 display_mm_y() { return display_mm(screen()->height); }
+
+static void fit_isotropic(const i32* win, i32* view) {
+    if (!win[0] || !win[1] || !view[0] || !view[1]) return;
+    // Reduce the larger physical scale. The same number of logical units
+    // must occupy the same length on either axis, regardless of aspect ratio.
+    const double x = std::abs(double(view[0]) / win[0]) * display_mm_x() / screen()->width;
+    const double y = std::abs(double(view[1]) / win[1]) * display_mm_y() / screen()->height;
+    if (x == y) return;
+    const int i = x > y ? 0 : 1;
+    const i32 n = mapped(view[i] * (std::min(x, y) / std::max(x, y)));
+    view[i] = n ? n : (view[i] < 0 ? -1 : 1);
+}
+
+static void page_mapping(Dc& d) {
+    if (!d.user) return;
     const i32 *v = gp<i32>(d.user + dca::ptlViewportOrg), *w = gp<i32>(d.user + dca::ptlWindowOrg);
-    return {(d.mirrored() ? -v[0] : v[0]) - w[0], v[1] - w[1]};
+    const i32* win = gp<i32>(d.user + dca::szlWindowExt);
+    i32* view = gp<i32>(d.user + dca::szlViewportExt);
+    const u32 mode = *gp<u32>(d.user + dca::iMapMode);
+    if (mode == 7) fit_isotropic(win, view);
+    d.page_x = mode != 1 && win[0] && view[0] ? double(view[0]) / (d.mirrored() ? -double(win[0]) : win[0]) : 1;
+    d.page_y = mode != 1 && win[1] && view[1] ? double(view[1]) / win[1] : 1;
+    d.xx = d.world[0] * d.page_x;
+    d.xy = d.world[1] * d.page_y;
+    d.yx = d.world[2] * d.page_x;
+    d.yy = d.world[3] * d.page_y;
+    d.offset_x = (d.mirrored() ? -double(v[0]) : v[0]) + (double(d.world[4]) - w[0]) * d.page_x;
+    d.offset_y = v[1] + (double(d.world[5]) - w[1]) * d.page_y;
 }
 
 void update_matrix(Dc& d) {
-    const Point o = origin(d);
-    // Drawing applies translations only, so that is what the matrix says too.
-    float x = d.world[4] + float(o.x), y = d.world[5] + float(o.y);
+    page_mapping(d);
+    // DC_ATTR stores its world-to-device coefficients in sixteenths of a pixel.
     float* m = gp<float>(d.user + dca::mxWorldToDevice);
-    if (d.mirrored()) x = float(d.wide - 1) - x;
-    m[0] = d.mirrored() ? -16 : 16;
-    m[3] = 16;
-    m[1] = m[2] = 0;
-    m[4] = x * 16;
-    m[5] = y * 16;
+    const int x_scale = d.mirrored() ? -16 : 16;
+    m[0] = static_cast<float>(d.xx * x_scale);
+    m[1] = static_cast<float>(d.xy * 16);
+    m[2] = static_cast<float>(d.yx * x_scale);
+    m[3] = static_cast<float>(d.yy * 16);
+    m[4] = static_cast<float>((d.mirrored() ? d.wide - 1 - d.offset_x : d.offset_x) * 16);
+    m[5] = static_cast<float>(d.offset_y * 16);
     i32* fx = reinterpret_cast<i32*>(m + 6);
-    fx[0] = static_cast<i32>(std::lround(m[4]));
-    fx[1] = static_cast<i32>(std::lround(m[5]));
-    // scale only, unity, to fixed point; no translation
-    *gp<u32>(d.user + dca::mxWorldToDevice + 0x20) = (d.mirrored() ? 0x9 : 0xB) | (fx[0] || fx[1] ? 0 : 0x40);
-    // Back from the device: gdi32 leaves points as they are if the matrix for that says so, and asks NtGdiTransformPoints
-    // if there is none. It does not notice one that was never filled in: everything would be at 0, 0.
-    const bool same = !d.mirrored() && !fx[0] && !fx[1];
+    fx[0] = mapped(m[4]);
+    fx[1] = mapped(m[5]);
+    const bool unity = d.aligned() && !d.scaled() && !d.mirrored();
+    const bool translated = fx[0] || fx[1];
+    *gp<u32>(d.user + dca::mxWorldToDevice + 0x20) = (unity ? 0xB : d.aligned() ? 0x9 : 0x8) | (translated ? 0 : 0x40);
+    // Request an inverse calculation whenever the page mapping is nontrivial.
+    const bool same = unity && !translated;
     *gp<u32>(d.user + dca::mxDeviceToWorld + 0x20) = same ? 0x4B : 0;
     u32& flags = *gp<u32>(d.user + dca::flXform);
     flags = (flags & ~0xE010u) | (same ? 0 : 0x10);
+}
+
+// SetMapMode. Anisotropic keeps the current extents, isotropic starts out
+// like MM_LOMETRIC. Changing units does not change the coordinate origins.
+static bool set_map_mode(Dc& d, u32 mode) {
+    if (mode < 1 || mode > 8) return false;
+    auto& current = *gp<u32>(d.user + dca::iMapMode);
+    if (mode == current && mode >= 7) return true;
+    i32* win = gp<i32>(d.user + dca::szlWindowExt);
+    i32* view = gp<i32>(d.user + dca::szlViewportExt);
+    if (mode == 1) {
+        win[0] = d.mirrored() ? -1 : 1;
+        win[1] = view[0] = view[1] = 1;
+    } else if (mode != 8) {
+        // Logical units per 25.4 mm, expressed with an integer denominator.
+        constexpr i32 kPerInch[] = {0, 0, 254, 2540, 100, 1000, 1440, 254};
+        auto units = [=](i32 mm) { return static_cast<i32>((i64(mm) * kPerInch[mode] * 10 + 127) / 254); };
+        win[0] = units(display_mm_x()) * (d.mirrored() ? -1 : 1);
+        win[1] = units(display_mm_y());
+        view[0] = screen()->width;
+        view[1] = -screen()->height;
+    }
+    current = d.mirrored() ? 8 : mode;
+    update_matrix(d);
+    return true;
+}
+
+NTSYS(NtGdiGetAndSetDCDword) {
+    if (c.arg32(1) != 8) return 0;
+    auto d = dc_get(c.arg(0));
+    if (!d || (c.arg(3) && !AddressSpace::get().writable(c.arg(3), 4))) return 0;
+    const u32 old = *gp<u32>(d->user + dca::iMapMode);
+    if (!set_map_mode(*d, c.arg32(2))) {
+        set_last_error(c, 87);
+        return 0;
+    }
+    if (c.arg(3)) *gp<u32>(c.arg(3)) = old;
+    return 1;
 }
 
 void set_layout(Dc& d, u32 layout) {
@@ -86,21 +158,41 @@ std::shared_ptr<Dc> new_dc(std::shared_ptr<Bitmap> surface, bool memory) {
     d->memory = memory;
     d->user = new_dc_attr();
     update_matrix(*d);
-    d->bitmap = memory ? stock_object(21) : 0;
+    // A compatible DC starts on the stock bitmap. A DXGI surface DC
+    // starts with the caller's actual bitmap already selected.
+    if (memory && d->surface) d->bitmap = d->surface->handle;
     d->font = stock_object(13);
     gdi_insert(d);
+    if (memory && d->surface && !d->surface->stock) d->surface->selected_into = d->handle;
     return d;
 }
 
-// Viewport and window origins move the program's coordinates; extents are not applied.
 static void set_origin(Dc& d) {
-    const Point o = d.user ? origin(d) : Point{0, 0};
-    d.org_x = d.base_x + o.x + static_cast<i32>(std::lround(d.world[4]));
-    d.org_y = d.base_y + o.y + static_cast<i32>(std::lround(d.world[5]));
+    page_mapping(d);
+    d.org_x = d.base_x + mapped(d.offset_x);
+    d.org_y = d.base_y + mapped(d.offset_y);
     if (d.memory && d.surface && d.wide != d.surface->width) {
         d.wide = d.surface->width;
         if (d.mirrored()) *gp<u32>(d.user + dca::flXform) |= 0xE000u;
     }
+}
+
+void Bitmap::attach_window_pixels() {
+    UserGuard guard;
+    Window* top = window(deferred_window);
+    deferred_window = 0;
+    if (top && !top->destroying) {
+        const Point size = window_surface_size(top);
+        if (size.x == width && size.y == height) {
+            ensure_surface(top);
+            external = top->surf;
+            direct = &display().direct.window_pixels;
+            return;
+        }
+    }
+    // A DC may outlive its drawable. A detached bitmap that never had
+    // backing pixels still contains its original white background.
+    pixels.assign(size_t(width) * height, 0x00FFFFFF);
 }
 
 std::shared_ptr<Dc> dc_get(u64 hdc) {
@@ -120,17 +212,19 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
             base.push_back(Rect{0, 0, screen()->width, screen()->height});
             d->wide = screen()->width;
         } else if (w) {
-            Window* t = w->canvas();
-            // Nothing can be drawn on a window that does not show, and many never do: its picture is made when it shows.
-            if (really_visible(w)) ensure_surface(t);
+            Window* t = w->top();
+            const u64 deferred = !t->surf && !really_visible(t) ? t->hwnd : 0;
+            if (!deferred) ensure_surface(t);
             gen = layout_generation();
-            if (!t->surf) {
-                d->surface = gdi_get_as<Bitmap>(stock_object(21), GDI_BITMAP);  // the least there is, as in a new memory DC
-            } else if (!d->surface || d->surface->external != t->surf || d->surface->width != t->surf_w) {
+            const Point size = window_surface_size(t);
+            if (!d->surface || d->surface->external != t->surf || d->surface->deferred_window != deferred ||
+                d->surface->width != size.x || d->surface->height != size.y) {
                 d->surface = std::make_shared<Bitmap>();
-                d->surface->width = t->surf_w;
-                d->surface->height = t->surf_h;
+                d->surface->width = size.x;
+                d->surface->height = size.y;
                 d->surface->external = t->surf;
+                d->surface->direct = &display().direct.window_pixels;
+                d->surface->deferred_window = deferred;
             }
             d->top_x = t->rect().left;
             d->top_y = t->rect().top;
@@ -140,7 +234,7 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
             d->wide = r.width();
             if (!t->own_picture)
                 base = intersect_with(shifted(visible_region(w, d->whole, d->clip_children, d->clip_siblings), -d->top_x, -d->top_y),
-                                      Rect{0, 0, t->surf_w, t->surf_h});
+                                      Rect{0, 0, size.x, size.y});
         }
     } else if (d->surface) {
         base.push_back(Rect{0, 0, d->surface->width, d->surface->height});
@@ -155,7 +249,9 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
 }
 
 u64 window_dc(Window* w, bool whole, const Rect* clip, u32 dcx) {
+    StartupSpan create_dc("gdi-create-dc", startup_counting());
     auto d = new_dc(nullptr, false);
+    create_dc.finish(2000000);
     d->hwnd = w->hwnd;
     d->whole = whole;
     if (mirrored(w) && !(dcx & 0x40000000 /*DCX_NOMIRROR*/)) set_layout(*d, 1);
@@ -165,7 +261,9 @@ u64 window_dc(Window* w, bool whole, const Rect* clip, u32 dcx) {
         d->paint = offset(*clip, -r.left, -r.top);
         d->has_paint = true;
     }
+    StartupSpan clip_dc("gdi-setup-dc", startup_counting());
     dc_get(d->handle);
+    clip_dc.finish(2000000);
     return d->handle;
 }
 
@@ -342,20 +440,17 @@ NTSYS(NtGdiModifyWorldTransform) {
     u32 mode = c.arg32(2);
     if (!d || (mode != 1 && !c.arg(1))) return 0;
     const float* x = gp<float>(c.arg(1));
-    if (mode == 1) {
-        const float one[6] = {1, 0, 0, 1, 0, 0};
-        std::memcpy(d->world, one, sizeof one);
-    } else if (mode == 2) {
-        combine(x, d->world, d->world);
-    } else if (mode == 3) {
-        combine(d->world, x, d->world);
-    } else if (mode == 4) {
-        std::memcpy(d->world, x, sizeof d->world);
-    } else {
-        return 0;
+    float next[6] = {1, 0, 0, 1, 0, 0};
+    switch (mode) {
+        case 1: break;
+        case 2: combine(x, d->world, next); break;
+        case 3: combine(d->world, x, next); break;
+        case 4: std::memcpy(next, x, sizeof next); break;
+        default: return 0;
     }
-    if (std::fabs(d->world[0] - 1) + std::fabs(d->world[3] - 1) + std::fabs(d->world[1]) + std::fabs(d->world[2]) > 0.001f)
-        PN_INFO("[win32k] world transform %g %g %g %g: applied to text, else only the translation", d->world[0], d->world[1], d->world[2], d->world[3]);
+    for (float item : next) if (!std::isfinite(item)) return 0;
+    if (double(next[0]) * next[3] == double(next[1]) * next[2]) return 0;
+    std::memcpy(d->world, next, sizeof next);
     update_matrix(*d);
     return 1;
 }
@@ -365,9 +460,13 @@ NTSYS(NtGdiModifyWorldTransform) {
 NTSYS(NtGdiGetTransform) {
     auto d = gdi_get_as<Dc>(c.arg(0), GDI_DC);
     if (!d || !c.arg(2)) return 0;
-    const Point o = origin(*d);
-    float page[6] = {1, 0, 0, 1, float(o.x), float(o.y)}, out[6];
-    if (d->mirrored()) page[0] = -1, page[4] = float(d->wide - 1 - o.x);
+    page_mapping(*d);
+    const i32* view = gp<i32>(d->user + dca::ptlViewportOrg);
+    const i32* win = gp<i32>(d->user + dca::ptlWindowOrg);
+    float page[6] = {float(d->page_x), 0, 0, float(d->page_y),
+                     float((d->mirrored() ? -double(view[0]) : view[0]) - win[0] * d->page_x),
+                     float(view[1] - win[1] * d->page_y)}, out[6];
+    if (d->mirrored()) page[0] = -page[0], page[4] = float(d->wide - 1) - page[4];
     switch (c.arg32(1)) {
     case 0x203: std::memcpy(out, d->world, sizeof out); break;
     case 0x304: std::memcpy(out, page, sizeof out); break;
@@ -392,13 +491,23 @@ NTSYS(NtGdiGetTransform) {
 NTSYS(NtGdiTransformPoints) {
     auto d = dc_get(c.arg(0));
     if (!d) return 0;
-    i32 dx = d->org_x - d->base_x, dy = d->org_y - d->base_y;
-    if (c.arg32(4) == 0) { dx = -dx; dy = -dy; }
+    const bool reverse = c.arg32(4) == 0;
+    const double determinant = d->xx * d->yy - d->xy * d->yx;
+    if (reverse && !determinant) return 0;
     const i32* in = gp<i32>(c.arg(1));
     i32* out = gp<i32>(c.arg(2));
     for (u32 i = 0; i < c.arg32(3); ++i) {
-        out[2 * i] = d->mirrored() ? d->wide - 1 - in[2 * i] + (c.arg32(4) == 0 ? dx : -dx) : in[2 * i] + dx;
-        out[2 * i + 1] = in[2 * i + 1] + dy;
+        const double x = in[2 * i], y = in[2 * i + 1];
+        if (reverse) {
+            const double px = (d->mirrored() ? d->wide - 1 - x : x) - d->offset_x;
+            const double py = y - d->offset_y;
+            out[2 * i] = mapped((px * d->yy - py * d->yx) / determinant);
+            out[2 * i + 1] = mapped((py * d->xx - px * d->xy) / determinant);
+        } else {
+            const double px = x * d->xx + y * d->yx + d->offset_x;
+            out[2 * i] = mapped(d->mirrored() ? d->wide - 1 - px : px);
+            out[2 * i + 1] = mapped(x * d->xy + y * d->yy + d->offset_y);
+        }
     }
     return 1;
 }
@@ -419,8 +528,8 @@ NTSYS(NtGdiGetDeviceCaps) {
     switch (c.arg32(1)) {
     case 0: return 0x4000;  // DRIVERVERSION
     case 2: return 1;     // TECHNOLOGY: DT_RASDISPLAY
-    case 4: return 340;   // HORZSIZE mm
-    case 6: return 190;   // VERTSIZE
+    case 4: return display_mm_x();   // HORZSIZE mm
+    case 6: return display_mm_y();   // VERTSIZE
     case 8: return static_cast<u64>(screen()->width);   // HORZRES
     case 10: return static_cast<u64>(screen()->height); // VERTRES
     case 12: return 32;   // BITSPIXEL
@@ -447,27 +556,27 @@ NTSYS(NtGdiGetDeviceCaps) {
     return 0;
 }
 
-// NtUserBeginPaint(hwnd, PAINTSTRUCT*) -> hdc
-NTSYS(NtUserBeginPaint) {
-    Window* w = window(c.arg(0));
-    if (!w) return 0;
-    u64 ps = c.arg(1);
+// Both BeginPaint and DefWindowProc consume the old update region before calling the
+// window procedure. A new invalidation from WM_ERASEBKGND belongs to a later paint.
+static u64 begin_paint(Call& c, Window* w, u64 ps, bool keep_dc) {
+    // WM_NCPAINT may query or invalidate the client. Take the old region
+    // first so that nested calls only see work added by the callback.
+    Rect upd = intersect(w->update, w->client());
+    EraseState request = w->erase;
+    w->set_update(Rect{});
     if (w->ncpaint) {
         paint_frame(c, w);
         if (w->dead) return 0;
     }
-    Rect upd = intersect(w->update, w->client());
-    bool erase = w->erase;
-    w->painting = true;
-    w->set_update(Rect{});
-    w->erase = false;
-    if (!upd.empty() && really_visible(w)) await_paint(w);
     repaint_children(w, upd);
-    erase_siblings(w, upd);
+    const bool pending = request == EraseState::Pending && !upd.empty();
+    if (!keep_dc && !pending) return 0;
     u64 hdc = window_dc(w, false, &upd);
-    if (erase) {
-        erase = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0) == 0;
-        if (w->dead) return 0;
+    bool erase = request == EraseState::Deferred;
+    if (pending) erase = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0) == 0;
+    if (!keep_dc || w->dead) {
+        release_dc(hdc);
+        return 0;
     }
     if (ps) {
         std::memset(gp<void>(ps), 0, 0x48);
@@ -478,22 +587,35 @@ NTSYS(NtUserBeginPaint) {
     return hdc;
 }
 
+void default_paint(Call& c, Window* w) {
+    begin_paint(c, w, 0, false);
+}
+
+// NtUserBeginPaint(hwnd, PAINTSTRUCT*) -> hdc
+NTSYS(NtUserBeginPaint) {
+    Window* w = window(c.arg(0));
+    return w ? begin_paint(c, w, c.arg(1), true) : 0;
+}
+
 // NtUserEndPaint(hwnd, PAINTSTRUCT*)
 NTSYS(NtUserEndPaint) {
     u64 ps = c.arg(1);
     if (ps) release_dc(*gp<u64>(ps));
-    if (Window* w = window(c.arg(0))) {
-        w->painting = false;
-        painted(w);
-        match_scroll_bars(w);
+    if (Window* w = window(c.arg(0))) match_scroll_bars(w);
+    if (startup_explorer(process().image_path)) {
+        static std::atomic<bool> painted{false};
+        Window* w = window(c.arg(0));
+        if (!painted.load(std::memory_order_relaxed) && w && w->cls && str(w->cls->name) == u"CabinetWClass" &&
+            !painted.exchange(true)) {
+            StartupSpan paint("first-client-paint", true);
+        }
     }
     return 1;
 }
 
 NTSYS(NtGdiGetDCDpiScaleValue) { return 1; }
 
-// NtGdiGetDCDword(hdc, index, *result): 7 = whether it is a memory DC, which GetObjectType tells programs; the rest zero here.
-// GDI+ draws as far as the bitmap goes in a memory DC, and no further than the screen's size in any other.
+// NtGdiGetDCDword(hdc, index, *result). GetObjectType queries GdiGetIsMemDc.
 NTSYS(NtGdiGetDCDword) {
     auto d = dc_get(c.arg(0));
     if (!d || !c.arg(2)) return 0;

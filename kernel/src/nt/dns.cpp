@@ -1,6 +1,7 @@
 // A name server for the programs in here. Android keeps its name servers to itself and answers
 // through its resolver, so the questions Windows' resolver sends are answered with getaddrinfo.
-// On another Linux they go to its name servers (linux.cpp).
+#include <sys/time.h>
+
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>

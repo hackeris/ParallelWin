@@ -7,7 +7,9 @@
 #include <fcntl.h>
 #include <sys/auxv.h>
 #include <sys/statvfs.h>
+#ifdef __ANDROID__
 #include <sys/system_properties.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -44,10 +46,14 @@ std::string read_file(const char* path) {
     return out;
 }
 
-std::string property(const char* name) {
+std::string property([[maybe_unused]] const char* name) {
+#ifdef __ANDROID__
     char value[PROP_VALUE_MAX] = {};
     __system_property_get(name, value);
     return value;
+#else
+    return {};
+#endif
 }
 
 std::string first_property(std::initializer_list<const char*> names) {

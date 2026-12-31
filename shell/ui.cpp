@@ -105,32 +105,33 @@ HFONT symbols(int size) { return cached(size, false, true); }
 
 const wchar_t *word(Word w) {
     // Where Windows has the string, and what to say if it does not.
-    static const struct { const wchar_t *file; UINT id; const wchar_t *fallback; } kFrom[] = {
-        {L"Taskbar.dll", 578, L"Start"},
-        {L"Taskbar.dll", 907, L"Type here to search"},
-        {L"Taskbar.dll", 722, L"Run"},
-        {L"Taskbar.dll", 6020, L"File Explorer"},
-        {L"Taskbar.dll", 22001, L"Task Manager"},
-        {L"Taskbar.dll", 857, L"Show desktop"},
-        {L"Taskbar.dll", 868, L"Notification Center"},
-        {L"Taskbar.dll", 20000, L"No new notifications"},
-        {L"twinui.dll", 4602, L"Pinned"},
-        {L"twinui.dll", 10207, L"Apps"},
-        {L"shell32.dll", 51606, L"&Pin to Start"},
-        {L"shell32.dll", 51609, L"U&npin from Start"},
-        {L"shell32.dll", 13333, L"No items match your search."},
-        {L"ShutdownUX.dll", 3013, L"Shut down"},
-        {L"ShutdownUX.dll", 3016, L"Restart"},
-        {L"Taskbar.dll", 602, L"Power"},
-        {L"Taskbar.dll", 11100, L"Task Switching"},
-        {L"sendmail.dll", 21, L"Desktop (create shortcut)"},
-        {L"Taskbar.dll", 543, L"Show hidden icons"},
-        {L"", 0, L"PocketNT menu"},
+    static const struct { const wchar_t *file; UINT id; const wchar_t *fallback; const wchar_t *zh_cn; } kFrom[] = {
+        {L"Taskbar.dll", 578, L"Start", L"开始"},
+        {L"Taskbar.dll", 907, L"Type here to search", L"在此输入以搜索"},
+        {L"Taskbar.dll", 722, L"Run", L"运行"},
+        {L"Taskbar.dll", 6020, L"File Explorer", L"文件资源管理器"},
+        {L"Taskbar.dll", 22001, L"Task Manager", L"任务管理器"},
+        {L"Taskbar.dll", 857, L"Show desktop", L"显示桌面"},
+        {L"Taskbar.dll", 868, L"Notification Center", L"通知中心"},
+        {L"Taskbar.dll", 20000, L"No new notifications", L"没有新通知"},
+        {L"twinui.dll", 4602, L"Pinned", L"已固定"},
+        {L"twinui.dll", 10207, L"Apps", L"应用"},
+        {L"shell32.dll", 51606, L"&Pin to Start", L"固定到‘开始’菜单(&P)"},
+        {L"shell32.dll", 51609, L"U&npin from Start", L"从‘开始’菜单取消固定(&N)"},
+        {L"shell32.dll", 13333, L"No items match your search.", L"没有符合搜索条件的项目。"},
+        {L"ShutdownUX.dll", 3013, L"Shut down", L"关机"},
+        {L"ShutdownUX.dll", 3016, L"Restart", L"重启"},
+        {L"Taskbar.dll", 602, L"Power", L"电源"},
+        {L"Taskbar.dll", 11100, L"Task Switching", L"任务视图"},
+        {L"sendmail.dll", 21, L"Desktop (create shortcut)", L"桌面快捷方式"},
+        {L"", 0, L"PocketNT menu", L"PocketNT 菜单"},
     };
+    static const bool simplified_chinese = GetUserDefaultUILanguage() == MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED);
+    const auto &from = kFrom[static_cast<int>(w)];
+    if (simplified_chinese) return from.zh_cn;
     static std::wstring have[static_cast<int>(Word::Count)];
     std::wstring &s = have[static_cast<int>(w)];
     if (s.empty()) {
-        const auto &from = kFrom[static_cast<int>(w)];
         wchar_t text[200];
         HMODULE m = LoadLibraryExW(from.file, nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
         int n = m ? LoadStringW(m, from.id, text, 200) : 0;
@@ -211,6 +212,8 @@ void run_dialog(HWND owner) {
 }
 
 HANDLE end_session(bool restart) {
+    static std::atomic_bool closing{false};
+    if (closing.exchange(true)) return nullptr;
     HANDLE t = CreateThread(nullptr, 0, [](void *restart) -> DWORD {
         // A program that has something to save says no, and asks its user.
         HWND no = nullptr;
@@ -233,12 +236,15 @@ HANDLE end_session(bool restart) {
                 SendMessageTimeoutW(w, WM_ENDSESSION, go, 0, SMTO_ABORTIFHUNG, 3000, &done);
             return TRUE;
         }, no == nullptr);
-        if (no) return 0;
-        using Shutdown = LONG(NTAPI *)(int);
-        FARPROC end = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtShutdownSystem");
-        if (end) reinterpret_cast<Shutdown>(reinterpret_cast<void *>(end))(restart ? 1 : 2);
+        if (!no) {
+            using Shutdown = LONG(NTAPI *)(int);
+            FARPROC end = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtShutdownSystem");
+            if (end) reinterpret_cast<Shutdown>(reinterpret_cast<void *>(end))(restart ? 1 : 2);
+        }
+        closing = false;
         return 0;
     }, reinterpret_cast<void *>(static_cast<INT_PTR>(restart)), 0, nullptr);
+    if (!t) closing = false;
     return t;
 }
 

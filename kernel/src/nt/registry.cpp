@@ -20,10 +20,14 @@ constexpr u32 OBJ_OPENLINK = 0x100;
 struct Key : Object {
     explicit Key(std::shared_ptr<RegNode> n) : Object(ObjType::Key), node(std::move(n)) {}
     ~Key() override {
-        if (watch) end_key_watch(*watch);
+        if (watch) end_key_watch(watch);
     }
     std::shared_ptr<RegNode> node;
     std::shared_ptr<KeyWatch> watch;
+    std::atomic<bool> watched{false};
+    bool notified = false;  // wait_mutex
+    bool waitable() const override { return true; }
+    bool signaled(Thread*) const override { return notified; }
 };
 
 std::shared_ptr<Key> key_of(u64 h, NTSTATUS& s) {
@@ -42,6 +46,12 @@ u64 open_handle(std::shared_ptr<RegNode> n, u32 access, u32 attributes) {
 }
 
 }  // namespace
+
+// A synchronous request can hold the object alive after its last handle closes.
+void key_handle_closed(Object* obj) {
+    auto& k = *static_cast<Key*>(obj);
+    if (k.watched.load() && !handles().holds(obj)) end_key_watch(k.watch);
+}
 
 std::u16string key_path(Object* o) { return reg_path(*static_cast<Key*>(o)->node); }
 
@@ -248,6 +258,7 @@ NTSTATUS open_key(Call& c, u64 handle_out, u32 access, u64 oa, u32 options) {
     if (!nt_success(s)) return s;
     bool open_link = (attributes_of(oa) & OBJ_OPENLINK) || (options & reg::OPTION_OPEN_LINK);
     std::shared_ptr<RegNode> n;
+    prepare_trigger_lookup(path);
     s = reg_open(path, open_link, n);
     PN_TRACE("    key %s -> %08x", narrow(path).c_str(), s);
     if (!nt_success(s)) return s;
@@ -402,6 +413,59 @@ NTSYS(NtQueryValueKey) {
     return copy_out(blob, fixed, c.arg(3), c.arg32(4), c.arg(5));
 }
 
+#ifdef __OHOS__
+bool try_query_registry(const u64* args, bool value_query, u64& result) {
+    auto& vm = AddressSpace::get();
+    std::u16string name;
+    const u32 info_class = args[value_query ? 2 : 1];
+    if (info_class > (value_query ? 4u : 9u)) return false;
+    if (value_query && args[1]) {
+        UnicodeString text{};
+        if (!vm.try_read_guest(args[1], &text, sizeof(text)) || text.Length % sizeof(char16_t)) return false;
+        name.resize(text.Length / sizeof(char16_t));
+        if (!vm.try_read_guest(text.Buffer, name.data(), text.Length)) return false;
+    }
+    RegistryLock lk(std::try_to_lock);
+    if (!lk) return false;
+    return handles().try_with_object(args[0], [&](Object& object) {
+        if (object.type != ObjType::Key) return false;
+        auto& node = *static_cast<Key&>(object).node;
+        if (!node.loaded || node.deleted) return false;
+
+        std::vector<u8> blob;
+        u32 fixed;
+        NTSTATUS status;
+        if (value_query) {
+            const RegValue* value = reg_value(node, name);
+            if (!value) {
+                result = st::OBJECT_NAME_NOT_FOUND;
+                return true;
+            }
+            if (setup_for_lsass(name)) return false;
+            status = value_info(*value, info_class, blob, fixed);
+        } else {
+            status = key_info(node, info_class, blob, fixed);
+        }
+        if (!nt_success(status)) {
+            result = status;
+            return true;
+        }
+
+        const u64 output = args[value_query ? 3 : 2];
+        const u32 length = args[value_query ? 4 : 3];
+        const u64 result_length = args[value_query ? 5 : 4];
+        const u32 required = blob.size();
+        const AddressSpace::PrivateWrite writes[] = {
+            {result_length, &required, result_length ? sizeof(required) : 0},
+            {output, blob.data(), length < fixed ? 0 : std::min(length, required)},
+        };
+        if (!vm.try_write_private(writes)) return false;
+        result = length < fixed ? st::BUFFER_TOO_SMALL : length < required ? st::BUFFER_OVERFLOW : st::SUCCESS;
+        return true;
+    });
+}
+#endif
+
 NTSYS(NtEnumerateValueKey) {
     // (KeyHandle, Index, KeyValueInformationClass, KeyValueInformation, Length, ResultLength)
     NTSTATUS s;
@@ -456,9 +520,7 @@ NTSYS(NtSetValueKey) {
     u32 size = c.arg32(5);
     if (size && !AddressSpace::get().readable(c.arg(4), size)) return st::ACCESS_VIOLATION;
     const std::u16string name = read_ustr(c.arg(1));
-    s = reg_set_value(*k->node, name, c.arg32(3), gp<u8>(c.arg(4)), size);
-    if (nt_success(s)) service_set(*k->node, name);
-    return s;
+    return reg_set_value(*k->node, name, c.arg32(3), gp<u8>(c.arg(4)), size);
 }
 
 NTSYS(NtDeleteValueKey) {
@@ -501,7 +563,9 @@ NTSYS(NtNotifyChangeKey) {
         RegistryLock lk;
         paths.push_back(reg_path(*k->node));
     }
-    return watch_keys(c, k->watch, std::move(paths), {c.arg(1), c.arg(2), c.arg(3), c.arg(4), c.arg32(5), c.flag(6), c.flag(9)});
+    k->watched.store(true);
+    return watch_keys(c, k->watch, std::move(paths),
+                      {c.arg(1), c.arg(2), c.arg(3), c.arg(4), c.arg32(5), c.flag(6), c.flag(9), k.get(), &k->notified});
 }
 
 // (key, how many others, their OBJECT_ATTRIBUTES, event and on as above). There can be one other.
@@ -526,12 +590,18 @@ NTSYS(NtNotifyChangeMultipleKeys) {
             paths.push_back(reg_path(*n));
         }
     }
-    return watch_keys(c, k->watch, std::move(paths), {c.arg(3), c.arg(4), c.arg(5), c.arg(6), c.arg32(7), c.flag(8), c.flag(11)});
+    k->watched.store(true);
+    return watch_keys(c, k->watch, std::move(paths),
+                      {c.arg(3), c.arg(4), c.arg(5), c.arg(6), c.arg32(7), c.flag(8), c.flag(11), k.get(), &k->notified});
 }
 
-// A program can load a hive for itself. No other can be loaded, but the person's own registry is there from the start, as after
-// a logon. The profile service asks for it when a program loads the user's profile, and makes a temporary profile where it
-// cannot have it.
+// The default profiles are already mounted. An isolated Office test account can also load its hive for this session.
+static bool control_profile_service() {
+    constexpr u64 restore = 1ull << 18;  // SeRestorePrivilege
+    const auto token = effective_token();
+    return can_act_as(*token) && (token->enabled & restore);
+}
+
 static NTSTATUS load_key(u64 target, u64 source, u32 flags, u32 access, u64 handle_out) {
     std::u16string path, file;
     NTSTATUS s = object_path(target, path);
@@ -554,8 +624,19 @@ static NTSTATUS load_key(u64 target, u64 source, u32 flags, u32 access, u64 hand
     RegistryLock lk;
     std::shared_ptr<RegNode> n;
     const bool own = nt_success(reg_open(path, false, n)) && n && reg_is_users(*n);
-    PN_INFO("[registry] load %s at %s: %s", narrow(file).c_str(), narrow(path).c_str(), own ? "there already" : "denied");
-    if (!own) return st::ACCESS_DENIED;
+    if (!own) {
+        ResolvedPath at;
+        s = control_profile_service() ? resolve_nt_path(file, at) : st::PRIVILEGE_NOT_HELD;
+        if (s == st::PRIVILEGE_NOT_HELD) {
+            const auto token = effective_token();
+            PN_TRACE("    profile caller account %d, impersonation %d, level %u, restore %d",
+                     static_cast<int>(token->account), token->impersonation, token->level, !!(token->enabled & (1ull << 18)));
+        }
+        if (nt_success(s)) s = at.exists || at.parent_exists
+                                  ? reg_mount_control_hive(path, at.host, !at.exists, n) : st::OBJECT_NAME_NOT_FOUND;
+        PN_INFO("[registry] load %s at %s (flags %x): %08x", narrow(file).c_str(), narrow(path).c_str(), flags, s);
+        if (!nt_success(s)) return s;
+    }
     constexpr u32 REG_LOAD_HIVE_OPEN_HANDLE = 0x800;
     if ((flags & REG_LOAD_HIVE_OPEN_HANDLE) && handle_out) *gp<u64>(handle_out) = open_handle(n, access, attributes_of(target));
     return st::SUCCESS;
@@ -568,7 +649,10 @@ static NTSTATUS unload_key(u64 target) {
     if (!nt_success(s)) return s;
     RegistryLock lk;
     std::shared_ptr<RegNode> n;
-    return nt_success(reg_open(path, false, n)) && n && reg_is_users(*n) ? st::SUCCESS : st::ACCESS_DENIED;
+    s = reg_open(path, false, n);
+    if (!nt_success(s)) return s;
+    if (reg_is_users(*n)) return st::SUCCESS;
+    return control_profile_service() ? reg_unmount_control_hive(*n) : st::PRIVILEGE_NOT_HELD;
 }
 
 NTSYS(NtLoadKey) { return load_key(c.arg(0), c.arg(1), 0, 0, 0); }

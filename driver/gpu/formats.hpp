@@ -12,10 +12,8 @@ namespace gpu {
 inline bool g_decode_bptc = false;  // the GPU has no BC6H and BC7: their images are of plain texels
 inline bool g_decode_bc = false;    // the same for BC1, BC2 and BC3 (Mali)
 inline bool g_decode_rgtc = false;  // and for BC4 and BC5 (Mali, Xclipse)
-inline bool g_no_a8 = false;        // the GPU has no texels of alpha alone: they are of red alone (Vulkan before maintenance5)
-inline bool g_no_4444 = false;      // the GPU has no A4R4G4B4: its texels are of B4G4R4A4, the same bits for other colours (Vulkan before 1.3)
+inline bool g_alpha_in_red = false; // no native A8 image format
 inline bool g_no_d24 = false;       // the GPU has no 24 bits of depth with a stencil: they are 32 (Xclipse)
-inline bool g_no_rgb32 = false;     // the GPU has no images of three 32-bit numbers: theirs have a fourth (Adreno). Buffers have three
 
 struct Format {
     VkFormat color = VK_FORMAT_UNDEFINED;  // as a colour or vertex format
@@ -23,9 +21,8 @@ struct Format {
     uint8_t bytes = 0;                     // of a texel or block
     uint8_t type = 0;                      // to shaders: 0 float, 1 unsigned, 2 signed
     uint8_t block = 1;
-    uint8_t view = 0;                      // 1: alpha reads as one; 2: the depth, 3: the stencil of a depth buffer, 4: red is the alpha,
-                                           // 5: red, green, blue and alpha are in green, red, alpha and blue
-    uint8_t decode = 0;                    // 1 to 7: from BC1 to BC7, unpacked on their way; 8: of three 32-bit numbers, a fourth is added
+    uint8_t view = 0;                      // 1: alpha reads as one; 2: the depth, 3: the stencil of a depth buffer
+    uint8_t decode = 0;                    // 1 to 7: from BC1 to BC7, unpacked on their way
 };
 
 inline Format format_of(uint32_t dxgi) {
@@ -53,7 +50,7 @@ inline Format format_of(uint32_t dxgi) {
     D(53, R16_UNORM, D16_UNORM, 2, 0, 0) F(54, R16_SFLOAT, 2, 0) D(55, R16_UNORM, D16_UNORM, 2, 0, 0) D(56, R16_UNORM, D16_UNORM, 2, 0, 0)
     F(57, R16_UINT, 2, 1) F(58, R16_SNORM, 2, 0) F(59, R16_SINT, 2, 2)
     F(60, R8_UNORM, 1, 0) F(61, R8_UNORM, 1, 0) F(62, R8_UINT, 1, 1) F(63, R8_SNORM, 1, 0) F(64, R8_SINT, 1, 2)
-    case 65: return g_no_a8 ? Format{VK_FORMAT_R8_UNORM, VK_FORMAT_UNDEFINED, 1, 0, 1, 4} : Format{VK_FORMAT_A8_UNORM_KHR, VK_FORMAT_UNDEFINED, 1};
+    case 65: return {g_alpha_in_red ? VK_FORMAT_R8_UNORM : VK_FORMAT_A8_UNORM_KHR, VK_FORMAT_UNDEFINED, 1};
     F(67, E5B9G9R9_UFLOAT_PACK32, 4, 0)
 #define P(id, name, bytes, plain, which) \
     case id: return (which > 3 ? g_decode_rgtc : g_decode_bc) ? Format{VK_FORMAT_##plain, VK_FORMAT_UNDEFINED, bytes, 0, 4, 0, which} : Format{VK_FORMAT_##name, VK_FORMAT_UNDEFINED, bytes, 0, 4};
@@ -71,18 +68,11 @@ inline Format format_of(uint32_t dxgi) {
     P(94, BC6H_UFLOAT_BLOCK, R16G16B16A16_SFLOAT, 6) P(95, BC6H_UFLOAT_BLOCK, R16G16B16A16_SFLOAT, 6) P(96, BC6H_SFLOAT_BLOCK, R16G16B16A16_SFLOAT, 6)
     P(97, BC7_UNORM_BLOCK, R8G8B8A8_UNORM, 7) P(98, BC7_UNORM_BLOCK, R8G8B8A8_UNORM, 7) P(99, BC7_SRGB_BLOCK, R8G8B8A8_SRGB, 7)
 #undef P
-    case 115: return g_no_4444 ? Format{VK_FORMAT_B4G4R4A4_UNORM_PACK16, VK_FORMAT_UNDEFINED, 2, 0, 1, 5} : Format{VK_FORMAT_A4R4G4B4_UNORM_PACK16, VK_FORMAT_UNDEFINED, 2};
+    F(115, A4R4G4B4_UNORM_PACK16, 2, 0)
     }
 #undef F
 #undef D
     return {};
-}
-
-// The same for an image, where three 32-bit numbers may be four. The program sees nothing of the fourth.
-inline Format image_format(uint32_t dxgi) {
-    Format f = format_of(dxgi);
-    if (g_no_rgb32 && f.bytes == 12) f.color = format_of(dxgi - 4).color, f.view = 1, f.decode = 8;
-    return f;
 }
 
 // What views of an image may have for a format: those with the same typeless one, which is the first of them in DXGI's order.
@@ -94,6 +84,16 @@ inline std::vector<VkFormat> formats_of_views(uint32_t dxgi) {
     for (uint32_t k = end[-1]; k < *end; ++k)
         if (const VkFormat f = format_of(k).color; f && std::find(all.begin(), all.end(), f) == all.end()) all.push_back(f);
     return all;
+}
+
+// DXGI typeless parents whose views may be used on multisampled images.
+inline uint32_t multisample_family(uint32_t dxgi) {
+    static constexpr uint8_t first[] = {1, 5, 9, 15, 19, 23, 26, 27, 33, 39, 44, 48, 53, 60, 65};
+    for (unsigned i = 1; i < sizeof first; ++i)
+        if (dxgi < first[i]) return first[i - 1];
+    if (dxgi == 87 || dxgi == 91) return 90;  // B8G8R8A8
+    if (dxgi == 88 || dxgi == 93) return 92;  // B8G8R8X8
+    return dxgi;
 }
 
 }  // namespace gpu

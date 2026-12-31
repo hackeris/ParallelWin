@@ -56,13 +56,15 @@ explorer.exe notepad.exe regedit.exe WindowsShell.Manifest System32/en-US System
 
 # .NET Framework as ARM64 code, its assemblies, PowerShell, the snap-ins, the management classes and
 # the sounds, the colour profiles; the same .NET Framework for x64 programs, the lists that sign Windows' files, and what
-# Windows Update's agent needs.
+# Windows Update's agent needs. The sign-in assistant needs the IdentityCRL configuration.
 # Extracted on their own, so that a stage made before they were wanted gets them too.
-LATER = """Microsoft.NET/FrameworkArm64 Microsoft.NET/assembly/GAC_MSIL Microsoft.NET/assembly/GAC_Arm64
+LATER = """IdentityCRL Microsoft.NET/FrameworkArm64 Microsoft.NET/assembly/GAC_MSIL Microsoft.NET/assembly/GAC_Arm64
 assembly/GAC_MSIL assembly/GAC_Arm64 assembly/GAC_64 System32/WindowsPowerShell System32/wbem Media System32/spool/drivers/color
 Microsoft.NET/Framework64 Microsoft.NET/assembly/GAC_64 System32/CatRoot System32/catroot2
 UUS/uusp.json UUS/arm64/UusBrain.dll UUS/arm64/wuapicore.dll UUS/arm64/wupscore.dll UUS/arm64/wutrust.dll
-UUS/arm64/en-US/wuapicore.dll.mui UUS/arm64/{lang}/wuapicore.dll.mui""".split()
+UUS/arm64/en-US/wuapicore.dll.mui UUS/arm64/{lang}/wuapicore.dll.mui
+UUS/arm64/WaaSMedicSvcImpl.dll UUS/arm64/WaaSMedicCapsule.dll UUS/arm64/WaaSMedicAgent.exe
+UUS/arm64/en-US/WaaSMedicSvcImpl.dll.mui UUS/arm64/{lang}/WaaSMedicSvcImpl.dll.mui""".split()
 
 EDGE = "Program Files (x86)/Microsoft/Edge"
 MENU = "ProgramData/Microsoft/Windows/Start Menu"

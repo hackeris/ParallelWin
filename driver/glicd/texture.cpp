@@ -115,12 +115,12 @@ ID3D11ShaderResourceView* Texture::view(Device& dev) {
 
 static ULONGLONG key(int level, int layer, int more = 0) { return ULONGLONG(1) << 63 | ULONGLONG(more) << 48 | ULONGLONG(u_short(layer)) << 16 | ULONGLONG(level); }
 
-ID3D11ShaderResourceView* Texture::view(Device& dev, int level, int layer) {
+ID3D11ShaderResourceView* Texture::view(Device& dev, int level, int layer, DXGI_FORMAT format) {
     if (!gpu || level >= levels || target == GL_TEXTURE_3D || target == GL_TEXTURE_1D || target == GL_TEXTURE_1D_ARRAY || samples > 1) return nullptr;
-    auto& at = views[key(level, layer)];
+    auto& at = views[key(level, layer, int(format))];
     if (at) return at.get();
     D3D11_SHADER_RESOURCE_VIEW_DESC v{};
-    v.Format = f->view;
+    v.Format = format;
     if (layers() == 1) v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, v.Texture2D = {UINT(level), 1};
     else v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY, v.Texture2DArray = {UINT(level), 1, UINT(layer), 1};
     dev.device->CreateShaderResourceView(gpu.get(), &v, at.put());
@@ -160,6 +160,15 @@ ID3D11DepthStencilView* Texture::depth_of(Device& dev, int level, int layer) {
     return at.get();
 }
 
+D3D11_TEXTURE_ADDRESS_MODE address_mode(GLenum v) {
+    switch (v) {
+    case GL_REPEAT: return D3D11_TEXTURE_ADDRESS_WRAP;
+    case GL_MIRRORED_REPEAT: return D3D11_TEXTURE_ADDRESS_MIRROR;
+    case GL_CLAMP_TO_BORDER: return D3D11_TEXTURE_ADDRESS_BORDER;
+    case GL_MIRROR_CLAMP_TO_EDGE: return D3D11_TEXTURE_ADDRESS_MIRROR_ONCE;
+    default: return D3D11_TEXTURE_ADDRESS_CLAMP;
+    }
+}
 ID3D11SamplerState* sampler(Device& d, const Sampling& s, bool compares, bool rectangle) {
     struct Less { bool operator()(const D3D11_SAMPLER_DESC& a, const D3D11_SAMPLER_DESC& b) const { return memcmp(&a, &b, sizeof a) < 0; } };
     static auto& all = *new std::map<D3D11_SAMPLER_DESC, Com<ID3D11SamplerState>, Less>;  // never freed: when a process ends, it is too late for Direct3D
@@ -172,16 +181,7 @@ ID3D11SamplerState* sampler(Device& d, const Sampling& s, bool compares, bool re
     int filter = between | (s.mag == GL_LINEAR) << 2 | min << 4;
     if (s.anisotropy > 1 && min && levels) filter = D3D11_FILTER_ANISOTROPIC;
     w.Filter = D3D11_FILTER(filter | (compares ? 128 : 0));
-    auto wrap = [](GLenum v) {
-        switch (v) {
-        case GL_REPEAT: return D3D11_TEXTURE_ADDRESS_WRAP;
-        case GL_MIRRORED_REPEAT: return D3D11_TEXTURE_ADDRESS_MIRROR;
-        case GL_CLAMP_TO_BORDER: return D3D11_TEXTURE_ADDRESS_BORDER;
-        case GL_MIRROR_CLAMP_TO_EDGE: return D3D11_TEXTURE_ADDRESS_MIRROR_ONCE;
-        default: return D3D11_TEXTURE_ADDRESS_CLAMP;
-        }
-    };
-    w.AddressU = wrap(s.wrap[0]), w.AddressV = wrap(s.wrap[1]), w.AddressW = wrap(s.wrap[2]);
+    w.AddressU = address_mode(s.wrap[0]), w.AddressV = address_mode(s.wrap[1]), w.AddressW = address_mode(s.wrap[2]);
     if (rectangle && w.AddressU == D3D11_TEXTURE_ADDRESS_WRAP) w.AddressU = w.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
     w.MipLODBias = std::clamp(s.bias, -16.f, 15.99f);
     w.MaxAnisotropy = UINT(std::clamp(s.anisotropy, 1.f, 16.f));
@@ -194,14 +194,36 @@ ID3D11SamplerState* sampler(Device& d, const Sampling& s, bool compares, bool re
 }
 
 u_char* Context::pixels(const Store& s, GLenum target, const void* at, int w, int h, int d, int bytes, size_t* row, size_t* image) {
-    *row = (size_t(s.row ? s.row : w) * bytes + s.alignment - 1) / s.alignment * s.alignment;
-    *image = *row * (s.height ? s.height : h);
-    const size_t skip = s.skip_images * *image + s.skip_rows * *row + size_t(s.skip_pixels) * bytes;
+    if (!w || !h || !d) return nullptr;
     const auto b = bound.find(target);
-    if (b == bound.end() || !b->second) return at ? static_cast<u_char*>(const_cast<void*>(at)) + skip : nullptr;
-    const size_t from = reinterpret_cast<size_t>(at) + skip;
-    if (w && h && d && from + (d - 1) * *image + (h - 1) * *row + size_t(w) * bytes > b->second->data.size()) return fail(GL_INVALID_OPERATION), nullptr;
-    return b->second->data.data() + from;
+    Buffer* buffer = b == bound.end() ? nullptr : b->second.get();
+    if (buffer && buffer->mapped) return fail(GL_INVALID_OPERATION), nullptr;
+
+    // GL pixel-store strides, skips and the initial PBO offset are all in
+    // the same transfer. Check each step before forming the byte range.
+    auto advance = [](size_t& at, size_t count, size_t step) {
+        if (count && step > (SIZE_MAX - at) / count) return false;
+        at += count * step;
+        return true;
+    };
+    const size_t mask = s.alignment - 1;
+    *row = mask;
+    if (!advance(*row, s.row ? s.row : w, bytes)) return fail(GL_INVALID_OPERATION), nullptr;
+    *row &= ~mask;
+    *image = 0;
+    size_t from = reinterpret_cast<size_t>(at);
+    if (!advance(*image, s.height ? s.height : h, *row) || !advance(from, s.skip_images, *image) ||
+        !advance(from, s.skip_rows, *row) || !advance(from, s.skip_pixels, bytes))
+        return fail(GL_INVALID_OPERATION), nullptr;
+    if (!buffer) return at ? reinterpret_cast<u_char*>(from) : nullptr;
+
+    size_t end = from;
+    if (!advance(end, d - 1, *image) || !advance(end, h - 1, *row) || !advance(end, w, bytes) || end > buffer->data.size())
+        return fail(GL_INVALID_OPERATION), nullptr;
+    // ReadPixels and Get[Compressed]TexImage write the CPU copy. A later
+    // vertex, index or texture-buffer view may already have a GPU copy.
+    if (target == GL_PIXEL_PACK_BUFFER) buffer->touch(from, end);
+    return buffer->data.data() + from;
 }
 
 namespace {
@@ -449,6 +471,7 @@ void APIENTRY GenerateMipmap(GLenum target) {
     for (int i = t->base; i <= last; ++i) t->present |= 1u << i;
     ID3D11RenderTargetView* none = nullptr;
     dev.context->OMSetRenderTargets(1, &none, nullptr);
+    forget(dev);
     if (ID3D11ShaderResourceView* v = t->view(dev)) dev.context->GenerateMips(v);
 }
 
@@ -475,7 +498,7 @@ bool set_sampling(Context& c, Sampling& s, GLenum what, const T* v) {
     return false;
 }
 template <typename T>
-int get_sampling(const Sampling& s, GLenum what, T* to) {
+int get_sampling(const Sampling& s, GLenum what, T* to, bool integer = false) {
     switch (what) {
     case GL_TEXTURE_MIN_FILTER: return *to = T(s.min), 1;
     case GL_TEXTURE_MAG_FILTER: return *to = T(s.mag), 1;
@@ -488,18 +511,22 @@ int get_sampling(const Sampling& s, GLenum what, T* to) {
     case GL_TEXTURE_MAX_ANISOTROPY_EXT: return *to = T(s.anisotropy), 1;
     case GL_TEXTURE_COMPARE_MODE: return *to = T(s.compare_mode), 1;
     case GL_TEXTURE_COMPARE_FUNC: return *to = T(s.compare), 1;
-    case GL_TEXTURE_BORDER_COLOR: return std::copy(s.border, s.border + 4, to), 4;
+    case GL_TEXTURE_BORDER_COLOR:
+        if (integer) memcpy(to, s.integer_border, sizeof s.integer_border);
+        else std::copy(s.border, s.border + 4, to);
+        return 4;
     }
     return 0;
 }
 template <typename T>
-void parameter(GLenum target, GLenum what, const T* v, bool many) {
+void parameter(GLenum target, GLenum what, const T* v, bool many, bool integer = false) {
     NEED(c);
     const auto t = bound(*c, target);
     if (!t || set_sampling(*c, t->s, what, v)) return;
     switch (what) {
     case GL_TEXTURE_BORDER_COLOR:
         if (!many) return c->fail(GL_INVALID_ENUM);
+        if (integer) return void(memcpy(t->s.integer_border, v, sizeof t->s.integer_border));
         for (int i = 0; i < 4; ++i) t->s.border[i] = std::is_same_v<T, GLint> ? float((2. * v[i] + 1) / 4294967295.) : float(v[i]);
         return;
     case GL_TEXTURE_BASE_LEVEL: return int(v[0]) < 0 ? c->fail(GL_INVALID_VALUE) : void(t->base = int(v[0]));
@@ -524,10 +551,10 @@ void APIENTRY TexParameterf(GLenum t, GLenum w, GLfloat v) { parameter(t, w, &v,
 void APIENTRY TexParameteriv(GLenum t, GLenum w, const GLint* v) { parameter(t, w, v, true); }
 void APIENTRY TexParameterfv(GLenum t, GLenum w, const GLfloat* v) { parameter(t, w, v, true); }
 template <typename T>
-void get_parameter(GLenum target, GLenum what, T* to) {
+void get_parameter(GLenum target, GLenum what, T* to, bool integer = false) {
     NEED(c);
     const auto t = bound(*c, target);
-    if (!t || get_sampling(t->s, what, to)) return;
+    if (!t || get_sampling(t->s, what, to, integer)) return;
     switch (what) {
     case GL_TEXTURE_BASE_LEVEL: return void(*to = T(t->base));
     case GL_TEXTURE_MAX_LEVEL: return void(*to = T(t->max));
@@ -537,19 +564,11 @@ void get_parameter(GLenum target, GLenum what, T* to) {
     }
     c->fail(GL_INVALID_ENUM);
 }
-// Borders of whole numbers are kept as real ones: textures of whole numbers have no other use for them here.
-void APIENTRY TexParameterIuiv(GLenum t, GLenum w, const GLuint* v) {
-    if (w != GL_TEXTURE_BORDER_COLOR) return parameter(t, w, v, true);
-    const GLfloat f[] = {GLfloat(v[0]), GLfloat(v[1]), GLfloat(v[2]), GLfloat(v[3])};
-    parameter(t, w, f, true);
-}
-void APIENTRY TexParameterIiv(GLenum t, GLenum w, const GLint* v) {
-    if (w != GL_TEXTURE_BORDER_COLOR) return parameter(t, w, v, true);
-    const GLfloat f[] = {GLfloat(v[0]), GLfloat(v[1]), GLfloat(v[2]), GLfloat(v[3])};
-    parameter(t, w, f, true);
-}
-void APIENTRY GetTexParameterIiv(GLenum t, GLenum w, GLint* to) { get_parameter(t, w, to); }
-void APIENTRY GetTexParameterIuiv(GLenum t, GLenum w, GLuint* to) { get_parameter(t, w, to); }
+// A signed or unsigned integer border must survive all 32 bits.
+void APIENTRY TexParameterIuiv(GLenum t, GLenum w, const GLuint* v) { parameter(t, w, v, true, true); }
+void APIENTRY TexParameterIiv(GLenum t, GLenum w, const GLint* v) { parameter(t, w, v, true, true); }
+void APIENTRY GetTexParameterIiv(GLenum t, GLenum w, GLint* to) { get_parameter(t, w, to, true); }
+void APIENTRY GetTexParameterIuiv(GLenum t, GLenum w, GLuint* to) { get_parameter(t, w, to, true); }
 void APIENTRY GetTexParameteriv(GLenum t, GLenum w, GLint* to) { get_parameter(t, w, to); }
 void APIENTRY GetTexParameterfv(GLenum t, GLenum w, GLfloat* to) { get_parameter(t, w, to); }
 
@@ -663,31 +682,32 @@ void APIENTRY BindSampler(GLuint unit, GLuint n) {
     c->units[unit].sampler = s, c->units[unit].sampler_name = n;
 }
 template <typename T>
-void sampler_parameter(GLuint n, GLenum what, const T* v) {
+void sampler_parameter(GLuint n, GLenum what, const T* v, bool integer = false) {
     NEED(c);
     const auto s = named_sampler(*c, n);
     if (!s) return c->fail(GL_INVALID_OPERATION);
     if (set_sampling(*c, *s, what, v)) return;
-    if (what == GL_TEXTURE_BORDER_COLOR) for (int i = 0; i < 4; ++i) s->border[i] = float(v[i]);
+    if (what == GL_TEXTURE_BORDER_COLOR && integer) memcpy(s->integer_border, v, sizeof s->integer_border);
+    else if (what == GL_TEXTURE_BORDER_COLOR) for (int i = 0; i < 4; ++i) s->border[i] = float(v[i]);
     else c->fail(GL_INVALID_ENUM);
 }
 void APIENTRY SamplerParameteri(GLuint n, GLenum w, GLint v) { sampler_parameter(n, w, &v); }
 void APIENTRY SamplerParameterf(GLuint n, GLenum w, GLfloat v) { sampler_parameter(n, w, &v); }
 void APIENTRY SamplerParameteriv(GLuint n, GLenum w, const GLint* v) { sampler_parameter(n, w, v); }
 void APIENTRY SamplerParameterfv(GLuint n, GLenum w, const GLfloat* v) { sampler_parameter(n, w, v); }
-void APIENTRY SamplerParameterIiv(GLuint n, GLenum w, const GLint* v) { sampler_parameter(n, w, v); }
-void APIENTRY SamplerParameterIuiv(GLuint n, GLenum w, const GLuint* v) { sampler_parameter(n, w, v); }
+void APIENTRY SamplerParameterIiv(GLuint n, GLenum w, const GLint* v) { sampler_parameter(n, w, v, true); }
+void APIENTRY SamplerParameterIuiv(GLuint n, GLenum w, const GLuint* v) { sampler_parameter(n, w, v, true); }
 template <typename T>
-void get_sampler(GLuint n, GLenum what, T* to) {
+void get_sampler(GLuint n, GLenum what, T* to, bool integer = false) {
     NEED(c);
     const auto s = named_sampler(*c, n);
     if (!s) return c->fail(GL_INVALID_OPERATION);
-    if (!get_sampling(*s, what, to)) c->fail(GL_INVALID_ENUM);
+    if (!get_sampling(*s, what, to, integer)) c->fail(GL_INVALID_ENUM);
 }
 void APIENTRY GetSamplerParameteriv(GLuint n, GLenum w, GLint* to) { get_sampler(n, w, to); }
 void APIENTRY GetSamplerParameterfv(GLuint n, GLenum w, GLfloat* to) { get_sampler(n, w, to); }
-void APIENTRY GetSamplerParameterIiv(GLuint n, GLenum w, GLint* to) { get_sampler(n, w, to); }
-void APIENTRY GetSamplerParameterIuiv(GLuint n, GLenum w, GLuint* to) { get_sampler(n, w, to); }
+void APIENTRY GetSamplerParameterIiv(GLuint n, GLenum w, GLint* to) { get_sampler(n, w, to, true); }
+void APIENTRY GetSamplerParameterIuiv(GLuint n, GLenum w, GLuint* to) { get_sampler(n, w, to, true); }
 
 void APIENTRY GetCompressedTexImage(GLenum target, GLint level, void* to) {
     NEED(c);

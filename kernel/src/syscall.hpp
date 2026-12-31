@@ -21,30 +21,70 @@ struct SyscallRegistration {
 };
 
 // Binds every Nt* export of a loaded image that is a system call stub.
-void bind_syscalls(u64 image_base, const char* image_name);
+void bind_syscalls(u64 image_base, const char* image_name, bool child = false);
 
 // Windows' DLLs call a service with svc #number, which the seccomp filter of trap.cpp turns into a signal. Where Linux does not pass
 // every one to the filter, map_image() makes them hvc #number, which no program may use, so that it faults.
 constexpr u32 kSvc = 0xD4000001, kHvc = 0xD4000002;
 inline bool g_untrapped = false;
 constexpr bool is_service_call(u32 insn) { return (insn & 0xFFE0001F) == kSvc || (insn & 0xFFE0001F) == kHvc; }
-// Whether a function of theirs begins as one that calls a service, and which.
-inline bool service_stub(u64 at, u32& number) {
-#ifdef __x86_64__
-    static constexpr u8 kStart[] = {0x4C, 0x8B, 0xD1, 0xB8};  // mov r10, rcx; mov eax, number
-    if (std::memcmp(gp<void>(at), kStart, sizeof kStart) != 0) return false;
-    std::memcpy(&number, gp<void>(at + 4), 4);
-    if (number >> 16 == 1) number &= 0xFFFF;  // two have this bit (keep_from_linux in image.cpp)
-    return number < 0x2000;
-#else
-    const u32 insn = *gp<u32>(at);
-    number = insn >> 5 & 0xFFFF;
-    return is_service_call(insn);
+#ifdef __OHOS__
+// An ARM64 Windows stub rewritten in the guest mapping to a fault instruction, with its original SVC number.
+constexpr u32 kNtStubBreak = 0xd43e2020;  // brk #0xf101
+int patched_syscall(u64 pc);
+int syscall_trap_signal();
+// ARM64 child initialization, between mapping ntdll and entering the initial thread.
+void note_child_write(u64 address, u64 size);
+void finish_child_syscalls();
+void bind_wow64win_syscalls(u64 base, const ImageInfo& image);
+void register_win32k_leaf_stack(Thread& th);
+void unregister_win32k_leaf_stack();
+void dispatch_native_service(u32 number, ucontext_t* context);
+bool finish_native_callback(u64 data, u32 size, NTSTATUS status);
+class NativeServiceStack {
+public:
+    NativeServiceStack();
+    ~NativeServiceStack();
+    NativeServiceStack(const NativeServiceStack&) = delete;
+private:
+    u64 previous_ = 0;
+};
 #endif
-}
-void dispatch_syscall(u32 ssn, Call& c);
+
+struct ExplorerEvent;
+#ifdef __OHOS__
+u64 explorer_trace_time();
+
+// Timings belong to this invocation of NtUserMessageCall. A nested guest
+// syscall gets its own Call and cannot add its phases to the outer message.
+struct ExplorerMessage {
+    u32 id, operation;
+    u64 user_lock, receiver_wait, guest_callback;
+};
+
+class ExplorerMessageTimer {
+public:
+    ExplorerMessageTimer(Call& c, u64 ExplorerMessage::*phase)
+        : duration(c.explorer_message ? &(c.explorer_message->*phase) : nullptr),
+          began(duration ? explorer_trace_time() : 0) {}
+    ExplorerMessageTimer(const ExplorerMessageTimer&) = delete;
+    ~ExplorerMessageTimer() { stop(); }
+
+    void stop() {
+        if (!duration) return;
+        *duration += explorer_trace_time() - began;
+        duration = nullptr;
+    }
+
+private:
+    u64* duration;
+    u64 began;
+};
+
+void trace_explorer_bridge(ExplorerEvent* event, u64 trapped, u64 dispatched, u64 resuming);
+#endif
+void dispatch_syscall(u32 ssn, Call& c, ExplorerEvent** sample = nullptr, bool direct = false);
 void log_recent_syscalls(u32 count);  // the last ones, kept at -v and above
-const char* syscall_name(u32 ssn);
 u32 syscall_number(std::string_view name);  // of ntdll.dll
 
 #define NTSYS(Name)                                                     \
