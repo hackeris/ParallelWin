@@ -1,0 +1,288 @@
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -38,6 +38,7 @@
+ #include "log.hpp"
+ #include "oldcpu.hpp"
+ #include "nt/triggers.hpp"
++#include "nt/token.hpp"
+ #include "../../shell/texts.hpp"
+ #include "win32k/gpu.hpp"
+ #include "win32k/session.hpp"
+@@ -337,6 +338,8 @@
+ // changes from the journal: before anything is read, records others have added are applied.
+ // Changes under volatile keys are there too, marked, and count only in the session they are from.
+ constexpr u32 kVolatile = 0x100;
++// Keep the existing record envelope. These records are volatile and never replayed on a later boot.
++constexpr u32 kControlHiveRecord = 0x50574856;
+ 
+ struct SharedRegistry {
+     win32k::ShmLock lock;      // held while adding a record
+@@ -379,6 +382,93 @@
+ 
+ void replay();
+ 
++std::vector<std::shared_ptr<RegNode>> g_closed_control_hives;
++
++RegNode* control_hive_root(RegNode* node) {
++    while (node && node->control_hive_file.empty()) node = node->parent;
++    return node;
++}
++
++bool control_hive_access(RegNode* node) {
++    if (g_replaying) return true;
++    const auto* root = control_hive_root(node);
++    if (!root) return true;
++    const auto token = effective_token();
++    constexpr u64 restore = 1ull << 18;  // SeRestorePrivilege
++    if (can_act_as(*token) && (token->account == Account::System || (token->enabled & restore))) return true;
++    alignas(4) u8 raw[kSecurityMaxSidSize]{};
++    write_token_user_sid(reinterpret_cast<u64>(raw), *token);
++    u64 authority = 0;
++    for (unsigned i = 2; i < 8; ++i) authority = (authority << 8) | raw[i];
++    std::string sid = "S-1-" + std::to_string(authority);
++    for (unsigned i = 0; i < raw[1]; ++i) {
++        u32 id = 0;
++        std::memcpy(&id, raw + 8 + i * sizeof id, sizeof id);
++        sid += "-" + std::to_string(id);
++    }
++    const auto name = widen(sid);
++    return same_name(root->name, name) || same_name(root->name, name + u"_Classes");
++}
++
++bool is_control_hive(const std::u16string& path, const std::string& file) {
++    const auto parts = split(upcase(path));
++    if (parts.size() != 3 || parts[0] != u"REGISTRY" || parts[1] != u"USER" ||
++        !parts[2].starts_with(u"S-1-5-21-")) return false;
++    const auto* volume = volume_of(file);
++    if (!volume || volume->letter != u'C' || file.size() <= volume->host.size()) return false;
++    const auto relative = upcase(widen(file.substr(volume->host.size())));
++    if (!relative.starts_with(u"/USERS/PWTEST-")) return false;
++    const bool classes = parts[2].ends_with(u"_CLASSES");
++    return relative.ends_with(classes ? u"/USRCLASS.DAT" : u"/NTUSER.DAT");
++}
++
++NTSTATUS attach_control_hive(const std::u16string& path, const std::string& file,
++                             std::shared_ptr<RegNode>& out, bool& created) {
++    if (!is_control_hive(path, file)) return st::ACCESS_DENIED;
++    const auto parts = split(path);
++    auto* parent = reg_child(*g_root, u"USER");
++    if (!parent) return 0xC000003A;  // STATUS_OBJECT_PATH_NOT_FOUND
++    const size_t index = find_kid(*parent, parts.back());
++    if (index < parent->kids.size() && same_name(kid_name(*parent, parent->kids[index]), parts.back())) {
++        out = reg_kid(*parent, index);
++        return out->control_hive_file == file ? st::SUCCESS : st::OBJECT_NAME_COLLISION;
++    }
++    auto hive = Hive::open(file);
++    if (!hive) return 0xC000014C;  // STATUS_REGISTRY_CORRUPT
++    u32 root_size = 0;
++    const auto* cell = hive->cell(hive->root(), &root_size, true);
++    if (!cell || root_size < nk::Name || std::memcmp(cell, "nk", 2)) return 0xC000014C;
++    out = std::make_shared<RegNode>();
++    out->name = parts.back();
++    out->hive = hive.get();
++    out->nk = hive->root();
++    out->is_volatile = true;
++    out->control_hive_file = file;
++    g_hives.push_back(std::move(hive));
++    insert_kid(*parent, out);
++    created = true;
++    return st::SUCCESS;
++}
++
++void mark_closed_control_hive(RegNode& n) {
++    n.deleted = true;
++    for (const auto& child : n.made) mark_closed_control_hive(*child);
++}
++
++bool detach_control_hive(RegNode& n) {
++    if (n.control_hive_file.empty() || n.deleted) return false;
++    auto& parent = *n.parent;
++    const size_t index = find_kid(parent, n.name);
++    if (index >= parent.kids.size() || !same_name(kid_name(parent, parent.kids[index]), n.name)) return false;
++    auto root = reg_kid(parent, index);
++    if (root.get() != &n) return false;
++    mark_closed_control_hive(n);
++    // Open registry objects may still refer to a closed subtree in the diagnostic session.
++    g_closed_control_hives.push_back(std::move(root));
++    erase_kid(parent, index);
++    return true;
++}
++
+ void journal(u32 op, const RegNode& n, const std::u16string& name, u32 type, const u8* data, size_t size) {
+     trigger_key_changed(n);
+     if (g_replaying || g_journal < 0) return;
+@@ -473,13 +563,21 @@
+         bool created;
+         switch (op) {
+             case kCreateKey:
++                if (type == kControlHiveRecord && is_volatile) {
++                    created = false;
++                    attach_control_hive(path, narrow(name), n, created);
++                    break;
++                }
+                 reg_create(path, is_volatile ? reg::OPTION_VOLATILE : 0, name, n, created);
+                 // Only the program whose hive it is looks into it.
+                 if (created && n && is_app_hive(*n)) g_later.push_back({path, n});
+                 else if (created && n && n->link.empty()) previous = n;
+                 break;
+             case kDeleteKey:
+-                if (nt_success(reg_open(path, true, n))) reg_delete(*n);
++                if (nt_success(reg_open(path, true, n))) {
++                    if (type == kControlHiveRecord && is_volatile) detach_control_hive(*n);
++                    else reg_delete(*n);
++                }
+                 break;
+             case kSetValue:
+             case kDeleteValue:
+@@ -1862,6 +1960,7 @@
+     RegNode* n;
+     NTSTATUS s = walk(parts, parts.size(), open_link, n);
+     if (!nt_success(s)) return s;
++    if (!control_hive_access(n)) return st::ACCESS_DENIED;
+     out = shared_of(n);
+     return out ? st::SUCCESS : 0xC0000034;
+ }
+@@ -1877,6 +1976,7 @@
+     RegNode* parent = nullptr;
+     NTSTATUS s = walk(parts, parts.size(), options & reg::OPTION_OPEN_LINK, n, 0, &parent);
+     if (nt_success(s)) {
++        if (!control_hive_access(n)) return st::ACCESS_DENIED;
+         out = shared_of(n);
+         return st::SUCCESS;
+     }
+@@ -1885,6 +1985,7 @@
+         if (!nt_success(s)) return s;
+     }
+     if (parent->deleted) return reg::KEY_DELETED;
++    if (!control_hive_access(parent)) return st::ACCESS_DENIED;
+     bool vol = (options & reg::OPTION_VOLATILE) || parent->is_volatile;
+     auto node = make_node(parts.back(), vol);
+     node->cls = cls;
+@@ -1901,6 +2002,7 @@
+     RegistryLock lk;
+     reg_load(n);
+     if (n.deleted) return reg::KEY_DELETED;
++    if (!n.control_hive_file.empty()) return st::CANNOT_DELETE;
+     if (!n.parent) return st::ACCESS_DENIED;
+     for (u32 k : n.kids)
+         if (!(k & 1) || !n.made[k >> 1]->deleted) return st::CANNOT_DELETE;
+@@ -1913,6 +2015,7 @@
+ NTSTATUS reg_rename(RegNode& n, const std::u16string& name) {
+     RegistryLock lk;
+     if (n.deleted) return reg::KEY_DELETED;
++    if (!n.control_hive_file.empty()) return st::ACCESS_DENIED;
+     if (!n.parent) return st::ACCESS_DENIED;
+     if (reg_child(*n.parent, name)) return 0xC0000035;  // OBJECT_NAME_COLLISION
+     // What waits below it has the old path.
+@@ -2187,6 +2290,39 @@
+            name == u"S-1-5-20" || name == u"S-1-5-20_CLASSES";
+ }
+ 
++NTSTATUS reg_mount_control_hive(const std::u16string& path, const std::string& file, bool create,
++                               std::shared_ptr<RegNode>& out) {
++    RegistryLock lk;
++    if (!is_control_hive(path, file)) return st::ACCESS_DENIED;
++    if (create) {
++        // RegLoadKey initializes a missing hive. For the control, only the newly created classes hive
++        // can start empty; the user's NTUSER.DAT must come from User Profile Service.
++        if (!upcase(path).ends_with(u"_CLASSES")) return st::OBJECT_NAME_NOT_FOUND;
++        const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++        if (fd < 0 && errno != EEXIST) return st::ACCESS_DENIED;
++        if (fd >= 0) {
++            const auto hive = empty_hive();
++            const bool written = pwrite(fd, hive.data(), hive.size(), 0) == static_cast<ssize_t>(hive.size());
++            ::close(fd);
++            if (!written) {
++                ::unlink(file.c_str());
++                return 0xC000007F;  // STATUS_DISK_FULL
++            }
++        }
++    }
++    bool created = false;
++    const auto status = attach_control_hive(path, file, out, created);
++    if (nt_success(status) && created) journal(kCreateKey, *out, widen(file), kControlHiveRecord, nullptr, 0);
++    return status;
++}
++
++NTSTATUS reg_unmount_control_hive(RegNode& n) {
++    RegistryLock lk;
++    if (n.control_hive_file.empty() || n.deleted) return st::ACCESS_DENIED;
++    journal(kDeleteKey, n, u"", kControlHiveRecord, nullptr, 0);
++    return detach_control_hive(n) ? st::SUCCESS : reg::KEY_DELETED;
++}
++
+ void registry_init(const std::string& root, const std::u16string& user_sid) {
+     StartupSpan registry("registry-init", startup_trace_enabled());
+     g_user_sid = user_sid;
+--- a/kernel/src/registry.hpp
++++ b/kernel/src/registry.hpp
+@@ -45,6 +45,7 @@
+     std::vector<std::pair<u64, u64>> later;  // from, to: records of the journal that reg_load applies
+     std::u16string link;  // symbolic link target (a full registry path), if this key is a link
+     std::string security;  // the descriptor that a program gave it (nt/security.cpp)
++    std::string control_hive_file;  // session-only hive mounted for the Office profile test
+ };
+ 
+ namespace reg {
+@@ -96,6 +97,8 @@
+ NTSTATUS reg_app_hive(const std::string& file, std::shared_ptr<RegNode>& out);
+ // Profile and classes hives mounted at boot stay present for the whole session.
+ bool reg_is_users(const RegNode& n);
++NTSTATUS reg_mount_control_hive(const std::u16string& path, const std::string& file, bool create, std::shared_ptr<RegNode>& out);
++NTSTATUS reg_unmount_control_hive(RegNode& n);
+ NTSTATUS reg_rename(RegNode& n, const std::u16string& name);
+ void reg_devices_changed(const std::vector<struct ListedDevice>& before);
+ // The journal overrides the hive descriptor. An empty view means the
+--- a/kernel/src/nt/registry.cpp
++++ b/kernel/src/nt/registry.cpp
+@@ -595,9 +595,13 @@
+                       {c.arg(3), c.arg(4), c.arg(5), c.arg(6), c.arg32(7), c.flag(8), c.flag(11), k.get(), &k->notified});
+ }
+ 
+-// A program can load a hive for itself. No other can be loaded, but the person's own registry is there from the start, as after
+-// a logon. The profile service asks for it when a program loads the user's profile, and makes a temporary profile where it
+-// cannot have it.
++// The default profiles are already mounted. An isolated Office test account can also load its hive for this session.
++static bool control_profile_service() {
++    constexpr u64 restore = 1ull << 18;  // SeRestorePrivilege
++    const auto token = effective_token();
++    return can_act_as(*token) && (token->enabled & restore);
++}
++
+ static NTSTATUS load_key(u64 target, u64 source, u32 flags, u32 access, u64 handle_out) {
+     std::u16string path, file;
+     NTSTATUS s = object_path(target, path);
+@@ -620,8 +624,19 @@
+     RegistryLock lk;
+     std::shared_ptr<RegNode> n;
+     const bool own = nt_success(reg_open(path, false, n)) && n && reg_is_users(*n);
+-    PN_INFO("[registry] load %s at %s: %s", narrow(file).c_str(), narrow(path).c_str(), own ? "there already" : "denied");
+-    if (!own) return st::ACCESS_DENIED;
++    if (!own) {
++        ResolvedPath at;
++        s = control_profile_service() ? resolve_nt_path(file, at) : st::PRIVILEGE_NOT_HELD;
++        if (s == st::PRIVILEGE_NOT_HELD) {
++            const auto token = effective_token();
++            PN_TRACE("    profile caller account %d, impersonation %d, level %u, restore %d",
++                     static_cast<int>(token->account), token->impersonation, token->level, !!(token->enabled & (1ull << 18)));
++        }
++        if (nt_success(s)) s = at.exists || at.parent_exists
++                                  ? reg_mount_control_hive(path, at.host, !at.exists, n) : st::OBJECT_NAME_NOT_FOUND;
++        PN_INFO("[registry] load %s at %s (flags %x): %08x", narrow(file).c_str(), narrow(path).c_str(), flags, s);
++        if (!nt_success(s)) return s;
++    }
+     constexpr u32 REG_LOAD_HIVE_OPEN_HANDLE = 0x800;
+     if ((flags & REG_LOAD_HIVE_OPEN_HANDLE) && handle_out) *gp<u64>(handle_out) = open_handle(n, access, attributes_of(target));
+     return st::SUCCESS;
+@@ -634,7 +649,10 @@
+     if (!nt_success(s)) return s;
+     RegistryLock lk;
+     std::shared_ptr<RegNode> n;
+-    return nt_success(reg_open(path, false, n)) && n && reg_is_users(*n) ? st::SUCCESS : st::ACCESS_DENIED;
++    s = reg_open(path, false, n);
++    if (!nt_success(s)) return s;
++    if (reg_is_users(*n)) return st::SUCCESS;
++    return control_profile_service() ? reg_unmount_control_hive(*n) : st::PRIVILEGE_NOT_HELD;
+ }
+ 
+ NTSYS(NtLoadKey) { return load_key(c.arg(0), c.arg(1), 0, 0, 0); }
