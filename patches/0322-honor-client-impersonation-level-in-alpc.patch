@@ -1,0 +1,205 @@
+Honor the ALPC client impersonation level
+
+Propagate QoS from the connection and the security context to the
+received message so local RPC can request an identification token.
+
+diff --git a/kernel/src/nt/alpc.cpp b/kernel/src/nt/alpc.cpp
+--- a/kernel/src/nt/alpc.cpp
++++ b/kernel/src/nt/alpc.cpp
+@@ -38,6 +38,10 @@
+ namespace ke {
+ 
+ struct AlpcMessage;
++
++// Local ports support impersonation on this machine. A client's QoS may
++// further limit a server to identification or prohibit impersonation.
++constexpr u8 kLocalImpersonation = 2;
+ 
+ struct Port {
+     enum Kind : u32 { Connection, Server, Client } kind = Connection;
+@@ -57,6 +61,7 @@
+     u32 taken[2] = {};  // of a client port: how many were taken from a queue, [0] of those to here, [1] of those from here
+     u64 pid = 0, tid = 0;  // who connected
+     u64 token = 0;         // and as whom
++    u8 impersonation_level = kLocalImpersonation;
+     bool dynamic = false;  // no: as whom each message is sent
+     i32 accepted = 0;      // of a client port: 1 yes, -1 refused
+     enum StandIn : u8 { None, Csrss, Terminal, Logon } stand_in = None;  // who the kernel is here
+@@ -68,12 +73,14 @@
+ 
+ using ke::AlpcMessage;
+ using ke::Port;
++using ke::kLocalImpersonation;
+ using Clock = std::chrono::steady_clock;
+ 
+ namespace st2 {
+ constexpr NTSTATUS PORT_CONNECTION_REFUSED = 0xC0000041, PORT_DISCONNECTED = 0xC0000037, PORT_CLOSED = 0xC0000700,
+                    LPC_REPLY_MISMATCH = 0xC000022F, MESSAGE_NOT_FOUND = 0xC0000109, CONNECTION_INVALID = 0xC000023A,
+-                   PORT_MESSAGE_TOO_LONG = 0xC000002F, REQUEST_CANCELED = 0xC0000703;
++                   PORT_MESSAGE_TOO_LONG = 0xC000002F, REQUEST_CANCELED = 0xC0000703,
++                   BAD_IMPERSONATION_LEVEL = 0xC00000A5;
+ }
+ 
+ // PORT_MESSAGE
+@@ -130,6 +137,7 @@
+     u64 context[2] = {};     // each side's own MessageContext
+     u64 pid = 0, tid = 0;
+     u64 token = 0;  // the client's
++    u8 impersonation_level = kLocalImpersonation;
+     u64 view = 0, view_size = 0;
+     struct Attached {        // an object that goes along
+         svector<u8> handle;  // encode_handle()
+@@ -219,6 +227,7 @@
+     m->id = a.next_id;
+     m->client = client;
+     m->token = client->token;
++    m->impersonation_level = client->impersonation_level;
+     client->refs++;
+     m->to_server = to_server;
+     a.messages[m->id] = m;
+@@ -479,16 +488,31 @@
+     u32 type = 0;
+ };
+ 
+-// Security contexts: as whom a client sends, taken when it makes one. Messages name them.
++// A client supplies a security context when sending an authenticated call.
++// It identifies the sender and limits what the receiver can do as that sender.
++struct SecurityContext {
++    u64 token = 0;
++    u8 impersonation_level = kLocalImpersonation;
++};
+ std::mutex g_contexts_mutex;
+-std::map<u64, u64> g_contexts;  // handle -> token_state()
+-
+-u64 new_security_context() {
++std::map<u64, SecurityContext> g_contexts;
++
++NTSTATUS new_security_context(u64 qos, u64& handle) {
++    SecurityContext context;
++    if (qos) {
++        // SECURITY_QUALITY_OF_SERVICE has the same layout for native and WOW64 callers.
++        if (!AddressSpace::get().readable(qos, 12)) return st::ACCESS_VIOLATION;
++        const u32 length = *gp<u32>(qos), level = *gp<u32>(qos + 4);
++        if (length != 12 || level > 3) return st::INVALID_PARAMETER;
++        context.impersonation_level = std::min<u32>(level, kLocalImpersonation);
++    }
++    context.token = token_state(effective_token().get());
++
+     static u64 next = 0x10;
+-    u64 token = token_state(effective_token().get());
+     std::lock_guard lk(g_contexts_mutex);
+-    g_contexts[next] = token;
+-    return next++;
++    handle = next++;
++    g_contexts.emplace(handle, context);
++    return st::SUCCESS;
+ }
+ 
+ struct Outgoing {  // gathered before the lock is taken
+@@ -496,8 +520,8 @@
+     u64 view = 0, view_size = 0;
+     u64 context = 0;
+     bool has_context = false;
+-    u64 token = 0;
+-    bool has_token = false;
++    SecurityContext security;
++    bool has_security = false;
+     std::vector<Attached> attached;
+ };
+ 
+@@ -543,14 +567,19 @@
+     u32 valid = *gp<u32>(attrs + 4);
+     if (valid & ATTR_SECURITY)
+         if (Attribute a = attribute(attrs, ATTR_SECURITY)) {  // {Flags, QoS, ContextHandle}
+-            if (a.word(0) & 0x20000) a.wide(0x10, new_security_context());
++            if (a.word(0) & 0x20000) {
++                u64 handle;
++                const NTSTATUS status = new_security_context(a.wide(8), handle);
++                if (!nt_success(status)) return status;
++                a.wide(0x10, handle);
++            }
+             std::lock_guard lk(g_contexts_mutex);
+             if (auto it = g_contexts.find(a.wide(0x10)); it != g_contexts.end()) {
+-                o.token = it->second;
+-                o.has_token = true;
++                o.security = it->second;
++                o.has_security = true;
+             }
+             PN_TRACE("    security context %llx flags %x token %llx", static_cast<unsigned long long>(a.wide(0x10)),
+-                     a.word(0), static_cast<unsigned long long>(o.token));
++                     a.word(0), static_cast<unsigned long long>(o.security.token));
+         }
+     if (valid & ATTR_VIEW)
+         if (Attribute a = attribute(attrs, ATTR_VIEW)) {
+@@ -595,8 +624,15 @@
+     }
+     m->pid = process().pid;
+     m->tid = t_self ? t_self->tid : 0;
+-    if (!from_server && o.has_token) m->token = o.token;
+-    else if (!from_server && m->client->dynamic) m->token = token_state(effective_token().get());
++    if (!from_server) {
++        m->impersonation_level = m->client->impersonation_level;
++        if (o.has_security) {
++            m->token = o.security.token;
++            m->impersonation_level = std::min(m->impersonation_level, o.security.impersonation_level);
++        } else {
++            m->token = m->client->dynamic ? token_state(effective_token().get()) : m->client->token;
++        }
++    }
+ }
+ 
+ // The handles that came to ports with PORT_INDIRECT_HANDLES. The program asks for them by message, and
+@@ -1057,6 +1093,8 @@
+         p->token = token_state(effective_token().get());
+         if (port_attrs) {
+             p->flags = *gp<u32>(port_attrs);
++            if (*gp<u32>(port_attrs + 4) == 12)  // SecurityQos.Length
++                p->impersonation_level = std::min<u32>(*gp<u32>(port_attrs + 8), kLocalImpersonation);
+             p->dynamic = *gp<u8>(port_attrs + 0xC);  // SecurityQos.ContextTrackingMode
+             p->max_message = *gp<u64>(port_attrs + 0x10);
+             PN_TRACE("    port flags %x, level %u, tracking %u, effective only %u", p->flags, *gp<u32>(port_attrs + 8),
+@@ -1563,17 +1601,26 @@
+     NTSTATUS s;
+     auto po = port_of(c.arg(0), s);
+     if (!po || !po->port) return s;
+-    u64 token = 0;
++    u64 token;
++    u8 level;
+     {
+         Guard g;
+         auto it = c.arg(1) ? alpc().messages.find(message_id(c.arg(1))) : alpc().messages.end();
+-        if (it != alpc().messages.end()) token = it->second->token;
+-        else if (po->port->peer) token = po->port->peer->token;
+-        else return st::INVALID_PARAMETER;
++        if (it != alpc().messages.end()) {
++            token = it->second->token;
++            level = it->second->impersonation_level;
++        } else if (auto* peer = po->port->peer) {
++            token = peer->token;
++            level = peer->impersonation_level;
++        } else {
++            return st::INVALID_PARAMETER;
++        }
+     }
+     auto t = make_token(token);
++    if (t->impersonation) level = std::min(level, t->level);
++    if (level == 0) return st2::BAD_IMPERSONATION_LEVEL;
+     t->impersonation = true;
+-    t->level = 2;
++    t->level = level;
+     impersonate_as(*c.th, t);
+     return st::SUCCESS;
+ }
+@@ -1601,7 +1648,11 @@
+ 
+ // NtAlpcCreateSecurityContext(PortHandle, Flags, ALPC_SECURITY_ATTR {Flags, QoS, ContextHandle})
+ NTSYS(NtAlpcCreateSecurityContext) {
+-    Attribute{c.arg(2), false, programs_own(c.arg(2))}.wide(0x10, new_security_context());
++    Attribute attrs{c.arg(2), false, programs_own(c.arg(2))};
++    u64 handle;
++    const NTSTATUS status = new_security_context(attrs.wide(8), handle);
++    if (!nt_success(status)) return status;
++    attrs.wide(0x10, handle);
+     return st::SUCCESS;
+ }
+ NTSYS(NtAlpcDeleteSecurityContext) {  // (PortHandle, Flags, ContextHandle)
