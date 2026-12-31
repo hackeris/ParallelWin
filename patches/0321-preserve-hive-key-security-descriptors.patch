@@ -1,0 +1,101 @@
+Read security descriptors from the Windows registry hive
+
+Use the descriptor stored in the hive when no journal entry overrides it.
+Look it up on demand to share the read-only hive mapping.
+
+diff --git a/kernel/src/registry.hpp b/kernel/src/registry.hpp
+--- a/kernel/src/registry.hpp
++++ b/kernel/src/registry.hpp
+@@ -9,7 +9,9 @@
+ //   \REGISTRY\USER\<user SID>    Users\user\NTUSER.DAT
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "nt.hpp"
+@@ -96,6 +98,9 @@
+ bool reg_is_users(const RegNode& n);
+ NTSTATUS reg_rename(RegNode& n, const std::u16string& name);
+ void reg_devices_changed(const std::vector<struct ListedDevice>& before);
++// The journal overrides the hive descriptor. An empty view means the
++// key has no backing descriptor; nullopt means the hive record is invalid.
++std::optional<std::string_view> reg_key_security(const RegNode& n);
+ NTSTATUS reg_set_security(RegNode& n, const std::string& descriptor);
+ 
+ const RegValue* reg_value(RegNode& n, const std::u16string& name);
+diff --git a/kernel/src/registry.cpp b/kernel/src/registry.cpp
+--- a/kernel/src/registry.cpp
++++ b/kernel/src/registry.cpp
+@@ -83,11 +83,12 @@
+     u32 root() const { return root_; }
+ 
+     // The cell's data (after the size field) and its usable length, or nullptr when out of range.
+-    const u8* cell(u32 off, u32* len = nullptr) const {
++    const u8* cell(u32 off, u32* len = nullptr, bool allocated = false) const {
+         u64 at = 0x1000ull + off;
+         if (off == 0xFFFFFFFF || at + 4 > size_) return nullptr;
+         int32_t sz = static_cast<int32_t>(u32at(at));
+-        u32 n = static_cast<u32>(sz < 0 ? -sz : sz);
++        if (allocated && sz >= 0) return nullptr;
++        u32 n = static_cast<u32>(sz < 0 ? -static_cast<i64>(sz) : sz);
+         if (n < 4 || at + n > size_) return nullptr;
+         if (len) *len = n - 4;
+         return base_ + at + 4;
+@@ -135,7 +136,7 @@
+ // Key node ("nk") fields.
+ namespace nk {
+ constexpr u32 Flags = 0x02, LastWrite = 0x04, SubKeyCount = 0x14, SubKeyList = 0x1C, ValueCount = 0x24,
+-              ValueList = 0x28, ClassName = 0x30, NameLength = 0x48, ClassLength = 0x4A, Name = 0x4C;
++              ValueList = 0x28, Security = 0x2C, ClassName = 0x30, NameLength = 0x48, ClassLength = 0x4A, Name = 0x4C;
+ constexpr u16 CompName = 0x20, SymLink = 0x10;
+ }  // namespace nk
+ 
+@@ -1341,6 +1342,23 @@
+ void reg_load(RegNode& n) {
+     if (!n.loaded) load_hive(n);
+     if (!n.later.empty()) apply_later(n);
++}
++
++std::optional<std::string_view> reg_key_security(const RegNode& n) {
++    if (!n.security.empty() || !n.hive) return std::string_view(n.security);
++    u32 length;
++    const u8* key = n.hive->cell(n.nk, &length, true);
++    if (!key || length < nk::Name || key[0] != 'n' || key[1] != 'k') return std::nullopt;
++    const u32 offset = rd<u32>(key, nk::Security);
++    if (offset == 0xFFFFFFFF) return std::string_view{};
++    if (offset % 8) return std::nullopt;
++    const u8* cell = n.hive->cell(offset, &length, true);
++    constexpr u32 kSize = 0x10, kDescriptor = 0x14;
++    if (!cell || length < kDescriptor || cell[0] != 's' || cell[1] != 'k') return std::nullopt;
++    const u32 bytes = rd<u32>(cell, kSize);
++    if (bytes < 20 || bytes > length - kDescriptor || !(rd<u16>(cell + kDescriptor, 2) & 0x8000))
++        return std::nullopt;  // a hive stores a self-relative SECURITY_DESCRIPTOR
++    return std::string_view(reinterpret_cast<const char*>(cell + kDescriptor), bytes);
+ }
+ 
+ // The time and the class of the key whose cell is at p.
+diff --git a/kernel/src/nt/security.cpp b/kernel/src/nt/security.cpp
+--- a/kernel/src/nt/security.cpp
++++ b/kernel/src/nt/security.cpp
+@@ -308,13 +308,15 @@
+ 
+ static bool key_descriptor(RegNode& key, Descriptor& d) {
+     reg_load(key);
+-    if (key.security.empty()) {
++    const auto saved = reg_key_security(key);
++    if (!saved) return false;
++    if (saved->empty()) {
+         d = default_descriptor();
+         return true;
+     }
+-    const u64 begin = reinterpret_cast<u64>(key.security.data());
++    const u64 begin = reinterpret_cast<u64>(saved->data());
+     return read_key_descriptor(begin, kOwner | kGroup | kDacl | kLabel, [&](u64 at, size_t count) {
+-        return at >= begin && at - begin <= key.security.size() && count <= key.security.size() - (at - begin);
++        return at >= begin && at - begin <= saved->size() && count <= saved->size() - (at - begin);
+     }, d);
+ }
+ 
