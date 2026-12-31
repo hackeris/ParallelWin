@@ -1,0 +1,135 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -6276,6 +6276,76 @@
+             0, 0);
+ }
+ 
++static void d3d12_command_list_copy_to_vk_buffer(struct d3d12_command_list *list,
++        struct d3d12_resource *src_resource, VkBuffer buffer, VkBufferImageCopy2KHR buffer_image_copy)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    VkCopyImageToBufferInfo2KHR copy_info;
++    VkAccessFlags global_transfer_access;
++    VkImageLayout vk_layout;
++
++    vk_layout = d3d12_resource_pick_layout(src_resource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++
++    /* We're going to do an image layout transition, so we can handle pending buffer barriers while we're at it.
++     * After that barrier completes, we implicitly synchronize any outstanding copies, so we can drop the tracking.
++     * This also avoids having to compute the destination damage region. */
++    global_transfer_access = list->tracked_copy_buffer_count ? VK_ACCESS_TRANSFER_WRITE_BIT : 0;
++    d3d12_command_list_reset_buffer_copy_tracking(list);
++
++    d3d12_command_list_transition_image_layout_with_global_memory_barrier(list, src_resource->res.vk_image,
++            &buffer_image_copy.imageSubresource, VK_PIPELINE_STAGE_TRANSFER_BIT,
++            0, src_resource->common_layout, VK_PIPELINE_STAGE_TRANSFER_BIT,
++            VK_ACCESS_TRANSFER_READ_BIT, vk_layout,
++            global_transfer_access, global_transfer_access);
++
++    global_transfer_access = VK_ACCESS_TRANSFER_WRITE_BIT;
++
++    copy_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2_KHR;
++    copy_info.pNext = NULL;
++    copy_info.srcImage = src_resource->res.vk_image;
++    copy_info.srcImageLayout = vk_layout;
++    copy_info.dstBuffer = buffer;
++    copy_info.regionCount = 1;
++    copy_info.pRegions = &buffer_image_copy;
++
++    VK_CALL(vkCmdCopyImageToBuffer2KHR(list->vk_command_buffer, &copy_info));
++
++    d3d12_command_list_transition_image_layout_with_global_memory_barrier(list, src_resource->res.vk_image,
++            &buffer_image_copy.imageSubresource, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
++            vk_layout, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, src_resource->common_layout,
++            global_transfer_access, global_transfer_access);
++}
++
++/* Host-only target. The caller owns a dedicated TRANSFER_DST allocation
++ * on this device and keeps it alive until the present fence has completed. */
++void pw12_record_present_copy(ID3D12GraphicsCommandList *command_list, ID3D12Resource *image, VkBuffer buffer);
++void pw12_record_present_copy(ID3D12GraphicsCommandList *command_list, ID3D12Resource *image, VkBuffer buffer)
++{
++    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList((d3d12_command_list_iface *)command_list);
++    struct d3d12_resource *src = impl_from_ID3D12Resource(image);
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    VkBufferImageCopy2KHR region = {0};
++    VkMemoryBarrier barrier = {0};
++
++    d3d12_command_list_track_resource_usage(list, src, true);
++    d3d12_command_list_end_current_render_pass(list, false);
++
++    /* Zero row length produces tightly packed rows, including odd widths. */
++    region.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2_KHR;
++    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    region.imageSubresource.layerCount = 1;
++    region.imageExtent.width = src->desc.Width;
++    region.imageExtent.height = src->desc.Height;
++    region.imageExtent.depth = 1;
++    d3d12_command_list_copy_to_vk_buffer(list, src, buffer, region);
++
++    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
++            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
++}
++
+ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command_list_iface *iface,
+         const D3D12_TEXTURE_COPY_LOCATION *dst, UINT dst_x, UINT dst_y, UINT dst_z,
+         const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *src_box)
+@@ -6285,7 +6355,6 @@
+     const struct vkd3d_format *src_format, *dst_format;
+     const struct vkd3d_vk_device_procs *vk_procs;
+     VkBufferImageCopy2KHR buffer_image_copy;
+-    VkAccessFlags global_transfer_access;
+     bool writes_full_subresource;
+     VkImageCopy2KHR image_copy;
+     VkImageLayout vk_layout;
+@@ -6314,8 +6383,6 @@
+     if (src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+             && dst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+     {
+-        VkCopyImageToBufferInfo2KHR copy_info;
+-
+         d3d12_command_list_track_resource_usage(list, dst_resource, true);
+         assert(d3d12_resource_is_buffer(dst_resource));
+         assert(d3d12_resource_is_texture(src_resource));
+@@ -6339,36 +6406,7 @@
+                 src_box, dst_x, dst_y, dst_z);
+         buffer_image_copy.bufferOffset += dst_resource->mem.offset;
+ 
+-        vk_layout = d3d12_resource_pick_layout(src_resource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+-
+-        /* We're going to do an image layout transition, so we can handle pending buffer barriers while we're at it.
+-         * After that barrier completes, we implicitly synchronize any outstanding copies, so we can drop the tracking.
+-         * This also avoids having to compute the destination damage region. */
+-        global_transfer_access = list->tracked_copy_buffer_count ? VK_ACCESS_TRANSFER_WRITE_BIT : 0;
+-        d3d12_command_list_reset_buffer_copy_tracking(list);
+-
+-        d3d12_command_list_transition_image_layout_with_global_memory_barrier(list, src_resource->res.vk_image,
+-                &buffer_image_copy.imageSubresource, VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                0, src_resource->common_layout, VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                VK_ACCESS_TRANSFER_READ_BIT, vk_layout,
+-                global_transfer_access, global_transfer_access);
+-
+-        global_transfer_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+-
+-        copy_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2_KHR;
+-        copy_info.pNext = NULL;
+-        copy_info.srcImage = src_resource->res.vk_image;
+-        copy_info.srcImageLayout = vk_layout;
+-        copy_info.dstBuffer = dst_resource->res.vk_buffer;
+-        copy_info.regionCount = 1;
+-        copy_info.pRegions = &buffer_image_copy;
+-
+-        VK_CALL(vkCmdCopyImageToBuffer2KHR(list->vk_command_buffer, &copy_info));
+-
+-        d3d12_command_list_transition_image_layout_with_global_memory_barrier(list, src_resource->res.vk_image,
+-                &buffer_image_copy.imageSubresource, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+-                vk_layout, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, src_resource->common_layout,
+-                global_transfer_access, global_transfer_access);
++        d3d12_command_list_copy_to_vk_buffer(list, src_resource, dst_resource->res.vk_buffer, buffer_image_copy);
+     }
+     else if (src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT
+             && dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)

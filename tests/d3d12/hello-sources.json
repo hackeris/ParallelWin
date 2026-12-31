@@ -1,0 +1,101 @@
+[
+  {
+    "repo": "microsoft/DirectX-Graphics-Samples",
+    "ref": "6cbc15a09be3cfda26a02791e9f9321ba5e62b4e",
+    "directory": "Samples/Desktop/D3D12HelloWorld/src/HelloTriangle",
+    "variable": "DIRECTX_SAMPLES_SRC",
+    "files": {
+      "D3D12HelloTriangle.cpp": "fb8d14b695f1fe43654083f0520f45d749a320d79a8042aefc76779589dfca57",
+      "D3D12HelloTriangle.h": "a9e2cbcb9165a3f15804aeb3463863565b4d876a762c0ceac58ad7471ffedb49",
+      "DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Main.cpp": "89f9824dd2cedf2561eaeb5c29ce299a6eccbe8533bbe3b9af94806b7a2ec4e1",
+      "Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "stdafx.h": "5592b8d63f77fbfbc783d562a450b3d4d223c9c888be9f428ea2e485f9d81a5b",
+      "shaders.hlsl": "4768836ac79c486f0988171e24dcc37f306a7e08ffdc9ffec693a6c85790961a"
+    }
+  },
+  {
+    "repo": "microsoft/DirectX-Graphics-Samples",
+    "ref": "6cbc15a09be3cfda26a02791e9f9321ba5e62b4e",
+    "directory": "Samples/Desktop/D3D12HelloWorld/src/HelloTexture",
+    "variable": "DIRECTX_SAMPLES_SRC",
+    "files": {
+      "D3D12HelloTexture.cpp": "f1833316548ba2ad1260f97b3ee562bfd5a59e1f8d9455aecbc742e3369033b9",
+      "D3D12HelloTexture.h": "06d8d1006c3875250dad416533ff242c8ab173dcc30626e90f52f65c07840c3b",
+      "DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Main.cpp": "0d68036a6ee5c7a689ba58b6b8942a51186d9119f020d2899232902087f67c01",
+      "Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "stdafx.h": "67c390047a58ff4687761bc7435e241ef20cc26e60c788fa210c18f6419c8079",
+      "shaders.hlsl": "d13f0efab536da9045c2936fc70efe85197a88834af83ccbb953be64b43cdcc4"
+    }
+  },
+  {
+    "repo": "microsoft/DirectX-Graphics-Samples",
+    "ref": "6cbc15a09be3cfda26a02791e9f9321ba5e62b4e",
+    "directory": "Samples/Desktop/D3D12HelloWorld/src/HelloFrameBuffering",
+    "variable": "DIRECTX_SAMPLES_SRC",
+    "files": {
+      "D3D12HelloFrameBuffering.cpp": "e7bfd50ec52766063a752286765abb7ab1b1403709937e6fe1ec189af0da8540",
+      "D3D12HelloFrameBuffering.h": "d54c5b295f356a6156da1c5894bbe3313a81b9833ee1fe887b5d7b2269b92130",
+      "DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Main.cpp": "d1bcced8632bf495b66669c3b8fc24fa5a8baaedd5ed23ffcb7d94adf04bff96",
+      "Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "stdafx.h": "5592b8d63f77fbfbc783d562a450b3d4d223c9c888be9f428ea2e485f9d81a5b",
+      "shaders.hlsl": "4768836ac79c486f0988171e24dcc37f306a7e08ffdc9ffec693a6c85790961a"
+    }
+  },
+  {
+    "repo": "microsoft/DirectX-Graphics-Samples",
+    "ref": "6cbc15a09be3cfda26a02791e9f9321ba5e62b4e",
+    "directory": "Samples/Desktop/D3D12HelloWorld/src/HelloConstBuffers",
+    "variable": "DIRECTX_SAMPLES_SRC",
+    "files": {
+      "D3D12HelloConstBuffers.cpp": "a741662dc7a4b6cf1e82607cbd5c0d3c33f8a4a2922cde05cbae8a33a3aa0357",
+      "D3D12HelloConstBuffers.h": "d0ae513a24ca2e8d551b082747c8f4ccb4fbbe81a55426aad50e4487082c748a",
+      "DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Main.cpp": "dd6fcd1162b0a44edc9274206c3a45de30e1b19a7f13833e6baca50fb754c5be",
+      "Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "stdafx.h": "5592b8d63f77fbfbc783d562a450b3d4d223c9c888be9f428ea2e485f9d81a5b",
+      "shaders.hlsl": "52efd327baac3fe0e946aba7271f903d1e6f6c09409c84618a9587be0e10e66c"
+    }
+  },
+  {
+    "repo": "microsoft/DirectX-Graphics-Samples",
+    "ref": "6cbc15a09be3cfda26a02791e9f9321ba5e62b4e",
+    "directory": "Samples/Desktop/D3D12HelloWorld/src/HelloBundles",
+    "variable": "DIRECTX_SAMPLES_SRC",
+    "files": {
+      "D3D12HelloBundles.cpp": "924015b33f7bfddd2f5aec97cf45578f8918e635ae9fa31c61f3fb173e222086",
+      "D3D12HelloBundles.h": "ddf2d23c8ce8904b16d2a358fba4ae313c50756ffd4125dbc6aa8fb7550c035c",
+      "DXSample.cpp": "a66ea3d5cd070be430035c8b9f66b1348e7bd24fddc47a317e7608785499add5",
+      "DXSample.h": "2dbca02e767fc8fe494bbe50f96011ca852188fac72929d4cbb65bd5a8bed1b9",
+      "DXSampleHelper.h": "1b96b53fc484fc25535137cf24141a9abd543a1ffb06ffb577a4839b15050dab",
+      "Main.cpp": "bc6bb0f2e0b58c3cf6b8fb156127e6901cb7e6b56455d9fb0bd219bb10f698ce",
+      "Win32Application.cpp": "9ba4a11093ffe4658d2513c2c32c8bfa78f7a98c1e2a9cfb8ab8bb6224c2041e",
+      "Win32Application.h": "11873948a896cc7ee34fec600778840d9677e1d431ce4f1ad268dc971020d712",
+      "stdafx.h": "5592b8d63f77fbfbc783d562a450b3d4d223c9c888be9f428ea2e485f9d81a5b",
+      "shaders.hlsl": "4768836ac79c486f0988171e24dcc37f306a7e08ffdc9ffec693a6c85790961a"
+    }
+  },
+  {
+    "repo": "microsoft/DirectX-Headers",
+    "ref": "v1.600.10",
+    "directory": "include/directx",
+    "variable": "DIRECTX_HEADERS_SRC",
+    "files": {
+      "d3dx12.h": "ed39e65680e7fbf65510226b5e334a1f697a3f798602c2fd59a0be2547454530"
+    }
+  }
+]

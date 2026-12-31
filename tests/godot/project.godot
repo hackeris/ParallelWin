@@ -1,0 +1,18 @@
+config_version=5
+
+[application]
+config/name="Godot frame check"
+run/main_scene="res://main.tscn"
+
+[display]
+window/size/viewport_width=320
+window/size/viewport_height=240
+
+[rendering]
+renderer/rendering_method="mobile"
+renderer/rendering_method.mobile="mobile"
+rendering_device/driver.windows="vulkan"
+rendering_device/fallback_to_opengl3=false
+rendering_device/fallback_to_vulkan=false
+rendering_device/fallback_to_d3d12=false
+gl_compatibility/fallback_to_angle=false

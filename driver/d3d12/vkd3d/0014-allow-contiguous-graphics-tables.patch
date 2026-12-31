@@ -1,0 +1,41 @@
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -427,8 +427,8 @@
+ 
+     memset(info, 0, sizeof(*info));
+ 
+-    /* The bridge validates every accessible descriptor before recording.
+-     * Each table contains one CBV, one or two sampled images or samplers. */
++    /* The bridge checks the contiguous table layout, visibility, register
++     * overlap, and the resources pinned to each heap before execution. */
+     if (desc->Flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+             D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED))
+         return E_NOTIMPL;
+@@ -438,13 +438,21 @@
+         const D3D12_DESCRIPTOR_RANGE1 *range;
+         if (param->ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+             continue;
+-        if (param->DescriptorTable.NumDescriptorRanges != 1 || !param->DescriptorTable.pDescriptorRanges)
++        if (!param->DescriptorTable.NumDescriptorRanges || param->DescriptorTable.NumDescriptorRanges > 2 ||
++                !(range = param->DescriptorTable.pDescriptorRanges))
+             return E_NOTIMPL;
+-        range = param->DescriptorTable.pDescriptorRanges;
+-        if (!range->NumDescriptors || ((range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+-                || range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+-                ? range->NumDescriptors > 2
+-                : range->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || range->NumDescriptors != 1))
++        if (param->DescriptorTable.NumDescriptorRanges == 2)
++        {
++            if (range[0].RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || range[0].NumDescriptors != 1 ||
++                    range[1].RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
++                return E_NOTIMPL;
++            ++range;
++        }
++        if (!range->NumDescriptors ||
++                (range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ?
++                 (range->NumDescriptors > 128 && range->NumDescriptors != UINT_MAX) :
++                 range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER ? range->NumDescriptors > 2 :
++                 range->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || range->NumDescriptors != 1))
+             return E_NOTIMPL;
+     }
+ 

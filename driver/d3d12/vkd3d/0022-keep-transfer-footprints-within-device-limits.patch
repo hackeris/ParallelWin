@@ -1,0 +1,116 @@
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -6301,8 +6301,61 @@
+ }
+ 
++/* Maleoon can silently skip a transfer when the buffer footprint
++ * exceeds maxImageDimension2D even if the image itself fits. For one
++ * slice, discard the unused slice pitch. An oversized row stride becomes
++ * a batch of tightly packed scanlines between the same two barriers. */
++static void pw12_copy_footprint(struct d3d12_command_list *list, VkBufferImageCopy2KHR region,
++        VkCopyBufferToImageInfo2KHR *upload, VkCopyImageToBufferInfo2KHR *readback,
++        unsigned int row_pitch, unsigned int block_height)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    VkBufferImageCopy2KHR rows[64], *regions = &region;
++    unsigned int count = 1, remaining = 0, i;
++
++    if (region.imageSubresource.layerCount == 1 && region.imageExtent.depth == 1)
++    {
++        region.bufferImageHeight = 0;
++        if (region.bufferRowLength == region.imageExtent.width)
++            region.bufferRowLength = 0;
++        if (region.bufferRowLength > list->device->vk_info.device_limits.maxImageDimension2D)
++        {
++            remaining = region.imageExtent.height;
++            region.bufferRowLength = 0;
++            regions = rows;
++        }
++    }
++    do
++    {
++        if (remaining)
++        {
++            count = min(ARRAY_SIZE(rows), (remaining + block_height - 1) / block_height);
++            for (i = 0; i < count; ++i)
++            {
++                rows[i] = region;
++                rows[i].imageExtent.height = min(block_height, remaining);
++                remaining -= rows[i].imageExtent.height;
++                region.imageOffset.y += rows[i].imageExtent.height;
++                region.bufferOffset += row_pitch;
++            }
++        }
++        if (upload)
++        {
++            upload->regionCount = count;
++            upload->pRegions = regions;
++            VK_CALL(vkCmdCopyBufferToImage2KHR(list->vk_command_buffer, upload));
++        }
++        else
++        {
++            readback->regionCount = count;
++            readback->pRegions = regions;
++            VK_CALL(vkCmdCopyImageToBuffer2KHR(list->vk_command_buffer, readback));
++        }
++    } while (remaining);
++}
++
+ static void d3d12_command_list_copy_to_vk_buffer(struct d3d12_command_list *list,
+-        struct d3d12_resource *src_resource, VkBuffer buffer, VkBufferImageCopy2KHR buffer_image_copy)
+-{
+-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++        struct d3d12_resource *src_resource, VkBuffer buffer, VkBufferImageCopy2KHR buffer_image_copy,
++        unsigned int row_pitch, unsigned int block_height)
++{
+     VkCopyImageToBufferInfo2KHR copy_info;
+     VkAccessFlags global_transfer_access;
+@@ -6330,8 +6383,5 @@
+     copy_info.srcImageLayout = vk_layout;
+     copy_info.dstBuffer = buffer;
+-    copy_info.regionCount = 1;
+-    copy_info.pRegions = &buffer_image_copy;
+-
+-    VK_CALL(vkCmdCopyImageToBuffer2KHR(list->vk_command_buffer, &copy_info));
++    pw12_copy_footprint(list, buffer_image_copy, NULL, &copy_info, row_pitch, block_height);
+ 
+     d3d12_command_list_transition_image_layout_with_global_memory_barrier(list, src_resource->res.vk_image,
+@@ -6362,5 +6412,5 @@
+     region.imageExtent.height = src->desc.Height;
+     region.imageExtent.depth = 1;
+-    d3d12_command_list_copy_to_vk_buffer(list, src, buffer, region);
++    d3d12_command_list_copy_to_vk_buffer(list, src, buffer, region, 0, 1);
+ 
+     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+@@ -6378,5 +6428,4 @@
+     struct d3d12_resource *dst_resource, *src_resource;
+     const struct vkd3d_format *src_format, *dst_format;
+-    const struct vkd3d_vk_device_procs *vk_procs;
+     VkBufferImageCopy2KHR buffer_image_copy;
+     bool writes_full_subresource;
+@@ -6393,6 +6442,4 @@
+     }
+ 
+-    vk_procs = &list->device->vk_procs;
+-
+     dst_resource = impl_from_ID3D12Resource(dst->pResource);
+     src_resource = impl_from_ID3D12Resource(src->pResource);
+@@ -6431,5 +6478,6 @@
+         buffer_image_copy.bufferOffset += dst_resource->mem.offset;
+ 
+-        d3d12_command_list_copy_to_vk_buffer(list, src_resource, dst_resource->res.vk_buffer, buffer_image_copy);
++        d3d12_command_list_copy_to_vk_buffer(list, src_resource, dst_resource->res.vk_buffer,
++                buffer_image_copy, dst->PlacedFootprint.Footprint.RowPitch, dst_format->block_height);
+     }
+     else if (src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT
+@@ -6478,8 +6526,6 @@
+         copy_info.dstImage = dst_resource->res.vk_image;
+         copy_info.dstImageLayout = vk_layout;
+-        copy_info.regionCount = 1;
+-        copy_info.pRegions = &buffer_image_copy;
+-
+-        VK_CALL(vkCmdCopyBufferToImage2KHR(list->vk_command_buffer, &copy_info));
++        pw12_copy_footprint(list, buffer_image_copy, &copy_info, NULL,
++                src->PlacedFootprint.Footprint.RowPitch, src_format->block_height);
+ 
+         d3d12_command_list_transition_image_layout(list, dst_resource->res.vk_image,

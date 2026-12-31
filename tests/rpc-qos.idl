@@ -1,0 +1,9 @@
+[
+    uuid(1cb17f6e-8750-4580-a2a9-d00c9ba17bde),
+    version(1.0),
+    pointer_default(unique)
+]
+interface PwValidationQos
+{
+    long ReadLevel([in] handle_t binding, [out] unsigned long *level);
+}

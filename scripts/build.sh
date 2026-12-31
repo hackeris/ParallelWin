@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/environment.sh
+mode=${1:-debug}
+case "$mode" in
+    debug|release) ;;
+    *) echo '用法：scripts/build.sh [debug|release]' >&2; exit 2 ;;
+esac
+scripts/build-native.sh
+scripts/build-shell.sh
+scripts/stage-runtime.sh entry
+mkdir -p out/hap
+ohpm install --all
+hvigorw assembleHap --mode module -p product=default -p buildMode="$mode" --no-daemon
+hap="out/hap/ParallelWin-$mode-unsigned.hap"
+cp entry/build/default/outputs/default/entry-default-unsigned.hap "$hap"
+python3 scripts/verify-build.py "$hap"
+printf '%s\n' "$hap"

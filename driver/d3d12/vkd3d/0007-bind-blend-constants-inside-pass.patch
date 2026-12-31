@@ -1,0 +1,24 @@
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -5296,7 +5296,7 @@
+             VK_CALL(vkCmdSetScissor(list->vk_command_buffer, 0, 1, &dummy_rect));
+     }
+ 
+-    if (dyn_state->dirty_flags & VKD3D_DYNAMIC_STATE_BLEND_CONSTANTS)
++    if (list->current_render_pass && (dyn_state->dirty_flags & VKD3D_DYNAMIC_STATE_BLEND_CONSTANTS))
+     {
+         VK_CALL(vkCmdSetBlendConstants(list->vk_command_buffer,
+                 dyn_state->blend_constants));
+@@ -5497,6 +5497,12 @@
+     VK_CALL(vkCmdBeginRenderPass2KHR(list->vk_command_buffer, &begin_desc, &subpass_begin_info));
+ 
+     list->current_render_pass = vk_render_pass;
++
++    /* Maleoon 916 loses blend constants set before render-pass begin.
++     * Bind them here for each new pass, retaining ordinary dirty-state
++     * tracking for subsequent draws within the same pass. */
++    if (list->dynamic_state.active_flags & VKD3D_DYNAMIC_STATE_BLEND_CONSTANTS)
++        VK_CALL(vkCmdSetBlendConstants(list->vk_command_buffer, list->dynamic_state.blend_constants));
+ 
+     graphics = &list->state->graphics;
+     if (graphics->xfb_enabled)

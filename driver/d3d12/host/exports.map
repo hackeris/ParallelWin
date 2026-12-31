@@ -1,0 +1,11 @@
+{
+    global:
+        ParallelWinD3D12ProcessV1;
+        ParallelWinD3D12PresentV1;
+        ParallelWinD3D12GetDeviceV1;
+        ParallelWinD3D12GetUploadV1;
+        ParallelWinD3D12PresentSharedV1;
+        ParallelWinD3D12ShutdownV1;
+    local:
+        *;
+};

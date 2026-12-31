@@ -1,0 +1,97 @@
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1622,6 +1622,11 @@
+ };
+ 
++typedef int (*pw12_shader_filter)(const uint32_t *code, size_t words, unsigned int mode,
++        uint32_t **replacement, size_t *length);
++
+ struct d3d12_pipeline_state_desc
+ {
++    pw12_shader_filter filter;
++    unsigned int filter_mode;
+     ID3D12RootSignature *root_signature;
+     D3D12_SHADER_BYTECODE vs;
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -2344,5 +2344,6 @@
+         const D3D12_SHADER_BYTECODE *code, const struct d3d12_cached_pipeline_state *cached_state,
+         const struct vkd3d_shader_interface_info *shader_interface,
+-        const struct vkd3d_shader_compile_arguments *compile_args, struct vkd3d_shader_code *spirv_code)
++        const struct vkd3d_shader_compile_arguments *compile_args, struct vkd3d_shader_code *spirv_code,
++        const struct d3d12_pipeline_state_desc *graphics)
+ {
+     struct vkd3d_shader_code dxbc = {code->pShaderBytecode, code->BytecodeLength};
+@@ -2464,4 +2465,29 @@
+     }
+ 
++    /* A fallback pipeline can reconstruct its VkShaderModule after the
++     * initial PSO has released it. Keep the specialized SPIR-V in the
++     * PSO so eager and deferred pipelines execute identical code. */
++    if (graphics && graphics->filter)
++    {
++        uint32_t *replacement = NULL;
++        size_t words = 0;
++        int result = graphics->filter(spirv_code->code, spirv_code->size / sizeof(uint32_t),
++                graphics->filter_mode, &replacement, &words);
++        if (result < 0 || (result == 1) != (stage == VK_SHADER_STAGE_FRAGMENT_BIT))
++        {
++            vkd3d_free(replacement);
++            vkd3d_shader_free_shader_code(spirv_code);
++            spirv_code->code = NULL;
++            return E_NOTIMPL;
++        }
++        if (replacement)
++        {
++            vkd3d_shader_free_shader_code(spirv_code);
++            spirv_code->code = replacement;
++            spirv_code->size = words * sizeof(uint32_t);
++            spirv_code->meta.hash = vkd3d_shader_hash(spirv_code);
++        }
++    }
++
+     stage_desc->module = VK_NULL_HANDLE;
+     return d3d12_pipeline_state_create_shader_module(device, stage_desc, spirv_code);
+@@ -2538,5 +2564,5 @@
+             &pipeline_info.stage,
+             VK_SHADER_STAGE_COMPUTE_BIT, &required_subgroup_size_info,
+-            code, cached_state, shader_interface, &compile_args, spirv_code)))
++            code, cached_state, shader_interface, &compile_args, spirv_code, NULL)))
+         return hr;
+     pipeline_info.layout = vk_pipeline_layout;
+@@ -3717,5 +3743,5 @@
+                 shader_stages[i].stage, NULL, b, &desc->cached_pso, &shader_interface,
+                 shader_stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT ? &ps_compile_args : &compile_args,
+-                &graphics->code[graphics->stage_count])))
++                &graphics->code[graphics->stage_count], desc)))
+             goto fail;
+ 
+@@ -4039,4 +4065,28 @@
+     return ID3D12Device_CreateRootSignature(&device->ID3D12Device_iface, 0,
+             bytecode->pShaderBytecode, bytecode->BytecodeLength, &IID_ID3D12RootSignature, (void**)root_signature);
++}
++
++/* Host-only, uncached graphics variant. Each transform belongs to this
++ * creation call. The regular D3D12 entry points never set a filter. */
++HRESULT pw12_create_graphics_variant(ID3D12Device *iface, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *input,
++        pw12_shader_filter filter, unsigned int mode, ID3D12PipelineState **out);
++HRESULT pw12_create_graphics_variant(ID3D12Device *iface, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *input,
++        pw12_shader_filter filter, unsigned int mode, ID3D12PipelineState **out)
++{
++    struct d3d12_device *device = impl_from_ID3D12Device((d3d12_device_iface *)iface);
++    struct d3d12_pipeline_state_desc desc;
++    struct d3d12_pipeline_state *state;
++    HRESULT hr;
++
++    if (!filter || !input->PS.BytecodeLength || input->CachedPSO.CachedBlobSizeInBytes)
++        return E_INVALIDARG;
++    if (FAILED(hr = vkd3d_pipeline_state_desc_from_d3d12_graphics_desc(&desc, input)))
++        return hr;
++    desc.filter = filter;
++    desc.filter_mode = mode;
++    if (FAILED(hr = d3d12_pipeline_state_create(device, VK_PIPELINE_BIND_POINT_GRAPHICS, &desc, &state)))
++        return hr;
++    *out = &state->ID3D12PipelineState_iface;
++    return S_OK;
+ }
+ 

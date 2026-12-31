@@ -1,0 +1,50 @@
+diff --git a/include/vkd3d_windows.h b/include/vkd3d_windows.h
+index ce6b9e3..bf8c3ff 100644
+--- a/include/vkd3d_windows.h
++++ b/include/vkd3d_windows.h
+@@ -70,7 +70,7 @@ typedef short INT16;
+ typedef unsigned short UINT16;
+ typedef int INT32;
+ typedef unsigned int UINT32;
+-# if defined(__x86_64__) || defined(__WIDL__)
++# if defined(__x86_64__) || defined(__WIDL__) || (defined(__OHOS__) && defined(__LP64__))
+ typedef long INT64;
+ typedef unsigned long UINT64;
+ # else
+@@ -168,7 +168,9 @@ typedef struct SECURITY_ATTRIBUTES SECURITY_ATTRIBUTES;
+ # define CONTAINING_RECORD(address, type, field) \
+         ((type *)((char *)(address) - offsetof(type, field)))
+ 
+-# ifdef __x86_64__
++# if defined(__OHOS__) && defined(__aarch64__)
++#  define __stdcall
++# elif defined(__x86_64__)
+ #  define __stdcall __attribute__((ms_abi))
+ # else
+ #  if (__GNUC__ > 4) || ((__GNUC__ == 4) && (__GNUC_MINOR__ >= 2)) || defined(__APPLE__)
+diff --git a/libs/vkd3d/platform.c b/libs/vkd3d/platform.c
+index adb7e8f..65d7e38 100644
+--- a/libs/vkd3d/platform.c
++++ b/libs/vkd3d/platform.c
+@@ -45,6 +45,13 @@ const char *vkd3d_dlerror(void)
+ 
+ bool vkd3d_get_program_name(char program_name[VKD3D_PATH_MAX])
+ {
++#if defined(__OHOS__)
++    const char *name = getenv("VKD3D_HOST_APP");
++    if (!name || !*name) return false;
++    strncpy(program_name, name, VKD3D_PATH_MAX);
++    program_name[VKD3D_PATH_MAX - 1] = '\0';
++    return true;
++#else
+     char *name, *p, *real_path = NULL;
+ 
+     if ((name = strrchr(program_invocation_name, '/')))
+@@ -73,6 +80,7 @@ bool vkd3d_get_program_name(char program_name[VKD3D_PATH_MAX])
+     program_name[VKD3D_PATH_MAX - 1] = '\0';
+     free(real_path);
+     return true;
++#endif
+ }
+ 
+ #elif defined(_WIN32)

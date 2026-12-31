@@ -1,0 +1,9 @@
+1 24
+BEGIN
+    "<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>"
+    "<assembly xmlns=""urn:schemas-microsoft-com:asm.v1"" manifestVersion=""1.0"">"
+    "<assemblyIdentity name=""ParallelWin.LoadFrom"" version=""1.0.0.0"" type=""win32""/>"
+    "<file name=""comctl32.dll"" loadFrom=""%SystemRoot%\\system32\\"" />"
+    "<file name=""version.dll"" loadFrom=""C:\\Windows\\System32\\"" />"
+    "</assembly>"
+END

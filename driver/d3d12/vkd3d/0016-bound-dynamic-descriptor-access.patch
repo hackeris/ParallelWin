@@ -1,0 +1,157 @@
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -171,6 +171,11 @@
+                 }
+                 else
+                 {
++                    /* A shader may declare tN[] while its root range is finite.
++                     * Pass the verified suffix length to dxil-spirv. */
++                    if (binding->register_count != UINT_MAX)
++                        vk_binding->bindless.range_count = binding->register_count -
++                                (d3d_binding->register_index - binding->register_index);
+                     vk_binding->bindless.heap_root_offset = binding->descriptor_offset +
+                             d3d_binding->register_index - binding->register_index;
+                     vk_binding->root_constant_index = binding->descriptor_table + remap->descriptor_table_offset_words;
+--- a/subprojects/dxil-spirv/dxil_spirv_c.h
++++ b/subprojects/dxil-spirv/dxil_spirv_c.h
+@@ -190,6 +190,7 @@
+ 	{
+ 		unsigned heap_root_offset;
+ 		dxil_spv_bool use_heap;
++		unsigned range_count;
+ 	} bindless;
+ 	dxil_spv_vulkan_descriptor_type descriptor_type;
+ } dxil_spv_vulkan_binding;
+--- a/subprojects/dxil-spirv/dxil_converter.hpp
++++ b/subprojects/dxil-spirv/dxil_converter.hpp
+@@ -109,6 +109,7 @@
+ 		// layout(set = descriptor_set, binding = binding) uniform Type HEAP[];
+ 		// HEAP[shader_index + heap_offset + registers.u32s[push_constant_member]].
+ 		bool use_heap;
++		unsigned range_count = 0;
+ 	} bindless;
+ 
+ 	VulkanDescriptorType descriptor_type;
+--- a/subprojects/dxil-spirv/dxil_spirv_c.cpp
++++ b/subprojects/dxil-spirv/dxil_spirv_c.cpp
+@@ -56,6 +56,7 @@
+ 		vk_binding.root_constant_index = c_vk_binding.root_constant_index;
+ 		vk_binding.bindless.use_heap = bool(c_vk_binding.bindless.use_heap);
+ 		vk_binding.bindless.heap_root_offset = c_vk_binding.bindless.heap_root_offset;
++		vk_binding.bindless.range_count = c_vk_binding.bindless.range_count;
+ 		vk_binding.descriptor_type = static_cast<VulkanDescriptorType>(c_vk_binding.descriptor_type);
+ 	}
+ 
+--- a/subprojects/dxil-spirv/opcodes/converter_impl.hpp
++++ b/subprojects/dxil-spirv/opcodes/converter_impl.hpp
+@@ -288,6 +288,8 @@
+ 
+ 		uint32_t push_constant_member = 0;
+ 		uint32_t base_offset = 0;
++		uint32_t range_first = 0;
++		uint32_t range_count = 0;
+ 		unsigned stride = 0;
+ 		bool bindless = false;
+ 		bool base_resource_is_array = false;
+--- a/subprojects/dxil-spirv/dxil_converter.cpp
++++ b/subprojects/dxil-spirv/dxil_converter.cpp
+@@ -1008,6 +1008,8 @@
+ 			ref.aliased = aliased_access.requires_alias_decoration;
+ 			ref.push_constant_member = vulkan_binding.buffer_binding.root_constant_index + root_descriptor_count;
+ 			ref.base_offset = heap_offset;
++			ref.range_first = var_meta.is_lib_variable ? 0 : bind_register;
++			ref.range_count = vulkan_binding.buffer_binding.bindless.range_count;
+ 			ref.stride = stride;
+ 			ref.bindless = true;
+ 			ref.base_resource_is_array = range_size != 1;
+@@ -1864,6 +1866,8 @@
+ 			ref.var_id = var_id;
+ 			ref.push_constant_member = vulkan_binding.buffer.root_constant_index + root_descriptor_count;
+ 			ref.base_offset = heap_offset;
++			ref.range_first = var_meta.is_lib_variable ? 0 : bind_register;
++			ref.range_count = vulkan_binding.buffer.bindless.range_count;
+ 			ref.base_resource_is_array = range_size != 1;
+ 			ref.bindless = true;
+ 			ref.resource_kind = DXIL::ResourceKind::CBuffer;
+@@ -2003,6 +2007,8 @@
+ 			ref.var_id = var_id;
+ 			ref.push_constant_member = vulkan_binding.root_constant_index + root_descriptor_count;
+ 			ref.base_offset = heap_offset;
++			ref.range_first = var_meta.is_lib_variable ? 0 : bind_register;
++			ref.range_count = vulkan_binding.bindless.range_count;
+ 			ref.bindless = true;
+ 			ref.base_resource_is_array = range_size != 1;
+ 			ref.resource_kind = DXIL::ResourceKind::Sampler;
+--- a/subprojects/dxil-spirv/opcodes/dxil/dxil_resources.cpp
++++ b/subprojects/dxil-spirv/opcodes/dxil/dxil_resources.cpp
+@@ -555,9 +555,31 @@
+ 
+ 	if (dynamic_offset)
+ 	{
++		spv::Id index = impl.get_id_for_value(dynamic_offset);
++		if (reference.range_count)
++		{
++			// An out-of-range shader index is undefined in D3D12. Keep it
++			// inside the initialized range before adding the heap offset.
++			auto first = builder.makeUintConstant(reference.range_first);
++			spv::Id relative = index;
++			if (reference.range_first)
++			{
++				auto *sub = impl.allocate(spv::OpISub, builder.makeUintType(32));
++				sub->add_ids({ index, first });
++				impl.add(sub);
++				relative = sub->id;
++			}
++			auto *valid = impl.allocate(spv::OpULessThan, builder.makeBoolType());
++			valid->add_ids({ relative, builder.makeUintConstant(reference.range_count) });
++			impl.add(valid);
++			auto *select = impl.allocate(spv::OpSelect, builder.makeUintType(32));
++			select->add_ids({ valid->id, index, first });
++			impl.add(select);
++			index = select->id;
++		}
+ 		auto *offset = impl.allocate(spv::OpIAdd, builder.makeUintType(32));
+ 		offset->add_id(loaded_word->id);
+-		offset->add_id(impl.get_id_for_value(dynamic_offset));
++		offset->add_id(index);
+ 		impl.add(offset);
+ 		loaded_word = offset;
+ 	}
+--- a/libs/vkd3d-shader/spirv.c
++++ b/libs/vkd3d-shader/spirv.c
+@@ -8876,8 +8876,33 @@
+     if (shader_is_sm_5_1(compiler))
+     {
+         struct vkd3d_shader_register_index index = reg->idx[1];
+-        index.offset += descriptor_index;
+-        index_id = vkd3d_dxbc_compiler_emit_register_addressing(compiler, &index);
++        if (binding->register_count != VKD3D_SHADER_DESCRIPTOR_RANGE_UNBOUNDED && index.rel_addr)
++        {
++            /* Compare the range-relative index before adding the descriptor
++             * table's base. A wrapped negative offset is out of range too. */
++            uint32_t uint_type = vkd3d_spirv_get_type_id(builder, VKD3D_TYPE_UINT, 1), valid;
++            index.offset -= binding->register_index;
++            index_id = vkd3d_dxbc_compiler_emit_register_addressing(compiler, &index);
++            /* A pure register expression may be signed. OpSelect requires
++             * both operands to have the exact result type. */
++            if (!index.offset)
++                index_id = vkd3d_spirv_build_op_bitcast(builder, uint_type, index_id);
++            valid = vkd3d_spirv_build_op_uless_than(builder, vkd3d_spirv_get_type_id(builder, VKD3D_TYPE_BOOL, 1),
++                    index_id, vkd3d_dxbc_compiler_get_constant_uint(compiler, binding->register_count));
++            index_id = vkd3d_spirv_build_op_select(builder, uint_type, valid, index_id,
++                    vkd3d_dxbc_compiler_get_constant_uint(compiler, 0));
++            if (binding->descriptor_offset)
++                index_id = vkd3d_spirv_build_op_iadd(builder, uint_type, index_id,
++                        vkd3d_dxbc_compiler_get_constant_uint(compiler, binding->descriptor_offset));
++        }
++        else
++        {
++            if (binding->register_count != VKD3D_SHADER_DESCRIPTOR_RANGE_UNBOUNDED &&
++                    index.offset - binding->register_index >= binding->register_count)
++                index.offset = binding->register_index;
++            index.offset += descriptor_index;
++            index_id = vkd3d_dxbc_compiler_emit_register_addressing(compiler, &index);
++        }
+     }
+     else
+     {

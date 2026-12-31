@@ -1,0 +1,36 @@
+--- a/libs/vkd3d/vkd3d_main.c
++++ b/libs/vkd3d/vkd3d_main.c
+@@ -21,6 +21,7 @@
+ #define INITGUID
+ #include "vkd3d_private.h"
+ 
++#ifndef PW12_ROOT_CODEC_ONLY
+ VKD3D_EXPORT HRESULT vkd3d_create_device(const struct vkd3d_device_create_info *create_info,
+         REFIID iid, void **device)
+ {
+@@ -73,6 +74,7 @@
+ 
+     return return_interface(&object->ID3D12Device_iface, &IID_ID3D12Device, iid, device);
+ }
++#endif
+ 
+ /* ID3D12RootSignatureDeserializer */
+ struct d3d12_root_signature_deserializer
+--- a/libs/vkd3d-shader/vkd3d_shader_main.c
++++ b/libs/vkd3d-shader/vkd3d_shader_main.c
+@@ -23,6 +23,7 @@
+ #include <stdio.h>
+ #include <inttypes.h>
+ 
++#ifndef PW12_ROOT_CODEC_ONLY
+ static void vkd3d_shader_dump_blob(const char *path, vkd3d_shader_hash_t hash, const void *data, size_t size, const char *ext)
+ {
+     char filename[1024];
+@@ -609,6 +610,7 @@
+         return VKD3D_OK;
+     }
+ }
++#endif
+ 
+ void vkd3d_shader_free_shader_code(struct vkd3d_shader_code *shader_code)
+ {

@@ -1,0 +1,45 @@
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -5463,8 +5463,6 @@
+ {
+     D3D12_FEATURE_DATA_D3D12_OPTIONS1 *options1 = &device->d3d12_caps.options1;
+ 
+-    options1->WaveOps = device->d3d12_caps.max_shader_model >= D3D_SHADER_MODEL_6_0;
+-
+     if (device->vk_info.EXT_subgroup_size_control)
+     {
+         options1->WaveLaneCountMin = device->device_info.subgroup_size_control_properties.minSubgroupSize;
+@@ -5685,14 +5683,25 @@
+             VK_SUBGROUP_FEATURE_QUAD_BIT |
+             VK_SUBGROUP_FEATURE_VOTE_BIT;
+ 
+-    static const VkSubgroupFeatureFlags required_stages =
+-            VK_SHADER_STAGE_COMPUTE_BIT |
+-            VK_SHADER_STAGE_FRAGMENT_BIT;
+-
+-    if (device->api_version >= VK_API_VERSION_1_1 &&
+-        physical_device_info->subgroup_properties.subgroupSize >= 4 &&
+-        (physical_device_info->subgroup_properties.supportedOperations & required) == required &&
+-        (physical_device_info->subgroup_properties.supportedStages & required_stages) == required_stages)
++    const VkPhysicalDeviceSubgroupProperties *subgroup = &physical_device_info->subgroup_properties;
++    const bool compute = device->api_version >= VK_API_VERSION_1_1 && subgroup->subgroupSize >= 4 &&
++            (subgroup->supportedOperations & required) == required &&
++            (subgroup->supportedStages & VK_SHADER_STAGE_COMPUTE_BIT);
++
++    /* SM 6.0 permits implementations without WaveOps. Keep the existing
++     * compute + fragment requirement for that bit. This translator uses
++     * scalar block layout for packed constant buffers and 16-bit integers
++     * for min-precision operations on the compute-only subgroup path. */
++    device->d3d12_caps.options1.WaveOps = compute && (subgroup->supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT);
++    if (compute && !device->d3d12_caps.options1.WaveOps &&
++            physical_device_info->scalar_block_layout_features.scalarBlockLayout &&
++            physical_device_info->features2.features.shaderInt16)
++    {
++        device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_0;
++        return;
++    }
++
++    if (device->d3d12_caps.options1.WaveOps)
+     {
+         /* From testing on native Polaris drivers, AMD expose SM 6.5, even if lots of features are not supported.
+          * This is a good hint that shader model versions are not tied to features which have caps bits.

@@ -24,3 +24,15 @@ build-apk/
 *.jks
 *.keystore
 *.p12
+/.temp/
+/out/
+/.hvigor/
+/local.properties
+/oh_modules/
+/entry/oh_modules/
+/entry/.cxx/
+/entry/build/
+/entry/libs/
+/entry/src/main/resources/rawfile/
+/oh-package-lock.json5
+__pycache__/

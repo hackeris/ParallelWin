@@ -1,0 +1,6 @@
+{
+  "string": [
+    { "name": "app_name", "value": "平行窗" },
+    { "name": "clipboard_permission_reason", "value": "在 Windows 桌面使用期间，将鸿蒙复制的纯文本同步到 Windows。" }
+  ]
+}

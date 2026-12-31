@@ -1,0 +1,2190 @@
+--- a/src/egl/drivers/dri2/platform_surfaceless.c
++++ b/src/egl/drivers/dri2/platform_surfaceless.c
+@@ -330,8 +330,8 @@
+     */
+    driver_loaded = surfaceless_probe_device(disp, disp->Options.ForceSoftware,
+                                             disp->Options.Zink);
+-   if (!driver_loaded && disp->Options.ForceSoftware) {
+-      _eglLog(_EGL_DEBUG, "Falling back to surfaceless swrast without DRM.");
++   if (!driver_loaded && (disp->Options.ForceSoftware || disp->Options.Zink)) {
++      _eglLog(_EGL_DEBUG, "Trying surfaceless rendering without a DRM device.");
+       driver_loaded = surfaceless_probe_device_sw(disp);
+    }
+ 
+--- a/src/egl/main/eglapi.c
++++ b/src/egl/main/eglapi.c
+@@ -405,8 +405,6 @@
+ setenv_to_ohos(void)
+ {
+    setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 0);
+-   setenv("MESA_GLES_VERSION_OVERRIDE", "3.0", 0);
+-   setenv("MESA_GL_VERSION_OVERRIDE", "4.2", 0);
+ }
+ 
+ /**
+--- a/src/util/log.c
++++ b/src/util/log.c
+@@ -396,7 +396,9 @@
+    char *msg = logger_vasnprintf(local_msg, sizeof(local_msg), 0, level, tag,
+          format, va);
+ 
+-   HiLogPrint(LOG_APP, level_to_ohos(level), 0xFF00, tag, "%{public}s", msg);
++   OH_LOG_Print(LOG_APP, level_to_ohos(level), 0xFF00, tag, "%{public}s", msg);
++   if (msg != local_msg)
++      free(msg);
+ }
+ 
+ #endif /* DETECT_OS_OHOS */
+--- a/src/gallium/frontends/dri/dri_util.h
++++ b/src/gallium/frontends/dri/dri_util.h
+@@ -148,6 +148,9 @@
+ driDestroyContext(struct dri_context *ctx);
+ PUBLIC int driBindContext(struct dri_context *ctx, struct dri_drawable *draw, struct dri_drawable *read);
+ PUBLIC int driUnbindContext(struct dri_context *ctx);
++#if DETECT_OS_OHOS
++PUBLIC bool driShareLists(struct dri_context *dst, struct dri_context *src);
++#endif
+ 
+ 
+ PUBLIC int64_t
+--- a/src/gallium/frontends/dri/dri_util.c
++++ b/src/gallium/frontends/dri/dri_util.c
+@@ -56,6 +56,10 @@
+ #include "loader_dri_helper.h"
+ #include "pipe-loader/pipe_loader.h"
+ #include "pipe/p_screen.h"
++#if DETECT_OS_OHOS
++#include "main/context.h"
++#include "state_tracker/st_context.h"
++#endif
+ 
+ driOptionDescription __dri2ConfigOptions[] = {
+       DRI_CONF_SECTION_DEBUG
+@@ -639,6 +643,31 @@
+         dri_destroy_context(ctx);
+ }
+ 
++#if DETECT_OS_OHOS
++static void
++found_display_list(void *list, void *found)
++{
++   if (list)
++      *(bool *)found = true;
++}
++
++bool
++driShareLists(struct dri_context *dst, struct dri_context *src)
++{
++   struct gl_context *ctx = dst->st->ctx;
++   struct gl_context *share = src->st->ctx;
++   if (dst->screen != src->screen || !ctx->Shared || !share->Shared ||
++       _mesa_inside_begin_end(ctx) || ctx->ListState.CurrentList)
++      return false;
++   if (ctx->Shared == share->Shared)
++      return true;
++
++   bool has_lists = false;
++   _mesa_HashWalk(&ctx->Shared->DisplayList, found_display_list, &has_lists);
++   return !has_lists && _mesa_share_state(ctx, share);
++}
++#endif
++
+ int
+ driCopyContext(struct dri_context *dest, struct dri_context *src, unsigned long mask)
+ {
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -3433,3 +3433,28 @@
+    .SetBlobCacheFuncsANDROID = dri2_set_blob_cache_funcs,
+    .QuerySupportedCompressionRatesEXT = dri2_query_supported_compression_rates,
+ };
++
++#if DETECT_OS_OHOS
++/* Private entry point for the WGL bridge, which owns these EGL contexts. */
++PUBLIC EGLBoolean EGLAPIENTRY
++pntEglShareLists(EGLDisplay dpy, EGLContext source, EGLContext destination)
++{
++   _EGLDisplay *disp = _eglLockDisplay(dpy);
++   if (!disp)
++      return EGL_FALSE;
++
++   _EGLContext *src = _eglLookupContext(source, disp);
++   _EGLContext *dst = _eglLookupContext(destination, disp);
++   _EGLThreadInfo *thread = _eglGetCurrentThread();
++   EGLBoolean ok = disp->Initialized && disp->Driver == &_eglDriver &&
++                   src && dst && src->Config == dst->Config &&
++                   src->ClientAPI == EGL_OPENGL_API &&
++                   dst->ClientAPI == EGL_OPENGL_API &&
++                   (!src->Binding || src->Binding == thread) &&
++                   (!dst->Binding || dst->Binding == thread) &&
++                   driShareLists(dri2_egl_context(dst)->dri_context,
++                                 dri2_egl_context(src)->dri_context);
++   _eglUnlockDisplay(disp);
++   return ok;
++}
++#endif
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -658,4 +658,9 @@
+    return (((uint64_t)hi) << 32) | (((uint64_t)lo) & 0xffffffff);
+ }
+ 
++#if DETECT_OS_OHOS
++PUBLIC EGLBoolean EGLAPIENTRY
++pntEglShareLists(EGLDisplay dpy, EGLContext source, EGLContext destination);
++#endif
++
+ #endif /* EGL_DRI2_INCLUDED */
+--- a/src/egl/egl.sym
++++ b/src/egl/egl.sym
+@@ -4 +4,2 @@
+-		MesaGLInteropEGL*;
++		MesaGLInteropEGL*;
++		pntEglShareLists;
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -20 +20,2 @@
+-		driCopy*;
++		driCopy*;
++		driShareLists;
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -36,6 +36,7 @@
+ #include "nir_xfb_info.h"
+ #include "nir/nir_draw_helpers.h"
+ #include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_lower_blend.h"
+ #include "compiler/nir/nir_serialize.h"
+ #include "compiler/nir/nir_builtin_builder.h"
+ 
+@@ -92,7 +93,7 @@
+ {
+ #define PUSHCONST_MEMBER(member_idx, field)                                                                     \
+ fields[member_idx].type =                                                                                       \
+-   glsl_array_type(glsl_uint_type(), SIZEOF_FIELD(struct zink_gfx_push_constant, field) / sizeof(uint32_t), 0); \
++   glsl_array_type(glsl_uint_type(), SIZEOF_FIELD(struct zink_gfx_push_constant, field) / sizeof(uint32_t), sizeof(uint32_t)); \
+ fields[member_idx].name = ralloc_asprintf(nir, #field);                                                         \
+ fields[member_idx].offset = offsetof(struct zink_gfx_push_constant, field);
+ 
+@@ -107,6 +108,8 @@
+    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN, line_stipple_pattern);
+    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_VIEWPORT_SCALE, viewport_scale);
+    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_LINE_WIDTH, line_width);
++   PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_BLEND_CONSTANTS, blend_constants);
++   PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_ORDERED_IDS, ordered_ids);
+ 
+    pushconst = nir_variable_create(nir, nir_var_mem_push_const,
+                                    glsl_struct_type(fields, ZINK_GFX_PUSHCONST_MAX, "struct", false),
+@@ -153,6 +156,30 @@
+                                      nir_metadata_dominance, NULL);
+ }
+ 
++
++/* Vulkan indexes the actual instance attributes using firstInstance. For a
++ * split draw the GLSL base remains the original first instance. The fragment
++ * shader likewise sees the primitive number from the unsplit list. */
++static bool
++lower_ordered_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   bool vertex = b->shader->info.stage == MESA_SHADER_VERTEX;
++   if (vertex) {
++      if (intr->intrinsic != nir_intrinsic_load_base_instance)
++         return false;
++   } else if (intr->intrinsic != nir_intrinsic_load_primitive_id) {
++      if (intr->intrinsic != nir_intrinsic_load_deref)
++         return false;
++      nir_variable *var = nir_intrinsic_get_var(intr, 0);
++      if (!var || var->data.mode != nir_var_shader_in || var->data.location != VARYING_SLOT_PRIMITIVE_ID)
++         return false;
++   }
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *ids = nir_load_push_constant_zink(b, 2, 32, nir_imm_int(b, ZINK_GFX_PUSHCONST_ORDERED_IDS));
++   nir_def_rewrite_uses(&intr->def, nir_channel(b, ids, vertex ? 0 : 1));
++   return true;
++}
+ 
+ static bool
+ lower_drawid_instr(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+@@ -952,17 +979,11 @@
+    if (!state.pos_out)
+       return false;
+ 
+-   unsigned location = 0;
+-   nir_foreach_shader_in_variable(var, shader) {
+-     if (var->data.driver_location >= location)
+-         location = var->data.driver_location + 1;
+-   }
+-
+    state.line_coord_out =
+       nir_variable_create(shader, nir_var_shader_out, glsl_vec4_type(),
+                           "__line_coord");
+    state.line_coord_out->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+-   state.line_coord_out->data.driver_location = location;
++   state.line_coord_out->data.driver_location = shader->num_outputs;
+    state.line_coord_out->data.location = MAX2(util_last_bit64(shader->info.outputs_written), VARYING_SLOT_VAR0);
+    shader->info.outputs_written |= BITFIELD64_BIT(state.line_coord_out->data.location);
+    shader->num_outputs++;
+@@ -1016,7 +1037,14 @@
+       nir_store_var(&b, stipple_pattern, pattern, 1);
+    }
+ 
++   unsigned location = shader->num_inputs;
+    nir_lower_aaline_fs(shader, &dummy, stipple_counter, stipple_pattern);
++   nir_variable *coord = NULL;
++   nir_foreach_shader_in_variable(input, shader)
++      coord = input;
++   assert(coord);
++   coord->data.driver_location = location;
++   coord->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+    return true;
+ }
+ 
+@@ -1603,10 +1631,16 @@
+  * - load it as an image
+  * - overwrite the previous load
+  */
++struct fbfetch_lowering {
++   nir_variable *image;
++   bool ms;
++};
++
+ static bool
+ lower_fbfetch_instr(nir_builder *b, nir_instr *instr, void *data)
+ {
+-   bool ms = data != NULL;
++   struct fbfetch_lowering *lowering = data;
++   bool ms = lowering->ms;
+    if (instr->type != nir_instr_type_intrinsic)
+       return false;
+    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+@@ -1616,20 +1650,19 @@
+    if (!var->data.fb_fetch_output)
+       return false;
+    b->cursor = nir_after_instr(instr);
+-   nir_variable *fbfetch = nir_variable_clone(var, b->shader);
+-   /* If Dim is SubpassData, ... Image Format must be Unknown
+-    * - SPIRV OpTypeImage specification
+-    */
+-   fbfetch->data.image.format = 0;
+-   fbfetch->data.index = 0; /* fix this if more than 1 fbfetch target is supported */
+-   fbfetch->data.mode = nir_var_uniform;
+-   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
+-   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
+-   fbfetch->data.sample = ms;
+-   enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
+-   fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
+-   nir_shader_add_variable(b->shader, fbfetch);
+-   nir_def *deref = &nir_build_deref_var(b, fbfetch)->def;
++   if (!lowering->image) {
++      nir_variable *fbfetch = nir_variable_clone(var, b->shader);
++      fbfetch->data.image.format = 0; /* The attachment determines the format. */
++      fbfetch->data.index = 0;
++      fbfetch->data.mode = nir_var_uniform;
++      fbfetch->data.binding = ZINK_FBFETCH_BINDING;
++      fbfetch->data.sample = ms;
++      enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
++      fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
++      nir_shader_add_variable(b->shader, fbfetch);
++      lowering->image = fbfetch;
++   }
++   nir_def *deref = &nir_build_deref_var(b, lowering->image)->def;
+    nir_def *sample = ms ? nir_load_sample_id(b) : nir_undef(b, 1, 32);
+    nir_def *load = nir_image_deref_load(b, 4, 32, deref, nir_imm_vec4(b, 0, 0, 0, 1), sample, nir_imm_int(b, 0));
+    nir_def_rewrite_uses(&intr->def, load);
+@@ -1648,7 +1681,8 @@
+    assert(*fbfetch);
+    if (!*fbfetch)
+       return false;
+-   return nir_shader_instructions_pass(shader, lower_fbfetch_instr, nir_metadata_dominance, (void*)ms);
++   struct fbfetch_lowering lowering = { .ms = ms };
++   return nir_shader_instructions_pass(shader, lower_fbfetch_instr, nir_metadata_dominance, &lowering);
+ }
+ 
+ /*
+@@ -2935,6 +2969,11 @@
+       }
+       if (consumer->info.stage == MESA_SHADER_FRAGMENT && screen->driver_compiler_workarounds.needs_sanitised_layer)
+          do_fixup |= clamp_layer_output(producer, consumer, &io.reserved);
++      /* Line emulation adds varyings after linking. Count only assigned
++       * locations, excluding builtins, and start both stages at the same
++       * free slot even when the fragment shader ignores some GS outputs. */
++      if (producer->info.stage == MESA_SHADER_GEOMETRY && consumer->info.stage == MESA_SHADER_FRAGMENT)
++         producer->num_outputs = consumer->num_inputs = io.reserved;
+    }
+    nir_shader_gather_info(producer, nir_shader_get_entrypoint(producer));
+    if (producer->info.io_lowered && consumer->info.io_lowered) {
+@@ -3619,6 +3658,123 @@
+                                        (void*)&state);
+ }
+ 
++/* For ordinary filtered reads, the border contribution is linear even
++ * at corners and across mip levels. Use the same coordinates, gradients
++ * and source view for both reads so the hardware selects identical taps.
++ * The difference between white and transparent black gives the weight
++ * of border taps. This does not apply to depth comparisons or min/max.
++ */
++static bool
++border_sampler(const struct glsl_type *type)
++{
++   if (!glsl_type_is_sampler(type) || glsl_type_is_bare_sampler(type) ||
++       glsl_sampler_type_is_shadow(type))
++      return false;
++   switch (glsl_get_sampler_dim(type)) {
++   case GLSL_SAMPLER_DIM_1D:
++   case GLSL_SAMPLER_DIM_2D:
++   case GLSL_SAMPLER_DIM_3D:
++   case GLSL_SAMPLER_DIM_RECT:
++      return true;
++   default:
++      return false;
++   }
++}
++
++struct border_state {
++   const struct zink_border_key *key;
++   nir_variable *white[PIPE_MAX_SAMPLERS];
++};
++
++static bool
++lower_border_instr(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (instr->type != nir_instr_type_tex)
++      return false;
++   nir_tex_instr *tex = nir_instr_as_tex(instr);
++   if (tex->is_shadow || tex->is_sparse || tex->def.bit_size != 32 || tex->def.num_components != 4)
++      return false;
++   switch (tex->op) {
++   case nir_texop_tex:
++   case nir_texop_txb:
++   case nir_texop_txl:
++   case nir_texop_txd:
++   case nir_texop_tg4:
++      break;
++   default:
++      return false;
++   }
++
++   struct border_state *state = data;
++   int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++   int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
++   if (t < 0)
++      return false;
++   nir_deref_instr *deref = nir_src_as_deref(tex->src[t].src);
++   nir_variable *var = nir_deref_instr_get_variable(deref);
++   if (!var || var->data.bindless || !border_sampler(glsl_without_array(var->type)) ||
++       (s >= 0 && nir_deref_instr_get_variable(nir_src_as_deref(tex->src[s].src)) != var))
++      return false;
++   unsigned slot = var->data.driver_location;
++   unsigned count = glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
++   if (slot >= PIPE_MAX_SAMPLERS || !count || count > PIPE_MAX_SAMPLERS - slot)
++      return false;
++   if (deref->deref_type != nir_deref_type_var &&
++       (deref->deref_type != nir_deref_type_array ||
++        nir_deref_instr_parent(deref)->deref_type != nir_deref_type_var))
++      return false;
++   uint32_t mask = (state->key->mask >> slot) & BITFIELD_MASK(count);
++   if (!mask)
++      return false;
++
++   if (!state->white[slot]) {
++      nir_variable *partner = nir_variable_clone(var, b->shader);
++      /* Keep SPIR-V names distinct. Some drivers coalesce identically
++       * named images even when their descriptor bindings differ. */
++      partner->name = ralloc_asprintf(b->shader, "zink.border.%u", var->data.binding);
++      partner->data.binding += ZINK_WHITE_BINDING;
++      partner->data.driver_location += PIPE_MAX_SAMPLERS;
++      nir_shader_add_variable(b->shader, partner);
++      state->white[slot] = partner;
++   }
++   b->cursor = nir_after_instr(instr);
++   nir_deref_instr *white = nir_build_deref_var(b, state->white[slot]);
++   nir_def *index = NULL;
++   if (deref->deref_type == nir_deref_type_array) {
++      white = nir_build_deref_follower(b, white, deref);
++      index = deref->arr.index.ssa;
++   }
++   nir_tex_instr *sample = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
++   nir_builder_instr_insert(b, &sample->instr);
++   nir_src_rewrite(&sample->src[t].src, &white->def);
++   if (s >= 0)
++      nir_src_rewrite(&sample->src[s].src, &white->def);
++
++   nir_def *color = nir_imm_zero(b, 4, 32);
++   u_foreach_bit(i, mask) {
++      const uint32_t *c = state->key->value[slot + i];
++      nir_def *value = nir_imm_ivec4(b, c[0], c[1], c[2], c[3]);
++      if (tex->op == nir_texop_tg4)
++         value = nir_replicate(b, nir_channel(b, value, tex->component), 4);
++      color = index ? nir_bcsel(b, nir_ieq_imm(b, index, i), value, color) : value;
++   }
++   nir_def *base = &tex->def;
++   nir_def *result;
++   if (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float)
++      result = nir_fadd(b, base, nir_fmul(b, nir_fsub(b, &sample->def, base), color));
++   else
++      result = nir_iadd(b, base, nir_imul(b, nir_isub(b, &sample->def, base), color));
++   nir_def_rewrite_uses_after(base, result, result->parent_instr);
++   return true;
++}
++
++static bool
++lower_border(nir_shader *nir, const struct zink_border_key *key)
++{
++   struct border_state state = { .key = key };
++   return nir_shader_instructions_pass(nir, lower_border_instr, nir_metadata_control_flow, &state);
++}
++
+ static bool
+ invert_point_coord_instr(nir_builder *b, nir_intrinsic_instr *intr,
+                          void *data)
+@@ -3882,6 +4038,19 @@
+ compile_module(struct zink_screen *screen, struct zink_shader *zs, nir_shader *nir, bool can_shobj, struct zink_program *pg)
+ {
+    struct zink_shader_info *sinfo = &zs->sinfo;
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && !screen->info.feats.features.dualSrcBlend) {
++      bool dropped = false;
++      nir_foreach_shader_out_variable(var, nir) {
++         if (var->data.index == 1) {
++            var->data.mode = nir_var_shader_temp;
++            dropped = true;
++         }
++      }
++      if (dropped) {
++         nir_fixup_deref_modes(nir);
++         NIR_PASS_V(nir, nir_remove_dead_variables, nir_var_shader_temp, NULL);
++      }
++   }
+    prune_io(nir);
+ 
+    NIR_PASS_V(nir, nir_convert_from_ssa, true, false);
+@@ -3928,6 +4097,95 @@
+    return true;
+ }
+ 
++static void
++lower_dual_blend_output(nir_shader *nir, const struct zink_dual_blend_key *key)
++{
++   nir_variable *outputs[2][4] = {0};
++   unsigned components[2][4] = {0};
++   bool writes_primary = false;
++   nir_foreach_shader_out_variable(var, nir) {
++      if (var->data.location != FRAG_RESULT_DATA0 && var->data.location != FRAG_RESULT_COLOR)
++         continue;
++      unsigned index = var->data.index;
++      unsigned first = var->data.location_frac;
++      unsigned count = glsl_get_vector_elements(glsl_without_array(var->type));
++      if (index > 1 || first + count > 4)
++         continue;
++      outputs[index][first] = var;
++      components[index][first] = count;
++      writes_primary |= index == 0;
++   }
++   if (!writes_primary)
++      return;
++
++   NIR_PASS_V(nir, nir_lower_returns);
++   nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
++   nir_def *colors[2];
++   for (unsigned i = 0; i < 2; i++) {
++      nir_def *channels[4];
++      for (unsigned c = 0; c < 4; ++c)
++         channels[c] = nir_undef(&b, 1, 32);
++      for (unsigned c = 0; c < 4; ++c) {
++         nir_variable *var = outputs[i][c];
++         if (!var)
++            continue;
++         var->data.mode = nir_var_shader_temp;
++         nir_deref_instr *deref = nir_build_deref_var(&b, var);
++         while (glsl_type_is_array(deref->type))
++            deref = nir_build_deref_array_imm(&b, deref, 0);
++         nir_def *source = nir_load_deref(&b, deref);
++         source = nir_f2f32(&b, source);
++         for (unsigned j = 0; j < components[i][c]; ++j)
++            channels[c + j] = nir_channel(&b, source, j);
++      }
++      colors[i] = nir_vec4(&b, channels[0], channels[1], channels[2], channels[3]);
++   }
++   nir_fixup_deref_modes(nir);
++
++   bool ms = key->samples > 1;
++   nir_def *sample = ms ? nir_load_sample_id(&b) : nir_undef(&b, 1, 32);
++   if (ms && key->alpha_to_coverage) {
++      nir_def *alpha = nir_fsat(&b, nir_channel(&b, colors[0], 3));
++      nir_def *count = nir_f2u32(&b, nir_fround_even(&b, nir_fmul_imm(&b, alpha, key->samples)));
++      nir_def *coverage = nir_bcsel(&b, nir_ult(&b, sample, count), nir_imm_int(&b, -1), nir_imm_int(&b, 0));
++      nir_variable *original = nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK);
++      if (original) {
++         original->data.mode = nir_var_shader_temp;
++         nir_fixup_deref_modes(nir);
++         coverage = nir_iand(&b, coverage, nir_load_var(&b, original));
++      }
++      nir_variable *mask = nir_variable_create(nir, nir_var_shader_out, glsl_int_type(), "dual_blend_coverage");
++      mask->data.location = FRAG_RESULT_SAMPLE_MASK;
++      nir_store_var(&b, mask, coverage, 1);
++      nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
++   }
++   if (ms && key->alpha_to_one)
++      for (unsigned i = 0; i < 2; ++i)
++         colors[i] = nir_vector_insert_imm(&b, colors[i], nir_imm_float(&b, 1.0f), 3);
++
++   enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
++   nir_variable *attachment = nir_variable_create(nir, nir_var_uniform,
++                                                  glsl_image_type(dim, false, GLSL_TYPE_FLOAT), "dual_blend_attachment");
++   attachment->data.fb_fetch_output = true;
++   attachment->data.binding = ZINK_FBFETCH_BINDING;
++   attachment->data.sample = ms;
++   nir_def *dest = nir_image_deref_load(&b, 4, 32, &nir_build_deref_var(&b, attachment)->def,
++                                      nir_imm_vec4(&b, 0, 0, 0, 0), sample, nir_imm_int(&b, 0));
++   nir_def *constant = nir_load_push_constant_zink(&b, 4, 32, nir_imm_int(&b, ZINK_GFX_PUSHCONST_BLEND_CONSTANTS));
++   const nir_lower_blend_rt rt = {
++      .rgb = {key->rt.rgb_func, key->rt.rgb_src_factor, key->rt.rgb_dst_factor},
++      .alpha = {key->rt.alpha_func, key->rt.alpha_src_factor, key->rt.alpha_dst_factor},
++      .colormask = key->rt.colormask,
++   };
++   nir_def *color = nir_build_blend_color(&b, &rt, key->format, colors[0], colors[1], dest, constant);
++   nir_variable *out = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "dual_blend_color");
++   out->data.location = FRAG_RESULT_DATA0;
++   nir_store_var(&b, out, color, 0xf);
++   nir->info.fs.uses_fbfetch_output = true;
++   nir->info.fs.uses_sample_shading |= ms;
++   nir_metadata_preserve(nir_shader_get_entrypoint(nir), nir_metadata_none);
++}
++
+ struct zink_shader_object
+ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shader *zs,
+                     nir_shader *nir, const struct zink_shader_key *key, const void *extra_data, struct zink_program *pg)
+@@ -3937,6 +4195,10 @@
+ 
+    NIR_PASS_V(nir, add_derefs);
+    NIR_PASS_V(nir, nir_lower_fragcolor, nir->info.fs.color_is_dual_source ? 1 : 8);
++   if (key && ((nir->info.stage == MESA_SHADER_VERTEX && zink_vs_key_base(key)->ordered_base) ||
++               (nir->info.stage == MESA_SHADER_FRAGMENT && zink_fs_key_base(key)->ordered_primitive)))
++      nir_shader_intrinsics_pass(nir, lower_ordered_id, nir_metadata_dominance, NULL);
++
+    if (key) {
+       if (key->inline_uniforms) {
+          NIR_PASS_V(nir, nir_inline_uniforms,
+@@ -4097,10 +4359,18 @@
+          assert(extra_data);
+          NIR_PASS(need_optimize, nir, lower_zs_swizzle_tex, extra_data, false);
+       }
++      if (screen->emulate_border && key->base.border.mask)
++         NIR_PASS(need_optimize, nir, lower_border, &key->base.border);
+       if (key->base.nonseamless_cube_mask) {
+          NIR_PASS_V(nir, zink_lower_cubemap_to_array, key->base.nonseamless_cube_mask);
+          need_optimize = true;
+       }
++   }
++   if (key && !screen->optimal_keys && nir->info.stage == MESA_SHADER_FRAGMENT &&
++       (screen->info.have_EXT_shader_tile_image || zs->fs.dual_input) &&
++       !screen->info.feats.features.dualSrcBlend && zink_fs_key(key)->dual_blend.rt.blend_enable) {
++      lower_dual_blend_output(nir, &zink_fs_key(key)->dual_blend);
++      need_optimize = true;
+    }
+    if (screen->driconf.inline_uniforms) {
+       NIR_PASS_V(nir, nir_lower_io_to_scalar, nir_var_mem_global | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_shared, NULL, NULL);
+@@ -5461,7 +5731,8 @@
+ 
+ /* for a given mode, generate variables */
+ static void
+-rework_io_vars(nir_shader *nir, nir_variable_mode mode, struct zink_shader *zs)
++rework_io_vars(nir_shader *nir, nir_variable_mode mode, struct zink_shader *zs,
++               bool arm_proprietary)
+ {
+    assert(mode == nir_var_shader_out || mode == nir_var_shader_in);
+    assert(util_bitcount(mode) == 1);
+@@ -5529,6 +5800,21 @@
+          };
+          create_io_var(nir, &ris);
+          inputs_read &= ~BITFIELD64_BIT(slot);
++      }
++      /* Maleoon can read the wrong components when a vertex attribute is
++       * split into several variables at the same Vulkan location. */
++      if (arm_proprietary) {
++         u_foreach_bit64(slot, inputs_read) {
++            struct rework_io_state ris = scan_io_var_slot(nir, mode, slot, false);
++            if (ris.bit_size != 32 || ris.array_size ||
++                (!ris.ignored_component_mask && (ris.component_mask & 1)))
++               continue;
++
++            unsigned used = ris.component_mask | ris.ignored_component_mask;
++            ris.component_mask = BITFIELD_MASK(util_last_bit(used));
++            create_io_var(nir, &ris);
++            inputs_read &= ~BITFIELD64_BIT(slot);
++         }
+       }
+       /* the rest of the inputs can be generated normally */
+       loop_io_var_mask(nir, mode, false, false, inputs_read);
+@@ -5596,6 +5882,12 @@
+          ris.type = nir_type_float32;
+          break;
+       default:
++         /* Match the full vec4 used by the compatibility vertex shader.
++          * A fragment shader may read only xy and the projective w. */
++         if (arm_proprietary && slot >= VARYING_SLOT_TEX0 && slot <= VARYING_SLOT_TEX7) {
++            max_components = 4;
++            ris.type = nir_type_float32;
++         }
+          break;
+       }
+       if (!max_components)
+@@ -6215,8 +6507,9 @@
+    NIR_PASS_V(nir, nir_opt_vectorize, NULL, NULL);
+    NIR_PASS_V(nir, trivial_revectorize);
+    if (nir->info.io_lowered) {
+-      rework_io_vars(nir, nir_var_shader_in, zs);
+-      rework_io_vars(nir, nir_var_shader_out, zs);
++      const bool arm_proprietary = zink_driverid(screen) == VK_DRIVER_ID_ARM_PROPRIETARY;
++      rework_io_vars(nir, nir_var_shader_in, zs, arm_proprietary);
++      rework_io_vars(nir, nir_var_shader_out, zs, arm_proprietary);
+       nir_sort_variables_by_location(nir, nir_var_shader_in);
+       nir_sort_variables_by_location(nir, nir_var_shader_out);
+    }
+@@ -6359,6 +6652,13 @@
+                else
+                   zs->bindings[ztype][zs->num_bindings[ztype]].size = 1;
+                zs->num_bindings[ztype]++;
++               if (screen->emulate_border && vktype == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
++                   border_sampler(type) && var->data.driver_location < PIPE_MAX_SAMPLERS) {
++                  unsigned q = zs->num_bindings[ztype]++;
++                  zs->bindings[ztype][q] = zs->bindings[ztype][q - 1];
++                  zs->bindings[ztype][q].index += PIPE_MAX_SAMPLERS;
++                  zs->bindings[ztype][q].binding += ZINK_WHITE_BINDING;
++               }
+             } else if (var->data.mode == nir_var_uniform) {
+                /* this is a dead uniform */
+                var->data.mode = 0;
+@@ -6383,6 +6683,13 @@
+       update_so_info(zs, nir, nir->info.outputs_written, have_psiz);
+    zink_shader_serialize_blob(nir, &zs->blob);
+    memcpy(&zs->info, &nir->info, sizeof(nir->info));
++   /* The blend key adds the subpass load after deserialization. Keep it
++    * out of the original NIR, but retain the descriptor and render-pass
++    * requirements when the background job refreshes the shader info. */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && zs->fs.dual_input) {
++      zs->info.fs.uses_fbfetch_output = true;
++      zs->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
++   }
+ }
+ 
+ char *
+--- a/src/gallium/drivers/zink/zink_query.c
++++ b/src/gallium/drivers/zink/zink_query.c
+@@ -1494,31 +1494,31 @@
+ zink_get_timestamp(struct pipe_screen *pscreen)
+ {
+    struct zink_screen *screen = zink_screen(pscreen);
+-   uint64_t timestamp, deviation;
+    if (screen->info.have_EXT_calibrated_timestamps) {
+       VkCalibratedTimestampInfoEXT cti = {0};
+       cti.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+       cti.timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
++      uint64_t timestamp, deviation;
+       VkResult result = VKSCR(GetCalibratedTimestampsEXT)(screen->dev, 1, &cti, &timestamp, &deviation);
+-      if (result != VK_SUCCESS) {
+-         mesa_loge("ZINK: vkGetCalibratedTimestampsEXT failed (%s)", vk_Result_to_str(result));
+-      }
+-   } else {
+-      zink_screen_lock_context(screen);
+-      struct pipe_context *pctx = &screen->copy_context->base;
+-      struct pipe_query *pquery = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+-      if (!pquery)
+-         return 0;
+-      union pipe_query_result result = {0};
+-      pctx->begin_query(pctx, pquery);
+-      pctx->end_query(pctx, pquery);
+-      pctx->get_query_result(pctx, pquery, true, &result);
+-      pctx->destroy_query(pctx, pquery);
+-      zink_screen_unlock_context(screen);
+-      timestamp = result.u64;
+-   }
+-   timestamp_to_nanoseconds(screen, &timestamp);
+-   return timestamp;
++      if (result == VK_SUCCESS) {
++         timestamp_to_nanoseconds(screen, &timestamp);
++         return timestamp;
++      }
++      mesa_loge("ZINK: vkGetCalibratedTimestampsEXT failed (%s)", vk_Result_to_str(result));
++   }
++
++   zink_screen_lock_context(screen);
++   struct pipe_context *pctx = &screen->copy_context->base;
++   struct pipe_query *query = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
++   union pipe_query_result result = {0};
++   if (query) {
++      if (pctx->begin_query(pctx, query) && pctx->end_query(pctx, query))
++         pctx->get_query_result(pctx, query, true, &result);
++      pctx->destroy_query(pctx, query);
++   }
++   zink_screen_unlock_context(screen);
++   /* Gallium query results are already in nanoseconds. */
++   return result.u64;
+ }
+ 
+ void
+--- a/src/gallium/drivers/zink/zink_device_info.py
++++ b/src/gallium/drivers/zink/zink_device_info.py
+@@ -198,6 +198,12 @@
+     Extension("VK_KHR_dynamic_rendering",
+               alias="dynamic_render",
+               features=True),
++    Extension("VK_EXT_shader_tile_image",
++              alias="tile_image",
++              features=True,
++              properties=True,
++              conditions=["info->have_KHR_dynamic_rendering", "info->feats.features.sampleRateShading",
++                          "$feats.shaderTileImageColorReadAccess", "$props.shaderTileImageCoherentReadAccelerated"]),
+     Extension("VK_KHR_dynamic_rendering_local_read",
+               alias="drlr",
+               features=True),
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -807,7 +807,13 @@
+ #else
+    caps->fbfetch = 1;
+ #endif
+-   caps->fbfetch_coherent = screen->info.have_EXT_rasterization_order_attachment_access;
++   /* Without hardware ordering, draw_ordered inserts a by-region barrier
++    * between primitives. Multisample inputs require per-sample shading. */
++   caps->fbfetch_coherent = screen->info.have_EXT_rasterization_order_attachment_access ||
++                            screen->info.have_EXT_shader_tile_image ||
++                            (caps->fbfetch && screen->info.feats.features.sampleRateShading &&
++                             screen->info.props.limits.maxPerStageDescriptorInputAttachments &&
++                             screen->info.props.limits.maxDescriptorSetInputAttachments);
+ 
+    caps->memobj =
+       screen->instance_info->have_KHR_external_memory_capabilities &&
+@@ -915,7 +921,8 @@
+ 
+    caps->max_dual_source_render_targets =
+       screen->info.feats.features.dualSrcBlend ?
+-      screen->info.props.limits.maxFragmentDualSrcAttachments : 0;
++      screen->info.props.limits.maxFragmentDualSrcAttachments :
++      (caps->fbfetch_coherent ? 1 : 0);
+ 
+    caps->max_render_targets = screen->info.props.limits.maxColorAttachments;
+ 
+@@ -3114,7 +3121,18 @@
+    /* assume that anyone who knows enough to enable optimal_keys on turnip doesn't care about missing line stipple */
+    if (zink_debug & ZINK_DEBUG_OPTIMAL_KEYS && zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP)
+       zink_debug |= ZINK_DEBUG_QUIET;
+-   screen->optimal_keys = !screen->need_decompose_attrs &&
++   /* The descriptor layout is shared across the shader's variants. A stage
++    * must fit a second filtered read for every regular sampler it can bind. */
++   const VkPhysicalDeviceLimits *limits = &screen->info.props.limits;
++   const unsigned per_stage = 2 * PIPE_MAX_SAMPLERS;
++   screen->emulate_border = (!screen->info.have_EXT_custom_border_color ||
++                             !screen->info.border_color_feats.customBorderColorWithoutFormat) &&
++                            limits->maxPerStageResources >= per_stage &&
++                            limits->maxPerStageDescriptorSamplers >= per_stage &&
++                            limits->maxPerStageDescriptorSampledImages >= per_stage &&
++                            limits->maxDescriptorSetSamplers >= per_stage * ZINK_GFX_SHADER_COUNT &&
++                            limits->maxDescriptorSetSampledImages >= per_stage * ZINK_GFX_SHADER_COUNT;
++   screen->optimal_keys = !screen->emulate_border && !screen->need_decompose_attrs &&
+                           screen->info.have_EXT_non_seamless_cube_map &&
+                           screen->info.have_EXT_provoking_vertex &&
+                           !screen->driconf.inline_uniforms &&
+@@ -3152,6 +3170,9 @@
+    }
+    if (zink_debug & ZINK_DEBUG_OPTIMAL_KEYS)
+       screen->optimal_keys = true;
++   /* Color and blend state specialize individual shader variants. */
++   if (!screen->info.feats.features.dualSrcBlend || screen->emulate_border)
++      screen->optimal_keys = false;
+    if (!screen->optimal_keys)
+       screen->info.have_EXT_graphics_pipeline_library = false;
+ 
+@@ -3272,6 +3293,53 @@
+    return "v2024-08-08-00";
+ }
+ 
++#ifdef __OHOS__
++/* Some OHOS drivers expose dualSrcBlend only to instances labelled "mesa
++ * zink", but ignore source 1 when blending. Check the same physical device
++ * without the engine profile before selecting the native path. A separate
++ * instance preserves the profile's working features (e.g. instance divisors).
++ */
++static void
++check_dual_source(struct zink_screen *screen)
++{
++   if (!screen->info.feats.features.dualSrcBlend || screen->vk_version < VK_API_VERSION_1_1)
++      return;
++   PFN_vkGetInstanceProcAddr get = screen->vk_GetInstanceProcAddr;
++   PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(VK_NULL_HANDLE, "vkCreateInstance");
++   VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = screen->vk_version };
++   VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
++   VkInstance instance = VK_NULL_HANDLE;
++   if (!create || create(&ci, NULL, &instance) != VK_SUCCESS)
++      return;
++
++   PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices)get(instance, "vkEnumeratePhysicalDevices");
++   PFN_vkGetPhysicalDeviceProperties2 properties = (PFN_vkGetPhysicalDeviceProperties2)get(instance, "vkGetPhysicalDeviceProperties2");
++   PFN_vkGetPhysicalDeviceFeatures features = (PFN_vkGetPhysicalDeviceFeatures)get(instance, "vkGetPhysicalDeviceFeatures");
++   PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)get(instance, "vkDestroyInstance");
++   char uuid[VK_UUID_SIZE];
++   zink_get_device_uuid(&screen->base, uuid);
++   uint32_t count = 0;
++   if (enumerate && features && properties && enumerate(instance, &count, NULL) == VK_SUCCESS && count) {
++      VkPhysicalDevice *devices = calloc(count, sizeof(*devices));
++      if (devices && enumerate(instance, &count, devices) == VK_SUCCESS) {
++         for (uint32_t i = 0; i < count; i++) {
++            VkPhysicalDeviceIDProperties id = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
++            VkPhysicalDeviceProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id };
++            properties(devices[i], &props);
++            if (memcmp(uuid, id.deviceUUID, VK_UUID_SIZE))
++               continue;
++            VkPhysicalDeviceFeatures base;
++            features(devices[i], &base);
++            screen->info.feats.features.dualSrcBlend &= base.dualSrcBlend;
++            break;
++         }
++      }
++      free(devices);
++   }
++   destroy(instance, NULL);
++}
++#endif
++
+ static struct zink_screen *
+ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev_major, int64_t dev_minor, uint64_t adapter_luid)
+ {
+@@ -3391,7 +3459,9 @@
+       goto fail;
+    }
+ 
+-   screen->info.feats.features.geometryShader = false;
++#ifdef __OHOS__
++   check_dual_source(screen);
++#endif
+ 
+    if (zink_set_driver_strings(screen)) {
+       mesa_loge("ZINK: failed to set driver strings\n");
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -78,6 +78,8 @@
+ 
+ /* enum zink_descriptor_type */
+ #define ZINK_MAX_DESCRIPTOR_SETS 6
++/* White-border partners come after all regular and compact image bindings. */
++#define ZINK_WHITE_BINDING (ZINK_GFX_SHADER_COUNT * (PIPE_MAX_SAMPLERS + ZINK_MAX_SHADER_IMAGES))
+ #define ZINK_MAX_DESCRIPTORS_PER_TYPE (32 * ZINK_GFX_SHADER_COUNT)
+ /* Descriptor size reported by lavapipe. */
+ #define ZINK_FBFETCH_DESCRIPTOR_SIZE 280
+@@ -365,6 +367,9 @@
+    uint8_t enables;
+ 
+    bool dual_src_blend;
++   struct pipe_rt_blend_state dual_blend;
++   bool dual_alpha_to_coverage;
++   bool dual_alpha_to_one;
+ };
+ 
+ struct zink_depth_stencil_alpha_hw_state {
+@@ -840,6 +845,8 @@
+           */
+          uint32_t legacy_shadow_mask;
+          nir_variable *fbfetch; //for fs output
++         bool tile_fbfetch;
++         bool dual_input;
+       } fs;
+    };
+ };
+@@ -957,6 +964,8 @@
+    uint32_t line_stipple_pattern;
+    float viewport_scale[2];
+    float line_width;
++   float blend_constants[4];
++   unsigned ordered_ids[2];
+ };
+ 
+ /* The order of the enums MUST match the order of the zink_gfx_push_constant
+@@ -971,6 +980,8 @@
+    ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN,
+    ZINK_GFX_PUSHCONST_VIEWPORT_SCALE,
+    ZINK_GFX_PUSHCONST_LINE_WIDTH,
++   ZINK_GFX_PUSHCONST_BLEND_CONSTANTS,
++   ZINK_GFX_PUSHCONST_ORDERED_IDS,
+    ZINK_GFX_PUSHCONST_MAX
+ };
+ 
+@@ -984,10 +995,11 @@
+    bool shobj;
+    bool default_variant;
+    bool has_nonseamless;
++   bool has_border;
+    bool needs_zs_shader_swizzle;
+    uint8_t num_uniforms;
+    uint8_t key_size;
+-   uint8_t key[0]; /* | key | uniforms | zs shader swizzle | */
++   uint8_t key[0]; /* | key | nonseamless | uniforms | border | zs shader swizzle | */
+ };
+ 
+ struct zink_program {
+@@ -1475,6 +1487,7 @@
+    struct nir_shader_compiler_options nir_options;
+ 
+    bool optimal_keys;
++   bool emulate_border;
+    bool have_full_ds3;
+    bool have_X8_D24_UNORM_PACK32;
+    bool have_D24_UNORM_S8_UINT;
+@@ -1663,6 +1676,8 @@
+ struct zink_sampler_state {
+    VkSampler sampler;
+    VkSampler sampler_clamped;
++   VkSampler white_border;
++   union pipe_color_union border;
+    bool custom_border_color;
+    bool emulate_nonseamless;
+ };
+@@ -1949,7 +1964,7 @@
+       uint8_t num_ssbos[MESA_SHADER_STAGES];
+       struct util_dynarray global_bindings;
+ 
+-      VkDescriptorImageInfo textures[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
++      VkDescriptorImageInfo textures[MESA_SHADER_STAGES][2 * PIPE_MAX_SAMPLERS];
+       uint32_t emulate_nonseamless[MESA_SHADER_STAGES];
+       uint32_t cubes[MESA_SHADER_STAGES];
+       uint8_t num_samplers[MESA_SHADER_STAGES];
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -440,6 +440,7 @@
+    ASSERTED struct zink_context *zink = zink_context(pctx);
+    bool need_custom = false;
+    bool need_clamped_border_color = false;
++   bool emulate_border = false;
+    VkSamplerCreateInfo sci = {0};
+    VkSamplerCustomBorderColorCreateInfoEXT cbci = {0};
+    VkSamplerCustomBorderColorCreateInfoEXT cbci_clamped = {0};
+@@ -570,8 +571,11 @@
+          sci.pNext = &cbci;
+          UNUSED uint32_t check = p_atomic_inc_return(&screen->cur_custom_border_color_samplers);
+          assert(check <= screen->info.border_color_props.maxCustomBorderColorSamplers);
+-      } else
+-         sci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK; // TODO with custom shader if we're super interested?
++      } else {
++         /* Depth comparisons are not linear in the border value. */
++         emulate_border = screen->emulate_border && !sci.compareEnable && !state->reduction_mode;
++         sci.borderColor = is_integer ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
++      }
+    }
+ 
+    if (state->max_anisotropy > 1) {
+@@ -599,7 +603,18 @@
+          return NULL;
+       }
+    }
+-   sampler->custom_border_color = need_custom;
++   sampler->custom_border_color = sci.borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT ||
++                                  sci.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
++   if (emulate_border) {
++      sci.borderColor = is_integer ? VK_BORDER_COLOR_INT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
++      result = VKSCR(CreateSampler)(screen->dev, &sci, NULL, &sampler->white_border);
++      if (result != VK_SUCCESS) {
++         VKSCR(DestroySampler)(screen->dev, sampler->sampler, NULL);
++         FREE(sampler);
++         return NULL;
++      }
++      sampler->border = state->border_color;
++   }
+    if (!screen->info.have_EXT_non_seamless_cube_map)
+       sampler->emulate_nonseamless = !state->seamless_cube_map;
+ 
+@@ -750,6 +765,57 @@
+    return res;
+ }
+ 
++static void
++update_border_key(struct zink_context *ctx, gl_shader_stage stage, unsigned slot)
++{
++   const struct zink_sampler_state *sampler = ctx->sampler_states[stage][slot];
++   const struct pipe_sampler_view *view = ctx->sampler_views[stage][slot];
++   const bool enabled = sampler && sampler->white_border && view && view->target != PIPE_BUFFER;
++   VkDescriptorImageInfo *pair = &ctx->di.textures[stage][PIPE_MAX_SAMPLERS + slot];
++   *pair = ctx->di.textures[stage][slot];
++   const bool compute = stage == MESA_SHADER_COMPUTE;
++   const uint32_t bit = BITFIELD_BIT(slot);
++   const struct zink_shader_key_base *old = compute ? &ctx->compute_pipeline_state.key.base :
++                                                    zink_get_shader_key_base(ctx, stage);
++   if (!enabled && !(old->border.mask & bit))
++      return;
++
++   union pipe_color_union color = {0};
++   if (enabled) {
++      /* Both reads include the view's swizzle. Supply colors in that order,
++       * clamping before interpolation, not after the final filtered result. */
++      const unsigned swizzle[] = {view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a};
++      const struct util_format_description *desc = util_format_description(view->format);
++      union pipe_color_union clamped = sampler->border;
++      pair->sampler = sampler->white_border;
++      for (unsigned i = 0; i < 4; ++i) {
++         if (util_format_is_unorm(view->format))
++            clamped.f[i] = CLAMP(clamped.f[i], 0, 1);
++         else if (util_format_is_snorm(view->format))
++            clamped.f[i] = CLAMP(clamped.f[i], -1, 1);
++         else if (util_format_is_pure_integer(view->format) && desc->swizzle[i] <= PIPE_SWIZZLE_W &&
++                  desc->channel[desc->swizzle[i]].size < 32)
++            zink_format_clamp_channel_color(desc, &clamped, &sampler->border, i);
++      }
++      for (unsigned i = 0; i < 4; ++i) {
++         if (swizzle[i] <= PIPE_SWIZZLE_W)
++            color.ui[i] = clamped.ui[swizzle[i]];
++      }
++      if ((old->border.mask & bit) && !memcmp(old->border.value[slot], &color, sizeof(color)))
++         return;
++   }
++
++   struct zink_shader_key_base *key = compute ? &ctx->compute_pipeline_state.key.base :
++                                               zink_set_shader_key_base(ctx, stage);
++   if (compute)
++      ctx->compute_dirty = true;
++   if (enabled)
++      key->border.mask |= bit;
++   else
++      key->border.mask &= ~bit;
++   memcpy(key->border.value[slot], &color, sizeof(color));
++}
++
+ ALWAYS_INLINE static struct zink_resource *
+ update_descriptor_state_sampler(struct zink_context *ctx, gl_shader_stage shader, unsigned slot, struct zink_resource *res)
+ {
+@@ -803,6 +869,8 @@
+          ctx->di.t.tbos[shader][slot] = null_bufferview->buffer_view;
+       }
+    }
++   if (screen->emulate_border && shader <= MESA_SHADER_COMPUTE)
++      update_border_key(ctx, shader, slot);
+    return res;
+ }
+ 
+@@ -897,6 +965,8 @@
+       } else {
+          ctx->di.textures[shader][start_slot + i].sampler = VK_NULL_HANDLE;
+       }
++      if (screen->emulate_border && shader <= MESA_SHADER_COMPUTE)
++         update_border_key(ctx, shader, start_slot + i);
+    }
+    ctx->di.num_samplers[shader] = start_slot + num_samplers;
+ }
+@@ -942,6 +1012,8 @@
+    if (bs) {
+       util_dynarray_append(&bs->zombie_samplers, VkSampler,
+                            sampler->sampler);
++      if (sampler->white_border)
++         util_dynarray_append(&bs->zombie_samplers, VkSampler, sampler->white_border);
+       if (sampler->sampler_clamped)
+          util_dynarray_append(&bs->zombie_samplers, VkSampler,
+                               sampler->sampler_clamped);
+@@ -2689,6 +2761,17 @@
+ bool
+ zink_update_fbfetch(struct zink_context *ctx)
+ {
++   if (zink_screen(ctx->base.screen)->info.have_EXT_shader_tile_image) {
++      struct zink_shader *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
++      struct pipe_surface *color = ctx->fb_state.cbufs[0];
++      struct zink_surface *transient = zink_transient_surface(color);
++      bool ms = fs && fs->fs.tile_fbfetch && color &&
++                (color->texture->nr_samples > 1 || color->nr_samples > 1 ||
++                 (transient && transient->base.nr_samples > 1));
++      if (zink_get_fs_base_key(ctx)->fbfetch_ms != ms)
++         zink_set_fs_base_key(ctx)->fbfetch_ms = ms;
++      return false;
++   }
+    const bool had_fbfetch = ctx->di.fbfetch.imageLayout == VK_IMAGE_LAYOUT_GENERAL;
+    if (!ctx->gfx_stages[MESA_SHADER_FRAGMENT] ||
+        !ctx->gfx_stages[MESA_SHADER_FRAGMENT]->info.fs.uses_fbfetch_output) {
+@@ -3145,7 +3228,8 @@
+     * - dynamic rendering doesn't have input attachments
+     */
+    if (!zink_screen(ctx->base.screen)->info.have_KHR_dynamic_rendering ||
+-       (ctx->fbfetch_outputs && !zink_screen(ctx->base.screen)->info.have_KHR_dynamic_rendering_local_read))
++       (ctx->fbfetch_outputs && (!zink_screen(ctx->base.screen)->info.have_KHR_dynamic_rendering_local_read ||
++                                 !zink_screen(ctx->base.screen)->info.have_EXT_rasterization_order_attachment_access)))
+       clear_buffers = zink_begin_render_pass(ctx);
+    else
+       clear_buffers = begin_rendering(ctx, true);
+@@ -3214,8 +3298,10 @@
+    for (unsigned i = 0; find && i < MESA_SHADER_COMPUTE; i++) {
+       u_foreach_bit(slot, res->sampler_binds[i]) {
+          /* only set layout, skip rest of update */
+-         if (ctx->di.descriptor_res[ZINK_DESCRIPTOR_TYPE_SAMPLER_VIEW][i][slot] == res)
++         if (ctx->di.descriptor_res[ZINK_DESCRIPTOR_TYPE_SAMPLER_VIEW][i][slot] == res) {
+             ctx->di.textures[i][slot].imageLayout = zink_descriptor_util_image_layout_eval(ctx, res, false);
++            ctx->di.textures[i][PIPE_MAX_SAMPLERS + slot].imageLayout = ctx->di.textures[i][slot].imageLayout;
++         }
+          find--;
+          if (!find) break;
+       }
+@@ -4166,6 +4252,9 @@
+    if (!ctx->framebuffer || !ctx->framebuffer->state.num_attachments)
+       return;
+ 
++   if (flags == PIPE_TEXTURE_BARRIER_FRAMEBUFFER && zink_screen(pctx->screen)->info.have_EXT_shader_tile_image)
++      return; /* Coherent tile reads already observe previous color writes in raster order. */
++
+    /* if this is a fb barrier, flush all pending clears */
+    if (ctx->rp_clears_enabled && dst == VK_ACCESS_INPUT_ATTACHMENT_READ_BIT)
+       zink_batch_rp(ctx);
+@@ -4207,7 +4296,7 @@
+          ctx->bs->cmdbuf,
+          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+-         0,
++         ctx->fbfetch_outputs ? VK_DEPENDENCY_BY_REGION_BIT : 0,
+          1, &bmb,
+          0, NULL,
+          0, NULL
+@@ -5248,7 +5337,7 @@
+    struct zink_shader *zs = state;
+    info->zsbuf_write_fs |= zs->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) | BITFIELD64_BIT(FRAG_RESULT_STENCIL));
+    /* TODO: if >1 fbfetch attachment is ever supported */
+-   info->cbuf_fbfetch |= zs->info.fs.uses_fbfetch_output ? BITFIELD_BIT(0) : 0;
++   info->cbuf_fbfetch |= zs->info.fs.uses_fbfetch_output && !zs->fs.tile_fbfetch ? BITFIELD_BIT(0) : 0;
+ }
+ 
+ void
+@@ -5537,7 +5626,7 @@
+                update_descriptor_state_ubo_lazy(ctx, i, j, NULL);
+             }
+          }
+-         for (unsigned j = 0; j < ARRAY_SIZE(ctx->di.textures[i]); j++) {
++         for (unsigned j = 0; j < PIPE_MAX_SAMPLERS; j++) {
+             update_descriptor_state_sampler(ctx, i, j, NULL);
+             if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB)
+                ctx->di.db.tbos[i][j].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -62,10 +62,40 @@
+    sprintf(buf, "zink_compute_program");
+ }
+ 
++/* Custom sampler colors vary independently of the shader. Append them
++ * only to variants that actually have a nonstandard border bound. */
++static unsigned
++border_size(const struct zink_shader_key *key)
++{
++   return key->base.border.mask ? sizeof(key->base.border) : 0;
++}
++
++static unsigned
++border_offset(const struct zink_shader_module *zm)
++{
++   return zm->key_size + (zm->has_nonseamless ? sizeof(uint32_t) : 0) + zm->num_uniforms * sizeof(uint32_t);
++}
++
++static void
++store_border_key(struct zink_shader_module *zm, const struct zink_shader_key *key)
++{
++   zm->has_border = !!key->base.border.mask;
++   if (unlikely(zm->has_border))
++      memcpy(zm->key + border_offset(zm), &key->base.border, border_size(key));
++}
++
++static bool
++border_matches(const struct zink_shader_module *zm, const struct zink_shader_key *key)
++{
++   if (zm->has_border != !!key->base.border.mask)
++      return false;
++   return !zm->has_border || !memcmp(zm->key + border_offset(zm), &key->base.border, border_size(key));
++}
++
+ ALWAYS_INLINE static bool
+ shader_key_matches_tcs_nongenerated(const struct zink_shader_module *zm, const struct zink_shader_key *key, unsigned num_uniforms)
+ {
+-   if (zm->num_uniforms != num_uniforms || zm->has_nonseamless != !!key->base.nonseamless_cube_mask ||
++   if (!border_matches(zm, key) || zm->num_uniforms != num_uniforms || zm->has_nonseamless != !!key->base.nonseamless_cube_mask ||
+        zm->needs_zs_shader_swizzle != key->base.needs_zs_shader_swizzle)
+       return false;
+    const uint32_t nonseamless_size = zm->has_nonseamless ? sizeof(uint32_t) : 0;
+@@ -94,14 +124,13 @@
+    }
+    if (zm->needs_zs_shader_swizzle != key->base.needs_zs_shader_swizzle)
+       return false;
+-   return !memcmp(zm->key, key, zm->key_size);
++   return !memcmp(zm->key, key, zm->key_size) && border_matches(zm, key);
+ }
+ 
+ static uint32_t
+ shader_module_hash(const struct zink_shader_module *zm)
+ {
+-   const uint32_t nonseamless_size = zm->has_nonseamless ? sizeof(uint32_t) : 0;
+-   unsigned key_size = zm->key_size + nonseamless_size + zm->num_uniforms * sizeof(uint32_t);
++   unsigned key_size = border_offset(zm) + (zm->has_border ? sizeof(struct zink_border_key) : 0);
+    return _mesa_hash_data(zm->key, key_size);
+ }
+ 
+@@ -141,7 +170,7 @@
+    const bool is_nongenerated_tcs = stage == MESA_SHADER_TESS_CTRL && !zs->non_fs.is_generated;
+    const bool shadow_needs_shader_swizzle = key->base.needs_zs_shader_swizzle ||
+                                             (stage == MESA_SHADER_FRAGMENT && key->key.fs.base.shadow_needs_shader_swizzle);
+-   zm = malloc(sizeof(struct zink_shader_module) + key->size +
++   zm = malloc(sizeof(struct zink_shader_module) + key->size + border_size(key) +
+                (!has_nonseamless ? nonseamless_size : 0) + inline_size * sizeof(uint32_t) +
+                (shadow_needs_shader_swizzle ? sizeof(struct zink_zs_swizzle_key) : 0));
+    if (!zm) {
+@@ -169,21 +198,22 @@
+    }
+    if (!has_nonseamless && nonseamless_size) {
+       /* nonseamless mask gets added to base key if it exists */
+-      memcpy(zm->key + key->size, &key->base.nonseamless_cube_mask, nonseamless_size);
++      memcpy(zm->key + zm->key_size, &key->base.nonseamless_cube_mask, nonseamless_size);
+    }
+    zm->needs_zs_shader_swizzle = shadow_needs_shader_swizzle;
+    zm->has_nonseamless = has_nonseamless ? 0 : !!nonseamless_size;
+    if (inline_size)
+-      memcpy(zm->key + key->size + nonseamless_size, key->base.inlined_uniform_values, inline_size * sizeof(uint32_t));
++      memcpy(zm->key + zm->key_size + nonseamless_size, key->base.inlined_uniform_values, inline_size * sizeof(uint32_t));
++   store_border_key(zm, key);
+    if (stage == MESA_SHADER_TESS_CTRL && zs->non_fs.is_generated)
+       zm->hash = patch_vertices;
+    else
+       zm->hash = shader_module_hash(zm);
+    if (unlikely(shadow_needs_shader_swizzle)) {
+-      memcpy(zm->key + key->size + nonseamless_size + inline_size * sizeof(uint32_t), &ctx->di.zs_swizzle[stage], sizeof(struct zink_zs_swizzle_key));
++      memcpy(zm->key + border_offset(zm) + border_size(key), &ctx->di.zs_swizzle[stage], sizeof(struct zink_zs_swizzle_key));
+       zm->hash ^= _mesa_hash_data(&ctx->di.zs_swizzle[stage], sizeof(struct zink_zs_swizzle_key));
+    }
+-   zm->default_variant = !shadow_needs_shader_swizzle && !inline_size && !util_dynarray_contains(&prog->shader_cache[stage][0][0], void*);
++   zm->default_variant = !zm->has_border && !shadow_needs_shader_swizzle && !inline_size && !util_dynarray_contains(&prog->shader_cache[stage][0][0], void*);
+    if (inline_size)
+       prog->inlined_variant_count[stage]++;
+    util_dynarray_append(&prog->shader_cache[stage][has_nonseamless ? 0 : !!nonseamless_size][!!inline_size], void*, zm);
+@@ -220,7 +250,7 @@
+             continue;
+          if (unlikely(shadow_needs_shader_swizzle)) {
+             /* shadow swizzle data needs a manual compare since it's so fat */
+-            if (memcmp(iter->key + iter->key_size + nonseamless_size + iter->num_uniforms * sizeof(uint32_t),
++            if (memcmp(iter->key + border_offset(iter) + border_size(key),
+                        &ctx->di.zs_swizzle[stage], sizeof(struct zink_zs_swizzle_key)))
+                continue;
+          }
+@@ -885,7 +915,7 @@
+    if (key->base.needs_zs_shader_swizzle)
+       zs_swizzle_size = sizeof(struct zink_zs_swizzle_key);
+ 
+-   if (inline_size || nonseamless_size || zink_cs_key(key)->robust_access || zs_swizzle_size) {
++   if (inline_size || nonseamless_size || zink_cs_key(key)->robust_access || zs_swizzle_size || border_size(key)) {
+       struct util_dynarray *shader_cache = &comp->shader_cache[!!nonseamless_size];
+       unsigned count = util_dynarray_num_elements(shader_cache, struct zink_shader_module *);
+       struct zink_shader_module **pzm = shader_cache->data;
+@@ -897,7 +927,7 @@
+             continue;
+          if (unlikely(zs_swizzle_size)) {
+             /* zs swizzle data needs a manual compare since it's so fat */
+-            if (memcmp(iter->key + iter->key_size + nonseamless_size + inline_size * sizeof(uint32_t),
++            if (memcmp(iter->key + border_offset(iter) + border_size(key),
+                        &ctx->di.zs_swizzle[MESA_SHADER_COMPUTE], zs_swizzle_size))
+                continue;
+          }
+@@ -913,7 +943,7 @@
+    }
+ 
+    if (!zm) {
+-      zm = malloc(sizeof(struct zink_shader_module) + nonseamless_size + inline_size * sizeof(uint32_t) + zs_swizzle_size);
++      zm = malloc(sizeof(struct zink_shader_module) + key->size + border_size(key) + nonseamless_size + inline_size * sizeof(uint32_t) + zs_swizzle_size);
+       if (!zm) {
+          return;
+       }
+@@ -928,13 +958,14 @@
+       memcpy(zm->key, key, key->size);
+       zm->has_nonseamless = !!nonseamless_size;
+       zm->needs_zs_shader_swizzle = !!zs_swizzle_size;
+-      assert(nonseamless_size || inline_size || zink_cs_key(key)->robust_access || zs_swizzle_size);
++      assert(nonseamless_size || inline_size || zink_cs_key(key)->robust_access || zs_swizzle_size || border_size(key));
+       if (nonseamless_size)
+          memcpy(zm->key + zm->key_size, &key->base.nonseamless_cube_mask, nonseamless_size);
+       if (inline_size)
+          memcpy(zm->key + zm->key_size + nonseamless_size, key->base.inlined_uniform_values, inline_size * sizeof(uint32_t));
++      store_border_key(zm, key);
+       if (zs_swizzle_size)
+-         memcpy(zm->key + zm->key_size + nonseamless_size + inline_size * sizeof(uint32_t), &ctx->di.zs_swizzle[MESA_SHADER_COMPUTE], zs_swizzle_size);
++         memcpy(zm->key + border_offset(zm) + border_size(key), &ctx->di.zs_swizzle[MESA_SHADER_COMPUTE], zs_swizzle_size);
+ 
+       zm->hash = shader_module_hash(zm);
+       zm->default_variant = false;
+@@ -942,7 +973,7 @@
+          comp->inlined_variant_count++;
+ 
+       /* this is otherwise the default variant, which is stored as comp->module */
+-      if (zm->num_uniforms || nonseamless_size || zink_cs_key(key)->robust_access || zs_swizzle_size)
++      if (zm->num_uniforms || nonseamless_size || zink_cs_key(key)->robust_access || zs_swizzle_size || border_size(key))
+          util_dynarray_append(&comp->shader_cache[!!nonseamless_size], void*, zm);
+    }
+    if (comp->curr == zm)
+@@ -1719,7 +1750,8 @@
+ ALWAYS_INLINE static bool
+ compute_can_shortcut(const struct zink_compute_program *comp)
+ {
+-   return !comp->use_local_size && !comp->curr->num_uniforms && !comp->curr->has_nonseamless;
++   /* Only the original module can use the precompiled pipeline. */
++   return !comp->use_local_size && comp->curr == comp->module;
+ }
+ 
+ VkPipeline
+@@ -2006,16 +2038,17 @@
+          ctx->blend_state_changed = true;
+          ctx->ds3_states |= BITFIELD_BIT(ZINK_DS3_BLEND_A2C);
+       }
+-      if (info->fs.uses_fbfetch_output) {
++      bool subpass_fbfetch = info->fs.uses_fbfetch_output && !ctx->gfx_stages[MESA_SHADER_FRAGMENT]->fs.tile_fbfetch;
++      if (subpass_fbfetch) {
+          if (info->outputs_read & (BITFIELD_BIT(FRAG_RESULT_DEPTH) | BITFIELD_BIT(FRAG_RESULT_STENCIL)))
+             ctx->fbfetch_outputs |= BITFIELD_BIT(PIPE_MAX_COLOR_BUFS);
+          ctx->fbfetch_outputs |= info->outputs_read >> FRAG_RESULT_DATA0;
+       }
+       zink_update_fs_key_samples(ctx);
+       if (zink_screen(pctx->screen)->info.have_EXT_rasterization_order_attachment_access) {
+-         if (ctx->gfx_pipeline_state.rast_attachment_order != info->fs.uses_fbfetch_output)
++         if (ctx->gfx_pipeline_state.rast_attachment_order != subpass_fbfetch)
+             ctx->gfx_pipeline_state.dirty = true;
+-         ctx->gfx_pipeline_state.rast_attachment_order = info->fs.uses_fbfetch_output;
++         ctx->gfx_pipeline_state.rast_attachment_order = subpass_fbfetch;
+       }
+       zink_set_zs_needs_shader_swizzle_key(ctx, MESA_SHADER_FRAGMENT, false);
+       if (shadow_mask != ctx->gfx_stages[MESA_SHADER_FRAGMENT]->fs.legacy_shadow_mask &&
+@@ -2316,12 +2349,24 @@
+    else
+       nir = (struct nir_shader *)shader->ir.nir;
+ 
+-   if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output)
++   /* Descriptor layouts are fixed before the blend state is known. */
++   bool dual_input = nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.color_is_dual_source &&
++                     !screen->info.feats.features.dualSrcBlend && !screen->info.have_EXT_shader_tile_image;
++   bool fbfetch = dual_input || (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output);
++   bool tile_fbfetch = fbfetch && screen->info.have_EXT_shader_tile_image;
++   if (fbfetch && !tile_fbfetch)
+       zink_descriptor_util_init_fbfetch(zink_context(pctx));
+    if (nir->info.uses_bindless)
+       zink_descriptors_init_bindless(zink_context(pctx));
+ 
+    struct zink_shader *zs = zink_shader_create(zink_screen(pctx->screen), nir);
++   if (tile_fbfetch)
++      zs->fs.tile_fbfetch = true;
++   if (dual_input) {
++      zs->fs.dual_input = true;
++      zs->info.fs.uses_fbfetch_output = true;
++      zs->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
++   }
+    if (zink_debug & ZINK_DEBUG_NOBGC)
+       gfx_shader_init_job(zs, screen, 0);
+    else
+--- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+@@ -32,6 +32,12 @@
+ 
+ #define SLOT_UNSET ((unsigned char) -1)
+ 
++struct per_vertex_block {
++   SpvId id;
++   nir_variable *members[4];
++   bool array;
++};
++
+ struct ntv_context {
+    void *mem_ctx;
+ 
+@@ -39,10 +45,12 @@
+     * variables in the interface.
+     */
+    bool spirv_1_4_interfaces;
++   bool tile_fbfetch;
+ 
+    bool explicit_lod; //whether to set lod=0 for texture()
+ 
+    struct spirv_builder builder;
++   struct per_vertex_block per_vertex_in, per_vertex_out;
+    nir_shader *nir;
+ 
+    struct hash_table *glsl_types;
+@@ -602,9 +610,6 @@
+                                         element_type,
+                                         emit_uint_const(ctx, 32, glsl_get_length(type)));
+       uint32_t stride = glsl_get_explicit_stride(type);
+-      if (!stride && glsl_type_is_scalar(glsl_get_array_element(type))) {
+-         stride = MAX2(glsl_get_bit_size(glsl_get_array_element(type)) / 8, 1);
+-      }
+       if (stride)
+          spirv_builder_emit_array_stride(&ctx->builder, ret, stride);
+    } else if (glsl_type_is_struct_or_ifc(type)) {
+@@ -785,6 +790,90 @@
+    default:
+       unreachable("unknown interpolation value");
+    }
++}
++
++/* Maleoon links geometry inputs as arrays of gl_PerVertex. Standalone
++ * Position or PointSize variables can fail pipeline compilation. Keep the
++ * builtins in the same order on both sides of every pre-raster interface,
++ * including the producer of gl_in[]. Non-vertex builtins stay independent.
++ */
++static void
++emit_per_vertex_block(struct ntv_context *ctx, nir_variable_mode mode)
++{
++   static const struct {
++      gl_varying_slot slot;
++      SpvBuiltIn builtin;
++   } fields[] = {
++      {VARYING_SLOT_POS, SpvBuiltInPosition},
++      {VARYING_SLOT_PSIZ, SpvBuiltInPointSize},
++      {VARYING_SLOT_CLIP_DIST0, SpvBuiltInClipDistance},
++      {VARYING_SLOT_CULL_DIST0, SpvBuiltInCullDistance},
++   };
++   const bool input = mode == nir_var_shader_in;
++   struct per_vertex_block *block = input ? &ctx->per_vertex_in : &ctx->per_vertex_out;
++   block->array = input || ctx->stage == MESA_SHADER_TESS_CTRL;
++   SpvStorageClass storage = input ? SpvStorageClassInput : SpvStorageClassOutput;
++   SpvId types[ARRAY_SIZE(fields)];
++   uint32_t builtins[ARRAY_SIZE(fields)];
++   unsigned count = 0;
++   STATIC_ASSERT(ARRAY_SIZE(fields) == ARRAY_SIZE(block->members));
++   for (unsigned i = 0; i < ARRAY_SIZE(fields); i++) {
++      nir_foreach_variable_with_modes(var, ctx->nir, mode) {
++         if (var->data.location != fields[i].slot || var->data.patch)
++            continue;
++         const struct glsl_type *type = block->array ? glsl_get_array_element(var->type) : var->type;
++         types[count] = get_glsl_type(ctx, type);
++         builtins[count] = fields[i].builtin;
++         block->members[count++] = var;
++         break;
++      }
++   }
++   if (!count)
++      return;
++
++   SpvId type = spirv_builder_type_struct(&ctx->builder, types, count);
++   spirv_builder_emit_decoration(&ctx->builder, type, SpvDecorationBlock);
++   for (unsigned i = 0; i < count; i++) {
++      const nir_variable *var = block->members[i];
++      if (builtins[i] == SpvBuiltInClipDistance)
++         spirv_builder_emit_cap(&ctx->builder, SpvCapabilityClipDistance);
++      if (builtins[i] == SpvBuiltInCullDistance)
++         spirv_builder_emit_cap(&ctx->builder, SpvCapabilityCullDistance);
++      spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationBuiltIn, &builtins[i], 1);
++      if (var->data.invariant)
++         spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationInvariant, NULL, 0);
++      if (var->data.precision == GLSL_PRECISION_MEDIUM || var->data.precision == GLSL_PRECISION_LOW)
++         spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationRelaxedPrecision, NULL, 0);
++      if (!input && var->data.explicit_xfb_buffer && ctx->nir->xfb_info) {
++         uint32_t buffer = var->data.xfb.buffer, stride = var->data.xfb.stride, stream = var->data.stream;
++         spirv_builder_emit_member_offset(&ctx->builder, type, i, var->data.offset);
++         spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationXfbBuffer, &buffer, 1);
++         spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationXfbStride, &stride, 1);
++         if (stream)
++            spirv_builder_emit_member_decoration(&ctx->builder, type, i, SpvDecorationStream, &stream, 1);
++      }
++   }
++   if (block->array) {
++      unsigned length = glsl_get_length(block->members[0]->type);
++      type = spirv_builder_type_array(&ctx->builder, type, emit_uint_const(ctx, 32, length));
++   }
++   SpvId ptr = spirv_builder_type_pointer(&ctx->builder, storage, type);
++   block->id = spirv_builder_emit_var(&ctx->builder, ptr, storage);
++   spirv_builder_emit_name(&ctx->builder, block->id, input ? "gl_in" : "gl_PerVertex");
++   for (unsigned i = 0; i < count; i++)
++      _mesa_hash_table_insert(ctx->vars, block->members[i], (void *)(intptr_t)block->id);
++   assert(ctx->num_entry_ifaces < ARRAY_SIZE(ctx->entry_ifaces));
++   ctx->entry_ifaces[ctx->num_entry_ifaces++] = block->id;
++}
++
++static SpvId
++per_vertex_member(struct ntv_context *ctx, const struct per_vertex_block *block,
++                  const nir_variable *var)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(block->members); i++)
++      if (block->members[i] == var)
++         return emit_uint_const(ctx, 32, i);
++   unreachable("missing per-vertex member");
+ }
+ 
+ static void
+@@ -861,8 +950,14 @@
+                                                    var_type);
+    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
+                                          SpvStorageClassOutput);
+-   if (var->name)
+-      spirv_builder_emit_name(&ctx->builder, var_id, var->name);
++   if (var->name) {
++      const char *name = var->name;
++      /* The generated slot name can appear on both sides of an
++       * intermediate stage. Keep the two SPIR-V debug names distinct. */
++      if (ctx->stage >= MESA_SHADER_TESS_CTRL && ctx->stage <= MESA_SHADER_GEOMETRY)
++         name = ralloc_asprintf(ctx->mem_ctx, "out_%u_%s", var_id, name);
++      spirv_builder_emit_name(&ctx->builder, var_id, name);
++   }
+ 
+    if (var->data.precision == GLSL_PRECISION_MEDIUM || var->data.precision == GLSL_PRECISION_LOW) {
+       spirv_builder_emit_decoration(&ctx->builder, var_id,
+@@ -1135,7 +1230,10 @@
+    bool is_ms;
+ 
+    if (var->data.fb_fetch_output) {
+-      spirv_builder_emit_cap(&ctx->builder, SpvCapabilityInputAttachment);
++      if (ctx->tile_fbfetch)
++         spirv_builder_emit_cap(&ctx->builder, SpvCapabilityTileImageColorReadAccessEXT);
++      else
++         spirv_builder_emit_cap(&ctx->builder, SpvCapabilityInputAttachment);
+    } else if (!is_sampler && !var->data.image.format) {
+       if (!(var->data.access & ACCESS_NON_WRITEABLE))
+          spirv_builder_emit_cap(&ctx->builder, SpvCapabilityStorageImageWriteWithoutFormat);
+@@ -1144,6 +1242,8 @@
+    }
+ 
+    SpvDim dimension = type_to_dim(glsl_get_sampler_dim(type), &is_ms);
++   if (var->data.fb_fetch_output && ctx->tile_fbfetch)
++      dimension = SpvDimTileImageDataEXT;
+    if (dimension == SpvDim1D) {
+       if (is_sampler)
+          spirv_builder_emit_cap(&ctx->builder, SpvCapabilitySampled1D);
+@@ -1203,12 +1303,10 @@
+                                               emit_uint_const(ctx, 32, glsl_get_aoa_size(var->type)));
+       spirv_builder_emit_array_stride(&ctx->builder, var_type, sizeof(void*));
+    }
+-   SpvId pointer_type = spirv_builder_type_pointer(&ctx->builder,
+-                                                   SpvStorageClassUniformConstant,
+-                                                   var_type);
+-
+-   SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
+-                                         SpvStorageClassUniformConstant);
++   bool tile = var->data.fb_fetch_output && ctx->tile_fbfetch;
++   SpvStorageClass storage = tile ? SpvStorageClassTileImageEXT : SpvStorageClassUniformConstant;
++   SpvId pointer_type = spirv_builder_type_pointer(&ctx->builder, storage, var_type);
++   SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type, storage);
+ 
+    if (mediump) {
+       spirv_builder_emit_decoration(&ctx->builder, var_id,
+@@ -1217,6 +1315,15 @@
+ 
+    if (var->name)
+       spirv_builder_emit_name(&ctx->builder, var_id, var->name);
++
++   if (tile) {
++      spirv_builder_emit_location(&ctx->builder, var_id, var->data.index);
++      _mesa_hash_table_insert(ctx->vars, var, (void *)(intptr_t)var_id);
++      _mesa_hash_table_insert(&ctx->image_types, var, (void *)(intptr_t)image_type);
++      if (ctx->spirv_1_4_interfaces)
++         ctx->entry_ifaces[ctx->num_entry_ifaces++] = var_id;
++      return var_id;
++   }
+ 
+    if (var->data.fb_fetch_output)
+       spirv_builder_emit_input_attachment_index(&ctx->builder, var_id, var->data.index);
+@@ -2977,15 +3084,19 @@
+    const struct glsl_type *type = glsl_without_array(var->type);
+    SpvId base_type = get_glsl_basetype(ctx, glsl_get_sampler_result_type(type));
+    SpvId img = spirv_builder_emit_load(&ctx->builder, img_type, img_var);
+-   SpvId coord = get_image_coords(ctx, type, &intr->src[1]);
+    bool use_sample = glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_MS ||
+                      glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_SUBPASS_MS;
+    SpvId sample = use_sample ? get_src(ctx, &intr->src[2], &atype) : 0;
+    SpvId dest_type = spirv_builder_type_vector(&ctx->builder, base_type,
+                                                intr->def.num_components);
+-   SpvId result = spirv_builder_emit_image_read(&ctx->builder,
+-                                 dest_type,
+-                                 img, coord, 0, sample, 0, sparse);
++   SpvId result;
++   if (var->data.fb_fetch_output && ctx->tile_fbfetch) {
++      result = sample ? emit_binop(ctx, SpvOpColorAttachmentReadEXT, dest_type, img, sample) :
++                        emit_unop(ctx, SpvOpColorAttachmentReadEXT, dest_type, img);
++   } else {
++      SpvId coord = get_image_coords(ctx, type, &intr->src[1]);
++      result = spirv_builder_emit_image_read(&ctx->builder, dest_type, img, coord, 0, sample, 0, sparse);
++   }
+    if (sparse)
+       result = extract_sparse_load(ctx, result, dest_type, &intr->def);
+ 
+@@ -3353,12 +3464,12 @@
+    case nir_intrinsic_emit_vertex:
+       if (ctx->nir->info.gs.vertices_out) //skip vertex emission if !vertices_out
+          spirv_builder_emit_vertex(&ctx->builder, nir_intrinsic_stream_id(intr),
+-                                   ctx->nir->info.stage == MESA_SHADER_GEOMETRY && util_bitcount(ctx->nir->info.gs.active_stream_mask) > 1);
++                                   ctx->nir->info.stage == MESA_SHADER_GEOMETRY && (ctx->nir->info.gs.active_stream_mask & ~1u));
+       break;
+ 
+    case nir_intrinsic_end_primitive:
+       spirv_builder_end_primitive(&ctx->builder, nir_intrinsic_stream_id(intr),
+-                                  ctx->nir->info.stage == MESA_SHADER_GEOMETRY && util_bitcount(ctx->nir->info.gs.active_stream_mask) > 1);
++                                  ctx->nir->info.stage == MESA_SHADER_GEOMETRY && (ctx->nir->info.gs.active_stream_mask & ~1u));
+       break;
+ 
+    case nir_intrinsic_load_helper_invocation:
+@@ -4003,6 +4114,14 @@
+    struct hash_entry *he = _mesa_hash_table_search(ctx->vars, deref->var);
+    assert(he);
+    SpvId result = (SpvId)(intptr_t)he->data;
++   /* Non-array outputs can be addressed here. For gl_in[] and gl_out[],
++    * wait for the vertex index before selecting the struct member. */
++   if (result == ctx->per_vertex_out.id && !ctx->per_vertex_out.array && !glsl_type_is_array(deref->type)) {
++      SpvId index = per_vertex_member(ctx, &ctx->per_vertex_out, deref->var);
++      SpvId type = get_glsl_type(ctx, deref->type);
++      SpvId ptr = spirv_builder_type_pointer(&ctx->builder, SpvStorageClassOutput, type);
++      result = spirv_builder_emit_access_chain(&ctx->builder, ptr, result, &index, 1);
++   }
+    store_def(ctx, deref->def.index, result, get_nir_alu_type(deref->type));
+ }
+ 
+@@ -4083,10 +4202,35 @@
+                                                storage_class,
+                                                type);
+ 
+-   SpvId result = spirv_builder_emit_access_chain(&ctx->builder,
+-                                                  ptr_type,
+-                                                  base,
+-                                                  &index, 1);
++   SpvId indices[3] = {index};
++   unsigned count = 1;
++   if (base == ctx->per_vertex_in.id || base == ctx->per_vertex_out.id) {
++      const struct per_vertex_block *block = base == ctx->per_vertex_in.id ?
++         &ctx->per_vertex_in : &ctx->per_vertex_out;
++      /* ClipDistance and CullDistance add a final subscript. Emit the whole
++       * gl_in[vertex].gl_ClipDistance[plane] path as one OpAccessChain,
++       * as the driver links the interface using the base variable. */
++      if (glsl_type_is_array(deref->type)) {
++         store_def(ctx, deref->def.index, base, get_nir_alu_type(deref->type));
++         return;
++      }
++      count = 0;
++      nir_deref_instr *parent = nir_deref_instr_parent(deref);
++      if (block->array) {
++         if (parent->deref_type == nir_deref_type_array) {
++            SpvId vertex = get_src(ctx, &parent->arr.index, &itype);
++            if (itype == nir_type_float)
++               vertex = emit_bitcast(ctx, get_uvec_type(ctx, 32, 1), vertex);
++            indices[count++] = vertex;
++         } else {
++            indices[count++] = index;
++         }
++      }
++      indices[count++] = per_vertex_member(ctx, block, var);
++      if (!block->array || parent->deref_type == nir_deref_type_array)
++         indices[count++] = index;
++   }
++   SpvId result = spirv_builder_emit_access_chain(&ctx->builder, ptr_type, base, indices, count);
+    /* uint is a bit of a lie here, it's really just an opaque type */
+    store_def(ctx, deref->def.index, result, get_nir_alu_type(deref->type));
+ }
+@@ -4416,6 +4560,10 @@
+    ctx.builder.mem_ctx = ctx.mem_ctx;
+    assert(spirv_version >= SPIRV_VERSION(1, 0));
+    ctx.spirv_1_4_interfaces = spirv_version >= SPIRV_VERSION(1, 4);
++   ctx.tile_fbfetch = s->info.stage == MESA_SHADER_FRAGMENT && s->info.fs.uses_fbfetch_output &&
++                      screen->info.have_EXT_shader_tile_image;
++   if (ctx.tile_fbfetch)
++      spirv_builder_emit_extension(&ctx.builder, "SPV_EXT_shader_tile_image");
+ 
+    ctx.bindless_set_idx = sinfo->bindless_set_idx;
+    ctx.glsl_types = _mesa_pointer_hash_table_create(ctx.mem_ctx);
+@@ -4458,7 +4606,10 @@
+ 
+    case MESA_SHADER_GEOMETRY:
+       spirv_builder_emit_cap(&ctx.builder, SpvCapabilityGeometry);
+-      if (s->info.gs.active_stream_mask)
++      /* Stream zero uses OpEmitVertex and OpEndPrimitive. Only explicit
++       * nonzero streams need GeometryStreams, which is optional with
++       * VK_EXT_transform_feedback even on geometry-capable hardware. */
++      if (s->info.gs.active_stream_mask & ~1u)
+          spirv_builder_emit_cap(&ctx.builder, SpvCapabilityGeometryStreams);
+       if (s->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ))
+          spirv_builder_emit_cap(&ctx.builder, SpvCapabilityGeometryPointSize);
+@@ -4575,8 +4726,15 @@
+    nir_foreach_variable_with_modes(var, s, nir_var_mem_push_const)
+       input_var_init(&ctx, var);
+ 
++   if (screen->info.props.vendorID == 0x19e5 && ctx.stage <= MESA_SHADER_GEOMETRY) {
++      if (ctx.stage != MESA_SHADER_VERTEX)
++         emit_per_vertex_block(&ctx, nir_var_shader_in);
++      emit_per_vertex_block(&ctx, nir_var_shader_out);
++   }
++
+    nir_foreach_shader_in_variable(var, s)
+-      emit_input(&ctx, var);
++      if (!ctx.per_vertex_in.id || !_mesa_hash_table_search(ctx.vars, var))
++         emit_input(&ctx, var);
+ 
+    int max_output = 0;
+    nir_foreach_shader_out_variable(var, s) {
+@@ -4586,7 +4744,8 @@
+          unsigned extent = glsl_count_attribute_slots(var->type, false);
+          max_output = MAX2(max_output, (int)var->data.driver_location + extent);
+       }
+-      emit_output(&ctx, var);
++      if (!ctx.per_vertex_out.id || !_mesa_hash_table_search(ctx.vars, var))
++         emit_output(&ctx, var);
+    }
+ 
+    uint32_t tcs_vertices_out_word = 0;
+--- a/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.c
+@@ -387,10 +387,10 @@
+    emit_decoration(b, target, SpvDecorationStream, args, ARRAY_SIZE(args));
+ }
+ 
+-static void
+-emit_member_decoration(struct spirv_builder *b, SpvId target, uint32_t member,
+-                       SpvDecoration decoration, const uint32_t extra_operands[],
+-                       size_t num_extra_operands)
++void
++spirv_builder_emit_member_decoration(struct spirv_builder *b, SpvId target,
++                                     uint32_t member, SpvDecoration decoration,
++                                     const uint32_t extra_operands[], size_t num_extra_operands)
+ {
+    int words = 4 + num_extra_operands;
+    spirv_buffer_prepare(&b->decorations, b->mem_ctx, words);
+@@ -408,8 +408,8 @@
+                           uint32_t member, uint32_t offset)
+ {
+    uint32_t args[] = { offset };
+-   emit_member_decoration(b, target, member, SpvDecorationOffset,
+-                          args, ARRAY_SIZE(args));
++   spirv_builder_emit_member_decoration(b, target, member, SpvDecorationOffset,
++                                        args, ARRAY_SIZE(args));
+ }
+ 
+ SpvId
+@@ -1392,7 +1392,8 @@
+       sampled_type, dim, depth ? 1 : 0, arrayed ? 1 : 0, ms ? 1 : 0, sampled,
+       image_format
+    };
+-   if (sampled == 2 && ms && dim != SpvDimSubpassData)
++   /* Multisampled attachment reads do not use storage images. */
++   if (sampled == 2 && ms && dim != SpvDimSubpassData && dim != SpvDimTileImageDataEXT)
+       spirv_builder_emit_cap(b, SpvCapabilityStorageImageMultisample);
+    return get_type_def(b, SpvOpTypeImage, args, ARRAY_SIZE(args));
+ }
+--- a/src/compiler/nir/nir_lower_blend.h
++++ b/src/compiler/nir/nir_lower_blend.h
+@@ -62,4 +62,9 @@
+ bool nir_lower_blend(nir_shader *shader,
+                      const nir_lower_blend_options *options);
+ 
++struct nir_builder;
++nir_def *nir_build_blend_color(struct nir_builder *b, const nir_lower_blend_rt *rt,
++                               enum pipe_format format, nir_def *src, nir_def *src1,
++                               nir_def *dst, nir_def *constant);
++
+ #endif
+--- a/src/gallium/drivers/zink/zink_shader_keys.h
++++ b/src/gallium/drivers/zink/zink_shader_keys.h
+@@ -27,13 +27,15 @@
+ # define ZINK_SHADER_KEYS_H
+ 
+ #include "compiler/shader_info.h"
++#include "pipe/p_state.h"
+ 
+ struct zink_vs_key_base {
+    bool last_vertex_stage : 1;
+    bool clip_halfz : 1;
+    bool push_drawid : 1;
+    bool robust_access : 1;
+-   uint8_t pad : 4;
++   bool ordered_base : 1;
++   uint8_t pad : 3;
+ };
+ 
+ struct zink_vs_key {
+@@ -86,8 +88,18 @@
+    bool force_persample_interp : 1;
+    bool fbfetch_ms : 1;
+    bool shadow_needs_shader_swizzle : 1; //append zink_zs_swizzle_key after the key data
+-   uint8_t pad : 2;
++   bool ordered_primitive : 1;
++   uint8_t pad : 1;
+    uint8_t coord_replace_bits;
++};
++
++struct zink_dual_blend_key {
++   struct pipe_rt_blend_state rt;
++   enum pipe_format format;
++   uint8_t samples;
++   bool alpha_to_coverage;
++   bool alpha_to_one;
++   uint8_t pad;
+ };
+ 
+ struct zink_fs_key {
+@@ -98,6 +110,7 @@
+    bool lower_point_smooth : 1;
+    bool robust_access : 1;
+    uint16_t pad2 : 12;
++   struct zink_dual_blend_key dual_blend;
+ };
+ 
+ struct zink_tcs_key {
+@@ -112,7 +125,13 @@
+    uint32_t pad : 31;
+ };
+ 
++struct zink_border_key {
++   uint32_t mask;
++   uint32_t value[PIPE_MAX_SAMPLERS][4];
++};
++
+ struct zink_shader_key_base {
++   struct zink_border_key border;
+    bool needs_zs_shader_swizzle;
+    uint32_t nonseamless_cube_mask;
+    uint32_t inlined_uniform_values[MAX_INLINABLE_UNIFORMS];
+--- a/src/gallium/drivers/zink/zink_state.c
++++ b/src/gallium/drivers/zink/zink_state.c
+@@ -360,6 +360,16 @@
+    cso->alpha_to_coverage = blend_state->alpha_to_coverage;
+    cso->alpha_to_one = blend_state->alpha_to_one;
+    cso->num_rts = blend_state->max_rt + 1;
++   cso->dual_src_blend = util_blend_state_is_dual(blend_state, 0);
++   const struct zink_screen *screen = zink_screen(pctx->screen);
++   if (!screen->info.feats.features.dualSrcBlend &&
++       cso->dual_src_blend && !blend_state->logicop_enable && blend_state->rt[0].blend_enable) {
++      cso->dual_blend = blend_state->rt[0];
++      cso->dual_alpha_to_coverage = cso->alpha_to_coverage;
++      cso->dual_alpha_to_one = cso->alpha_to_one;
++      cso->alpha_to_coverage = false;
++      cso->alpha_to_one = false;
++   }
+ 
+    for (int i = 0; i < blend_state->max_rt + 1; ++i) {
+       const struct pipe_rt_blend_state *rt = blend_state->rt;
+@@ -368,7 +378,7 @@
+ 
+       VkPipelineColorBlendAttachmentState att = {0};
+ 
+-      if (rt->blend_enable) {
++      if (rt->blend_enable && !(i == 0 && cso->dual_blend.blend_enable)) {
+          att.blendEnable = VK_TRUE;
+          att.srcColorBlendFactor = blend_factor(fix_blendfactor(rt->rgb_src_factor, cso->alpha_to_one));
+          att.dstColorBlendFactor = blend_factor(fix_blendfactor(rt->rgb_dst_factor, cso->alpha_to_one));
+@@ -402,8 +412,6 @@
+       cso->ds3.eq[i].srcColorBlendFactor = att.srcColorBlendFactor;
+       cso->ds3.wrmask[i] = att.colorWriteMask;
+    }
+-   cso->dual_src_blend = util_blend_state_is_dual(blend_state, 0);
+-
+    return cso;
+ }
+ 
+--- a/src/gallium/drivers/zink/zink_draw.cpp
++++ b/src/gallium/drivers/zink/zink_draw.cpp
+@@ -16,6 +16,8 @@
+ #include "util/u_debug.h"
+ #include "util/u_helpers.h"
+ #include "util/u_inlines.h"
++#include "indices/u_primconvert.h"
++#include "util/u_draw.h"
+ #include "util/u_prim.h"
+ #include "util/u_prim_restart.h"
+ 
+@@ -163,6 +165,98 @@
+                       &draw_id);
+ }
+ 
++/* Framebuffer fetch needs a subpass dependency between overlapping
++ * primitives on devices without tile reads or rasterization order access.
++ * Leave ordinary draws (including a dual-output shader with blending off)
++ * on the original fast path. */
++static bool
++needs_ordered_fetch(struct zink_context *ctx)
++{
++   if (!ctx->fbfetch_outputs || zink_screen(ctx->base.screen)->info.have_EXT_rasterization_order_attachment_access)
++      return false;
++   const struct zink_shader *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
++   const struct zink_blend_state *blend = ctx->gfx_pipeline_state.blend_state;
++   return fs && (!fs->fs.dual_input || (blend && blend->dual_blend.blend_enable));
++}
++
++static unsigned
++ordered_step(unsigned mode)
++{
++   switch (mode) {
++   case MESA_PRIM_POINTS: return 1;
++   case MESA_PRIM_LINES: return 2;
++   case MESA_PRIM_TRIANGLES: return 3;
++   default: return 0;
++   }
++}
++
++static struct primconvert_context *
++ordered_converter(struct zink_context *ctx)
++{
++   struct primconvert_config config = {};
++   config.primtypes_mask = BITFIELD_BIT(MESA_PRIM_POINTS) | BITFIELD_BIT(MESA_PRIM_LINES) |
++                           BITFIELD_BIT(MESA_PRIM_TRIANGLES);
++   return util_primconvert_create_config(&ctx->base, &config);
++}
++
++/* Gallium's converter preserves the provoking vertex, strip winding, index
++ * bias and restart boundaries. Convert before binding the pipeline: the
++ * resulting list has a different topology and can change the current batch. */
++static bool
++convert_ordered_draw(struct zink_context *ctx, const struct pipe_draw_info *info,
++                     unsigned draw_id, const struct pipe_draw_indirect_info *indirect,
++                     const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
++{
++   if (indirect) {
++      if (!indirect->buffer)
++         return false;
++      util_draw_indirect(&ctx->base, info, draw_id, indirect);
++      return true;
++   }
++   if (ordered_step(info->mode) && !info->primitive_restart)
++      return false;
++   if (info->mode >= MESA_PRIM_LINES_ADJACENCY)
++      return false;
++
++   struct primconvert_context *pc = ordered_converter(ctx);
++   if (pc) {
++      util_primconvert_save_rasterizer_state(pc, &ctx->rast_state->base);
++      util_primconvert_draw_vbo(pc, info, draw_id, NULL, draws, num_draws);
++      util_primconvert_destroy(pc);
++   }
++   return true;
++}
++
++static void
++draw_ordered(struct zink_context *ctx, const struct pipe_draw_info *dinfo,
++             const struct pipe_draw_start_count_bias *draws, unsigned num_draws,
++             unsigned draw_id, bool needs_drawid, bool user_indices, unsigned step)
++{
++   VkCommandBuffer cmdbuf = ctx->bs->cmdbuf;
++   const bool push_ids = zink_get_last_vertex_key(ctx)->ordered_base ||
++                         zink_get_fs_base_key(ctx)->ordered_primitive;
++   for (unsigned i = 0; i < num_draws; ++i) {
++      if (needs_drawid)
++         update_drawid(ctx, draw_id);
++      const unsigned start = user_indices ? 0 : draws[i].start;
++      for (unsigned inst = 0; inst < dinfo->instance_count; ++inst) {
++         for (unsigned j = 0; j < draws[i].count / step; ++j) {
++            ctx->base.texture_barrier(&ctx->base, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
++            if (push_ids) {
++               const unsigned ids[2] = {dinfo->start_instance, j};
++               VKCTX(CmdPushConstants)(cmdbuf, ctx->curr_program->base.layout, VK_SHADER_STAGE_ALL_GRAPHICS,
++                                      offsetof(struct zink_gfx_push_constant, ordered_ids), sizeof(ids), ids);
++            }
++            if (dinfo->index_size)
++               VKCTX(CmdDrawIndexed)(cmdbuf, step, 1, start + step * j, draws[i].index_bias, dinfo->start_instance + inst);
++            else
++               VKCTX(CmdDraw)(cmdbuf, step, 1, start + step * j, dinfo->start_instance + inst);
++         }
++      }
++      draw_id += dinfo->increment_draw_id;
++   }
++}
++
+ ALWAYS_INLINE static void
+ draw_indexed_need_index_buffer_unref(struct zink_context *ctx,
+              const struct pipe_draw_info *dinfo,
+@@ -263,6 +357,20 @@
+ {
+    VkPipeline prev_pipeline = ctx->gfx_pipeline_state.pipeline;
+    const struct zink_screen *screen = zink_screen(ctx->base.screen);
++   if (!screen->info.feats.features.dualSrcBlend) {
++      const struct zink_blend_state *blend = ctx->gfx_pipeline_state.blend_state;
++      const struct pipe_surface *color = ctx->fb_state.cbufs[0];
++      struct zink_dual_blend_key key = {};
++      if (blend && blend->dual_blend.blend_enable && color && !util_format_is_pure_integer(color->format)) {
++         key.rt = blend->dual_blend;
++         key.format = color->format;
++         key.samples = MAX2(ctx->fb_state.samples, 1);
++         key.alpha_to_coverage = blend->dual_alpha_to_coverage;
++         key.alpha_to_one = blend->dual_alpha_to_one;
++      }
++      if (memcmp(&zink_get_fs_key(ctx)->dual_blend, &key, sizeof(key)))
++         zink_set_fs_key(ctx)->dual_blend = key;
++   }
+    bool shaders_changed = ctx->gfx_dirty || ctx->dirty_gfx_stages;
+    if (screen->optimal_keys && !ctx->is_generated_gs_bound)
+       zink_gfx_program_update_optimal(ctx);
+@@ -350,6 +458,26 @@
+ 
+    struct zink_context *ctx = zink_context(pctx);
+    struct zink_screen *screen = zink_screen(pctx->screen);
++   const bool ordered = needs_ordered_fetch(ctx);
++   if (ordered && !DRAW_STATE && convert_ordered_draw(ctx, dinfo, drawid_offset, dindirect, draws, num_draws))
++      return;
++   const unsigned step = ordered && !dindirect && !dinfo->primitive_restart &&
++                         !ctx->gfx_stages[MESA_SHADER_GEOMETRY] && !ctx->gfx_stages[MESA_SHADER_TESS_EVAL] ?
++                         ordered_step(dinfo->mode) : 0;
++   bool base = false, primitive = false;
++   if (step) {
++      const auto &vs = ctx->gfx_stages[MESA_SHADER_VERTEX]->info;
++      base = dinfo->instance_count > 1 &&
++             (BITSET_TEST(vs.system_values_read, SYSTEM_VALUE_INSTANCE_ID) ||
++              BITSET_TEST(vs.system_values_read, SYSTEM_VALUE_BASE_INSTANCE));
++      const auto &fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT]->info;
++      primitive = (fs.inputs_read & VARYING_BIT_PRIMITIVE_ID) ||
++                  BITSET_TEST(fs.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
++   }
++   if (zink_get_last_vertex_key(ctx)->ordered_base != base)
++      zink_set_last_vertex_key(ctx)->ordered_base = base;
++   if (zink_get_fs_base_key(ctx)->ordered_primitive != primitive)
++      zink_set_fs_base_key(ctx)->ordered_primitive = primitive;
+    struct zink_rasterizer_state *rast_state = ctx->rast_state;
+    struct zink_depth_stencil_alpha_state *dsa_state = ctx->dsa_state;
+    struct zink_batch_state *bs = ctx->bs;
+@@ -469,6 +597,7 @@
+       drawid_broken = (drawid_offset != 0 ||
+                       (!HAS_MULTIDRAW && num_draws > 1) ||
+                       (HAS_MULTIDRAW && num_draws > 1 && !dinfo->increment_draw_id));
++   drawid_broken |= step && reads_drawid && num_draws > 1;
+    if (drawid_broken != zink_get_last_vertex_key(ctx)->push_drawid)
+       zink_set_last_vertex_key(ctx)->push_drawid = drawid_broken;
+ 
+@@ -723,6 +852,11 @@
+    if (BATCH_CHANGED || ctx->blend_color_changed) {
+       VKCTX(CmdSetBlendConstants)(bs->cmdbuf, ctx->blend_constants);
+    }
++   if (ctx->gfx_pipeline_state.blend_state && ctx->gfx_pipeline_state.blend_state->dual_blend.blend_enable &&
++       (BATCH_CHANGED || pipeline_changed || ctx->blend_state_changed || ctx->blend_color_changed))
++      VKCTX(CmdPushConstants)(bs->cmdbuf, ctx->curr_program->base.layout, VK_SHADER_STAGE_ALL_GRAPHICS,
++                             offsetof(struct zink_gfx_push_constant, blend_constants),
++                             sizeof(ctx->blend_constants), ctx->blend_constants);
+    ctx->blend_state_changed = false;
+    ctx->blend_color_changed = false;
+ 
+@@ -863,6 +997,10 @@
+    }
+ 
+    bool needs_drawid = reads_drawid && zink_get_last_vertex_key(ctx)->push_drawid;
++   /* Shader-generated geometry cannot be split at input primitive boundaries.
++    * Preserve ordering between draws even when within-draw order is unavailable. */
++   if (ordered && !step)
++      ctx->base.texture_barrier(&ctx->base, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
+    work_count += num_draws;
+    if (index_size > 0) {
+       if (dindirect && dindirect->buffer) {
+@@ -880,7 +1018,9 @@
+          } else
+             VKCTX(CmdDrawIndexedIndirect)(bs->cmdbuf, indirect->obj->buffer, dindirect->offset, dindirect->draw_count, dindirect->stride);
+       } else {
+-         if (need_index_buffer_unref)
++         if (step)
++            draw_ordered(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid, need_index_buffer_unref, step);
++         else if (need_index_buffer_unref)
+             draw_indexed_need_index_buffer_unref(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
+          else
+             draw_indexed<HAS_MULTIDRAW>(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
+@@ -914,6 +1054,8 @@
+                                            dindirect->draw_count, dindirect->stride);
+          } else
+             VKCTX(CmdDrawIndirect)(bs->cmdbuf, indirect->obj->buffer, dindirect->offset, dindirect->draw_count, dindirect->stride);
++      } else if (step) {
++         draw_ordered(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid, false, step);
+       } else {
+          draw<HAS_MULTIDRAW>(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
+       }
+@@ -1016,6 +1158,15 @@
+    dinfo.instance_count = 1;
+    dinfo.index.resource = vstate->input.indexbuf;
+    struct zink_context *ctx = zink_context(pctx);
++   if (needs_ordered_fetch(ctx) && !ordered_step(info.mode) && info.mode < MESA_PRIM_LINES_ADJACENCY) {
++      struct primconvert_context *pc = ordered_converter(ctx);
++      if (pc) {
++         util_primconvert_save_rasterizer_state(pc, &ctx->rast_state->base);
++         util_primconvert_draw_vertex_state(pc, vstate, partial_velem_mask, info, draws, num_draws);
++         util_primconvert_destroy(pc);
++         return;
++      }
++   }
+    struct zink_resource *res = zink_resource(vstate->input.vbuffer.buffer.resource);
+    zink_screen(ctx->base.screen)->buffer_barrier(ctx, res, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+                                 VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+--- a/src/compiler/nir/nir_lower_blend.c
++++ b/src/compiler/nir/nir_lower_blend.c
+@@ -378,12 +378,9 @@
+  * return the blended color
+  */
+ 
+-static nir_def *
+-nir_blend(
+-   nir_builder *b,
+-   const nir_lower_blend_options *options,
+-   unsigned rt,
+-   nir_def *src, nir_def *src1, nir_def *dst)
++nir_def *
++nir_build_blend_color(nir_builder *b, const nir_lower_blend_rt *rt, enum pipe_format format,
++                     nir_def *src, nir_def *src1, nir_def *dst, nir_def *bconst)
+ {
+    /* Don't crash if src1 isn't written. It doesn't matter what dual colour we
+     * blend with in that case, as long as we don't dereference NULL.
+@@ -391,25 +388,12 @@
+    if (!src1)
+       src1 = nir_imm_zero(b, 4, src->bit_size);
+ 
+-   /* Grab the blend constant ahead of time */
+-   nir_def *bconst;
+-   if (options->scalar_blend_const) {
+-      bconst = nir_vec4(b,
+-                        nir_load_blend_const_color_r_float(b),
+-                        nir_load_blend_const_color_g_float(b),
+-                        nir_load_blend_const_color_b_float(b),
+-                        nir_load_blend_const_color_a_float(b));
+-   } else {
+-      bconst = nir_load_blend_const_color_rgba(b);
+-   }
+-
+    if (src->bit_size == 16) {
+       bconst = nir_f2f16(b, bconst);
+       src1 = nir_f2f16(b, src1);
+    }
+ 
+    /* Fixed-point framebuffers require their inputs clamped. */
+-   enum pipe_format format = options->format[rt];
+ 
+    /* From section 17.3.6 "Blending" of the OpenGL 4.5 spec:
+     *
+@@ -448,7 +432,7 @@
+    for (unsigned c = 0; c < 4; ++c) {
+       /* Decide properties based on channel */
+       nir_lower_blend_channel chan =
+-         (c < 3) ? options->rt[rt].rgb : options->rt[rt].alpha;
++         (c < 3) ? rt->rgb : rt->alpha;
+ 
+       nir_def *psrc = nir_channel(b, src, c);
+       nir_def *pdst = nir_channel(b, dst, c);
+@@ -577,7 +561,11 @@
+    } else if (!util_format_is_pure_integer(options->format[rt]) &&
+               !nir_blend_replace_rt(&options->rt[rt])) {
+       assert(!util_format_is_scaled(options->format[rt]));
+-      blended = nir_blend(b, options, rt, src, ctx->src1[rt], dst);
++      nir_def *constant = options->scalar_blend_const ?
++         nir_vec4(b, nir_load_blend_const_color_r_float(b), nir_load_blend_const_color_g_float(b),
++                     nir_load_blend_const_color_b_float(b), nir_load_blend_const_color_a_float(b)) :
++         nir_load_blend_const_color_rgba(b);
++      blended = nir_build_blend_color(b, &options->rt[rt], options->format[rt], src, ctx->src1[rt], dst, constant);
+    }
+ 
+    /* Apply a colormask if necessary */
+--- a/src/gallium/drivers/zink/zink_render_pass.c
++++ b/src/gallium/drivers/zink/zink_render_pass.c
+@@ -179,7 +179,7 @@
+    if (!screen->info.have_KHR_synchronization2)
+       dep_pipeline = MAX2(dep_pipeline, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+ 
+-   VkDependencyFlags flag = screen->info.have_KHR_synchronization2 ? VK_DEPENDENCY_BY_REGION_BIT : 0;
++   VkDependencyFlags flag = input_count || screen->info.have_KHR_synchronization2 ? VK_DEPENDENCY_BY_REGION_BIT : 0;
+    VkSubpassDependency2 deps[] = {
+       {VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, VK_SUBPASS_EXTERNAL, 0, dep_pipeline, dep_pipeline, 0, dep_access, flag, 0},
+       {VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, VK_SUBPASS_EXTERNAL, dep_pipeline, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, dep_access, 0, flag, 0}
+--- a/src/gallium/drivers/zink/zink_descriptors.c
++++ b/src/gallium/drivers/zink/zink_descriptors.c
+@@ -44,7 +44,7 @@
+    dcslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dcslci.pNext = NULL;
+    VkDescriptorSetLayoutBindingFlagsCreateInfo fci = {0};
+-   VkDescriptorBindingFlags flags[ZINK_MAX_DESCRIPTORS_PER_TYPE];
++   VkDescriptorBindingFlags flags[MESA_SHADER_STAGES * 64];
+    dcslci.pNext = &fci;
+    /* TODO bindless */
+    if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB && t != ZINK_DESCRIPTOR_BINDLESS)
+--- a/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.h
++++ b/src/gallium/drivers/zink/nir_to_spirv/spirv_builder.h
+@@ -162,6 +162,11 @@
+                               uint32_t stride);
+ 
+ void
++spirv_builder_emit_member_decoration(struct spirv_builder *b, SpvId target,
++                                     uint32_t member, SpvDecoration decoration,
++                                     const uint32_t extra_operands[], size_t num_extra_operands);
++
++void
+ spirv_builder_emit_member_offset(struct spirv_builder *b, SpvId target,
+                                  uint32_t member, uint32_t offset);
+ 

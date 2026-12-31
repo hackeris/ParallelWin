@@ -1,0 +1,8 @@
+LIBRARY d3d12
+EXPORTS
+    D3D12CreateDevice
+    ParallelWinD3D12ObjectV1
+    D3D12SerializeRootSignature
+    D3D12SerializeVersionedRootSignature
+    D3D12CreateRootSignatureDeserializer
+    D3D12CreateVersionedRootSignatureDeserializer

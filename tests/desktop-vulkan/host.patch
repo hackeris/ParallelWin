@@ -1,0 +1,175 @@
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -53,7 +53,7 @@
+     session/windows_root.cpp
+     graphics/graphics_launcher.cpp)
+ target_include_directories(hondows PRIVATE audio session graphics "${POCKETNT_SOURCE}/driver/common")
+-target_link_libraries(hondows PRIVATE child_process ipc_capi libace_napi.z.so native_window native_buffer EGL GLESv3 qos uv ohaudio hilog_ndk.z)
++target_link_libraries(hondows PRIVATE child_process ipc_capi libace_napi.z.so native_window native_buffer vulkan qos uv ohaudio hilog_ndk.z)
+ 
+ add_library(hondows_renderer SHARED
+     graphics/renderer_probe.cpp
+--- a/native/host/application.cpp
++++ b/native/host/application.cpp
+@@ -1,5 +1,6 @@
+ #include "display.hpp"
+ #include "graphics_launcher.hpp"
++#include "desktop_gl.hpp"
+ #include "windows_root.hpp"
+ 
+ #include <AbilityKit/native_child_process.h>
+@@ -66,7 +67,7 @@
+     return result;
+ }
+ 
+-std::string start_child(const char* entry, std::string params, int fd, std::atomic<int32_t>& slot)
++std::string start_child(const char* entry, std::string params, int fd, std::atomic<int32_t>& slot, int frame_fd = -1)
+ {
+     static std::atomic_bool callback_registered{false};
+     if (!callback_registered) {
+@@ -76,7 +77,9 @@
+         callback_registered = true;
+     }
+     char input_key[] = "input";
+-    NativeChildProcess_Fd input{input_key, fd, nullptr};
++    char frame_key[] = "frame";
++    NativeChildProcess_Fd next{frame_key, frame_fd, nullptr};
++    NativeChildProcess_Fd input{input_key, fd, frame_fd >= 0 ? &next : nullptr};
+     NativeChildProcess_Args args{params.data(), {fd >= 0 ? &input : nullptr}};
+     NativeChildProcess_Options options{NCP_ISOLATION_MODE_NORMAL, 0};
+     int32_t pid = -1;
+@@ -152,16 +155,20 @@
+         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, graphics) != 0) {
+         return string_value(env, "无法建立图形加速通道");
+     }
++    display::end();
++    const int frame_fd = graphics_setting == GraphicsMode::On ? display::gles::allocate_frame() : -1;
+     const auto error = start_child("libhondows_child.so:HondowsSession",
+                                    home + '\n' + socket + '\n' + zone + '\n' + download + '\n' + shared + '\n' +
+                                        std::to_string(std::clamp(dpi, 96, 480)) + '\n' + (opengl ? '1' : '0'),
+-                                   graphics[1], session_pid);
++                                   graphics[1], session_pid, frame_fd);
++    if (frame_fd >= 0) close(frame_fd);
+     if (graphics[1] >= 0) {
+         close(graphics[1]);
+         if (error.empty()) std::thread(serve_graphics_launcher, graphics[0], graphics_setting == GraphicsMode::Compatible).detach();
+         else close(graphics[0]);
+     }
+-    if (error.empty()) display::begin(socket, home, graphics_setting == GraphicsMode::On);
++    if (error.empty()) display::begin(socket, home, frame_fd >= 0);
++    else display::gles::release_frame();
+     return string_value(env, error);
+ }
+ 
+--- a/native/host/display.cpp
++++ b/native/host/display.cpp
+@@ -210,6 +210,8 @@
+     return true;
+ }
+ 
++void cpu_fallback();
++
+ bool map_frame(const std::string& line)
+ {
+     if (received_fds.empty()) return false;
+@@ -226,6 +228,12 @@
+         auto size = static_cast<off_t>(-1);
+         if (fstat(fd, &info) == 0) size = info.st_size;
+         else if (errno == EACCES && fcntl(fd, F_GET_SEALS) >= 0) size = lseek(fd, 0, SEEK_END);
++        const bool native = gles::received_frame(fd) && offset == 4096;
++        if (native) size = lseek(fd, 0, SEEK_END);
++        else if (use_gles) cpu_fallback();
++        if (copy_trace >= 0)
++            dprintf(copy_trace, "vkwsi map valid=%d size=%lld length=%zu offset=%d\n",
++                    native, static_cast<long long>(size), length, offset);
+         if (size >= static_cast<off_t>(length)) data = mmap(nullptr, length, PROT_READ, MAP_SHARED, fd, 0);
+     }
+     close(fd);
+@@ -416,7 +424,7 @@
+     if (!damage_history) return true;
+     // Keep the pixel reads before the final epoch check.
+     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+-    return __atomic_load_n(&damage_history->epoch, __ATOMIC_ACQUIRE) == epoch;
++    return __atomic_load_n(&damage_history->epoch, __ATOMIC_SEQ_CST) == epoch;
+ }
+ 
+ uint64_t frame_epoch()
+@@ -717,7 +725,6 @@
+ 
+ void begin(std::string name, const std::string& home, bool accelerated)
+ {
+-    end();
+     use_gles = accelerated;
+     if (window_id) open_window();
+     socket_name = std::move(name);
+@@ -729,6 +736,7 @@
+     if (count != 1 || (mode != '1' && mode != '2' && mode != '3')) return;
+     copy_full_frame = mode == '2';
+     copy_trace = open((home + "/display.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++    gles::trialLog = copy_trace;
+     trace_timing = mode == '3' && copy_trace >= 0;
+ }
+ 
+@@ -736,6 +744,7 @@
+ {
+     close_socket();
+     close_window();
++    gles::release_frame();
+     use_gles = false;
+     socket_name.clear();
+     if (copy_trace >= 0) {
+@@ -751,6 +760,7 @@
+                 static_cast<unsigned long long>(copy_statistics.write_waits),
+                 static_cast<unsigned long long>(copy_statistics.copy_races),
+                 static_cast<unsigned long long>(copy_statistics.gpu_busy));
++        gles::trialLog = -1;
+         close(copy_trace);
+         copy_trace = -1;
+     }
+--- a/native/host/desktop_gl.hpp
++++ b/native/host/desktop_gl.hpp
+@@ -5,6 +5,11 @@
+ struct NativeWindow;
+ 
+ namespace display::gles {
++extern int trialLog;
++int allocate_frame();
++void release_frame();
++bool received_frame(int fd);
++
+ enum class Result { Ready, Changed, Busy, Failed };
+ struct Upload {
+     uint64_t copied_bytes = 0;
+@@ -12,7 +17,7 @@
+ };
+ 
+ // Calls are synchronous on the XComponent event loop. The render thread
+-// keeps the EGL binding. It never retains source pixels or callbacks.
++// acquires the shared buffer until its queue fence signals.
+ Result prepare(NativeWindow* window, int width, int height, const uint8_t* source,
+                const pnt_desktop::DamageRegions& updates, uint64_t epoch, bool (*stable)(uint64_t),
+                Upload& out);
+--- a/native/session/child_entry.cpp
++++ b/native/session/child_entry.cpp
+@@ -16,6 +16,7 @@
+ #include <vector>
+ 
+ int pocketnt_main(int argc, char** argv, bool worker);
++namespace pn::win32k { void set_desktop_buffer(int); }
+ int pntsetup_main(int argc, char** argv);
+ 
+ namespace {
+@@ -114,7 +115,12 @@
+ 
+     const std::string log = home + "/session.log";
+     redirect(log);
+-    const bool graphics = args.fdList.head && pn::set_gpu_launcher(args.fdList.head->fd);
++    bool graphics = false;
++    for (auto item = args.fdList.head; item; item = item->next) {
++        if (!item->fdName) continue;
++        if (!std::strcmp(item->fdName, "frame")) pn::win32k::set_desktop_buffer(item->fd);
++        if (!std::strcmp(item->fdName, "input")) graphics = pn::set_gpu_launcher(item->fd);
++    }
+     setenv("POCKETNT_GPU", graphics ? "1" : "0", 1);
+     if (graphics && opengl) setenv("HONDOWS_OPENGL_DIR", home.c_str(), 1);
+     setenv("POCKETNT_LOG_LIMIT", "2000000", 1);

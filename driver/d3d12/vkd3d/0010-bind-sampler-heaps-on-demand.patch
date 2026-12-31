@@ -1,0 +1,146 @@
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1406,6 +1406,7 @@
+ 
+     VkDescriptorSetLayout set_layouts[VKD3D_MAX_DESCRIPTOR_SETS];
+     uint32_t num_set_layouts;
++    uint32_t bindless_set_count;
+ 
+     uint32_t descriptor_table_offset;
+     uint32_t descriptor_table_count;
+@@ -2448,6 +2449,7 @@
+         struct d3d12_device *device);
+ void vkd3d_bindless_state_cleanup(struct vkd3d_bindless_state *bindless_state,
+         struct d3d12_device *device);
++bool pw12_sampler_heaps_supported(ID3D12Device *iface);
+ bool vkd3d_bindless_state_find_binding(const struct vkd3d_bindless_state *bindless_state,
+         uint32_t flags, struct vkd3d_shader_descriptor_binding *binding);
+ struct vkd3d_descriptor_binding vkd3d_bindless_state_find_set(const struct vkd3d_bindless_state *bindless_state, uint32_t flags);
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -428,7 +428,7 @@
+     memset(info, 0, sizeof(*info));
+ 
+     /* The bridge validates every accessible descriptor before recording.
+-     * A table contains one CBV or a bounded pair of Texture2D views. */
++     * Each table contains one CBV, one or two sampled images or samplers. */
+     if (desc->Flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+             D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED))
+         return E_NOTIMPL;
+@@ -441,7 +441,8 @@
+         if (param->DescriptorTable.NumDescriptorRanges != 1 || !param->DescriptorTable.pDescriptorRanges)
+             return E_NOTIMPL;
+         range = param->DescriptorTable.pDescriptorRanges;
+-        if (!range->NumDescriptors || (range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
++        if (!range->NumDescriptors || ((range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
++                || range->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+                 ? range->NumDescriptors > 2
+                 : range->RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || range->NumDescriptors != 1))
+             return E_NOTIMPL;
+@@ -1242,6 +1243,16 @@
+     return hr;
+ }
+ 
++static bool pw12_has_sampler_heap(const struct vkd3d_bindless_state *state)
++{
++    return state->set_count && state->set_info[state->set_count - 1].heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
++}
++
++bool pw12_sampler_heaps_supported(ID3D12Device *iface)
++{
++    return pw12_has_sampler_heap(&impl_from_ID3D12Device((d3d12_device_iface *)iface)->bindless_state);
++}
++
+ static HRESULT d3d12_root_signature_init_global(struct d3d12_root_signature *root_signature,
+         struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC1 *desc)
+ {
+@@ -1296,7 +1307,26 @@
+             sizeof(*root_signature->static_samplers))))
+         return hr;
+ 
+-    for (i = 0; i < bindless_state->set_count; i++)
++    /* Some conforming devices only provide six bound sets. Place the
++     * sampler heap last so a signature using only immutable samplers can
++     * reclaim that slot. Set numbers of the resource heaps stay stable. */
++    root_signature->bindless_set_count = bindless_state->set_count;
++    for (i = 0; i < desc->NumParameters; ++i)
++    {
++        const D3D12_ROOT_PARAMETER1 *param = desc->pParameters + i;
++        if (param->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE &&
++                param->DescriptorTable.pDescriptorRanges[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
++            break;
++    }
++    if (i < desc->NumParameters)
++    {
++        if (!pw12_has_sampler_heap(bindless_state))
++            return E_NOTIMPL;
++    }
++    else if (pw12_has_sampler_heap(bindless_state))
++        root_signature->bindless_set_count--;
++
++    for (i = 0; i < root_signature->bindless_set_count; i++)
+         root_signature->set_layouts[context.vk_set++] = bindless_state->set_info[i].vk_set_layout;
+ 
+     if (FAILED(hr = d3d12_root_signature_init_static_samplers(root_signature, desc,
+@@ -4638,7 +4668,7 @@
+             return VKD3D_PRIVATE_DESCRIPTOR_COUNT;
+ 
+         case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
+-            return 2048;
++            return VKD3D_PRIVATE_DESCRIPTOR_COUNT;
+ 
+         default:
+             ERR("Invalid descriptor heap type %d.\n", heap_type);
+@@ -5092,8 +5122,6 @@
+                 VKD3D_BINDLESS_SET_EXTRA_DESCRIPTOR_HEAP_INFO_BUFFER;
+     }
+ 
+-    /* With no dynamic sampler heaps, keep the hardware set available for
+-     * the root signature's immutable sampler set. */
+     if (bindless_state->flags & VKD3D_BINDLESS_MUTABLE_TYPE)
+     {
+         use_raw_ssbo_binding = !!(bindless_state->flags & VKD3D_BINDLESS_MUTABLE_TYPE_RAW_SSBO);
+@@ -5155,6 +5183,18 @@
+             goto fail;
+     }
+ 
++    /* Leave the static-sampler path available when dynamic heaps cannot
++     * fit the device limits. Do not change Vulkan's advertised limits. */
++    if (bindless_state->set_count < VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS &&
++            bindless_state->set_count < device->device_info.properties2.properties.limits.maxBoundDescriptorSets &&
++            device->device_info.descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindSamplers >=
++                    VKD3D_PRIVATE_DESCRIPTOR_COUNT &&
++            device->device_info.descriptor_indexing_properties.maxDescriptorSetUpdateAfterBindSamplers >=
++                    VKD3D_PRIVATE_DESCRIPTOR_COUNT &&
++            FAILED(hr = vkd3d_bindless_state_add_binding(bindless_state, device,
++                    VKD3D_BINDLESS_SET_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLER)))
++        goto fail;
++
+     return S_OK;
+ 
+ fail:
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -4892,7 +4892,8 @@
+     {
+         unsigned int heap_index = vkd3d_bitmask_iter64(&bindings->descriptor_heap_dirty_mask);
+ 
+-        if (list->descriptor_heaps[heap_index])
++        if (heap_index < bindings->root_signature->bindless_set_count &&
++                list->descriptor_heaps[heap_index])
+         {
+             VK_CALL(vkCmdBindDescriptorSets(list->vk_command_buffer, vk_bind_point,
+                 layout, heap_index, 1,
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -3818,7 +3818,9 @@
+ 
+     if (!desc || !desc->NumDescriptors)
+         return E_INVALIDARG;
+-    if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++    if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
++            (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER &&
++                    pw12_sampler_heaps_supported((ID3D12Device *)iface)))
+     {
+         if (desc->Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE ||
+                 desc->NumDescriptors > VKD3D_PRIVATE_DESCRIPTOR_COUNT)
