@@ -282,6 +282,8 @@ out/office-env/bin/python tests/office/documents.py out/office
 for arch in aarch64 x86_64 x86; do
   zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -s tests/office/service.cpp \
     -ladvapi32 -o "out/office/OfficeService-$arch.exe"
+  zig c++ -target "$arch"-windows-gnu -std=c++20 -O2 -municode tests/office/startup.cpp \
+    -luser32 -o "out/office/OfficeStartup-$arch.exe"
 done
 ```
 
@@ -292,6 +294,8 @@ done
 - Excel 打开 `PWRead.xlsx`，在「平行窗」工作表滚动到第 160 行，核对 D160 为 159000，再回到首行。
 
 启动时可能自动恢复上次的文档。若出现错误，先退出应用，在 Windows 的「运行」中执行 [`powerpnt /B`](https://support.microsoft.com/en-us/office/lifecycle/command-line-switches-for-microsoft-office-products) 新建空白演示文稿。再分别用 [安全模式](https://support.microsoft.com/en-us/office/lifecycle/open-office-apps-in-safe-mode-on-a-windows-pc) 启动 `powerpnt /safe`、`winword /safe` 和 `excel /safe`，每次只打开一个应用。核对标题栏的文档名和启动模式，记录错误是否在打开已有文档前出现。保留待恢复的文件，关闭错误提示时选「关闭」。安全模式仅用于排查，验收仍需在正常模式下完成。
+
+可用 [OfficeStartup](../tests/office/startup.cpp) 检查主窗口是否被对话框禁用。退出待测应用后，在 Windows 命令提示符中将实际 EXE 路径传给探针，例如 `OfficeStartup-aarch64.exe "%ProgramFiles%\Microsoft Office\root\Office16\POWERPNT.EXE"`。`OFFICE_STARTUP_MODAL` 表示存在阻塞主窗口的对话框，需查看画面判断是修复、登录还是其他提示。`OFFICE_STARTUP_WINDOW_OK` 表示主窗口持续可用 30 秒且能处理消息。随后还要执行上面的文档阅读验收。探针结束后，从 Office 界面退出本次打开的窗口。
 
 若启动报错，在命令提示符中单独运行 `OfficeService-aarch64.exe`。探针仅通过系统 DLL 的 [SLOpen](https://learn.microsoft.com/windows/win32/api/slpublic/nf-slpublic-slopen) 和 SLClose 打开、关闭连接，并记录调用前后的服务状态。成功输出 `SERVICE_CONNECTION_OK`。若连接失败，探针额外观察至多两秒。服务可能还在退出，需同时记录调用的 HRESULT 和服务停止后的 Win32 退出码。
 
